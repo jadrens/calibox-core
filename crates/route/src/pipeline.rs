@@ -21,7 +21,10 @@ use regex::{RegexSet, RegexSetBuilder};
 use crate::cache::{Detected, RouteCacheKey, coarse_now};
 use crate::domain_set::{Labels, hash_name};
 use crate::predicate::prepare_flow;
-use crate::{Context, Entry, Flow, Load, MatchOutcome, OwnerLookup, Pattern, Predicate, Router, Rule, RuleInfo};
+use crate::{
+    Context, Entry, Flow, Load, MatchOutcome, OwnerLookup, Pattern, Predicate, Router, Rule,
+    RuleInfo,
+};
 
 /// No rule.
 const NONE: usize = usize::MAX;
@@ -86,7 +89,11 @@ impl DomainIndex {
         self.first = Some(self.first.map_or(index, |first| first.min(index)));
         let rule = self
             .names
-            .entry(hash_name(name), |e| *e.name == *name, |e| hash_name(&e.name))
+            .entry(
+                hash_name(name),
+                |e| *e.name == *name,
+                |e| hash_name(&e.name),
+            )
             .or_insert_with(|| IndexedName {
                 name: name.into(),
                 exact: NONE,
@@ -179,7 +186,10 @@ impl ProcessIndexBuilder {
             let regexes = if patterns.is_empty() {
                 None
             } else {
-                match RegexSetBuilder::new(patterns).case_insensitive(true).build() {
+                match RegexSetBuilder::new(patterns)
+                    .case_insensitive(true)
+                    .build()
+                {
                     Ok(set) => Some((set, rules.into_boxed_slice())),
                     Err(_) => {
                         rest.extend(rules);
@@ -188,10 +198,18 @@ impl ProcessIndexBuilder {
                 }
             };
             let regex_rules = regexes.iter().flat_map(|(_, rules)| rules.iter());
-            first = exact.values().chain(regex_rules).copied().fold(first, usize::min);
+            first = exact
+                .values()
+                .chain(regex_rules)
+                .copied()
+                .fold(first, usize::min);
             ProcessPatterns { exact, regexes }
         });
-        ProcessIndex { first, names, paths }
+        ProcessIndex {
+            first,
+            names,
+            paths,
+        }
     }
 }
 
@@ -273,7 +291,11 @@ impl Router {
             ProtocolSet::NONE
         };
         let detected = Detected {
-            looked_for: if ctx.origin.protocol.is_some() { ProtocolSet::ALL } else { impossible },
+            looked_for: if ctx.origin.protocol.is_some() {
+                ProtocolSet::ALL
+            } else {
+                impossible
+            },
             protocol: ctx.origin.protocol.into_iter().collect(),
             domain_pending: false,
         };
@@ -369,7 +391,14 @@ impl<'a> Evaluation<'a> {
         {
             let now = coarse_now();
             let domain = self.domain.as_deref();
-            let key = cache.build_key(self.ctx, domain, self.ip, &self.owner, self.known, self.detected);
+            let key = cache.build_key(
+                self.ctx,
+                domain,
+                self.ip,
+                &self.owner,
+                self.known,
+                self.detected,
+            );
             if let Some((target, info)) = cache.get(&key, now) {
                 return Ok(Step::Matched(target, info));
             }
@@ -423,7 +452,8 @@ impl<'a> Evaluation<'a> {
                     let path = flow.owner.path.as_deref().and_then(Path::to_str);
                     let name = flow.owner.name.as_deref();
                     let names = block.processes.names.first(name);
-                    *at.process.insert(names.min(block.processes.paths.first(path)))
+                    *at.process
+                        .insert(names.min(block.processes.paths.first(path)))
                 }
             };
             first = first.min(process);
@@ -512,7 +542,14 @@ mod tests {
     }
 
     const HOSTS: &[&str] = &[
-        "a.test", "b.a.test", "ba.test", "c.b.a.test", "test", "x.org", "www.x.org", "192.0.2.1",
+        "a.test",
+        "b.a.test",
+        "ba.test",
+        "c.b.a.test",
+        "test",
+        "x.org",
+        "www.x.org",
+        "192.0.2.1",
         "A.Test.",
     ];
     const DOMAINS: &[&str] = &["a.test", "b.a.test", "test", "x.org", "org", "a", "est"];
@@ -526,13 +563,20 @@ mod tests {
             6 => format!("PROCESS-NAME-REGEX,{}", random.pick(&["^CU", "get$", "s"])),
             7 => format!("PROCESS-PATH,/usr/bin/{}", random.pick(&["curl", "ssh"])),
             8 => format!("UID,{}", random.pick(&["0", "1000", "1000-2000"])),
-            9 => format!("{},{}", random.pick(&["GID", "FWMARK"]), random.pick(&["7", "100"])),
+            9 => format!(
+                "{},{}",
+                random.pick(&["GID", "FWMARK"]),
+                random.pick(&["7", "100"])
+            ),
             10 => format!(
                 "DST-IP-CIDR,{}{}",
                 random.pick(&["192.0.2.0/24", "198.51.100.0/24"]),
                 random.pick(&["", ",no-resolve"])
             ),
-            11 => format!("PROTOCOL,{}", random.pick(&["tls", "http/ssh", "quic/dns", "quic"])),
+            11 => format!(
+                "PROTOCOL,{}",
+                random.pick(&["tls", "http/ssh", "quic/dns", "quic"])
+            ),
             12 => format!("DST-PORT,{}", random.pick(&["80", "443"])),
             13 => format!("NOT,(({}))", condition(random, depth + 1)),
             _ => {
@@ -597,8 +641,14 @@ mod tests {
             let sub = rules(&mut random, 6, "s");
             std::fs::write(dir.path().join("sub.list"), sub.join("\n")).unwrap();
             let mut lines = rules(&mut random, 12, "t");
-            lines.insert(random.below(12), format!("SUB-RULE,({}),sub", condition(&mut random, 1)));
-            if lines.iter().any(|line| line.starts_with("SUB-RULE") && line.contains("no-resolve")) {
+            lines.insert(
+                random.below(12),
+                format!("SUB-RULE,({}),sub", condition(&mut random, 1)),
+            );
+            if lines
+                .iter()
+                .any(|line| line.starts_with("SUB-RULE") && line.contains("no-resolve"))
+            {
                 continue;
             }
             let perf = crate::RoutePerf {
@@ -618,7 +668,8 @@ mod tests {
                 let host = random.pick(HOSTS);
                 // Whether the first data can show a domain, and the one that it shows.
                 let expects = random.below(2) == 0;
-                let sniffed = [None, Some(random.pick(DOMAINS))][random.below(2)].filter(|_| expects);
+                let sniffed =
+                    [None, Some(random.pick(DOMAINS))][random.below(2)].filter(|_| expects);
                 let mut ctx = Context {
                     host: sniffed.unwrap_or(host).into(),
                     ip: host.parse().ok(),
@@ -634,8 +685,7 @@ mod tests {
                 let answer: Option<IpAddr> =
                     [None, "192.0.2.9".parse().ok(), "198.51.100.9".parse().ok()][random.below(3)];
 
-                let protocol =
-                    [None, Some(Protocol::Tls), Some(Protocol::Ssh)][random.below(3)];
+                let protocol = [None, Some(Protocol::Tls), Some(Protocol::Ssh)][random.below(3)];
 
                 let (domain, ip) = prepare_flow(&ctx);
                 let mut flow = Flow {
@@ -682,10 +732,22 @@ mod tests {
                         }
                     }
                 };
-                assert_eq!(target.as_deref(), expected, "{lines:#?} {sub:#?} {ctx:?} {owner:?}");
+                assert_eq!(
+                    target.as_deref(),
+                    expected,
+                    "{lines:#?} {sub:#?} {ctx:?} {owner:?}"
+                );
                 assert_eq!(resolved, resolves, "{lines:#?} {sub:#?} {ctx:?} {owner:?}");
-                *if detected { &mut with_detection } else { &mut undetected } += 1;
-                *if looked_up.any() { &mut with_owner } else { &mut without_owner } += 1;
+                *if detected {
+                    &mut with_detection
+                } else {
+                    &mut undetected
+                } += 1;
+                *if looked_up.any() {
+                    &mut with_owner
+                } else {
+                    &mut without_owner
+                } += 1;
             }
             cached += router.cache_metrics().2;
         }
@@ -747,14 +809,23 @@ mod tests {
         // The owner comes before the protocol, and settles the rule.
         assert_eq!(steps("other.test", 443, None), "process uid dns E");
         // The protocol comes before DNS.
-        assert_eq!(steps("other.test", 22, Some(Protocol::Tls)), "process protocol dns E");
-        assert_eq!(steps("other.test", 22, Some(Protocol::Ssh)), "process protocol dns G");
+        assert_eq!(
+            steps("other.test", 22, Some(Protocol::Tls)),
+            "process protocol dns E"
+        );
+        assert_eq!(
+            steps("other.test", 22, Some(Protocol::Ssh)),
+            "process protocol dns G"
+        );
     }
 
     #[test]
     fn a_decision_without_the_protocol_holds_for_every_protocol() {
         let rules = ["DOMAIN,early.test,A", "PROTOCOL,ssh,B", "MATCH,C"].map(str::to_owned);
-        let perf = crate::RoutePerf { route_cache_max: 16, ..Default::default() };
+        let perf = crate::RoutePerf {
+            route_cache_max: 16,
+            ..Default::default()
+        };
         let router = Router::new_with_perf(&rules, Path::new("."), perf).unwrap();
         for (host, protocol, expected) in [
             ("early.test", None, "A"),
@@ -835,7 +906,10 @@ mod tests {
 
     fn router(rules: &[&str], dir: &Path, cache: usize) -> Router {
         let rules: Vec<_> = rules.iter().map(|rule| (*rule).to_owned()).collect();
-        let perf = crate::RoutePerf { route_cache_max: cache, ..Default::default() };
+        let perf = crate::RoutePerf {
+            route_cache_max: cache,
+            ..Default::default()
+        };
         Router::new_with_perf(&rules, dir, perf).unwrap()
     }
 
@@ -848,16 +922,33 @@ mod tests {
         assert_eq!(walk(&quic, "tcp", (true, false), (None, None)), "B");
         assert_eq!(walk(&quic, "udp", (true, false), found), "detect A");
         assert_eq!(walk(&quic, "udp", (false, false), found), "B");
-        let mixed = router(&["PROTOCOL,quic/tls,A", "PROTOCOL,dtls/ssh,B", "MATCH,C"], dir, 0);
-        assert_eq!(walk(&mixed, "tcp", (true, false), (Some(Protocol::Ssh), None)), "detect B");
-        assert_eq!(walk(&mixed, "udp", (true, false), (Some(Protocol::Dtls), None)), "detect B");
-        assert_eq!(walk(&mixed, "udp", (true, false), (Some(Protocol::Dns), None)), "detect C");
+        let mixed = router(
+            &["PROTOCOL,quic/tls,A", "PROTOCOL,dtls/ssh,B", "MATCH,C"],
+            dir,
+            0,
+        );
+        assert_eq!(
+            walk(&mixed, "tcp", (true, false), (Some(Protocol::Ssh), None)),
+            "detect B"
+        );
+        assert_eq!(
+            walk(&mixed, "udp", (true, false), (Some(Protocol::Dtls), None)),
+            "detect B"
+        );
+        assert_eq!(
+            walk(&mixed, "udp", (true, false), (Some(Protocol::Dns), None)),
+            "detect C"
+        );
     }
 
     #[test]
     fn reads_the_domain_when_a_rule_needs_it() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("names.list"), "+.set.test\n198.51.100.0/24\n").unwrap();
+        std::fs::write(
+            dir.path().join("names.list"),
+            "+.set.test\n198.51.100.0/24\n",
+        )
+        .unwrap();
         std::fs::write(dir.path().join("nets.list"), "198.51.100.0/24\n").unwrap();
         std::fs::write(
             dir.path().join("host.lua"),
@@ -885,18 +976,38 @@ mod tests {
                 ] {
                     assert_eq!(walk(&names, "tcp", (true, true), (None, domain)), expected);
                 }
-                assert_eq!(walk(&names, "tcp", (true, false), (None, None)), "owner rest");
+                assert_eq!(
+                    walk(&names, "tcp", (true, false), (None, None)),
+                    "owner rest"
+                );
             }
-            let first = router(&["DST-IP-CIDR,192.0.2.0/24,ip", "DOMAIN,a.test,no"], dir.path(), cache);
-            assert_eq!(walk(&first, "tcp", (true, true), (None, Some("a.test"))), "ip");
+            let first = router(
+                &["DST-IP-CIDR,192.0.2.0/24,ip", "DOMAIN,a.test,no"],
+                dir.path(),
+                cache,
+            );
+            assert_eq!(
+                walk(&first, "tcp", (true, true), (None, Some("a.test"))),
+                "ip"
+            );
             // One look at the data shows both.
-            let both = router(&["PROTOCOL,tls,tls", "DOMAIN,a.test,a", "MATCH,b"], dir.path(), cache);
+            let both = router(
+                &["PROTOCOL,tls,tls", "DOMAIN,a.test,a", "MATCH,b"],
+                dir.path(),
+                cache,
+            );
             let found = (Some(Protocol::Http), Some("a.test"));
             assert_eq!(walk(&both, "tcp", (true, true), found), "detect a");
-            assert_eq!(walk(&both, "tcp", (false, true), (None, Some("a.test"))), "detect a");
+            assert_eq!(
+                walk(&both, "tcp", (false, true), (None, Some("a.test"))),
+                "detect a"
+            );
             assert_eq!(walk(&both, "tcp", (false, true), (None, None)), "detect b");
         }
         let script = router(&["LUA,host.lua,lua", "MATCH,rest"], dir.path(), 0);
-        assert_eq!(walk(&script, "tcp", (true, true), (None, Some("Lua.test"))), "detect lua");
+        assert_eq!(
+            walk(&script, "tcp", (true, true), (None, Some("Lua.test"))),
+            "detect lua"
+        );
     }
 }

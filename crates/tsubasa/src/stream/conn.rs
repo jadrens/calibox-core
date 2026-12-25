@@ -1456,9 +1456,7 @@ impl Driver {
         }
         let found = self.find_set(first);
         let next = self.recv_next();
-        if (found.is_err() && first < next)
-            || found.is_ok_and(|i| self.sets[i].whole)
-        {
+        if (found.is_err() && first < next) || found.is_ok_and(|i| self.sets[i].whole) {
             self.repairs_late += 1;
             self.report_whole();
             return;
@@ -1470,10 +1468,7 @@ impl Driver {
             set.k = k;
             set.e = f.data.len();
         }
-        if set.span != span
-            || set.k != k
-            || f.data.len() != set.e
-            || set.repairs.len() >= 2 * k + 8
+        if set.span != span || set.k != k || f.data.len() != set.e || set.repairs.len() >= 2 * k + 8
         {
             return;
         }
@@ -1662,7 +1657,15 @@ impl Driver {
                     _ => eliciting = true,
                 }
             }
-            (parsed.pn, parsed.below, nr, of, index, eliciting, repair_off)
+            (
+                parsed.pn,
+                parsed.below,
+                nr,
+                of,
+                index,
+                eliciting,
+                repair_off,
+            )
         };
 
         self.recv_advance(pn - below);
@@ -1808,9 +1811,8 @@ impl Driver {
                         self.conn_peer_max = f.max;
                     }
                     self.peer_window = f.id;
-                    let streams: Vec<Arc<StreamInner>> = {
-                        self.conn.shared.lock().streams.values().cloned().collect()
-                    };
+                    let streams: Vec<Arc<StreamInner>> =
+                        { self.conn.shared.lock().streams.values().cloned().collect() };
                     for s in streams {
                         let mut st = s.state.lock();
                         if !st.peer_told {
@@ -2107,10 +2109,8 @@ impl Driver {
     }
 
     fn pace_wake(&self) -> Option<Instant> {
-        self.next_send.map(|ns| {
-            ns.checked_sub(PACING_QUANTUM)
-                .unwrap_or_else(Instant::now)
-        })
+        self.next_send
+            .map(|ns| ns.checked_sub(PACING_QUANTUM).unwrap_or_else(Instant::now))
     }
 
     fn has_unsent(&self) -> bool {
@@ -2177,9 +2177,8 @@ impl Driver {
         let mp = (self.conn.cfg.max_packet)();
         let renew = (self.free_window() / WINDOW_STEP).max(1);
 
-        let streams: Vec<Arc<StreamInner>> = {
-            self.conn.shared.lock().streams.values().cloned().collect()
-        };
+        let streams: Vec<Arc<StreamInner>> =
+            { self.conn.shared.lock().streams.values().cloned().collect() };
         let mut consumed = 0u64;
         let mut resets = Vec::new();
         for s in &streams {
@@ -2240,8 +2239,7 @@ impl Driver {
         }
         let mp = (self.conn.cfg.max_packet)().max(1);
         let every = (self.pv.window / (4 * mp)).clamp(1, ACK_EVERY);
-        let delay = (self.pv.srtt / 4)
-            .clamp(Duration::from_millis(1), self.conn.cfg.max_ack_delay);
+        let delay = (self.pv.srtt / 4).clamp(Duration::from_millis(1), self.conn.cfg.max_ack_delay);
         if every == self.af_thresh
             && delay > self.af_delay.saturating_mul(3) / 4
             && delay < self.af_delay.saturating_mul(5) / 4
@@ -2286,9 +2284,8 @@ impl Driver {
             self.wake_writers();
             return;
         }
-        let turn_streams: Vec<Arc<StreamInner>> = {
-            self.conn.shared.lock().streams.values().cloned().collect()
-        };
+        let turn_streams: Vec<Arc<StreamInner>> =
+            { self.conn.shared.lock().streams.values().cloned().collect() };
         for _ in 0..1024 {
             self.reporting();
             let probe = self.probes_due > 0;
@@ -2365,8 +2362,7 @@ impl Driver {
                 && let Some(idx) = self.find_stripe(first)
             {
                 let batch = self.stripe_due(idx);
-                let (seed, sym, created) =
-                    self.stripes[idx].next_repair(batch, &mut self.freed);
+                let (seed, sym, created) = self.stripes[idx].next_repair(batch, &mut self.freed);
                 if created {
                     self.repaired += 1;
                 }
@@ -2523,9 +2519,7 @@ impl Driver {
         }
         if rate > 0.0 {
             let gap = Duration::from_secs_f64(wire as f64 / rate);
-            let floor = now
-                .checked_sub(Duration::from_millis(2))
-                .unwrap_or(now);
+            let floor = now.checked_sub(Duration::from_millis(2)).unwrap_or(now);
             let base = self.next_send.unwrap_or(floor).max(floor);
             self.next_send = Some(base + gap);
         }

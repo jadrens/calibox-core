@@ -57,7 +57,7 @@ REST/WebSocket 控制器与 `/ui` 静态面板．默认为 `enable: false`．接
 
 **`groups`**: [`对象列表`](/docs/config/group/)
 
-策略组列表，包括 `select` 选择组与 `dialer` 前置拨号组．默认为空数组．
+策略组列表，支持 `select`、`url-test`、`fallback`、`load-balance` 与 `dialer` 前置拨号组．默认为空数组．
 
 **`route`**: `字符串列表`
 
@@ -183,7 +183,7 @@ config:                                         # 内核全局运行参数
   # on-unprivileged:
   #   default: error                            # 未指定子项时的默认行为（error | degrade）
   #   privileged-port: "x + 10000"              # 特权端口（< 1024）：error | skip | 公式（支持 x/port、四则运算与三元）| { overrides, formula, on-conflict }
-  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable（可选 port 公式）
+  #   adtp-ftcp-driver: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable（可选 port 公式）
   #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
   #   adtp-ftcp-raw: fallback-udp               # error | fallback-udp | fallback-tcp | disable
   #   tun: disable                              # error | strip-route | disable
@@ -304,15 +304,20 @@ inbounds:                                       # 入站监听器列表（至少
     #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
     #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
     # transport:                                # [变体 5/6/7] 承载于 ADTP（Adaptive Datagram Transport Protocol）抗丢包多流复用传输层
-    #   type: adtp-udp                          # 传输类型四选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-ftcp-mimic（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
+    #   type: adtp-udp                          # 传输类型六选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC 的 UDP，必须设置 psks 且 cipher 不为 none，无需特权）| adtp-ftcp-driver（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
     #   config:                                 # ADTP 服务端配置
     #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
-    #     # ebpf-iface: eth0                    # [可选，仅 adtp-ftcp-mimic] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
-    #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
-    #     # allow-udp-fallback: false           # [可选，仅 adtp-ftcp-mimic] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
+    #     # obfs-password: '<口令>'             # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
+    #     # target: 'www.example.com:443'       # [仅 adtp-udp-quic，可选] 向陌生人展示的 HTTP/3 网站，host:port 或本地端口（省略时不回应）
+    #     # driver-type: default                # [可选，仅 adtp-ftcp-driver] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
+    #     # driver-iface: eth0                  # [可选，仅 adtp-ftcp-driver] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [可选，仅 adtp-ftcp-driver] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
+    #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
+    #     # enable-tfo: false                   # [可选，仅 adtp-ftcp-*] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
@@ -346,12 +351,9 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   # retx-flight-limit-percent: 150  # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
     #     #   # retx-early-brake: true          # 提前排队刹车开关（bool）
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
-    #     #   codec: rlc-gf256                  # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
-    #     #   max-window: 32                    # 最大编码窗口包数（1..=64，默认 32）
+    #     #   max-window: 64                    # 最大编码窗口包数（1..=64，默认 64）
     #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
-    #     #   fixed-k: 10                       # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
-    #     #   fixed-m: 3                        # rs-block + fixed 模式下的校验分片数 M（默认 3）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
     #     #   warm-start: true                  # 是否启用本端发送历史热启动（默认 true）
@@ -388,7 +390,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   cipher: 2022-blake3-aes-128-gcm           # 算法：标准 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B)；Calibox 专有(16B/32B 均可) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
   #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
-  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw，字段同 local-ss）
+  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 local-ss）
 
   # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
   #   type: hy2                                 # 入站协议类型：hy2
@@ -474,7 +476,7 @@ inbounds:                                       # 入站监听器列表（至少
 
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
-  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun / adtp-ftcp-raw 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp / adtp-udp-obfs / adtp-udp-quic 为 UDP，adtp-ftcp-driver / adtp-ftcp-tun / adtp-ftcp-raw 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
   #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
   #   enable-udp: true                          # 是否允许 XUDP / VLESS Mux 转发 UDP（默认 true）
@@ -635,7 +637,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #       certs:                            # 服务端证书列表
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
@@ -712,7 +714,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: chacha20-ietf-poly1305            # 算法：标准 aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305；Calibox 专有 none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<口令>'                        # 共享口令（none/plain 可留空；或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认）| true | 1 | 2 | { enabled: true, version: 2 }（启用 adtp-* 传输时自动走 UoT v2）
+  #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认；adtp-* 走原生 ADTP Datagram）| true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
   #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp）
   #   #   type: tcp-plug-obfs                   # [变体] 内置 simple-obfs 客户端混淆传输
@@ -731,16 +733,20 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型四选一：adtp-udp（标准 UDP）| adtp-ftcp-mimic（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
+  #   #   type: adtp-udp                        # 传输类型六选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC，必须设置 sni、psk 且 cipher 不为 none）| adtp-ftcp-driver（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
   #   #   config:                               # ADTP 客户端配置
   #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64位hex或Base64>'          # [可选] 32 字节预共享密钥（cipher != none 时必填）
+  #   #     # sni: www.example.com              # [仅 adtp-udp-quic，必填] 伪装的 ClientHello 中的服务器名
+  #   #     # obfs-password: '<口令>'         # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
   #   #     # bind-addr: '0.0.0.0:0'            # [可选] 本地绑定地址与源端口
-  #   #     # ebpf-iface: eth0                  # [可选，仅 adtp-ftcp-mimic] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
-  #   #     # ebpf-object: built-in             # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
+  #   #     # driver-type: default              # [可选，仅 adtp-ftcp-driver] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
+  #   #     # driver-iface: eth0                # [可选，仅 adtp-ftcp-driver] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
+  #   #     # ebpf-object: built-in             # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
-  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
+  #   #     # enable-tfo: false                   # [可选，仅 adtp-ftcp-*] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
+  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
@@ -771,12 +777,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   # retx-flight-limit-percent: 150 # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
   #   #     #   # retx-early-brake: true        # 提前排队刹车开关（bool）
   #   #     # fec:                              # [可选] FEC 细粒度配置
-  #   #     #   codec: rlc-gf256                # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
-  #   #     #   max-window: 32                  # 最大编码窗口包数（1..=64，默认 32）
+  #   #     #   max-window: 64                  # 最大编码窗口包数（1..=64，默认 64）
   #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
-  #   #     #   fixed-k: 10                     # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
-  #   #     #   fixed-m: 3                      # rs-block + fixed 模式下的校验分片数 M（默认 3）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
   #   #     #   warm-start: true                # 是否启用本端发送历史热启动（默认 true）
@@ -789,6 +792,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [可选] 单节点按字段覆盖全局 perf
   #   #     max-streams: 256                    # 单 ADTP 连接并发流上限（>= 1，默认 256）
   #   #     max-pool-connections: 1             # 客户端底层 ADTP 连接池并发连接数（>= 1，默认 1）
+  #   #     sockets: 1                          # 单连接并行本地套接字数（1..=8，支持所有 adtp-* 载体，默认 1）
+  #   #     hop-interval-sec: 0                 # 端口跳跃间隔秒数（0 关闭，或 5..=3600，默认 0；支持 udp 与 ftcp-*）
+  #   #     # hop-ports: '8443,20000-20100'     # [可选] 目的端口集合（需 hop-interval-sec >= 5 或 sockets > 1）
   #   #     max-datagram-size: 1200             # 单数据报最大有效载荷字节数（默认 1200）
   #   #     keepalive-interval-sec: 15          # 保活间隔秒数（5..=120，默认 15）
   #   #     idle-timeout-sec: 120               # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
@@ -796,7 +802,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     algo-switch-caps: 7                 # 动态算法协商能力位掩码（默认 7）
   #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
   #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
-  #   #     protocol-version: 1                 # 客户端提议的 ADTP 协议版本（默认 1）
+  #   #     protocol-version: 2                 # 客户端提议的 ADTP 协议版本（默认 2）
   #   #     supported-versions: [1]             # 客户端支持的 ADTP 协议版本列表（默认 [1]）
 
   # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站
@@ -806,7 +812,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: 2022-blake3-aes-256-gcm           # 算法：标准 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305；Calibox 专有 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw，字段同 upstream-ss）
+  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 upstream-ss）
 
   # - name: upstream-hy2                        # [可选] Hysteria 2 出站
   #   type: hy2                                 # 出站类型：hy2
@@ -987,7 +993,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名
   #   # transport:                              # [变体] VLESS over ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config，含 startup/startup-overrides/congestion）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
@@ -1095,14 +1101,38 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 #   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
 #   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
 
-groups:                                         # 策略组列表（默认选首项，支持嵌套引用，禁止循环依赖）
+groups:                                         # 策略组列表（支持嵌套引用，禁止循环依赖）
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
-    type: select                                # 策略组类型：select（手动/API 切换选择组，持久态存入 select.db）
+    type: select                                # 策略组类型：select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # 切换节点时的连接处理策略：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
+    # enable-hidden: false                      # [可选] 是否在面板中隐藏（非 dialer 组默认 false，设为 true 时 /proxies 返回 hidden: true）
+    # icon: 'https://example.org/icon.png'      # [可选] 面板显示的图标 URL（仅非 dialer 组支持）
     proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
+  # - name: auto                                # [可选] 自动测速选择组（定期测速并选中延迟最低的可用成员）
+  #   type: url-test
+  #   url: https://www.gstatic.com/generate_204 # 探针 URL（默认 https://www.gstatic.com/generate_204）
+  #   interval: 300                             # 测速间隔（秒或时长字符串如 5m，默认 300）
+  #   timeout: 5000                             # 探针超时毫秒（1..=60000，默认 5000）
+  #   tolerance: 50                             # 容差毫秒（默认 0）
+  #   enable-lazy: true                         # 仅在有流量经过时测速（默认 false）
+  #   expected-status: 204                      # 期望 HTTP 状态码或范围（如 200-299/302）
+  #   max-failed-times: 5                       # 连续拨号失败阈值（默认 5）
+  #   proxies: [DIRECT]
+  # - name: fb                                  # [可选] 故障转移回落组（按顺序选第一个可用成员）
+  #   type: fallback
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
+  # - name: lb                                  # [可选] 负载均衡组
+  #   type: load-balance
+  #   strategy: round-robin                     # round-robin | consistent-hashing | sticky-sessions（默认 round-robin）
+  #   # hash-key: in-user                       # 可选：in-user（仅 consistent-hashing 或 sticky-sessions 可用）
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
   # - name: pool                                # [可选] 前置拨号器组（供出站 dialer-proxy 与 /dialers 接口切换链路）
   #   type: dialer                              # 策略组类型：dialer（名称禁止为 GLOBAL）
-  #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（仅 dialer 组支持，默认 true；false 则公开并参与 select.db 持久化）
+  #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（dialer 组默认 true；false 则公开并参与 select.db 持久化）
   #   switch-behavior: reset-conn               # 切换前置拨号节点时的连接处理策略：reset-conn（默认）| keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # 候选前置出站节点列表
 

@@ -38,12 +38,14 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 内核的 NAPI GRO 可能把多个报文合并，因此 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文．
 
-### 四种传输载体
+### 六种传输载体
 
 | 载体 | 外层协议 | 开销（v4 / v6） | 权限与平台 | 防 RST 机制 |
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
-| `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
+| `adtp-udp-obfs` | UDP（`17`） | `40B / 60B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
+| `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
+| `adtp-ftcp-driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
 | `adtp-ftcp-tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp-raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
 
@@ -51,10 +53,66 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ![ADTP 握手时序与双模式硬隔离](/diagrams/adtp-lifecycle.svg)
 
-1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP 0-RTT `CLIENT_HELLO`．
-2. 0-RTT 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放或时钟超差时，服务端丢弃早期帧．此时若 PSK 合法，则返回含 `retry_token` 的无状态 `RETRY`，要求客户端以 1-RTT 重试．
+1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．启用 [TCP Fast Open](#tcp-fast-open) 时，选项中另有 cookie，`SYN` 可以携带数据．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP `CLIENT_HELLO`．
+2. 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放、时钟超差或查重缓存已满时，服务端返回含 `retry_token` 的无状态 `RETRY`，客户端多用一个 RTT 重试．同一 `CLIENT_HELLO` 因丢包重发时，服务端重发相同的 `SERVER_HELLO`．
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
-4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-mimic` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
+4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-driver` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
+
+### 失效连接的检测
+
+服务端重启后不再认识旧连接，并静默丢弃其数据包，因为任何回复都会让探测者发现这里有服务．因此由客户端主动确认：
+
+1. 数据包得不到任何回应时，客户端在约 1 秒内补发两次 `PING`．RTT 较高时等待更久，最多 5 秒．
+2. 仍无回应时，新的流改用新连接．客户端同时用旧连接 ID 发送一个带 `CHECK_ONLY` 扩展的 `CLIENT_HELLO`．它与普通握手经过相同的认证和防重放检查．服务端认识该 ID 时保持沉默，不认识时才回复，且不建立连接．
+3. 收到回复即关闭旧连接，其中的流立即报错．如果新连接可用而旧连接仍无回应，也会关闭旧连接．
+
+服务端完全不可达时不会关闭连接，因此几秒的中断不影响已打开的流，直到 `idle-timeout-sec` 为止．设备的网络发生变化时，客户端立即检查所有连接．
+
+`adtp-ftcp-tun` 指定了网卡名或地址时只能有一条连接，此时在 10 秒无回应后关闭．
+
+### 首包数据（0-RTT）
+
+需要新建连接时，流不等握手完成就加入该连接，多个流共用同一次握手．部分数据紧跟 `CLIENT_HELLO` 发出，因此首次访问网站与使用已有连接的 RTT 数相同：
+
+| 首次访问，到收到目标的第一个回复 | 无首包数据 | 有首包数据 |
+| --- | :---: | :---: |
+| `adtp-udp`、`adtp-udp-obfs` | 2 RTT | 1 RTT |
+| `adtp-udp-quic`（首包数据默认关闭，且第一条连接不发送） | 2 RTT | 1 RTT |
+| `adtp-ftcp-*`（含 Fake-TCP 握手） | 3 RTT | 2 RTT |
+
+`adtp-ftcp-*` 可以用 [TCP Fast Open](#tcp-fast-open) 再省一个 RTT．
+
+首包数据可能被录下并重放，因此只有以下内容可以提前发出，总共不超过 10 个包：
+
+- 以 TLS `ClientHello` 开头的流．重放者无法继续该 TLS 握手．
+- UDP 数据报．UDP 应用本来就要处理重复的数据报．
+
+其他数据等握手完成后再发送，例如 HTTP 明文请求．等待服务端先说话的协议（SSH、SMTP）不受影响．
+
+服务端按 `client_nonce` 拒绝重放．重启后它不知道之前收到过什么，因此在启动后的 `replay-window-ms` 内不接受首包数据，由客户端在握手后重发，不会丢失或重复．多台服务器共用同一个 PSK 时彼此不知道对方收到的 nonce，录下的首包可以在另一台上重放一次．不能接受时请在服务端关闭 [`allow-zero-rtt`](#fu-wu-duan-pei-zhi)．
+
+客户端在握手完成前就向应用报告连接成功．服务器无法访问时，应用看到的是连接中断；此后的流会等待握手结果，直到恢复．首包数据只用于连接池中的第一条连接．已有其他连接时，需要新连接的流会等待握手，握手失败还能改用已有的连接．
+
+### TCP Fast Open
+
+`adtp-ftcp-*` 需要先完成 Fake-TCP 握手．两端都设置 `enable-tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭，由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关．
+
+| 首次访问，到收到目标的第一个回复 | 默认 | `enable-tfo` |
+| --- | :---: | :---: |
+| UDP 数据报，或 1100 字节以内的 TLS `ClientHello` | 2 RTT | 1 RTT |
+| 更大的 TLS `ClientHello` | 2 RTT | 2 RTT |
+| 其他数据，例如 HTTP 明文请求和 SSH | 3 RTT | 2 RTT |
+
+现在的浏览器默认使用后量子密钥交换，`ClientHello` 约为 1.5–1.8 KB，放不进一个 `SYN`，因此打开网站的 RTT 数不变．服务端能提前半个多 RTT 得知目标地址并开始连接．
+
+工作方式与 RFC 7413 相同：
+
+- 第一次连接时，客户端在 `SYN` 中索取 cookie，此次不携带数据．cookie 与客户端的 IP 绑定，由服务端用随机密钥计算，因此伪造源地址的人无法让服务端向他人发送数据．
+- cookie 保存在内存中．服务端重启或客户端更换 IP 后，旧 cookie 失效，数据在 `SYN+ACK` 之后重发，同时取得新的 cookie．
+- `SYN` 没有回应时，客户端在 250 毫秒内改发不带选项的 `SYN`．如果只有后者得到回应，说明路径可能丢弃这种报文，客户端在 1 分钟内不再尝试．连续失败时该时间逐次加倍，最长约 1 小时．设备的网络发生变化后重新尝试．
+- `SYN` 最多等待 10 毫秒，以便带上应用的首包数据．
+
+带数据的 `SYN` 在互联网上较少见，部分防火墙会丢弃或记录它．
 
 ## 核心机制
 
@@ -66,11 +124,88 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 
 ### GF(2⁸) 编码与 SIMD
 
-默认使用 `rlc-gf256` 弹性滑窗随机线性码，另支持 `rs-block` 与 `xor-tail`．热点算子 `mul_add_slice` 在启动时检测 CPU，支持 AVX2/SSE2/NEON 时通过函数指针选用对应的 SIMD 实现．
+每个受保护的包在各自方向上有独立的序号，从 0 开始连续递增，放在加密部分内．修复包是一段连续序号的随机线性组合，并完整写明起始序号和长度，因此乱序、重复或修复包丢失都不会让窗口错位．发送修复包不清空窗口，相邻的修复包互相重叠，一个包补不齐的丢失可以由后面的包补上．窗口长度约为半个往返时间内发送的包数，在 8 到 64 之间．流量暂停时，短定时器会为末尾的包补发修复包，长期占比仍不超过设定的冗余率．
 
-### `adtp-ftcp-mimic` 原地改写
+热点算子 `mul_add_slice` 在启动时检测 CPU，支持 AVX2/SSE2/NEON 时通过函数指针选用对应的 SIMD 实现．
 
-用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
+### `adtp-udp-obfs` 报文加扰
+
+普通的 `adtp-udp` 报文带有明文的 ADTP 头，容易识别．`adtp-udp-obfs` 用 `obfs-password` 加扰整个报文，里面的 ADTP 和上层协议不变．
+
+| 字段 | 长度 | 说明 |
+| --- | :---: | --- |
+| `salt` | `8B` | 每个报文随机生成 |
+| `check` | `4B` | 加密前为全零，用来判断对方是否知道口令 |
+| ADTP 报文 | 不变 | 与 `check` 一起用 AES-128-CTR 加密．密钥由口令派生，初始计数器块为 `salt` 加 8 个零字节 |
+
+每个报文多 12B，可用的 MTU 相应减小．
+
+- 报文中没有固定的字节，不知道口令就看不到 ADTP 头．
+- 用随机数据或错误的口令探测端口时，报文被直接丢弃，服务端不回应．
+- 如果有人录下真实的握手报文再重放，服务端仍可能回应．
+- 报文大小、收发时间、端口和流量都不会隐藏．完全随机的 UDP 流本身也不常见，有的网络会因此限速或拦截．
+- 加扰不能发现篡改，口令也由所有用户共用．需要加密时应设置 `cipher`，或使用自带加密的上层协议．
+
+该格式与 Hysteria 2 的 Salamander 不兼容．Salamander 在一个报文内重复使用 32B 的密钥，内容相同的段落仍会显出规律．
+
+### `adtp-udp-quic` 的伪装
+
+该载体把 ADTP 报文放进 UDP，外形是 Chrome 访问网站的 QUIC v1 连接．内层的 ADTP 和代理协议不变．开场有两种形式：
+
+- **完整握手**（默认）：每条连接都像第一次访问该网站．
+- **恢复会话**：设置 [`enable-zero-rtt`](#ke-hu-duan-pei-zhi) 为 `true` 后使用．到同一服务器的第一条连接仍是完整握手，此后 12 小时内的连接像浏览器一样恢复会话，并发送 0-RTT 数据．
+
+| 顺序 | 方向 | 完整握手 | 恢复会话 |
+| :---: | --- | --- | --- |
+| 1 | 客户端 → 服务端 | Initial：ClientHello，其中藏有 ADTP `CLIENT_HELLO` | Initial：ClientHello；0-RTT：ADTP `CLIENT_HELLO` 和首包数据 |
+| 2 | 服务端 → 客户端 | Initial：ServerHello；Handshake：证书大小的数据；1-RTT：ADTP `SERVER_HELLO` | Initial：ServerHello；Handshake；1-RTT：ADTP `SERVER_HELLO` |
+| 3 | 客户端 → 服务端 | Initial：ACK；Handshake | 同左 |
+| 之后 | 双向 | 1-RTT：ADTP 报文 | 同左 |
+
+| 开销 | 完整握手 | 恢复会话 |
+| --- | :---: | :---: |
+| 建立 ADTP 连接 | 1 RTT | 1 RTT |
+| 首次访问，到收到目标的第一个回复 | 2 RTT | 1 RTT（[首包数据](#shou-bao-shu-ju-0-rtt)） |
+| 每条路径的开场 | 约 8.5 KB | 约 5.6 KB |
+
+往返次数与 `adtp-udp` 相同．完整握手的 ClientHello 占两个数据报，两个都到达后服务端才能回应；丢失任何一个都会等到约 200 毫秒后的重发．
+
+- Initial 按 RFC 9001 加密，任何人都能解开并检查．ClientHello 的内容、传输参数、1250 字节的数据报以及 CRYPTO 帧的切分和乱序都与 Chrome 相同，与 Hysteria 2 客户端使用同一份代码．
+- 完整握手把 `CLIENT_HELLO` 加密后藏进 `X25519MLKEM768` 密钥．该密钥本来就是随机数，藏入数据后长度和分布都不变．
+- Handshake 是随机字节，真实的 Handshake 在观察者看来也是如此．
+- 数据报文前只加短头：上行 9 字节，下行 1 字节．ADTP 的明文头用 AES 掩码遮住，做法与 QUIC 的头保护相同．载荷由 ADTP 加密，不再重复加密，因此 `cipher` 不能为 `none`．
+- `sockets`、端口跳跃和地址变化都可以使用．每个新套接字各自完成一次开场，地址变化后凭连接 ID 继续．
+
+#### 主动探测
+
+客户端第一个数据报中的连接 ID 由 PSK 生成，在他人看来是随机数．服务端凭它立即分辨自己的客户端，其他流量都算陌生人，包括 PSK 错误的客户端和重放的开场．
+
+- 设置 [`target`](#fu-wu-duan-pei-zhi) 后，陌生人的数据报原样转给该网站，网站的回应也原样转回．探测者完成的是与真实网站的握手，看到的是它的证书．
+- 没有设置 `target` 时，陌生人得不到任何回应．
+
+设置 `target` 后，服务端还会以客户端的 `sni` 向该网站发起握手，每小时一次，记下 ServerHello 的形式以及各数据报的数量和大小，并在自己的完整握手中照做．没有 `target` 时使用一个固定的常见形状．
+
+转发有以下限制：最多同时 512 个陌生地址，每秒最多新增 256 个；闲置 60 秒后结束，地址未经验证时为 10 秒；地址未经验证时，回复不超过所收字节的 3 倍．`target` 不能指向监听端口自身．通向网站的套接字使用入站的 `routing-mark` 和 `interface-name`．网站在本机时不使用 `interface-name`，因为该接口不通向本机．自己的客户端从不经过该网站．
+
+防重放有以下要求：
+
+- 客户端与服务端的时钟相差不能超过 5 分钟，否则客户端会被当成陌生人．服务端日志会提示．
+- 服务端重启后，拒绝重启之前生成的开场．客户端时钟偏慢时，要多等相应的时间才能连上．客户端时钟偏快时，它在重启前相应时间内生成的开场仍会通过．例如偏快 20 秒，重启前 20 秒内录下的开场可以再重放一次．重放者会收到外形正常的应答，但得不到证书，连接也无法使用．请让客户端时钟保持准确．
+- 多台服务器共用同一个 PSK 时，一台上录下的开场可以在另一台上重放一次．请为每台服务器使用不同的 PSK．
+
+#### 仍有的差别
+
+- 如果 `sni` 指向的网站不在服务器的 IP 上，观察者查询 DNS 就能发现．`target` 应与 `sni` 是同一个网站．
+- 服务端的连接 ID 总是 8 字节．`target` 的长度可能不同，例如 20 字节．
+- 重放客户端握手之后的数据报时，服务端不回应．真实网站可能回应无状态重置．
+- 能拦下开场、不让它到达服务端的人可以从自己的地址首次使用它．对方会收到外形正常的应答，但不能得到证书，连接也不会建立．
+- 所测网站的证书每小时只测一次，因此一小时内的握手大小不变．真实网站的 ECDSA 签名长度会有 1 到 2 字节的变化．证书链使应答超过约 7 KB 时，超出的部分不会发送．
+- 重传时机、确认方式、握手之后的包长和流量特征与浏览器不同．浏览器每条连接使用不同的端口，而客户端在 2 秒没有回应后会在同一端口上开始新的连接．
+- 限速或封锁 QUIC 的网络会同样对待该载体．
+
+### `adtp-ftcp-driver` 原地改写
+
+用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MM"` + TCP 头长度 + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．网卡必须有以太网头，在 TUN、WireGuard 和 PPP 网卡上无法启动，请改用 `adtp-ftcp-raw`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
 服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
 
@@ -92,7 +227,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 设置 `interface-name` 时，收发都绑定到该网卡．
 
-三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-mimic` 的互通尚未测试．
+三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun`、`adtp-ftcp-driver` 之间的互通都经过双向测试．
 
 ### 启动档位、热启动与单端覆盖
 
@@ -102,14 +237,32 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 - `congestion.warm-start: true` 根据本端的发送历史热启动，`congestion.rx-warm-start: true` 根据反向的接收历史给出保守提示．两者默认开启．
 - `congestion.ml-startup` 默认为 `false`，仅适用于 `auto`/`bbr3`．
 - `startup-overrides` 可单独覆盖 22 项参数，包括通用 5 项、FEC 专用 8 项和纯重传专用 9 项．省略的项沿用所选的 `startup` 档位．使用时要求算法为 `auto`/`bbr3` 且 `ml-startup: false`，不能与 `ml-startup` 同时启用．
+- `max-rate-bps` 给发送速率设上限，两种模式都适用，由同一节点的所有连接共用．默认不限制．
+
+起速阶段出现丢包时，发送端看两件事：有没有排队，以及送达速率是否还跟着发送速率增长．两者都正常时按线路自身的随机丢包处理，继续加速并补发．出现排队或送达速率不再增长时才减速．
+
+起速之后，`bbr3` 会定期略微降速．降速期间仍然存在的丢包属于线路本身，发送端按这一比例补足速率，不会因此逐轮降速．
 
 完整参数与校验约束见[配置](#pei-zhi)．
 
 `fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](#fu-wu-duan-pei-zhi)．
 
-默认的自动 FEC 在确认丢包前不发修复包．当 `dial: 0` 且使用 `analytic` 时，如果稀疏流量已出现丢包，发送端会尝试将冗余率提高到 22%，增量受可用带宽限制．如果已有冗余更高则保留原值．出现排队或限速迹象时不再追加．
+默认的自动 FEC 在确认丢包前不发修复包．当 `dial: 0` 且使用 `analytic` 时，如果稀疏流量已出现丢包，发送端会尝试将冗余率提高到 22%，增量受可用带宽限制．如果已有冗余更高则保留原值．出现排队或限速迹象时不再追加．当突发丢包或尾部丢包超出前向修复覆盖能力时，接收端还会通过 `FecFeedback`（`0x0E`）报告窗口缺口，由发送端按历史符号补发差额修复包．
 
 基础 RTT 超过 360 ms 时，非 `legacy` 的 FEC 控制器会延长默认起速观察期并收紧稳态排队阈值．显式设置的 `fec-max-rounds` 仍然优先．
+
+### 多套接字与端口跳跃（可选）
+
+客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic` 与全部 `adtp-ftcp-*`（`driver` / `tun` / `raw`）载体：
+
+- **默认零开销**：当 `sockets: 1` 且 `hop-interval-sec: 0` 时不发送额外能力字节，也不启动后台任务，保持单路径与现有 NAT 迁移行为．
+- **先建后切（Fake-TCP 零丢包）**：新增或轮换路径在后台绑定独立本地套接字，完成 Fake-TCP 三次握手与加密 `PathChallenge`/`PathResponse` 双向验证（服务端校验前执行 3× 防放大限额）后才开始传数据．被替换的旧五元组再接收 6 秒，在途报文不丢．
+- **每条路径独立**：各路径有自己的包号、ACK、RTT、丢包检测、拥塞控制、pacer、FEC 与 MTU，流由所有路径共用．各五元组走不同路由时，吞吐接近各路由之和．路径号放在包号的高 3 位，不增加字节．
+- **快路径优先**：较慢的路径只在积压数据多到快路径来不及发送时才参与，交互流量留在最快的路径上．
+- **共享瓶颈时只用一条**：几条路径经过同一个瓶颈队列时，只留一条传数据，其余待命并定期复测，占用的带宽与单条连接相近．识别需要持续传输几秒，在此之前会多占一些．
+- **断路切换**：一条路径超过一个 PTO 没有回应时停发数据并发一个 PING，仍无回应就把未确认的数据改走其他路径，客户端随后为它换一个新的五元组．
+
+所有五元组都走同一条路由时，多套接字不会更快．各路由分开限速，或按五元组限速时，才值得打开．如果共享瓶颈的缓冲很小，FEC 模式下开四个套接字可能比单条连接多占带宽，重发更多，少数情况下会停顿几秒，建议先用两个．
 
 ## 配置
 
@@ -117,53 +270,186 @@ ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` �
 
 ### 服务端配置
 
-```yaml
-inbounds:
-  - name: vless-adtp
-    type: vless                                 # 或 ss、ss2022
-    listen: '0.0.0.0:8443'
-    users:
-      - uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-server -->
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-      config:
-        cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-server -->
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
 ```
 
 **`transport.type`**: `string`
 
-ADTP 的承载方式．
+<!-- quote: adtp/types -->
 
-- `adtp-udp`：标准 UDP，不需要特权．
-- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
-- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
-- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-server -->
 
-<!-- quote: adtp-server -->
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-target -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-udp-fallback -->
+
+<!-- quote: adtp/fields-tun -->
 
 ### 客户端配置
 
-```yaml
-outbounds:
-  - name: vless-adtp
-    type: vless                                 # 或 ss、ss2022
-    server: relay.example.org
-    port: 8443
-    uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-client -->
     transport:
-      type: adtp-udp                            # 与服务端相同
-      config:
-        cipher: none                            # 与服务端相同．默认：none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-client -->
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
 ```
 
 ADTP 出站不支持 `dialer-proxy` 和 `allowed-dialer-group`．
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-client -->
+<!-- quote: adtp/fields-client -->
+
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-sni -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-tun -->
+
+<!-- quote: adtp/unprivileged -->

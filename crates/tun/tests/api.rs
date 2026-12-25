@@ -187,7 +187,14 @@ fn supported_stacks_and_validation() {
         serde_json::to_value(&none_cfg).unwrap()["forward-icmp"],
         json!("blackhole")
     );
-    for invalid in ["", "..", ".", "bad iface", "dev/0", "interface-name-way-too-long"] {
+    for invalid in [
+        "",
+        "..",
+        ".",
+        "bad iface",
+        "dev/0",
+        "interface-name-way-too-long",
+    ] {
         assert!(
             serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
             "expected invalid forward-icmp {invalid:?} to fail"

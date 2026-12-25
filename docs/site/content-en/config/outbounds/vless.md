@@ -8,75 +8,221 @@ tag: outbounds
 
 # VLESS outbound
 
-```yaml
-outbounds:
-  - name: upstream-vless                        # Unique name. Required
-    type: vless                                 # Required
-    server: vless.example.org                   # Domain or IP. Required
-    port: 443                                   # 1-65535. Required
-    uuid: '<UUID>'                              # Required without user
-    # user: alice                               # Instead of uuid, refers to the top-level users
-    # encryption: none                          # none | mlkem768x25519plus string. Default: none
-    # enable-udp: true                          # Default: true
-    # xudp-reuse-mode: source                   # source | multi-session. Default: source
-    # xudp-max-sessions: 16                     # Only with multi-session, 1-65535. Default: 16
-    <!-- quote: yaml-dial -->
-
-    transport:                                  # Only one transport is possible. Default: type tcp
-      type: dirtls-reality-vision               # Or reality-vision, without splice-secret
+```yaml typical dirtls-reality-vision
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: dirtls-reality-vision
       config:
-        server-name: cover.example.org          # One of the server-names of the server. Required
-        public-key: '<X25519 public key>'       # Of the server. Required
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        splice-secret: '<splice secret>'
+        short-id: '<short id>'
+```
+
+```yaml full dirtls-reality-vision
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: dirtls-reality-vision
+      config:
         splice-secret: '<splice secret>'        # Same as on the server
-        short-id: '<short id>'                  # One of the short-ids of the server. Default: empty
-        # flow: xtls-rprx-vision-udp443         # Or xtls-rprx-vision, blocks UDP 443. Default: xtls-rprx-vision-udp443
-        # enable-x25519mlkem768: true           # Post-quantum key exchange. Default: true
-        # mldsa65-verify: '<ML-DSA-65 key>'     # Check the post-quantum signature. Default: none
-        # client-fingerprint: chrome            # The only value. Default: chrome
-        # client-ver: '26.3.27'                 # Checked by ver-limit of the server. Default: 26.3.27
-        <!-- quote: yaml-vision-seed -->
-        # enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
-        # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
-        #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
-        <!-- quote: yaml-tcp-congestion -->
+        <!-- quote: yaml-reality-client -->
+```
 
-    # transport:                                      # TLS
-    #   type: tls
-    #   config:
-    #     <!-- quote: yaml-tls-client -->
-    #     # alpn: [h2, http/1.1]                      # Default: none
-    #     # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+```yaml typical reality-vision
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality-vision
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+```
 
-    # transport:                                        # WebSocket
-    #   type: wss                                       # Or ws, without the tls block
-    #   config:
-    #     <!-- quote: yaml-ws -->
-    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
-    #     tls:                                          # Default: {}
-    #       <!-- quote: yaml-tls-client -->
-    #       # alpn: [http/1.1]                          # Default: none
+```yaml full reality-vision
+<!-- quote: yaml-vless-outbound -->
 
-    # transport:                                        # XHTTP
-    #   type: xhttp
-    #   config:
-    #     <!-- quote: yaml-xhttp-common -->
-    #     <!-- quote: yaml-xhttp-client -->
-    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
-    #     tls:                                          # Default: none, plain HTTP
-    #       <!-- quote: yaml-tls-client -->
-    #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
+    transport:
+      type: reality-vision
+      config:
+        <!-- quote: yaml-reality-client -->
+```
 
-    # transport:                                # ADTP, for lossy links. Not with dialer-proxy
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-client -->
+```yaml typical tls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: tls
+      config:
+        server-name: vless.example.org
+```
 
-    # transport:                                # Raw TCP. The default
-    #   type: tcp
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml full tls
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: tls
+      config:
+        <!-- quote: yaml-tls-client -->
+        # alpn: [h2, http/1.1]                      # Default: none
+        # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical ws
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: ws
+      config:
+        path: /ws
+```
+
+```yaml full ws
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: ws
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical wss
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: wss
+      config:
+        path: /ws
+        tls:
+          server-name: vless.example.org
+```
+
+```yaml full wss
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: wss
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        tls:                                          # Default: {}
+          <!-- quote: yaml-tls-client -->
+          # alpn: [http/1.1]                          # Default: none
+```
+
+```yaml typical xhttp
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: xhttp
+      config:
+        path: /xhttp
+        tls:
+          server-name: vless.example.org
+```
+
+```yaml full xhttp
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: xhttp
+      config:
+        <!-- quote: yaml-xhttp-common -->
+        <!-- quote: yaml-xhttp-client -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        tls:                                          # Default: none, plain HTTP
+          <!-- quote: yaml-tls-client -->
+          alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
+```
+
+```yaml typical tcp
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:      # The default, so transport can be left out
+      type: tcp
+```
+
+```yaml full tcp
+<!-- quote: yaml-vless-outbound -->
+
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
 ```
 
 Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -173,7 +319,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`wss`](#type-wss) | WebSocket over TLS |
 | [`xhttp`](#type-xhttp) | Carried in ordinary HTTP requests, like XHTTP in Xray |
 | `tcp` | Raw TCP. The default when `transport` is omitted |
-| [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+<!-- quote: adtp/table -->
 
 This field goes into the `config` of every type except `adtp-*`:
 
@@ -183,14 +329,22 @@ Whether to enable TCP Fast Open. Only supported on Linux and Android. Default va
 
 ### `type: dirtls-reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: dirtls-reality-vision
   config:
     server-name: cover.example.org
     public-key: '<X25519 public key>'
-    splice-secret: '<shared splice secret>'
+    splice-secret: '<splice secret>'
     short-id: '<short id>'
+```
+
+```yaml full
+transport:
+  type: dirtls-reality-vision
+  config:
+    splice-secret: '<splice secret>'        # Same as on the server
+    <!-- quote: yaml-reality-client -->
 ```
 
 **`server-name`**: `string`
@@ -242,13 +396,20 @@ TCP congestion control for each connection of this outbound. Optional. If not sp
 
 ### `type: reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: reality-vision
   config:
     server-name: cover.example.org
     public-key: '<X25519 public key>'
     short-id: '<short id>'
+```
+
+```yaml full
+transport:
+  type: reality-vision
+  config:
+    <!-- quote: yaml-reality-client -->
 ```
 
 `config` takes the same fields as [`dirtls-reality-vision`](#type-dirtls-reality-vision), with two differences:
@@ -258,11 +419,20 @@ transport:
 
 ### `type: tls`
 
-```yaml
+```yaml typical
 transport:
   type: tls
   config:
     server-name: vless.example.org
+```
+
+```yaml full
+transport:
+  type: tls
+  config:
+    <!-- quote: yaml-tls-client -->
+    # alpn: [h2, http/1.1]                      # Default: none
+    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`server-name`**: `string`
@@ -291,11 +461,19 @@ The ECHConfigList in Base64. Optional.
 
 ### `type: ws`
 
-```yaml
+```yaml typical
 transport:
   type: ws
   config:
     path: /ws
+```
+
+```yaml full
+transport:
+  type: ws
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -316,13 +494,24 @@ The HTTP header that carries early data. Default value is `Sec-WebSocket-Protoco
 
 ### `type: wss`
 
-```yaml
+```yaml typical
 transport:
   type: wss
   config:
     path: /ws
     tls:
       server-name: vless.example.org
+```
+
+```yaml full
+transport:
+  type: wss
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    tls:                                          # Default: {}
+      <!-- quote: yaml-tls-client -->
+      # alpn: [http/1.1]                          # Default: none
 ```
 
 Takes every field of [`ws`](#type-ws), plus:
@@ -333,14 +522,25 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 
 ### `type: xhttp`
 
-```yaml
+```yaml typical
 transport:
   type: xhttp
   config:
     path: /xhttp
-    mode: auto
     tls:
       server-name: vless.example.org
+```
+
+```yaml full
+transport:
+  type: xhttp
+  config:
+    <!-- quote: yaml-xhttp-common -->
+    <!-- quote: yaml-xhttp-client -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    tls:                                          # Default: none, plain HTTP
+      <!-- quote: yaml-tls-client -->
+      alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
 ```
 
 **`path`**: `string`
@@ -363,26 +563,7 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 
 <!-- quote: xhttp-client -->
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`: plain UDP. No privileges are required.
-- `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
-- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
-- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
-
-All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They support neither `dialer-proxy` nor `allowed-dialer-group`.
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-client -->
+<!-- quote: adtp/sections-client -->
 
 <!-- quote: vision-seed -->
 

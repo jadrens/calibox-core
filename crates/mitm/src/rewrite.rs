@@ -22,8 +22,8 @@ fn compile_regex(pattern: &str) -> Result<Regex> {
 }
 
 fn read_module_file(path: &Path) -> Result<String> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open module file {}", path.display()))?;
+    let file = File::open(path)
+        .with_context(|| format!("failed to open module file {}", path.display()))?;
     let bytes = read_bounded(file, MAX_MODULE_FILE_BYTES).with_context(|| {
         format!(
             "module file {} exceeds maximum size ({MAX_MODULE_FILE_BYTES} bytes)",
@@ -645,11 +645,7 @@ impl RewriteEngine {
                         // Strip any CR/LF/NUL/control chars (including C1 controls) that could
                         // have come from capture groups.
                         expanded.retain(|c| c >= ' ' && c != '\x7f' && !c.is_control());
-                        (
-                            *status,
-                            vec![("Location".into(), expanded)],
-                            Vec::new(),
-                        )
+                        (*status, vec![("Location".into(), expanded)], Vec::new())
                     }
                 };
                 headers.push(("Content-Length".into(), body.len().to_string()));
@@ -690,7 +686,14 @@ impl RewriteEngine {
         max_body_size: usize,
         matched: &mut Vec<String>,
     ) -> (Vec<u8>, bool) {
-        apply_body(&self.req_body_rules, url, headers, body, max_body_size, matched)
+        apply_body(
+            &self.req_body_rules,
+            url,
+            headers,
+            body,
+            max_body_size,
+            matched,
+        )
     }
 
     pub fn apply_response_body(
@@ -1106,14 +1109,14 @@ http-response ^https?://api\.example\.com/ "vip":false "vip":true
         assert_eq!(m.body, b"{}");
 
         // reject-img
-        let m = engine.apply_url("https://img.example.com/pixel.gif").unwrap();
+        let m = engine
+            .apply_url("https://img.example.com/pixel.gif")
+            .unwrap();
         assert_eq!(m.status, 200);
         assert_eq!(m.body, TRANSPARENT_GIF_1X1);
 
         // 302 redirect with capture group
-        let m = engine
-            .apply_url("https://old.example.com/item/42")
-            .unwrap();
+        let m = engine.apply_url("https://old.example.com/item/42").unwrap();
         assert_eq!(m.status, 302);
         assert_eq!(
             header_value(&m.headers, "location"),
@@ -1450,11 +1453,11 @@ http-response ^https?://api\.example\.com/ "vip":false "vip":true
         let tiny = engine.apply_url("https://tiny.example.com/p.gif").unwrap();
         assert_eq!(tiny.status, 200);
         assert_eq!(tiny.body, TRANSPARENT_GIF_1X1);
-        assert_eq!(header_value(&tiny.headers, "content-type"), Some("image/gif"));
         assert_eq!(
-            header_value(&tiny.headers, "content-length"),
-            Some("43")
+            header_value(&tiny.headers, "content-type"),
+            Some("image/gif")
         );
+        assert_eq!(header_value(&tiny.headers, "content-length"), Some("43"));
 
         // 2-token reject with inline comment
         let short = engine.apply_url("https://short.example.com/ad").unwrap();

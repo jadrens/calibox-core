@@ -193,9 +193,8 @@ pub(super) async fn run(
     let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(dispatcher.icmp_concurrency());
     // Mixed returns a packet for the TUN. System sends through the UDP socket
     // unless EIM rewrote the reply source to a third-party peer.
-    let mut udp = calibox_transport::udp::Sessions::<UdpKey>::new(udp_session_limit(
-        config.max_udp_sessions,
-    ));
+    let mut udp =
+        calibox_transport::udp::Sessions::<UdpKey>::new(udp_session_limit(config.max_udp_sessions));
     if config.endpoint_independent_nat {
         udp.set_reply_peer(|key, peer| {
             key.endpoints.target = peer;
@@ -326,7 +325,10 @@ pub(super) async fn run(
                         let mut packet = Vec::with_capacity(bytes.len());
                         match packet_builder(pair.source, pair.target) {
                             Ok(builder) => {
-                                if let Err(error) = builder.tcp_header(header).write(&mut packet, segment.payload()) {
+                                if let Err(error) = builder
+                                    .tcp_header(header)
+                                    .write(&mut packet, segment.payload())
+                                {
                                     debug!(%error, "TUN TCP packet build failed");
                                     continue;
                                 }

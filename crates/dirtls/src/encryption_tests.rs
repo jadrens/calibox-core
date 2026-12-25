@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use base64::Engine as _;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use rand::{RngCore, rngs::OsRng};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -330,14 +330,10 @@ async fn end_to_end_vless_reality_with_pq_encryption() -> Result<()> {
     // Run 2 sequential flows: first uses 1-RTT, second uses 0-RTT!
     for i in 0..2 {
         let mut stream = outbound
-            .connect(Flow {
-                user: None,
-                source: "127.0.0.1:40000".parse()?,
-                inbound: "test".into(),
-                host: "example.com".into(),
-                port: 80,
-                ingress: Default::default(),
-            })
+            .connect(Flow::new(
+                Target::new("example.com", 80),
+                Origin::new("test", "127.0.0.1:40000".parse()?),
+            ))
             .await?;
         let msg = format!("hello-vless-pq-encryption-flow-{i}");
         stream.write_all(msg.as_bytes()).await?;

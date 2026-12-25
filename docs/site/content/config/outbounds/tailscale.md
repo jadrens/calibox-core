@@ -8,7 +8,19 @@ tag: outbounds
 
 # Tailscale 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: tailnet
+    type: tailscale
+    auth-key: '<auth key>'
+
+route:
+  - DOMAIN-SUFFIX,ts.net,tailnet        # MagicDNS 名称
+  - DST-IP-CIDR,100.64.0.0/10,tailnet   # 设备的 IPv4 地址
+  - MATCH,DIRECT
+```
+
+```yaml full
 outbounds:
   - name: tailnet                                      # 名称，不能重复．必填
     type: tailscale                                    # 必填

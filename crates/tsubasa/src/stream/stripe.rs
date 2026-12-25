@@ -301,7 +301,11 @@ impl Stripe {
             let mut src = Vec::with_capacity(2 * self.members.len());
             for m in &self.members {
                 let raw = m.b.as_deref().unwrap_or(&[]);
-                let b = if m.own <= raw.len() { &raw[m.own..] } else { &[] };
+                let b = if m.own <= raw.len() {
+                    &raw[m.own..]
+                } else {
+                    &[]
+                };
                 let h = b.len().div_ceil(2);
                 src.push(b[..h].to_vec());
                 src.push(b[h..].to_vec());

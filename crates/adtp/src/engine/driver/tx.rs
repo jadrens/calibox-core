@@ -5,27 +5,27 @@ use crate::clock::Instant;
 
 use crate::arq::SentPacket;
 use crate::config::FecPolicy;
-use crate::wire::{
-    FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into,
-};
+use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
 use super::super::types::split_stream_frame;
-use super::ConnDriver;
+use super::paths::{Link, schedule};
+use super::{ConnDriver, send_carrier_packet};
 
 impl ConnDriver {
     /// Transmit any queued control frames (e.g. `Frame::Close`) immediately without
     /// touching stream data or EDT pacer state, ensuring graceful peer shutdown on close.
     pub(super) async fn flush_ctrl_only(&mut self) {
-        if self.ctrl_queue.is_empty() {
+        if self.path.ctrl_queue.is_empty() {
             return;
         }
+        let link = self.path.link.clone();
         let budget = self.max_frame_budget();
-        while !self.ctrl_queue.is_empty() {
+        while !self.path.ctrl_queue.is_empty() {
             self.tx_plain_buf.clear();
             let mut ack_eliciting = false;
             let mut frames: Vec<Frame> = Vec::new();
-            while let Some(f) = self.ctrl_queue.front() {
+            while let Some(f) = self.path.ctrl_queue.front() {
                 self.tx_tmp_buf.clear();
                 f.encode(&mut self.tx_tmp_buf);
                 if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget
@@ -33,7 +33,7 @@ impl ConnDriver {
                 {
                     break;
                 }
-                let f = self.ctrl_queue.pop_front().unwrap();
+                let f = self.path.ctrl_queue.pop_front().unwrap();
                 ack_eliciting |= f.is_ack_eliciting();
                 self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
                 frames.push(f);
@@ -41,22 +41,27 @@ impl ConnDriver {
             if self.tx_plain_buf.is_empty() {
                 break;
             }
-            let pn = self.arq.alloc_pn();
-            let mut flags = if self.spin_bit { FLAG_SPIN } else { 0 };
+            let pn = self.path.arq.alloc_pn();
+            let mut flags = if self.path.spin_bit { FLAG_SPIN } else { 0 };
             if ack_eliciting {
                 flags |= FLAG_ACK_ELICITING;
             }
             let sent = match seal_short_packet_into(
                 &self.tx_keys,
                 self.cid,
-                pn,
+                self.path.full_pn(pn),
                 flags,
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
             ) {
-                Ok(_) => self
-                    .carrier
-                    .send_inner(self.peer_addr, &self.tx_wire_buf)
+                Ok(_)
+                    if !self
+                        .path
+                        .may_send_to(&link, self.tx_wire_buf.len(), self.is_client) =>
+                {
+                    Err("address not validated yet".to_string())
+                }
+                Ok(_) => send_carrier_packet(&link.carrier, link.peer, &self.tx_wire_buf)
                     .await
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -65,7 +70,7 @@ impl ConnDriver {
                 tracing::debug!(cid = self.cid, error = %e, "adtp control flush failed");
                 // Keep the frames queued instead of silently dropping them.
                 for f in frames.into_iter().rev() {
-                    self.ctrl_queue.push_front(f);
+                    self.path.ctrl_queue.push_front(f);
                 }
                 break;
             }
@@ -75,48 +80,70 @@ impl ConnDriver {
 
     pub(super) fn record_sent(
         &mut self,
-        mut packet: SentPacket,
+        packet: SentPacket,
         has_data_frame: bool,
         has_new_data: bool,
         pacing_bps: u64,
     ) {
+        self.record_sent_at(
+            packet,
+            has_data_frame,
+            has_new_data,
+            pacing_bps,
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn record_sent_at(
+        &mut self,
+        mut packet: SentPacket,
+        has_data_frame: bool,
+        has_new_data: bool,
+        pacing_bps: u64,
+        sent_at: Instant,
+    ) {
         let wire_len = packet.bytes;
         let ack_eliciting = packet.ack_eliciting;
-        let sent_at = Instant::now();
-        self.last_send = sent_at;
+        self.path.last_send = sent_at;
+        if ack_eliciting && let Some(live) = &mut self.liveness {
+            live.sent(sent_at);
+        }
 
         // Charge data/retransmit L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
         // to the non-blocking EDT pacer so pacing matches actual wire-rate policers.
         if has_data_frame && pacing_bps < 500_000_000 {
-            self.pacer.charge(wire_len as u64 + 42, pacing_bps, sent_at);
+            self.path
+                .pacer
+                .charge(wire_len as u64 + 42, pacing_bps, sent_at);
         }
 
-        match &mut self.ctrl {
+        match &mut self.path.ctrl {
             ModeController::Retransmit { cc, .. } => {
                 // Resent window updates do not start the data. They come while still receiving,
                 // before the rate is known.
-                let started = self.rx_sampler.as_ref().is_none_or(|rx| rx.tx_started);
+                let started = self.path.rx_sampler.as_ref().is_none_or(|rx| rx.tx_started);
                 if has_new_data || (has_data_frame && started) {
-                    if let Some(rx) = &mut self.rx_sampler
+                    self.path.data_from.get_or_insert(packet.pn);
+                    if let Some(rx) = &mut self.path.rx_sampler
                         && !rx.tx_started
                     {
                         rx.tx_started = true;
-                        if self.retx_peak.is_none()
-                            && self.retx_peak_weak.is_none()
-                            && let Some(hint) = rx.hint(&self.arq.rtt)
-                            && let Some(generation) = self.retx_generation
+                        if self.path.retx_peak.is_none()
+                            && self.path.retx_peak_weak.is_none()
+                            && let Some(hint) = rx.hint(&self.path.arq.rtt)
+                            && let Some(generation) = self.path.retx_generation
                             && generation == calibox_transport::net::network_generation()
-                            && let Some(cache) = &self.path_cache
+                            && let Some(cache) = &self.path.path_cache
                         {
                             let ip = self.peer_addr.ip();
                             cache.put_retx(ip, generation, hint, None);
                             if let Some(path) = cache.borrow_retx(ip, generation)
                                 && cc.resume(*path)
                             {
-                                self.retx_peak_weak = Some(Arc::downgrade(&path));
-                                self.retx_resumed_rate = path.rate;
-                                self.retx_resumed_reverse = path.reverse;
-                                self.retx_peak = Some(path);
+                                self.path.retx_peak_weak = Some(Arc::downgrade(&path));
+                                self.path.retx_resumed_rate = path.rate;
+                                self.path.retx_resumed_reverse = path.reverse;
+                                self.path.retx_peak = Some(path);
                             }
                         }
                     }
@@ -142,19 +169,18 @@ impl ConnDriver {
                 if has_new_data {
                     *tx_src_pkts = tx_src_pkts.saturating_add(1);
                     *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);
-                    *selective_fec_budget_bytes = (*selective_fec_budget_bytes
-                        + (wire_len as i64 * 3) / 100)
-                        .min(6_000);
+                    *selective_fec_budget_bytes =
+                        (*selective_fec_budget_bytes + (wire_len as i64 * 3) / 100).min(6_000);
                 }
             }
         }
 
         packet.sent_at = sent_at;
-        self.arq.on_packet_sent(packet);
+        self.path.arq.on_packet_sent(packet);
 
         if has_data_frame
-            && let ModeController::Retransmit { cc, .. } = &mut self.ctrl
-            && self.arq.bytes_in_flight >= cc.cwnd_bytes()
+            && let ModeController::Retransmit { cc, .. } = &mut self.path.ctrl
+            && self.path.arq.bytes_in_flight >= cc.cwnd_bytes()
         {
             cc.note_cwnd_limited(sent_at);
         }
@@ -163,6 +189,7 @@ impl ConnDriver {
     async fn send_stream_batch(
         &mut self,
         first: SentPacket,
+        link: &Link,
         cwnd: u64,
         limit: usize,
         pacing_bps: u64,
@@ -173,26 +200,26 @@ impl ConnDriver {
         self.batch_wire.extend_from_slice(&self.tx_wire_buf);
         self.batch.push(first);
         while self.batch.len() < limit.min(16)
-            && self.arq.bytes_in_flight + (self.batch_wire.len() as u64) < cwnd
-            && self.batch_wire.len() + usize::from(self.current_mtu) <= 65507
+            && self.path.arq.bytes_in_flight + (self.batch_wire.len() as u64) < cwnd
+            && self.batch_wire.len() + usize::from(self.path.current_mtu) <= 65507
         {
-            let Some(frame) = self.mux.pop_next_stream_frame(budget - 16) else {
+            let Some(frame) = self.mux.pop_next_stream_frame(budget - 16, self.path.hold) else {
                 break;
             };
-            let pn = self.arq.alloc_pn();
+            let pn = self.path.arq.alloc_pn();
             self.tx_plain_buf.clear();
             frame.encode(&mut self.tx_plain_buf);
-            let flags = FLAG_ACK_ELICITING | if self.spin_bit { FLAG_SPIN } else { 0 };
+            let flags = FLAG_ACK_ELICITING | if self.path.spin_bit { FLAG_SPIN } else { 0 };
             if let Err(e) = seal_short_packet_into(
                 &self.tx_keys,
                 self.cid,
-                pn,
+                self.path.full_pn(pn),
                 flags,
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
             ) {
                 tracing::debug!(cid = self.cid, error = %e, "adtp batch seal failed");
-                self.requeue_unsent(vec![frame]);
+                self.requeue_unsent(vec![frame], 0);
                 break;
             }
             let bytes = self.tx_wire_buf.len();
@@ -204,6 +231,7 @@ impl ConnDriver {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![frame],
             });
             if bytes != segment {
@@ -212,15 +240,15 @@ impl ConnDriver {
         }
         let mut packets = std::mem::take(&mut self.batch);
         let count = packets.len();
-        let mut segmented = false;
+        let mut pre_sent = 0usize;
         if count > 1 && packets[count - 1].bytes <= segment {
-            match self
+            match link
                 .carrier
-                .try_send_segments(self.peer_addr, &self.batch_wire, segment as u16)
+                .try_send_segments_count(link.peer, &self.batch_wire, segment as u16)
             {
-                Ok(()) => segmented = true,
+                Ok(n) => pre_sent = n.min(count),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => self.batch_enabled = false,
+                Err(_) => self.path.batch_enabled = false,
             }
         }
         let mut sent = 0;
@@ -229,17 +257,16 @@ impl ConnDriver {
             let mut remaining = packets.drain(..);
             while let Some(packet) = remaining.next() {
                 let end = offset + packet.bytes;
-                if !segmented
-                    && let Err(e) = self
-                        .carrier
-                        .send_inner(self.peer_addr, &self.batch_wire[offset..end])
-                        .await
+                if sent >= pre_sent
+                    && let Err(e) =
+                        send_carrier_packet(&link.carrier, link.peer, &self.batch_wire[offset..end])
+                            .await
                 {
                     self.on_send_error(&e, Instant::now());
                     for unsent in remaining.rev() {
-                        self.requeue_unsent(unsent.frames);
+                        self.requeue_unsent(unsent.frames, unsent.retx_gen);
                     }
-                    self.requeue_unsent(packet.frames);
+                    self.requeue_unsent(packet.frames, packet.retx_gen);
                     break;
                 }
                 self.record_sent(packet, true, true, pacing_bps);
@@ -251,45 +278,140 @@ impl ConnDriver {
         (sent, sent != count)
     }
 
+    /// Send what is waiting: each path as much as it can carry, the fastest first.
     pub(super) async fn flush_tx(&mut self) {
+        if !self.multi() {
+            self.flush_path().await;
+            return;
+        }
+        let order = schedule(self.paths());
+        for &(id, hold) in &order {
+            self.select(id);
+            self.path.hold = hold;
+            self.flush_link_queue().await;
+            self.flush_path().await;
+        }
+        for id in 0..8 {
+            if order.iter().any(|o| o.0 == id) || !self.select(id) {
+                continue;
+            }
+            self.flush_link_queue().await;
+            if self.path.validated {
+                // Stalled: no data, but what may bring it back.
+                self.path.hold = usize::MAX;
+                self.flush_path().await;
+                continue;
+            }
+            if self.path.ack_rx.should_send_ack_now()
+                && let Some(ack) = self.build_ack_frame(Instant::now())
+            {
+                self.path.ctrl_queue.push_front(ack);
+            }
+            self.flush_ctrl_only().await;
+        }
+    }
+
+    /// Tell the peer on every working path that the connection is over.
+    pub(super) async fn flush_close(&mut self) {
+        let close = self
+            .path
+            .ctrl_queue
+            .iter()
+            .find(|f| matches!(f, Frame::Close { .. }))
+            .cloned();
+        self.flush_ctrl_only().await;
+        let (Some(close), true) = (close, self.multi()) else {
+            return;
+        };
+        let sent_on = self.path.id;
+        for id in (0..8).filter(|id| *id != sent_on) {
+            if self.select(id) && self.path.usable() {
+                self.path.ctrl_queue.push_back(close.clone());
+                self.flush_ctrl_only().await;
+            }
+        }
+    }
+
+    /// Whether so little waits to be sent again, or as datagrams, that the faster paths should
+    /// have it to themselves.
+    fn held_back(&self, waiting: impl Iterator<Item = usize>) -> bool {
+        let mut left = self.path.hold;
+        if left == 0 {
+            return false;
+        }
+        for bytes in waiting {
+            left = left.saturating_sub(bytes);
+            if left == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Something must be sent again, and this path should do it.
+    pub(super) fn retransmits_waiting(&self) -> bool {
+        !self.retransmit_queue.is_empty()
+            && !self.held_back(self.retransmit_queue.iter().map(|(f, _)| match f {
+                Frame::Stream { data, .. } => data.len(),
+                _ => 0,
+            }))
+    }
+
+    /// The same for datagrams.
+    pub(super) fn datagrams_waiting(&self) -> bool {
+        !self.datagram_queue.is_empty()
+            && !self.held_back(self.datagram_queue.iter().map(|d| d.len()))
+    }
+
+    async fn flush_path(&mut self) {
         let now = Instant::now();
+        let link = self.path.link.clone();
 
         // Collect flow-control WINDOW_UPDATE and immediate ACK frames BEFORE pacing FEC repairs
         // so outgoing ACKs / WINDOW_UPDATEs / control frames are never head-of-line starved by
         // `pending_repairs` waiting on the EDT pacer.
         for wu in self.mux.take_window_updates() {
-            self.ctrl_queue.push_back(wu);
+            self.path.ctrl_queue.push_back(wu);
         }
         // During the initial flight, delayed ACKs would bias the
         // sender's ACK-spacing sample. Still coalesce each receive batch.
-        let early_ack = self.packets_recv <= 16 && self.ack_rx.has_pending_ack();
-        if (early_ack || self.ack_rx.should_send_ack_now())
-            && let Some(ack) = self.build_ack_frame(now)
-        {
-            self.ctrl_queue.push_front(ack);
+        let early_ack = self.path.packets_recv <= 16 && self.path.ack_rx.has_pending_ack();
+        let send_ack_now = early_ack || self.path.ack_rx.should_send_ack_now_at(now);
+        if send_ack_now && let Some(ack) = self.build_ack_frame(now) {
+            self.path.ctrl_queue.push_front(ack);
+            if let Some(fb) = self.take_fec_feedback_frame(now) {
+                self.path.ctrl_queue.push_front(fb);
+            }
+        } else if let Some(fb) = self.take_fec_feedback_frame(now) {
+            self.path.ctrl_queue.push_front(fb);
+            if self.path.ack_rx.has_pending_ack()
+                && let Some(ack) = self.build_ack_frame(now)
+            {
+                self.path.ctrl_queue.push_front(ack);
+            }
         }
 
-        let mut repair_pacer_deadline = None;
-        // Pace queued FEC repair packets strictly through EDT pacer (never burst repairs
-        // back-to-back into shallow token-bucket policers).
-        while !self.pending_repairs.is_empty() {
-            let pacing_bps = self.ctrl.pacing_rate_bps();
-            let pacer_now = Instant::now();
-            if pacing_bps < 500_000_000 {
-                let wait = self.pacer.peek_wait(pacer_now);
-                if wait > Duration::from_micros(500) {
-                    repair_pacer_deadline = Some(pacer_now + wait.min(Duration::from_millis(25)));
-                    break;
+        if let ModeController::Fec { fec_enc, .. } = &mut self.path.ctrl
+            && let Some(repair) = fec_enc.tail_repair(now)
+        {
+            self.path.repair_stagger_at = None;
+            self.path.pending_repairs.push_back(repair);
+            for _ in 0..fec_enc.extra_burst_tail_repairs() {
+                if let Some(extra) = fec_enc.repair() {
+                    self.path.pending_repairs.push_back(extra);
                 }
             }
-            if let Some(rep) = self.pending_repairs.pop_front() {
-                self.send_fec_repair(rep).await;
-            }
         }
+        let repair_pacer_deadline = self.send_due_repairs().await;
 
-        let budget = self.max_frame_budget();
+        let budget =
+            if self.protects() || (!self.datagram_queue.is_empty() && self.auto_fec_enabled()) {
+                self.protected_budget()
+            } else {
+                self.max_frame_budget()
+            };
         let mut burst_sent = 0usize;
-        self.pacer_deadline = repair_pacer_deadline;
+        self.path.pacer_deadline = repair_pacer_deadline;
 
         while burst_sent < 64 {
             let mut frames = Vec::new();
@@ -297,25 +419,27 @@ impl ConnDriver {
             let mut ack_eliciting = false;
             let mut has_data_frame = false;
             let mut has_new_data = false;
+            let mut has_datagram = false;
+            let mut pkt_retx_gen = 0u8;
 
             // 1) Control frames (always allowed immediately regardless of cwnd or pacer)
-            while let Some(f) = self.ctrl_queue.front() {
+            while let Some(f) = self.path.ctrl_queue.front() {
                 self.tx_tmp_buf.clear();
                 f.encode(&mut self.tx_tmp_buf);
                 if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget && !frames.is_empty() {
                     break;
                 }
-                let f = self.ctrl_queue.pop_front().unwrap();
+                let f = self.path.ctrl_queue.pop_front().unwrap();
                 ack_eliciting |= f.is_ack_eliciting();
                 self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
                 frames.push(f);
             }
 
             // Non-blocking EDT pacer gate for data/retransmit packets
-            let pacing_bps = self.ctrl.pacing_rate_bps();
+            let pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
             let pacer_now = Instant::now();
             let pacer_wait = if pacing_bps < 500_000_000 {
-                self.pacer.peek_wait(pacer_now)
+                self.path.pacer.peek_wait(pacer_now)
             } else {
                 Duration::ZERO
             };
@@ -324,13 +448,13 @@ impl ConnDriver {
 
             // 2) Retransmit frames: allow recovery/PTO probes even when cwnd contracts
             // below bytes_in_flight (e.g. dial=-100 backoff) so ARQ never deadlocks.
-            let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
-            let can_send_data = self.arq.bytes_in_flight < cwnd;
-            let allow_retx = can_send_data || burst_sent < 4;
+            let cwnd = self.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
+            let can_send_data = self.path.arq.bytes_in_flight < cwnd;
+            let allow_retx = (can_send_data || burst_sent < 4) && self.retransmits_waiting();
 
             if pacer_ready {
                 if allow_retx {
-                    while let Some(f) = self.retransmit_queue.front() {
+                    while let Some((f, _)) = self.retransmit_queue.front() {
                         self.tx_tmp_buf.clear();
                         f.encode(&mut self.tx_tmp_buf);
                         if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget
@@ -344,16 +468,17 @@ impl ConnDriver {
                             let overhead = self.tx_tmp_buf.len() - data.len();
                             let max_data = budget.saturating_sub(overhead + 8);
                             if max_data > 0 && max_data < data.len() {
-                                let whole = self.retransmit_queue.pop_front().unwrap();
+                                let (whole, rgen) = self.retransmit_queue.pop_front().unwrap();
                                 let (head, tail) = split_stream_frame(whole, max_data);
                                 if let Some(tail) = tail {
-                                    self.retransmit_queue.push_front(tail);
+                                    self.retransmit_queue.push_front((tail, rgen));
                                 }
-                                self.retransmit_queue.push_front(head);
+                                self.retransmit_queue.push_front((head, rgen));
                                 continue;
                             }
                         }
-                        let f = self.retransmit_queue.pop_front().unwrap();
+                        let (f, rgen) = self.retransmit_queue.pop_front().unwrap();
+                        pkt_retx_gen = pkt_retx_gen.max(rgen);
                         ack_eliciting |= f.is_ack_eliciting();
                         has_data_frame = true;
                         self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
@@ -363,7 +488,8 @@ impl ConnDriver {
 
                 // 3) New Stream / Datagram frames strictly subject to cwnd
                 if can_send_data {
-                    while let Some(dg) = self.datagram_queue.front() {
+                    let datagrams = self.datagrams_waiting();
+                    while datagrams && let Some(dg) = self.datagram_queue.front() {
                         let need = 1 + 4 + dg.len();
                         if self.tx_plain_buf.len() + need > budget && !frames.is_empty() {
                             break;
@@ -372,15 +498,17 @@ impl ConnDriver {
                         ack_eliciting = true;
                         has_data_frame = true;
                         has_new_data = true;
+                        has_datagram = true;
                         let df = Frame::Datagram { data: dg };
                         df.encode(&mut self.tx_plain_buf);
                         frames.push(df);
                     }
 
                     if self.tx_plain_buf.len() + 24 < budget
-                        && let Some(sf) = self
-                            .mux
-                            .pop_next_stream_frame(budget - self.tx_plain_buf.len() - 16)
+                        && let Some(sf) = self.mux.pop_next_stream_frame(
+                            budget - self.tx_plain_buf.len() - 16,
+                            self.path.hold,
+                        )
                     {
                         ack_eliciting = true;
                         has_data_frame = true;
@@ -388,42 +516,96 @@ impl ConnDriver {
                         sf.encode(&mut self.tx_plain_buf);
                         frames.push(sf);
                         if self.tx_plain_buf.len() * 2 < budget
-                            && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
+                            && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
                         {
                             optimizer.on_short_data_packet();
                         }
                     }
                 }
-            } else if (allow_retx && !self.retransmit_queue.is_empty())
+            } else if allow_retx
                 || (can_send_data
-                    && (!self.datagram_queue.is_empty() || self.mux.has_sendable_data()))
+                    && (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold)))
             {
-                self.pacer_deadline = Some(pacer_now + pacer_wait.min(Duration::from_millis(25)));
+                self.path.pacer_deadline =
+                    Some(pacer_now + pacer_wait.min(Duration::from_millis(25)));
             }
 
             if frames.is_empty() {
                 break;
             }
 
-            let pn = self.arq.alloc_pn();
-            let mut flags = if self.spin_bit { FLAG_SPIN } else { 0 };
+            // Short new data beside bulk traffic that runs without repairs.
+            let selective = if has_new_data
+                && !self.protects()
+                && self.tx_plain_buf.len() * 2 < budget
+                && let ModeController::Fec {
+                    fec_policy: FecPolicy::Auto,
+                    optimizer,
+                    selective_fec_budget_bytes,
+                    ..
+                } = &self.path.ctrl
+            {
+                let affordable =
+                    *selective_fec_budget_bytes / (self.tx_plain_buf.len() as i64 + 64);
+                optimizer
+                    .selective_short_fec_repairs()
+                    .min(affordable.max(0) as usize)
+            } else {
+                0
+            };
+            let protected = selective > 0
+                || (ack_eliciting
+                    && (self.protects() || (has_datagram && self.auto_fec_enabled())));
+            if protected && let ModeController::Fec { fec_enc, .. } = &self.path.ctrl {
+                Frame::FecSource {
+                    sn: fec_enc.next_sn(),
+                }
+                .encode(&mut self.tx_plain_buf);
+            }
+            if has_datagram
+                && let ModeController::Fec {
+                    optimizer,
+                    fec_enc,
+                    fec_policy: FecPolicy::Auto,
+                    last_redundancy_bps,
+                    ..
+                } = &mut self.path.ctrl
+            {
+                optimizer.note_datagram_sent(pacer_now);
+                if !fec_enc.active() {
+                    optimizer.refresh_plan();
+                    let bps = (optimizer.repair_share() * 10_000.0)
+                        .round()
+                        .clamp(0.0, 6500.0) as u16;
+                    if bps > 0 {
+                        *last_redundancy_bps = bps;
+                        fec_enc.set_redundancy(bps);
+                    }
+                }
+            } else if has_datagram
+                && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
+            {
+                optimizer.note_datagram_sent(pacer_now);
+            }
+
+            let pn = self.path.arq.alloc_pn();
+            let mut flags = if self.path.spin_bit { FLAG_SPIN } else { 0 };
             if ack_eliciting {
                 flags |= FLAG_ACK_ELICITING;
             }
             if let Err(e) = seal_short_packet_into(
                 &self.tx_keys,
                 self.cid,
-                pn,
+                self.path.full_pn(pn),
                 flags,
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
             ) {
                 tracing::debug!(cid = self.cid, error = %e, "adtp packet seal failed");
-                self.requeue_unsent(frames);
+                self.requeue_unsent(frames, pkt_retx_gen);
                 break;
             }
             let wire_len = self.tx_wire_buf.len();
-
             let packet = SentPacket {
                 pn,
                 sent_at: pacer_now,
@@ -431,20 +613,26 @@ impl ConnDriver {
                 ack_eliciting,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: pkt_retx_gen,
                 frames,
             };
-            if self.batch_enabled
-                && pacing_bps >= 500_000_000
-                && burst_sent < 63
+            let batch_limit = self
+                .path
+                .pacer
+                .ready_batch_packets(wire_len as u64 + 42, pacing_bps, pacer_now)
+                .min(64 - burst_sent);
+            if self.path.batch_enabled
+                && link.carrier.supports_segments()
+                && batch_limit >= 2
                 && matches!(packet.frames.as_slice(), [Frame::Stream { .. }])
                 && self.retransmit_queue.is_empty()
-                && self.ctrl_queue.is_empty()
+                && self.path.ctrl_queue.is_empty()
                 && self.datagram_queue.is_empty()
-                && !matches!(&self.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
-                && self.mux.has_sendable_data()
+                && !protected
+                && self.mux.has_sendable_data(self.path.hold)
             {
                 let (sent, failed) = self
-                    .send_stream_batch(packet, cwnd, 64 - burst_sent, pacing_bps)
+                    .send_stream_batch(packet, &link, cwnd, batch_limit, pacing_bps)
                     .await;
                 burst_sent += sent;
                 if failed {
@@ -452,68 +640,99 @@ impl ConnDriver {
                 }
                 continue;
             }
-            if let Err(e) = self
-                .carrier
-                .send_inner(self.peer_addr, &self.tx_wire_buf)
-                .await
-            {
+            if let Err(e) = send_carrier_packet(&link.carrier, link.peer, &self.tx_wire_buf).await {
                 self.on_send_error(&e, Instant::now());
-                self.requeue_unsent(packet.frames);
+                let frames = if super::super::types::is_msg_too_big(&e) {
+                    packet
+                        .frames
+                        .into_iter()
+                        .filter(|f| !matches!(f, Frame::Datagram { .. }))
+                        .collect()
+                } else {
+                    packet.frames
+                };
+                self.requeue_unsent(frames, packet.retx_gen);
                 break;
             }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
 
-            let mut repairs = if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
-                && (ack_eliciting || fec_enc.window_len() > 0)
+            // On high-loss paths in ARQ-only mode (`!protected`), send one companion copy of a
+            // thrice-lost retransmit frame (or twice-lost when the stream tail/window is blocked).
+            // Never duplicate `protected` packets carrying `Frame::FecSource { sn }`, whose GF(256)
+            // symbol embeds the primary `pn`.
+            if !protected
+                && !has_new_data
+                && ((pkt_retx_gen >= 3
+                    && self.path.arq.total_lost.saturating_mul(12)
+                        >= self.path.arq.total_phys_acked.max(1))
+                    || (pkt_retx_gen >= 2 && !self.mux.has_sendable_data(self.path.hold)))
             {
-                fec_enc.on_source_packet(pn, &self.tx_plain_buf)
-            } else {
-                Vec::new()
-            };
-            // Selective single-packet FEC for short/interactive new data packets when bulk
-            // traffic on the same connection is running ARQ-only.
-            if has_new_data
-                && self.tx_plain_buf.len() * 2 < budget
-                && let ModeController::Fec {
-                    fec_enc,
-                    fec_policy,
-                    last_redundancy_bps,
-                    optimizer,
-                    selective_fec_budget_bytes,
-                    ..
-                } = &mut self.ctrl
-                && *fec_policy == FecPolicy::Auto
-                && *last_redundancy_bps == 0
-            {
-                let n_sel = optimizer.selective_short_fec_repairs();
-                for _ in 0..n_sel {
-                    if *selective_fec_budget_bytes >= wire_len as i64
-                        && let Some(rep) =
-                            fec_enc.emit_single_packet_repair(pn, &self.tx_plain_buf)
+                let dup_pn = self.path.arq.alloc_pn();
+                if seal_short_packet_into(
+                    &self.tx_keys,
+                    self.cid,
+                    self.path.full_pn(dup_pn),
+                    flags,
+                    &self.tx_plain_buf,
+                    &mut self.tx_wire_buf,
+                )
+                .is_ok()
+                {
+                    let dup_wire_len = self.tx_wire_buf.len();
+                    if let Err(e) =
+                        send_carrier_packet(&link.carrier, link.peer, &self.tx_wire_buf).await
                     {
-                        *selective_fec_budget_bytes -= wire_len as i64;
-                        repairs.push(rep);
-                    } else {
+                        self.on_send_error(&e, Instant::now());
                         break;
                     }
+                    self.record_sent(
+                        SentPacket {
+                            pn: dup_pn,
+                            sent_at: pacer_now,
+                            bytes: dup_wire_len,
+                            ack_eliciting,
+                            is_pmtud_probe: false,
+                            is_fec_repair: false,
+                            retx_gen: 0,
+                            frames: Vec::new(),
+                        },
+                        true,
+                        false,
+                        pacing_bps,
+                    );
+                    burst_sent += 1;
                 }
             }
 
-            for rep in repairs {
-                let r_pacing = self.ctrl.pacing_rate_bps();
-                let r_now = Instant::now();
-                let r_wait = if r_pacing < 500_000_000 {
-                    self.pacer.peek_wait(r_now)
-                } else {
-                    Duration::ZERO
-                };
-                if r_wait <= Duration::from_micros(500) {
-                    self.send_fec_repair(rep).await;
-                } else {
-                    self.pending_repairs.push_back(rep);
-                    if self.pacer_deadline.is_none() {
-                        self.pacer_deadline = Some(r_now + r_wait.min(Duration::from_millis(25)));
+            if protected
+                && let ModeController::Fec {
+                    fec_enc,
+                    selective_fec_budget_bytes,
+                    ..
+                } = &mut self.path.ctrl
+            {
+                fec_enc.push(pn, &self.tx_plain_buf, pacer_now);
+                let mut pushed_proactive = false;
+                while let Some(repair) = fec_enc.next_repair() {
+                    self.path.pending_repairs.push_back(repair);
+                    pushed_proactive = true;
+                }
+                if pushed_proactive
+                    && has_datagram
+                    && fec_enc.gap() >= Duration::from_millis(2)
+                    && self.path.pending_repairs.len() <= 2
+                {
+                    let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
+                    self.path.repair_stagger_at = Some(pacer_now + stagger);
+                }
+                for _ in 0..selective {
+                    if let Some(repair) = fec_enc.repair() {
+                        *selective_fec_budget_bytes -= repair.payload.len() as i64;
+                        self.path.pending_repairs.push_back(repair);
                     }
+                }
+                if let Some(at) = self.send_due_repairs().await {
+                    self.path.pacer_deadline.get_or_insert(at);
                 }
             }
 
@@ -522,82 +741,55 @@ impl ConnDriver {
 
         if burst_sent > 0 {
             self.packets_sent += burst_sent as u64;
-            let truly_draining = self.pacer_deadline.is_none()
-                && self.pending_repairs.is_empty()
-                && self.retransmit_queue.is_empty()
-                && self.datagram_queue.is_empty()
-                && !self.mux.has_sendable_data();
-            let tail_repairs = if truly_draining
-                && let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
-            {
-                fec_enc.flush_tail_repairs()
-            } else {
-                Vec::new()
-            };
-            for rep in tail_repairs {
-                let r_pacing = self.ctrl.pacing_rate_bps();
-                let r_now = Instant::now();
-                let r_wait = if r_pacing < 500_000_000 {
-                    self.pacer.peek_wait(r_now)
-                } else {
-                    Duration::ZERO
-                };
-                if r_wait <= Duration::from_micros(500) {
-                    self.send_fec_repair(rep).await;
-                } else {
-                    self.pending_repairs.push_back(rep);
-                    if self.pacer_deadline.is_none() {
-                        self.pacer_deadline = Some(r_now + r_wait.min(Duration::from_millis(25)));
-                    }
-                }
-            }
             self.sync_stats_throttled(Instant::now());
-            let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
-            let has_more_tx = !self.ctrl_queue.is_empty()
-                || !self.retransmit_queue.is_empty()
-                || !self.datagram_queue.is_empty()
-                || !self.pending_repairs.is_empty()
-                || self.mux.has_sendable_data();
-            if burst_sent >= 64 && self.arq.bytes_in_flight < cwnd && has_more_tx {
+            let cwnd = self.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
+            let has_more_tx = !self.path.ctrl_queue.is_empty()
+                || self.retransmits_waiting()
+                || self.datagrams_waiting()
+                || !self.path.pending_repairs.is_empty()
+                || self.mux.has_sendable_data(self.path.hold);
+            if burst_sent >= 64 && self.path.arq.bytes_in_flight < cwnd && has_more_tx {
                 self.tx_notify.notify_one();
             }
         }
 
-        let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
-        if burst_sent == 0
-            && self.arq.bytes_in_flight < cwnd / 2
-            && self.pending_repairs.is_empty()
-            && self.retransmit_queue.is_empty()
-            && self.datagram_queue.is_empty()
-            && !self.mux.has_sendable_data()
-            && self.pacer_deadline.is_none()
-            && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
-        {
-            self.arq.mark_app_limited();
-        }
+        self.note_app_limited(budget);
     }
 
-    async fn send_fec_repair(&mut self, rep: crate::fec::FecRepairOutput) {
-        let r_pn = self.arq.alloc_pn();
-        self.tx_plain_buf.clear();
-        self.tx_plain_buf.push(0x0B);
-        self.tx_plain_buf
-            .extend_from_slice(&u32::from(rep.fec_epoch).to_be_bytes());
-        self.tx_plain_buf.push(rep.codec.as_u8());
-        crate::wire::encode_varint(rep.base_pn, &mut self.tx_plain_buf);
-        self.tx_plain_buf.push(rep.window_len);
-        self.tx_plain_buf
-            .push(((rep.repair_meta >> 16) & 0xFF) as u8);
-        self.tx_plain_buf
-            .extend_from_slice(&((rep.repair_meta & 0xFFFF) as u16).to_be_bytes());
-        crate::wire::encode_varint(rep.repair_payload.len() as u64, &mut self.tx_plain_buf);
-        self.tx_plain_buf.extend_from_slice(&rep.repair_payload);
+    /// Send queued repairs as fast as the pacer lets them, never in a burst a policer would
+    /// drop. Returns when to go on if some are left.
+    async fn send_due_repairs(&mut self) -> Option<Instant> {
+        if let Some(at) = self.path.repair_stagger_at {
+            if !self.path.pending_repairs.is_empty() && Instant::now() < at {
+                return Some(at);
+            }
+            self.path.repair_stagger_at = None;
+        }
+        while !self.path.pending_repairs.is_empty() {
+            if self.path.pacer.rate(self.path.ctrl.pacing_rate_bps()) < 500_000_000 {
+                let now = Instant::now();
+                let wait = self.path.pacer.peek_wait(now);
+                if wait > Duration::from_micros(500) {
+                    return Some(now + wait.min(Duration::from_millis(25)));
+                }
+            }
+            if let Some(repair) = self.path.pending_repairs.pop_front() {
+                self.send_fec_repair(repair).await;
+            }
+        }
+        None
+    }
 
-        let r_flags = FLAG_FEC_REPAIR | if self.spin_bit { FLAG_SPIN } else { 0 };
+    async fn send_fec_repair(&mut self, repair: crate::fec::FecRepair) {
+        let r_pn = self.path.arq.alloc_pn();
+        self.tx_plain_buf.clear();
+        Frame::FecRepair(repair).encode(&mut self.tx_plain_buf);
+
+        let r_flags = FLAG_FEC_REPAIR | if self.path.spin_bit { FLAG_SPIN } else { 0 };
         if seal_short_packet_into(
             &self.tx_keys,
             self.cid,
-            r_pn,
+            self.path.full_pn(r_pn),
             r_flags,
             &self.tx_plain_buf,
             &mut self.tx_wire_buf,
@@ -605,23 +797,25 @@ impl ConnDriver {
         .is_ok()
         {
             let r_len = self.tx_wire_buf.len();
-            let pacing_bps = self.ctrl.pacing_rate_bps();
+            let pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
             let now = Instant::now();
-            if let Err(e) = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+            let link = self.path.link.clone();
+            if let Err(e) = send_carrier_packet(&link.carrier, link.peer, &self.tx_wire_buf).await {
                 self.on_send_error(&e, now);
                 return;
             }
             if pacing_bps < 500_000_000 {
-                self.pacer.charge(r_len as u64 + 42, pacing_bps, now);
+                self.path.pacer.charge(r_len as u64 + 42, pacing_bps, now);
             }
             self.packets_sent += 1;
-            self.arq.on_packet_sent(SentPacket {
+            self.path.arq.on_packet_sent(SentPacket {
                 pn: r_pn,
                 sent_at: now,
                 bytes: r_len,
                 ack_eliciting: false,
                 is_pmtud_probe: false,
                 is_fec_repair: true,
+                retx_gen: 0,
                 frames: Vec::new(),
             });
         }

@@ -325,9 +325,8 @@ pub struct ProbeSpec {
     pub count: u8,
 }
 
-const DEFAULT_COARSE_SIZES: &[usize] = &[
-    64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1400,
-];
+const DEFAULT_COARSE_SIZES: &[usize] =
+    &[64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1400];
 const DEFAULT_MIN_WIRE: usize = 48;
 const DEFAULT_REPEAT: u8 = 3;
 const ASK_ATTEMPTS: u32 = 8;
@@ -552,8 +551,8 @@ impl Calibrator {
                     st.lost += st.count as usize;
                     st.canary_sent += st.count as usize;
                     st.canary_got += canary_arr.min(st.count as usize);
-                    let loss = (st.canary_sent - st.canary_got + 1) as f64
-                        / (st.canary_sent + 2) as f64;
+                    let loss =
+                        (st.canary_sent - st.canary_got + 1) as f64 / (st.canary_sent + 2) as f64;
                     let need = (DROP_DOUBT.ln() / loss.ln()).ceil().max(1.0) as usize;
                     if st.lost >= need {
                         self.on_probe_result(st.target, true);

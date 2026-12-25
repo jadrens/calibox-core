@@ -45,7 +45,10 @@ impl TlsWireMap {
         let mut reassembled_hs = Vec::new();
         let mut pos = 0usize;
         while pos + 5 <= wire.len() {
-            if wire[pos] != TLS_HANDSHAKE_CONTENT_TYPE || wire[pos + 1] != 0x03 || wire[pos + 2] > 0x04 {
+            if wire[pos] != TLS_HANDSHAKE_CONTENT_TYPE
+                || wire[pos + 1] != 0x03
+                || wire[pos + 2] > 0x04
+            {
                 break;
             }
             let len = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
@@ -304,32 +307,30 @@ fn plan_other_tcp(chunk: &[u8], cfg: &TcpPipelineConfig) -> Vec<DrainItem> {
 }
 
 #[cfg(unix)]
-fn send_tcp_oob(
-    stream: &mut TcpStream,
-    cx: &mut Context<'_>,
-    byte: u8,
-) -> Poll<io::Result<bool>> {
+fn send_tcp_oob(stream: &mut TcpStream, cx: &mut Context<'_>, byte: u8) -> Poll<io::Result<bool>> {
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
     loop {
         ready!(stream.poll_write_ready(cx))?;
         let fd = stream.as_raw_fd();
-        match stream.try_io(Interest::WRITABLE, || loop {
-            let rc = unsafe {
-                libc::send(
-                    fd,
-                    (&byte as *const u8).cast::<libc::c_void>(),
-                    1,
-                    libc::MSG_OOB,
-                )
-            };
-            if rc >= 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
+        match stream.try_io(Interest::WRITABLE, || {
+            loop {
+                let rc = unsafe {
+                    libc::send(
+                        fd,
+                        (&byte as *const u8).cast::<libc::c_void>(),
+                        1,
+                        libc::MSG_OOB,
+                    )
+                };
+                if rc >= 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
             }
         }) {
             Ok(()) => return Poll::Ready(Ok(true)),
@@ -543,9 +544,9 @@ impl<S: AsyncWrite + Unpin> DirectLabTcpStream<S> {
                             if *write_delay_ms > 0
                                 && matches!(items.front(), Some(DrainItem::Data(_)))
                             {
-                                *delay = Some(Box::pin(tokio::time::sleep(
-                                    Duration::from_millis(*write_delay_ms),
-                                )));
+                                *delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
+                                    *write_delay_ms,
+                                ))));
                             }
                         }
                     }

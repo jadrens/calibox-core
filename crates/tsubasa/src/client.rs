@@ -16,10 +16,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
-use calibox_transport::net::{BindOptions, HostResolver};
-use calibox_transport::{Flow, Handler, Stream, udp};
+use calibox_transport::{ConnectOptions, Flow, Handler, Stream, Upstream, udp};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -33,8 +32,8 @@ use crate::crypto::{
     CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, Psk, Session, client_hello, is_handshake_init,
 };
 use crate::link::{
-    DEFAULT_MAX_UDP_PAYLOAD, Link, LinkEvent, STREAM_HDR, WireShaper, format_host_port,
-    make_rate_reserve, parse_host_port,
+    DEFAULT_MAX_UDP_PAYLOAD, Link, LinkEvent, STREAM_HDR, WireShaper, make_rate_reserve,
+    parse_host_port,
 };
 use crate::mimic::{MimicDialer, Shape};
 use crate::obfs::{Mode as ObfsMode, Obfuscator};
@@ -117,8 +116,7 @@ pub struct Outbound {
     obfs: Option<Arc<Obfuscator>>,
     via_psk: Option<Arc<Psk>>,
     max_rate_bps: Option<f64>,
-    resolver: Option<Arc<HostResolver>>,
-    bind: BindOptions,
+    upstream: Upstream,
     path_memory: Arc<PathMemory>,
     state: AsyncMutex<Option<Arc<ClientState>>>,
     hop_lock: AsyncMutex<()>,
@@ -142,22 +140,21 @@ impl Outbound {
             obfs,
             via_psk,
             max_rate_bps,
-            resolver: None,
-            bind: BindOptions::default(),
+            upstream: Upstream::default(),
             path_memory: Arc::new(PathMemory::new()),
             state: AsyncMutex::new(None),
             hop_lock: AsyncMutex::new(()),
         })
     }
 
-    pub fn with_resolver(mut self, resolver: Option<Arc<HostResolver>>) -> Self {
-        self.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: BindOptions) -> Self {
-        self.bind = bind;
-        self
+    /// `dialer` is not supported: hopping and batching need sockets of our own.
+    pub fn with_upstream(mut self, upstream: Upstream) -> Result<Self> {
+        ensure!(
+            upstream.dialer.is_none(),
+            "tsubasa does not support dialer-proxy"
+        );
+        self.upstream = upstream;
+        Ok(self)
     }
 
     /// Reports whether the active session has completed post-quantum key upgrade.
@@ -473,14 +470,13 @@ impl Outbound {
             let proxy = self.proxy.clone();
             let psk = Arc::clone(&self.psk);
             let obfs = self.obfs.clone();
-            let resolver = self.resolver.clone();
-            let bind = self.bind.clone();
+            let upstream = self.upstream.clone();
             bg.push(tokio::spawn(async move {
                 loop {
                     let base = Duration::from_secs(hop_secs).max(Duration::from_secs(1));
                     let jitter_span = (base.as_millis() as u64 / 3).max(1);
-                    let offset = (OsRng.next_u64() % (2 * jitter_span + 1)) as i64
-                        - jitter_span as i64;
+                    let offset =
+                        (OsRng.next_u64() % (2 * jitter_span + 1)) as i64 - jitter_span as i64;
                     let delay_ms = (base.as_millis() as i64 + offset).max(1000) as u64;
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
@@ -498,8 +494,7 @@ impl Outbound {
                         obfs: obfs.clone(),
                         via_psk: None,
                         max_rate_bps: None,
-                        resolver: resolver.clone(),
-                        bind: bind.clone(),
+                        upstream: upstream.clone(),
                         path_memory: Arc::clone(&st.path_memory),
                         state: AsyncMutex::new(None),
                         hop_lock: AsyncMutex::new(()),
@@ -516,7 +511,12 @@ impl Outbound {
                         )
                         .await
                     {
-                        temp.attach_hop_tasks(&new_hop, &st.stream_conn, &st.port_selector, keepalive);
+                        temp.attach_hop_tasks(
+                            &new_hop,
+                            &st.stream_conn,
+                            &st.port_selector,
+                            keepalive,
+                        );
                         let old_hop = {
                             let mut w = st.active.write();
                             std::mem::replace(&mut *w, new_hop)
@@ -573,25 +573,23 @@ impl Outbound {
 
     async fn establish_carry(&self, via: &str, via_psk: &Arc<Psk>) -> Result<CarryBridge> {
         let (via_host, via_port) = parse_host_port(via)?;
-        let addrs = calibox_transport::net::resolve_host(
-            &via_host,
-            via_port,
-            self.resolver.as_deref(),
-        )
-        .await?;
-        let filtered = self.bind.filter_addresses(&addrs)?;
-        let remote = *filtered
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("tsubasa: no carry relay address resolved"))?;
+        let options = ConnectOptions {
+            udp_buffer: UDP_SOCKET_BUFFER,
+            ..Default::default()
+        };
+        let outer_sock = self
+            .upstream
+            .connect_udp(&via_host, via_port, &options)
+            .await?;
+        let _ = BatchSocket::enable_gro(&outer_sock);
+        let outer_sock = Arc::new(outer_sock);
 
-        let std_sock = calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?;
-        calibox_transport::net::tune_udp_socket(&std_sock, UDP_SOCKET_BUFFER);
-        let _ = BatchSocket::enable_gro(&std_sock);
-        let outer_sock = Arc::new(UdpSocket::from_std(std_sock)?);
-        outer_sock.connect(remote).await?;
-
-        let outer_obfs = (self.proxy.obfs && self.proxy.look != LookMode::Quic)
-            .then(|| Arc::new(Obfuscator::with_mode(via_psk, self.proxy.obfs_prefix.to_mode())));
+        let outer_obfs = (self.proxy.obfs && self.proxy.look != LookMode::Quic).then(|| {
+            Arc::new(Obfuscator::with_mode(
+                via_psk,
+                self.proxy.obfs_prefix.to_mode(),
+            ))
+        });
         let mut caps = CAP_CARRY | CAP_STREAM;
         if self.proxy.enable_udp {
             caps |= CAP_DATAGRAM;
@@ -604,8 +602,7 @@ impl Outbound {
             let (s, sh, rtt) = handshake_mimic(&outer_sock, via_psk, caps, look_name).await?;
             (s, WireShaper::QuicShort(Arc::new(sh)), rtt)
         } else {
-            let (s, rtt) =
-                handshake_plain(&outer_sock, via_psk, outer_obfs.as_ref(), caps).await?;
+            let (s, rtt) = handshake_plain(&outer_sock, via_psk, outer_obfs.as_ref(), caps).await?;
             let shaper = match outer_obfs {
                 Some(o) => WireShaper::Obfs(o),
                 None => WireShaper::None,
@@ -621,7 +618,12 @@ impl Outbound {
             win: Window::default(),
             policy: sizing::Policy::Auto,
         };
-        let outer_link = Arc::new(Link::new_with_shaper(Arc::new(session), shaper, mtu, params));
+        let outer_link = Arc::new(Link::new_with_shaper(
+            Arc::new(session),
+            shaper,
+            mtu,
+            params,
+        ));
         outer_link.steady().seed(hs_rtt);
 
         if outer_link.session().has_cap(CAP_PQ) && !outer_link.session().is_upgraded() {
@@ -647,9 +649,7 @@ impl Outbound {
                 while let Ok((n, src)) = b_sock.recv_from(&mut buf).await {
                     *c_addr.write() = Some(src);
                     let now = Instant::now();
-                    if use_bare
-                        && let Ok(wire) = o_link.seal_stream(0, &buf[..n], false, now)
-                    {
+                    if use_bare && let Ok(wire) = o_link.seal_stream(0, &buf[..n], false, now) {
                         let _ = o_sock.try_send(&wire);
                         continue;
                     }
@@ -735,59 +735,47 @@ impl Outbound {
 
         let mut last_err: Option<anyhow::Error> = None;
         for (host, port) in order {
-            let addrs = match if use_carry {
-                Ok(vec![SocketAddr::new(host.parse()?, port)])
+            // The carry bridge listens on this machine, so nothing of `upstream` applies.
+            let upstream = if use_carry {
+                &Upstream::default()
             } else {
-                calibox_transport::net::resolve_host(&host, port, self.resolver.as_deref()).await
-            } {
-                Ok(a) => a,
+                &self.upstream
+            };
+            let addrs = match upstream.addresses(&host, port).await {
+                Ok(addrs) => addrs,
                 Err(e) => {
                     last_err = Some(e.into());
                     continue;
                 }
             };
-            let filtered = if use_carry {
-                addrs
-            } else {
-                match self.bind.filter_addresses(&addrs) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        last_err = Some(e.into());
-                        continue;
-                    }
-                }
-            };
-            let Some(&remote) = filtered.first() else {
-                last_err = Some(anyhow::anyhow!("tsubasa: no server address resolved for {host}:{port}"));
+            let Some(&remote) = addrs.first() else {
+                last_err = Some(anyhow::anyhow!(
+                    "tsubasa: no server address resolved for {host}:{port}"
+                ));
                 continue;
             };
 
-            let std_sock = if use_carry {
-                calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &BindOptions::default())?
-            } else {
-                calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?
-            };
-            calibox_transport::net::tune_udp_socket(&std_sock, UDP_SOCKET_BUFFER);
-            let _ = BatchSocket::enable_gro(&std_sock);
-            let socket = Arc::new(UdpSocket::from_std(std_sock)?);
-            socket.connect(remote).await?;
+            let socket = upstream.connect_udp_to(remote, UDP_SOCKET_BUFFER).await?;
+            let _ = BatchSocket::enable_gro(&socket);
+            let socket = Arc::new(socket);
 
-            let hs_res: Result<(Session, WireShaper, Duration)> = if self.proxy.look == LookMode::Quic {
-                let look_name = self.proxy.look_name.as_deref().unwrap_or(&host);
-                handshake_mimic(&socket, &self.psk, caps, look_name)
-                    .await
-                    .map(|(s, sh, rtt)| (s, WireShaper::QuicShort(Arc::new(sh)), rtt))
-            } else {
-                handshake_plain(&socket, &self.psk, self.obfs.as_ref(), caps)
-                    .await
-                    .map(|(s, rtt)| {
-                        let shaper = match &self.obfs {
-                            Some(o) => WireShaper::Obfs(Arc::clone(o)),
-                            None => WireShaper::None,
-                        };
-                        (s, shaper, rtt)
-                    })
-            };
+            let hs_res: Result<(Session, WireShaper, Duration)> =
+                if self.proxy.look == LookMode::Quic {
+                    let look_name = self.proxy.look_name.as_deref().unwrap_or(&host);
+                    handshake_mimic(&socket, &self.psk, caps, look_name)
+                        .await
+                        .map(|(s, sh, rtt)| (s, WireShaper::QuicShort(Arc::new(sh)), rtt))
+                } else {
+                    handshake_plain(&socket, &self.psk, self.obfs.as_ref(), caps)
+                        .await
+                        .map(|(s, rtt)| {
+                            let shaper = match &self.obfs {
+                                Some(o) => WireShaper::Obfs(Arc::clone(o)),
+                                None => WireShaper::None,
+                            };
+                            (s, shaper, rtt)
+                        })
+                };
 
             let (session, shaper, hs_rtt) = match hs_res {
                 Ok(v) => v,
@@ -822,17 +810,20 @@ impl Outbound {
             let num_paths = if use_carry {
                 1
             } else {
-                self.proxy.paths.unwrap_or(1).clamp(1, crate::crypto::MAX_PATHS)
+                self.proxy
+                    .paths
+                    .unwrap_or(1)
+                    .clamp(1, crate::crypto::MAX_PATHS)
             };
             let mut sockets = vec![socket];
             let sid_for_join = link.session().id();
             let look_name_for_join = self.proxy.look_name.as_deref().unwrap_or(&host).to_owned();
             for path_idx in 1..num_paths {
-                let extra_std =
-                    calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?;
-                calibox_transport::net::tune_udp_socket(&extra_std, UDP_SOCKET_BUFFER);
-                let _ = BatchSocket::enable_gro(&extra_std);
-                let extra_sock = Arc::new(UdpSocket::from_std(extra_std)?);
+                let extra = self
+                    .upstream
+                    .open_udp(remote.is_ipv4(), UDP_SOCKET_BUFFER)?;
+                let _ = BatchSocket::enable_gro(&extra);
+                let extra_sock = Arc::new(UdpSocket::from_std(extra)?);
                 if extra_sock.connect(remote).await.is_ok() {
                     if self.proxy.look == LookMode::Quic {
                         let join = PathJoin {
@@ -1202,7 +1193,10 @@ async fn run_calibration(socket: &UdpSocket, link: &Link, discover_pmtu: bool, t
                 break;
             };
             if let Ok(outcome) = link.open_packet_outcome(&buf[..n], Instant::now())
-                && let LinkEvent::Probe { round: r, wire_size } = outcome.event
+                && let LinkEvent::Probe {
+                    round: r,
+                    wire_size,
+                } = outcome.event
             {
                 cal.record_probe(r, wire_size as u16);
             }
@@ -1277,7 +1271,7 @@ impl udp::Datagram for TsubasaUdp {
 #[async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let target = format_host_port(&flow.host, flow.port);
+        let target = flow.target.to_string();
         let state = self.ensure_connected().await?;
         let stream = match state.stream_conn.open(target.clone()).await {
             Ok(s) => s,
@@ -1301,7 +1295,7 @@ impl Handler for Outbound {
         if !self.proxy.enable_udp {
             return Ok(None);
         }
-        let target = format!("{UDP_PREFIX}{}", format_host_port(&flow.host, flow.port));
+        let target = format!("{UDP_PREFIX}{}", flow.target);
         let state = self.ensure_connected().await?;
         let stream = match state.stream_conn.open(target.clone()).await {
             Ok(s) => s,

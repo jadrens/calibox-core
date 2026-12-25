@@ -1,7 +1,11 @@
-//! Outer packet carriers (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`,
-//! `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
+//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`,
+//! `adtp-ftcp-tun`, `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod ftcp;
 pub mod mimic;
+pub mod obfs;
+pub mod quic;
 #[cfg(target_os = "linux")]
 pub mod raw;
 pub mod tun;
@@ -41,6 +45,35 @@ pub trait PacketCarrier: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Like `try_send_segments`, returning how many leading segments were accepted by the OS
+    /// (allowing `sendmmsg` partial batch progress without resending accepted segments).
+    fn try_send_segments_count(
+        &self,
+        dst: SocketAddr,
+        data: &[u8],
+        segment: u16,
+    ) -> io::Result<usize> {
+        self.try_send_segments(dst, data, segment).map(|()| {
+            if segment == 0 || data.is_empty() {
+                0
+            } else {
+                data.len().div_ceil(usize::from(segment))
+            }
+        })
+    }
+
+    /// Non-blocking send fast path avoiding `Box::pin` future allocation when the socket is
+    /// immediately writable. Returns `None` on `WouldBlock` or when unsupported.
+    fn try_send_inner(&self, _dst: SocketAddr, _packet: &[u8]) -> Option<io::Result<()>> {
+        None
+    }
+
+    /// Size limit of packets with early data, which leave right behind a `CLIENT_HELLO` to `dst`.
+    /// `None` if the carrier cannot send them.
+    fn max_early_payload(&self, link_mtu: usize, dst: SocketAddr) -> Option<usize> {
+        Some(self.max_inner_payload(link_mtu, dst.is_ipv6()))
+    }
+
     /// Notify the carrier that `peer` passed ADTP packet authentication (e.g. valid
     /// `ClientHello` or authenticated short packet), allowing fallback peer tables to
     /// promote `peer` out of unauthenticated pending slots.
@@ -49,8 +82,42 @@ pub trait PacketCarrier: Send + Sync {
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
 
+    /// How many bytes of packets, plus two for each packet, `send_first` can put into the segment
+    /// that opens a connection to `dst`. `None` if it cannot carry any, and nothing is gained by
+    /// waiting for more packets.
+    fn syn_room(&self, _dst: SocketAddr) -> Option<usize> {
+        None
+    }
+
+    /// Send the packets that begin a connection. Those that fit into `syn_room` share the first
+    /// segment.
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            for packet in packets {
+                self.send_inner(dst, packet).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Receive one complete ADTP inner packet and its source `SocketAddr`.
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)>;
+
+    /// Pop an already-buffered received packet from a prior `recvmmsg` batch, if any.
+    fn try_recv_packet_bytes(&self) -> Option<(bytes::Bytes, SocketAddr)> {
+        None
+    }
+
+    /// Receive one complete ADTP inner packet directly as `Bytes`, enabling `recvmmsg` batching.
+    fn recv_packet_bytes<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> CarrierFuture<'a, (bytes::Bytes, SocketAddr)> {
+        Box::pin(async move {
+            let (n, src) = self.recv_inner(buf).await?;
+            Ok((bytes::Bytes::copy_from_slice(&buf[..n]), src))
+        })
+    }
 }
 
 /// Bind a carrier with explicit server/client role and optional target peer hint.
@@ -65,10 +132,18 @@ pub async fn bind_carrier_with_context(
         CarrierKind::Udp => Ok(Arc::new(
             udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?,
         )),
+        CarrierKind::UdpQuic => {
+            let udp = udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?;
+            Ok(Arc::new(quic::QuicCarrier::new(udp, is_server, opts)?))
+        }
+        CarrierKind::UdpObfs => Ok(Arc::new(obfs::ObfsCarrier::new(
+            udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?,
+            opts.obfs_password.as_deref().unwrap_or_default(),
+        )?)),
         CarrierKind::FtcpTun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
-        CarrierKind::FtcpMimic => Ok(Arc::new(
+        CarrierKind::FtcpDriver => Ok(Arc::new(
             mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
         #[cfg(target_os = "linux")]

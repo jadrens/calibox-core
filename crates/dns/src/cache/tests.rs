@@ -351,7 +351,10 @@ async fn answer_cache_dynamic_grow_shrink_and_zero_cap() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.notify_waiters();
     for h in handles {
-        assert_eq!(h.await.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))]);
+        assert_eq!(
+            h.await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))]
+        );
     }
     assert_eq!(sf_calls.load(Ordering::SeqCst), 1);
 
@@ -724,7 +727,9 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
 
     // Hot short-TTL entry survived; earliest cold long-TTL entry was evicted.
     cache
-        .lookup_or_exchange(&hot_req, None, || async { bail!("hot entry must survive shrink") })
+        .lookup_or_exchange(&hot_req, None, || async {
+            bail!("hot entry must survive shrink")
+        })
         .await
         .unwrap();
 
@@ -773,7 +778,10 @@ async fn answer_cache_m1_decay_recovers_from_cold_flood_and_reacts_to_late_flood
     for _ in 0..4 {
         assert!(cache.get("seed-0.example").is_some());
     }
-    cache.insert("grow-1.example", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))]);
+    cache.insert(
+        "grow-1.example",
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))],
+    );
     assert!(
         cache.stats().1 > 4,
         "cache should recover and grow after decay + hits, got cap={}",

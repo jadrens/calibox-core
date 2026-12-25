@@ -99,7 +99,12 @@ fn matches_exchange_filter(payload: &str, filter_id: u64) -> bool {
     if val.get("exchange_id").and_then(Value::as_u64) == Some(filter_id) {
         return true;
     }
-    if val.get("data").and_then(|d| d.get("id")).and_then(Value::as_u64) == Some(filter_id) {
+    if val
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(Value::as_u64)
+        == Some(filter_id)
+    {
         return true;
     }
     val.get("id").and_then(Value::as_u64) == Some(filter_id)

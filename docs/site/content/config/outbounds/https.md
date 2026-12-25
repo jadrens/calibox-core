@@ -8,7 +8,18 @@ tag: outbounds
 
 # HTTPS 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: corp-https
+    type: https
+    server: proxy.example.org
+    port: 8443
+    auth:
+      username: app
+      password: '<password>'
+```
+
+```yaml full
 outbounds:
   - name: corp-https                            # 名称，不能重复．必填
     type: https                                 # 必填

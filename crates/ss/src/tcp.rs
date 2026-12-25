@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
+use calibox_link::adtp::Streams;
 use calibox_transport::{Handler, Stream};
 use rand::Rng;
 use shadowsocks::{
@@ -30,7 +31,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{Endpoint, SETUP_TIMEOUT, inbound_flow, plugin::ServerPlugin, uot};
+use crate::{Endpoint, SETUP_TIMEOUT, from_address, inbound_flow, plugin::ServerPlugin, uot};
 
 const MAX_CONNECTIONS: usize = 1024;
 const IDLE: Duration = Duration::from_secs(600);
@@ -189,11 +190,12 @@ async fn handle_server_stream(
             ),
         )
         .await??;
+        let target = from_address(&target);
         if let Some(uot_version) = uot::magic_version(&target) {
             ensure!(udp_enabled, "Shadowsocks UDP disabled");
             return uot::serve_stream(client, uot_version, &name, source, handler).await;
         }
-        let flow = inbound_flow(&name, source, &target)?;
+        let flow = inbound_flow(&name, source, target)?;
         let (upstream, close) = timeout_at(deadline, handler.open_tcp(flow)).await??;
         let max_chunk = client.max_chunk();
         return close
@@ -209,12 +211,12 @@ async fn handle_server_stream(
         method,
         endpoint.config.key(),
     );
-    let target = timeout_at(deadline, client.handshake()).await??;
+    let target = from_address(&timeout_at(deadline, client.handshake()).await??);
     if let Some(uot_version) = uot::magic_version(&target) {
         ensure!(udp_enabled, "Shadowsocks UDP disabled");
         return uot::serve_stream(client, uot_version, &name, source, handler).await;
     }
-    let flow = inbound_flow(&name, source, &target)?;
+    let flow = inbound_flow(&name, source, target)?;
     let (upstream, close) = timeout_at(deadline, handler.open_tcp(flow)).await??;
     let server_stream = ServerStream::new(client, method);
     let max_chunk = server_stream.max_chunk;
@@ -264,34 +266,20 @@ pub(super) async fn serve(
         }
         SsListener::Adtp(listener) => {
             let mut tasks = JoinSet::new();
-            let mut conn_tasks = JoinSet::new();
-            let (stream_tx, mut stream_rx) =
-                tokio::sync::mpsc::channel::<(calibox_adtp::AdtpStream, std::net::SocketAddr)>(256);
+            let mut streams = Streams::new(listener);
+            if udp_enabled {
+                let (endpoint, handler) = (endpoint.clone(), handler.clone());
+                let name = name.to_owned();
+                streams = streams.with_datagrams(move |connection, peer| {
+                    let (endpoint, handler) = (endpoint.clone(), handler.clone());
+                    crate::udp::serve_adtp(connection, peer, name.clone(), endpoint, handler)
+                });
+            }
             loop {
                 tokio::select! {
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    accepted = listener.accept() => {
-                        let conn = accepted?;
-                        let peer = conn.peer_addr();
-                        let tx = stream_tx.clone();
-                        conn_tasks.spawn(async move {
-                            loop {
-                                match conn.accept_stream().await {
-                                    Ok(stream) => {
-                                        if tx.send((stream, peer)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(%error, %peer, "SS ADTP connection closed");
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Some((stream, source)) = stream_rx.recv(), if tasks.len() < MAX_CONNECTIONS => {
+                    accepted = streams.next(), if tasks.len() < MAX_CONNECTIONS => {
+                        let (stream, source) = accepted?;
                         let endpoint = endpoint.clone();
                         let handler = handler.clone();
                         let name = name.to_owned();
@@ -521,15 +509,10 @@ async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
 pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stream> {
     let config = &endpoint.config;
     let addr = config.addr();
-    let socket: Stream = if endpoint.adtp.is_some() {
-        ensure!(
-            endpoint.dialer.is_none(),
-            "Shadowsocks over ADTP does not support dialer-proxy"
-        );
-        let stream = endpoint
-            .open_adtp_stream()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing ADTP outbound pool"))?;
+    let mut early = None;
+    let socket: Stream = if let Some(adtp) = &endpoint.adtp {
+        let stream = adtp.stream().await?;
+        early = Some(stream.early_gate());
         Box::new(stream)
     } else {
         endpoint
@@ -537,10 +520,8 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
             .dial(
                 addr.host().as_str(),
                 addr.port(),
-                endpoint.tfo,
-                endpoint.dialer.as_ref(),
-                endpoint.resolver.as_deref(),
-                &endpoint.bind,
+                &endpoint.upstream,
+                &endpoint.options,
             )
             .await?
     };
@@ -553,7 +534,7 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
             target,
         )
         .await?;
-        return Ok(Box::new(client));
+        return Ok(watch_early(client, early));
     }
     let socket = wrap_header_buffer(socket, config.method(), StreamType::Client);
     let stream = CryptoStream::from_stream_with_identity(
@@ -587,7 +568,17 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
     }
     client.write_all(&header).await?;
     client.flush().await?;
-    Ok(Box::new(client))
+    Ok(watch_early(client, early))
+}
+
+fn watch_early<S>(stream: S, gate: Option<calibox_adtp::EarlyGate>) -> Stream
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    match gate {
+        Some(gate) => Box::new(gate.watch(stream)),
+        None => Box::new(stream),
+    }
 }
 
 struct ClientStream {
@@ -925,17 +916,20 @@ mod tests {
         // retry poll presents topped-up L2 = 65535.
         let mut pos = 0usize;
         let l1 = 24575usize;
-        let first = std::future::poll_fn(|cx| match Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]) {
-            Poll::Pending => Poll::Ready(None),
-            Poll::Ready(res) => Poll::Ready(Some(res)),
+        let first = std::future::poll_fn(|cx| {
+            match Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]) {
+                Poll::Pending => Poll::Ready(None),
+                Poll::Ready(res) => Poll::Ready(Some(res)),
+            }
         })
         .await;
         assert!(first.is_none());
 
         while pos < payload.len() {
-            let written = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
-                .await
-                .unwrap();
+            let written =
+                std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
+                    .await
+                    .unwrap();
             assert!(written > 0);
             pos += written;
         }
@@ -1040,15 +1034,18 @@ mod tests {
 
         let mut pos = 0usize;
         let l1 = 24575usize;
-        let first = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]))
-            .await
-            .unwrap_err();
+        let first = std::future::poll_fn(|cx| {
+            Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1])
+        })
+        .await
+        .unwrap_err();
         assert_eq!(first.kind(), io::ErrorKind::Interrupted);
 
         while pos < payload.len() {
-            let written = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
-                .await
-                .unwrap();
+            let written =
+                std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
+                    .await
+                    .unwrap();
             assert!(written > 0);
             pos += written;
         }

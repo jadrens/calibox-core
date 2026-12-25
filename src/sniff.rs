@@ -31,8 +31,13 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
     let mut chunk = [0u8; 4096];
     while buf.len() < MAX_SNIFF_BUF {
         let cap = (MAX_SNIFF_BUF - buf.len()).min(chunk.len());
-        let wait = if buf.is_empty() { sniffer.first_wait(plan) } else { sniffer.timeout() };
-        let read = match tokio::time::timeout_at(start + wait, client.read(&mut chunk[..cap])).await {
+        let wait = if buf.is_empty() {
+            sniffer.first_wait(plan)
+        } else {
+            sniffer.timeout()
+        };
+        let read = match tokio::time::timeout_at(start + wait, client.read(&mut chunk[..cap])).await
+        {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => n,
             Ok(Err(err)) => return Err(err.into()),
@@ -289,9 +294,7 @@ impl AsyncWrite for SniffingTcpStream {
             }
             let take = data.len().min(MAX_SNIFF_BUF - buffering.buf.len());
             buffering.buf.extend_from_slice(&data[..take]);
-            let status = buffering
-                .sniffer
-                .sniff_tcp(buffering.plan, &buffering.buf);
+            let status = buffering.sniffer.sniff_tcp(buffering.plan, &buffering.buf);
             let done = match status {
                 SniffStatus::Matched(res) => Some(Some(res)),
                 SniffStatus::NotMatched => Some(None),
@@ -492,9 +495,7 @@ impl Datagram for SniffingUdp {
         let UdpState::Pending(pending) = &mut self.state else {
             anyhow::bail!("UDP sniffed session failed");
         };
-        let status = pending
-            .quic_sniffer
-            .feed(&pending.sniffer, &packet);
+        let status = pending.quic_sniffer.feed(&pending.sniffer, &packet);
         pending.buffered.push(packet);
         let done = match status {
             SniffStatus::Matched(res) => Some(Some(res)),
@@ -536,6 +537,7 @@ mod tests {
     use super::*;
     use crate::{Config, Engine, platform::Native};
     use calibox_transport::Handler;
+    use calibox_transport::{Origin, Target};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -556,14 +558,10 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: target.ip().to_string(),
-            port: target.port(),
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let mut stream = engine.connect(flow).await?;
         let request = b"GET / HTTP/1.1\r\nHost: late.test\r\n\r\n";
         stream.write_all(&request[..3]).await?;
@@ -629,19 +627,15 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: "slow.test".into(),
-            port,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("slow.test", port),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         let plan = dispatcher
             .sniffer
-            .udp_plan(flow.source, None, "slow.test", port, false)
+            .udp_plan(flow.origin.client.source, None, "slow.test", port, false)
             .expect("QUIC sniffing applies to this flow");
         let mut udp = SniffingUdp::new(dispatcher, flow, pre, None, None, plan);
         // One packet is buffered and sniffing still wants more when the timeout fires.
@@ -679,7 +673,11 @@ route:
         peer.write_all(&[5, 0]).await?;
         let mut head = [0; 5];
         peer.read_exact(&mut head).await?;
-        let len = if head[3] == 3 { usize::from(head[4]) } else { 3 };
+        let len = if head[3] == 3 {
+            usize::from(head[4])
+        } else {
+            3
+        };
         let mut host = vec![0; len + 2];
         peer.read_exact(&mut host).await?;
         host.truncate(len);
@@ -687,7 +685,11 @@ route:
         peer.write_all(b"220 hi").await?;
         // Wait for the client to close.
         peer.read_to_end(&mut Vec::new()).await?;
-        Ok(if head[3] == 3 { String::from_utf8(host)? } else { "address".into() })
+        Ok(if head[3] == 3 {
+            String::from_utf8(host)?
+        } else {
+            "address".into()
+        })
     }
 
     /// Sends the parts, each after its delay, and returns the sniffed target and the time until
@@ -706,14 +708,10 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), true, None)?);
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: "192.0.2.1".into(),
-            port,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("192.0.2.1", port),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let target = tokio::spawn(greeting_proxy(proxy));
         let start = std::time::Instant::now();
         let client: Stream = if spliced {
@@ -752,13 +750,19 @@ route:
             for port in [587, 25] {
                 let (target, waited) = greet(port, spliced, &[]).await?;
                 assert_eq!(target, "address");
-                assert!(waited < Duration::from_secs(1), "port {port} waited {waited:?}");
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "port {port} waited {waited:?}"
+                );
             }
             // A client that speaks first keeps the whole timeout for the rest of its request.
             let parts: [(u64, &[u8]); 2] = [(0, &request[..9]), (100, &request[9..])];
             assert_eq!(greet(587, spliced, &parts).await?.0, "slow.test");
             // Other ports wait for a slow client.
-            assert_eq!(greet(8080, spliced, &[(100, request)]).await?.0, "slow.test");
+            assert_eq!(
+                greet(8080, spliced, &[(100, request)]).await?.0,
+                "slow.test"
+            );
             let (target, waited) = greet(8080, spliced, &[]).await?;
             assert_eq!(target, "address");
             assert!(waited >= Duration::from_secs(2));

@@ -197,7 +197,9 @@ fn dconf_db_name() -> String {
 fn parse_gvariant_string(raw: &str) -> Result<String> {
     let bytes = raw.as_bytes();
     ensure!(
-        bytes.len() >= 2 && (bytes[0] == b'\'' || bytes[0] == b'"') && bytes[bytes.len() - 1] == bytes[0],
+        bytes.len() >= 2
+            && (bytes[0] == b'\'' || bytes[0] == b'"')
+            && bytes[bytes.len() - 1] == bytes[0],
         "invalid GVariant string literal {raw:?}"
     );
     let quote = bytes[0] as char;
@@ -262,7 +264,10 @@ fn encode_gvariant_v(kind: ValueKind, text: &str) -> Result<Vec<u8>> {
     match kind {
         ValueKind::Str => {
             let s = parse_gvariant_string(text)?;
-            ensure!(!s.contains('\0'), "NUL byte not permitted in GVariant string");
+            ensure!(
+                !s.contains('\0'),
+                "NUL byte not permitted in GVariant string"
+            );
             let mut out = Vec::with_capacity(s.len() + 3);
             out.extend_from_slice(s.as_bytes());
             out.push(0); // string NUL terminator
@@ -378,7 +383,13 @@ fn gvdb_djb_hash(key: &[u8]) -> u32 {
     h
 }
 
-fn gvdb_item_path(data: &[u8], ht: &[u8], items_off: usize, n_items: usize, mut idx: usize) -> Option<Vec<u8>> {
+fn gvdb_item_path(
+    data: &[u8],
+    ht: &[u8],
+    items_off: usize,
+    n_items: usize,
+    mut idx: usize,
+) -> Option<Vec<u8>> {
     let mut segments: Vec<&[u8]> = Vec::new();
     for _ in 0..32 {
         if idx >= n_items {
@@ -618,7 +629,10 @@ fn connect_session_bus(timeout: Duration) -> Result<UnixStream> {
     }
 
     Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "D-Bus session bus socket not found")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "D-Bus session bus socket not found",
+        )
     }))
     .context("connect to D-Bus session bus")
 }
@@ -781,7 +795,10 @@ fn dconf_set(spec: &KeySpec, value: &str) -> Result<()> {
             break;
         }
     }
-    ensure!(line.starts_with(b"OK "), "D-Bus session SASL EXTERNAL rejected");
+    ensure!(
+        line.starts_with(b"OK "),
+        "D-Bus session SASL EXTERNAL rejected"
+    );
     stream.write_all(b"BEGIN\r\n")?;
 
     dbus_session_call(
@@ -932,7 +949,8 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&tmp, bytes).with_context(|| format!("write temporary file {}", tmp.display()))?;
     if let Err(err) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("rename {} to {}", tmp.display(), target.display()));
+        return Err(err)
+            .with_context(|| format!("rename {} to {}", tmp.display(), target.display()));
     }
     Ok(())
 }

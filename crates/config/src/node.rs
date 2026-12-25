@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::BindAddresses;
+use crate::{AdtpTransport, BindAddresses, Network, Protocol, Role, Udp};
 
 #[derive(Deserialize, Clone)]
 pub struct Node {
@@ -122,9 +122,34 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
 }
 
 impl Node {
+    pub fn protocol(&self) -> Option<&'static Protocol> {
+        Protocol::find(&self.kind)
+    }
+
+    pub fn role(&self) -> Role {
+        self.protocol().map_or(Role::Proxy, |p| p.role)
+    }
+
     /// Whether the protocol itself runs over UDP, so that a dialer must support it.
     pub fn runs_over_udp(&self) -> bool {
-        matches!(self.kind.as_str(), "hy2" | "wireguard" | "tsubasa")
+        self.protocol().is_some_and(|p| p.network == Network::Udp)
+    }
+
+    /// Whether a listener of this node occupies TCP and UDP ports.
+    pub fn listen_networks(&self) -> (bool, bool) {
+        if let Some(adtp) = self.adtp_transport() {
+            return (adtp.tcp, adtp.udp);
+        }
+        match self.protocol().map_or(Network::Tcp, |p| p.network) {
+            Network::Tcp => (true, false),
+            Network::Udp => (false, true),
+            Network::Both => (self.enabled("enable-tcp"), self.enabled("enable-udp")),
+        }
+    }
+
+    fn enabled(&self, key: &str) -> bool {
+        let value = self.options.get(key).and_then(Value::as_bool);
+        value.unwrap_or(true)
     }
 
     /// Returns where a Tailscale outbound keeps its identity, by default a folder with its name.
@@ -134,23 +159,28 @@ impl Node {
         }
         // Names may have characters that a path cannot have.
         let name: String = (self.name.chars())
-            .map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || "-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
-        let dir = data_dir.unwrap_or(Path::new(".")).join("tailscale").join(name);
+        let dir = data_dir
+            .unwrap_or(Path::new("."))
+            .join("tailscale")
+            .join(name);
         let text = dir.to_str().context("invalid data-dir")?;
         self.options.insert("state-dir".into(), text.into());
         Ok(dir)
     }
 
     pub fn udp_enabled(&self) -> bool {
-        match self.kind.as_str() {
-            "direct" | "direct-lab" | "socks5" | "mixed" => true,
-            "tproxy" | "vless" | "hy2" | "tsubasa" | "wireguard" | "tailscale" | "ss" | "ss2022" => self
-                .options
-                .get("enable-udp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            _ => false,
+        match self.protocol().map_or(Udp::Never, |p| p.udp) {
+            Udp::Never => false,
+            Udp::Always => true,
+            Udp::Optional => self.enabled("enable-udp"),
         }
     }
 
@@ -160,8 +190,7 @@ impl Node {
 
     /// The ports a Hysteria 2 node hops between.
     pub fn hop_ports(&self) -> Option<&str> {
-        let quic = self.options.get("quic").filter(|_| self.kind == "hy2")?;
-        quic.get("hop-ports").and_then(Value::as_str)
+        self.options.get("quic")?.get("hop-ports")?.as_str()
     }
 
     pub fn transport_type(&self) -> Option<&str> {
@@ -172,23 +201,17 @@ impl Node {
             .and_then(Value::as_str)
     }
 
-    pub fn adtp_transport_type(&self) -> Option<&str> {
-        if !matches!(self.kind.as_str(), "vless" | "ss" | "ss2022") {
-            return None;
-        }
-        match self.transport_type() {
-            Some(t @ ("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")) => Some(t),
-            _ => None,
-        }
+    pub fn adtp_transport(&self) -> Option<&'static AdtpTransport> {
+        self.protocol().filter(|p| p.adtp)?;
+        AdtpTransport::find(self.transport_type()?)
     }
 
     pub fn uses_adtp_transport(&self) -> bool {
-        self.adtp_transport_type().is_some()
+        self.adtp_transport().is_some()
     }
 
     pub fn uses_external_sip003_transport(&self) -> bool {
-        matches!(self.kind.as_str(), "ss" | "ss2022")
-            && self.transport_type() == Some("tcp-plug-sip003")
+        self.transport_type() == Some("tcp-plug-sip003")
     }
 
     pub fn set_transport_adtp_udp(&mut self) -> bool {
@@ -198,10 +221,12 @@ impl Node {
         transport.insert("type".into(), Value::String("adtp-udp".into()));
         if let Some(Value::Object(cfg)) = transport.get_mut("config") {
             for key in [
-                "ebpf-iface",
+                "driver-type",
+                "driver-iface",
                 "ebpf-object",
                 "tun-name",
                 "tun-ip",
+                "enable-tfo",
                 "allow-udp-fallback",
             ] {
                 cfg.remove(key);
@@ -211,7 +236,7 @@ impl Node {
     }
 
     pub fn set_transport_tcp(&mut self) -> bool {
-        if self.adtp_transport_type().is_none() {
+        if self.adtp_transport().is_none() {
             return false;
         }
         self.options
@@ -279,10 +304,7 @@ impl Node {
                 .get("type")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase());
-            if matches!(
-                ttype.as_deref(),
-                Some("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")
-            ) {
+            if ttype.as_deref().and_then(AdtpTransport::find).is_some() {
                 return false;
             }
             if ttype.as_deref().is_some_and(is_tls_or_reality_name) {
@@ -313,42 +335,8 @@ impl Node {
     /// Returns `true` if the node has transport-layer (outer TLS/REALITY) or
     /// protocol-layer encryption that remains active after dropping ADTP.
     pub fn has_transport_or_protocol_encryption(&self) -> bool {
-        if self.has_outer_tls_or_reality() {
-            return true;
-        }
-        match self.kind.trim().to_ascii_lowercase().as_str() {
-            "ss" | "shadowsocks" | "ss2022" => self
-                .options
-                .get("cipher")
-                .or_else(|| self.options.get("method"))
-                .and_then(Value::as_str)
-                .is_some_and(|c| {
-                    let norm = c.trim().to_ascii_lowercase();
-                    !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
-                }),
-            "trojan" | "anytls" | "hy2" | "hysteria2" | "tsubasa" | "wireguard" | "tailscale" => true,
-            "vmess" => match self
-                .options
-                .get("cipher")
-                .or_else(|| self.options.get("security"))
-                .and_then(Value::as_str)
-            {
-                Some(c) => {
-                    let norm = c.trim().to_ascii_lowercase();
-                    !norm.is_empty() && !matches!(norm.as_str(), "none" | "zero")
-                }
-                None => true,
-            },
-            "vless" => self
-                .options
-                .get("encryption")
-                .and_then(Value::as_str)
-                .is_some_and(|enc| {
-                    let norm = enc.trim();
-                    !norm.is_empty() && !norm.eq_ignore_ascii_case("none")
-                }),
-            _ => false,
-        }
+        let encrypts = self.protocol().map(|p| p.encrypts);
+        self.has_outer_tls_or_reality() || encrypts.is_some_and(|f| f(&self.options))
     }
 
     /// Returns `true` if a non-system TCP congestion control configuration is
@@ -393,7 +381,9 @@ impl Node {
     pub fn uses_ebpf_congestion(&self) -> bool {
         let transport = self.options.get("transport");
         self.tcp_congestion_requires_ebpf()
-            || transport.and_then(|t| t.get("type")).and_then(Value::as_str)
+            || transport
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
                 == Some("dirtls-reality-vision")
                 && transport
                     .and_then(|t| t.get("config"))
@@ -475,7 +465,7 @@ impl Node {
 
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
         let mut fields = self.options.clone();
-        if matches!(self.kind.as_str(), "http" | "https" | "socks5" | "mixed") {
+        if self.protocol().is_some_and(|p| p.local_proxy) {
             fields.insert("type".into(), Value::String(self.kind.clone()));
         }
         serde_json::from_value(Value::Object(fields))

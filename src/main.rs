@@ -19,22 +19,21 @@ fn main() -> Result<()> {
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::registry()
             .with(
-                tracing_subscriber::fmt::layer()
-                    .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
+                tracing_subscriber::fmt::layer().with_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+                ),
             )
             .with(calibox_webapi::monitor::log_layer())
             .init();
     } else {
         tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer().with_filter(
-                    tracing_subscriber::filter::filter_fn(|meta| {
-                        // Reports every idle WireGuard peer as an error.
-                        !meta.target().starts_with("boringtun")
-                            && calibox_webapi::monitor::allows_tracing_level(meta.level())
-                    }),
-                ),
-            )
+            .with(tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::filter::filter_fn(|meta| {
+                    // Reports every idle WireGuard peer as an error.
+                    !meta.target().starts_with("boringtun")
+                        && calibox_webapi::monitor::allows_tracing_level(meta.level())
+                }),
+            ))
             .with(calibox_webapi::monitor::log_layer())
             .init();
     }
@@ -57,10 +56,7 @@ fn main() -> Result<()> {
             "-t" | "--check" => check = true,
             "-d" => workdir = Some(args.next().context("missing workdir path")?.into()),
             "-ext-ctl" => {
-                ext_ctl = Some(
-                    args.next()
-                        .context("missing external controller address")?,
-                )
+                ext_ctl = Some(args.next().context("missing external controller address")?)
             }
             "-h" | "--help" => {
                 println!(

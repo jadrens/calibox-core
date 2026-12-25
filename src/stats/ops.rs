@@ -53,7 +53,6 @@ pub struct StatsOps {
     pub wrap_meter_tcp: fn(stream: Stream, meter: Meter) -> Stream,
 }
 
-
 fn meter_noop_io(_inner: &MeterInner, _n: usize) {}
 fn meter_noop_drop(_inner: &mut MeterInner) {}
 
@@ -156,9 +155,7 @@ fn meter_conn_upload<const CONN: bool, const USERS: bool, const PERSIST: bool>(
         } else {
             s.connection.upload.fetch_add(n as u64, Ordering::Release);
         }
-        if USERS
-            && let Some(acc) = &s.account
-        {
+        if USERS && let Some(acc) = &s.account {
             acc.upload(n);
         }
         if PERSIST {
@@ -186,9 +183,7 @@ fn meter_conn_download<const CONN: bool, const USERS: bool, const PERSIST: bool>
         } else {
             s.connection.download.fetch_add(n as u64, Ordering::Release);
         }
-        if USERS
-            && let Some(acc) = &s.account
-        {
+        if USERS && let Some(acc) = &s.account {
             acc.download(n);
         }
         if PERSIST {
@@ -370,16 +365,17 @@ fn wrap_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERS
 ) -> Stream {
     if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
         if is_direct && (stream.as_ref() as &dyn std::any::Any).is::<tokio::net::TcpStream>() {
-            if let Ok(raw) = (stream as Box<dyn std::any::Any + Send>).downcast::<tokio::net::TcpStream>() {
+            if let Ok(raw) =
+                (stream as Box<dyn std::any::Any + Send>).downcast::<tokio::net::TcpStream>()
+            {
                 return Box::new(DirectPassthrough(*raw, None));
             }
             return Box::new(tokio::io::empty());
         }
         return stream;
     }
-    let meter = open_fn::<CONN, APPS, USERS, PERSIST>(
-        stats, flow, route, "tcp", account, user_name, close,
-    );
+    let meter =
+        open_fn::<CONN, APPS, USERS, PERSIST>(stats, flow, route, "tcp", account, user_name, close);
     wrap_meter_tcp_fn::<CONN, APPS, USERS>(stream, meter)
 }
 
@@ -395,9 +391,8 @@ fn wrap_udp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERS
     if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
         return session;
     }
-    let meter = open_fn::<CONN, APPS, USERS, PERSIST>(
-        stats, flow, route, "udp", account, user_name, close,
-    );
+    let meter =
+        open_fn::<CONN, APPS, USERS, PERSIST>(stats, flow, route, "udp", account, user_name, close);
     if matches!(meter.inner, MeterInner::None) {
         return session;
     }

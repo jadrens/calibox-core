@@ -65,7 +65,10 @@ impl CongestionController for Copa {
 
         // Competitive mode: if loss occurs, halve delta down to 0.05; recover gently when queue is empty.
         let smoothed_dq_us = self.srtt_us.saturating_sub(self.min_rtt_us);
-        let eff_dq_us = (smoothed_dq_us.saturating_mul(3).saturating_add(queueing_delay_us)) / 4;
+        let eff_dq_us = (smoothed_dq_us
+            .saturating_mul(3)
+            .saturating_add(queueing_delay_us))
+            / 4;
         if lost_bytes > 0 {
             self.delta = (self.delta * 0.5).max(0.05);
         } else if eff_dq_us < 5_000 {
@@ -81,7 +84,8 @@ impl CongestionController for Copa {
             let inc = (self.velocity * mss / (self.delta * (self.cwnd as f64 / mss).max(1.0)))
                 * (phys_acked_bytes as f64 / mss).max(1.0);
             self.cwnd = ((self.cwnd as f64) + inc)
-                .clamp(INITIAL_CWND_BYTES as f64, MAX_CWND_BYTES as f64) as u64;
+                .clamp(INITIAL_CWND_BYTES as f64, MAX_CWND_BYTES as f64)
+                as u64;
         } else {
             self.velocity = 1.0;
             let dec = (mss / (self.delta * (self.cwnd as f64 / mss).max(1.0)))

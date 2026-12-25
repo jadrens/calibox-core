@@ -57,8 +57,11 @@ fn read_question(packet: &[u8], offset: usize) -> Result<(String, u16, u16, usiz
 
 /// Spins up a mock UDP DNS server that captures every raw query packet and answers
 /// with an A record (`203.0.113.77`) for the resolved Q1 domain.
-async fn spawn_capturing_udp_server()
--> Result<(SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>, tokio::task::JoinHandle<()>)> {
+async fn spawn_capturing_udp_server() -> Result<(
+    SocketAddr,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+    tokio::task::JoinHandle<()>,
+)> {
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let addr = socket.local_addr()?;
     let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -127,7 +130,9 @@ async fn lab_split_labels_pointer_end_to_end() -> Result<()> {
     }))?;
     let resolver = Resolver::new(cfg, "")?;
 
-    let addrs = resolver.direct_addresses("www.split.example.test", 443).await?;
+    let addrs = resolver
+        .direct_addresses("www.split.example.test", 443)
+        .await?;
     assert_eq!(addrs, vec!["203.0.113.77:443".parse::<SocketAddr>()?]);
 
     let raw_resp = resolver
@@ -243,7 +248,10 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
         let (q1, t1, _, q2_off, _) = read_question(pkt, 12)?;
         let (q2, t2, c2, _, hops) = read_question(pkt, q2_off)?;
         assert_eq!((q1.as_str(), t1), ("q2txt.example.test", 1));
-        assert_eq!((q2.as_str(), t2, c2, hops), ("q2txt.example.test", 16, 1, 1));
+        assert_eq!(
+            (q2.as_str(), t2, c2, hops),
+            ("q2txt.example.test", 16, 1, 1)
+        );
     }
 
     // 5. Per-URL override: domain-in-edns0.
@@ -270,7 +278,9 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
         "ns": [format!("lab://{addr}?strategy=deep-pointer-chain&depth=22")]
     }))?;
     let resolver = Resolver::new(cfg, "")?;
-    let addrs = resolver.direct_addresses("override-depth.example.test", 80).await?;
+    let addrs = resolver
+        .direct_addresses("override-depth.example.test", 80)
+        .await?;
     assert_eq!(addrs, vec!["203.0.113.77:80".parse::<SocketAddr>()?]);
     {
         let packets = captured.lock().unwrap();
@@ -335,7 +345,10 @@ fn lab_rejects_invalid_urls_and_configs() -> Result<()> {
         "ns": ["lab://1.1.1.1", "lab://8.8.8.8:53?strategy=split-labels-pointer"]
     }))?;
     assert_eq!(good.lab.q2_type, DnsLabQ2Type::Any);
-    assert_eq!(DnsLabConfig::default().strategy, DnsLabStrategy::SplitLabelsPointer);
+    assert_eq!(
+        DnsLabConfig::default().strategy,
+        DnsLabStrategy::SplitLabelsPointer
+    );
     let _ = Resolver::new(good, "")?;
     Ok(())
 }

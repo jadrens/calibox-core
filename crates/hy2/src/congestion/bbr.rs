@@ -242,9 +242,9 @@ fn bytes_from_bandwidth_and_time_delta(bandwidth: Bandwidth, delta: Nanos) -> By
 
 /// `bdpFromRttAndBandwidth`.
 fn bdp_from_rtt_and_bandwidth(rtt: Nanos, bandwidth: Bandwidth) -> ByteCount {
-    let bytes =
-        (i128::from(rtt) * i128::from(bandwidth) / i128::from(BYTES_PER_SECOND * SECOND as u64))
-            .clamp(0, i128::from(ByteCount::MAX));
+    let bytes = (i128::from(rtt) * i128::from(bandwidth)
+        / i128::from(BYTES_PER_SECOND * SECOND as u64))
+    .clamp(0, i128::from(ByteCount::MAX));
     bytes as ByteCount
 }
 
@@ -793,7 +793,10 @@ impl BbrSender {
             && (!has_losses || sustained_random_loss)
             && prior_in_flight < probe_target
             && (!sustained_random_loss
-                || now <= self.last_cycle_start.wrapping_add(self.min_rtt_estimate().wrapping_mul(2)))
+                || now
+                    <= self
+                        .last_cycle_start
+                        .wrapping_add(self.min_rtt_estimate().wrapping_mul(2)))
         {
             should_advance_gain_cycling = false;
         }
@@ -1041,7 +1044,9 @@ impl BbrSender {
         // Under sustained random loss, allow ProbeBw's 1.25x probe-up phase to
         // actually put 1.25 * loss_compensation() * BDP in flight while in recovery.
         let sustained_loss_floor = if self.loss_rate > SUSTAINED_RANDOM_LOSS_THRESHOLD {
-            Some(self.target_congestion_window(self.pacing_gain.max(1.0) * self.loss_compensation()))
+            Some(
+                self.target_congestion_window(self.pacing_gain.max(1.0) * self.loss_compensation()),
+            )
         } else {
             None
         };

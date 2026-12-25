@@ -8,52 +8,161 @@ tag: inbounds
 
 # Shadowsocks 入站
 
-```yaml
-inbounds:
-  - name: local-ss                              # 名称，不能重复．必填
-    type: ss                                    # ss | ss2022．必填
-    listen: '127.0.0.1:17895'                   # IP:port 或列表．必填
-    # interface-name: eth0                      # 绑定网卡．默认：不绑定
-    cipher: aes-128-gcm                         # 见下文 cipher．必填
-    password: '<password>'                      # ss2022 填写 Base64 密钥
-    # user: alice                               # 代替 password，引用顶层 users
-    # enable-udp: true                          # 原生 UDP 和 UoT．默认：true
+```yaml typical tcp
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:      # 默认的传输，可以省略整个 transport
+      type: tcp
+```
 
-    # transport:                                # 默认：type 为 tcp
-    #   type: tcp                               # 原生 TCP
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml full tcp
+<!-- quote: yaml-ss-inbound -->
 
-    # transport:                                # simple-obfs．transport 只能选择一种
-    #   type: tcp-plug-obfs
-    #   config:
-    #     mode: http                            # http | tls．默认：http
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
 
-    # transport:                                # v2ray-plugin
-    #   type: ws-plug-v2ray
-    #   config:
-    #     host: ws.example.org                  # 只接受该 Host．默认：不限
-    #     path: /ws                             # 与客户端相同．默认：/，不限路径
-    #     mode: websocket                       # 唯一可用的值．默认：websocket
-    #     mux: false                            # 唯一可用的值．默认：false
-    #     tls: false                            # 默认：false
-    #     # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
-    #     # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml typical tcp-plug-obfs
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http
+```
 
-    # transport:                                # 外部 SIP003 插件
-    #   type: tcp-plug-sip003
-    #   config:
-    #     plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
-    #     # opts: 'mode=example'                # 插件的参数．默认：无
+```yaml full tcp-plug-obfs
+<!-- quote: yaml-ss-inbound -->
 
-    # transport:                                # ADTP，用于丢包的线路
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-server -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http                            # http | tls．默认：http
+        # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical ws-plug-v2ray
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org
+        path: /ws
+        tls: true
+        certificate: ./certs/fullchain.pem
+        private-key: ./certs/key.pem
+```
+
+```yaml full ws-plug-v2ray
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org                  # 只接受该 Host．默认：不限
+        path: /ws                             # 与客户端相同．默认：/，不限路径
+        mode: websocket                       # 唯一可用的值．默认：websocket
+        mux: false                            # 唯一可用的值．默认：false
+        tls: false                            # 默认：false
+        # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
+        # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
+        # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical tcp-plug-sip003
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin
+```
+
+```yaml full tcp-plug-sip003
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+        # opts: 'mode=example'                # 插件的参数．默认：无
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
 ```
 
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022．两者字段相同，只有 `cipher` 的取值和 `password` 的格式不同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
@@ -72,7 +181,7 @@ inbounds:
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `ebpf-iface` 或 `tun-name`．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `driver-iface` 或 `tun-name`．
 
 **`cipher`**: `string`
 
@@ -127,7 +236,7 @@ transport:
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | 内置的 simple-obfs，伪装成 HTTP 或 TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | 内置的 v2ray-plugin，使用 WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | 外部 SIP003 插件 |
-| [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+<!-- quote: adtp/table -->
 
 插件的 `config` 也可以写成以分号分隔的 SIP003 字符串．
 
@@ -143,7 +252,8 @@ transport:
 transport:
   type: tcp-plug-obfs
   config:
-    mode: http
+    mode: http                            # http | tls．默认：http
+    # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`mode`**: `string`
@@ -152,7 +262,7 @@ transport:
 
 ### `type: ws-plug-v2ray`
 
-```yaml
+```yaml typical
 transport:
   type: ws-plug-v2ray
   config:
@@ -161,6 +271,20 @@ transport:
     tls: true
     certificate: ./certs/fullchain.pem
     private-key: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org                  # 只接受该 Host．默认：不限
+    path: /ws                             # 与客户端相同．默认：/，不限路径
+    mode: websocket                       # 唯一可用的值．默认：websocket
+    mux: false                            # 唯一可用的值．默认：false
+    tls: false                            # 默认：false
+    # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
+    # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
+    # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`host`**: `string`
@@ -193,8 +317,8 @@ WebSocket 路径，两端一致．默认为 `/`，接受任意路径．
 transport:
   type: tcp-plug-sip003
   config:
-    plugin: /usr/local/bin/my-plugin
-    opts: 'mode=example'
+    plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+    # opts: 'mode=example'                # 插件的参数．默认：无
 ```
 
 **`plugin`**: `string`
@@ -207,23 +331,4 @@ transport:
 
 > 注意：该传输不支持 `interface-name`．
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`：标准 UDP，不需要特权．
-- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
-- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
-- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
-
-三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-server -->
+<!-- quote: adtp/sections-server -->

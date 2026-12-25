@@ -1,29 +1,50 @@
 use std::path::PathBuf;
 
+use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
+use super::protocol::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, or
+/// `adtp-ftcp-raw`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
-    FtcpMimic,
+    UdpQuic,
+    UdpObfs,
+    FtcpDriver,
     FtcpTun,
     FtcpRaw,
 }
 
 impl CarrierKind {
+    pub fn is_fake_tcp(self) -> bool {
+        matches!(self, Self::FtcpDriver | Self::FtcpTun | Self::FtcpRaw)
+    }
+
     /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
-    /// `ebpf-iface` and `tun-name` instead.
+    /// `driver-iface` and `tun-name` instead.
     pub fn supports_interface_name(self) -> bool {
-        matches!(self, Self::Udp | Self::FtcpRaw)
+        matches!(
+            self,
+            Self::Udp | Self::UdpObfs | Self::UdpQuic | Self::FtcpRaw
+        )
     }
 }
 
-/// eBPF object source for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+/// Kernel driver of `adtp-ftcp-driver`. `Default` picks the best one available, eBPF today.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriverType {
+    #[default]
+    Default,
+    Ebpf,
+}
+
+/// eBPF object source for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EbpfObject {
     #[default]
@@ -45,7 +66,10 @@ impl EbpfObject {
 }
 
 impl Serialize for EbpfObject {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::BuiltIn => serializer.serialize_str("built-in"),
             Self::Path(p) => serializer.serialize_str(&p.to_string_lossy()),
@@ -122,7 +146,9 @@ impl TunIpCidr {
                     return Err(format!("tun-ip '{raw}' cannot use unspecified ::"));
                 }
                 if !(1..=126).contains(&prefix_len) {
-                    return Err(format!("IPv6 tun-ip '{raw}' prefix length must be in 1..=126"));
+                    return Err(format!(
+                        "IPv6 tun-ip '{raw}' prefix length must be in 1..=126"
+                    ));
                 }
             }
         }
@@ -158,7 +184,10 @@ impl std::fmt::Display for TunIpCidr {
 }
 
 impl Serialize for TunIpCidr {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
     }
 }
@@ -170,20 +199,37 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-ftcp-mimic` and `adtp-ftcp-tun`.
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver` and
+/// `adtp-ftcp-tun`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
-    /// Physical NIC name for `adtp-ftcp-mimic` eBPF TC/XDP attachment (auto-detected if `None`).
-    pub ebpf_iface: Option<String>,
-    /// eBPF object for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+    /// Server name in the ClientHello of `adtp-udp-quic`. Clients only.
+    pub sni: Option<String>,
+    /// HTTP/3 site that `adtp-udp-quic` shows to strangers. Servers only.
+    pub target: Option<String>,
+    /// Whether `adtp-udp-quic` clients resume sessions with 0-RTT packets.
+    #[serde(skip)]
+    pub zero_rtt: bool,
+    /// Keys of `adtp-udp-quic`: one for a client, all of them for a server.
+    #[serde(skip)]
+    pub psks: Vec<[u8; 32]>,
+    /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    /// Kernel driver of `adtp-ftcp-driver`.
+    pub driver_type: DriverType,
+    /// Physical NIC name for `adtp-ftcp-driver` eBPF TC/XDP attachment (auto-detected if `None`).
+    pub driver_iface: Option<String>,
+    /// eBPF object for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
     pub ebpf_object: EbpfObject,
     /// Dedicated TUN device name for `adtp-ftcp-tun` (optional, auto-assigned if `None`).
     pub tun_name: Option<String>,
     /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `adtp-ftcp-tun` (auto-allocated if `None`).
     pub tun_ip: Option<TunIpCidr>,
-    /// Allow a server-side `adtp-ftcp-mimic` listener to also accept plain `adtp-udp` packets on the same port.
+    /// Allow a server-side `adtp-ftcp-driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
+    /// TCP Fast Open for the Fake-TCP carriers: the first packets travel in the SYN.
+    pub enable_tfo: bool,
     /// Optional socket/egress binding (interface, source IP, routing mark).
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
@@ -191,27 +237,85 @@ pub struct CarrierOptions {
 
 impl CarrierOptions {
     pub fn validate_for_carrier(&self, carrier: CarrierKind) -> Result<()> {
-        if carrier != CarrierKind::FtcpMimic {
-            if self.ebpf_iface.is_some() {
+        if let Some(sni) = &self.sni {
+            if carrier != CarrierKind::UdpQuic {
                 return Err(AdtpError::InvalidConfig(
-                    "ebpf-iface is only valid on adtp-ftcp-mimic transport".into(),
+                    "sni is only valid on adtp-udp-quic transport".into(),
+                ));
+            }
+            if !is_host_name(sni) {
+                return Err(AdtpError::InvalidConfig(
+                    "sni must be a host name such as 'www.example.com'".into(),
+                ));
+            }
+        }
+        if let Some(target) = &self.target {
+            if carrier != CarrierKind::UdpQuic {
+                return Err(AdtpError::InvalidConfig(
+                    "target is only valid on adtp-udp-quic transport".into(),
+                ));
+            }
+            if crate::carrier::quic::Target::parse(target).is_none() {
+                return Err(AdtpError::InvalidConfig(
+                    "target must be host:port or a local port".into(),
+                ));
+            }
+        }
+        if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-udp-quic transport requires a psk".into(),
+            ));
+        }
+        match &self.obfs_password {
+            Some(_) if carrier != CarrierKind::UdpObfs => {
+                return Err(AdtpError::InvalidConfig(
+                    "obfs-password is only valid on adtp-udp-obfs transport".into(),
+                ));
+            }
+            None if carrier == CarrierKind::UdpObfs => {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-udp-obfs transport requires obfs-password".into(),
+                ));
+            }
+            Some(password) if !(4..=4096).contains(&password.len()) => {
+                return Err(AdtpError::InvalidConfig(
+                    "obfs-password must be 4 to 4096 bytes".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        if self.enable_tfo && !carrier.is_fake_tcp() {
+            return Err(AdtpError::InvalidConfig(
+                "enable-tfo is only valid on adtp-ftcp-* transports".into(),
+            ));
+        }
+        if carrier != CarrierKind::FtcpDriver {
+            if self.driver_type != DriverType::Default {
+                return Err(AdtpError::InvalidConfig(
+                    "driver-type is only valid on adtp-ftcp-driver transport".into(),
+                ));
+            }
+            if self.driver_iface.is_some() {
+                return Err(AdtpError::InvalidConfig(
+                    "driver-iface is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
             if !self.ebpf_object.is_built_in() {
                 return Err(AdtpError::InvalidConfig(
-                    "ebpf-object is only valid on adtp-ftcp-mimic transport".into(),
+                    "ebpf-object is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
             if self.allow_udp_fallback {
                 return Err(AdtpError::InvalidConfig(
-                    "allow-udp-fallback is only valid on adtp-ftcp-mimic transport".into(),
+                    "allow-udp-fallback is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
-        } else if let Some(ref iface) = self.ebpf_iface
+        } else if let Some(ref iface) = self.driver_iface
             && iface.trim().is_empty()
         {
             return Err(AdtpError::InvalidConfig(
-                "ebpf-iface cannot be empty".into(),
+                "driver-iface cannot be empty".into(),
             ));
         }
 
@@ -232,5 +336,127 @@ impl CarrierOptions {
             return Err(AdtpError::InvalidConfig("tun-name cannot be empty".into()));
         }
         Ok(())
+    }
+}
+
+/// `adtp-udp-quic` hides packets that ADTP has encrypted, it does not encrypt them itself.
+pub(super) fn validate_quic_cipher(carrier: CarrierKind, cipher: CipherSuite) -> Result<()> {
+    if carrier == CarrierKind::UdpQuic && cipher.is_none() {
+        return Err(AdtpError::InvalidConfig(
+            "adtp-udp-quic transport requires an encrypted cipher (for example 'cipher: auto')"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Destination port set for ADTP port-hopping (comma-separated ports or `start-end` ranges,
+/// e.g. `"8443,20000-20100"`). Works with both `adtp-udp` and `adtp-ftcp-*` carriers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HopPorts {
+    ranges: Vec<(u16, u16)>,
+    count: u32,
+}
+
+impl HopPorts {
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "hop-ports must not be empty".into(),
+            ));
+        }
+        let mut ranges = Vec::new();
+        for item in trimmed.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "invalid empty entry in hop-ports '{spec}'"
+                )));
+            }
+            let (first_s, last_s) = item.split_once('-').unwrap_or((item, item));
+            let first: u16 = first_s.trim().parse().map_err(|_| {
+                AdtpError::InvalidConfig(format!("invalid port '{first_s}' in hop-ports '{spec}'"))
+            })?;
+            let last: u16 = last_s.trim().parse().map_err(|_| {
+                AdtpError::InvalidConfig(format!("invalid port '{last_s}' in hop-ports '{spec}'"))
+            })?;
+            if first == 0 || first > last {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "invalid port range '{item}' in hop-ports '{spec}'"
+                )));
+            }
+            ranges.push((first, last));
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].1 >= pair[1].0 {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "overlapping port ranges in hop-ports '{spec}'"
+                )));
+            }
+        }
+        let count = ranges.iter().map(|(a, b)| u32::from(b - a) + 1).sum();
+        Ok(Self { ranges, count })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.ranges.iter().any(|(a, b)| (*a..=*b).contains(&port))
+    }
+
+    fn pick(&self) -> u16 {
+        let mut index = rand::thread_rng().gen_range(0..self.count);
+        for &(first, last) in &self.ranges {
+            let size = u32::from(last - first) + 1;
+            if index < size {
+                return first + index as u16;
+            }
+            index -= size;
+        }
+        self.ranges[0].0
+    }
+
+    pub fn pick_different(&self, current: u16) -> u16 {
+        let mut next = self.pick();
+        if self.count > 1 && next == current {
+            for _ in 0..8 {
+                next = self.pick();
+                if next != current {
+                    break;
+                }
+            }
+            if next == current {
+                next = self
+                    .ranges
+                    .iter()
+                    .flat_map(|&(a, b)| a..=b)
+                    .find(|&p| p != current)
+                    .unwrap_or(current);
+            }
+        }
+        next
     }
 }

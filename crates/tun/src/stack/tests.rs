@@ -22,10 +22,13 @@ struct Mock;
 #[async_trait]
 impl Handler for Mock {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        assert_eq!(flow.inbound, "vpn");
-        assert_eq!(flow.source, "192.0.2.1:32000".parse().unwrap());
-        assert_eq!(flow.host, "198.51.100.7");
-        assert_eq!(flow.port, 443);
+        assert_eq!(flow.origin.client.inbound, "vpn");
+        assert_eq!(
+            flow.origin.client.source,
+            "192.0.2.1:32000".parse().unwrap()
+        );
+        assert_eq!(flow.target.host, "198.51.100.7");
+        assert_eq!(flow.target.port, 443);
         let (client, mut remote) = duplex(64);
         tokio::spawn(async move {
             let mut data = [0; 4];
@@ -37,15 +40,18 @@ impl Handler for Mock {
     }
 
     async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
-        assert_eq!(flow.inbound, "vpn");
-        if flow.port == 53 {
-            assert_eq!(flow.host, "198.51.100.7");
+        assert_eq!(flow.origin.client.inbound, "vpn");
+        if flow.target.port == 53 {
+            assert_eq!(flow.target.host, "198.51.100.7");
             assert_eq!(payload, b"query");
             return Ok(b"answer".to_vec());
         }
-        assert_eq!(flow.source, "[2001:db8::1]:32000".parse().unwrap());
-        assert_eq!(flow.host, "2001:db8::2");
-        assert_eq!(flow.port, 443);
+        assert_eq!(
+            flow.origin.client.source,
+            "[2001:db8::1]:32000".parse().unwrap()
+        );
+        assert_eq!(flow.target.host, "2001:db8::2");
+        assert_eq!(flow.target.port, 443);
         ensure!(payload != b"denied", "blocked by route");
         Ok(payload)
     }

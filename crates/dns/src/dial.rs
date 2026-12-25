@@ -91,11 +91,17 @@ pub(crate) struct Dial {
 
 impl Dial {
     pub(crate) fn key(&self, peer: &Peer) -> PoolKey {
-        (self.node.as_ref().map(|node| node.name.clone()), peer.clone())
+        (
+            self.node.as_ref().map(|node| node.name.clone()),
+            peer.clone(),
+        )
     }
 
     /// The outbound with the host and port to pass to it, or the address to connect to.
-    fn target(&self, peer: &Peer) -> Result<std::result::Result<(Dialer, String, u16), SocketAddr>> {
+    fn target(
+        &self,
+        peer: &Peer,
+    ) -> Result<std::result::Result<(Dialer, String, u16), SocketAddr>> {
         Ok(match (&self.node, peer) {
             (Some(node), peer) => {
                 let (host, port) = match peer {

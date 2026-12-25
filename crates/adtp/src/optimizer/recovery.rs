@@ -86,6 +86,43 @@ impl UtilityOptimizer {
         self.short_pkts = self.short_pkts.saturating_add(1);
     }
 
+    /// Record that an unreliable datagram was sent so `capacity_limited()` keeps FEC armed
+    /// when the connection is below bottleneck capacity.
+    pub fn note_datagram_sent(&mut self, now: Instant) {
+        self.last_datagram_at = Some(now);
+    }
+
+    #[inline]
+    pub fn datagrams_recently_active(&self, now: Instant) -> bool {
+        self.last_datagram_at
+            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1))
+    }
+
+    /// Pre-arm mild loss awareness on an asymmetric thin/interactive TX flow when the
+    /// connection's RX side is already observing confirmed FEC recoveries/losses.
+    pub fn hint_asymmetric_rx_loss(&mut self, rx_loss: f64) {
+        if !rx_loss.is_finite() || rx_loss < 0.01 {
+            return;
+        }
+        if (self.last_app_limited || self.app_limited_ema >= 0.5)
+            && self.rtt_count <= 4
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && self.effective_loss() < 0.01
+        {
+            let seeded = rx_loss.clamp(0.01, 0.15);
+            self.p_fast = self.p_fast.max(seeded);
+            self.p_slow = self.p_slow.max(seeded * 0.8);
+            self.y = super::model::analytic_redundancy(
+                self.effective_loss(),
+                self.l_burst,
+                self.window_k,
+                self.dial,
+            );
+            self.refresh_plan();
+        }
+    }
+
     /// Mark whether the current RTT observation interval was purely application-limited.
     pub fn set_interval_app_limited(&mut self, app_limited: bool) {
         self.interval_app_limited = app_limited;
@@ -95,6 +132,28 @@ impl UtilityOptimizer {
     #[inline]
     pub fn is_legacy(&self) -> bool {
         self.recovery == RecoveryPolicy::Legacy
+    }
+
+    /// Repairs per packet. A sender with little to send gets more than the loss takes, repairs
+    /// included: 20% on top is only 17% of what is sent, too little for 20% loss.
+    pub fn repair_share(&self) -> f64 {
+        let y = self.decision().y;
+        if y <= 0.0 || !self.last_app_limited || !self.last_unqueued {
+            return y;
+        }
+        let p = self.effective_loss().min(0.5);
+        let needed = 1.25 * p / (1.0 - p) + 0.02;
+        let base = y.max(needed.min(dial_redundancy_cap(self.dial)));
+        if self.dial <= 0
+            && self.l_burst >= 2.2
+            && self.src_pkt_rate >= 20.0
+            && (!self.has_bw_sample || self.src_byte_rate < 0.25 * self.bw_est_bps)
+        {
+            let burst_share =
+                ((self.l_burst * 1.05) / (0.042 * self.src_pkt_rate)).clamp(0.0, 0.58);
+            return base.max(burst_share);
+        }
+        base
     }
 
     /// Number of single-packet selective FEC repairs to emit for a short/interactive packet
@@ -127,7 +186,11 @@ impl UtilityOptimizer {
 
     #[inline]
     pub(super) fn output_y(&self) -> f64 {
-        if self.model_active() { self.plan.y } else { self.y }
+        if self.model_active() {
+            self.plan.y
+        } else {
+            self.y
+        }
     }
 
     /// Current recovery plan (diagnostics).
@@ -145,15 +208,27 @@ impl UtilityOptimizer {
     pub(super) fn capacity_limited(&self) -> bool {
         // A stream that keeps sending less than a packet at a time is latency-sensitive
         // traffic sharing the connection: its tail delay, not bulk goodput, sets the policy.
-        let v2 = self.recovery != RecoveryPolicy::Legacy;
-        if self.app_limited_ema >= 0.5 || (!v2 && self.thin_ema >= 0.5) {
+        if self.app_limited_ema >= 0.5 || self.thin_ema >= 0.5 {
             return false;
+        }
+        let datagrams_active = match (self.last_datagram_at, self.traffic_start) {
+            (Some(d_at), Some(t_at)) => {
+                t_at.saturating_duration_since(d_at) < std::time::Duration::from_secs(1)
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if datagrams_active {
+            let cap = self.bw_est_bps * (1.0 - self.effective_loss()).max(0.2);
+            if !self.has_bw_sample || self.src_byte_rate < 0.75 * cap {
+                return false;
+            }
         }
         let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
         self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)
     }
 
-    pub(super) fn refresh_plan(&mut self) {
+    pub(crate) fn refresh_plan(&mut self) {
         if !self.model_active() {
             return;
         }

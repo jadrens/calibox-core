@@ -7,7 +7,7 @@ use calibox_config::{FindMode, Mode};
 use calibox_dns::Resolver;
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Host, Stream};
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
@@ -25,7 +25,10 @@ impl<'a> Detection<'a> {
         domain: Option<bool>,
         read: impl Future<Output = Result<Option<SniffResult>>> + Send + 'a,
     ) -> Self {
-        Self { domain: domain.is_some(), read: Box::pin(read) }
+        Self {
+            domain: domain.is_some(),
+            read: Box::pin(read),
+        }
     }
 }
 
@@ -43,11 +46,7 @@ pub(crate) fn remote_detection(
     (detection, asked)
 }
 
-async fn resolve_route_ip(
-    dns: &Resolver,
-    domain: &str,
-    port: u16,
-) -> Option<std::net::IpAddr> {
+async fn resolve_route_ip(dns: &Resolver, domain: &str, port: u16) -> Option<std::net::IpAddr> {
     timeout(Duration::from_secs(5), dns.direct_addresses(domain, port))
         .await
         .ok()?
@@ -67,7 +66,12 @@ struct OwnerSearch {
 }
 
 /// The kernel tells these about a socket without a search for the process.
-const SOCKET: OwnerLookup = OwnerLookup { process: false, uid: true, gid: false, mark: true };
+const SOCKET: OwnerLookup = OwnerLookup {
+    process: false,
+    uid: true,
+    gid: false,
+    mark: true,
+};
 
 impl OwnerSearch {
     /// Returns everything that was found on the way, and what is known now.
@@ -84,10 +88,9 @@ impl OwnerSearch {
         let mut found = self.platform.owner_quick(source, peer, network, inspect);
         if found.is_none() {
             let platform = self.platform.clone();
-            found = tokio::task::spawn_blocking(move || {
-                platform.owner(source, peer, network, inspect)
-            })
-            .await?;
+            found =
+                tokio::task::spawn_blocking(move || platform.owner(source, peer, network, inspect))
+                    .await?;
         }
         let Some(found) = found else {
             // Another search for the same socket would not find it either.
@@ -141,7 +144,13 @@ async fn route(
         match evaluation.step()? {
             Step::Matched(target, rule) => {
                 let protocol = evaluation.protocol();
-                return Ok(Routed { target, rule, owner: evaluation.into_owner(), protocol, sniffed });
+                return Ok(Routed {
+                    target,
+                    rule,
+                    owner: evaluation.into_owner(),
+                    protocol,
+                    sniffed,
+                });
             }
             Step::Owner(mut need) => {
                 if cfg!(target_os = "android") {
@@ -176,23 +185,22 @@ async fn route(
 
 impl Dispatcher {
     pub(crate) async fn prepare(&self, flow: &Flow) -> Result<PreSniff> {
-        ensure!(flow.port != 0 && !flow.host.is_empty(), "invalid target");
+        ensure!(
+            flow.target.port != 0 && !flow.target.host.is_empty(),
+            "invalid target"
+        );
         self.prepare_inner(flow).await
     }
 
     pub(crate) async fn prepare_icmp(&self, flow: &Flow) -> Result<PreSniff> {
-        ensure!(!flow.host.is_empty(), "invalid target");
+        ensure!(!flow.target.host.is_empty(), "invalid target");
         self.prepare_inner(flow).await
     }
 
     async fn prepare_inner(&self, flow: &Flow) -> Result<PreSniff> {
-        let host = flow.host.clone();
-        let source = flow.source;
-        let port = flow.port;
-        let original = host
-            .parse()
-            .ok()
-            .map(|ip| std::net::SocketAddr::new(ip, port));
+        let host = flow.target.host.clone();
+        let source = flow.origin.client.source;
+        let original = flow.target.addr();
         let Some(pool) = self.dns.pool.as_ref() else {
             return Ok(PreSniff {
                 original,
@@ -220,8 +228,9 @@ impl Dispatcher {
                 mapped_domain: self.dns.mapped_domain(addr.ip()),
             });
         }
-        match pool.restore(&host) {
+        match pool.restore(&host.text()) {
             Ok(restored) => {
+                let restored = Host::from(restored);
                 let is_fake_ip = restored != host;
                 Ok(PreSniff {
                     original,
@@ -298,49 +307,64 @@ impl Dispatcher {
     /// Whether the first data is read before the rules are checked: it has to be if it can show
     /// where to connect to. `domain` is that of the plan.
     fn sniffs_first(mode: FindMode, domain: Option<bool>, pre: &PreSniff) -> bool {
-        mode == FindMode::Always
-            || domain.is_some_and(|replaces| replaces || pre.unmapped_fake_ip)
+        mode == FindMode::Always || domain.is_some_and(|replaces| replaces || pre.unmapped_fake_ip)
     }
 
     /// What to look for in the first data, and whether that is before the rules are checked.
     fn tcp_sniffing(&self, flow: &Flow, pre: &PreSniff) -> Option<(TcpPlan, bool)> {
         let ip = pre.original.map(|s| s.ip());
-        let (host, port) = (pre.known_host(), flow.port);
-        let plan = self.sniffer.tcp_plan(flow.source, ip, host, port, pre.is_mapped());
+        let (host, port) = (&*pre.known_host(), flow.target.port);
+        let plan =
+            self.sniffer
+                .tcp_plan(flow.origin.client.source, ip, host, port, pre.is_mapped());
         let mode = self.find_protocol("tcp", port);
         let wanted = self.wanted_protocols(mode);
-        let plan = self.sniffer.detect_tcp(plan, flow.source, ip, port, wanted)?;
+        let plan = self
+            .sniffer
+            .detect_tcp(plan, flow.origin.client.source, ip, port, wanted)?;
         Some((plan, Self::sniffs_first(mode, plan.domain(), pre)))
     }
 
     fn udp_sniffing(&self, flow: &Flow, pre: &PreSniff) -> Option<(UdpPlan, bool)> {
         let ip = pre.original.map(|s| s.ip());
-        let (host, port) = (pre.known_host(), flow.port);
-        let plan = self.sniffer.udp_plan(flow.source, ip, host, port, pre.is_mapped());
+        let (host, port) = (&*pre.known_host(), flow.target.port);
+        let plan =
+            self.sniffer
+                .udp_plan(flow.origin.client.source, ip, host, port, pre.is_mapped());
         let mode = self.find_protocol("udp", port);
         let wanted = self.wanted_protocols(mode);
-        let plan = self.sniffer.detect_udp(plan, flow.source, ip, wanted)?;
+        let plan = self
+            .sniffer
+            .detect_udp(plan, flow.origin.client.source, ip, wanted)?;
         Some((plan, Self::sniffs_first(mode, plan.domain(), pre)))
     }
 
     /// What to look for in the first data before the rules are checked.
     pub(crate) fn tcp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<TcpPlan> {
-        self.tcp_sniffing(flow, pre).filter(|(_, first)| *first).map(|(plan, _)| plan)
+        self.tcp_sniffing(flow, pre)
+            .filter(|(_, first)| *first)
+            .map(|(plan, _)| plan)
     }
 
     pub(crate) fn udp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<UdpPlan> {
-        self.udp_sniffing(flow, pre).filter(|(_, first)| *first).map(|(plan, _)| plan)
+        self.udp_sniffing(flow, pre)
+            .filter(|(_, first)| *first)
+            .map(|(plan, _)| plan)
     }
 
     /// What to look for in the first data when a rule asks for the protocol or the domain. Only for
     /// connections without a [`Self::tcp_plan`].
     pub(crate) fn tcp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<TcpPlan> {
-        self.rules_ask().then(|| self.tcp_sniffing(flow, pre))?.map(|(plan, _)| plan)
+        self.rules_ask()
+            .then(|| self.tcp_sniffing(flow, pre))?
+            .map(|(plan, _)| plan)
     }
 
     /// See [`Self::tcp_detection`].
     pub(crate) fn udp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<UdpPlan> {
-        self.rules_ask().then(|| self.udp_sniffing(flow, pre))?.map(|(plan, _)| plan)
+        self.rules_ask()
+            .then(|| self.udp_sniffing(flow, pre))?
+            .map(|(plan, _)| plan)
     }
 
     fn rules_ask(&self) -> bool {
@@ -354,13 +378,13 @@ impl Dispatcher {
         flow: &Flow,
         original: Option<std::net::SocketAddr>,
     ) -> Option<std::net::SocketAddr> {
-        match flow.ingress.port {
+        match flow.origin.ingress.port {
             // Android asks the system with the destination.
             Some(port)
                 if !cfg!(target_os = "android")
-                    && !self.tproxy_inbounds.contains(&flow.inbound) =>
+                    && !self.tproxy_inbounds.contains(&flow.origin.client.inbound) =>
             {
-                let mut peer = flow.source;
+                let mut peer = flow.origin.client.source;
                 peer.set_port(port);
                 Some(peer)
             }
@@ -378,15 +402,17 @@ impl Dispatcher {
         sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Decision> {
-        let source = flow.source;
+        let source = flow.origin.client.source;
         let routing = self.routing.load();
-        let inbound = flow.inbound.clone();
+        let inbound = flow.origin.client.inbound.clone();
         let user_identity = flow
+            .origin
+            .client
             .user
             .and_then(|index| self.inbound_users.get(&inbound)?.get(index)?.as_ref())
             .cloned();
         let user_name = user_identity.as_ref().map(|u| u.name.clone());
-        let port = flow.port;
+        let port = flow.target.port;
 
         let mut sniff_host = sniffed.as_ref().and_then(|s| s.domain.clone());
         let finds_protocol = self.find_protocol(network, port) != FindMode::Off;
@@ -411,9 +437,9 @@ impl Dispatcher {
         let route_host = sniff_host
             .clone()
             .or_else(|| pre.mapped_domain.clone())
-            .unwrap_or_else(|| pre.restored_host.clone());
+            .unwrap_or_else(|| pre.restored_host.to_string());
         let dial_host = if override_dest || pre.unmapped_fake_ip {
-            route_host.clone()
+            route_host.as_str().into()
         } else {
             pre.restored_host
         };
@@ -432,7 +458,9 @@ impl Dispatcher {
             allowed: self.lookup_wanted(OwnerLookup::ALL),
         };
         // The rest is looked up when a rule asks for it.
-        let (known, owner) = search.find(self.lookup_wanted(OwnerLookup::default())).await?;
+        let (known, owner) = search
+            .find(self.lookup_wanted(OwnerLookup::default()))
+            .await?;
         let ctx = Context {
             ip: route_ip,
             host: route_host,
@@ -444,10 +472,10 @@ impl Dispatcher {
             network: network.into(),
             process: None,
             origin: Origin {
-                port: flow.ingress.port,
-                interface: flow.ingress.interface.as_deref().map(str::to_owned),
-                dscp: flow.ingress.dscp,
-                mark: flow.ingress.mark,
+                port: flow.origin.ingress.port,
+                interface: flow.origin.ingress.interface.as_deref().map(str::to_owned),
+                dscp: flow.origin.ingress.dscp,
+                mark: flow.origin.ingress.mark,
                 gid: None,
                 protocol: sniff_proto,
             },
@@ -462,7 +490,17 @@ impl Dispatcher {
                     let (remote, asked) = remote_detection(domain);
                     let remote = detection.is_some().then_some(remote);
                     let mut routing = Box::pin(async move {
-                        route(&router, &dns, &search, &ctx, owner, known, remote, finds_protocol).await
+                        route(
+                            &router,
+                            &dns,
+                            &search,
+                            &ctx,
+                            owner,
+                            known,
+                            remote,
+                            finds_protocol,
+                        )
+                        .await
                     });
                     // Scripts only run once the protocol is known, so no blocking thread waits for
                     // the client.
@@ -484,17 +522,38 @@ impl Dispatcher {
                     }
                 } else {
                     let dns = &self.dns;
-                    route(&router, dns, &search, &ctx, owner, known, detection, finds_protocol).await?
+                    route(
+                        &router,
+                        dns,
+                        &search,
+                        &ctx,
+                        owner,
+                        known,
+                        detection,
+                        finds_protocol,
+                    )
+                    .await?
                 };
                 sniff_host = sniff_host.or(routed.sniffed.and_then(|s| s.domain));
-                (routed.target, Some(routed.rule), routed.owner, routed.protocol)
+                (
+                    routed.target,
+                    Some(routed.rule),
+                    routed.owner,
+                    routed.protocol,
+                )
             }
             Mode::Global => ("GLOBAL".into(), None, owner, sniff_proto),
             Mode::Direct => ("DIRECT".into(), None, owner, sniff_proto),
         };
         let protocol = protocol.map(Protocol::as_str);
-        flow.host = dial_host;
-        let chains = self.groups.chains(&target)?;
+        flow.target.host = dial_host;
+        let flow_key = calibox_group::FlowKey {
+            source_ip: Some(source.ip().to_canonical()),
+            host: &flow.target.host.text(),
+            port: flow.target.port,
+            in_user: user_name.as_deref(),
+        };
+        let chains = self.groups.chains_for_flow(&target, flow_key)?;
         let name = &chains[0];
         // The domain that was used for routing: another one can share the address, and
         // can have been looked up since.
@@ -503,34 +562,36 @@ impl Dispatcher {
             .as_ref()
             .filter(|domain| {
                 !override_dest
-                    && sniff_host.as_deref().is_none_or(|sniffed| sniffed.eq_ignore_ascii_case(domain))
+                    && sniff_host
+                        .as_deref()
+                        .is_none_or(|sniffed| sniffed.eq_ignore_ascii_case(domain))
                     && self.dns.relooks_up(domain)
             })
             .map(|domain| Relookup {
-                ip: flow.host.clone(),
+                ip: flow.target.host.to_string(),
                 domain: domain.clone(),
             });
         if let Some(relookup) = &relookup {
-            flow.host = relookup.host(self.direct_nodes.contains(name)).to_owned();
+            flow.target.host = relookup.host(self.direct_nodes.contains(name)).into();
         }
         if let Some(sniffed_domain) = sniff_host.as_deref() {
             tracing::debug!(
-                inbound=%flow.inbound,
+                inbound=%flow.origin.client.inbound,
                 %source,
-                host=%flow.host,
+                host=%flow.target.host,
                 protocol,
                 sniff_host=%sniffed_domain,
                 override_destination=override_dest,
-                port=flow.port,
+                port=flow.target.port,
                 network,
                 %target,
                 %name,
                 "route"
             );
         } else {
-            tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,protocol,port=flow.port,network,%target,%name,"route");
+            tracing::debug!(inbound=%flow.origin.client.inbound,%source,host=%flow.target.host,protocol,port=flow.target.port,network,%target,%name,"route");
         }
-        calibox_webapi::monitor::route(network, &flow.inbound, name);
+        calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
         ensure!(!self.reject_nodes.contains(name), "route rejected");
         Ok(Decision {
             chains,
@@ -563,6 +624,19 @@ impl Dispatcher {
         self.reject_nodes.contains(name)
     }
 
+    pub(crate) fn on_outbound_dial_failure(&self, leaf: &str) {
+        let changed = self.groups.record_dial_failure(leaf);
+        for group in &changed {
+            let behavior = self
+                .groups
+                .switch_behavior(group)
+                .or_else(|| self.dialers.group_behavior(group))
+                .unwrap_or_default();
+            self.switches
+                .on_switch(Some(group), None, behavior, &self.groups, &self.dialers);
+        }
+    }
+
     pub(crate) async fn connect_tcp(
         &self,
         mut flow: Flow,
@@ -572,7 +646,9 @@ impl Dispatcher {
         sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Stream> {
-        let decision = self.dispatch(&mut flow, pre, "tcp", sniffed, detection).await?;
+        let decision = self
+            .dispatch(&mut flow, pre, "tcp", sniffed, detection)
+            .await?;
         let guard = self.switches.register_tcp(
             &decision.chains,
             self.dialers.entry_id(&decision.chains[0]),
@@ -580,15 +656,31 @@ impl Dispatcher {
             crate::stats::ConnChainsHandle::default(),
         );
         let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
+        let leaf = decision.chains[0].clone();
         let user_name = decision.user_name.clone();
         let node = self.tcp_outbound(&decision);
-        let stream = close
-            .run_until_cancelled(timeout(
-                Duration::from_secs(15),
-                node.connect(flow.clone()),
-            ))
+        let connect_res = close
+            .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow.clone())))
             .await
-            .context("TCP connection cancelled")???;
+            .context("TCP connection cancelled")?;
+        let stream = match connect_res {
+            Ok(Ok(s)) => {
+                self.groups.record_dial_success(&leaf);
+                s
+            }
+            Ok(Err(e)) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(&leaf);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(&leaf);
+                }
+                return Err(e.into());
+            }
+        };
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
                 let guard = a.enter_unlimited_opt();
@@ -630,7 +722,7 @@ impl Dispatcher {
         ensure!(!self.reject_nodes.contains(leaf), "route rejected");
         let mut flow = flow.clone();
         if let Some(relookup) = relookup {
-            flow.host = relookup.host(self.direct_nodes.contains(leaf)).to_owned();
+            flow.target.host = relookup.host(self.direct_nodes.contains(leaf)).into();
         }
         let flow = &flow;
         if let Some(mappings) = mappings
@@ -638,17 +730,17 @@ impl Dispatcher {
             && !self.direct_udp_transform_nodes.contains(leaf)
             && (!has_account || mappings.endpoint.is_some())
         {
-            let direct_bind = self
-                .direct_binds
-                .get(leaf)
-                .cloned()
-                .unwrap_or_default();
-            let targets = if let Ok(ip) = flow.host.parse::<std::net::IpAddr>() {
-                vec![std::net::SocketAddr::new(ip.to_canonical(), flow.port)]
+            let direct_bind = self.direct_binds.get(leaf).cloned().unwrap_or_default();
+            let targets = if let Some(ip) = flow.target.host.ip() {
+                vec![std::net::SocketAddr::new(
+                    ip.to_canonical(),
+                    flow.target.port,
+                )]
             } else {
                 timeout(
                     Duration::from_secs(15),
-                    self.dns.direct_addresses(&flow.host, flow.port),
+                    self.dns
+                        .direct_addresses(&flow.target.host.text(), flow.target.port),
                 )
                 .await??
                 .into_iter()
@@ -671,19 +763,36 @@ impl Dispatcher {
                 }
             }
             match bound {
-                Some(session) => Ok(session),
-                None => Err(
-                    last_err.unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address"))
-                ),
+                Some(session) => {
+                    self.groups.record_dial_success(leaf);
+                    Ok(session)
+                }
+                None => {
+                    self.on_outbound_dial_failure(leaf);
+                    Err(last_err
+                        .unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address")))
+                }
             }
         } else {
             let node = self
                 .nodes
                 .get(leaf)
                 .with_context(|| format!("unknown outbound {leaf}"))?;
-            timeout(Duration::from_secs(15), node.associate(flow.clone()))
-                .await??
-                .context("selected outbound does not support UDP")
+            let res = timeout(Duration::from_secs(15), node.associate(flow.clone()))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .and_then(|opt| opt.context("selected outbound does not support UDP"));
+            match res {
+                Ok(session) => {
+                    self.groups.record_dial_success(leaf);
+                    Ok(session)
+                }
+                Err(err) => {
+                    self.on_outbound_dial_failure(leaf);
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -699,12 +808,13 @@ impl Dispatcher {
         let pipe = self.pipeline.load();
         let original_v4 = pre.original.map(|s| s.is_ipv4());
         let is_fake_ip = pre.is_fake_ip;
-        let decision = self.dispatch(&mut flow, pre, "udp", sniffed, detection).await?;
+        let decision = self
+            .dispatch(&mut flow, pre, "udp", sniffed, detection)
+            .await?;
         let qos = self.flow_qos(&decision);
         let relookup = decision.relookup.clone();
         // Only matters for DIRECT, which gets the address if there is a choice.
-        let preserve_dest = is_fake_ip
-            || (relookup.is_none() && flow.host.parse::<std::net::IpAddr>().is_err());
+        let preserve_dest = is_fake_ip || (relookup.is_none() && flow.target.host.ip().is_none());
         let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
             &decision.chains,
@@ -801,5 +911,4 @@ impl Dispatcher {
         }
         Ok(session)
     }
-
 }

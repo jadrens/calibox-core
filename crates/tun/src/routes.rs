@@ -665,9 +665,11 @@ mod tests {
             })
             .collect();
         let (val, mask) = calibox_transport::net::android_fwmark(cfg.routing_mark);
-        assert!(rules.iter().any(|r| {
-            r.priority == ANDROID_BYPASS_PRIORITY && r.action == RuleAction::Nop
-        }));
+        assert!(
+            rules
+                .iter()
+                .any(|r| { r.priority == ANDROID_BYPASS_PRIORITY && r.action == RuleAction::Nop })
+        );
         assert!(rules.iter().any(|r| {
             r.priority == EXCLUDE_ADDR_PRIORITY
                 && r.dst == Some("10.0.0.0/8".parse().unwrap())
@@ -801,11 +803,7 @@ mod tests {
                         .any(|r| r.priority == PRIORITY && r.action == RuleAction::Lookup(TABLE_ID)),
                     "missing catch-all TUN rule (android={android}, v4={v4}): {rules:?}"
                 );
-                assert!(
-                    rules
-                        .iter()
-                        .any(|r| r.iifname.as_deref() == Some("wlan0"))
-                );
+                assert!(rules.iter().any(|r| r.iifname.as_deref() == Some("wlan0")));
                 assert!(rules.iter().any(|r| r.uid_range == Some((1000, 1000))));
                 let gw: IpNet = if v4 {
                     "172.31.0.1/32".parse().unwrap()

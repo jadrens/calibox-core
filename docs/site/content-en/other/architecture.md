@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 26 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Stream`, `Handler`) are defined in `crates/core/src/lib.rs`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 28 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Target`, `Stream`, `Handler`, `Upstream`) are defined in `crates/core`.
 
 ## Data Flow
 
@@ -41,8 +41,8 @@ In step 3, the engine looks something up only when a connection reaches a rule t
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | Shared types, REALITY, groups, sniffing, rules and LuaJIT, bandwidth and priority, MITM and capture, WebAPI, conversion of Clash, Xray and sing-box files |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux sockets and capabilities, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab` |
-| L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
+| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux sockets and capabilities, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
+| L2 Config & Protocols | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, the shared transports (TLS, WebSocket, XHTTP, `adtp-*`), VLESS/DirTLS, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
 
@@ -54,16 +54,28 @@ The runtime follows these rules:
 - On Linux, plain `DIRECT` TCP and suitable DirTLS connections are forwarded with `splice(2)`, without copying the data.
 - With TUN `auto-route` or `auto-redirect`, all sockets of the core carry the mark `2026` (`routing-mark`), so that its own traffic does not enter the TUN again.
 
+## Adding a Protocol
+
+| Where | What |
+| --- | --- |
+| `crates/<protocol>` | The protocol itself. Outbounds and inbounds use `Handler`, `Flow` and `Target`. An outbound connects to its server with `Upstream` |
+| `crates/config/src/protocol.rs` | A row in `PROTOCOLS`: the name, whether it occupies TCP or UDP ports, whether it can carry UDP, the user credentials, and the file paths in its settings |
+| `crates/outbound/src/lib.rs`, `crates/inbound/src/lib.rs` | A build function in each, and a line in the `match` |
+
+The checks for port conflicts and `dialer-proxy`, the fallback without privileges, the dashboard and `users` read this from `PROTOCOLS` and need no change.
+
+A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARRIERS` in `crates/link/src/config.rs`. VLESS and Shadowsocks can then both use it.
+
 ## Linux Capabilities
 
 | Feature | Capability |
 | --- | --- |
-| High-port inbounds, `adtp-udp`, `proxy.tun.file-descriptor` | Unprivileged |
+| High-port inbounds, `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `proxy.tun.file-descriptor` | Unprivileged |
 | Ports `< 1024` | `CAP_NET_BIND_SERVICE` |
 | `interface-name` (`SO_BINDTODEVICE`) | `CAP_NET_RAW` |
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
 | `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
-| `adtp-ftcp-mimic` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
+| `adtp-ftcp-driver` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
 | `adtp-ftcp-raw` (raw sockets + `nf_tables`) | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF process lookup ([`perf.route`](/docs/config/perf/#perf-route)) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |

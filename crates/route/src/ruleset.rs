@@ -85,17 +85,29 @@ impl RuleSet {
 
     /// See [`Predicate::known`].
     pub(super) fn known(&self, flow: &Flow<'_>) -> Option<bool> {
-        let domains = flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels));
-        let addresses = if self.has_addresses() { None } else { Some(false) };
+        let domains = flow
+            .domain
+            .is_some_and(|d| self.domains.matches(d, flow.labels));
+        let addresses = if self.has_addresses() {
+            None
+        } else {
+            Some(false)
+        };
         let own = [Some(domains), addresses].into_iter();
-        crate::predicate::decide(own.chain(self.classical.iter().map(|r| r.known(flow))), true)
+        crate::predicate::decide(
+            own.chain(self.classical.iter().map(|r| r.known(flow))),
+            true,
+        )
     }
 
     pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {
         let mut missing = Need::default();
         if flow.domain_pending {
             missing.detection = !self.domains.is_empty();
-        } else if flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels)) {
+        } else if flow
+            .domain
+            .is_some_and(|d| self.domains.matches(d, flow.labels))
+        {
             return MatchOutcome::Matched;
         }
         if let Some(ip) = flow.ip {

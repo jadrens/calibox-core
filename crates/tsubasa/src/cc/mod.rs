@@ -288,9 +288,9 @@ impl EstimatorInner {
 
     fn decay_loss(&mut self, now: Instant) {
         if let Some(loss_at) = self.loss_at {
-            let decay =
-                (-now.saturating_duration_since(loss_at).as_secs_f64() / LOSS_TAU.as_secs_f64())
-                    .exp();
+            let decay = (-now.saturating_duration_since(loss_at).as_secs_f64()
+                / LOSS_TAU.as_secs_f64())
+            .exp();
             self.loss_sent *= decay;
             self.loss_recv *= decay;
             for b in &mut self.since {
@@ -866,11 +866,7 @@ mod tests {
         for (name, slowing) in [("steady", false), ("slowing", true)] {
             let mut p = SimPath::new();
             p.flow(1, 400, 1000, Duration::ZERO, ms(10), ms(25), |i| {
-                if slowing {
-                    ms(25 + i as u64)
-                } else {
-                    ms(25)
-                }
+                if slowing { ms(25 + i as u64) } else { ms(25) }
             });
             let got = p.e.btl_bw();
             assert!(

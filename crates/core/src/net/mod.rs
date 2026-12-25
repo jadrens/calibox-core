@@ -3,12 +3,13 @@
 mod bind;
 mod io;
 mod monitor;
+mod options;
 mod socket;
 mod tcp_cc;
 mod tcp_cc_config;
-mod tfo_config;
 #[cfg(test)]
 mod tests;
+mod tfo_config;
 
 pub use bind::{
     BindOptions, HappyEyeballs, HostResolver, LookupFuture, interleave_addresses, resolve_host,
@@ -23,6 +24,7 @@ pub use io::{
 pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
 };
+pub use options::{Congestion, HappyEyeballsOptions, deserialize_congestion};
 #[cfg(unix)]
 pub use socket::install_protection;
 pub use socket::{
@@ -32,7 +34,6 @@ pub use socket::{
 };
 pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
-    apply_tcp_congestion, congestion_scope,
 };
 pub use tcp_cc_config::TcpCongestionConfig;
 pub use tfo_config::WithTfo;

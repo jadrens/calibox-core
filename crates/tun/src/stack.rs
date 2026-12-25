@@ -10,10 +10,7 @@ use std::{
 
 use crate::{Config, ForwardIcmp, Stack};
 use anyhow::{Context, Result, bail, ensure};
-use calibox_transport::{
-    Flow, Handler,
-    icmp::IcmpEchoRequest,
-};
+use calibox_transport::{Flow, Handler, Origin, Target, icmp::IcmpEchoRequest};
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 use futures_util::{Sink, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
@@ -274,17 +271,16 @@ impl Dispatcher {
     }
 
     fn flow(&self, source: SocketAddr, target: SocketAddr, dscp: Option<u8>) -> Flow {
-        Flow {
-            user: None,
-            inbound: self.inbound.clone(),
-            source,
-            host: target.ip().to_string(),
-            port: target.port(),
-            ingress: calibox_transport::Ingress {
-                dscp,
-                ..Default::default()
+        Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin {
+                ingress: calibox_transport::Ingress {
+                    dscp,
+                    ..Default::default()
+                },
+                ..Origin::new(self.inbound.clone(), source)
             },
-        }
+        )
     }
 
     pub(crate) async fn tcp(
@@ -297,8 +293,8 @@ impl Dispatcher {
     ) -> Result<()> {
         let flow = self.flow(source, target, Some(dscp));
         let (mut upstream, close) = timeout(TIMEOUT, self.handler.open_tcp(flow))
-                .await
-                .context("TCP connect timeout")??;
+            .await
+            .context("TCP connect timeout")??;
         let buf_size = self.relay_buffer_size;
         close
             .run_until_cancelled(copy_bidirectional_with_sizes(

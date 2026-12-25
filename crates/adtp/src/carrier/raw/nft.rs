@@ -14,17 +14,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::super::ftcp::segment::RST;
 use super::super::tun_nft::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFT_CMP_EQ, NFT_CMP_NEQ,
     NFT_META_L4PROTO, NFT_MSG_DELTABLE, NFT_MSG_NEWTABLE, NFT_PAYLOAD_NETWORK_HEADER,
-    NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_VERDICT, NFT_TABLE_F_OWNER,
-    NFTA_DATA_VALUE, NFTA_DATA_VERDICT, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG,
-    NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NFTA_VERDICT_CODE, NLM_F_ACK, NLM_F_CREATE,
-    NLM_F_REQUEST, TUN_NFT_SEQ, TunNftGuard, add_chain, add_rule, attr, attr_i32_be, attr_str,
-    attr_u32_be, expr, expr_cmp, expr_meta_load, expr_payload_load, nested, push_batch_marker,
-    push_nlmsg,
+    NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_VERDICT, NFT_TABLE_F_OWNER, NFTA_DATA_VALUE,
+    NFTA_DATA_VERDICT, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME,
+    NFTA_VERDICT_CODE, NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST, TUN_NFT_SEQ, TunNftGuard, add_chain,
+    add_rule, attr, attr_i32_be, attr_str, attr_u32_be, expr, expr_cmp, expr_meta_load,
+    expr_payload_load, nested, push_batch_marker, push_nlmsg,
 };
-use super::segment::RST;
 
 const NFPROTO_IPV6: u8 = 10;
 const NF_INET_LOCAL_OUT: u32 = 3;
@@ -86,7 +85,15 @@ fn build_install_batch(table: &str, scope: &RstScope) -> Vec<u8> {
                 attr_u32_be(b, NFTA_TABLE_FLAGS, NFT_TABLE_F_OWNER);
             },
         );
-        add_chain(&mut batch, family, table, "output", "filter", NF_INET_LOCAL_OUT, PRIORITY);
+        add_chain(
+            &mut batch,
+            family,
+            table,
+            "output",
+            "filter",
+            NF_INET_LOCAL_OUT,
+            PRIORITY,
+        );
         add_rule(&mut batch, family, table, "output", |e| {
             expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
             expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
@@ -112,7 +119,9 @@ fn build_install_batch(table: &str, scope: &RstScope) -> Vec<u8> {
             expr(e, "immediate", |d| {
                 attr_u32_be(d, NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
                 nested(d, NFTA_IMMEDIATE_DATA, |data| {
-                    nested(data, NFTA_DATA_VERDICT, |v| attr_i32_be(v, NFTA_VERDICT_CODE, NF_DROP));
+                    nested(data, NFTA_DATA_VERDICT, |v| {
+                        attr_i32_be(v, NFTA_VERDICT_CODE, NF_DROP)
+                    });
                 });
             });
         });

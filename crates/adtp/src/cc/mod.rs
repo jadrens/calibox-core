@@ -18,7 +18,7 @@ use crate::config::{CcAlgo, Startup, StartupOverrides};
 pub use bbr3::Bbr3;
 pub use brutal::BrutalCc;
 pub use copa::Copa;
-pub use pacer::EdtPacer;
+pub use pacer::{CappedPacer, EdtPacer, RateCap};
 
 /// Default initial congestion window (24 KiB ≈ 17 MSS: 1.6x Linux TCP IW10 for fast WAN
 /// ramp-up while fitting cleanly inside 32 KiB shallow ISP token-bucket policers on RTT 1).
@@ -92,6 +92,8 @@ pub trait CongestionController: Send + Sync {
     fn on_packet_sent(&mut self, bytes: u64, now: Instant);
     /// Notify the controller that the sender just reached `bytes_in_flight >= cwnd_bytes`.
     fn note_cwnd_limited(&mut self, _now: Instant) {}
+    /// How long the peer held back the ACK that is about to be processed.
+    fn note_ack_delay(&mut self, _delay: Duration) {}
     /// Feed a packet-level delivery rate sample from `ArqSender` (IETF
     /// `draft-cheng-iccrg-delivery-rate-estimation`). Default no-op for controllers
     /// that do not consume per-ACK delivery rate samples.
@@ -120,10 +122,8 @@ pub(super) fn apply_clamp(rate: u64, clamp: Option<(u64, Instant)>, now: Instant
     if let Some((base, until)) = clamp
         && now < until
     {
-        let lo = ((u128::from(base) * 3) / 4)
-            .min(u128::from(u64::MAX)) as u64;
-        let hi = ((u128::from(base) * 5) / 4)
-            .min(u128::from(u64::MAX)) as u64;
+        let lo = ((u128::from(base) * 3) / 4).min(u128::from(u64::MAX)) as u64;
+        let hi = ((u128::from(base) * 5) / 4).min(u128::from(u64::MAX)) as u64;
         let lo = lo.max(16_384);
         let hi = hi.max(lo);
         return rate.clamp(lo, hi);
@@ -142,22 +142,24 @@ impl InitialTrain {
     // ACK dispersion inside the initial burst gives an early pacing ceiling.
     // Ignore compressed ACKs, sparse transfers and later flights. This hint
     // never raises the pacing rate or enters the bandwidth max filter.
-    pub(crate) fn observe(&mut self, acked: u64, now: Instant, min_rtt_us: u64, initial: u64) {
+    // `arrival` is when the acknowledged packet reached the peer, give or take a constant:
+    // the time the peer held its ACK back says nothing about the bottleneck.
+    pub(crate) fn observe(&mut self, acked: u64, arrival: Instant, min_rtt_us: u64, initial: u64) {
         if acked == 0 || self.bytes >= initial / 2 {
             return;
         }
         let Some(start) = self.first_ack else {
-            self.first_ack = Some(now);
+            self.first_ack = Some(arrival);
             return;
         };
-        let elapsed = now.saturating_duration_since(start).as_micros();
+        let elapsed = arrival.saturating_duration_since(start).as_micros();
         if elapsed >= u128::from(min_rtt_us / 2) {
             return;
         }
         self.bytes = self.bytes.saturating_add(acked);
         if elapsed >= 400 && ((initial / 2).min(8_000)..=initial).contains(&self.bytes) {
-            let est = (u128::from(self.bytes) * 1_035_000 / elapsed)
-                .min(u128::from(u64::MAX)) as u64;
+            let est =
+                (u128::from(self.bytes) * 1_035_000 / elapsed).min(u128::from(u64::MAX)) as u64;
             self.limit = Some(est);
         }
     }

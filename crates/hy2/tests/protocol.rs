@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use calibox_hy2::{Inbound, Outbound, Proxy, serve};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -37,13 +37,13 @@ struct Target(Arc<Seen>);
 impl Handler for Target {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         ensure!(
-            flow.user == Some(0) && flow.port == 443,
+            flow.origin.client.user == Some(0) && flow.target.port == 443,
             "blocked by test handler"
         );
         self.0.connects.fetch_add(1, Ordering::SeqCst);
         let (client, server) = tokio::io::duplex(4096);
         let seen = self.0.clone();
-        let flood = flow.host == "flood.invalid";
+        let flood = flow.target.host == "flood.invalid";
         tokio::spawn(async move {
             let (mut read, mut write) = tokio::io::split(server);
             if flood {
@@ -156,14 +156,10 @@ fn merge(config: &mut Value, extra: Value) {
 }
 
 fn flow(host: &str) -> Flow {
-    Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 42], 5555)),
-        host: host.into(),
-        port: 443,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        calibox_transport::Target::new(host, 443),
+        Origin::new("client", SocketAddr::from(([192, 0, 2, 42], 5555))),
+    )
 }
 
 async fn echo(outbound: &Outbound, payload: &[u8]) -> Result<()> {
@@ -271,7 +267,7 @@ async fn zero_rtt_accepted_carries_request_and_payload_in_first_flight() -> Resu
     assert_eq!(seen.received.load(Ordering::SeqCst), 5 + 13 + 200_000);
     // An unreachable target only shows once the response is read.
     let mut refused = flow("echo.invalid");
-    refused.port = 80;
+    refused.target.port = 80;
     assert!(outbound.connect(refused).await.is_err());
     Ok(())
 }
@@ -288,7 +284,8 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
     while UdpSocket::bind(("127.0.0.1", fixture.port)).is_err() {
         sleep(Duration::from_millis(50)).await;
     }
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) =
+        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
     sleep(Duration::from_millis(4600)).await;
 
     let start = Instant::now();
@@ -475,12 +472,30 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
     ] {
         assert!(fixture.proxy(bad_proxy.clone()).is_err(), "{bad_proxy}");
     }
-    assert!(fixture.inbound(json!({"security": {"type": "none"}}))?.check().is_ok());
-    assert!(fixture.inbound(json!({"security": {"type": "masque"}}))?.check().is_ok());
+    assert!(
+        fixture
+            .inbound(json!({"security": {"type": "none"}}))?
+            .check()
+            .is_ok()
+    );
+    assert!(
+        fixture
+            .inbound(json!({"security": {"type": "masque"}}))?
+            .check()
+            .is_ok()
+    );
     assert!(Outbound::new(fixture.proxy(json!({"security": {"type": "none"}}))?).is_ok());
-    assert!(fixture.proxy(json!({"tls": {"skip-cert-verify": true}})).is_err());
+    assert!(
+        fixture
+            .proxy(json!({"tls": {"skip-cert-verify": true}}))
+            .is_err()
+    );
     assert!(fixture.proxy(json!({"insecure": true})).is_err());
-    assert!(fixture.proxy(json!({"tls": {"disable-cert-verify": "true"}})).is_err());
+    assert!(
+        fixture
+            .proxy(json!({"tls": {"disable-cert-verify": "true"}}))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -505,12 +520,18 @@ async fn certificate_is_verified_unless_told_otherwise() -> Result<()> {
         // Verification is the default, and an explicit false is the same.
         (json!({"tls": {"ca-file": null}}), false),
         (json!({"tls": {"ca-file": null, "ca": [inline]}}), true),
-        (json!({"tls": {"ca-file": null, "disable-cert-verify": false}}), false),
+        (
+            json!({"tls": {"ca-file": null, "disable-cert-verify": false}}),
+            false,
+        ),
         (
             json!({"tls": {"server-name": "wrong.invalid", "disable-cert-verify": false}}),
             false,
         ),
-        (json!({"tls": {"ca-file": null, "disable-cert-verify": skip}}), true),
+        (
+            json!({"tls": {"ca-file": null, "disable-cert-verify": skip}}),
+            true,
+        ),
         (
             json!({"tls": {"ca-file": null, "server-name": "wrong.invalid", "disable-cert-verify": skip}}),
             true,
@@ -611,8 +632,9 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
         .iter()
         .map(|s| s.local_addr().unwrap().port())
         .collect();
-    let outbound =
-        Outbound::new(fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?)?;
+    let outbound = Outbound::new(
+        fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
+    )?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for socket in sockets.into_iter().chain([canonical]) {
         let tx = tx.clone();
@@ -660,13 +682,16 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
 async fn hopping_loopback_with_salamander() -> Result<()> {
     let fixture = Fixture::new()?;
     let ports: Vec<u16> = (0..5).map(|_| free_port()).collect();
-    let obfs = json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
+    let obfs =
+        json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
     let (seen, _server) = fixture
-        .serve(fixture.inbound(json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}))?);
+        .serve(fixture.inbound(
+            json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}),
+        )?);
     // The listen port is not in the set: only the hop ports carry traffic.
-    let outbound = Outbound::new(
-        fixture.proxy(json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
-    )?;
+    let outbound = Outbound::new(fixture.proxy(
+        json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}),
+    )?)?;
     let mut stream = outbound.connect(flow("echo.invalid")).await?;
     let mut udp = outbound.associate(flow("192.0.2.1")).await?.unwrap();
     let start = Instant::now();
@@ -1019,7 +1044,8 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
             anyhow::bail!("tcp unused")
         }
         async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-            let target: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+            let target: SocketAddr =
+                format!("{}:{}", flow.target.host, flow.target.port).parse()?;
             let (tx, rx) = mpsc::channel(16);
             self.shared.peers.lock().unwrap().insert(target, tx);
             Ok(Some(Box::new(FullconeAssoc {
@@ -1089,14 +1115,10 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
 
     let outbound = Outbound::new(fixture.proxy(json!({}))?)?;
     let mut assoc = outbound
-        .associate(Flow {
-            user: None,
-            inbound: "client".into(),
-            source: SocketAddr::from(([192, 0, 2, 42], 5555)),
-            host: addr_a.ip().to_string(),
-            port: addr_a.port(),
-            ingress: Default::default(),
-        })
+        .associate(Flow::new(
+            calibox_transport::Target::new(addr_a.ip().to_string(), addr_a.port()),
+            Origin::new("client", SocketAddr::from(([192, 0, 2, 42], 5555))),
+        ))
         .await?
         .context("missing UDP association")?;
 
@@ -1123,13 +1145,11 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
     assert_eq!(assoc.reply_peer(), Some(addr_c));
 
     // A second target of the same local endpoint keeps the server-side mapping.
-    let local = |source: u16, target: SocketAddr| Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 42], source)),
-        host: target.ip().to_string(),
-        port: target.port(),
-        ingress: Default::default(),
+    let local = |source: u16, target: SocketAddr| {
+        Flow::new(
+            calibox_transport::Target::new(target.ip().to_string(), target.port()),
+            Origin::new("client", SocketAddr::from(([192, 0, 2, 42], source))),
+        )
     };
     let mut second = outbound
         .associate(local(5555, addr_c))
@@ -1331,7 +1351,10 @@ async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
         "server": "hy2-server.invalid",
         "tls": {"server-name": "localhost"},
     }))?)?
-    .with_resolver(Some(resolver));
+    .with_upstream(calibox_transport::Upstream {
+        resolver: Some(resolver),
+        ..Default::default()
+    })?;
     echo(&outbound, b"resolved-via-hook").await?;
     assert!(calls.load(Ordering::SeqCst) >= 1);
     Ok(())
@@ -1349,7 +1372,8 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
 #[tokio::test]
 async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) =
+        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
 
     // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
     let (endpoint, conn) = Browser::connect_raw(&fixture).await?;
@@ -1425,7 +1449,15 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
     use sha2::{Digest, Sha256};
 
     let dir = tempfile::tempdir()?;
-    let make_cert = |name: &str, sans: &[&str]| -> Result<(std::path::PathBuf, std::path::PathBuf, String, String, String)> {
+    let make_cert = |name: &str,
+                     sans: &[&str]|
+     -> Result<(
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        String,
+        String,
+    )> {
         let cert = rcgen::generate_simple_self_signed(
             sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
         )?;
@@ -1476,14 +1508,10 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
         Arc::new(Target(seen)),
     ));
 
-    let flow = Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 10], 40000)),
-        host: "echo.invalid".into(),
-        port: 443,
-        ingress: Default::default(),
-    };
+    let flow = Flow::new(
+        calibox_transport::Target::new("echo.invalid", 443),
+        Origin::new("client", SocketAddr::from(([192, 0, 2, 10], 40000))),
+    );
     let dial = |extra: Value| {
         let flow = flow.clone();
         async move {
@@ -1506,11 +1534,19 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
 
     // Exact match: alpha -> Cert A (passes with CA A, fails with CA B)
     dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_a}})).await?;
-    assert!(dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_b}})).await.is_err());
+    assert!(
+        dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_b}}))
+            .await
+            .is_err()
+    );
 
     // Case-insensitive exact match (inline PEM): BETA -> Cert B
     dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_b}})).await?;
-    assert!(dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_a}})).await.is_err());
+    assert!(
+        dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_a}}))
+            .await
+            .is_err()
+    );
 
     // Single-label wildcard match: sub.wild.example.test -> Cert C
     dial(json!({"tls": {"server-name": "sub.wild.example.test", "ca-file": &ca_c}})).await?;
@@ -1581,7 +1617,10 @@ async fn cwnd_validation_and_congestion_controllers() -> Result<()> {
             "{bad}"
         );
         assert!(
-            fixture.inbound(json!({"quic": bad.clone()}))?.check().is_err(),
+            fixture
+                .inbound(json!({"quic": bad.clone()}))?
+                .check()
+                .is_err(),
             "{bad}"
         );
     }

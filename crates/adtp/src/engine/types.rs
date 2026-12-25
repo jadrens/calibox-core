@@ -3,8 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, ServerConfig};
-use crate::crypto::ADTP_VERSION_1;
+use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig};
+use crate::crypto::ADTP_VERSION;
 use crate::error::Result;
 use crate::mux::AdtpStream;
 use crate::wire::{Capabilities, Frame};
@@ -25,7 +25,6 @@ pub struct ConnectionStats {
     pub negotiated_version: u16,
     pub cipher_suite: CipherSuite,
     pub fec_allocated: bool,
-    pub fec_codec: FecCodec,
     pub fec_redundancy_bps: u16,
     pub optimizer_x: f64,
     pub optimizer_y: f64,
@@ -55,6 +54,27 @@ pub struct ConnectionStats {
     pub startup_profile: &'static str,
     pub active_streams: usize,
     pub peer_addr: SocketAddr,
+    pub active_paths: usize,
+    pub path_switches: u64,
+    /// Every path of a connection with several, empty otherwise.
+    pub paths: Vec<PathStats>,
+}
+
+/// Snapshot of one path (5-tuple) of a connection with several.
+#[derive(Clone, Debug)]
+pub struct PathStats {
+    pub id: u8,
+    pub peer_addr: SocketAddr,
+    /// Proven to work, and answering.
+    pub usable: bool,
+    /// Leaves the data to another path, because both share a bottleneck, or finds that out.
+    pub resting: bool,
+    pub srtt_us: u64,
+    pub min_rtt_us: u64,
+    pub cwnd_bytes: u64,
+    pub pacing_rate_bps: u64,
+    pub packets_acked: u64,
+    pub packets_lost: u64,
 }
 
 impl Default for ConnectionStats {
@@ -63,10 +83,9 @@ impl Default for ConnectionStats {
             cid: 0,
             mode: AdtpMode::Fec,
             dial: 0,
-            negotiated_version: ADTP_VERSION_1,
+            negotiated_version: ADTP_VERSION,
             cipher_suite: CipherSuite::None,
             fec_allocated: true,
-            fec_codec: FecCodec::RlcGf256,
             fec_redundancy_bps: 0,
             optimizer_x: 1.0,
             optimizer_y: 0.0,
@@ -92,6 +111,9 @@ impl Default for ConnectionStats {
             startup_profile: "base",
             active_streams: 0,
             peer_addr: "0.0.0.0:0".parse().unwrap(),
+            active_paths: 1,
+            path_switches: 0,
+            paths: Vec::new(),
         }
     }
 }
@@ -186,6 +208,12 @@ pub(super) fn split_stream_frame(frame: Frame, max_data: usize) -> (Frame, Optio
     }
 }
 
+pub(super) struct InboundPkt {
+    pub(super) local_id: u16,
+    pub(super) src: SocketAddr,
+    pub(super) pkt: Bytes,
+}
+
 pub(super) enum ConnCommand {
     OpenStream {
         reply: tokio::sync::oneshot::Sender<Result<AdtpStream>>,
@@ -193,6 +221,10 @@ pub(super) enum ConnCommand {
     SendDatagram(Bytes),
     SetDial(i8),
     MigratePeer(SocketAddr),
+    /// Make the peer answer, to learn whether it is still there.
+    Probe,
+    /// End a connection the peer does not have any more, without telling it.
+    Abandon(&'static str),
     Close {
         code: u64,
         reason: String,
@@ -201,16 +233,6 @@ pub(super) enum ConnCommand {
 
 pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
     Capabilities {
-        fec_codecs: if cfg.mode.is_retransmit() {
-            vec![FecCodec::None]
-        } else {
-            vec![
-                cfg.fec.codec,
-                FecCodec::RlcGf256,
-                FecCodec::XorTail,
-                FecCodec::RsBlock,
-            ]
-        },
         fec_policy: if cfg.mode.is_retransmit() {
             FecPolicy::Off
         } else {
@@ -227,21 +249,16 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
         cipher_suites: cfg.cipher.preferred_list(),
         mode: cfg.mode,
         dial: cfg.dial,
+        target_sockets: cfg.sockets.clamp(1, 8),
+        max_paths: cfg
+            .sockets
+            .saturating_add(u8::from(cfg.hop_interval_sec > 0))
+            .clamp(1, 8),
     }
 }
 
 pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) -> Capabilities {
     Capabilities {
-        fec_codecs: if mode.is_retransmit() {
-            vec![FecCodec::None]
-        } else {
-            vec![
-                cfg.fec.codec,
-                FecCodec::RlcGf256,
-                FecCodec::XorTail,
-                FecCodec::RsBlock,
-            ]
-        },
         fec_policy: if mode.is_retransmit() {
             FecPolicy::Off
         } else {
@@ -258,10 +275,15 @@ pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) 
         cipher_suites: cfg.cipher.preferred_list(),
         mode,
         dial,
+        target_sockets: 1,
+        max_paths: cfg.max_paths.clamp(1, 8),
     }
 }
 
-pub(super) fn negotiate_cipher(server_pref: CipherSuite, client_list: &[u8]) -> Option<CipherSuite> {
+pub(super) fn negotiate_cipher(
+    server_pref: CipherSuite,
+    client_list: &[u8],
+) -> Option<CipherSuite> {
     if server_pref.is_none() {
         return if client_list.contains(&0x00) {
             Some(CipherSuite::None)

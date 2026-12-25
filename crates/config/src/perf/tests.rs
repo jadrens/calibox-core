@@ -339,20 +339,8 @@ fn perf_all_ten_profiles() {
         ),
     ];
 
-    for (
-        name,
-        expected,
-        ip,
-        domain,
-        huge,
-        route,
-        dns_ans,
-        dns_msg,
-        bufs,
-        stats,
-        alloc,
-        dynamic,
-    ) in cases
+    for (name, expected, ip, domain, huge, route, dns_ans, dns_msg, bufs, stats, alloc, dynamic) in
+        cases
     {
         let cfg = parse_with_perf(&format!("perf:\n  profile: {name}\n")).unwrap();
         let r = cfg.perf.resolve_with_simd(true);
@@ -360,7 +348,11 @@ fn perf_all_ten_profiles() {
         assert_eq!(r.ip_matcher, ip, "ip_matcher {name}");
         assert_eq!(r.domain_matcher, domain, "domain_matcher {name}");
         assert_eq!(r.huge_pages, huge, "huge_pages {name}");
-        assert_eq!((r.route_cache_min, r.route_cache_max), route, "route {name}");
+        assert_eq!(
+            (r.route_cache_min, r.route_cache_max),
+            route,
+            "route {name}"
+        );
         assert_eq!(
             (r.dns_answer_cache_min, r.dns_answer_cache_max),
             dns_ans,
@@ -573,7 +565,10 @@ perf:
         (0, false, 2048)
     );
     assert!(!rc.dynamic_scaling);
-    assert_eq!((rc.dynamic_shrink_idle_secs, rc.dynamic_tick_secs), (60, 15));
+    assert_eq!(
+        (rc.dynamic_shrink_idle_secs, rc.dynamic_tick_secs),
+        (60, 15)
+    );
     assert_eq!(
         (
             rc.worker_threads,
@@ -724,7 +719,8 @@ fn every_field_defaults_to_profile() {
 #[test]
 fn fields_take_profile_or_a_value() {
     let perf = |fields: &str| parse_with_perf(&format!("perf: {{ {fields} }}")).map(|c| c.perf);
-    let p = perf("checksum: auto, ip-matcher: dir24-8, huge-pages: true, stats-batch-ops: 8").unwrap();
+    let p =
+        perf("checksum: auto, ip-matcher: dir24-8, huge-pages: true, stats-batch-ops: 8").unwrap();
     assert_eq!(p.checksum, Set(SimdMode::Auto));
     assert_eq!(p.ip_matcher, Set(ResolvedIpMatcher::Dir24_8));
     assert_eq!((p.huge_pages, p.stats_batch_ops), (Set(true), Set(8)));

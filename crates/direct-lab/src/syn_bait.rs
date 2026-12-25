@@ -96,13 +96,10 @@ pub fn build_syn_bait_value(options: &SynBaitOptions) -> SynBaitVal {
                 0x01, 0x00, 0x00, 0x37, // ClientHello header
                 0x03, 0x03, // legacy_version TLS 1.2
                 // 32-byte random-looking filler + trailing zeros/params
-                0x53, 0x79, 0x6e, 0x42, 0x61, 0x69, 0x74, 0x00,
-                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-                0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
-                0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
-                0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x53, 0x79, 0x6e, 0x42, 0x61, 0x69, 0x74, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05,
+                0x06, 0x07, 0x08, 0x09, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             ];
             data[..target_len].copy_from_slice(&TLS_TEMPLATE[..target_len]);
             target_len
@@ -171,8 +168,8 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
         "syn-bait BPF object must be ELF64 little-endian"
     );
 
-    let e_shoff = read_u64_le(elf, 40).ok_or_else(|| anyhow::anyhow!("truncated ELF e_shoff"))?
-        as usize;
+    let e_shoff =
+        read_u64_le(elf, 40).ok_or_else(|| anyhow::anyhow!("truncated ELF e_shoff"))? as usize;
     let e_shentsize =
         read_u16_le(elf, 58).ok_or_else(|| anyhow::anyhow!("truncated ELF e_shentsize"))? as usize;
     let e_shnum =
@@ -180,11 +177,17 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
     let e_shstrndx =
         read_u16_le(elf, 62).ok_or_else(|| anyhow::anyhow!("truncated ELF e_shstrndx"))? as usize;
 
-    ensure!(e_shentsize >= 64 && e_shstrndx < e_shnum, "invalid ELF section table");
+    ensure!(
+        e_shentsize >= 64 && e_shstrndx < e_shnum,
+        "invalid ELF section table"
+    );
 
     let sh_slice = |idx: usize| -> Result<&[u8]> {
         let start = e_shoff
-            .checked_add(idx.checked_mul(e_shentsize).ok_or_else(|| anyhow::anyhow!("ELF overflow"))?)
+            .checked_add(
+                idx.checked_mul(e_shentsize)
+                    .ok_or_else(|| anyhow::anyhow!("ELF overflow"))?,
+            )
             .ok_or_else(|| anyhow::anyhow!("ELF overflow"))?;
         let end = start
             .checked_add(e_shentsize)
@@ -196,9 +199,8 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
     let shstr_hdr = sh_slice(e_shstrndx)?;
     let shstr_off = read_u64_le(shstr_hdr, 24)
         .ok_or_else(|| anyhow::anyhow!("invalid shstrtab offset"))? as usize;
-    let shstr_sz =
-        read_u64_le(shstr_hdr, 32).ok_or_else(|| anyhow::anyhow!("invalid shstrtab size"))?
-            as usize;
+    let shstr_sz = read_u64_le(shstr_hdr, 32)
+        .ok_or_else(|| anyhow::anyhow!("invalid shstrtab size"))? as usize;
     let shstrtab = elf
         .get(shstr_off..shstr_off.saturating_add(shstr_sz))
         .ok_or_else(|| anyhow::anyhow!("shstrtab out of bounds"))?;
@@ -207,13 +209,17 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
     let mut prog_bytes = None;
     for idx in 0..e_shnum {
         let sh = sh_slice(idx)?;
-        let name_off = read_u32_le(sh, 0).ok_or_else(|| anyhow::anyhow!("invalid sh_name"))? as usize;
+        let name_off =
+            read_u32_le(sh, 0).ok_or_else(|| anyhow::anyhow!("invalid sh_name"))? as usize;
         if read_cstr(shstrtab, name_off) == Some("tc/egress") {
-            let off = read_u64_le(sh, 24).ok_or_else(|| anyhow::anyhow!("invalid sh_offset"))?
-                as usize;
+            let off =
+                read_u64_le(sh, 24).ok_or_else(|| anyhow::anyhow!("invalid sh_offset"))? as usize;
             let sz =
                 read_u64_le(sh, 32).ok_or_else(|| anyhow::anyhow!("invalid sh_size"))? as usize;
-            ensure!(sz > 0 && sz.is_multiple_of(8), "tc/egress section size {sz} invalid");
+            ensure!(
+                sz > 0 && sz.is_multiple_of(8),
+                "tc/egress section size {sz} invalid"
+            );
             let end = off
                 .checked_add(sz)
                 .ok_or_else(|| anyhow::anyhow!("tc/egress overflow"))?;
@@ -239,7 +245,8 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
             continue;
         }
         let rel_info = read_u32_le(sh, 44).ok_or_else(|| anyhow::anyhow!("invalid rel sh_info"))?;
-        let name_off = read_u32_le(sh, 0).ok_or_else(|| anyhow::anyhow!("invalid sh_name"))? as usize;
+        let name_off =
+            read_u32_le(sh, 0).ok_or_else(|| anyhow::anyhow!("invalid sh_name"))? as usize;
         if rel_info != prog_shndx && read_cstr(shstrtab, name_off) != Some(".reltc/egress") {
             continue;
         }
@@ -252,30 +259,36 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
             read_u32_le(sh, 40).ok_or_else(|| anyhow::anyhow!("invalid rel sh_link"))? as usize;
         let rel_entsize =
             read_u64_le(sh, 56).ok_or_else(|| anyhow::anyhow!("invalid rel entsize"))? as usize;
-        ensure!(rel_entsize >= 16, "invalid Elf64_Rel entry size {rel_entsize}");
+        ensure!(
+            rel_entsize >= 16,
+            "invalid Elf64_Rel entry size {rel_entsize}"
+        );
 
         let sym_sh = sh_slice(symtab_idx)?;
         ensure!(
             read_u32_le(sym_sh, 4) == Some(SHT_SYMTAB),
             "relocation link does not point to SHT_SYMTAB"
         );
-        let sym_off = read_u64_le(sym_sh, 24).ok_or_else(|| anyhow::anyhow!("invalid sym off"))?
-            as usize;
+        let sym_off =
+            read_u64_le(sym_sh, 24).ok_or_else(|| anyhow::anyhow!("invalid sym off"))? as usize;
         let sym_sz =
             read_u64_le(sym_sh, 32).ok_or_else(|| anyhow::anyhow!("invalid sym sz"))? as usize;
-        let strtab_idx =
-            read_u32_le(sym_sh, 40).ok_or_else(|| anyhow::anyhow!("invalid sym strtab link"))?
-                as usize;
-        let sym_entsize = read_u64_le(sym_sh, 56)
-            .ok_or_else(|| anyhow::anyhow!("invalid sym entsize"))? as usize;
-        ensure!(sym_entsize >= 24, "invalid Elf64_Sym entry size {sym_entsize}");
+        let strtab_idx = read_u32_le(sym_sh, 40)
+            .ok_or_else(|| anyhow::anyhow!("invalid sym strtab link"))?
+            as usize;
+        let sym_entsize =
+            read_u64_le(sym_sh, 56).ok_or_else(|| anyhow::anyhow!("invalid sym entsize"))? as usize;
+        ensure!(
+            sym_entsize >= 24,
+            "invalid Elf64_Sym entry size {sym_entsize}"
+        );
         let symtab = elf
             .get(sym_off..sym_off.saturating_add(sym_sz))
             .ok_or_else(|| anyhow::anyhow!("symtab out of bounds"))?;
 
         let str_sh = sh_slice(strtab_idx)?;
-        let str_off = read_u64_le(str_sh, 24).ok_or_else(|| anyhow::anyhow!("invalid str off"))?
-            as usize;
+        let str_off =
+            read_u64_le(str_sh, 24).ok_or_else(|| anyhow::anyhow!("invalid str off"))? as usize;
         let str_sz =
             read_u64_le(str_sh, 32).ok_or_else(|| anyhow::anyhow!("invalid str sz"))? as usize;
         let strtab = elf
@@ -297,9 +310,9 @@ pub fn extract_and_relocate_syn_bait_prog(elf: &[u8], map_fd: i32) -> Result<(Ve
             let sym_pos = r_sym
                 .checked_mul(sym_entsize)
                 .ok_or_else(|| anyhow::anyhow!("sym index overflow"))?;
-            let st_name =
-                read_u32_le(symtab, sym_pos).ok_or_else(|| anyhow::anyhow!("sym out of bounds"))?
-                    as usize;
+            let st_name = read_u32_le(symtab, sym_pos)
+                .ok_or_else(|| anyhow::anyhow!("sym out of bounds"))?
+                as usize;
             if read_cstr(strtab, st_name) != Some("syn_bait_map") {
                 continue;
             }
@@ -389,7 +402,11 @@ pub fn build_cls_bpf_filter_msg(ifindex: u32, prio: u16, handle: u32, prog_fd: i
     let mut opts = Vec::with_capacity(48);
     push_nlattr(&mut opts, TCA_BPF_FD, &(prog_fd as u32).to_ne_bytes());
     push_nlattr(&mut opts, TCA_BPF_NAME, b"direct_lab_syn\0");
-    push_nlattr(&mut opts, TCA_BPF_FLAGS, &TCA_BPF_FLAG_ACT_DIRECT.to_ne_bytes());
+    push_nlattr(
+        &mut opts,
+        TCA_BPF_FLAGS,
+        &TCA_BPF_FLAG_ACT_DIRECT.to_ne_bytes(),
+    );
     push_nlattr(&mut payload, TCA_OPTIONS, &opts);
 
     finish_nlmsg(
@@ -431,7 +448,11 @@ mod platform {
     const BPF_TCX_EGRESS: u32 = 47;
     const BPF_ANY: u64 = 0;
 
-    fn bpf_map_create_hash(key_size: u32, value_size: u32, max_entries: u32) -> io::Result<OwnedFd> {
+    fn bpf_map_create_hash(
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+    ) -> io::Result<OwnedFd> {
         #[repr(C)]
         struct BpfMapCreateAttr {
             map_type: u32,
@@ -700,8 +721,14 @@ mod platform {
     }
 
     enum AttachKind {
-        TcxLink { _link_fd: OwnedFd },
-        LegacyClsBpf { ifindex: u32, prio: u16, handle: u32 },
+        TcxLink {
+            _link_fd: OwnedFd,
+        },
+        LegacyClsBpf {
+            ifindex: u32,
+            prio: u16,
+            handle: u32,
+        },
     }
 
     impl Drop for AttachKind {
@@ -991,8 +1018,12 @@ mod platform {
             }
 
             let bind_addr = match addr {
-                SocketAddr::V4(_) => SocketAddr::from((bind.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)),
-                SocketAddr::V6(_) => SocketAddr::from((bind.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED), 0)),
+                SocketAddr::V4(_) => {
+                    SocketAddr::from((bind.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED), 0))
+                }
+                SocketAddr::V6(_) => {
+                    SocketAddr::from((bind.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED), 0))
+                }
             };
             socket.bind(bind_addr)?;
             let src_port = socket.local_addr()?.port();

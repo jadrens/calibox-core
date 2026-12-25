@@ -10,18 +10,20 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine as _;
-use calibox_dirtls::{Inbound as VlessInbound, Outbound as VlessOutbound, Proxy as VlessProxy, Server as VlessServer};
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::gf256::select_mul_add_fn;
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
-    AdtpListener, AdtpMode, AdtpPerf, ServerConfig, SimdMode,
+    AdtpClientPool, AdtpListener, AdtpMode, AdtpPerf, CarrierKind, CcAlgo, CipherSuite,
+    ClientConfig, FecPolicy, ServerConfig, SimdMode,
+};
+use calibox_dirtls::{
+    Inbound as VlessInbound, Outbound as VlessOutbound, Proxy as VlessProxy, Server as VlessServer,
 };
 use calibox_ss::{
-    Inbound as SsInbound, Proxy as SsProxy, outbound_with_perf as ss_outbound_with_perf,
+    Inbound as SsInbound, Proxy as SsProxy, outbound_with as ss_outbound_with,
     prepare_with_perf as ss_prepare_with_perf,
 };
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
@@ -37,7 +39,9 @@ fn run_gf256_microbench() {
     const WARMUP_ITERS: usize = 20_000;
     const BENCH_ITERS: usize = 500_000;
 
-    let src: Vec<u8> = (0..PKT_LEN).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+    let src: Vec<u8> = (0..PKT_LEN)
+        .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+        .collect();
     let mut dst_scalar = vec![0x5Au8; PKT_LEN];
     let mut dst_simd = vec![0x5Au8; PKT_LEN];
 
@@ -65,7 +69,10 @@ fn run_gf256_microbench() {
         simd_fn(black_box(&mut dst_simd), black_box(&src), coeff);
     }
     let simd_dur = t1.elapsed();
-    assert_eq!(dst_scalar, dst_simd, "post-bench SIMD/Scalar parity mismatch!");
+    assert_eq!(
+        dst_scalar, dst_simd,
+        "post-bench SIMD/Scalar parity mismatch!"
+    );
 
     let total_bytes = (PKT_LEN * BENCH_ITERS) as f64;
     let scalar_mb_s = (total_bytes / 1_000_000.0) / scalar_dur.as_secs_f64();
@@ -364,7 +371,8 @@ impl PacketCarrier for ImpairedCarrier {
                     }
 
                     // Independent random loss
-                    if imp.profile.random_loss > 0.0 && imp.rng.next_f64() < imp.profile.random_loss {
+                    if imp.profile.random_loss > 0.0 && imp.rng.next_f64() < imp.profile.random_loss
+                    {
                         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
@@ -378,7 +386,8 @@ impl PacketCarrier for ImpairedCarrier {
                     }
 
                     // Reordering via extra delay
-                    if imp.profile.reorder_prob > 0.0 && imp.rng.next_f64() < imp.profile.reorder_prob
+                    if imp.profile.reorder_prob > 0.0
+                        && imp.rng.next_f64() < imp.profile.reorder_prob
                     {
                         let jitter_frac = 0.5 + imp.rng.next_f64(); // 0.5x .. 1.5x
                         let extra = Duration::from_secs_f64(
@@ -446,7 +455,6 @@ async fn run_link_scenario(
     mode: AdtpMode,
     dial: i8,
     fec_policy: FecPolicy,
-    fec_codec: FecCodec,
     cc_algo: CcAlgo,
     brutal_mbps: u64,
     num_streams: usize,
@@ -470,7 +478,6 @@ async fn run_link_scenario(
     };
     if mode == AdtpMode::Fec {
         srv_cfg.fec.policy = fec_policy;
-        srv_cfg.fec.codec = fec_codec;
     } else {
         srv_cfg.congestion.algo = cc_algo;
         srv_cfg.congestion.up_bps = brutal_bps;
@@ -489,7 +496,6 @@ async fn run_link_scenario(
     };
     if mode == AdtpMode::Fec {
         cli_cfg.fec.policy = fec_policy;
-        cli_cfg.fec.codec = fec_codec;
     } else {
         cli_cfg.congestion.algo = cc_algo;
         cli_cfg.congestion.up_bps = brutal_bps;
@@ -645,7 +651,7 @@ struct DirectLoopback;
 #[async_trait]
 impl Handler for DirectLoopback {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         let sock = TcpStream::connect(addr).await?;
         let _ = sock.set_nodelay(true);
         Ok(Box::new(sock))
@@ -680,7 +686,10 @@ async fn spawn_tcp_sink_server() -> Result<(SocketAddr, tokio::task::JoinHandle<
     Ok((addr, handle))
 }
 
-async fn bench_vless_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Result<(f64, Duration)> {
+async fn bench_vless_over_adtp(
+    sink_addr: SocketAddr,
+    total_bytes: usize,
+) -> Result<(f64, Duration)> {
     let uuid = "11111111-2222-3333-4444-555555555555";
     let psk_hex = "42".repeat(32);
 
@@ -718,14 +727,10 @@ async fn bench_vless_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Res
     let outbound = VlessOutbound::new_with_perf(proxy, Some(AdtpPerf::default()))?;
 
     let mut stream = outbound
-        .connect(Flow {
-            user: Some(0),
-            inbound: "bench".into(),
-            host: sink_addr.ip().to_string(),
-            port: sink_addr.port(),
-            source: "127.0.0.1:30000".parse()?,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new(sink_addr.ip().to_string(), sink_addr.port()),
+            Origin::new("bench", "127.0.0.1:30000".parse()?).user(0),
+        ))
         .await?;
 
     let chunk = vec![0x5Au8; 64 * 1024];
@@ -747,7 +752,10 @@ async fn bench_vless_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Res
     Ok((mbps, elapsed))
 }
 
-async fn bench_ss2022_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Result<(f64, Duration)> {
+async fn bench_ss2022_over_adtp(
+    sink_addr: SocketAddr,
+    total_bytes: usize,
+) -> Result<(f64, Duration)> {
     let ss_key = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
     let psk_hex = "77".repeat(32);
 
@@ -792,17 +800,18 @@ async fn bench_ss2022_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Re
             }
         }
     }))?;
-    let outbound = ss_outbound_with_perf("ss2022", proxy, None, None, Some(AdtpPerf::default()))?;
+    let outbound = ss_outbound_with(
+        "ss2022",
+        proxy,
+        Default::default(),
+        Some(AdtpPerf::default()),
+    )?;
 
     let mut stream = outbound
-        .connect(Flow {
-            user: Some(0),
-            inbound: "bench".into(),
-            host: sink_addr.ip().to_string(),
-            port: sink_addr.port(),
-            source: "127.0.0.1:30001".parse()?,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new(sink_addr.ip().to_string(), sink_addr.port()),
+            Origin::new("bench", "127.0.0.1:30001".parse()?).user(0),
+        ))
         .await?;
 
     let chunk = vec![0x3Cu8; 64 * 1024];
@@ -993,7 +1002,6 @@ async fn main() -> Result<()> {
                 mode,
                 dial,
                 FecPolicy::Auto,
-                FecCodec::RlcGf256,
                 cc,
                 50,
                 1,
@@ -1026,7 +1034,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,
@@ -1038,7 +1045,9 @@ async fn main() -> Result<()> {
     println!();
 
     // 4. Scenario 3: Cross-Border Evening Peak Burst Loss (GE 8% loss, L_b~3.5, 100ms RTT, 4 streams x 256 KiB)
-    println!("=== Scenario 3: Evening Peak Burst Loss (GE 8% loss, L_b~3.5, 100ms RTT, 4x256 KiB) ===");
+    println!(
+        "=== Scenario 3: Evening Peak Burst Loss (GE 8% loss, L_b~3.5, 100ms RTT, 4x256 KiB) ==="
+    );
     let burst_profile = LinkProfile {
         one_way_delay: Duration::from_millis(50),
         ge_p: (0.08 / 0.92) * (1.0 / 3.5),
@@ -1046,9 +1055,19 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     for (label, mode, dial, cc) in [
-        ("retx(bbr3, 4-stream)", AdtpMode::Retransmit, 0, CcAlgo::Bbr3),
+        (
+            "retx(bbr3, 4-stream)",
+            AdtpMode::Retransmit,
+            0,
+            CcAlgo::Bbr3,
+        ),
         ("fec(dial=0, 4-stream)", AdtpMode::Fec, 0, CcAlgo::Bbr3),
-        ("fec(dial=-100, 4-stream)", AdtpMode::Fec, -100, CcAlgo::Bbr3),
+        (
+            "fec(dial=-100, 4-stream)",
+            AdtpMode::Fec,
+            -100,
+            CcAlgo::Bbr3,
+        ),
     ] {
         let r = run_link_scenario(
             label,
@@ -1056,7 +1075,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             4,
@@ -1111,7 +1129,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,
@@ -1123,7 +1140,9 @@ async fn main() -> Result<()> {
     println!();
 
     // 7. Scenario 6: Wireless / Wi-Fi High Jitter + Low Loss (40ms + 15-25ms RTT jitter, 0.5% loss, 2 MiB)
-    println!("=== Scenario 6: Wi-Fi High Jitter + Low Loss (40ms + 15-25ms jitter, 0.5% loss, 2 MiB) ===");
+    println!(
+        "=== Scenario 6: Wi-Fi High Jitter + Low Loss (40ms + 15-25ms jitter, 0.5% loss, 2 MiB) ==="
+    );
     let wifi_profile = LinkProfile {
         one_way_delay: Duration::from_millis(20),
         // 7.5-12.5ms one-way jitter each direction => ~15-25ms RTT jitter
@@ -1143,7 +1162,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,
@@ -1155,7 +1173,9 @@ async fn main() -> Result<()> {
     println!();
 
     // 8. Scenario 7: Dynamic Link Transition (0% -> 8% GE Burst -> 0% Recovery)
-    println!("=== Scenario 7: Dynamic Link Transition (0% -> 8% GE Burst -> 0% Recovery, 40ms RTT) ===");
+    println!(
+        "=== Scenario 7: Dynamic Link Transition (0% -> 8% GE Burst -> 0% Recovery, 40ms RTT) ==="
+    );
     run_dynamic_transition_scenario(-100).await?;
     run_dynamic_transition_scenario(0).await?;
 

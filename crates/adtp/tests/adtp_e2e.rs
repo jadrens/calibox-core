@@ -8,7 +8,7 @@ use bytes::Bytes;
 use calibox_adtp::carrier::udp::UdpCarrier;
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::crypto::{
-    EarlyKeys, ADTP_VERSION_1, derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
+    ADTP_VERSION, EarlyKeys, derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
     now_unix_ms,
 };
 use calibox_adtp::gf256::select_mul_add_fn;
@@ -17,11 +17,16 @@ use calibox_adtp::wire::{
     seal_short_packet,
 };
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
-    AdtpListener, AdtpMode, ServerConfig, SimdMode,
+    AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CcAlgo, CipherSuite, ClientConfig,
+    FecPolicy, ServerConfig, SimdMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+#[path = "adtp_e2e/multipath.rs"]
+mod multipath;
+#[path = "adtp_e2e/quic.rs"]
+mod quic;
 
 const TEST_PSK: [u8; 32] = [0x42; 32];
 
@@ -104,6 +109,48 @@ async fn startup_overrides_are_sender_local_in_both_modes() {
         send.shutdown().await.unwrap();
         assert_eq!(recv_task.await.unwrap(), b"override-check");
         local.close(0, "done");
+    }
+}
+
+/// The ceiling holds for all connections of a pool together, in both modes, even on loopback
+/// where the controllers would otherwise send at gigabits.
+#[tokio::test]
+async fn max_rate_bounds_the_whole_pool() {
+    const BYTES: usize = 1_000_000;
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        server.mode = mode;
+        let listener = AdtpListener::bind(server).await.unwrap();
+        let mut client = base_client_config(listener.local_addr());
+        client.mode = mode;
+        client.max_rate_bps = 2_500_000;
+        let pool = AdtpClientPool::new(client).unwrap();
+        let started = std::time::Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let local = pool.connect().await.unwrap();
+            let remote = listener.accept().await.unwrap();
+            assert!(local.stats().pacing_rate_bps <= 2_500_000);
+            tasks.push(tokio::spawn(async move {
+                let mut send = local.open_stream().await.unwrap();
+                let writer = async {
+                    send.write_all(&vec![7u8; BYTES]).await.unwrap();
+                    send.shutdown().await.unwrap();
+                };
+                let reader = async {
+                    let mut recv = remote.accept_stream().await.unwrap();
+                    let mut buf = Vec::new();
+                    recv.read_to_end(&mut buf).await.unwrap();
+                    assert_eq!(buf.len(), BYTES);
+                };
+                tokio::join!(writer, reader);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let took = started.elapsed().as_secs_f64();
+        assert!((0.75..4.0).contains(&took), "{mode:?} took {took}");
     }
 }
 
@@ -291,20 +338,26 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
     });
 
     let mut client_cfg = base_client_config(srv_addr);
-    client_cfg.protocol_version = 0x0002;
-    client_cfg.supported_versions = vec![ADTP_VERSION_1, 0x0002];
+    client_cfg.protocol_version = 0x0003;
+    client_cfg.supported_versions = vec![ADTP_VERSION, 0x0003];
 
     let pool = AdtpClientPool::new(client_cfg).expect("client pool");
-    let conn = pool.connect().await.expect("connect via version negotiation");
+    let conn = pool
+        .connect()
+        .await
+        .expect("connect via version negotiation");
     let st = conn.stats();
-    assert_eq!(st.negotiated_version, ADTP_VERSION_1);
+    assert_eq!(st.negotiated_version, ADTP_VERSION);
     assert_eq!(st.mode, AdtpMode::Fec);
     assert_eq!(st.cid & 1, 0, "FEC mode must have cid & 1 == 0");
     assert!(st.fec_allocated);
     assert!(st.cc_algo.is_none(), "FEC mode must completely drop BBR");
 
     let mut stream = conn.open_stream().await.unwrap();
-    stream.write_all(b"hello-version-negotiation").await.unwrap();
+    stream
+        .write_all(b"hello-version-negotiation")
+        .await
+        .unwrap();
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
@@ -314,7 +367,7 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(srv_stats.negotiated_version, ADTP_VERSION_1);
+    assert_eq!(srv_stats.negotiated_version, ADTP_VERSION);
     assert_eq!(srv_stats.mode, AdtpMode::Fec);
     conn.close(0, "done");
 }
@@ -331,7 +384,9 @@ async fn e2e_retransmit_mode_zero_fec_and_rejects_fec_frames() {
     };
     srv_cfg.congestion.algo = CcAlgo::Bbr3;
 
-    let listener = AdtpListener::bind(srv_cfg).await.expect("bind retx listener");
+    let listener = AdtpListener::bind(srv_cfg)
+        .await
+        .expect("bind retx listener");
     let srv_addr = listener.local_addr();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -362,22 +417,24 @@ async fn e2e_retransmit_mode_zero_fec_and_rejects_fec_frames() {
     let cli_st = conn.stats();
     assert_eq!(cli_st.mode, AdtpMode::Retransmit);
     assert_eq!(cli_st.cid & 1, 1, "Retransmit mode must have cid & 1 == 1");
-    assert!(!cli_st.fec_allocated, "Retransmit mode must allocate zero FEC structures");
+    assert!(
+        !cli_st.fec_allocated,
+        "Retransmit mode must allocate zero FEC structures"
+    );
     assert_eq!(cli_st.cc_algo, Some(CcAlgo::Bbr3));
 
     // Inject a forged FEC_REPAIR packet (cipher=none) to the server on this Retransmit CID
     // and verify the server rejects it without crashing or corrupting the stream.
-    let rogue_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let rogue_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let mut fec_plain = Vec::new();
-    Frame::FecRepair {
-        epoch_id: 1,
-        codec: FecCodec::RlcGf256,
-        base_pn: 1,
-        window_size: 8,
-        repair_index: 0,
+    Frame::FecRepair(calibox_adtp::fec::FecRepair {
+        first_sn: 1,
+        len: 8,
         seed: 7,
-        payload: vec![0xAA; 16],
-    }
+        payload: vec![0xAA; 16].into(),
+    })
     .encode(&mut fec_plain);
     let dummy_keys = calibox_adtp::crypto::DirectionKeys::none();
     let forged = seal_short_packet(&dummy_keys, cli_st.cid, 9999, 0, &fec_plain).unwrap();
@@ -389,7 +446,10 @@ async fn e2e_retransmit_mode_zero_fec_and_rejects_fec_frames() {
     rogue_sock.send_inner(srv_addr, &bad_chk).await.unwrap();
 
     let mut stream = conn.open_stream().await.unwrap();
-    stream.write_all(b"retransmit-mode-zero-fec-ok").await.unwrap();
+    stream
+        .write_all(b"retransmit-mode-zero-fec-ok")
+        .await
+        .unwrap();
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
@@ -493,23 +553,26 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
         .expect("bind listener");
     let srv_addr = listener.local_addr();
 
-    let raw_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let raw_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client_nonce = [0xAAu8; 16];
     let (_sk, pk) = generate_x25519_keypair();
-    let early_keys = EarlyKeys::derive(&TEST_PSK, &client_nonce, ADTP_VERSION_1);
+    let early_keys = EarlyKeys::derive(&TEST_PSK, &client_nonce, ADTP_VERSION);
     let ch = ClientHello {
         psk_id: derive_psk_id(&TEST_PSK),
         client_nonce,
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: pk,
-        client_version: ADTP_VERSION_1,
-        supported_versions: vec![ADTP_VERSION_1],
+        client_version: ADTP_VERSION,
+        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities {
             cipher_suites: CipherSuite::ChaCha20Poly1305.preferred_list(),
             ..Capabilities::default()
         },
         retry_token: Vec::new(),
+        check_only: false,
         early_frames: vec![],
     };
     let ch_pkt = seal_client_hello(0x2000, &ch, Some(&early_keys.c2s_early), None).unwrap();
@@ -524,8 +587,18 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
     let hdr1 = PacketHeader::decode(&rx_buf[..n1]).unwrap();
     assert!(hdr1.is_server_hello());
 
-    // Exact replay of same client_nonce -> Retry!
+    // The same packet again, as if the answer was lost -> the same answer
+    let first = rx_buf[..n1].to_vec();
     raw_sock.send_inner(srv_addr, &ch_pkt).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_buf[..n], first);
+
+    // The same client_nonce for another connection -> Retry!
+    let again = seal_client_hello(0x2002, &ch, Some(&early_keys.c2s_early), None).unwrap();
+    raw_sock.send_inner(srv_addr, &again).await.unwrap();
     let (n2, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
         .await
         .unwrap()
@@ -545,17 +618,18 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
     .unwrap();
     let none_addr = srv_none.local_addr();
     let nonce2 = [0xBBu8; 16];
-    let (c2s_mac, _) = derive_handshake_mac_keys(&TEST_PSK, &nonce2, ADTP_VERSION_1);
+    let (c2s_mac, _) = derive_handshake_mac_keys(&TEST_PSK, &nonce2, ADTP_VERSION);
     let ch2 = ClientHello {
         psk_id: derive_psk_id(&TEST_PSK),
         client_nonce: nonce2,
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: [0u8; 32],
-        client_version: ADTP_VERSION_1,
-        supported_versions: vec![ADTP_VERSION_1],
+        client_version: ADTP_VERSION,
+        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities::default(),
         retry_token: Vec::new(),
+        check_only: false,
         early_frames: vec![],
     };
     let ch2_pkt = seal_client_hello(0x3000, &ch2, None, Some(&c2s_mac)).unwrap();
@@ -565,9 +639,14 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
         .await
         .unwrap()
         .unwrap();
-    assert!(PacketHeader::decode(&rx_buf[..m1]).unwrap().is_server_hello());
+    assert!(
+        PacketHeader::decode(&rx_buf[..m1])
+            .unwrap()
+            .is_server_hello()
+    );
 
-    raw_sock.send_inner(none_addr, &ch2_pkt).await.unwrap();
+    let again = seal_client_hello(0x3002, &ch2, None, Some(&c2s_mac)).unwrap();
+    raw_sock.send_inner(none_addr, &again).await.unwrap();
     let (m2, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
         .await
         .unwrap()
@@ -583,7 +662,9 @@ fn e2e_gf256_simd_scalar_equivalence() {
     let scalar = select_mul_add_fn(SimdMode::Scalar);
     let simd = select_mul_add_fn(SimdMode::Simd);
 
-    for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 257, 1200, 1500] {
+    for len in [
+        0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 257, 1200, 1500,
+    ] {
         let src: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
         let base: Vec<u8> = (0..len).map(|i| ((i * 29 + 5) & 0xFF) as u8).collect();
         for coeff in 0u8..=255 {
@@ -604,13 +685,11 @@ async fn e2e_lossy_burst_reordered_multistream_fec_recovery() {
         SimEndpoint::pair(client_addr, server_addr, 0.10, 0.03, 3, 0.15);
 
     let mut srv_cfg = base_server_config(server_addr);
-    srv_cfg.fec.codec = FecCodec::RlcGf256;
     srv_cfg.fec.policy = FecPolicy::Fixed;
     srv_cfg.fec.fixed_redundancy_bps = 3500;
     srv_cfg.fec.max_window = 16;
 
     let mut cli_cfg = base_client_config(server_addr);
-    cli_cfg.fec.codec = FecCodec::RlcGf256;
     cli_cfg.fec.policy = FecPolicy::Fixed;
     cli_cfg.fec.fixed_redundancy_bps = 3500;
     cli_cfg.fec.max_window = 16;
@@ -700,7 +779,8 @@ async fn e2e_half_close_and_datagram() {
         let conn = listener.accept().await.unwrap();
         let dg = conn.recv_datagram().await.unwrap();
         assert_eq!(dg, Bytes::from_static(b"hello-dgram"));
-        conn.send_datagram(Bytes::from_static(b"echo-dgram")).unwrap();
+        conn.send_datagram(Bytes::from_static(b"echo-dgram"))
+            .unwrap();
 
         let mut s = conn.accept_stream().await.unwrap();
         let mut req = Vec::new();
@@ -724,7 +804,8 @@ async fn e2e_half_close_and_datagram() {
     .unwrap();
     let conn = pool.connect().await.unwrap();
 
-    conn.send_datagram(Bytes::from_static(b"hello-dgram")).unwrap();
+    conn.send_datagram(Bytes::from_static(b"hello-dgram"))
+        .unwrap();
     let dg_resp = tokio::time::timeout(Duration::from_secs(3), conn.recv_datagram())
         .await
         .unwrap()
@@ -830,7 +911,10 @@ async fn e2e_path_profile_cache_warm_starts_second_connection() {
 
     // Connection #1: cold start (cache miss), transfers 256 KiB across multiple chunks to populate cache
     let conn1 = pool.connect().await.unwrap();
-    assert!(!conn1.stats().path_cache_hit, "first connection must be a cold start");
+    assert!(
+        !conn1.stats().path_cache_hit,
+        "first connection must be a cold start"
+    );
     let mut s1 = conn1.open_stream().await.unwrap();
     let chunk = vec![0x5Au8; 16 * 1024];
     for _ in 0..16 {
@@ -1025,7 +1109,10 @@ impl PacketCarrier for FaultCarrier {
                         .is_ok()
                 {
                     self.failed_sends.fetch_add(1, Ordering::Relaxed);
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "injected send failure"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "injected send failure",
+                    ));
                 }
             }
             let limit = self.blackhole_above.load(Ordering::Relaxed);
@@ -1098,7 +1185,11 @@ async fn echo_roundtrip(conn: &calibox_adtp::AdtpConnection, len: usize) {
 #[tokio::test]
 async fn e2e_send_failures_do_not_lose_stream_data() {
     for mode in [AdtpMode::Retransmit, AdtpMode::Fec] {
-        let port = if mode == AdtpMode::Retransmit { 42001 } else { 42011 };
+        let port = if mode == AdtpMode::Retransmit {
+            42001
+        } else {
+            42011
+        };
         let (client_carrier, server_carrier, server_addr) = fault_pair(port);
         let mut srv_cfg = base_server_config(server_addr);
         srv_cfg.mode = mode;
@@ -1134,10 +1225,12 @@ async fn e2e_transient_recv_errors_do_not_stop_listener_or_connection() {
     server_carrier.recv_errors.store(3, Ordering::Relaxed);
 
     let listener =
-        AdtpListener::with_carrier(base_server_config(server_addr), server_carrier.clone()).unwrap();
+        AdtpListener::with_carrier(base_server_config(server_addr), server_carrier.clone())
+            .unwrap();
     let srv = spawn_echo_server(listener);
     let pool =
-        AdtpClientPool::with_carrier(base_client_config(server_addr), client_carrier.clone()).unwrap();
+        AdtpClientPool::with_carrier(base_client_config(server_addr), client_carrier.clone())
+            .unwrap();
     let conn = tokio::time::timeout(Duration::from_secs(5), pool.connect())
         .await
         .expect("listener must survive recv errors")
@@ -1191,7 +1284,11 @@ async fn e2e_abrupt_close_is_an_error_and_closed_is_not_missed() {
         .unwrap()
         .unwrap();
     assert_eq!(data, b"truncated-body");
-    assert_eq!(res, Err(io::ErrorKind::ConnectionAborted), "truncation must not look like EOF");
+    assert_eq!(
+        res,
+        Err(io::ErrorKind::ConnectionAborted),
+        "truncation must not look like EOF"
+    );
 
     // Both connections are long closed by now; `closed()` must still resolve.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1232,7 +1329,9 @@ async fn e2e_dropped_streams_do_not_leak_connection_window() {
         let mut s = conn.accept_stream().await.unwrap();
         let mut data = Vec::new();
         s.read_to_end(&mut data).await.unwrap();
-        s.write_all(&(data.len() as u64).to_be_bytes()).await.unwrap();
+        s.write_all(&(data.len() as u64).to_be_bytes())
+            .await
+            .unwrap();
         s.shutdown().await.unwrap();
         conn.closed().await;
     });
@@ -1303,12 +1402,16 @@ async fn e2e_max_streams_and_datagram_queue_are_bounded() {
         held.push(conn.open_stream().await.unwrap());
     }
     assert!(
-        matches!(conn.open_stream().await, Err(calibox_adtp::AdtpError::StreamLimit)),
+        matches!(
+            conn.open_stream().await,
+            Err(calibox_adtp::AdtpError::StreamLimit)
+        ),
         "5th concurrent stream must be refused locally"
     );
 
     for i in 0..5000u32 {
-        conn.send_datagram(Bytes::from(i.to_be_bytes().to_vec())).unwrap();
+        conn.send_datagram(Bytes::from(i.to_be_bytes().to_vec()))
+            .unwrap();
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     held[0].write_all(b"done").await.unwrap();
@@ -1319,7 +1422,10 @@ async fn e2e_max_streams_and_datagram_queue_are_bounded() {
         .unwrap()
         .unwrap();
     assert!(buffered > 0);
-    assert!(buffered <= 1024, "unread datagrams must be bounded, got {buffered}");
+    assert!(
+        buffered <= 1024,
+        "unread datagrams must be bounded, got {buffered}"
+    );
 
     // A finished stream frees its slot.
     let mut first = held.remove(0);
@@ -1347,6 +1453,8 @@ async fn e2e_pool_does_not_serialize_callers_behind_a_failing_handshake() {
     let (client_carrier, _server_carrier, server_addr) = fault_pair(42031);
     let mut cfg = base_client_config(server_addr);
     cfg.handshake_timeout_ms = 1_000;
+    // Otherwise the first caller gets a stream at once.
+    cfg.enable_zero_rtt = Some(false);
     let pool = Arc::new(AdtpClientPool::with_carrier(cfg, client_carrier).unwrap());
 
     let t0 = std::time::Instant::now();
@@ -1357,7 +1465,9 @@ async fn e2e_pool_does_not_serialize_callers_behind_a_failing_handshake() {
     let mut tasks = Vec::new();
     for _ in 0..4 {
         let pool = Arc::clone(&pool);
-        tasks.push(tokio::spawn(async move { pool.open_stream().await.is_err() }));
+        tasks.push(tokio::spawn(
+            async move { pool.open_stream().await.is_err() },
+        ));
     }
     for t in tasks {
         assert!(t.await.unwrap());
@@ -1405,8 +1515,12 @@ async fn e2e_pmtu_blackhole_falls_back_to_initial_mtu() {
         .expect("PMTUD should have raised the MTU");
 
     // The path shrinks: anything above the base MTU now vanishes silently.
-    client_carrier.blackhole_above.store(1200, Ordering::Relaxed);
-    server_carrier.blackhole_above.store(1200, Ordering::Relaxed);
+    client_carrier
+        .blackhole_above
+        .store(1200, Ordering::Relaxed);
+    server_carrier
+        .blackhole_above
+        .store(1200, Ordering::Relaxed);
     tokio::time::timeout(Duration::from_secs(30), echo_roundtrip(&conn, 300_000))
         .await
         .expect("transfer must recover from a PMTU blackhole");
@@ -1443,12 +1557,14 @@ async fn segmented_fallback_requeues_partial_send() {
     client.fail_every.store(4, Ordering::Relaxed);
     let listener = AdtpListener::with_carrier(base_server_config(addr), server).unwrap();
     let srv = spawn_echo_server(listener);
-    let pool = AdtpClientPool::with_carrier(base_client_config(addr), client.clone()).unwrap();
+    let mut cli_cfg = base_client_config(addr);
+    cli_cfg.startup_overrides.initial_pacing_mib_s = Some(1024);
+    let pool = AdtpClientPool::with_carrier(cli_cfg, client.clone()).unwrap();
     let conn = pool.connect().await.unwrap();
     client.fail_budget.store(8, Ordering::Relaxed);
     tokio::time::timeout(
         Duration::from_secs(20),
-        echo_roundtrip(&conn, 512 * 1024 + 3),
+        echo_roundtrip(&conn, 1024 * 1024 + 3),
     )
     .await
     .unwrap();
@@ -1500,7 +1616,9 @@ impl PacketCarrier for LinkEnd {
         let mut busy_until = self.busy_until.lock().unwrap();
         *busy_until = tokio::time::Instant::now().max(*busy_until)
             + Duration::from_nanos(packet.len() as u64 * 125);
-        let _ = self.tx.send((*busy_until + Duration::from_millis(20), packet.to_vec()));
+        let _ = self
+            .tx
+            .send((*busy_until + Duration::from_millis(20), packet.to_vec()));
         Box::pin(async { Ok(()) })
     }
 
@@ -1572,4 +1690,166 @@ async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn multi_socket_stripes_across_distinct_client_ports_in_fec_and_retransmit() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut srv_cfg = base_server_config("127.0.0.1:0".parse().unwrap());
+        srv_cfg.mode = mode;
+        srv_cfg.max_paths = 8;
+        let listener = AdtpListener::bind(srv_cfg).await.unwrap();
+        let srv_addr = listener.local_addr();
+
+        let mut cli_cfg = base_client_config(srv_addr);
+        cli_cfg.mode = mode;
+        cli_cfg.sockets = 4;
+        let pool = AdtpClientPool::new(cli_cfg).unwrap();
+
+        let conn = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut s = remote.accept_stream().await.unwrap();
+            let mut data = Vec::new();
+            s.read_to_end(&mut data).await.unwrap();
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+            remote
+        });
+
+        let wait_paths = async {
+            loop {
+                if conn.stats().active_paths == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait_paths)
+            .await
+            .expect("client must validate all 4 sockets");
+
+        let payload = pattern(512 * 1024 + 13);
+        let mut s = conn.open_stream().await.unwrap();
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, payload, "mode={mode:?} payload mismatch");
+
+        let remote = echo_task.await.unwrap();
+        assert_eq!(conn.stats().active_paths, 4);
+        assert_eq!(remote.stats().active_paths, 4);
+        assert!(conn.stats().path_switches >= 3);
+        conn.close(0, "done");
+        remote.closed().await;
+    }
+}
+
+/// Wrapper simulating a Fake-TCP 3-way handshake delay before forwarding inner ADTP packets.
+struct GatedCarrier {
+    inner: Arc<UdpCarrier>,
+    ready: std::sync::atomic::AtomicBool,
+    gate_delay: Duration,
+}
+
+impl GatedCarrier {
+    fn new(inner: Arc<UdpCarrier>, gate_delay: Duration) -> Self {
+        Self {
+            inner,
+            ready: std::sync::atomic::AtomicBool::new(false),
+            gate_delay,
+        }
+    }
+}
+
+impl PacketCarrier for GatedCarrier {
+    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.inner.max_inner_payload(link_mtu, is_ipv6)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.ready.load(Ordering::Relaxed) {
+                tokio::time::sleep(self.gate_delay).await;
+                self.ready.store(true, Ordering::Relaxed);
+            }
+            self.inner.send_inner(dst, packet).await
+        })
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        self.inner.recv_inner(buf)
+    }
+}
+
+#[tokio::test]
+async fn port_hopping_prevalidates_faketcp_and_udp_paths_with_zero_loss() {
+    let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let srv_addr = listener.local_addr();
+    let created_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+    let ports_clone = Arc::clone(&created_ports);
+    let factory: calibox_adtp::CarrierFactory = Arc::new(move |_dst: SocketAddr| {
+        let ports_clone = Arc::clone(&ports_clone);
+        Box::pin(async move {
+            let udp = Arc::new(UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await?);
+            let port = udp.local_addr()?.port();
+            ports_clone.lock().unwrap().push(port);
+            Ok(Arc::new(GatedCarrier::new(udp, Duration::from_millis(60)))
+                as Arc<dyn PacketCarrier>)
+        })
+    });
+
+    let mut cli_cfg = base_client_config(srv_addr);
+    cli_cfg.sockets = 1;
+    cli_cfg.hop_interval_sec = 5;
+    let pool = AdtpClientPool::with_carrier_factory(cli_cfg, factory).unwrap();
+    let conn = pool.connect().await.unwrap();
+    let remote = listener.accept().await.unwrap();
+    let srv = tokio::spawn(async move {
+        let mut s = remote.accept_stream().await.unwrap();
+        let mut data = Vec::new();
+        s.read_to_end(&mut data).await.unwrap();
+        s.write_all(&data).await.unwrap();
+        s.shutdown().await.unwrap();
+        remote
+    });
+
+    // Stream continuously across the 5s port-hop rotation window.
+    let mut s = conn.open_stream().await.unwrap();
+    let mut total = Vec::new();
+    let chunk = pattern(8192);
+    for _ in 0..64 {
+        s.write_all(&chunk).await.unwrap();
+        total.extend_from_slice(&chunk);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, total);
+
+    let remote = srv.await.unwrap();
+    let ports = created_ports.lock().unwrap().clone();
+    assert!(
+        ports.len() >= 2,
+        "expected at least one hopped carrier, got {ports:?}"
+    );
+    assert_ne!(
+        ports[0], ports[1],
+        "hopped carrier must bind a fresh local port"
+    );
+    assert!(
+        conn.stats().path_switches >= 1,
+        "expected path_switches >= 1, got {:?}",
+        conn.stats()
+    );
+    conn.close(0, "done");
+    remote.closed().await;
 }

@@ -267,7 +267,12 @@ impl State {
                     next = Some(next.map_or(wait, |other| other.min(wait)));
                     break;
                 }
-                due.extend(self.classes[index].queue.pop_front().map(|(_, waiter)| waiter));
+                due.extend(
+                    self.classes[index]
+                        .queue
+                        .pop_front()
+                        .map(|(_, waiter)| waiter),
+                );
             }
         }
         next
@@ -279,7 +284,9 @@ impl State {
         match (limit, self.link()) {
             (None, None) => MAX_OP,
             (limit, link) => {
-                let rate = limit.unwrap_or(f64::INFINITY).min(link.unwrap_or(f64::INFINITY));
+                let rate = limit
+                    .unwrap_or(f64::INFINITY)
+                    .min(link.unwrap_or(f64::INFINITY));
                 ((rate * 0.005) as usize).clamp(MIN_OP, MAX_OP)
             }
         }
@@ -437,7 +444,11 @@ impl Gate {
         }
         *self.waiter.waker.lock() = Some(cx.waker().clone());
         // The driver may have released the flow before it could see the waker.
-        if self.is_open() { Poll::Ready(()) } else { Poll::Pending }
+        if self.is_open() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 
     pub async fn open(&mut self) {

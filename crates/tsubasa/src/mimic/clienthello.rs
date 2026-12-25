@@ -589,7 +589,10 @@ pub fn build_server_hello(
     kem_cipher: &[u8],
     x25519: &[u8; 32],
 ) -> Result<Vec<u8>> {
-    ensure!(is_tls13_suite(suite), "mimic: unsupported TLS 1.3 suite {suite:#06x}");
+    ensure!(
+        is_tls13_suite(suite),
+        "mimic: unsupported TLS 1.3 suite {suite:#06x}"
+    );
     ensure!(
         kem_cipher.len() == HYBRID_KEM_CIPHER_SIZE,
         "mimic: kem_cipher length must be {HYBRID_KEM_CIPHER_SIZE}"
@@ -691,7 +694,10 @@ pub fn check_server_hello(ch: &ParsedClientHello, sh: &ParsedServerHello) -> Res
     );
     let mut seen = Vec::with_capacity(sh.extensions.len());
     for (typ, _) in &sh.extensions {
-        ensure!(!seen.contains(typ), "mimic: duplicate extension in ServerHello");
+        ensure!(
+            !seen.contains(typ),
+            "mimic: duplicate extension in ServerHello"
+        );
         seen.push(*typ);
         ensure!(
             ch.extension(*typ).is_some(),
@@ -713,8 +719,9 @@ mod tests {
 
         for len in ECH_PAYLOAD_LENS {
             let ech_payload = vec![0x55u8; len];
-            let raw = build_client_hello("cdn.example.com", &kem_key, &x25519, &ech_payload, &params)
-                .unwrap();
+            let raw =
+                build_client_hello("cdn.example.com", &kem_key, &x25519, &ech_payload, &params)
+                    .unwrap();
             let (ch, consumed) = parse_client_hello(&raw).unwrap();
             assert_eq!(consumed, raw.len());
             assert_eq!(ch.server_name(), "cdn.example.com");
@@ -732,9 +739,14 @@ mod tests {
         let kem_key = vec![0x11u8; HYBRID_KEM_KEY_SIZE];
         let x_c = [0x22u8; 32];
         let ech_payload = vec![0x33u8; ECH_PAYLOAD_LENS[1]];
-        let ch_raw =
-            build_client_hello("example.org", &kem_key, &x_c, &ech_payload, &chrome_transport_params())
-                .unwrap();
+        let ch_raw = build_client_hello(
+            "example.org",
+            &kem_key,
+            &x_c,
+            &ech_payload,
+            &chrome_transport_params(),
+        )
+        .unwrap();
         let (ch, _) = parse_client_hello(&ch_raw).unwrap();
 
         let suite = choose_suite(&ch.cipher_suites).unwrap();

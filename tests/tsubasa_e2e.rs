@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -15,7 +15,7 @@ struct DirectTcp;
 #[async_trait]
 impl Handler for DirectTcp {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr = format!("{}:{}", flow.host, flow.port);
+        let addr = flow.target.to_string();
         Ok(Box::new(TcpStream::connect(&addr).await?))
     }
 }
@@ -83,14 +83,10 @@ route:
     let outbound = calibox_outbound::build(&cfg.outbounds[0]).expect("outbound build");
 
     let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 73) & 0xFF) as u8).collect();
-    let flow = Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:10000".parse().unwrap(),
-        host: echo_addr.ip().to_string(),
-        port: echo_addr.port(),
-        ingress: Default::default(),
-    };
+    let flow = Flow::new(
+        echo_addr,
+        Origin::new("test", "127.0.0.1:10000".parse().unwrap()),
+    );
 
     let echoed = tokio::time::timeout(Duration::from_secs(15), async {
         let mut s = outbound.connect(flow).await.expect("connect");
@@ -180,14 +176,10 @@ route:
     let outbound = calibox_outbound::build(&cfg.outbounds[0]).expect("outbound build");
 
     let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 41) & 0xFF) as u8).collect();
-    let flow = Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:10001".parse().unwrap(),
-        host: echo_addr.ip().to_string(),
-        port: echo_addr.port(),
-        ingress: Default::default(),
-    };
+    let flow = Flow::new(
+        echo_addr,
+        Origin::new("test", "127.0.0.1:10001".parse().unwrap()),
+    );
 
     let echoed = tokio::time::timeout(Duration::from_secs(15), async {
         let mut s = outbound.connect(flow).await.expect("connect");

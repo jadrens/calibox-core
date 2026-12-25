@@ -103,7 +103,7 @@ pub fn convert_clash(
     }
 
     // 3. outbounds (converted from proxies; unsupported types skipped with warning)
-    let mut outbounds = convert_proxies(clash.get("proxies"), warnings);
+    let (mut outbounds, converted_proxies) = convert_proxies(clash.get("proxies"), warnings);
     let mut valid_outbounds: HashSet<String> = outbounds
         .iter()
         .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
@@ -122,6 +122,7 @@ pub fn convert_clash(
         clash.get("proxy-groups"),
         &valid_outbounds,
         &concrete_dialer_nodes,
+        &converted_proxies,
         warnings,
     );
 
@@ -136,8 +137,8 @@ pub fn convert_clash(
             continue;
         };
         let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        let hy2_with_ports = obj.get("type").and_then(Value::as_str) == Some("hy2")
-            && obj.get("ports").is_some();
+        let hy2_with_ports =
+            obj.get("type").and_then(Value::as_str) == Some("hy2") && obj.get("ports").is_some();
         if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
             && (hy2_with_ports
                 || dialer == node_name
@@ -412,7 +413,10 @@ fn convert_listeners(
         .iter()
         .filter_map(|i| i.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for item in array(clash, "listeners").iter().filter_map(Value::as_object) {
+    for item in array(clash, "listeners")
+        .iter()
+        .filter_map(Value::as_object)
+    {
         let Some(name) = text(item, "name") else {
             continue;
         };
@@ -421,7 +425,9 @@ fn convert_listeners(
             "http" => "http",
             "mixed" => "mixed",
             other => {
-                warnings.push(format!("listener {name:?} skipped: unsupported type {other}"));
+                warnings.push(format!(
+                    "listener {name:?} skipped: unsupported type {other}"
+                ));
                 continue;
             }
         };
@@ -479,7 +485,9 @@ fn convert_listeners(
             ));
         }
         if names.contains(name) || !used_ports.insert(port) {
-            warnings.push(format!("listener {name:?} skipped: its name or port is taken"));
+            warnings.push(format!(
+                "listener {name:?} skipped: its name or port is taken"
+            ));
             continue;
         }
         names.insert(name.to_owned());
@@ -519,11 +527,15 @@ fn parse_clash_auth(value: Option<&Value>) -> Vec<Value> {
     users
 }
 
-fn convert_proxies(value: Option<&Value>, warnings: &Warnings) -> Vec<Value> {
+fn convert_proxies(
+    value: Option<&Value>,
+    warnings: &Warnings,
+) -> (Vec<Value>, Vec<(String, String)>) {
     let Some(items) = value.and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut out = Vec::new();
+    let mut meta = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
         let Some(proxy) = item.as_object() else {
@@ -545,13 +557,29 @@ fn convert_proxies(value: Option<&Value>, warnings: &Warnings) -> Vec<Value> {
         };
         if let Some(converted) = convert_one_proxy(name, kind, proxy, warnings) {
             seen.insert(name.to_owned());
+            let norm_kind = normalize_proxy_type(kind);
+            meta.push((name.to_owned(), norm_kind));
             out.push(Value::Object(converted));
         }
     }
-    out
+    (out, meta)
 }
 
-fn copy_tfo(name: &str, src: &Map<String, Value>, dst: &mut Map<String, Value>, warnings: &Warnings) {
+fn normalize_proxy_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hy2" => "hysteria2".to_owned(),
+        "ss2022" | "shadowsocks" => "ss".to_owned(),
+        "socks" => "socks5".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn copy_tfo(
+    name: &str,
+    src: &Map<String, Value>,
+    dst: &mut Map<String, Value>,
+    warnings: &Warnings,
+) {
     if yaml_bool(src.get("tfo")) != Some(true) {
         return;
     }
@@ -624,7 +652,9 @@ fn convert_one_proxy(
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
         _ => {
-            warnings.push(format!("proxy {name:?} skipped: unsupported type {raw_kind}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported type {raw_kind}"
+            ));
             None
         }
     }
@@ -683,7 +713,9 @@ fn convert_vless_proxy(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            warnings.push(format!("proxy {name:?} skipped: REALITY public key is missing"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: REALITY public key is missing"
+            ));
             return None;
         };
         let Some(server_name) = src
@@ -693,7 +725,9 @@ fn convert_vless_proxy(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            warnings.push(format!("proxy {name:?} skipped: REALITY server name is missing"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: REALITY server name is missing"
+            ));
             return None;
         };
         let mut sec_cfg = Map::new();
@@ -752,7 +786,9 @@ fn convert_vless_proxy(
             .unwrap_or("tcp")
             .to_ascii_lowercase();
         if !matches!(network.as_str(), "tcp" | "ws" | "xhttp") {
-            warnings.push(format!("proxy {name:?} skipped: unsupported VLESS network {network}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported VLESS network {network}"
+            ));
             return None;
         }
         let tls_on = yaml_bool(src.get("tls")).unwrap_or(false);
@@ -901,12 +937,27 @@ fn convert_xhttp_opts(
             continue;
         }
         let mapped = match key.as_str() {
-            "path" | "host" | "mode" | "no-grpc-header" | "x-padding-bytes"
-            | "x-padding-obfs-mode" | "x-padding-key" | "x-padding-header"
-            | "x-padding-placement" | "x-padding-method" | "uplink-http-method"
-            | "seq-placement" | "seq-key" | "uplink-data-placement" | "uplink-data-key"
-            | "uplink-chunk-size" | "sc-max-each-post-bytes" | "sc-min-posts-interval-ms"
-            | "session-id-placement" | "session-id-key" | "session-id-table"
+            "path"
+            | "host"
+            | "mode"
+            | "no-grpc-header"
+            | "x-padding-bytes"
+            | "x-padding-obfs-mode"
+            | "x-padding-key"
+            | "x-padding-header"
+            | "x-padding-placement"
+            | "x-padding-method"
+            | "uplink-http-method"
+            | "seq-placement"
+            | "seq-key"
+            | "uplink-data-placement"
+            | "uplink-data-key"
+            | "uplink-chunk-size"
+            | "sc-max-each-post-bytes"
+            | "sc-min-posts-interval-ms"
+            | "session-id-placement"
+            | "session-id-key"
+            | "session-id-table"
             | "session-id-length" => key.as_str(),
             "session-placement" => "session-id-placement",
             "session-key" => "session-id-key",
@@ -1013,11 +1064,7 @@ fn normalize_hy2_bandwidth(val: &Value) -> Option<String> {
 }
 
 fn normalize_hy2_pin(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .trim()
-        .chars()
-        .filter(|c| *c != ':')
-        .collect();
+    let clean: String = raw.trim().chars().filter(|c| *c != ':').collect();
     (clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())).then_some(clean)
 }
 
@@ -1051,7 +1098,11 @@ fn convert_hy2_proxy(
     };
     let mut tls = Map::new();
     let skip_cert = yaml_bool(src.get("skip-cert-verify"));
-    for (key, own) in [("sni", "server-name"), ("ca", "ca-file"), ("ech-config", "ech-config")] {
+    for (key, own) in [
+        ("sni", "server-name"),
+        ("ca", "ca-file"),
+        ("ech-config", "ech-config"),
+    ] {
         if key == "ca" && skip_cert == Some(true) {
             continue;
         }
@@ -1068,7 +1119,9 @@ fn convert_hy2_proxy(
         if let Some(pin) = normalize_hy2_pin(raw_pin) {
             tls.insert("pin-sha256".to_owned(), json!(pin));
         } else {
-            warnings.push(format!("proxy {name:?}: ignored a certificate pin that is not SHA-256"));
+            warnings.push(format!(
+                "proxy {name:?}: ignored a certificate pin that is not SHA-256"
+            ));
         }
     }
     if let Some(udp) = yaml_bool(src.get("udp")) {
@@ -1198,7 +1251,9 @@ fn convert_ss_proxy(
         | "2022-blake3-chacha8-poly1305"
         | "2022-blake3-chacha12-poly1305" => "ss2022",
         other => {
-            warnings.push(format!("proxy {name:?} skipped: unsupported cipher {other}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported cipher {other}"
+            ));
             return None;
         }
     };
@@ -1334,14 +1389,165 @@ struct ConvertedGroup {
     name: String,
     kind: String,
     hidden: Option<bool>,
+    icon: Option<String>,
     switch_behavior: Option<String>,
+    options: Map<String, Value>,
     proxies: Vec<String>,
+}
+
+fn compile_mihomo_filters(
+    group_name: &str,
+    field: &str,
+    raw: Option<&str>,
+    warnings: &Warnings,
+) -> Option<Vec<regex::Regex>> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut out = Vec::new();
+    let mut had_pattern = false;
+    for pat in raw.split('`').map(str::trim).filter(|s| !s.is_empty()) {
+        had_pattern = true;
+        match regex::Regex::new(pat) {
+            Ok(re) => out.push(re),
+            Err(err) => warnings.push(format!(
+                "group {group_name:?}: ignored invalid {field} regex {pat:?}: {err}"
+            )),
+        }
+    }
+    had_pattern.then_some(out)
+}
+
+fn is_valid_probe_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    if without_fragment.contains(['\r', '\n']) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(without_fragment) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port() != Some(0)
+}
+
+fn is_valid_expected_status(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    for part in trimmed.split(['/', ',']) {
+        let token = part.trim();
+        if token.is_empty() {
+            return false;
+        }
+        if token == "*" {
+            return true;
+        }
+        if let Some((lo_s, hi_s)) = token.split_once('-') {
+            let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) else {
+                return false;
+            };
+            if !(100..=599).contains(&lo) || !(100..=599).contains(&hi) || lo > hi {
+                return false;
+            }
+        } else {
+            let Ok(code) = token.parse::<u16>() else {
+                return false;
+            };
+            if !(100..=599).contains(&code) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn parse_group_interval_value(value: &Value) -> Option<Value> {
+    const MAX_SECS: u64 = 365 * 86_400;
+    match value {
+        Value::Number(n) => {
+            let secs = n.as_u64()?;
+            (1..=MAX_SECS).contains(&secs).then_some(json!(secs))
+        }
+        Value::String(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if s.bytes().all(|b| b.is_ascii_digit()) {
+                let secs = s.parse::<u64>().ok()?;
+                return (1..=MAX_SECS).contains(&secs).then_some(json!(secs));
+            }
+            let mut rest = s;
+            let mut total: u64 = 0;
+            let mut parsed = false;
+            while !rest.is_empty() {
+                rest = rest.trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+                let num_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+                if num_len == 0 {
+                    return None;
+                }
+                let val = rest[..num_len].parse::<u64>().ok()?;
+                rest = rest[num_len..].trim_start();
+                let unit_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                if unit_len == 0 {
+                    return None;
+                }
+                let unit = &rest[..unit_len];
+                rest = &rest[unit_len..];
+                let factor = if unit.eq_ignore_ascii_case("s")
+                    || unit.eq_ignore_ascii_case("sec")
+                    || unit.eq_ignore_ascii_case("secs")
+                    || unit.eq_ignore_ascii_case("second")
+                    || unit.eq_ignore_ascii_case("seconds")
+                {
+                    1u64
+                } else if unit.eq_ignore_ascii_case("m")
+                    || unit.eq_ignore_ascii_case("min")
+                    || unit.eq_ignore_ascii_case("mins")
+                    || unit.eq_ignore_ascii_case("minute")
+                    || unit.eq_ignore_ascii_case("minutes")
+                {
+                    60
+                } else if unit.eq_ignore_ascii_case("h")
+                    || unit.eq_ignore_ascii_case("hr")
+                    || unit.eq_ignore_ascii_case("hrs")
+                    || unit.eq_ignore_ascii_case("hour")
+                    || unit.eq_ignore_ascii_case("hours")
+                {
+                    3_600
+                } else if unit.eq_ignore_ascii_case("d")
+                    || unit.eq_ignore_ascii_case("day")
+                    || unit.eq_ignore_ascii_case("days")
+                {
+                    86_400
+                } else if unit.eq_ignore_ascii_case("w")
+                    || unit.eq_ignore_ascii_case("week")
+                    || unit.eq_ignore_ascii_case("weeks")
+                {
+                    604_800
+                } else {
+                    return None;
+                };
+                total = total.checked_add(val.checked_mul(factor)?)?;
+                parsed = true;
+            }
+            (parsed && (1..=MAX_SECS).contains(&total)).then_some(json!(s))
+        }
+        _ => None,
+    }
 }
 
 fn convert_groups(
     value: Option<&Value>,
     valid_outbounds: &HashSet<String>,
     concrete_dialer_nodes: &HashSet<String>,
+    converted_proxies: &[(String, String)],
     warnings: &Warnings,
 ) -> Vec<Value> {
     let Some(items) = value.and_then(Value::as_array) else {
@@ -1368,7 +1574,10 @@ fn convert_groups(
             continue;
         };
         let kind = match raw_kind.to_ascii_lowercase().as_str() {
-            "select" | "url-test" | "fallback" | "load-balance" => "select".to_owned(),
+            "select" => "select".to_owned(),
+            "url-test" | "urltest" => "url-test".to_owned(),
+            "fallback" => "fallback".to_owned(),
+            "load-balance" => "load-balance".to_owned(),
             "dialer" => "dialer".to_owned(),
             other => {
                 warnings.push(format!("group {name:?} skipped: unsupported type {other}"));
@@ -1378,6 +1587,18 @@ fn convert_groups(
         let hidden = if kind == "dialer" {
             yaml_bool(group.get("hidden")).or_else(|| yaml_bool(group.get("enable-hidden")))
         } else {
+            yaml_bool(group.get("hidden"))
+                .or_else(|| yaml_bool(group.get("enable-hidden")))
+                .filter(|&b| b)
+        };
+        let icon = if kind != "dialer" {
+            group
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
             None
         };
         let switch_behavior = group
@@ -1386,17 +1607,163 @@ fn convert_groups(
             .map(str::trim)
             .filter(|s| matches!(*s, "reset-conn" | "keep-conn" | "trans-conn"))
             .map(str::to_owned);
+
+        let mut options = Map::new();
+        if matches!(kind.as_str(), "url-test" | "fallback" | "load-balance") {
+            if let Some(raw_url) = group.get("url").and_then(Value::as_str).map(str::trim)
+                && !raw_url.is_empty()
+            {
+                if is_valid_probe_url(raw_url) {
+                    options.insert("url".to_owned(), json!(raw_url));
+                } else {
+                    warnings.push(format!("group {name:?}: ignored invalid probe url"));
+                }
+            }
+            if let Some(raw_interval) = group.get("interval").filter(|v| is_set(v)) {
+                if let Some(mapped) = parse_group_interval_value(raw_interval) {
+                    options.insert("interval".to_owned(), mapped);
+                } else {
+                    warnings.push(format!("group {name:?}: ignored invalid interval"));
+                }
+            }
+            if let Some(raw_timeout) = group.get("timeout").filter(|v| is_set(v)) {
+                let parsed_timeout = match raw_timeout {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(ms) = parsed_timeout.filter(|&ms| (1..=60_000).contains(&ms)) {
+                    options.insert("timeout".to_owned(), json!(ms));
+                } else {
+                    warnings.push(format!("group {name:?}: ignored invalid timeout"));
+                }
+            }
+            if let Some(lazy) =
+                yaml_bool(group.get("lazy")).or_else(|| yaml_bool(group.get("enable-lazy")))
+            {
+                options.insert("enable-lazy".to_owned(), json!(lazy));
+            }
+            if let Some(raw_exp) = group.get("expected-status").and_then(scalar_as_string) {
+                let trimmed = raw_exp.trim();
+                if !trimmed.is_empty() {
+                    if is_valid_expected_status(trimmed) {
+                        options.insert("expected-status".to_owned(), json!(trimmed));
+                    } else {
+                        warnings.push(format!(
+                            "group {name:?}: ignored invalid expected-status {trimmed:?}"
+                        ));
+                    }
+                }
+            }
+            if let Some(raw_mft) = group.get("max-failed-times").filter(|v| is_set(v)) {
+                let parsed_mft = match raw_mft {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(n) = parsed_mft.filter(|&n| (1..=1_000).contains(&n)) {
+                    options.insert("max-failed-times".to_owned(), json!(n));
+                } else {
+                    warnings.push(format!("group {name:?}: ignored invalid max-failed-times"));
+                }
+            }
+        }
+        if kind == "url-test"
+            && let Some(tol) = yaml_u16(group.get("tolerance"))
+        {
+            options.insert("tolerance".to_owned(), json!(tol));
+        }
+        if kind == "load-balance" {
+            let mut effective_strategy = "round-robin";
+            if let Some(raw_strat) = group.get("strategy").and_then(Value::as_str).map(str::trim)
+                && !raw_strat.is_empty()
+            {
+                let lower = raw_strat.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "round-robin" | "consistent-hashing" | "sticky-sessions"
+                ) {
+                    effective_strategy = match lower.as_str() {
+                        "consistent-hashing" => "consistent-hashing",
+                        "sticky-sessions" => "sticky-sessions",
+                        _ => "round-robin",
+                    };
+                    options.insert("strategy".to_owned(), json!(effective_strategy));
+                } else {
+                    warnings.push(format!(
+                        "group {name:?}: unknown load-balance strategy {raw_strat:?}; defaulting to round-robin"
+                    ));
+                }
+            }
+            if let Some(raw_hk) = group.get("hash-key").and_then(Value::as_str).map(str::trim)
+                && !raw_hk.is_empty()
+            {
+                if raw_hk.eq_ignore_ascii_case("in-user") {
+                    if effective_strategy == "round-robin" {
+                        warnings.push(format!(
+                            "group {name:?}: ignored hash-key on round-robin load-balance group"
+                        ));
+                    } else {
+                        options.insert("hash-key".to_owned(), json!("in-user"));
+                    }
+                } else {
+                    warnings.push(format!(
+                        "group {name:?}: ignored unknown hash-key {raw_hk:?}"
+                    ));
+                }
+            }
+        }
+
         let mut members = Vec::new();
         let mut seen_members = HashSet::new();
         if let Some(list) = group.get("proxies").and_then(Value::as_array) {
             for member in list {
-                if let Some(m) = member
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if let Some(m) = member.as_str().map(str::trim).filter(|s| !s.is_empty())
                     && seen_members.insert(m.to_owned())
                 {
                     members.push(m.to_owned());
+                }
+            }
+        }
+        let include_all = yaml_bool(group.get("include-all")).unwrap_or(false)
+            || yaml_bool(group.get("include-all-proxies")).unwrap_or(false);
+        if include_all {
+            let filters = compile_mihomo_filters(
+                name,
+                "filter",
+                group.get("filter").and_then(Value::as_str),
+                warnings,
+            );
+            let exclude_filters = compile_mihomo_filters(
+                name,
+                "exclude-filter",
+                group.get("exclude-filter").and_then(Value::as_str),
+                warnings,
+            );
+            let exclude_types: HashSet<String> = group
+                .get("exclude-type")
+                .and_then(Value::as_str)
+                .into_iter()
+                .flat_map(|s| s.split('|'))
+                .map(normalize_proxy_type)
+                .filter(|s| !s.is_empty())
+                .collect();
+            for (proxy_name, proxy_kind) in converted_proxies {
+                if exclude_types.contains(proxy_kind) {
+                    continue;
+                }
+                if let Some(ref res) = filters
+                    && !res.iter().any(|re| re.is_match(proxy_name))
+                {
+                    continue;
+                }
+                if let Some(ref res) = exclude_filters
+                    && res.iter().any(|re| re.is_match(proxy_name))
+                {
+                    continue;
+                }
+                if seen_members.insert(proxy_name.clone()) {
+                    members.push(proxy_name.clone());
                 }
             }
         }
@@ -1404,7 +1771,9 @@ fn convert_groups(
             name: name.to_owned(),
             kind,
             hidden,
+            icon,
             switch_behavior,
+            options,
             proxies: members,
         });
     }
@@ -1443,9 +1812,13 @@ fn convert_groups(
             if let Some(hidden) = g.hidden {
                 obj.insert("enable-hidden".to_owned(), json!(hidden));
             }
+            if let Some(icon) = g.icon {
+                obj.insert("icon".to_owned(), json!(icon));
+            }
             if let Some(sb) = g.switch_behavior {
                 obj.insert("switch-behavior".to_owned(), json!(sb));
             }
+            obj.extend(g.options);
             Value::Object(obj)
         })
         .collect()
@@ -1520,7 +1893,8 @@ fn convert_one_rule(
     }
 
     if kind == "MATCH" {
-        let target = normalize_rule_target(rest.split(',').next()?.trim(), valid_targets, warnings)?;
+        let target =
+            normalize_rule_target(rest.split(',').next()?.trim(), valid_targets, warnings)?;
         return Some(format!("MATCH,{target}"));
     }
 
@@ -1619,10 +1993,15 @@ fn convert_logic(kind: &str, payload: &str, target: &str, options: &[&str]) -> O
         let (head, tail) = rest.split_at(start + 1);
         out.push_str(head);
         let name = tail.split(',').next().unwrap_or_default().trim();
-        if matches!(name.to_ascii_uppercase().as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "IP-CIDR" | "IP-CIDR6" | "GEOIP"
+        ) {
             let end = tail.find(')').unwrap_or(tail.len());
             let condition = tail[..end].trim();
-            let without_src = condition.split(',').filter(|part| !part.trim().eq_ignore_ascii_case("src"));
+            let without_src = condition
+                .split(',')
+                .filter(|part| !part.trim().eq_ignore_ascii_case("src"));
             let without_src: Vec<_> = without_src.collect();
             let source = without_src.len() != condition.split(',').count();
             out.push_str(if source { "SRC-" } else { "DST-" });
@@ -1654,9 +2033,7 @@ fn normalize_rule_target<'a>(
     match raw.to_ascii_uppercase().as_str() {
         "REJECT-DROP" => Some("REJECT"),
         "COMPATIBLE" => Some("DIRECT"),
-        "PASS" => {
-            None
-        }
+        "PASS" => None,
         _ => {
             warnings.push(format!("rule skipped: target {raw:?} does not exist"));
             None
@@ -1672,9 +2049,7 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         .and_then(|d| yaml_bool(d.get("enable")))
         .unwrap_or(opts.defaults);
     if opts.vpn && !opts.defaults && !enable {
-        bail!(
-            "VPN needs enabled DNS and nameservers; enable compatibility defaults or supply DNS"
-        );
+        bail!("VPN needs enabled DNS and nameservers; enable compatibility defaults or supply DNS");
     }
     let enable = if opts.vpn && opts.defaults {
         true
@@ -1695,7 +2070,10 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
     dns.insert("enable-ipv6".to_owned(), json!(ipv6));
     dns.insert("enable-dns-hijack".to_owned(), json!(opts.dns_hijack));
 
-    if let Some(raw_listen) = clash_dns.and_then(|d| d.get("listen")).and_then(Value::as_str) {
+    if let Some(raw_listen) = clash_dns
+        .and_then(|d| d.get("listen"))
+        .and_then(Value::as_str)
+    {
         let trimmed = raw_listen.trim();
         let parsed = if let Some(port) = trimmed.strip_prefix(':') {
             format!("127.0.0.1:{port}").parse::<SocketAddr>().ok()
@@ -1746,15 +2124,9 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         }
     }
 
-    let base_ns = convert_nameservers(
-        clash_dns.and_then(|d| d.get("default-nameserver")),
-        true,
-    );
+    let base_ns = convert_nameservers(clash_dns.and_then(|d| d.get("default-nameserver")), true);
 
-    let mut ns = convert_nameservers(
-        clash_dns.and_then(|d| d.get("direct-nameserver")),
-        false,
-    );
+    let mut ns = convert_nameservers(clash_dns.and_then(|d| d.get("direct-nameserver")), false);
     if ns.is_empty() {
         ns = convert_nameservers(clash_dns.and_then(|d| d.get("nameserver")), false);
     }
@@ -1765,9 +2137,7 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         ];
     }
     if opts.vpn && ns.is_empty() {
-        bail!(
-            "VPN needs enabled DNS and ns; enable compatibility defaults or supply DNS"
-        );
+        bail!("VPN needs enabled DNS and ns; enable compatibility defaults or supply DNS");
     }
     if !ns.is_empty() {
         dns.insert("ns".to_owned(), Value::Array(ns));
@@ -2060,15 +2430,24 @@ mod tests {
         let targets = HashSet::from(["DIRECT".to_owned()]);
         for (clash, own) in [
             ("GEOIP,CN,DIRECT", "DST-GEOIP,CN,DIRECT"),
-            ("IP-CIDR6,fd00::/8,DIRECT,no-resolve", "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve"),
-            ("IP-CIDR,10.0.0.0/8,DIRECT,src", "SRC-IP-CIDR,10.0.0.0/8,DIRECT"),
+            (
+                "IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+                "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+            ),
+            (
+                "IP-CIDR,10.0.0.0/8,DIRECT,src",
+                "SRC-IP-CIDR,10.0.0.0/8,DIRECT",
+            ),
             ("SRC-GEOIP,CN,DIRECT", "SRC-GEOIP,CN,DIRECT"),
             (
                 "AND,((IP-CIDR,10.0.0.0/8,src),(NOT,((GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
                 "AND,((SRC-IP-CIDR,10.0.0.0/8),(NOT,((DST-GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
             ),
         ] {
-            assert_eq!(convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(), Some(own));
+            assert_eq!(
+                convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(),
+                Some(own)
+            );
         }
     }
 }

@@ -147,7 +147,10 @@ impl<'de> Deserialize<'de> for UpdateInterval {
                 UpdateInterval::from_secs(v as u64).map_err(E::custom)
             }
 
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
                 UpdateInterval::parse_str(v).map_err(E::custom)
             }
         }
@@ -261,7 +264,10 @@ impl<'de> Deserialize<'de> for BindAddresses {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("an IP address string or a [ipv4, ipv6] list")
             }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
                 let mut out = BindAddresses::default();
                 out.push_raw(v).map_err(E::custom)?;
                 Ok(out)
@@ -332,13 +338,21 @@ pub(crate) fn inbounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Inb
                 .map_err(|error| D::Error::custom(format!("inbound {}: {error}", node.name)))?;
         }
         if addresses.is_empty() {
-            return Err(D::Error::custom(format!("inbound {}: listen is empty", node.name)));
+            return Err(D::Error::custom(format!(
+                "inbound {}: listen is empty",
+                node.name
+            )));
         }
-        out.extend(addresses.into_iter().enumerate().map(|(index, listen)| Inbound {
-            listen,
-            extra: index > 0,
-            node: node.clone(),
-        }));
+        out.extend(
+            addresses
+                .into_iter()
+                .enumerate()
+                .map(|(index, listen)| Inbound {
+                    listen,
+                    extra: index > 0,
+                    node: node.clone(),
+                }),
+        );
     }
     Ok(out)
 }
@@ -351,10 +365,15 @@ fn listen_addresses(spec: &str, out: &mut Vec<SocketAddr>) -> anyhow::Result<()>
     for range in ports.split('/') {
         let (first, last) = range.split_once('-').unwrap_or((range, range));
         let address = |port: &str| {
-            format!("{}:{}", ip.trim(), port.trim()).parse::<SocketAddr>().with_context(invalid)
+            format!("{}:{}", ip.trim(), port.trim())
+                .parse::<SocketAddr>()
+                .with_context(invalid)
         };
         let (first, last) = (address(first)?, address(last)?);
-        ensure!(first.port() <= last.port(), "reversed port range in {spec:?}");
+        ensure!(
+            first.port() <= last.port(),
+            "reversed port range in {spec:?}"
+        );
         ensure!(
             out.len() + usize::from(last.port() - first.port()) < MAX_LISTEN,
             "more than {MAX_LISTEN} listen addresses"

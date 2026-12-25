@@ -89,9 +89,7 @@ pub fn binom_row(row: &mut Vec<f64>, n: usize, q: f64) {
     }
     let mode = (((n + 1) as f64) * q) as usize;
     let mode = mode.min(n);
-    let top = (log_factorial(n)
-        - log_factorial(mode)
-        - log_factorial(n - mode)
+    let top = (log_factorial(n) - log_factorial(mode) - log_factorial(n - mode)
         + (mode as f64) * q.ln()
         + ((n - mode) as f64) * (-q).ln_1p())
     .exp();
@@ -149,9 +147,7 @@ pub fn too_few(n: usize, k: usize, q: f64) -> bool {
 /// Probability of `k` or more of `n` for `k > n*q`, summed from `k` upwards
 /// and stopping once the sum reaches [`LOSS_ALARM`].
 fn tail(n: usize, k: usize, q: f64) -> f64 {
-    let mut t = (log_factorial(n)
-        - log_factorial(k)
-        - log_factorial(n - k)
+    let mut t = (log_factorial(n) - log_factorial(k) - log_factorial(n - k)
         + (k as f64) * q.ln()
         + ((n - k) as f64) * (-q).ln_1p())
     .exp();
@@ -200,9 +196,7 @@ mod tests {
     use super::*;
 
     fn pmf(n: usize, k: usize, q: f64) -> f64 {
-        (lgamma(n as f64 + 1.0)
-            - lgamma(k as f64 + 1.0)
-            - lgamma((n - k) as f64 + 1.0)
+        (lgamma(n as f64 + 1.0) - lgamma(k as f64 + 1.0) - lgamma((n - k) as f64 + 1.0)
             + (k as f64) * q.ln()
             + ((n - k) as f64) * (-q).ln_1p())
         .exp()

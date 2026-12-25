@@ -342,14 +342,13 @@ where
         None
     };
 
-    let flow = calibox_transport::Flow {
-        inbound: PROBE_INBOUND.to_string(),
-        source: SocketAddr::from(([127, 0, 0, 1], 0)),
-        host: parsed.host.clone(),
-        port: parsed.port,
-        user: None,
-        ingress: Default::default(),
-    };
+    let flow = calibox_transport::Flow::new(
+        calibox_transport::Target::new(parsed.host.clone(), parsed.port),
+        calibox_transport::Origin::new(
+            PROBE_INBOUND.to_string(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        ),
+    );
 
     let start = Instant::now();
     let duration = Duration::from_millis(timeout_ms);
@@ -366,8 +365,13 @@ where
                 .context("TLS handshake failed")?;
             if unified {
                 let after_tls = Instant::now();
-                run_unified_http(&mut tls_stream, &parsed.target, &parsed.host_header, after_tls)
-                    .await
+                run_unified_http(
+                    &mut tls_stream,
+                    &parsed.target,
+                    &parsed.host_header,
+                    after_tls,
+                )
+                .await
             } else {
                 let (status, _) = send_http_and_read_status(
                     &mut tls_stream,
@@ -616,7 +620,8 @@ mod tests {
             (StatusCode::NO_CONTENT, false)
         );
         assert_eq!(
-            parse_response_headers(b"HTTP/1.1 204 No Content\r\nConnection: Upgrade, close").unwrap(),
+            parse_response_headers(b"HTTP/1.1 204 No Content\r\nConnection: Upgrade, close")
+                .unwrap(),
             (StatusCode::NO_CONTENT, true)
         );
         assert_eq!(
@@ -673,10 +678,10 @@ mod tests {
 
         assert!(delay >= 1);
         let flow = captured_flow.lock().unwrap().clone().unwrap();
-        assert_eq!(flow.inbound, "delay");
-        assert_eq!(flow.host, "www.gstatic.com");
-        assert_eq!(flow.port, 80);
-        assert_eq!(flow.user, None);
+        assert_eq!(flow.origin.client.inbound, "delay");
+        assert_eq!(flow.target.host, "www.gstatic.com");
+        assert_eq!(flow.target.port, 80);
+        assert_eq!(flow.origin.client.user, None);
 
         let req = captured_req.lock().unwrap().clone();
         assert!(req.starts_with("GET /generate_204 HTTP/1.1\r\n"));
@@ -758,8 +763,8 @@ mod tests {
         let acc = acceptor.clone();
         let delay = probe_with_connector(
             move |flow| async move {
-                assert_eq!(flow.host, "example.test");
-                assert_eq!(flow.port, 443);
+                assert_eq!(flow.target.host, "example.test");
+                assert_eq!(flow.target.port, 443);
                 let (client, server) = duplex(16 * 1024);
                 tokio::spawn(async move {
                     let mut tls = acc.accept(server).await.unwrap();
@@ -786,8 +791,8 @@ mod tests {
         let acc = acceptor.clone();
         let ipv6_delay = probe_with_connector(
             move |flow| async move {
-                assert_eq!(flow.host, "::1");
-                assert_eq!(flow.port, 443);
+                assert_eq!(flow.target.host, "::1");
+                assert_eq!(flow.target.port, 443);
                 let (client, server) = duplex(16 * 1024);
                 tokio::spawn(async move {
                     let mut tls = acc.accept(server).await.unwrap();
@@ -959,7 +964,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(https_delay < 80, "expected HTTPS unified delay < 80ms, got {https_delay}ms");
+        assert!(
+            https_delay < 80,
+            "expected HTTPS unified delay < 80ms, got {https_delay}ms"
+        );
 
         // 3. Fallback when server replies Connection: close on first HEAD:
         //    connect sleeps 120ms, HTTPS measures from after_tls -> still < 80ms & succeeds.
@@ -987,6 +995,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(close_delay < 80, "expected HTTPS fallback delay < 80ms, got {close_delay}ms");
+        assert!(
+            close_delay < 80,
+            "expected HTTPS fallback delay < 80ms, got {close_delay}ms"
+        );
     }
 }

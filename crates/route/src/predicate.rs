@@ -49,14 +49,28 @@ pub(crate) struct Need {
 
 impl Need {
     const NOTHING: Self = Self {
-        owner: OwnerLookup { process: false, uid: false, gid: false, mark: false },
+        owner: OwnerLookup {
+            process: false,
+            uid: false,
+            gid: false,
+            mark: false,
+        },
         detection: false,
         address: false,
         data: false,
     };
-    const DATA: Self = Self { data: true, ..Self::NOTHING };
-    const DETECTION: Self = Self { detection: true, ..Self::NOTHING };
-    const ADDRESS: Self = Self { address: true, ..Self::NOTHING };
+    const DATA: Self = Self {
+        data: true,
+        ..Self::NOTHING
+    };
+    const DETECTION: Self = Self {
+        detection: true,
+        ..Self::NOTHING
+    };
+    const ADDRESS: Self = Self {
+        address: true,
+        ..Self::NOTHING
+    };
 
     pub(crate) fn add(&mut self, other: Self) {
         self.owner = self.owner | other.owner;
@@ -79,7 +93,10 @@ impl MatchOutcome {
     /// `matches`, or what has to be looked up first if `missing` has anything.
     fn of_owner(missing: OwnerLookup, matches: impl FnOnce() -> bool) -> Self {
         if missing.any() {
-            Self::Need(Need { owner: missing, ..Need::NOTHING })
+            Self::Need(Need {
+                owner: missing,
+                ..Need::NOTHING
+            })
         } else {
             Self::from_bool(matches())
         }
@@ -166,7 +183,11 @@ pub(crate) enum Predicate {
 
 pub(crate) enum IpTest {
     /// The low bits that `mask` selects.
-    Suffix { bits: u128, mask: u128, v6: bool },
+    Suffix {
+        bits: u128,
+        mask: u128,
+        v6: bool,
+    },
     Asn(Asn),
     Version6(bool),
 }
@@ -175,9 +196,7 @@ impl IpTest {
     /// `None` if the data is not loaded yet.
     fn matches(&self, ip: IpAddr, flow: &Flow<'_>, source: bool) -> Option<bool> {
         Some(match self {
-            Self::Suffix { bits, mask, v6 } => {
-                ip.is_ipv6() == *v6 && ip_bits(ip) & mask == *bits
-            }
+            Self::Suffix { bits, mask, v6 } => ip.is_ipv6() == *v6 && ip_bits(ip) & mask == *bits,
             Self::Asn(asn) if source => asn.contains(Asn::number(flow.loaded(&asn.db)?, ip)),
             // All rules use the same database.
             Self::Asn(asn) => {
@@ -265,7 +284,8 @@ impl Predicate {
             }
             Self::GeoSite(set, invert) => match flow.domain {
                 Some(domain) => MatchOutcome::with_data(
-                    flow.loaded(set).map(|set| set.matches(domain, flow.labels) != *invert),
+                    flow.loaded(set)
+                        .map(|set| set.matches(domain, flow.labels) != *invert),
                 ),
                 None => MatchOutcome::NotMatched,
             },
@@ -328,17 +348,20 @@ impl Predicate {
                 MatchOutcome::from_bool(ranges.iter().any(|range| range.contains(&port)))
             }
             Self::Inbound(names) => MatchOutcome::from_bool(names.contains(&ctx.inbound)),
-            Self::InboundUser(users) => MatchOutcome::from_bool(
-                ctx.user.as_ref().is_some_and(|user| users.contains(user)),
-            ),
-            Self::InboundUserId(ids) => MatchOutcome::from_bool(
-                ctx.user_id.as_ref().is_some_and(|id| ids.contains(id)),
-            ),
+            Self::InboundUser(users) => {
+                MatchOutcome::from_bool(ctx.user.as_ref().is_some_and(|user| users.contains(user)))
+            }
+            Self::InboundUserId(ids) => {
+                MatchOutcome::from_bool(ctx.user_id.as_ref().is_some_and(|id| ids.contains(id)))
+            }
             Self::Network(network) => {
                 MatchOutcome::from_bool(ctx.network.eq_ignore_ascii_case(network))
             }
             Self::Uid(ranges) => {
-                let uid = OwnerLookup { uid: true, ..Default::default() };
+                let uid = OwnerLookup {
+                    uid: true,
+                    ..Default::default()
+                };
                 MatchOutcome::of_owner(uid.without(flow.known), || {
                     flow.owner
                         .uid
@@ -346,7 +369,10 @@ impl Predicate {
                 })
             }
             Self::Process { path, pattern } => {
-                let process = OwnerLookup { process: true, ..Default::default() };
+                let process = OwnerLookup {
+                    process: true,
+                    ..Default::default()
+                };
                 MatchOutcome::of_owner(process.without(flow.known), || {
                     let value = if *path {
                         flow.owner.path.as_deref().and_then(Path::to_str)
@@ -433,10 +459,7 @@ impl Predicate {
 }
 
 /// One `decisive` result settles a combination, even if others are unknown.
-pub(crate) fn decide(
-    results: impl Iterator<Item = Option<bool>>,
-    decisive: bool,
-) -> Option<bool> {
+pub(crate) fn decide(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
     let mut outcome = Some(!decisive);
     for result in results {
         match result {
@@ -450,7 +473,10 @@ pub(crate) fn decide(
 
 impl Flow<'_> {
     /// The data, unless it has to be loaded first.
-    pub(crate) fn loaded<'d, T: Send + Sync + 'static>(&self, data: &'d Arc<Lazy<T>>) -> Option<&'d T> {
+    pub(crate) fn loaded<'d, T: Send + Sync + 'static>(
+        &self,
+        data: &'d Arc<Lazy<T>>,
+    ) -> Option<&'d T> {
         let loaded = data.get();
         if loaded.is_none() {
             let first = self.load.take();
@@ -465,7 +491,11 @@ impl Flow<'_> {
 
     /// What an unknown address needs. The domain has to be the right one.
     pub(crate) fn address_need(&self) -> Need {
-        if self.domain_pending { Need::DETECTION } else { Need::ADDRESS }
+        if self.domain_pending {
+            Need::DETECTION
+        } else {
+            Need::ADDRESS
+        }
     }
 
     pub(crate) fn address(&self, source: bool) -> Option<IpAddr> {

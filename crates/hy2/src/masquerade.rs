@@ -518,7 +518,12 @@ impl Origin {
 
     /// The origin's view of `request`, as Go's `ReverseProxy` rewrites it:
     /// the client's forwarding headers are dropped, never trusted.
-    fn rewrite(&self, request: &Request<()>, peer: IpAddr, body: Outgoing) -> Result<Request<Outgoing>> {
+    fn rewrite(
+        &self,
+        request: &Request<()>,
+        peer: IpAddr,
+        body: Outgoing,
+    ) -> Result<Request<Outgoing>> {
         let uri = request.uri();
         let mut target = format!("{}{}", self.prefix, uri.path());
         if let Some(query) = uri.query() {
@@ -619,11 +624,8 @@ async fn forward(
             Err(_) if reused && !has_body => {
                 // Pooled HTTP/1.1 connection closed by origin before our request; retry once.
                 sender = origin.connect_http1().await?;
-                let retry = origin.rewrite(
-                    request,
-                    peer,
-                    Outgoing::Left(http_body_util::Empty::new()),
-                )?;
+                let retry =
+                    origin.rewrite(request, peer, Outgoing::Left(http_body_util::Empty::new()))?;
                 timeout(IDLE, sender.send_request(retry)).await??
             }
             Err(error) => return Err(error.into()),

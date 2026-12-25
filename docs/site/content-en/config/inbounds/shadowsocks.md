@@ -8,52 +8,161 @@ tag: inbounds
 
 # Shadowsocks inbound
 
-```yaml
-inbounds:
-  - name: local-ss                              # Unique name. Required
-    type: ss                                    # ss | ss2022. Required
-    listen: '127.0.0.1:17895'                   # IP:port or a list. Required
-    # interface-name: eth0                      # Bind to one interface. Default: not bound
-    cipher: aes-128-gcm                         # See cipher below. Required
-    password: '<password>'                      # A Base64 key for ss2022
-    # user: alice                               # Instead of password, refers to the top-level users
-    # enable-udp: true                          # Native UDP and UoT. Default: true
+```yaml typical tcp
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:      # The default, so transport can be left out
+      type: tcp
+```
 
-    # transport:                                # Default: type tcp
-    #   type: tcp                               # Plain TCP
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml full tcp
+<!-- quote: yaml-ss-inbound -->
 
-    # transport:                                # simple-obfs. Only one transport is possible
-    #   type: tcp-plug-obfs
-    #   config:
-    #     mode: http                            # http | tls. Default: http
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+```
 
-    # transport:                                # v2ray-plugin
-    #   type: ws-plug-v2ray
-    #   config:
-    #     host: ws.example.org                  # Only accept this Host. Default: any
-    #     path: /ws                             # Same as in the client. Default: /, any path
-    #     mode: websocket                       # The only value. Default: websocket
-    #     mux: false                            # The only value. Default: false
-    #     tls: false                            # Default: false
-    #     # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
-    #     # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml typical tcp-plug-obfs
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http
+```
 
-    # transport:                                # External SIP003 plugin
-    #   type: tcp-plug-sip003
-    #   config:
-    #     plugin: /usr/local/bin/my-plugin      # Executable. Required
-    #     # opts: 'mode=example'                # Options for the plugin. Default: none
+```yaml full tcp-plug-obfs
+<!-- quote: yaml-ss-inbound -->
 
-    # transport:                                # ADTP, for lossy links
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-server -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http                            # http | tls. Default: http
+        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical ws-plug-v2ray
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org
+        path: /ws
+        tls: true
+        certificate: ./certs/fullchain.pem
+        private-key: ./certs/key.pem
+```
+
+```yaml full ws-plug-v2ray
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org                  # Only accept this Host. Default: any
+        path: /ws                             # Same as in the client. Default: /, any path
+        mode: websocket                       # The only value. Default: websocket
+        mux: false                            # The only value. Default: false
+        tls: false                            # Default: false
+        # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
+        # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
+        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical tcp-plug-sip003
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin
+```
+
+```yaml full tcp-plug-sip003
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin      # Executable. Required
+        # opts: 'mode=example'                # Options for the plugin. Default: none
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
 ```
 
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. They differ only in the values of `cipher` and the format of `password`. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
@@ -72,7 +181,7 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 **`interface-name`**: `string`
 
-The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp-*`, use `ebpf-iface` or `tun-name` instead.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp-*`, use `driver-iface` or `tun-name` instead.
 
 **`cipher`**: `string`
 
@@ -126,7 +235,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | Built-in simple-obfs. Looks like HTTP or TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | Built-in v2ray-plugin. Uses WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | An external SIP003 plugin |
-| [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+<!-- quote: adtp/table -->
 
 For plugins, `config` can also be a SIP003 string separated by semicolons.
 
@@ -142,7 +251,8 @@ Whether to enable TCP Fast Open. Only supported on Linux and Android. Default va
 transport:
   type: tcp-plug-obfs
   config:
-    mode: http
+    mode: http                            # http | tls. Default: http
+    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`mode`**: `string`
@@ -151,7 +261,7 @@ What the traffic looks like. Must be the same as in the client. Available values
 
 ### `type: ws-plug-v2ray`
 
-```yaml
+```yaml typical
 transport:
   type: ws-plug-v2ray
   config:
@@ -160,6 +270,20 @@ transport:
     tls: true
     certificate: ./certs/fullchain.pem
     private-key: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org                  # Only accept this Host. Default: any
+    path: /ws                             # Same as in the client. Default: /, any path
+    mode: websocket                       # The only value. Default: websocket
+    mux: false                            # The only value. Default: false
+    tls: false                            # Default: false
+    # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
+    # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
+    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`host`**: `string`
@@ -192,8 +316,8 @@ Can only be `false`. Can be omitted.
 transport:
   type: tcp-plug-sip003
   config:
-    plugin: /usr/local/bin/my-plugin
-    opts: 'mode=example'
+    plugin: /usr/local/bin/my-plugin      # Executable. Required
+    # opts: 'mode=example'                # Options for the plugin. Default: none
 ```
 
 **`plugin`**: `string`
@@ -206,23 +330,4 @@ The plugin options, passed through `SS_PLUGIN_OPTIONS`. Optional.
 
 > Note: This transport does not support `interface-name`.
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`: plain UDP. No privileges are required.
-- `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
-- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
-- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
-
-All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details.
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-server -->
+<!-- quote: adtp/sections-server -->

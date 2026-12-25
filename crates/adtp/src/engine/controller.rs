@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::clock::Instant;
 
 use crate::cc::{CcStateSnapshot, CongestionController, build_cc};
-use crate::config::{CcAlgo, FecCodec, FecPolicy};
-use crate::fec::{FecDecoderManager, FecEncoder};
+use crate::config::{CcAlgo, FecPolicy};
+use crate::fec::{FecDecoder, FecEncoder};
 use crate::optimizer::UtilityOptimizer;
 
 /// Mode-Dedicated Controller (Compile-Time Isolation of FEC vs Retransmit).
@@ -13,10 +13,7 @@ pub(super) enum ModeController {
     Fec {
         optimizer: Box<UtilityOptimizer>,
         fec_enc: Box<FecEncoder>,
-        fec_dec: Box<FecDecoderManager>,
-        dial_seq: u32,
-        peer_dial_seq: u32,
-        fec_codec: FecCodec,
+        fec_dec: Box<FecDecoder>,
         fec_policy: FecPolicy,
         fec_max_window: u8,
         fec_fixed_redundancy_bps: u16,
@@ -49,15 +46,11 @@ impl ModeController {
     pub(super) fn new_fec(
         dial: i8,
         mss: usize,
-        fec_codec: FecCodec,
         fec_policy: FecPolicy,
         fec_max_window: u8,
         fec_fixed_redundancy_bps: u16,
-        fixed_k: u8,
-        fixed_m: u8,
         recovery: (crate::config::RecoveryPolicy, f64, bool),
         simd: crate::config::SimdMode,
-        replay_window: usize,
         now: Instant,
     ) -> Self {
         let init_bps = if fec_policy == FecPolicy::Fixed {
@@ -65,20 +58,15 @@ impl ModeController {
         } else {
             0 // Mandatory zero-loss start: 0% redundancy until loss is observed
         };
-        let mut fec_enc = Box::new(FecEncoder::new(1, fec_codec, fec_max_window, init_bps, simd));
-        if fec_policy == FecPolicy::Fixed && fec_codec == FecCodec::RsBlock {
-            fec_enc.set_rs_params(fixed_k, fixed_m);
-        }
-        let fec_dec = Box::new(FecDecoderManager::new(1, simd, replay_window));
-        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(32)));
+        let mut fec_enc = Box::new(FecEncoder::new(fec_max_window, init_bps, simd));
+        fec_enc.set_span(Duration::from_millis(150));
+        let fec_dec = Box::new(FecDecoder::new(simd));
+        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(48)));
         optimizer.set_recovery(recovery.0, recovery.1, recovery.2);
         Self::Fec {
             optimizer,
             fec_enc,
             fec_dec,
-            dial_seq: 0,
-            peer_dial_seq: 0,
-            fec_codec,
             fec_policy,
             fec_max_window,
             fec_fixed_redundancy_bps,
@@ -97,7 +85,7 @@ impl ModeController {
             last_unrec_count: 0,
             tx_src_pkts: 0,
             tx_src_bytes: 0,
-            selective_fec_budget_bytes: 0,
+            selective_fec_budget_bytes: 3_000,
         }
     }
 

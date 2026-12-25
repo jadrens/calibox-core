@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 26 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Stream`、`Handler`）定义在 `crates/core/src/lib.rs` 中．
+`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 28 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Target`、`Stream`、`Handler`、`Upstream`）定义在 `crates/core` 中．
 
 ## 数据流
 
@@ -41,8 +41,8 @@ Client / Kernel
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
 | L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux 套接字与能力、TUN、HTTP 与 SOCKS5、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF 加载、拥塞控制与进程查找、`direct-lab` |
-| L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux 套接字与能力、TUN、HTTP 与 SOCKS5、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF 加载、拥塞控制与进程查找、`direct-lab`、Chrome 的 QUIC 握手 |
+| L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
 
@@ -54,16 +54,28 @@ Client / Kernel
 - 在 Linux 上，普通的 `DIRECT` TCP 和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
 - 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，核心的所有套接字都带有标记 `2026`（`routing-mark`），使自身流量不会再次进入 TUN．
 
+## 添加协议
+
+| 位置 | 内容 |
+| --- | --- |
+| `crates/<协议>` | 协议本身．出站和入站都使用 `Handler`、`Flow` 和 `Target`，出站通过 `Upstream` 连接服务器 |
+| `crates/config/src/protocol.rs` | 在 `PROTOCOLS` 中加一行：名称、占用 TCP 还是 UDP 端口、能否转发 UDP、用户凭据、配置中的文件路径 |
+| `crates/outbound/src/lib.rs`、`crates/inbound/src/lib.rs` | 各加一个构造函数，并在 `match` 中加一行 |
+
+端口冲突检查、`dialer-proxy` 检查、权限降级、面板和 `users` 都从 `PROTOCOLS` 读取这些信息，不需要修改．
+
+新的 `adtp-*` 传输在同一文件的 `ADTP` 和 `crates/link/src/config.rs` 的 `CARRIERS` 中各加一行，VLESS 和 Shadowsocks 就都可以使用．
+
 ## Linux Capabilities 矩阵
 
 | 功能 | 权限 |
 | --- | --- |
-| 高位端口普通入站、`adtp-udp`、`proxy.tun.file-descriptor` | 无需特权 |
+| 高位端口普通入站、`adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic`、`proxy.tun.file-descriptor` | 无需特权 |
 | 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
 | `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
 | `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
-| `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
+| `adtp-ftcp-driver`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
 | `adtp-ftcp-raw`（原始套接字 + `nf_tables`） | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal`（eBPF `struct_ops`） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF 进程查找（[`perf.route`](/docs/config/perf/#perf-route)） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |

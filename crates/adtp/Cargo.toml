@@ -10,13 +10,14 @@ retx-ml-lab = []
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 blake3 = "1"
 bytes = "1"
+calibox-chrome-quic = { path = "../chrome-quic" }
 calibox-transport = { path = "../core" }
 chacha20 = "0.9"
 chacha20poly1305 = "0.10"
-etherparse = "0.21.1"
 hkdf = "0.12"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -36,10 +37,15 @@ libc = "0.2"
 tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
 
 [dev-dependencies]
+etherparse = "0.21.1"
 anyhow = "1"
 async-trait = "0.1"
 calibox-dirtls = { path = "../dirtls" }
 calibox-ss = { path = "../ss" }
 poly1305 = "0.8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = "1"
 tokio = { version = "1", features = ["test-util"] }

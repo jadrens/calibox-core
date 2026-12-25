@@ -512,7 +512,10 @@ fn conservative_zero_min_rtt_does_not_panic_and_high_bdp_saturates() {
     assert_eq!(sender.rtt_stats_min_rtt, 0);
     sender.calculate_pacing_rate(1200);
     assert!(sender.pacing_rate > 0);
-    assert_eq!(bdp_from_rtt_and_bandwidth(SECOND, 100_000_000_000), 12_500_000_000);
+    assert_eq!(
+        bdp_from_rtt_and_bandwidth(SECOND, 100_000_000_000),
+        12_500_000_000
+    );
     assert_eq!(
         bdp_from_rtt_and_bandwidth(Nanos::MAX, Bandwidth::MAX),
         ByteCount::MAX
@@ -595,7 +598,10 @@ fn cold_start_under_30_percent_loss_reaches_50mbps_and_survives_recovery_after_i
     let lose = |pn: PacketNumber| ((pn * 37 + 13) % 100) < 30;
     path.run(15_000, lose);
 
-    assert!(path.sender.is_at_full_bandwidth, "expected Startup to complete");
+    assert!(
+        path.sender.is_at_full_bandwidth,
+        "expected Startup to complete"
+    );
     let estimate_bps = path.sender.bandwidth_estimate() / BYTES_PER_SECOND;
     assert!(
         estimate_bps >= 3_200_000,

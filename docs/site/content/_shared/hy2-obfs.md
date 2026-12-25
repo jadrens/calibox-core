@@ -4,8 +4,9 @@
 security:
   type: obfs
   config:
-    type: salamander
-    password: '<混淆口令>'
+    type: salamander                      # 唯一可用的值．必填
+    password: '<obfs password>'           # 4-4096 字节，两端相同．必填
+    # max-packet-size: 1400               # 1208-65507．默认：不限制
 ```
 
 **`type`**: `string`

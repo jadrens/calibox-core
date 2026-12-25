@@ -99,9 +99,7 @@ fn client_and_server_config_validation() {
     client.mtu = MtuConfig::default();
 
     client.fec.policy = FecPolicy::Fixed;
-    client.fec.codec = FecCodec::RsBlock;
-    client.fec.fixed_k = 50;
-    client.fec.fixed_m = 20;
+    client.fec.fixed_redundancy_bps = 10_001;
     assert!(client.validate().is_err());
 
     let mut server = ServerConfig::default();
@@ -193,15 +191,12 @@ fn perf_profiles_match_spec() {
     assert_eq!(node_perf.stream_window, 4 * 1024 * 1024);
     assert_eq!(node_perf.fec_max_window, 64);
 
-    let obj_builtin: EbpfObject =
-        serde_json::from_value(serde_json::json!("built-in")).unwrap();
+    let obj_builtin: EbpfObject = serde_json::from_value(serde_json::json!("built-in")).unwrap();
     assert_eq!(obj_builtin, EbpfObject::BuiltIn);
-    let obj_path: EbpfObject =
-        serde_json::from_value(serde_json::json!("./adtp_mimic.o")).unwrap();
+    let obj_path: EbpfObject = serde_json::from_value(serde_json::json!("./adtp_mimic.o")).unwrap();
     assert_eq!(obj_path, EbpfObject::Path(PathBuf::from("./adtp_mimic.o")));
 
-    let cidr: TunIpCidr =
-        serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
+    let cidr: TunIpCidr = serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
     assert_eq!(
         cidr.ipv4_pair(),
         Some((
@@ -216,8 +211,7 @@ fn perf_profiles_match_spec() {
 
     // Legacy backend/backend-opts fields must be rejected, and carrier-scoped options enforced.
     assert!(
-        serde_json::from_value::<ClientConfig>(serde_json::json!({ "backend": "udp" }))
-            .is_err()
+        serde_json::from_value::<ClientConfig>(serde_json::json!({ "backend": "udp" })).is_err()
     );
     let mut wrong_scope = ClientConfig {
         carrier: CarrierKind::Udp,
@@ -236,7 +230,7 @@ fn perf_profiles_match_spec() {
     assert!(bad_fallback.validate().is_err());
     bad_fallback.carrier = CarrierKind::FtcpTun;
     assert!(bad_fallback.validate().is_err());
-    bad_fallback.carrier = CarrierKind::FtcpMimic;
+    bad_fallback.carrier = CarrierKind::FtcpDriver;
     assert!(bad_fallback.validate().is_ok());
 
     // adtp-ftcp-raw has no options of its own, but takes a plain interface-name.
@@ -251,13 +245,55 @@ fn perf_profiles_match_spec() {
     for options in [
         serde_json::json!({ "tun-name": "adtp0" }),
         serde_json::json!({ "tun-ip": "100.127.250.1/30" }),
-        serde_json::json!({ "ebpf-iface": "eth0" }),
+        serde_json::json!({ "driver-type": "ebpf" }),
+        serde_json::json!({ "driver-iface": "eth0" }),
         serde_json::json!({ "ebpf-object": "custom.o" }),
     ] {
         let mut wrong: ClientConfig = serde_json::from_value(options.clone()).unwrap();
         wrong.carrier = CarrierKind::FtcpRaw;
         assert!(wrong.validate().is_err(), "{options}");
     }
+}
+
+#[test]
+fn driver_type_is_default_or_ebpf() {
+    let parse = |v| serde_json::from_value::<ClientConfig>(serde_json::json!({ "driver-type": v }));
+    for (name, driver_type) in [("default", DriverType::Default), ("ebpf", DriverType::Ebpf)] {
+        let mut config = parse(name).unwrap();
+        config.carrier = CarrierKind::FtcpDriver;
+        assert_eq!(config.driver_type, driver_type);
+        assert!(config.validate().is_ok());
+    }
+    assert_eq!(ClientConfig::default().driver_type, DriverType::Default);
+    assert!(parse("ko").is_err());
+}
+
+#[test]
+fn obfs_password_belongs_to_adtp_udp_obfs() {
+    for (carrier, password, ok) in [
+        (CarrierKind::UdpObfs, None, false),
+        (CarrierKind::UdpObfs, Some(3), false),
+        (CarrierKind::UdpObfs, Some(4), true),
+        (CarrierKind::UdpObfs, Some(4096), true),
+        (CarrierKind::UdpObfs, Some(4097), false),
+        (CarrierKind::Udp, Some(16), false),
+        (CarrierKind::FtcpRaw, Some(16), false),
+    ] {
+        let obfs_password = password.map(|len| "x".repeat(len));
+        let client = ClientConfig {
+            carrier,
+            obfs_password: obfs_password.clone(),
+            ..Default::default()
+        };
+        let server = ServerConfig {
+            carrier,
+            obfs_password,
+            ..Default::default()
+        };
+        assert_eq!(client.validate().is_ok(), ok, "{carrier:?} {password:?}");
+        assert_eq!(server.validate().is_ok(), ok, "{carrier:?} {password:?}");
+    }
+    assert!(CarrierKind::UdpObfs.supports_interface_name());
 }
 
 #[test]
@@ -386,10 +422,10 @@ fn startup_overrides_validation_and_serde() {
     assert_eq!(retx_cfg.startup_overrides.retx_early_brake, Some(true));
 
     // Unknown field rejected.
-    assert!(serde_json::from_str::<ClientConfig>(
-        r#"{"startup-overrides":{"unknown-knob":1}}"#
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<ClientConfig>(r#"{"startup-overrides":{"unknown-knob":1}}"#)
+            .is_err()
+    );
 
     // Cross-mode fields rejected.
     for bad in [
@@ -406,6 +442,221 @@ fn startup_overrides_validation_and_serde() {
         r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
     ] {
         let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
-        assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
+        assert!(
+            cfg.validate().is_err(),
+            "expected validation failure for {bad}"
+        );
+    }
+}
+
+#[test]
+fn max_rate_defaults_off_and_is_validated_in_both_modes() {
+    assert_eq!(ClientConfig::default().max_rate_bps, 0);
+    assert_eq!(ServerConfig::default().max_rate_bps, 0);
+    for (value, ok) in [
+        (0u64, true),
+        (12_500_000, true),
+        (16_384, true),
+        (16_383, false),
+        (400_000_001, false),
+    ] {
+        for mode in ["fec", "retransmit"] {
+            let json = serde_json::json!({"max-rate-bps": value, "mode": mode});
+            let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();
+            let server: ServerConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(client.max_rate_bps, value);
+            assert_eq!(client.validate().is_ok(), ok, "{value}");
+            assert_eq!(server.validate().is_ok(), ok, "{value}");
+        }
+    }
+}
+
+#[test]
+fn multi_socket_and_hop_ports_validation() {
+    let ports = HopPorts::parse("8443, 20000-20003").unwrap();
+    assert_eq!(ports.len(), 5);
+    assert!(ports.contains(8443));
+    assert!(ports.contains(20002));
+    assert!(!ports.contains(20004));
+    assert_ne!(ports.pick_different(8443), 8443);
+    for bad in ["", "0", "20010-20000", "100-105,105-110", "100,,200", "abc"] {
+        assert!(HopPorts::parse(bad).is_err(), "expected error for {bad}");
+    }
+
+    // Defaults remain single-socket, hopping disabled.
+    assert_eq!(ClientConfig::default().sockets, 1);
+    assert_eq!(ClientConfig::default().hop_interval_sec, 0);
+    assert!(ClientConfig::default().hop_ports.is_none());
+    assert_eq!(ServerConfig::default().max_paths, 8);
+
+    // Valid for both UDP and Fake-TCP carriers.
+    for carrier in [
+        CarrierKind::Udp,
+        CarrierKind::UdpObfs,
+        CarrierKind::FtcpRaw,
+        CarrierKind::FtcpDriver,
+        CarrierKind::FtcpTun,
+    ] {
+        let cfg = ClientConfig {
+            carrier,
+            obfs_password: (carrier == CarrierKind::UdpObfs).then(|| "test password".into()),
+            sockets: 4,
+            hop_interval_sec: 15,
+            hop_ports: Some("8443,20000-20010".into()),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "expected ok for {carrier:?}");
+    }
+
+    // Invalid bounds & incompatible pinned port / static TUN settings.
+    let mut c = ClientConfig::default();
+    c.sockets = 0;
+    assert!(c.validate().is_err());
+    c.sockets = 9;
+    assert!(c.validate().is_err());
+    c.sockets = 1;
+    c.hop_interval_sec = 4;
+    assert!(c.validate().is_err());
+    c.hop_interval_sec = 3601;
+    assert!(c.validate().is_err());
+    c.hop_interval_sec = 0;
+    c.hop_ports = Some("20000-20010".into());
+    assert!(c.validate().is_err());
+    c.sockets = 2;
+    c.bind_addr = Some("127.0.0.1:45000".parse().unwrap());
+    assert!(c.validate().is_err());
+    c.bind_addr = Some("127.0.0.1:0".parse().unwrap());
+    assert!(c.validate().is_ok());
+    c.carrier = CarrierKind::FtcpTun;
+    c.tun_name = Some("adtp0".into());
+    assert!(c.validate().is_err());
+
+    let mut s = ServerConfig::default();
+    s.max_paths = 0;
+    assert!(s.validate().is_err());
+    s.max_paths = 9;
+    assert!(s.validate().is_err());
+    s.max_paths = 4;
+    assert!(s.validate().is_ok());
+}
+
+#[test]
+fn fast_open_belongs_to_fake_tcp() {
+    for (carrier, ok) in [
+        (CarrierKind::FtcpRaw, true),
+        (CarrierKind::FtcpTun, true),
+        (CarrierKind::FtcpDriver, true),
+        (CarrierKind::Udp, false),
+        (CarrierKind::UdpObfs, false),
+    ] {
+        let options = serde_json::json!({ "enable-tfo": true });
+        let mut client: ClientConfig = serde_json::from_value(options.clone()).unwrap();
+        let mut server: ServerConfig = serde_json::from_value(options).unwrap();
+        (client.carrier, server.carrier) = (carrier, carrier);
+        client.obfs_password = (carrier == CarrierKind::UdpObfs).then(|| "x".repeat(16));
+        server.obfs_password = client.obfs_password.clone();
+        assert_eq!(client.validate().is_ok(), ok, "{carrier:?}");
+        assert_eq!(server.validate().is_ok(), ok, "{carrier:?}");
+    }
+    assert!(!ClientConfig::default().enable_tfo && !ServerConfig::default().enable_tfo);
+}
+
+#[test]
+fn udp_quic_needs_a_name_a_key_and_encryption() {
+    let client = ClientConfig {
+        carrier: CarrierKind::UdpQuic,
+        psk: Some([7; 32]),
+        cipher: CipherSuite::Auto,
+        sni: Some("www.example.com".into()),
+        sockets: 4,
+        ..Default::default()
+    };
+    client.validate().unwrap();
+    for sni in ["", "192.0.2.1", "bad name", "-a.example", "a..example"] {
+        let sni = Some(sni.into());
+        assert!(
+            ClientConfig {
+                sni,
+                ..client.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for broken in [
+        ClientConfig {
+            sni: None,
+            ..client.clone()
+        },
+        ClientConfig {
+            cipher: CipherSuite::None,
+            ..client.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::Udp,
+            ..client.clone()
+        },
+    ] {
+        assert!(broken.validate().is_err());
+    }
+
+    let server = ServerConfig {
+        carrier: CarrierKind::UdpQuic,
+        psks: vec![[7; 32]],
+        cipher: CipherSuite::Auto,
+        ..Default::default()
+    };
+    server.validate().unwrap();
+    for broken in [
+        ServerConfig {
+            cipher: CipherSuite::None,
+            ..server.clone()
+        },
+        ServerConfig {
+            psks: Vec::new(),
+            ..server.clone()
+        },
+    ] {
+        assert!(broken.validate().is_err());
+    }
+    assert!(
+        serde_json::from_value::<ServerConfig>(serde_json::json!({ "sni": "www.example.com" }))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ClientConfig>(serde_json::json!({ "target": "443" })).is_err()
+    );
+    for (target, valid) in [
+        ("8443", true),
+        ("www.example.com:443", true),
+        ("[2001:db8::1]:443", true),
+        ("www.example.com", false),
+        ("/run/site.sock", false),
+    ] {
+        let mut server = ServerConfig {
+            target: Some(target.into()),
+            ..server.clone()
+        };
+        assert_eq!(server.validate().is_ok(), valid, "{target}");
+        server.carrier = CarrierKind::Udp;
+        assert!(server.validate().is_err());
+    }
+}
+
+#[test]
+fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
+    for (carrier, default) in [
+        (CarrierKind::Udp, true),
+        (CarrierKind::UdpObfs, true),
+        (CarrierKind::UdpQuic, false),
+    ] {
+        for (chosen, expected) in [(None, default), (Some(true), true), (Some(false), false)] {
+            let client = ClientConfig {
+                carrier,
+                enable_zero_rtt: chosen,
+                ..Default::default()
+            };
+            assert_eq!(client.zero_rtt(), expected);
+        }
     }
 }

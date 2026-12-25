@@ -5,11 +5,11 @@ mod handler;
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use calibox_config::{Config, Node};
+use calibox_config::{Config, Node, Role};
 use calibox_group::{Group, Groups, SwitchBehavior};
 use calibox_transport::Handler;
 use calibox_webapi::ControlError;
-use handler::{DirectDialer, Outbound};
+use handler::Outbound;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::{
@@ -35,13 +35,16 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
         let mut selector = group.clone();
         if group.kind == "dialer" {
             ensure!(group.name != "GLOBAL", "GLOBAL cannot be a dialer group");
+            ensure!(
+                !group.has_non_dialer_options(),
+                "dialer group {} only supports enable-hidden and switch-behavior",
+                group.name
+            );
             if group.hidden.unwrap_or(true) {
                 continue;
             }
             selector.kind = "select".into();
             selector.hidden = None;
-        } else {
-            ensure!(group.hidden.is_none(), "hidden requires a dialer group");
         }
         selectors.push(selector);
     }
@@ -50,14 +53,12 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
 
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-
 struct Entry {
     id: u64,
     handler: Arc<dyn Handler>,
     via: Option<String>,
     depth: usize,
 }
-
 
 #[derive(Default, Clone)]
 struct Choices {
@@ -89,8 +90,7 @@ pub(crate) struct Dialers {
     store: Option<Arc<crate::state::SelectStore>>,
     perf: calibox_config::ResolvedPerf,
     direct_names: HashSet<String>,
-    direct_handlers: BTreeMap<String, Arc<DirectDialer>>,
-    direct_lab_handlers: BTreeMap<String, Arc<calibox_outbound::DirectLabDialer>>,
+    direct_handlers: BTreeMap<String, Arc<dyn Handler>>,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
     group_behaviors: BTreeMap<String, SwitchBehavior>,
@@ -106,60 +106,26 @@ impl Dialers {
     ) -> Result<Arc<Self>> {
         let mut direct_names = HashSet::from([DIRECT.to_owned()]);
         let mut direct_handlers = BTreeMap::new();
-        let mut direct_lab_handlers = BTreeMap::new();
         let mut nodes = BTreeMap::new();
         let mut state_dirs = HashSet::new();
         for node in &cfg.outbounds {
-            match node.kind.as_str() {
-                "direct" => {
+            match node.role() {
+                Role::Direct => {
                     ensure!(
                         node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
-                        "direct outbound {} cannot configure dialer-proxy or allowed-dialer-group",
+                        "{} outbound {} cannot configure dialer-proxy or allowed-dialer-group",
+                        node.kind,
                         node.name
                     );
-                    let direct_options: calibox_outbound::DirectOptions = node.decode()?;
-                    direct_options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
+                    let upstream = calibox_transport::Upstream {
+                        resolver: resolver.clone(),
+                        ..Default::default()
+                    };
+                    let handler = calibox_outbound::build_direct(node, upstream, None)?;
                     direct_names.insert(node.name.clone());
-                    direct_lab_handlers.remove(&node.name);
-                    direct_handlers.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            DirectDialer::new(resolver.clone(), direct_options, bind)
-                                .with_name(&node.name),
-                        ),
-                    );
+                    direct_handlers.insert(node.name.clone(), handler);
                 }
-                "direct-lab" => {
-                    ensure!(
-                        node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
-                        "direct-lab outbound {} cannot configure dialer-proxy or allowed-dialer-group",
-                        node.name
-                    );
-                    let lab_options: calibox_outbound::DirectLabOptions = node.decode()?;
-                    lab_options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
-                    direct_names.insert(node.name.clone());
-                    direct_handlers.remove(&node.name);
-                    direct_lab_handlers.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            calibox_outbound::DirectLabDialer::new(
-                                resolver.clone(),
-                                lab_options,
-                                bind,
-                            )
-                            .with_name(&node.name),
-                        ),
-                    );
-                }
-                "reject" => {
+                Role::Reject => {
                     ensure!(
                         node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
                         "reject outbound {} cannot configure dialer-proxy or allowed-dialer-group",
@@ -168,12 +134,10 @@ impl Dialers {
                     let _: calibox_outbound::RejectOptions = node.decode()?;
                     direct_names.remove(&node.name);
                     direct_handlers.remove(&node.name);
-                    direct_lab_handlers.remove(&node.name);
                 }
-                _ => {
+                Role::Proxy => {
                     direct_names.remove(&node.name);
                     direct_handlers.remove(&node.name);
-                    direct_lab_handlers.remove(&node.name);
                     let mut node = node.clone();
                     if node.kind == "tailscale" {
                         let dir = node.resolve_state_dir(cfg.config.data_dir.as_deref())?;
@@ -243,7 +207,6 @@ impl Dialers {
             perf,
             direct_names,
             direct_handlers,
-            direct_lab_handlers,
             nodes,
             groups,
             group_behaviors,
@@ -266,7 +229,9 @@ impl Dialers {
                 if !allowed.is_empty() {
                     let mut with_overrides = choices.clone();
                     for (name, choice) in &allowed {
-                        with_overrides.overrides.insert(name.clone(), choice.clone());
+                        with_overrides
+                            .overrides
+                            .insert(name.clone(), choice.clone());
                     }
                     match this.build(with_overrides) {
                         Ok(built) => graph = Some(built),
@@ -340,7 +305,11 @@ impl Dialers {
     fn diff_changed_entries(old: &Graph, next: &Graph) -> HashSet<String> {
         let mut changed = HashSet::new();
         for (name, new_entry) in &next.entries {
-            if old.entries.get(name).is_none_or(|prev| prev.id != new_entry.id) {
+            if old
+                .entries
+                .get(name)
+                .is_none_or(|prev| prev.id != new_entry.id)
+            {
                 changed.insert(name.clone());
             }
         }
@@ -482,28 +451,19 @@ impl Dialers {
     }
 
     pub(super) fn has_direct_handler(&self, name: &str) -> bool {
-        self.direct_handlers.contains_key(name) || self.direct_lab_handlers.contains_key(name)
+        self.direct_handlers.contains_key(name)
     }
 
     pub(super) fn direct_handler(&self, name: &str) -> Option<Arc<dyn Handler>> {
-        self.direct_handlers
-            .get(name)
-            .map(|h| h.clone() as Arc<dyn Handler>)
-            .or_else(|| {
-                self.direct_lab_handlers
-                    .get(name)
-                    .map(|h| h.clone() as Arc<dyn Handler>)
-            })
+        self.direct_handlers.get(name).cloned()
     }
 
     pub(super) fn has_any_direct_handler(&self) -> bool {
-        !self.direct_handlers.is_empty() || !self.direct_lab_handlers.is_empty()
+        !self.direct_handlers.is_empty()
     }
 
     pub(super) fn direct_handler_names(&self) -> impl Iterator<Item = &String> {
-        self.direct_handlers
-            .keys()
-            .chain(self.direct_lab_handlers.keys())
+        self.direct_handlers.keys()
     }
 
     pub(crate) fn on_network_changed(&self) {

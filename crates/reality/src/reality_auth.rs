@@ -310,7 +310,12 @@ mod tests {
     ) -> Vec<u8> {
         let server_priv =
             agreement::PrivateKey::from_private_key(&agreement::X25519, server_private).unwrap();
-        let server_pub: [u8; 32] = server_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
+        let server_pub: [u8; 32] = server_priv
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
         let client_secret = [7u8; 32];
         let client_priv =
             agreement::PrivateKey::from_private_key(&agreement::X25519, &client_secret).unwrap();
@@ -340,11 +345,7 @@ mod tests {
                 .unwrap();
         client_hello[39..71].copy_from_slice(&encrypted_sid);
 
-        let mut record = vec![
-            crate::common::CONTENT_TYPE_HANDSHAKE,
-            3,
-            1,
-        ];
+        let mut record = vec![crate::common::CONTENT_TYPE_HANDSHAKE, 3, 1];
         record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
         record.extend_from_slice(&client_hello);
         record
@@ -379,11 +380,61 @@ mod tests {
     fn test_version_bounds_via_real_server_validator() {
         let now = get_current_timestamp();
         let sid = [0x11u8; 8];
-        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 8, 1], now, sid).is_ok());
-        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 8, 0], now, sid).is_ok());
-        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [2, 0, 0], now, sid).is_ok());
-        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 7, 9], now, sid).is_err());
-        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [2, 0, 1], now, sid).is_err());
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([2, 0, 0]),
+                Some(60_000),
+                [1, 8, 1],
+                now,
+                sid
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([2, 0, 0]),
+                Some(60_000),
+                [1, 8, 0],
+                now,
+                sid
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([2, 0, 0]),
+                Some(60_000),
+                [2, 0, 0],
+                now,
+                sid
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([2, 0, 0]),
+                Some(60_000),
+                [1, 7, 9],
+                now,
+                sid
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([2, 0, 0]),
+                Some(60_000),
+                [2, 0, 1],
+                now,
+                sid
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -394,7 +445,9 @@ mod tests {
         assert!(validate_hello(None, None, Some(60_000), ver, now, sid).is_ok());
         assert!(validate_hello(None, None, Some(60_000), ver, now.saturating_sub(30), sid).is_ok());
         assert!(validate_hello(None, None, Some(60_000), ver, now + 30, sid).is_ok());
-        assert!(validate_hello(None, None, Some(60_000), ver, now.saturating_sub(120), sid).is_err());
+        assert!(
+            validate_hello(None, None, Some(60_000), ver, now.saturating_sub(120), sid).is_err()
+        );
         assert!(validate_hello(None, None, Some(60_000), ver, now + 120, sid).is_err());
     }
 
@@ -532,11 +585,71 @@ mod tests {
         let good_sid = [0x11u8; 8];
         let bad_sid = [0x22u8; 8];
 
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now, good_sid).is_ok());
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 7, 5], now, good_sid).is_err());
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [2, 0, 0], now, good_sid).is_err());
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now.saturating_sub(120), good_sid).is_err());
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now + 45, good_sid).is_ok());
-        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now, bad_sid).is_err());
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [1, 8, 1],
+                now,
+                good_sid
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [1, 7, 5],
+                now,
+                good_sid
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [2, 0, 0],
+                now,
+                good_sid
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [1, 8, 1],
+                now.saturating_sub(120),
+                good_sid
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [1, 8, 1],
+                now + 45,
+                good_sid
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_hello(
+                Some([1, 8, 0]),
+                Some([1, 9, 0]),
+                Some(60_000),
+                [1, 8, 1],
+                now,
+                bad_sid
+            )
+            .is_err()
+        );
     }
 }

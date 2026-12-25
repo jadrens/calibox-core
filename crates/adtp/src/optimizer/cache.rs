@@ -66,12 +66,7 @@ struct PathCacheInner {
 /// 3. While still at or above `capacity`, compare oldest `last_access` in `entries` against
 ///    oldest evictable `last_access` in `retx` (prefer `Arc::strong_count == 1`, fallback to
 ///    any `retx` entry if all are pinned) and evict the globally older one.
-fn evict_for_insert(
-    inner: &mut PathCacheInner,
-    capacity: usize,
-    ttl: Duration,
-    now: Instant,
-) {
+fn evict_for_insert(inner: &mut PathCacheInner, capacity: usize, ttl: Duration, now: Instant) {
     if capacity == 0 {
         return;
     }
@@ -282,7 +277,12 @@ impl PathProfileCache {
             .is_some_and(|(profile, full)| optimizer.seed_trial(&profile, full))
     }
 
-    pub(super) fn lookup(&self, ip: IpAddr, now: Instant, normal: bool) -> Option<(PathProfile, bool)> {
+    pub(super) fn lookup(
+        &self,
+        ip: IpAddr,
+        now: Instant,
+        normal: bool,
+    ) -> Option<(PathProfile, bool)> {
         if self.capacity == 0 {
             return None;
         }
@@ -320,7 +320,13 @@ impl PathProfileCache {
     #[cfg(test)]
     pub(crate) fn save_fec(&self, ip: IpAddr, optimizer: &UtilityOptimizer) {
         if let Some(profile) = optimizer.export_path_profile() {
-            self.store_inner(ip, profile, Instant::now(), optimizer.stable_rtts >= 3, None);
+            self.store_inner(
+                ip,
+                profile,
+                Instant::now(),
+                optimizer.stable_rtts >= 3,
+                None,
+            );
         }
     }
 
@@ -350,13 +356,7 @@ impl PathProfileCache {
     }
 
     #[cfg(test)]
-    pub(super) fn store(
-        &self,
-        ip: IpAddr,
-        profile: PathProfile,
-        now: Instant,
-        full_trial: bool,
-    ) {
+    pub(super) fn store(&self, ip: IpAddr, profile: PathProfile, now: Instant, full_trial: bool) {
         self.store_inner(ip, profile, now, full_trial, None);
     }
 
@@ -395,9 +395,9 @@ impl PathProfileCache {
                 profile.bw_est_bps = 0.30 * old.bw_est_bps + 0.70 * profile.bw_est_bps;
                 profile.p_base = 0.30 * old.p_base + 0.70 * profile.p_base;
                 profile.l_burst = (0.30 * old.l_burst + 0.70 * profile.l_burst).clamp(1.0, 8.0);
-                profile.probe_aggressiveness =
-                    (0.30 * old.probe_aggressiveness + 0.70 * profile.probe_aggressiveness)
-                        .clamp(0.45, 2.50);
+                profile.probe_aggressiveness = (0.30 * old.probe_aggressiveness
+                    + 0.70 * profile.probe_aggressiveness)
+                    .clamp(0.45, 2.50);
                 profile.w_max_ratio = match (old.w_max_ratio, profile.w_max_ratio) {
                     (Some(a), Some(b)) => Some(0.30 * a + 0.70 * b),
                     (None, Some(b)) => Some(b),

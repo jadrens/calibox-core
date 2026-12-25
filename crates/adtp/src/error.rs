@@ -40,14 +40,32 @@ pub enum AdtpError {
     Io(#[from] std::io::Error),
 }
 
+impl AdtpError {
+    /// The same error for another one who waited for the same thing.
+    pub(crate) fn share(&self) -> Self {
+        match self {
+            Self::HandshakeTimeout => Self::HandshakeTimeout,
+            Self::VersionNegotiation(versions) => Self::VersionNegotiation(versions.clone()),
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::InvalidConfig(e) => Self::InvalidConfig(e.clone()),
+            Self::Unsupported(e) => Self::Unsupported(e.clone()),
+            e => Self::Io(std::io::Error::other(e.to_string())),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, AdtpError>;
 
 impl From<AdtpError> for std::io::Error {
     fn from(err: AdtpError) -> Self {
         match err {
             AdtpError::Io(io) => io,
-            AdtpError::Closed { .. } => std::io::Error::new(std::io::ErrorKind::ConnectionReset, err),
-            AdtpError::StreamReset { .. } => std::io::Error::new(std::io::ErrorKind::BrokenPipe, err),
+            AdtpError::Closed { .. } => {
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, err)
+            }
+            AdtpError::StreamReset { .. } => {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)
+            }
             AdtpError::HandshakeTimeout => std::io::Error::new(std::io::ErrorKind::TimedOut, err),
             AdtpError::Unsupported(_) => std::io::Error::new(std::io::ErrorKind::Unsupported, err),
             other => std::io::Error::other(other),

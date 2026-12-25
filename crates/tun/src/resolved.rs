@@ -577,7 +577,12 @@ impl ResolvedGuard {
     }
 }
 
-fn reapply_for_reason(device: &str, fallback_ifindex: i32, dns_ips: &[IpAddr], reason: &'static str) {
+fn reapply_for_reason(
+    device: &str,
+    fallback_ifindex: i32,
+    dns_ips: &[IpAddr],
+    reason: &'static str,
+) {
     let current_idx = match crate::netlink::if_index(device) {
         Ok(u) => u as i32,
         Err(_) if fallback_ifindex > 0 => fallback_ifindex,
@@ -606,8 +611,15 @@ fn connect_watch_bus() -> Option<SystemBus> {
     let rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.resolve1'";
     let mut match_body = Vec::new();
     push_dbus_str(&mut match_body, rule);
-    bus.call(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "AddMatch", "s", &match_body)
-        .ok()?;
+    bus.call(
+        DBUS_SERVICE,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "AddMatch",
+        "s",
+        &match_body,
+    )
+    .ok()?;
     let _ = bus.set_read_timeout(Some(Duration::from_millis(200)));
     Some(bus)
 }
@@ -656,7 +668,9 @@ fn watch_resolved_restarts(
             Err(err)
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) => {}
             Err(_) => {
                 bus = None;

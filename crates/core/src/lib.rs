@@ -1,21 +1,27 @@
 mod dialer;
 pub use dialer::Dialer;
+mod flow;
+pub use flow::{Client, Flow, Origin};
 pub mod icmp;
 mod ingress;
+pub use ingress::{Ingress, Tagged};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use ingress::{interface_name, packet_info};
-pub use ingress::{Ingress, Tagged};
 pub mod net;
 mod private_file;
 pub mod privilege;
 pub use private_file::protect_database;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
+mod target;
+pub use target::{AddressFormat, Host, Target};
 pub mod udp;
+mod upstream;
+pub use upstream::{ConnectOptions, Upstream};
 pub mod units;
 use anyhow::Result;
 use async_trait::async_trait;
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub trait Io: std::any::Any + AsyncRead + AsyncWrite + Send + Unpin {}
@@ -23,18 +29,6 @@ impl<T: std::any::Any + AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 pub use tokio_util::sync::CancellationToken;
 pub type TcpSession = (Stream, CancellationToken);
 pub type Stream = Box<dyn Io>;
-
-#[derive(Debug, Clone)]
-pub struct Flow {
-    /// Index in the authenticated inbound account list. Never supplied by the client.
-    pub user: Option<usize>,
-    pub inbound: String,
-    pub source: SocketAddr,
-    /// Original domain or IP literal, without brackets. Never resolve in an inbound.
-    pub host: String,
-    pub port: u16,
-    pub ingress: Ingress,
-}
 
 /// Optional bytes an inbound wants written to a raw `TcpStream` once the
 /// upstream route/connection is established (or if setup fails before data).
@@ -129,7 +123,7 @@ pub trait Handler: Send + Sync {
     async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
         anyhow::bail!("ICMP forwarding unavailable")
     }
-    /// Whether the interface, the DSCP and the mark in [`Flow::ingress`] are of use.
+    /// Whether the interface, the DSCP and the mark in [`Origin::ingress`] are of use.
     fn wants_ingress(&self) -> bool {
         false
     }

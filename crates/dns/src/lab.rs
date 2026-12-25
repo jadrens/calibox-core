@@ -248,7 +248,10 @@ impl DnsLabConfig {
 
 pub(crate) fn parse_decoy_domain(raw: &str) -> Result<Name> {
     let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "dns.lab.decoy-domain must not be empty");
+    ensure!(
+        !trimmed.is_empty(),
+        "dns.lab.decoy-domain must not be empty"
+    );
     ensure!(
         !trimmed.chars().any(char::is_whitespace),
         "dns.lab.decoy-domain must not contain whitespace: {raw:?}"
@@ -264,8 +267,8 @@ pub(crate) fn parse_decoy_domain(raw: &str) -> Result<Name> {
     );
     let name = Name::from_utf8(stripped)
         .with_context(|| format!("invalid dns.lab.decoy-domain {raw:?}"))?;
-    let _ = encode_name_wire(&name)
-        .with_context(|| format!("invalid dns.lab.decoy-domain {raw:?}"))?;
+    let _ =
+        encode_name_wire(&name).with_context(|| format!("invalid dns.lab.decoy-domain {raw:?}"))?;
     Ok(name)
 }
 
@@ -550,7 +553,10 @@ mod tests {
     }
 
     fn parse_header(wire: &[u8]) -> WireHeader {
-        assert!(wire.len() >= DNS_HEADER_LEN, "packet shorter than DNS header");
+        assert!(
+            wire.len() >= DNS_HEADER_LEN,
+            "packet shorter than DNS header"
+        );
         WireHeader {
             id: u16::from_be_bytes([wire[0], wire[1]]),
             flags: u16::from_be_bytes([wire[2], wire[3]]),
@@ -640,7 +646,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x1234);
         assert_eq!(hdr.flags, FLAG_RD);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 0)
+        );
 
         let (name, qtype, qclass, after_q, hops) = read_question(&wire, 12)?;
         assert_eq!(name, "www.blocked.example");
@@ -663,7 +672,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x2222);
         assert_eq!(hdr.flags, 0);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 0)
+        );
         // Offset 12 points directly to offset 18.
         assert_eq!(&wire[12..14], &(0xC000u16 | 18).to_be_bytes());
 
@@ -688,7 +700,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x3333);
         assert_eq!(hdr.flags, FLAG_RD);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 0)
+        );
         assert_eq!(&wire[12..14], &(0xC000u16 | 58).to_be_bytes());
         assert!(wire[18..58].iter().all(|&b| b == 0));
 
@@ -712,7 +727,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x4444);
         assert_eq!(hdr.flags, FLAG_RD);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 1));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 1)
+        );
 
         let (name, qtype, qclass, after_q, hops) = read_question(&wire, 12)?;
         assert_eq!(name, "edns.example.com");
@@ -728,7 +746,10 @@ mod tests {
             u16::from_be_bytes([wire[21], wire[22]]),
             EDNS0_UDP_PAYLOAD_SIZE
         );
-        assert_eq!(u32::from_be_bytes([wire[23], wire[24], wire[25], wire[26]]), 0);
+        assert_eq!(
+            u32::from_be_bytes([wire[23], wire[24], wire[25], wire[26]]),
+            0
+        );
         let rdlength = u16::from_be_bytes([wire[27], wire[28]]) as usize;
         assert_eq!(wire.len(), 29 + rdlength);
         let opt_code = u16::from_be_bytes([wire[29], wire[30]]);
@@ -754,7 +775,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x5555);
         assert_eq!(hdr.flags, FLAG_RD);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 0)
+        );
         // Literal first label "\x03sub" at 12..16, pointer at 16..18 to 22.
         assert_eq!(&wire[12..16], b"\x03sub");
         assert_eq!(&wire[16..18], &(0xC000u16 | 22).to_be_bytes());
@@ -787,7 +811,10 @@ mod tests {
         let wire = build_lab_dns_query(&req, &cfg)?;
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x6666);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (2, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (2, 0, 0, 0)
+        );
 
         let (n1, t1, c1, q2_off, h1) = read_question(&wire, 12)?;
         assert_eq!((n1.as_str(), t1, c1, h1), ("dup.example.com", 16, 1, 0));
@@ -809,10 +836,16 @@ mod tests {
         let wire = build_lab_dns_query(&req, &cfg)?;
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0x7777);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (5, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (5, 0, 0, 0)
+        );
 
         let (name, qtype, qclass, end, hops) = read_question(&wire, 12)?;
-        assert_eq!((name.as_str(), qtype, qclass, hops), ("one.example.com", 1, 1, 0));
+        assert_eq!(
+            (name.as_str(), qtype, qclass, hops),
+            ("one.example.com", 1, 1, 0)
+        );
         assert_eq!(end, wire.len());
         Ok(())
     }
@@ -832,11 +865,17 @@ mod tests {
             };
             let wire = build_lab_dns_query(&req, &cfg)?;
             let hdr = parse_header(&wire);
-            assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (2, 0, 0, 0));
+            assert_eq!(
+                (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+                (2, 0, 0, 0)
+            );
             let (n1, t1, c1, q2_off, _) = read_question(&wire, 12)?;
             let (n2, t2, c2, end, h2) = read_question(&wire, q2_off)?;
             assert_eq!((n1.as_str(), t1, c1), ("multi.example.com", 1, 1));
-            assert_eq!((n2.as_str(), t2, c2, h2), ("multi.example.com", expected_code, 1, 1));
+            assert_eq!(
+                (n2.as_str(), t2, c2, h2),
+                ("multi.example.com", expected_code, 1, 1)
+            );
             assert_eq!(end, wire.len());
         }
         Ok(())
@@ -852,7 +891,10 @@ mod tests {
         };
         let wire = build_lab_dns_query(&req, &cfg)?;
         let hdr = parse_header(&wire);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (2, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (2, 0, 0, 0)
+        );
         let (n1, t1, c1, q2_off, _) = read_question(&wire, 12)?;
         let (n2, t2, c2, end, _) = read_question(&wire, q2_off)?;
         assert_eq!((n1.as_str(), t1, c1), ("target.example.net", 28, 1));
@@ -879,7 +921,10 @@ mod tests {
             let hdr = parse_header(&wire);
             assert_eq!(hdr.id, 0xAAAA);
             assert_eq!(hdr.flags, expected_flags);
-            assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+            assert_eq!(
+                (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+                (1, 0, 0, 0)
+            );
             let (name, qtype, qclass, end, _) = read_question(&wire, 12)?;
             assert_eq!((name.as_str(), qtype, qclass), ("flags.example.com", 1, 1));
             assert_eq!(end, wire.len());
@@ -901,7 +946,10 @@ mod tests {
         let hdr = parse_header(&wire);
         assert_eq!(hdr.id, 0xBBBB);
         assert_eq!(hdr.flags, FLAG_RD);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 2, 1, 3));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 2, 1, 3)
+        );
         let (name, qtype, qclass, end, _) = read_question(&wire, 12)?;
         assert_eq!((name.as_str(), qtype, qclass), ("counts.example.com", 1, 1));
         assert_eq!(end, wire.len());
@@ -920,7 +968,10 @@ mod tests {
         assert_eq!(hdr.id, 0xCCCC);
         assert_eq!((hdr.flags & FLAG_OPCODE_MASK) >> 11, 1); // IQUERY
         assert_eq!(hdr.flags, FLAG_RD | FLAG_OPCODE_IQUERY);
-        assert_eq!((hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount), (1, 0, 0, 0));
+        assert_eq!(
+            (hdr.qdcount, hdr.ancount, hdr.nscount, hdr.arcount),
+            (1, 0, 0, 0)
+        );
         let (name, qtype, qclass, end, _) = read_question(&wire, 12)?;
         assert_eq!((name.as_str(), qtype, qclass), ("opcode.example.com", 1, 1));
         assert_eq!(end, wire.len());
@@ -932,16 +983,46 @@ mod tests {
         assert!(DnsLabConfig::default().validate().is_ok());
 
         for bad in [
-            DnsLabConfig { pointer_chain_depth: 17, ..Default::default() },
-            DnsLabConfig { pointer_chain_depth: 65, ..Default::default() },
-            DnsLabConfig { padding_bytes: 0, ..Default::default() },
-            DnsLabConfig { padding_bytes: 257, ..Default::default() },
-            DnsLabConfig { fake_qdcount: 1, ..Default::default() },
-            DnsLabConfig { fake_qdcount: 17, ..Default::default() },
-            DnsLabConfig { decoy_domain: "".into(), ..Default::default() },
-            DnsLabConfig { decoy_domain: ".".into(), ..Default::default() },
-            DnsLabConfig { decoy_domain: "bad domain.com".into(), ..Default::default() },
-            DnsLabConfig { decoy_domain: "bad..domain.com".into(), ..Default::default() },
+            DnsLabConfig {
+                pointer_chain_depth: 17,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                pointer_chain_depth: 65,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                padding_bytes: 0,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                padding_bytes: 257,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                fake_qdcount: 1,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                fake_qdcount: 17,
+                ..Default::default()
+            },
+            DnsLabConfig {
+                decoy_domain: "".into(),
+                ..Default::default()
+            },
+            DnsLabConfig {
+                decoy_domain: ".".into(),
+                ..Default::default()
+            },
+            DnsLabConfig {
+                decoy_domain: "bad domain.com".into(),
+                ..Default::default()
+            },
+            DnsLabConfig {
+                decoy_domain: "bad..domain.com".into(),
+                ..Default::default()
+            },
             DnsLabConfig {
                 strategy: DnsLabStrategy::FlagsTcZ,
                 flags_z: false,
@@ -956,7 +1037,10 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(bad.validate().is_err(), "expected validation failure for {bad:?}");
+            assert!(
+                bad.validate().is_err(),
+                "expected validation failure for {bad:?}"
+            );
         }
 
         // Empty query list fails cleanly.

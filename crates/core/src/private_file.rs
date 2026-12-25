@@ -59,7 +59,10 @@ mod tests {
             fs::set_permissions(dir.join(name), PermissionsExt::from_mode(0o644)).unwrap();
         }
         protect_database(&dir.join("old.db"));
-        assert_eq!((mode("old.db"), mode("old.db-wal"), mode("other.db")), (0o600, 0o600, 0o644));
+        assert_eq!(
+            (mode("old.db"), mode("old.db-wal"), mode("other.db")),
+            (0o600, 0o600, 0o644)
+        );
         assert_eq!(fs::read(dir.join("old.db")).unwrap(), b"old.db");
         assert!(!dir.join("old.db-shm").exists());
         fs::remove_dir_all(&dir).unwrap();

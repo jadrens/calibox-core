@@ -8,11 +8,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BytesMut};
-use calibox_transport::{Flow, Handler, udp::Sessions};
+use calibox_transport::{AddressFormat, Flow, Handler, Origin, Target, udp::Sessions};
 use std::{
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll, ready},
@@ -124,8 +124,9 @@ enum ResponseHeaderState {
     Ready,
 }
 
-pub(crate) type StandardRetryFn =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>> + Send>;
+pub(crate) type StandardRetryFn = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>> + Send,
+>;
 type StandardRetryFut = Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>>;
 
 const MAX_ZERO_RTT_REPLAY: usize = 65536;
@@ -440,59 +441,25 @@ pub(crate) fn decode_addons(mut bytes: &[u8]) -> Result<Addons> {
     Ok(addons)
 }
 
-pub(super) fn address(flow: &Flow) -> Result<Vec<u8>> {
-    splice::validate(&flow.host, flow.port)?;
-    let mut data = flow.port.to_be_bytes().to_vec();
-    match flow.host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            data.push(1);
-            data.extend(ip.octets());
-        }
-        Ok(IpAddr::V6(ip)) => {
-            data.push(3);
-            data.extend(ip.octets());
-        }
-        Err(_) => {
-            data.extend([2, flow.host.len() as u8]);
-            data.extend(flow.host.as_bytes());
-        }
-    }
+pub(super) fn address(target: &Target) -> Result<Vec<u8>> {
+    splice::validate(&target.host.text(), target.port)?;
+    let mut data = Vec::new();
+    AddressFormat::VLESS.put(&mut data, target)?;
     Ok(data)
 }
-async fn destination(
-    input: &mut (impl AsyncRead + Unpin),
-    source: SocketAddr,
-    inbound: String,
-) -> Result<Flow> {
-    let port = input.read_u16().await?;
-    let host = match input.read_u8().await? {
-        1 => Ipv4Addr::from(input.read_u32().await?).to_string(),
-        3 => Ipv6Addr::from(input.read_u128().await?).to_string(),
-        2 => {
-            let mut name = vec![0; input.read_u8().await? as usize];
-            input.read_exact(&mut name).await?;
-            String::from_utf8(name)?
-        }
-        _ => anyhow::bail!("invalid VLESS address type"),
-    };
-    splice::validate(&host, port)?;
-    Ok(Flow {
-        user: None,
-        host,
-        port,
-        source,
-        inbound,
-        ingress: Default::default(),
-    })
+async fn destination(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+    let target = AddressFormat::VLESS.read(input).await?;
+    splice::validate(&target.host.text(), target.port)?;
+    Ok(target)
 }
-pub(crate) fn encode_request(id: Id, addons: &[u8], tcp: Option<&Flow>) -> Result<Vec<u8>> {
+pub(crate) fn encode_request(id: Id, addons: &[u8], tcp: Option<&Target>) -> Result<Vec<u8>> {
     let mut data = vec![0];
     data.extend(id);
     data.push(addons.len() as u8);
     data.extend(addons);
-    if let Some(flow) = tcp {
+    if let Some(target) = tcp {
         data.push(TCP);
-        data.extend(address(flow)?);
+        data.extend(address(target)?);
     } else {
         data.push(MUX);
     }
@@ -503,7 +470,7 @@ async fn send_request(
     stream: &mut VlessStream,
     id: Id,
     addons: &[u8],
-    tcp: Option<&Flow>,
+    tcp: Option<&Target>,
 ) -> Result<()> {
     let data = encode_request(id, addons, tcp)?;
     stream.write_all(&data).await?;
@@ -511,15 +478,19 @@ async fn send_request(
     Ok(())
 }
 
-pub async fn request(stream: &mut VlessStream, id: Id, tcp: Option<&Flow>) -> Result<()> {
+pub async fn request(stream: &mut VlessStream, id: Id, tcp: Option<&Target>) -> Result<()> {
     send_request(stream, id, VISION, tcp).await
 }
 
-pub async fn request_standard(stream: &mut VlessStream, id: Id, tcp: Option<&Flow>) -> Result<()> {
+pub async fn request_standard(
+    stream: &mut VlessStream,
+    id: Id,
+    tcp: Option<&Target>,
+) -> Result<()> {
     send_request(stream, id, &[], tcp).await
 }
 
-pub(crate) fn encode_request_standard(id: Id, tcp: Option<&Flow>) -> Result<Vec<u8>> {
+pub(crate) fn encode_request_standard(id: Id, tcp: Option<&Target>) -> Result<Vec<u8>> {
     encode_request(id, &[], tcp)
 }
 
@@ -577,8 +548,11 @@ pub async fn accept(
     }
     let cmd = stream.read_u8().await?;
     recorded.push(cmd);
-    let mut flow = match cmd {
-        TCP => Some(destination(stream, source, inbound).await?),
+    let flow = match cmd {
+        TCP => Some(Flow::new(
+            destination(stream).await?,
+            Origin::new(inbound, source).user(user),
+        )),
         MUX if server.udp => None,
         _ => {
             if !fallbacks.is_empty() {
@@ -589,9 +563,6 @@ pub async fn accept(
     };
     stream.write_all(&[0, 0]).await?;
     stream.flush().await?;
-    if let Some(flow) = &mut flow {
-        flow.user = Some(user);
-    }
     Ok(AcceptOutcome::Vless(id, user, Box::new(seed), flow))
 }
 
@@ -621,17 +592,10 @@ pub async fn accept_standard(
         );
     }
     let cmd = stream.read_u8().await?;
+    let origin = Origin::new(inbound, source).user(user);
     let parsed = match cmd {
-        TCP => {
-            let mut flow = destination(stream, source, inbound).await?;
-            flow.user = Some(user);
-            StandardCommand::Tcp(flow)
-        }
-        UDP if server.udp => {
-            let mut flow = destination(stream, source, inbound).await?;
-            flow.user = Some(user);
-            StandardCommand::Udp(flow)
-        }
+        TCP => StandardCommand::Tcp(Flow::new(destination(stream).await?, origin)),
+        UDP if server.udp => StandardCommand::Udp(Flow::new(destination(stream).await?, origin)),
         MUX if server.udp => StandardCommand::Mux,
         _ => anyhow::bail!("unsupported VLESS command"),
     };
@@ -805,8 +769,7 @@ pub async fn relay_direct_with(
                 && let Ok(pipe) = calibox_transport::splice::Pipe::new()
             {
                 tracing::debug!("Vision direct splice");
-                pipe.copy(source.as_ref(), &output, record_out)
-                    .await?;
+                pipe.copy(source.as_ref(), &output, record_out).await?;
                 return Ok(());
             }
         }
@@ -1122,14 +1085,9 @@ impl Xudp {
                     } else {
                         ensure!(meta[4] == 2, "invalid XUDP destination");
                         let mut addr = &meta[5..];
-                        let peer =
-                            destination(&mut addr, SocketAddr::from(([0; 4], 0)), String::new())
-                                .await?;
+                        let peer = destination(&mut addr).await?;
                         ensure!(addr.is_empty(), "invalid XUDP reply");
-                        peer.host
-                            .parse()
-                            .ok()
-                            .map(|ip| SocketAddr::new(ip, peer.port))
+                        peer.addr()
                     };
                     return Ok(XudpFrame::Keep {
                         session,
@@ -1166,10 +1124,11 @@ impl Xudp {
     ) -> Result<()> {
         type SessionEntry = (Flow, tokio::sync::mpsc::Sender<(Flow, Vec<u8>)>);
         let idle = Duration::from_secs(60);
+        let origin = Origin::new(inbound, source).user(user);
         let mut active: std::collections::HashMap<[u8; 2], SessionEntry> =
             std::collections::HashMap::new();
         let (reply_tx, mut reply_rx) =
-            tokio::sync::mpsc::channel::<([u8; 2], String, u16, Vec<u8>)>(256);
+            tokio::sync::mpsc::channel::<([u8; 2], Target, Vec<u8>)>(256);
 
         let deadline = tokio::time::sleep(idle);
         tokio::pin!(deadline);
@@ -1195,9 +1154,7 @@ impl Xudp {
                                 }
                             }
                             let mut addr = &meta[5..];
-                            let mut first =
-                                destination(&mut addr, source, inbound.clone()).await?;
-                            first.user = Some(user);
+                            let first = Flow::new(destination(&mut addr).await?, origin.clone());
                             let option_data = meta[3] & 1 == 1;
                             let session_handler =
                                 if option_data && addr.len() >= 8 && addr[..8] != [0; 8] {
@@ -1212,10 +1169,8 @@ impl Xudp {
                             let (tx, mut rx) = tokio::sync::mpsc::channel::<(Flow, Vec<u8>)>(64);
                             let reply_tx = reply_tx.clone();
                             tokio::spawn(async move {
-                                let mut sessions = Sessions::<(String, u16)>::new(2048);
-                                sessions.set_reply_peer(|target, peer| {
-                                    *target = (peer.ip().to_string(), peer.port())
-                                });
+                                let mut sessions = Sessions::<Target>::new(2048);
+                                sessions.set_reply_peer(|target, peer| *target = peer.into());
                                 let session_deadline = tokio::time::sleep(idle);
                                 tokio::pin!(session_deadline);
                                 loop {
@@ -1224,15 +1179,15 @@ impl Xudp {
                                             let Some((flow, data)) = pkt else { break };
                                             session_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                                             sessions.send(
-                                                (flow.host.clone(), flow.port),
+                                                flow.target.clone(),
                                                 &session_handler,
                                                 flow,
                                                 data,
                                             );
                                         }
-                                        ((host, port), reply) = sessions.recv() => {
+                                        (target, reply) = sessions.recv() => {
                                             session_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                                            if reply_tx.send((session, host, port, reply)).await.is_err() {
+                                            if reply_tx.send((session, target, reply)).await.is_err() {
                                                 break;
                                             }
                                         }
@@ -1254,16 +1209,15 @@ impl Xudp {
                             let Some(packet) = payload else {
                                 continue;
                             };
-                            let mut flow = if meta.len() == 4 {
+                            let flow = if meta.len() == 4 {
                                 first.clone()
                             } else {
                                 ensure!(meta[4] == 2, "invalid XUDP network");
                                 let mut addr = &meta[5..];
-                                let flow = destination(&mut addr, source, inbound.clone()).await?;
+                                let target = destination(&mut addr).await?;
                                 ensure!(addr.is_empty(), "invalid XUDP Keep frame");
-                                flow
+                                Flow::new(target, origin.clone())
                             };
-                            flow.user = Some(user);
                             // Never wait here: the session task may itself be waiting
                             // for this loop to drain its replies.
                             if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
@@ -1279,16 +1233,12 @@ impl Xudp {
                     }
                 }
                 reply = reply_rx.recv() => {
-                    let Some((session, host, port, data)) = reply else {
+                    let Some((session, target, data)) = reply else {
                         return Ok(());
                     };
-                    if let Some((first, _)) = active.get(&session) {
+                    if active.contains_key(&session) {
                         deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                        let target = address(&Flow {
-                            host,
-                            port,
-                            ..first.clone()
-                        })?;
+                        let target = address(&target)?;
                         tokio::time::timeout(
                             idle,
                             self.send_session_keep(session, Some(&target), data),
@@ -1392,8 +1342,8 @@ mod addons_tests {
         match outcome {
             AcceptOutcome::Vless(got_id, _, _, Some(flow)) => {
                 assert_eq!(got_id, id);
-                assert_eq!(flow.host, "example.com");
-                assert_eq!(flow.port, 443);
+                assert_eq!(flow.target.host, "example.com");
+                assert_eq!(flow.target.port, 443);
             }
             _ => anyhow::bail!("expected accepted VLESS flow"),
         }

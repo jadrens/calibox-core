@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use calibox_transport::udp::Association;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use calibox_tsubasa::cc::{Ack, Estimator};
 use calibox_tsubasa::stream::{Config as StreamConfig, StreamConn};
 use calibox_tsubasa::{Inbound, Outbound, Proxy, prepare_with_interface};
@@ -367,9 +367,15 @@ async fn lossy_link_stream_fairness_with_paused_reader() {
         drop(paused);
     });
 
-    let mut paused = client.open("paused.local:80".into()).await.expect("open paused");
+    let mut paused = client
+        .open("paused.local:80".into())
+        .await
+        .expect("open paused");
     let _ = paused.write_all(&vec![0xAA; 128 * 1024]).await;
-    let mut active = client.open("active.local:80".into()).await.expect("open active");
+    let mut active = client
+        .open("active.local:80".into())
+        .await
+        .expect("open active");
     active.write_all(&payload).await.expect("write active");
     active.shutdown().await.expect("shutdown active");
 
@@ -387,7 +393,7 @@ struct LoopbackHandler {
 #[async_trait]
 impl Handler for LoopbackHandler {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr = format!("{}:{}", flow.host, flow.port);
+        let addr = flow.target.to_string();
         let stream = tokio::net::TcpStream::connect(&addr).await?;
         Ok(Box::new(stream))
     }
@@ -475,14 +481,10 @@ async fn run_udp_loopback(obfs: bool) {
             let payload: Vec<u8> = (0..(128 * 1024))
                 .map(|j| ((j + i * 37) & 0xFF) as u8)
                 .collect();
-            let flow = Flow {
-                user: None,
-                inbound: "test".into(),
-                source: "127.0.0.1:12345".parse().unwrap(),
-                host: tcp_addr.ip().to_string(),
-                port: tcp_addr.port(),
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                tcp_addr,
+                Origin::new("test", "127.0.0.1:12345".parse().unwrap()),
+            );
             let mut s = out.connect(flow).await.expect("connect");
             s.write_all(&payload).await.expect("write");
             s.shutdown().await.expect("half-close");
@@ -499,14 +501,10 @@ async fn run_udp_loopback(obfs: bool) {
     }
 
     // 2. UDP datagram echo.
-    let udp_flow = Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:12346".parse().unwrap(),
-        host: udp_addr.ip().to_string(),
-        port: udp_addr.port(),
-        ingress: Default::default(),
-    };
+    let udp_flow = Flow::new(
+        udp_addr,
+        Origin::new("test", "127.0.0.1:12346".parse().unwrap()),
+    );
     let mut assoc = outbound
         .associate(udp_flow)
         .await
@@ -521,14 +519,10 @@ async fn run_udp_loopback(obfs: bool) {
     assert_eq!(echoed, msg, "udp echo mismatch (obfs={obfs})");
 
     // 3. Ensure handler rejects bogus flow cleanly via reset (no hang).
-    let bad_flow = Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:12347".parse().unwrap(),
-        host: "127.0.0.1".into(),
-        port: 1, // likely closed
-        ingress: Default::default(),
-    };
+    let bad_flow = Flow::new(
+        Target::new("127.0.0.1", 1),
+        Origin::new("test", "127.0.0.1:12347".parse().unwrap()),
+    );
     let bad_res = tokio::time::timeout(Duration::from_secs(5), async {
         let mut s = outbound.connect(bad_flow).await?;
         let mut buf = [0u8; 16];

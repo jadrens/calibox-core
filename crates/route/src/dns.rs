@@ -12,7 +12,8 @@ use crate::domain_set::Labels;
 use crate::parser::Parser;
 use crate::predicate::prepare_flow;
 use crate::{
-    Block, Context, Entry, Flow, MatchOutcome, Owner, OwnerLookup, Predicate, RoutePerf, Router, Rule,
+    Block, Context, Entry, Flow, MatchOutcome, Owner, OwnerLookup, Predicate, RoutePerf, Router,
+    Rule,
 };
 
 /// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))`.
@@ -40,12 +41,10 @@ pub fn dns_matcher(
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(move |host, ip| {
         with_flow(host, ip, |flow| {
-            rules
-                .iter()
-                .position(|rule| match ip {
-                    Some(_) => rule.eval(flow, false) == MatchOutcome::Matched,
-                    None => rule.known(flow) == Some(true),
-                })
+            rules.iter().position(|rule| match ip {
+                Some(_) => rule.eval(flow, false) == MatchOutcome::Matched,
+                None => rule.known(flow) == Some(true),
+            })
         })
     }))
 }
@@ -96,13 +95,15 @@ fn domain_target<'a>(rules: &'a Block, flow: &Flow<'_>) -> Option<&'a str> {
     // Rules for processes depend on something else.
     let hit = rules.domain_hit(flow);
     let others = rules.rest.iter().copied().take_while(|index| *index < hit);
-    let found = others.map(|index| &rules.entries[index]).find_map(|(rule, info)| match rule {
-        Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
-        Rule::Sub(condition, rules) if condition.known(flow) == Some(true) => {
-            domain_target(rules, flow)
-        }
-        _ => None,
-    });
+    let found = others
+        .map(|index| &rules.entries[index])
+        .find_map(|(rule, info)| match rule {
+            Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
+            Rule::Sub(condition, rules) if condition.known(flow) == Some(true) => {
+                domain_target(rules, flow)
+            }
+            _ => None,
+        });
     found.or_else(|| rules.entries.get(hit).map(|(_, info)| info.target.as_str()))
 }
 
@@ -198,8 +199,11 @@ mod tests {
         // GeoIPList { GeoIP { code: "CN", cidr: 198.51.0.0/16 } }
         let geoip = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc6\x33\x00\x00\x10\x10";
         std::fs::write(dir.path().join("geoip.dat"), geoip).unwrap();
-        std::fs::write(dir.path().join("bad.yaml"), "payload: ['203.0.113.0/24', '+.bad.example']")
-            .unwrap();
+        std::fs::write(
+            dir.path().join("bad.yaml"),
+            "payload: ['203.0.113.0/24', '+.bad.example']",
+        )
+        .unwrap();
         let hits = compile(
             &[
                 "AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))",
@@ -217,7 +221,11 @@ mod tests {
         assert!(hits("www.example.net.", "203.0.113.5"));
         assert!(hits("a.bad.example.", "192.0.2.1"));
 
-        let hits = compile(&["AND,((DOMAIN,a.example),(NOT,((DST-GEOIP,CN))))"], dir.path()).unwrap();
+        let hits = compile(
+            &["AND,((DOMAIN,a.example),(NOT,((DST-GEOIP,CN))))"],
+            dir.path(),
+        )
+        .unwrap();
         assert!(hits("a.example", "192.0.2.1") && !hits("a.example", "198.51.100.1"));
     }
 
@@ -227,8 +235,11 @@ mod tests {
         // GeoIPList { GeoIP { code: "CN", cidr: 198.51.0.0/16 } }
         let geoip = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc6\x33\x00\x00\x10\x10";
         std::fs::write(dir.path().join("geoip.dat"), geoip).unwrap();
-        std::fs::write(dir.path().join("mixed.yaml"), "payload: ['+.set.example', '10.0.0.0/8']")
-            .unwrap();
+        std::fs::write(
+            dir.path().join("mixed.yaml"),
+            "payload: ['+.set.example', '10.0.0.0/8']",
+        )
+        .unwrap();
         let rules = [
             "DST-GEOIP,CN",
             "DST-GEOIP,!LAN",
@@ -260,7 +271,11 @@ mod tests {
         let geosite = b"\x0a\x14\x0a\x02CN\x12\x0e\x08\x02\x12\x0acn.example";
         std::fs::write(dir.path().join("geoip.dat"), geoip).unwrap();
         std::fs::write(dir.path().join("geosite.dat"), geosite).unwrap();
-        std::fs::write(dir.path().join("set.yaml"), "payload: ['DOMAIN,www.cn.example']").unwrap();
+        std::fs::write(
+            dir.path().join("set.yaml"),
+            "payload: ['DOMAIN,www.cn.example']",
+        )
+        .unwrap();
         // Each rule matches the first answer and, except `!LAN`, not the second.
         let yes = ("www.cn.example.", "198.51.100.1");
         let no = ("www.example.org.", "192.0.2.1");
@@ -313,8 +328,11 @@ mod tests {
     #[test]
     fn domain_target_skips_rules_that_need_more_than_the_domain() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("mixed.yaml"), "payload: ['+.set.example', '10.0.0.0/8']")
-            .unwrap();
+        std::fs::write(
+            dir.path().join("mixed.yaml"),
+            "payload: ['+.set.example', '10.0.0.0/8']",
+        )
+        .unwrap();
         let rules = [
             "DST-PORT,53,a",
             "NOT,((DST-PORT,53)),a",
@@ -337,14 +355,23 @@ mod tests {
         ] {
             assert_eq!(router.domain_target(domain), Some(target), "{domain}");
         }
-        assert_eq!(Router::new(&rules[..4], dir.path()).unwrap().domain_target("x.org"), None);
+        assert_eq!(
+            Router::new(&rules[..4], dir.path())
+                .unwrap()
+                .domain_target("x.org"),
+            None
+        );
     }
 
     #[test]
     fn dns_router_only_accepts_domain_rules() {
         let dir = tempfile::tempdir().unwrap();
         let compile = |rule: &str| dns_router(&[rule.to_owned()], dir.path(), RoutePerf::default());
-        for rule in ["DOMAIN-SUFFIX,cn,DIRECT", "NOT,((DOMAIN,a.example)),x", "MATCH,x"] {
+        for rule in [
+            "DOMAIN-SUFFIX,cn,DIRECT",
+            "NOT,((DOMAIN,a.example)),x",
+            "MATCH,x",
+        ] {
             assert!(compile(rule).is_ok(), "{rule}");
         }
         for rule in [
@@ -366,9 +393,13 @@ mod tests {
         let geosite = b"\x0a\x14\x0a\x02CN\x12\x0e\x08\x02\x12\x0acn.example";
         std::fs::write(dir.path().join("geosite.dat"), geosite).unwrap();
         std::fs::write(dir.path().join("names.yaml"), "payload: ['+.cn.example']").unwrap();
-        std::fs::write(dir.path().join("mixed.yaml"), "payload: ['a.example', '10.0.0.0/8']")
-            .unwrap();
-        let compile = |rule: &str| dns_matcher(&[rule.to_owned()], dir.path(), true, RoutePerf::default());
+        std::fs::write(
+            dir.path().join("mixed.yaml"),
+            "payload: ['a.example', '10.0.0.0/8']",
+        )
+        .unwrap();
+        let compile =
+            |rule: &str| dns_matcher(&[rule.to_owned()], dir.path(), true, RoutePerf::default());
         for rule in [
             "DOMAIN,www.cn.example",
             "DOMAIN-SUFFIX,cn.example",

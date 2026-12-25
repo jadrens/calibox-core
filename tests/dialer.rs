@@ -3,7 +3,7 @@ mod common;
 
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
-    Flow, Handler, Stream,
+    Flow, Handler, Origin, Stream, Target,
     udp::{Association, Connected},
 };
 use reqwest::{Client, Method};
@@ -22,18 +22,21 @@ struct Bridge(mpsc::UnboundedSender<String>);
 #[async_trait::async_trait]
 impl Handler for Bridge {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        ensure!(flow.host == "edge.invalid");
-        self.0.send(format!("{}-tcp", flow.inbound))?;
+        ensure!(flow.target.host == "edge.invalid");
+        self.0.send(format!("{}-tcp", flow.origin.client.inbound))?;
         Ok(Box::new(
-            TcpStream::connect(("127.0.0.1", flow.port)).await?,
+            TcpStream::connect(("127.0.0.1", flow.target.port)).await?,
         ))
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        ensure!(matches!(flow.host.as_str(), "edge.invalid" | "127.0.0.1"));
-        self.0.send(format!("{}-udp", flow.inbound))?;
+        ensure!(matches!(
+            flow.target.host.to_string().as_str(),
+            "edge.invalid" | "127.0.0.1"
+        ));
+        self.0.send(format!("{}-udp", flow.origin.client.inbound))?;
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
-        socket.connect(("127.0.0.1", flow.port)).await?;
+        socket.connect(("127.0.0.1", flow.target.port)).await?;
         Ok(Some(Box::new(Connected(socket))))
     }
 }
@@ -43,7 +46,7 @@ struct Echo;
 #[async_trait::async_trait]
 impl Handler for Echo {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        ensure!(flow.host == "target.invalid");
+        ensure!(flow.target.host == "target.invalid");
         let (app, server) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let (mut read, mut write) = tokio::io::split(server);
@@ -52,7 +55,7 @@ impl Handler for Echo {
         Ok(Box::new(app))
     }
     async fn exchange(&self, flow: Flow, packet: Vec<u8>) -> Result<Vec<u8>> {
-        ensure!(flow.host == "target.invalid");
+        ensure!(flow.target.host == "target.invalid");
         Ok(packet)
     }
 }
@@ -117,14 +120,10 @@ impl Controller {
 }
 
 fn flow(port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test".into(),
-        source: ([127, 0, 0, 1], 1234).into(),
-        host: "target.invalid".into(),
-        port,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new("target.invalid", port),
+        Origin::new("test", ([127, 0, 0, 1], 1234).into()),
+    )
 }
 async fn tcp(stream: &mut Stream) -> Result<()> {
     stream.write_u8(42).await?;

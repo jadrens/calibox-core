@@ -110,8 +110,75 @@ impl PeakProbe {
     }
 }
 
+/// Loss that remains while we send below the measured rate. A policer or a full queue stops
+/// dropping then; random loss does not.
+#[derive(Debug, Default)]
+pub(super) struct PathLoss {
+    /// In 1/10000, at most `MAX_BPS`. Zero while the path is not known to be that lossy.
+    pub(super) bps: u64,
+    /// When the results of the current slow phase arrive.
+    span: Option<(Instant, Instant)>,
+    delivered: u64,
+    lost: u64,
+    ended_startup: bool,
+}
+
+impl PathLoss {
+    const MAX_BPS: u64 = 5_000;
+    /// About 70 packets, enough to tell 20% from a policer that has stopped dropping.
+    const MIN_BYTES: u64 = 96 * 1024;
+
+    /// `slow_since` is set during a slow phase. Returns whether startup should go on, because
+    /// it ended on loss that turned out to be the path's own.
+    pub(super) fn on_ack(
+        &mut self,
+        delivered: u64,
+        lost: u64,
+        slow_since: Option<Instant>,
+        rtt: Duration,
+        now: Instant,
+    ) -> bool {
+        if let Some((from, to)) = self.span {
+            if now < from {
+                return false;
+            }
+            if now < to {
+                self.delivered = self.delivered.saturating_add(delivered);
+                self.lost = self.lost.saturating_add(lost);
+                return false;
+            }
+            self.span = None;
+            let total = self.delivered.saturating_add(self.lost);
+            if total < Self::MIN_BYTES {
+                return false;
+            }
+            let seen = (self.lost.saturating_mul(10_000) / total).min(Self::MAX_BPS);
+            (self.delivered, self.lost) = (0, 0);
+            let news = self.bps == 0 && seen >= 1_000;
+            // Up slowly, down at once: too high a value would hide a policer.
+            self.bps = if seen < 1_000 {
+                0
+            } else if self.bps == 0 {
+                seen
+            } else {
+                seen.min((3 * self.bps + seen) / 4)
+            };
+            // Only once: with the loss known, a later end of startup is a real limit.
+            return std::mem::take(&mut self.ended_startup) && news;
+        }
+        if let Some(start) = slow_since {
+            let from = start + rtt * 3 / 2;
+            if from > now {
+                self.span = Some((from, from + rtt));
+            }
+        }
+        false
+    }
+}
+
 /// BBRv3 congestion controller (Startup + ProbeBW + lightweight ProbeRTT + 12-RTT max-bw filter).
 pub struct Bbr3 {
+    path_loss: PathLoss,
     pub(super) cwnd: u64,
     pub(super) pacing_rate: u64,
     pub(super) btl_bw: u64,
@@ -147,6 +214,7 @@ pub struct Bbr3 {
     window_has_non_app_limited: bool,
     window_start: Instant,
     clamp: Option<(u64, Instant)>,
+    ack_delay: Duration,
 }
 
 impl Bbr3 {
@@ -186,6 +254,7 @@ impl Bbr3 {
             probe_phase: 0,
             probe_up_rounds: 0,
             policer_cliff_rounds: 0,
+            path_loss: PathLoss::default(),
             phase_start: now,
             delivered_in_window: 0,
             lost_in_window: 0,
@@ -194,6 +263,7 @@ impl Bbr3 {
             window_has_non_app_limited: false,
             window_start: now,
             clamp: None,
+            ack_delay: Duration::ZERO,
         }
     }
 
@@ -216,7 +286,13 @@ impl Bbr3 {
         }
         self.bw_window[self.bw_window_idx] = bw;
         self.bw_window_idx = (self.bw_window_idx + 1) % self.bw_window.len();
-        self.btl_bw = self.bw_window.iter().copied().max().unwrap_or(bw).max(64 * 1024);
+        self.btl_bw = self
+            .bw_window
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(bw)
+            .max(64 * 1024);
     }
 
     #[inline]
@@ -270,10 +346,12 @@ impl CongestionController for Bbr3 {
             let bdp = ((u128::from(rate) * u128::from(path.rtt_us)) / 1_000_000)
                 .min(u128::from(u64::MAX)) as u64;
             let flight = match self.overrides.retx_warm_bdp_percent {
-                Some(p) => ((u128::from(bdp) * u128::from(p)) / 100)
-                    .min(u128::from(u64::MAX)) as u64,
-                None => ((u128::from(bdp) * u128::from(thirds)) / 3)
-                    .min(u128::from(u64::MAX)) as u64,
+                Some(p) => {
+                    ((u128::from(bdp) * u128::from(p)) / 100).min(u128::from(u64::MAX)) as u64
+                }
+                None => {
+                    ((u128::from(bdp) * u128::from(thirds)) / 3).min(u128::from(u64::MAX)) as u64
+                }
             };
             (rate, flight.min(self.overrides.warm_cap(self.startup)))
         };
@@ -338,8 +416,7 @@ impl CongestionController for Bbr3 {
             // Preserve the normal initial burst. Before feedback, only bytes
             // beyond the cold initial window need the historical pacer.
             Some(t)
-                if !self.has_rtt_sample
-                    && t.sent >= self.overrides.initial_cwnd(self.startup) =>
+                if !self.has_rtt_sample && t.sent >= self.overrides.initial_cwnd(self.startup) =>
             {
                 t.pace
             }
@@ -379,6 +456,10 @@ impl CongestionController for Bbr3 {
         }
     }
 
+    fn note_ack_delay(&mut self, delay: Duration) {
+        self.ack_delay = delay;
+    }
+
     fn on_rate_sample(&mut self, sample: DeliveryRateSample) {
         if sample.is_app_limited
             && let Some(advisor) = &mut self.advisor
@@ -389,8 +470,8 @@ impl CongestionController for Bbr3 {
             return;
         }
         // Account for L2 wire header framing (~3.5% Eth/IP/UDP charged to pacer).
-        let sample_l2 = ((u128::from(sample.delivery_rate_bps) * 1035) / 1000)
-            .min(u128::from(u64::MAX)) as u64;
+        let sample_l2 =
+            ((u128::from(sample.delivery_rate_bps) * 1035) / 1000).min(u128::from(u64::MAX)) as u64;
         self.window_has_sampler = true;
         if !sample.is_app_limited {
             self.window_has_non_app_limited = true;
@@ -477,8 +558,7 @@ impl CongestionController for Bbr3 {
                 // to measure true unqueued propagation RTT without stalling high-BDP WANs.
                 self.in_probe_rtt = true;
                 self.min_rtt_stamp = now;
-                let probe_dur =
-                    Duration::from_millis(200).max(Duration::from_micros(self.srtt_us));
+                let probe_dur = Duration::from_millis(200).max(Duration::from_micros(self.srtt_us));
                 self.probe_rtt_done_at = Some(now + probe_dur);
             }
         }
@@ -506,6 +586,20 @@ impl CongestionController for Bbr3 {
             .lost_in_window
             .saturating_add(lost_bytes.saturating_add(fec_recovered_bytes));
 
+        let slow = !self.in_startup && !self.in_probe_rtt && self.probe_phase == 1;
+        let rtt = Duration::from_micros(self.srtt_us);
+        let lost = lost_bytes.saturating_add(fec_recovered_bytes);
+        let slow_since = slow.then_some(self.phase_start);
+        if self
+            .path_loss
+            .on_ack(phys_acked_bytes, lost, slow_since, rtt, now)
+        {
+            // Startup ended on loss that a lower rate did not cure: the path has more room.
+            self.in_startup = true;
+            self.startup_stall_rounds = 0;
+            self.prev_round_bw = 0;
+        }
+
         let elapsed = now.saturating_duration_since(self.window_start);
         // Require a meaningful delivery sample before closing a bandwidth window so the very
         // first partial ACK arriving after an idle/handshake gap does not poison btl_bw or
@@ -515,10 +609,7 @@ impl CongestionController for Bbr3 {
             probe.queued_bytes = probe.queued_bytes.saturating_add(phys_acked_bytes);
         }
         if elapsed >= win_dur
-            && self
-                .delivered_in_window
-                .saturating_add(self.lost_in_window)
-                >= min_sample_bytes
+            && self.delivered_in_window.saturating_add(self.lost_in_window) >= min_sample_bytes
         {
             let raw_bw =
                 ((self.delivered_in_window as f64) / elapsed.as_secs_f64().max(0.001)) as u64;
@@ -529,6 +620,9 @@ impl CongestionController for Bbr3 {
             } else {
                 0
             };
+            // Loss that stays when we slow down belongs to the path, however high it is.
+            let path_loss = self.path_loss.bps;
+            let cliff_bps = 1_500.max(path_loss + 1_000);
             let bulk = !self.in_probe_rtt
                 && self.window_has_non_app_limited
                 && (2_000..=500_000).contains(&self.min_rtt_us)
@@ -581,6 +675,9 @@ impl CongestionController for Bbr3 {
             let bw = if !congested_now && loss_bps > 0 && loss_bps <= 1200 {
                 let eff_den = u128::from(10_000 - loss_bps.min(1100));
                 ((u128::from(bw_l2) * 10_000) / eff_den).min(u128::from(u64::MAX)) as u64
+            } else if !congested_now && loss_bps > 1200 && path_loss > 0 {
+                let eff_den = u128::from(10_000 - loss_bps.min(path_loss));
+                ((u128::from(bw_l2) * 10_000) / eff_den).min(u128::from(u64::MAX)) as u64
             } else {
                 bw_l2
             };
@@ -602,7 +699,7 @@ impl CongestionController for Bbr3 {
                     }
                     if self.in_startup
                         && ((loss_bps > 200 && congested_now)
-                            || (loss_bps > 1500 && win_total >= 48 * 1024))
+                            || (loss_bps > cliff_bps && win_total >= 48 * 1024))
                     {
                         self.scale_bw_ceiling(92, 100, 256 * 1024);
                         self.in_startup = false;
@@ -640,18 +737,16 @@ impl CongestionController for Bbr3 {
                             },
                         );
                         // A 25% flight cap cannot reliably clear a 25% growth test.
-                        let progress = u64::from(
-                            self.overrides.retx_progress_percent.unwrap_or(
-                                if self.startup == Startup::Conservative {
-                                    110
-                                } else {
-                                    125
-                                },
-                            ),
-                        );
-                        let growth_thresh = ((u128::from(self.prev_round_bw) * u128::from(progress))
-                            / 100)
-                            .min(u128::from(u64::MAX)) as u64;
+                        let progress = u64::from(self.overrides.retx_progress_percent.unwrap_or(
+                            if self.startup == Startup::Conservative {
+                                110
+                            } else {
+                                125
+                            },
+                        ));
+                        let growth_thresh =
+                            ((u128::from(self.prev_round_bw) * u128::from(progress)) / 100)
+                                .min(u128::from(u64::MAX)) as u64;
                         if self.prev_round_bw == 0 || self.btl_bw >= growth_thresh {
                             self.prev_round_bw = self.btl_bw;
                             self.startup_stall_rounds = 0;
@@ -678,20 +773,20 @@ impl CongestionController for Bbr3 {
                     // Distinguish real congestion (elevated queueing delay) or severe policer cliff
                     // (>15% loss with stalled bw) from non-congestive random WAN/wireless loss (2-8%).
                     if win_total > 0 && !first_sample {
-                        let stalled_bw =
-                            round_ref_bw > 0 && u128::from(bw) * 100 <= u128::from(round_ref_bw) * 115;
+                        let stalled_bw = round_ref_bw > 0
+                            && u128::from(bw) * 100 <= u128::from(round_ref_bw) * 115;
                         if loss_bps > 200 && congested_now {
                             self.scale_bw_ceiling(88, 100, 512 * 1024);
                             self.in_startup = false;
                             self.policer_cliff_rounds = 0;
-                        } else if loss_bps > 1500 && stalled_bw {
+                        } else if loss_bps > cliff_bps && stalled_bw {
                             // Require either a statistically significant sample (>=96 KiB, ~70 pkts)
                             // or 2 consecutive high-loss stalled rounds so binomial variance on a
                             // small 20-pkt STARTUP RTT under 5% random loss never kills STARTUP early.
-                            self.policer_cliff_rounds =
-                                self.policer_cliff_rounds.saturating_add(1);
+                            self.policer_cliff_rounds = self.policer_cliff_rounds.saturating_add(1);
                             if win_total >= 96 * 1024 || self.policer_cliff_rounds >= 2 {
                                 if self.in_startup {
+                                    self.path_loss.ended_startup = true;
                                     self.scale_bw_ceiling(92, 100, 256 * 1024);
                                     self.in_startup = false;
                                 } else {
@@ -723,8 +818,7 @@ impl CongestionController for Bbr3 {
         let bdp = ((u128::from(self.btl_bw) * u128::from(rtt_for_bdp)) / 1_000_000)
             .min(u128::from(u64::MAX)) as u64;
         if is_ultra_low_rtt {
-            let target_cwnd =
-                ((u128::from(bdp) * 225) / 100).min(u128::from(u64::MAX)) as u64;
+            let target_cwnd = ((u128::from(bdp) * 225) / 100).min(u128::from(u64::MAX)) as u64;
             self.cwnd = target_cwnd
                 .max(1024 * 1024)
                 .clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
@@ -777,7 +871,7 @@ impl CongestionController for Bbr3 {
                     };
                     (up_gain, 100u64, 250u64, 100u64)
                 }
-                1 => (85u64, 100u64, 200u64, 100u64),  // 0.85x pacing, 2.00x cwnd
+                1 => (85u64, 100u64, 200u64, 100u64), // 0.85x pacing, 2.00x cwnd
                 _ => (100u64, 100u64, 225u64, 100u64), // 1.00x pacing, 2.25x cwnd
             }
         };
@@ -787,7 +881,7 @@ impl CongestionController for Bbr3 {
         let raw_rate = if self.in_startup {
             self.train.observe(
                 phys_acked_bytes,
-                now,
+                now.checked_sub(self.ack_delay).unwrap_or(now),
                 self.min_rtt_us,
                 self.overrides.initial_cwnd(self.startup),
             );
@@ -829,8 +923,8 @@ impl CongestionController for Bbr3 {
                 .retx_flight_limit_percent
                 .unwrap_or(if conservative { 125 } else { 0 });
             let max_flight = if flight_limit > 0 && self.has_bw_sample {
-                (((u128::from(bdp) * u128::from(flight_limit)) / 100)
-                    .min(u128::from(u64::MAX)) as u64)
+                (((u128::from(bdp) * u128::from(flight_limit)) / 100).min(u128::from(u64::MAX))
+                    as u64)
                     .clamp(initial.saturating_mul(4), MAX_CWND_BYTES)
             } else {
                 MAX_CWND_BYTES
@@ -842,7 +936,7 @@ impl CongestionController for Bbr3 {
             let estimate = measured.max(self.max_sampler_bw_in_window);
             let startup_rate = (((u128::from(estimate) * u128::from(gain_num))
                 / u128::from(gain_den))
-                .min(u128::from(u64::MAX)) as u64)
+            .min(u128::from(u64::MAX)) as u64)
                 .max(cwnd_rate);
             // Keep probing above verified delivery even if the first ACKs
             // underestimated the link. Discard the ceiling after STARTUP.
@@ -856,8 +950,8 @@ impl CongestionController for Bbr3 {
                             .min(u128::from(u64::MAX)) as u64,
                     }
                 };
-                let est_floor = ((u128::from(estimate) * 105) / 100)
-                    .min(u128::from(u64::MAX)) as u64;
+                let est_floor =
+                    ((u128::from(estimate) * 105) / 100).min(u128::from(u64::MAX)) as u64;
                 let init_floor = ((u128::from(initial) * 1_000_000) / u128::from(rtt_for_bdp))
                     .min(u128::from(u64::MAX)) as u64;
                 startup_rate.min(ceiling.max(est_floor).max(init_floor))

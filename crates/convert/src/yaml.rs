@@ -41,8 +41,7 @@ fn line_starts_block_scalar(text: &str) -> bool {
     let Some(rest) = head.strip_prefix(['|', '>']) else {
         return false;
     };
-    rest.bytes()
-        .all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
+    rest.bytes().all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
 }
 
 pub fn parse_yaml_document(input: &str) -> Result<Value> {
@@ -150,7 +149,9 @@ impl YamlParser {
     }
 
     fn current_line_number(&self) -> usize {
-        self.lines.get(self.pos).map_or(self.lines.len(), |l| l.number)
+        self.lines
+            .get(self.pos)
+            .map_or(self.lines.len(), |l| l.number)
     }
 
     fn skip_blank(&mut self) {
@@ -269,7 +270,8 @@ impl YamlParser {
                 indent: item_col,
                 text: item_text,
             };
-            let item = if let Some((anchor, after_anchor)) = split_anchor(&self.lines[self.pos].text)
+            let item = if let Some((anchor, after_anchor)) =
+                split_anchor(&self.lines[self.pos].text)
                 && after_anchor.is_empty()
             {
                 let anchor = anchor.to_owned();
@@ -773,10 +775,7 @@ fn parse_hex_u32(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Result
     u32::from_str_radix(&hex, 16).context("invalid hex escape")
 }
 
-fn parse_hex_escape(
-    chars: &mut std::str::CharIndices<'_>,
-    digits: usize,
-) -> Result<char> {
+fn parse_hex_escape(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Result<char> {
     let code = parse_hex_u32(chars, digits)?;
     char::from_u32(code).context("invalid unicode scalar")
 }
@@ -908,9 +907,7 @@ impl<'a> FlowCursor<'a> {
                 }
             },
             _ => {
-                let end = rest
-                    .find([',', ']', '}', '\n', '\r'])
-                    .unwrap_or(rest.len());
+                let end = rest.find([',', ']', '}', '\n', '\r']).unwrap_or(rest.len());
                 let raw = strip_yaml_comment(&rest[..end]).trim();
                 self.pos += end;
                 Ok(parse_plain_scalar(raw))
@@ -997,7 +994,10 @@ impl<'a> FlowCursor<'a> {
                 self.incomplete = true;
                 bail!("line {}: unclosed '{{'", self.line_no);
             } else {
-                bail!("line {}: expected ',' or '}}' in flow mapping", self.line_no);
+                bail!(
+                    "line {}: expected ',' or '}}' in flow mapping",
+                    self.line_no
+                );
             }
         }
     }
@@ -1014,12 +1014,10 @@ impl<'a> FlowCursor<'a> {
             self.pos += consumed;
             return Ok(s);
         }
-        let end = rest
-            .find([':', ',', '}', '\n', '\r'])
-            .ok_or_else(|| {
-                self.incomplete = true;
-                anyhow::anyhow!("line {}: unterminated flow mapping key", self.line_no)
-            })?;
+        let end = rest.find([':', ',', '}', '\n', '\r']).ok_or_else(|| {
+            self.incomplete = true;
+            anyhow::anyhow!("line {}: unterminated flow mapping key", self.line_no)
+        })?;
         let key = rest[..end].trim().to_owned();
         self.pos += end;
         ensure!(!key.is_empty(), "line {}: empty flow key", self.line_no);
@@ -1161,8 +1159,8 @@ fn write_yaml_scalar_str(s: &str, out: &mut String) {
     let needs_quote = s.is_empty()
         || is_yaml_special_literal(s)
         || s.starts_with([
-            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"',
-            '%', '@', '`', ' ', '\t',
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`', ' ', '\t',
         ])
         || s.ends_with([' ', '\t', ':'])
         || s.contains(": ")

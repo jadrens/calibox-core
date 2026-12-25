@@ -299,10 +299,8 @@ unsafe fn add_mul_avx2(dst: &mut [u8], src: &[u8], c: u8) {
             let d = _mm256_loadu_si256(dst.as_ptr().add(i).cast());
             let lo = _mm256_and_si256(v, mask_0f);
             let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-            let prod = _mm256_xor_si256(
-                _mm256_shuffle_epi8(lo_v, lo),
-                _mm256_shuffle_epi8(hi_v, hi),
-            );
+            let prod =
+                _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo), _mm256_shuffle_epi8(hi_v, hi));
             _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(d, prod));
         }
         i += 32;
@@ -790,14 +788,10 @@ unsafe fn add_sum_multi_neon<const N: usize>(
                         let idx = usize::from(c);
                         let lv = vld1q_u8(t.lo_nib[idx].as_ptr());
                         let hv = vld1q_u8(t.hi_nib[idx].as_ptr());
-                        acc0[j] = veorq_u8(
-                            acc0[j],
-                            veorq_u8(vqtbl1q_u8(lv, lo0), vqtbl1q_u8(hv, hi0)),
-                        );
-                        acc1[j] = veorq_u8(
-                            acc1[j],
-                            veorq_u8(vqtbl1q_u8(lv, lo1), vqtbl1q_u8(hv, hi1)),
-                        );
+                        acc0[j] =
+                            veorq_u8(acc0[j], veorq_u8(vqtbl1q_u8(lv, lo0), vqtbl1q_u8(hv, hi0)));
+                        acc1[j] =
+                            veorq_u8(acc1[j], veorq_u8(vqtbl1q_u8(lv, lo1), vqtbl1q_u8(hv, hi1)));
                     }
                 }
             }
@@ -909,7 +903,11 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
                 let d2 = &mut rest[0];
                 let len = d0.len();
                 let mut arr = [&mut d0[..len], &mut d1[..len], &mut d2[..len]];
-                add_sum_n_dispatch(&mut arr, srcs, [coeffs[base], coeffs[base + 1], coeffs[base + 2]]);
+                add_sum_n_dispatch(
+                    &mut arr,
+                    srcs,
+                    [coeffs[base], coeffs[base + 1], coeffs[base + 2]],
+                );
             }
             2 => {
                 let (d0, rest) = dsts[base..base + 2].split_first_mut().unwrap();
@@ -1104,7 +1102,8 @@ impl Block {
         }
 
         let coeff_refs: Vec<&[u8]> = coeffs_bufs.iter().map(|c| c.as_slice()).collect();
-        let mut dst_refs: Vec<&mut [u8]> = coded_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+        let mut dst_refs: Vec<&mut [u8]> =
+            coded_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
         add_sum(&mut dst_refs, &src_slices, &coeff_refs);
 
         for (seed, coded) in seeds.into_iter().zip(coded_bufs) {
@@ -1334,7 +1333,10 @@ mod tests {
             let recovered = rebuild(&have, &repairs, e).expect("should decode");
             assert_eq!(recovered.len(), actual_missing);
             for (idx, payload) in recovered {
-                assert_eq!(payload, src[idx], "mismatch at idx {idx} (loss {loss_pct}%)");
+                assert_eq!(
+                    payload, src[idx],
+                    "mismatch at idx {idx} (loss {loss_pct}%)"
+                );
             }
         }
     }
@@ -1534,9 +1536,8 @@ mod tests {
                 let src_refs: Vec<&[u8]> = srcs_owned.iter().map(|s| &s[1..1 + len]).collect();
                 let coeff_refs: Vec<&[u8]> = coeffs_owned.iter().map(|c| c.as_slice()).collect();
 
-                let mut simd_bufs: Vec<Vec<u8>> = (0..n_dst)
-                    .map(|j| make_payload(400 + j, len))
-                    .collect();
+                let mut simd_bufs: Vec<Vec<u8>> =
+                    (0..n_dst).map(|j| make_payload(400 + j, len)).collect();
                 let mut scalar_bufs = simd_bufs.clone();
 
                 let mut simd_dst_refs: Vec<&mut [u8]> =

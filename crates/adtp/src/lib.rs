@@ -11,7 +11,7 @@
 //!     zero `T_fec_grace`, driven by RACK-TLP + `BBRv3` / `Copa`
 //! - Default `cipher: none` (0B tag) with optional PSK BLAKE3 MAC handshake auth, plus explicit AEAD options
 //! - `AdtpClientPool`, `AdtpListener`, `AdtpStream` (`AsyncRead + AsyncWrite + Send + Unpin`),
-//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, `adtp-ftcp-raw`)
+//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, `adtp-ftcp-raw`)
 
 pub mod arq;
 pub mod carrier;
@@ -19,6 +19,8 @@ pub mod cc;
 pub mod clock;
 pub mod config;
 pub mod crypto;
+pub mod dgram_mux;
+pub mod early;
 pub mod engine;
 pub mod error;
 pub mod fec;
@@ -33,13 +35,14 @@ pub mod wire;
 pub use carrier::{PacketCarrier, bind_carrier};
 pub use config::{
     AdtpMode, AdtpPerf, CarrierKind, CarrierOptions, CcAlgo, CipherSuite, ClientConfig,
-    CongestionConfig, EbpfObject, FecCodec, FecConfig, FecPolicy, MtuConfig, PerfProfile,
-    ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
+    CongestionConfig, DriverType, EbpfObject, FecConfig, FecPolicy, HopPorts, MtuConfig,
+    PerfProfile, ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
 };
-pub use crypto::{ADTP_SHORT_VER_1, ADTP_VERSION_1, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
+pub use crypto::{ADTP_SHORT_VER, ADTP_VERSION, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
+pub use early::EarlyGate;
 pub use engine::{
     AdtpClientPool, AdtpClientPool as ClientPool, AdtpConnection, AdtpListener,
-    AdtpListener as Listener, ConnectionStats,
+    AdtpListener as Listener, CarrierFactory, ConnectionStats,
 };
 pub use error::{AdtpError, Result};
 pub use mux::AdtpStream;

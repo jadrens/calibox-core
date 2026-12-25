@@ -45,7 +45,7 @@ sidebar_position: 4
 3. 转发 UDP，按配置使用原生 UDP 或 UoT v1/v2：
    - `transport.type: tcp` 且未启用 UoT 时，使用原生 UDP 套接字．
    - UoT 在 TCP 或插件通道内复用 UDP．v1 的魔术地址为 `sp.udp-over-tcp.arpa:0`．v2 的魔术地址为 `sp.v2.udp-over-tcp.arpa:0`，含 `is_connect` 标志与带长度前缀的数据报．
-   - 使用 `adtp-*` 传输且 `enable-udp: true` 时，自动启用 UoT v2．
+   - 使用 `adtp-*` 传输且 `enable-udp: true` 时，默认直接走带自动 MTU 分片的原生 ADTP Datagram；显式设置 `udp-over-tcp: true` 时使用 ADTP 流内的 UoT．
 
 ## 核心机制
 

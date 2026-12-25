@@ -13,14 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
 
-pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
+pub use carrier::{CarrierKind, CarrierOptions, DriverType, EbpfObject, HopPorts, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
-    AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecCodec, FecConfig, FecPolicy, MtuConfig,
+    AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
     RecoveryPolicy,
 };
 pub use startup::{Startup, StartupOverrides};
 
+use carrier::validate_quic_cipher;
 use psk::{deserialize_opt_psk, deserialize_psks};
 
 /// ADTP client configuration.
@@ -35,11 +36,18 @@ pub struct ClientConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
-    pub ebpf_iface: Option<String>,
+    /// Server name an observer sees in the ClientHello of `adtp-udp-quic`.
+    pub sni: Option<String>,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    pub driver_type: DriverType,
+    pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    pub enable_zero_rtt: bool,
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
+    pub enable_zero_rtt: Option<bool>,
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
     pub mode: AdtpMode,
@@ -54,6 +62,8 @@ pub struct ClientConfig {
     pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
+    /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
+    pub max_rate_bps: u64,
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
@@ -63,6 +73,16 @@ pub struct ClientConfig {
     pub handshake_timeout_ms: u64,
     pub algo_switch_caps: u8,
     pub max_pool_connections: usize,
+    /// Concurrent local carrier sockets per connection (`1..=8`, default `1`).
+    /// Supported on both `adtp-udp` and `adtp-ftcp-*` carriers.
+    pub sockets: u8,
+    /// Optional port-hopping rotation interval in seconds (`0` disables, or `5..=3600`).
+    /// Opens and validates a fresh local socket (and destination port when `hop-ports` is set)
+    /// before retiring the oldest active path.
+    pub hop_interval_sec: u16,
+    /// Optional destination port list/ranges on `server-addr` IP for port-hopping
+    /// (e.g. `"8443,20000-20100"`). Requires `hop-interval-sec >= 5` or `sockets > 1`.
+    pub hop_ports: Option<String>,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
@@ -81,11 +101,15 @@ impl Default for ClientConfig {
             psk: None,
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
-            ebpf_iface: None,
+            sni: None,
+            obfs_password: None,
+            driver_type: DriverType::Default,
+            driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
-            enable_zero_rtt: true,
+            enable_tfo: false,
+            enable_zero_rtt: None,
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
@@ -93,6 +117,7 @@ impl Default for ClientConfig {
             startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
+            max_rate_bps: 0,
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
@@ -102,21 +127,38 @@ impl Default for ClientConfig {
             handshake_timeout_ms: 5_000,
             algo_switch_caps: 0x07,
             max_pool_connections: 1,
+            sockets: 1,
+            hop_interval_sec: 0,
+            hop_ports: None,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            protocol_version: crate::crypto::ADTP_VERSION_1,
-            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+            protocol_version: crate::crypto::ADTP_VERSION,
+            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }
 
 impl ClientConfig {
+    /// Whether early data is on. On `adtp-udp-quic` it changes what the connection looks like, so
+    /// it is off there unless asked for.
+    pub fn zero_rtt(&self) -> bool {
+        self.enable_zero_rtt
+            .unwrap_or(self.carrier != CarrierKind::UdpQuic)
+    }
+
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
-            ebpf_iface: self.ebpf_iface.clone(),
+            sni: self.sni.clone(),
+            target: None,
+            zero_rtt: self.zero_rtt(),
+            psks: self.psk.into_iter().collect(),
+            obfs_password: self.obfs_password.clone(),
+            driver_type: self.driver_type,
+            driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: false,
             bind: self.bind.clone(),
         }
@@ -136,6 +178,12 @@ impl ClientConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
+        validate_quic_cipher(self.carrier, self.cipher)?;
+        if self.carrier == CarrierKind::UdpQuic && self.sni.is_none() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-udp-quic transport requires sni".into(),
+            ));
+        }
         if let Some(psk) = self.psk {
             if psk == [0u8; 32] {
                 return Err(AdtpError::InvalidConfig("psk must not be all zeros".into()));
@@ -162,8 +210,10 @@ impl ClientConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -191,6 +241,36 @@ impl ClientConfig {
                 "max_pool_connections must be >= 1".into(),
             ));
         }
+        if !(1..=8).contains(&self.sockets) {
+            return Err(AdtpError::InvalidConfig("sockets must be in 1..=8".into()));
+        }
+        if self.hop_interval_sec != 0 && !(5..=3600).contains(&self.hop_interval_sec) {
+            return Err(AdtpError::InvalidConfig(
+                "hop_interval_sec must be 0 or in 5..=3600".into(),
+            ));
+        }
+        if let Some(ref spec) = self.hop_ports {
+            let _ = HopPorts::parse(spec)?;
+            if self.hop_interval_sec == 0 && self.sockets <= 1 {
+                return Err(AdtpError::InvalidConfig(
+                    "hop_ports requires hop_interval_sec >= 5 or sockets > 1".into(),
+                ));
+            }
+        }
+        if self.sockets > 1 || self.hop_interval_sec > 0 {
+            if self.bind_addr.is_some_and(|a| a.port() != 0) {
+                return Err(AdtpError::InvalidConfig(
+                    "sockets > 1 or hop_interval_sec > 0 requires an ephemeral bind_addr port (0 or omitted)".into(),
+                ));
+            }
+            if self.carrier == CarrierKind::FtcpTun
+                && (self.tun_name.is_some() || self.tun_ip.is_some())
+            {
+                return Err(AdtpError::InvalidConfig(
+                    "sockets > 1 or hop_interval_sec > 0 on adtp-ftcp-tun requires automatic tun-name and tun-ip".into(),
+                ));
+            }
+        }
         if self.supported_versions.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "supported_versions must not be empty".into(),
@@ -198,6 +278,16 @@ impl ClientConfig {
         }
         Ok(())
     }
+}
+
+/// Below the 500 MB/s from which the sender no longer paces, or the ceiling would not hold.
+fn validate_max_rate(bps: u64) -> Result<()> {
+    if bps != 0 && !(16_384..=400_000_000).contains(&bps) {
+        return Err(AdtpError::InvalidConfig(
+            "max_rate_bps must be 0 or in 16384..=400000000".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// ADTP server configuration.
@@ -213,11 +303,19 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
-    pub ebpf_iface: Option<String>,
+    /// HTTP/3 site that `adtp-udp-quic` shows to everyone who is not one of our clients, as
+    /// `host:port` or a local port. Without it they get no answer.
+    pub target: Option<String>,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    pub driver_type: DriverType,
+    pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-mimic` on the same UDP port.
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
+    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
     pub replay_window_ms: u64,
@@ -233,6 +331,8 @@ pub struct ServerConfig {
     pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
+    /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
+    pub max_rate_bps: u64,
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
@@ -240,6 +340,8 @@ pub struct ServerConfig {
     pub keepalive_interval_sec: u16,
     pub idle_timeout_sec: u16,
     pub algo_switch_caps: u8,
+    /// Maximum concurrent validated paths allowed per client connection (`1..=8`, default `8`).
+    pub max_paths: u8,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
@@ -254,10 +356,14 @@ impl Default for ServerConfig {
             psks: Vec::new(),
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
-            ebpf_iface: None,
+            target: None,
+            obfs_password: None,
+            driver_type: DriverType::Default,
+            driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
+            enable_tfo: false,
             allow_udp_fallback: false,
             allow_zero_rtt: true,
             replay_window_ms: 30_000,
@@ -269,6 +375,7 @@ impl Default for ServerConfig {
             startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
+            max_rate_bps: 0,
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
@@ -276,9 +383,10 @@ impl Default for ServerConfig {
             keepalive_interval_sec: 15,
             idle_timeout_sec: 120,
             algo_switch_caps: 0x07,
+            max_paths: 8,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }
@@ -286,10 +394,17 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
-            ebpf_iface: self.ebpf_iface.clone(),
+            sni: None,
+            target: self.target.clone(),
+            zero_rtt: false,
+            psks: self.psks.clone(),
+            obfs_password: self.obfs_password.clone(),
+            driver_type: self.driver_type,
+            driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: self.allow_udp_fallback,
             bind: self.bind.clone(),
         }
@@ -305,6 +420,7 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
+        validate_quic_cipher(self.carrier, self.cipher)?;
         if !self.cipher.is_none() && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "server requires at least one PSK for encrypted cipher".into(),
@@ -342,8 +458,10 @@ impl ServerConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -359,6 +477,11 @@ impl ServerConfig {
         if self.idle_timeout_sec < self.keepalive_interval_sec {
             return Err(AdtpError::InvalidConfig(
                 "idle_timeout_sec must be >= keepalive_interval_sec".into(),
+            ));
+        }
+        if !(1..=8).contains(&self.max_paths) {
+            return Err(AdtpError::InvalidConfig(
+                "max_paths must be in 1..=8".into(),
             ));
         }
         if self.supported_versions.is_empty() {

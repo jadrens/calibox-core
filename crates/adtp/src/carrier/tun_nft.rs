@@ -391,12 +391,18 @@ fn build_tun_nat_batch(
             NF_INET_PRE_ROUTING,
             -150,
         );
-        add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting_mark", |e| {
-            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
-            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
-            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
-            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
-        });
+        add_rule(
+            &mut batch,
+            NFPROTO_IPV4,
+            table_name,
+            "prerouting_mark",
+            |e| {
+                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+                expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+            },
+        );
 
         // Stamp bypass mark after PREROUTING NAT_DST (-100) and before route lookup so
         // reverse-NAT return packets (client) and DNATed inbound packets (server) destined
@@ -411,12 +417,18 @@ fn build_tun_nat_batch(
             NF_INET_PRE_ROUTING,
             -50,
         );
-        add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting_dst", |e| {
-            expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
-            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
-            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
-            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
-        });
+        add_rule(
+            &mut batch,
+            NFPROTO_IPV4,
+            table_name,
+            "prerouting_dst",
+            |e| {
+                expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
+                expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+            },
+        );
     }
 
     match *mode {
@@ -425,7 +437,15 @@ fn build_tun_nat_batch(
             snat_fallback_ip,
             ..
         } => {
-            add_chain(&mut batch, NFPROTO_IPV4, table_name, "postrouting", "nat", NF_INET_POST_ROUTING, 100);
+            add_chain(
+                &mut batch,
+                NFPROTO_IPV4,
+                table_name,
+                "postrouting",
+                "nat",
+                NF_INET_POST_ROUTING,
+                100,
+            );
             add_rule(&mut batch, NFPROTO_IPV4, table_name, "postrouting", |e| {
                 expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
@@ -449,7 +469,15 @@ fn build_tun_nat_batch(
             listen_port,
             ..
         } => {
-            add_chain(&mut batch, NFPROTO_IPV4, table_name, "prerouting", "nat", NF_INET_PRE_ROUTING, -100);
+            add_chain(
+                &mut batch,
+                NFPROTO_IPV4,
+                table_name,
+                "prerouting",
+                "nat",
+                NF_INET_PRE_ROUTING,
+                -100,
+            );
             add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting", |e| {
                 expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
@@ -481,7 +509,15 @@ fn build_tun_nat_batch(
 
     // Explicitly permit forwarding across the dedicated Fake-TCP TUN device even when host
     // Docker / UFW / firewalld sets default FORWARD policy to DROP.
-    add_chain(&mut batch, NFPROTO_IPV4, table_name, "forward", "filter", NF_INET_FORWARD, -10);
+    add_chain(
+        &mut batch,
+        NFPROTO_IPV4,
+        table_name,
+        "forward",
+        "filter",
+        NF_INET_FORWARD,
+        -10,
+    );
     add_rule(&mut batch, NFPROTO_IPV4, table_name, "forward", |e| {
         expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
         expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
@@ -616,6 +652,17 @@ impl TunNftGuard {
     }
 
     pub fn install(table_name: &str, tun_ifname: &str, mode: TunNatMode) -> io::Result<Self> {
+        let fd = Self::open_socket()?;
+        // The first packet waits for these rules. The kernel loads its modules on its own
+        // and removes the table with its owner, so usually this is all it takes.
+        let batch = build_tun_nat_batch(table_name, tun_ifname, &mode, true, true);
+        if Self::send_batch(&fd, &batch).is_ok() {
+            return Ok(Self {
+                fd,
+                table_name: table_name.to_owned(),
+            });
+        }
+
         // Best-effort load kernel nftables NAT expression modules on modular kernels (e.g. Rockchip ARM64).
         let _ = std::process::Command::new("modprobe")
             .args([
@@ -628,8 +675,6 @@ impl TunNftGuard {
                 "nft_fib_ipv4",
             ])
             .output();
-
-        let fd = Self::open_socket()?;
 
         let mut last_err = None;
         for prefer_masq in [true, false] {
@@ -712,8 +757,9 @@ mod tests {
                         NFTA_CHAIN_HOOK => {
                             let mut hoff = 0usize;
                             while hoff + 4 <= val.len() {
-                                let hlen = u16::from_ne_bytes(val[hoff..hoff + 2].try_into().unwrap())
-                                    as usize;
+                                let hlen =
+                                    u16::from_ne_bytes(val[hoff..hoff + 2].try_into().unwrap())
+                                        as usize;
                                 let htype =
                                     u16::from_ne_bytes(val[hoff + 2..hoff + 4].try_into().unwrap());
                                 if hlen < 4 || hoff + hlen > val.len() {
@@ -754,9 +800,24 @@ mod tests {
             true,
         );
         let chains = extract_chain_specs(&marked);
-        assert!(chains.contains(&("prerouting_mark".into(), "filter".into(), NF_INET_PRE_ROUTING, -150)));
-        assert!(chains.contains(&("prerouting_dst".into(), "filter".into(), NF_INET_PRE_ROUTING, -50)));
-        assert!(chains.contains(&("postrouting".into(), "nat".into(), NF_INET_POST_ROUTING, 100)));
+        assert!(chains.contains(&(
+            "prerouting_mark".into(),
+            "filter".into(),
+            NF_INET_PRE_ROUTING,
+            -150
+        )));
+        assert!(chains.contains(&(
+            "prerouting_dst".into(),
+            "filter".into(),
+            NF_INET_PRE_ROUTING,
+            -50
+        )));
+        assert!(chains.contains(&(
+            "postrouting".into(),
+            "nat".into(),
+            NF_INET_POST_ROUTING,
+            100
+        )));
         assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
 
         let unmarked = build_tun_nat_batch(
@@ -773,7 +834,12 @@ mod tests {
         let chains = extract_chain_specs(&unmarked);
         assert!(!chains.iter().any(|c| c.0 == "prerouting_mark"));
         assert!(!chains.iter().any(|c| c.0 == "prerouting_dst"));
-        assert!(chains.contains(&("postrouting".into(), "nat".into(), NF_INET_POST_ROUTING, 100)));
+        assert!(chains.contains(&(
+            "postrouting".into(),
+            "nat".into(),
+            NF_INET_POST_ROUTING,
+            100
+        )));
         assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
     }
 
@@ -793,8 +859,18 @@ mod tests {
             true,
         );
         let chains = extract_chain_specs(&marked);
-        assert!(chains.contains(&("prerouting_mark".into(), "filter".into(), NF_INET_PRE_ROUTING, -150)));
-        assert!(chains.contains(&("prerouting_dst".into(), "filter".into(), NF_INET_PRE_ROUTING, -50)));
+        assert!(chains.contains(&(
+            "prerouting_mark".into(),
+            "filter".into(),
+            NF_INET_PRE_ROUTING,
+            -150
+        )));
+        assert!(chains.contains(&(
+            "prerouting_dst".into(),
+            "filter".into(),
+            NF_INET_PRE_ROUTING,
+            -50
+        )));
         assert!(chains.contains(&("prerouting".into(), "nat".into(), NF_INET_PRE_ROUTING, -100)));
         assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
 
@@ -855,8 +931,8 @@ mod tests {
                 {
                     let mut eoff = 0usize;
                     while eoff + 4 <= blob.len() {
-                        let elen = u16::from_ne_bytes(blob[eoff..eoff + 2].try_into().unwrap())
-                            as usize;
+                        let elen =
+                            u16::from_ne_bytes(blob[eoff..eoff + 2].try_into().unwrap()) as usize;
                         if elen < 4 || eoff + elen > blob.len() {
                             break;
                         }
@@ -865,9 +941,8 @@ mod tests {
                         let mut data = Vec::new();
                         let mut ioff = 0usize;
                         while ioff + 4 <= elem.len() {
-                            let ilen =
-                                u16::from_ne_bytes(elem[ioff..ioff + 2].try_into().unwrap())
-                                    as usize;
+                            let ilen = u16::from_ne_bytes(elem[ioff..ioff + 2].try_into().unwrap())
+                                as usize;
                             let itype =
                                 u16::from_ne_bytes(elem[ioff + 2..ioff + 4].try_into().unwrap())
                                     & !NLA_F_NESTED;
@@ -935,8 +1010,10 @@ mod tests {
                     return false;
                 }
                 let attrs = parse_nlas(data);
-                attrs.contains(&(NFTA_PAYLOAD_BASE, NFT_PAYLOAD_NETWORK_HEADER.to_be_bytes().to_vec()))
-                    && attrs.contains(&(NFTA_PAYLOAD_OFFSET, 16u32.to_be_bytes().to_vec()))
+                attrs.contains(&(
+                    NFTA_PAYLOAD_BASE,
+                    NFT_PAYLOAD_NETWORK_HEADER.to_be_bytes().to_vec(),
+                )) && attrs.contains(&(NFTA_PAYLOAD_OFFSET, 16u32.to_be_bytes().to_vec()))
                     && attrs.contains(&(NFTA_PAYLOAD_LEN, 4u32.to_be_bytes().to_vec()))
             })
             .expect("ServerDnat with listen_ip must emit IPv4 daddr payload load");
@@ -971,7 +1048,10 @@ mod tests {
                 }
                 let attrs = parse_nlas(data);
                 attrs.contains(&(NFTA_FIB_DREG, NFT_REG_1.to_be_bytes().to_vec()))
-                    && attrs.contains(&(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE.to_be_bytes().to_vec()))
+                    && attrs.contains(&(
+                        NFTA_FIB_RESULT,
+                        NFT_FIB_RESULT_ADDRTYPE.to_be_bytes().to_vec(),
+                    ))
                     && attrs.contains(&(NFTA_FIB_FLAGS, NFT_FIB_F_DADDR.to_be_bytes().to_vec()))
             })
             .expect("ServerDnat with listen_ip=None must emit fib daddr addrtype");

@@ -6,7 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
 use calibox_dirtls::{Inbound, Outbound, Proxy, Server};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,7 +19,7 @@ struct DirectLoopback;
 #[async_trait]
 impl Handler for DirectLoopback {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         Ok(Box::new(TcpStream::connect(addr).await?))
     }
 
@@ -28,9 +28,7 @@ impl Handler for DirectLoopback {
     }
 }
 
-fn self_signed_tls(
-    host: &str,
-) -> Result<(TlsAcceptor, TlsConnector)> {
+fn self_signed_tls(host: &str) -> Result<(TlsAcceptor, TlsConnector)> {
     let certified = rcgen::generate_simple_self_signed(vec![host.to_string()])?;
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let key_der = PrivateKeyDer::try_from(certified.key_pair.serialize_der())
@@ -172,14 +170,10 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
     let payload = vec![0x3Cu8; 32 * 1024];
     let mut stream = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: tcp_echo_addr.ip().to_string(),
-            port: tcp_echo_addr.port(),
-            source: "127.0.0.1:10001".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(tcp_echo_addr.ip().to_string(), tcp_echo_addr.port()),
+            Origin::new("test", "127.0.0.1:10001".parse()?).user(0),
+        )),
     )
     .await??;
     stream.write_all(&payload).await?;
@@ -193,14 +187,10 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
     // 2. Inner TLS 1.3 handshake + application data (Vision padding -> direct copy, no DirTLS splice).
     let inner_raw = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: inner_tls_addr.ip().to_string(),
-            port: inner_tls_addr.port(),
-            source: "127.0.0.1:10002".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(inner_tls_addr.ip().to_string(), inner_tls_addr.port()),
+            Origin::new("test", "127.0.0.1:10002".parse()?).user(0),
+        )),
     )
     .await??;
     let mut inner_tls = timeout(
@@ -226,14 +216,10 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
 
     // 4. flow: xtls-rprx-vision blocks UDP/443.
     let udp443_res = outbound
-        .associate(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: "127.0.0.1".into(),
-            port: 443,
-            source: "127.0.0.1:10003".parse()?,
-            ingress: Default::default(),
-        })
+        .associate(Flow::new(
+            Target::new("127.0.0.1", 443),
+            Origin::new("test", "127.0.0.1:10003".parse()?).user(0),
+        ))
         .await;
     assert!(udp443_res.is_err());
 

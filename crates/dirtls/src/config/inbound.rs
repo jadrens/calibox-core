@@ -1,20 +1,18 @@
 use super::{
     limit::LimitFallback,
-    parsers::{
-        EmptyConfig, VerLimit, client_version, enabled, mldsa65_seed, short_id, user_id, xhttp_alpn,
-    },
+    parsers::{VerLimit, client_version, enabled, mldsa65_seed, short_id, user_id},
     tcp_cc::tcp_congestion,
+    transport::Transport,
 };
 use crate::{
-    RealityServer, Server, ServerMode, StandardServer, TargetTemplateCache,
+    RealityServer, Server, ServerMode, TargetTemplateCache,
     encryption::ServerInstance,
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
-    tls,
     vision::Seed,
-    ws,
 };
 use anyhow::{Context, Result, ensure};
+use calibox_link::{Server as Link, ServerTransport};
 use calibox_reality::RealityServerConfig;
 use calibox_transport::net::{TcpCongestionConfig, WithTfo};
 use serde::Deserialize;
@@ -43,89 +41,7 @@ pub(super) struct InboundRealityConfig {
     pub(super) vision_seed: Option<Seed>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct InboundWssConfig {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    headers: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    max_early_data: Option<usize>,
-    #[serde(default)]
-    early_data_header_name: Option<String>,
-    tls: tls::ServerTls,
-}
-
-impl InboundWssConfig {
-    fn ws_config(&self) -> ws::WsConfig {
-        ws::WsConfig {
-            path: self.path.clone(),
-            headers: self.headers.clone(),
-            max_early_data: self.max_early_data,
-            early_data_header_name: self.early_data_header_name.clone(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) enum InboundTransport {
-    #[serde(rename = "dirtls-reality-vision")]
-    DirtlsRealityVision {
-        #[serde(default)]
-        config: Box<InboundRealityConfig>,
-    },
-    #[serde(rename = "reality-vision")]
-    RealityVision {
-        #[serde(default)]
-        config: Box<InboundRealityConfig>,
-    },
-    Tls {
-        #[serde(default)]
-        config: Option<Box<tls::ServerTls>>,
-    },
-    Ws {
-        #[serde(default)]
-        config: ws::WsConfig,
-    },
-    Wss {
-        #[serde(default)]
-        config: Option<Box<InboundWssConfig>>,
-    },
-    Xhttp {
-        #[serde(default)]
-        config: Box<crate::xhttp::XhttpConfig<tls::ServerTls>>,
-    },
-    Tcp {
-        #[serde(default)]
-        config: EmptyConfig,
-    },
-    AdtpUdp {
-        #[serde(default)]
-        config: Box<calibox_adtp::ServerConfig>,
-    },
-    AdtpFtcpMimic {
-        #[serde(default)]
-        config: Box<calibox_adtp::ServerConfig>,
-    },
-    AdtpFtcpTun {
-        #[serde(default)]
-        config: Box<calibox_adtp::ServerConfig>,
-    },
-    AdtpFtcpRaw {
-        #[serde(default)]
-        config: Box<calibox_adtp::ServerConfig>,
-    },
-}
-
-impl Default for InboundTransport {
-    fn default() -> Self {
-        Self::Tcp {
-            config: EmptyConfig {},
-        }
-    }
-}
+pub(super) type InboundTransport = Transport<InboundRealityConfig, ServerTransport>;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -178,7 +94,7 @@ impl Server {
     /// Keeps the path history of the node `name` across reloads and restarts.
     pub fn with_name(mut self, name: &str) -> Self {
         if let ServerMode::Reality(r) = &mut self.mode {
-            r.cc_scope = calibox_transport::net::congestion_scope("inbound", name);
+            r.congestion = r.congestion.take().map(|c| c.with_name("inbound", name));
         }
         self
     }
@@ -191,7 +107,10 @@ impl Server {
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
-        let with_splice = matches!(c.transport.kind, InboundTransport::DirtlsRealityVision { .. });
+        let with_splice = matches!(
+            c.transport.kind,
+            InboundTransport::DirtlsRealityVision { .. }
+        );
         match c.transport.kind {
             InboundTransport::DirtlsRealityVision { config: sec }
             | InboundTransport::RealityVision { config: sec } => {
@@ -302,10 +221,7 @@ impl Server {
                     .map(|seed| mldsa65_seed(seed, &private_key))
                     .transpose()?;
                 let accounts = c.users;
-                let default_seed = sec
-                    .vision_seed
-                    .unwrap_or_else(Seed::standard)
-                    .checked()?;
+                let default_seed = sec.vision_seed.unwrap_or_else(Seed::standard).checked()?;
                 let mut users = HashMap::new();
                 let mut tags = HashMap::new();
                 let mut identity = None;
@@ -326,11 +242,8 @@ impl Server {
                         "duplicate VLESS identity"
                     );
                     if let Some(secret) = &splice_secret {
-                        let account = Identity::with_covers(
-                            server_names.clone(),
-                            secret.clone(),
-                            user.uuid,
-                        )?;
+                        let account =
+                            Identity::with_covers(server_names.clone(), secret.clone(), user.uuid)?;
                         ensure!(
                             tags.insert(account.user, index).is_none(),
                             "ambiguous dirtls user tag"
@@ -360,8 +273,7 @@ impl Server {
                     udp: c.udp,
                     tfo: c.transport.tfo,
                     mode: ServerMode::Reality(Box::new(RealityServer {
-                        tcp_cc: tcp_congestion(sec.tcp_congestion, with_splice)?,
-                        cc_scope: rand::random(),
+                        congestion: tcp_congestion(sec.tcp_congestion, with_splice)?,
                         covers,
                         identity,
                         private: StaticSecret::from(private_key),
@@ -375,7 +287,7 @@ impl Server {
                     })),
                 })
             }
-            standard => {
+            InboundTransport::Link(transport) => {
                 let mut users = HashMap::new();
                 for (index, user) in c.users.into_iter().enumerate() {
                     ensure!(
@@ -390,85 +302,12 @@ impl Server {
                     );
                 }
 
-                let mut xhttp = None;
-                let (tls, ws, adtp) = match standard {
-                    InboundTransport::Xhttp { config } => {
-                        let v = config.validate()?;
-                        ensure!(
-                            v.download.is_none(),
-                            "xhttp download-settings is only supported on outbounds"
-                        );
-                        let tls = match v.tls {
-                            Some(mut server_tls) => {
-                                ensure!(
-                                    server_tls.alpn.as_deref() != Some(&["h3".to_owned()]),
-                                    "xhttp over HTTP/3 is not supported yet"
-                                );
-                                server_tls.alpn.get_or_insert_with(xhttp_alpn);
-                                Some(tls::build_acceptor(&server_tls)?)
-                            }
-                            None => None,
-                        };
-                        xhttp = Some(crate::xhttp::Server::new(v.settings));
-                        (tls, None, None)
-                    }
-                    InboundTransport::Tls { config } => {
-                        let server_tls = config
-                            .context("transport.type: tls requires transport.config")?;
-                        (Some(tls::build_acceptor(&server_tls)?), None, None)
-                    }
-                    InboundTransport::Ws { config } => (None, Some(config.validate(true)?), None),
-                    InboundTransport::Wss { config } => {
-                        let wss = config
-                            .context("transport.type: wss requires transport.config")?;
-                        let ws = Some(wss.ws_config().validate(true)?);
-                        let tls = Some(tls::build_acceptor(&wss.tls)?);
-                        (tls, ws, None)
-                    }
-                    InboundTransport::Tcp {
-                        config: EmptyConfig {},
-                    } => (None, None, None),
-                    transport @ (InboundTransport::AdtpUdp { .. }
-                    | InboundTransport::AdtpFtcpMimic { .. }
-                    | InboundTransport::AdtpFtcpTun { .. }
-                    | InboundTransport::AdtpFtcpRaw { .. }) => {
-                        let (carrier, mut config) = match transport {
-                            InboundTransport::AdtpUdp { config } => {
-                                (calibox_adtp::CarrierKind::Udp, config)
-                            }
-                            InboundTransport::AdtpFtcpMimic { config } => {
-                                (calibox_adtp::CarrierKind::FtcpMimic, config)
-                            }
-                            InboundTransport::AdtpFtcpTun { config } => {
-                                (calibox_adtp::CarrierKind::FtcpTun, config)
-                            }
-                            InboundTransport::AdtpFtcpRaw { config } => {
-                                (calibox_adtp::CarrierKind::FtcpRaw, config)
-                            }
-                            _ => unreachable!(),
-                        };
-                        config.carrier = carrier;
-                        if let Some(perf) = adtp_perf {
-                            config.perf.inherit_defaults_from(perf);
-                            config.perf.validate()?;
-                        }
-                        config.validate()?;
-                        (None, None, Some(*config))
-                    }
-                    InboundTransport::DirtlsRealityVision { .. }
-                    | InboundTransport::RealityVision { .. } => unreachable!(),
-                };
                 Ok(Self {
                     users,
                     decryption,
                     udp: c.udp,
                     tfo: c.transport.tfo,
-                    mode: ServerMode::Standard(Box::new(StandardServer {
-                        tls,
-                        ws,
-                        adtp,
-                        xhttp,
-                    })),
+                    mode: ServerMode::Standard(Box::new(Link::new(transport, adtp_perf)?)),
                 })
             }
         }

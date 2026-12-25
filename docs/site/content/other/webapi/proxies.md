@@ -40,12 +40,15 @@ tag: API
 
 | 字段 | 说明 |
 | --- | --- |
-| `type` | 策略组为 `Selector`．节点为 `Direct`、`DirectLab`、`Reject`、`Http`（含 `https`）、`Socks5`、`Hysteria2`、`VLESS`、`WireGuard`、`Tailscale`，其他为配置中的 `type` |
-| `now`、`all` | 仅策略组：选中的成员和所有成员 |
+| `type` | 策略组为 `Selector`、`URLTest`、`Fallback` 或 `LoadBalance`．节点为 `Direct`、`DirectLab`、`Reject`、`Http`（含 `https`）、`Socks5`、`Hysteria2`、`VLESS`、`WireGuard`、`Tailscale`，其他为配置中的 `type` |
+| `now`、`all` | 仅策略组：选中的成员（`LoadBalance` 为空字符串）和所有成员 |
+| `fixed` | 仅 `URLTest`、`Fallback`：通过 `PUT` 手动固定的成员．未固定时不返回 |
+| `testUrl`、`expectedStatus` | 仅自动策略组：探针 URL 与期望状态码（如已配置） |
+| `hidden`、`icon` | 仅策略组：启用 `enable-hidden: true` 或配置了 `icon` 时返回 |
 | `switch-behavior` | 仅策略组：切换时如何处理连接，见[策略组](/docs/config/group/) |
 | `udp` | 节点是否支持 UDP．策略组和 `REJECT` 不返回 |
 | `dialer-proxy` | 配置的前置节点．没有时不返回 |
-| `alive` | 最近一次测速是否成功．第一次测速前不返回．被 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) 停用的节点为 `false` |
+| `alive` | 最近一次测速是否成功．连续连接失败达到 [`max-failed-times`](/docs/config/group/#jian-kang-jian-cha) 的节点也为 `false`．第一次测速前不返回．被 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) 停用的节点为 `false` |
 | `history` | 最近 10 次测速，从旧到新．`delay` 单位为毫秒，`0` 表示失败 |
 
 ## `GET /proxies/{name}`
@@ -54,7 +57,7 @@ tag: API
 
 ## `PUT /proxies/{name}`
 
-选择策略组的成员．
+选择策略组的成员．对 `Selector` 会持久化到 `select.db`；对 `URLTest` / `Fallback` 会临时固定所选成员（写入 `fixed`）；对 `LoadBalance` 返回 `400`．
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
@@ -68,10 +71,20 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
 | 状态码 | 含义 |
 | --- | --- |
 | `204` | 已选择，或原本就选中 |
-| `400` | 不是该组成员，`{name}` 不是可见的策略组，或拨号链会无效 |
+| `400` | 不是该组成员，`{name}` 不是可见的策略组或为 `LoadBalance`，或拨号链会无效 |
 | `404` | 名称不存在 |
 
-选择保存在 `select.db` 中．已有连接按 `switch-behavior` 处理，默认断开．
+`Selector` 的选择保存在 `select.db` 中．已有连接按 `switch-behavior` 处理，默认断开．
+
+## `DELETE /proxies/{name}`
+
+解除 `URLTest` 或 `Fallback` 策略组的手动固定选择（`fixed`），立即恢复自动选路．
+
+| 状态码 | 含义 |
+| --- | --- |
+| `204` | 已解除固定 |
+| `400` | `{name}` 不是 `URLTest` 或 `Fallback` 策略组 |
+| `404` | 名称不存在 |
 
 ## `GET /proxies/{name}/delay`
 
@@ -127,13 +140,13 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 ## `GET /group/{name}/delay`
 
-同时测试策略组的所有成员．参数与 [`GET /proxies/{name}/delay`](#get-proxies-name-delay) 相同．
+同时测试策略组的所有成员．参数与 [`GET /proxies/{name}/delay`](#get-proxies-name-delay) 相同．对自动策略组（`URLTest`、`Fallback`、`LoadBalance`），`url` 可省略，此时使用组配置中的 `url`、`timeout` 与 `expected-status`；对 `URLTest` 和 `Fallback` 会同时解除手动固定（`fixed`）并按本次测速结果重新选路．
 
 ```json
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }
 ```
 
-响应包含每个成员的延迟．失败的成员为 `0`，因此全部失败时状态码也是 `200`．策略组不存在或已隐藏时返回 `404`，参数无效时返回 `400`．结果写入 `history`，策略组记录其选中成员的结果．同时测试的数量由 [`probe-concurrency`](/docs/config/perf/) 限制．
+响应包含每个成员的延迟．失败的成员为 `0`，因此全部失败时状态码也是 `200`．策略组不存在或为隐藏的 `dialer` 组时返回 `404`，参数无效时返回 `400`．结果写入 `history`，`LoadBalance` 策略组记录存活成员中的最小延迟，其他策略组记录其选中成员的结果．同时测试的数量由 [`probe-concurrency`](/docs/config/perf/) 限制．
 
 ## `GET /dialers`
 

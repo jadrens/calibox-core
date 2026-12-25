@@ -76,11 +76,14 @@ impl UtilityOptimizer {
         }
 
         // Keep the historical estimate separate from the size of the trial.
-        let warm = self.overrides.fec_warm_percent.unwrap_or(match self.startup {
-            Startup::Conservative => 50,
-            Startup::Normal => 85,
-            Startup::Aggressive | Startup::Insane => 100,
-        });
+        let warm = self
+            .overrides
+            .fec_warm_percent
+            .unwrap_or(match self.startup {
+                Startup::Conservative => 50,
+                Startup::Normal => 85,
+                Startup::Aggressive | Startup::Insane => 100,
+            });
         // Never lift the shallow-policer guard with a preset override.
         let resume_frac = f64::from(if profile.w_max_ratio.is_some() {
             warm.min(80)
@@ -178,13 +181,17 @@ impl UtilityOptimizer {
         self.startup_queued =
             rtt_us as f64 - self.d0_us > (self.d0_us / 16.0).clamp(4_000.0, 10_000.0);
         let Some(train) = &mut self.resume_train else {
-            if self.resume_cached_d0_us == 0.0 && !loss {
-                self.initial_train.observe(
-                    bytes,
-                    now,
-                    self.d0_us as u64,
-                    self.overrides.initial_cwnd(self.startup),
-                );
+            if self.resume_cached_d0_us == 0.0 {
+                if loss && (rtt_us as f64) <= self.d0_us + 5_000.0 {
+                    self.initial_train.limit = None;
+                } else if !loss {
+                    self.initial_train.observe(
+                        bytes,
+                        now.checked_sub(self.ack_delay).unwrap_or(now),
+                        self.d0_us as u64,
+                        self.overrides.initial_cwnd(self.startup),
+                    );
+                }
             }
             return;
         };
@@ -216,12 +223,15 @@ impl UtilityOptimizer {
         let delivered = train.delivered as f64 / elapsed;
         // Allow the same bounded queue delay as BBR3 while the train drains.
         let queue_budget = (base / 8.0).clamp(4_000.0, 15_000.0);
-        let reopen = self.overrides.fec_reopen_percent.unwrap_or(match self.startup {
-            Startup::Conservative => 150,
-            Startup::Normal => 115,
-            Startup::Aggressive => 108,
-            Startup::Insane => 100,
-        });
+        let reopen = self
+            .overrides
+            .fec_reopen_percent
+            .unwrap_or(match self.startup {
+                Startup::Conservative => 150,
+                Startup::Normal => 115,
+                Startup::Aggressive => 108,
+                Startup::Insane => 100,
+            });
         let normal = self.startup == Startup::Normal;
         let cut = self
             .overrides
@@ -248,9 +258,7 @@ impl UtilityOptimizer {
                 Some(delivered.min(self.overrides.initial_pacing(self.startup) as f64));
             self.resuming_from_cache = false;
             self.resume_validate_rtts = 0;
-        } else if train.full_trial
-            && delivered >= train.cached_rate * 0.95
-            && drift <= queue_budget
+        } else if train.full_trial && delivered >= train.cached_rate * 0.95 && drift <= queue_budget
         {
             // A fresh clean session and a matching physical ACK train allow
             // restoring the measured peak one RTT earlier. Never seed from
@@ -288,7 +296,8 @@ impl UtilityOptimizer {
                 return;
             }
             // Bound growth on lossy paths even when a fast preset was selected.
-            let loss_active = self.p_fast >= 0.02 || self.p_base >= 0.02;
+            let loss_active =
+                !self.startup_loss_random && (self.p_fast >= 0.02 || self.p_base >= 0.02);
             let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
             let gain = if loss_active {
                 self.startup_growth_gain.min(1.00 + 0.15 * dial_pos)
@@ -396,9 +405,12 @@ impl UtilityOptimizer {
         // If loss & FEC ramp up mid-RTT during bold exponential ColdStart, trim `x` gently
         // so `x * (1 + y)` stays bounded without freezing ColdStart growth at 1.0x on 2-8%
         // random WAN loss.
-        if self.phase == OptPhase::ColdStart && self.y > 0.05 {
-            let wire_budget = if instant_loss > 0.12 { 1.70 } else { 2.10 };
-            let x_loss_cap = (wire_budget / (1.0 + self.y)).clamp(1.25, 1.85);
+        if self.phase == OptPhase::ColdStart
+            && !(self.startup_loss_random && !self.startup_queued)
+            && self.output_y() > 0.05
+        {
+            let wire_budget = if instant_loss > 0.12 { 1.85 } else { 2.15 };
+            let x_loss_cap = (wire_budget / (1.0 + self.output_y())).clamp(1.30, 2.00);
             self.x = self.x.min(x_loss_cap);
         }
         self.decision()
@@ -417,8 +429,8 @@ impl UtilityOptimizer {
                 .max(self.startup_cwnd_bytes)
                 .max(LOOPBACK_MIN_CWND_BYTES)
                 .clamp(min_cwnd, MAX_CWND_BYTES) as usize;
-            let pacing = (self.x * self.bw_est_bps * 2.0)
-                .clamp(LOOPBACK_PACING_BPS, 10_000_000_000.0);
+            let pacing =
+                (self.x * self.bw_est_bps * 2.0).clamp(LOOPBACK_PACING_BPS, 10_000_000_000.0);
             (cwnd, pacing)
         } else if !self.has_bw_sample {
             // Use the same initial flight and pacer as retransmit BBR3.
@@ -435,7 +447,8 @@ impl UtilityOptimizer {
                     .clamp(min_cwnd, MAX_CWND_BYTES);
                 let rtt_s = (self.d0_us / 1_000_000.0).max(0.002);
                 let cwnd_rate = cwnd_f / rtt_s;
-                let loss_active = self.p_fast >= 0.02 || self.p_base >= 0.02;
+                let loss_active =
+                    !self.startup_loss_random && (self.p_fast >= 0.02 || self.p_base >= 0.02);
                 let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
                 let cwnd_pace_mult = if self.resuming_from_cache {
                     1.0
@@ -490,6 +503,12 @@ impl UtilityOptimizer {
                     pacing = pacing.min(cap_pacing);
                     cwnd_f = cwnd_f.min(cap_cwnd);
                 }
+                if self.probe_rtt_rtts > 0 {
+                    let drain_pace = (0.78 * self.bw_est_bps * 1.035).max((self.mss * 10) as f64);
+                    let drain_cwnd = (0.90 * bdp_bytes).max(min_cwnd);
+                    pacing = pacing.min(drain_pace);
+                    cwnd_f = cwnd_f.min(drain_cwnd);
+                }
                 (cwnd_f as usize, pacing)
             }
         };
@@ -542,11 +561,6 @@ impl UtilityOptimizer {
             p_hat: self.effective_loss(),
             l_burst: self.l_burst,
             utility: self.last_utility,
-            fec_block: if self.model_active() {
-                self.plan.block
-            } else {
-                0
-            },
         }
     }
 }

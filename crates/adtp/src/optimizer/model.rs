@@ -190,8 +190,7 @@ fn normal_sf(z: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.3275911 * x);
     let poly = t
         * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     let erfc_abs = poly * (-x * x).exp();
     let tail = 0.5 * erfc_abs;
     if z >= 0.0 { tail } else { 1.0 - tail }
@@ -290,6 +289,4 @@ pub struct OptimizerDecision {
     pub l_burst: f64,
     /// Latest computed normalized utility `U(x, y)`.
     pub utility: f64,
-    /// Source block length chosen by the recovery model (`0`: use the engine's default rule).
-    pub fec_block: u8,
 }

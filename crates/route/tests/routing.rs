@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use calibox_sniffer::Protocol;
 use calibox_route::{Context, Router};
+use calibox_sniffer::Protocol;
 use maxminddb_writer::{Database, paths::IpAddrWithMask};
 use prost::Message;
 use tempfile::tempdir;
@@ -265,7 +265,10 @@ fn geoip_dat_v4_v6_and_reverse() {
         Some("reverse")
     );
     assert_eq!(r.select(&context("unresolved.invalid")), None);
-    let r = router(&["DST-GEOIP,!xx,other", "SRC-GEOIP,other,source"], dir.path());
+    let r = router(
+        &["DST-GEOIP,!xx,other", "SRC-GEOIP,other,source"],
+        dir.path(),
+    );
     assert_eq!(
         r.select(&context("203.0.113.40")).as_deref(),
         Some("source")
@@ -368,7 +371,13 @@ fn android_process_name_is_independent_of_executable_and_uid() {
         Some("path")
     );
     let uid = router(&["UID,1000/100000-120000,profile"], dir.path());
-    assert_eq!(uid.owner_lookup(), OwnerLookup { uid: true, ..Default::default() });
+    assert_eq!(
+        uid.owner_lookup(),
+        OwnerLookup {
+            uid: true,
+            ..Default::default()
+        }
+    );
     assert_eq!(uid.select(&ctx), None);
     assert_eq!(
         uid.select_with_owner(&ctx, None, Some(110001)).as_deref(),
@@ -391,7 +400,11 @@ fn android_process_name_is_independent_of_executable_and_uid() {
     );
     fs::write(&path, r"AND,((PROCESS-NAME,org.calibox.test:worker),(PROCESS-NAME-REGEX,^org\.calibox\.test:),(PROCESS-PATH,/system/bin/app_process64),(UID,2000))").unwrap();
     let r = router(&rules, dir.path());
-    let needed = OwnerLookup { process: true, uid: true, ..Default::default() };
+    let needed = OwnerLookup {
+        process: true,
+        uid: true,
+        ..Default::default()
+    };
     assert_eq!(r.owner_lookup(), needed);
     assert_eq!(
         r.select_with_owner(&ctx, Some("org.calibox.test:worker"), Some(2000))
@@ -437,7 +450,11 @@ fn lua_order_metadata_and_shared_runtime() {
         dir.path(),
     );
     fs::remove_file(file).unwrap();
-    let needed = calibox_route::OwnerLookup { process: true, uid: true, ..Default::default() };
+    let needed = calibox_route::OwnerLookup {
+        process: true,
+        uid: true,
+        ..Default::default()
+    };
     assert_eq!(r.owner_lookup(), needed);
     assert_eq!(r.targets(), ["first", "second", "last"]);
     assert_eq!(
@@ -504,8 +521,16 @@ end
     )
     .unwrap();
 
-    for invalid in ["IN-USER,alice/,vip", "IN-USER,,vip", "IN-USER-ID,7/,vip", "IN-USER-ID,,vip"] {
-        assert!(Router::new(&[invalid.into()], dir.path()).is_err(), "{invalid}");
+    for invalid in [
+        "IN-USER,alice/,vip",
+        "IN-USER,,vip",
+        "IN-USER-ID,7/,vip",
+        "IN-USER-ID,,vip",
+    ] {
+        assert!(
+            Router::new(&[invalid.into()], dir.path()).is_err(),
+            "{invalid}"
+        );
     }
 
     let r = router(
@@ -614,7 +639,11 @@ fn matches_wildcards_suffixes_and_versions() {
     ] {
         assert_eq!(r.select(&context(host)).as_deref(), Some(target), "{host}");
     }
-    for host in ["cdn-1.example.org", "a.cdn-12.example.org", "a.cdn-1xexample.org"] {
+    for host in [
+        "cdn-1.example.org",
+        "a.cdn-12.example.org",
+        "a.cdn-1xexample.org",
+    ] {
         assert_eq!(r.select(&context(host)), None, "{host}");
     }
     let mut ctx = context("198.51.100.54");
@@ -622,7 +651,10 @@ fn matches_wildcards_suffixes_and_versions() {
     assert_eq!(r.select(&ctx).as_deref(), Some("source"));
 
     // A domain is looked up unless the rule has `no-resolve`.
-    let r = router(&["IP-VERSION,v4,a,no-resolve", "IP-SUFFIX,0.0.0.7/8,b"], dir.path());
+    let r = router(
+        &["IP-VERSION,v4,a,no-resolve", "IP-SUFFIX,0.0.0.7/8,b"],
+        dir.path(),
+    );
     let found = r
         .matched_with_resolver(&context("x.test"), None, None, |_| "192.0.2.7".parse().ok())
         .unwrap();
@@ -631,7 +663,7 @@ fn matches_wildcards_suffixes_and_versions() {
 
 #[test]
 fn matches_the_origin_of_a_connection() {
-    use calibox_route::{OwnerLookup, Origin};
+    use calibox_route::{Origin, OwnerLookup};
     let dir = tempfile::tempdir().unwrap();
     let rules = [
         "IN-PORT,1080/2000-2010,port",
@@ -644,31 +676,89 @@ fn matches_the_origin_of_a_connection() {
     ];
     let r = router(&rules, dir.path());
     assert!(r.uses_ingress());
-    assert_eq!(r.protocols(), [Protocol::Ssh, Protocol::Stun, Protocol::Tls].into_iter().collect());
-    let needed = OwnerLookup { gid: true, mark: true, ..Default::default() };
+    assert_eq!(
+        r.protocols(),
+        [Protocol::Ssh, Protocol::Stun, Protocol::Tls]
+            .into_iter()
+            .collect()
+    );
+    let needed = OwnerLookup {
+        gid: true,
+        mark: true,
+        ..Default::default()
+    };
     assert_eq!(r.owner_lookup(), needed);
     let base = Origin {
         protocol: Some(Protocol::Tls),
         ..Origin::default()
     };
     for (origin_, target) in [
-        (Origin { port: Some(2010), ..base.clone() }, Some("port")),
-        (Origin { interface: Some("br-lan".into()), ..base.clone() }, Some("interface")),
-        (Origin { dscp: Some(9), ..base.clone() }, Some("dscp")),
-        (Origin { mark: Some(0x1f), ..base.clone() }, Some("mark")),
-        (Origin { mark: Some(100), ..base.clone() }, Some("mark")),
-        (Origin { gid: Some(2005), ..base.clone() }, Some("gid")),
-        (Origin { protocol: Some(Protocol::Stun), ..base.clone() }, Some("protocol")),
+        (
+            Origin {
+                port: Some(2010),
+                ..base.clone()
+            },
+            Some("port"),
+        ),
+        (
+            Origin {
+                interface: Some("br-lan".into()),
+                ..base.clone()
+            },
+            Some("interface"),
+        ),
+        (
+            Origin {
+                dscp: Some(9),
+                ..base.clone()
+            },
+            Some("dscp"),
+        ),
+        (
+            Origin {
+                mark: Some(0x1f),
+                ..base.clone()
+            },
+            Some("mark"),
+        ),
+        (
+            Origin {
+                mark: Some(100),
+                ..base.clone()
+            },
+            Some("mark"),
+        ),
+        (
+            Origin {
+                gid: Some(2005),
+                ..base.clone()
+            },
+            Some("gid"),
+        ),
+        (
+            Origin {
+                protocol: Some(Protocol::Stun),
+                ..base.clone()
+            },
+            Some("protocol"),
+        ),
         (Origin::default(), Some("unknown")),
         (base.clone(), None),
     ] {
         let text = format!("{origin_:?}");
-        assert_eq!(r.select(&origin("x.test", origin_)).as_deref(), target, "{text}");
+        assert_eq!(
+            r.select(&origin("x.test", origin_)).as_deref(),
+            target,
+            "{text}"
+        );
     }
     let plain = router(&["IN-PORT,1,x"], dir.path());
     assert!(!plain.uses_ingress() && plain.protocols().is_empty());
     assert_eq!(plain.owner_lookup(), OwnerLookup::default());
-    let mark = OwnerLookup { mark: true, ..Default::default() };
+    let mark = OwnerLookup {
+        mark: true,
+        ..Default::default()
+    };
     assert_eq!(router(&["FWMARK,1,x"], dir.path()).owner_lookup(), mark);
 }
 
@@ -683,10 +773,20 @@ fn cached_decisions_depend_on_the_origin() {
     };
     let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
     for _ in 0..2 {
-        for (port, protocol, target) in
-            [(1, None, "a"), (2, Some(Protocol::Ssh), "b"), (2, None, "c"), (3, None, "c")]
-        {
-            let ctx = origin("x.test", Origin { port: Some(port), protocol, ..Origin::default() });
+        for (port, protocol, target) in [
+            (1, None, "a"),
+            (2, Some(Protocol::Ssh), "b"),
+            (2, None, "c"),
+            (3, None, "c"),
+        ] {
+            let ctx = origin(
+                "x.test",
+                Origin {
+                    port: Some(port),
+                    protocol,
+                    ..Origin::default()
+                },
+            );
             assert_eq!(r.select(&ctx).as_deref(), Some(target));
         }
     }
@@ -697,8 +797,14 @@ fn cached_decisions_depend_on_the_origin() {
 fn sub_rules_continue_when_nothing_matches() {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-    write("alice.yaml", "payload:\n  - DOMAIN,a.test,one\n  - SUB-RULE,(DST-PORT,443),deep\n");
-    write("deep.list", "# comment\nDST-IP-CIDR,192.0.2.0/24,two\nDOMAIN,q.test,three,p5\n");
+    write(
+        "alice.yaml",
+        "payload:\n  - DOMAIN,a.test,one\n  - SUB-RULE,(DST-PORT,443),deep\n",
+    );
+    write(
+        "deep.list",
+        "# comment\nDST-IP-CIDR,192.0.2.0/24,two\nDOMAIN,q.test,three,p5\n",
+    );
     let rules = [
         "SUB-RULE,(AND,((IN-USER,alice),(NETWORK,TCP))),alice",
         "DOMAIN,a.test,four",
@@ -783,8 +889,15 @@ fn matches_autonomous_systems() {
         db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
         db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap())
             .unwrap();
-        let r = router(&["IP-ASN,64499/AS64500,match", "IP-ASN,1,other"], dir.path());
-        assert_eq!(r.select(&context("203.0.113.7")).as_deref(), Some("match"), "{ipinfo}");
+        let r = router(
+            &["IP-ASN,64499/AS64500,match", "IP-ASN,1,other"],
+            dir.path(),
+        );
+        assert_eq!(
+            r.select(&context("203.0.113.7")).as_deref(),
+            Some("match"),
+            "{ipinfo}"
+        );
         assert_eq!(r.select(&context("192.0.2.1")), None);
         let r = router(&["SRC-IP-ASN,64500,match"], dir.path());
         let mut ctx = context("192.0.2.1");
@@ -798,9 +911,16 @@ fn matches_autonomous_systems() {
 fn rules_without_their_data_are_left_out() {
     use calibox_route::{LoadTime::Off, RoutePerf};
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("set.list"), "IP-ASN,64500\nDOMAIN,in-set.test\n").unwrap();
-    fs::write(dir.path().join("sub.list"), "SRC-IP-ASN,64500,sub\nDOMAIN,in-sub.test,sub\n")
-        .unwrap();
+    fs::write(
+        dir.path().join("set.list"),
+        "IP-ASN,64500\nDOMAIN,in-set.test\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("sub.list"),
+        "SRC-IP-ASN,64500,sub\nDOMAIN,in-sub.test,sub\n",
+    )
+    .unwrap();
     let rules = [
         "IP-ASN,64500,asn",
         "NOT,((IP-ASN,64500)),not",
@@ -812,18 +932,35 @@ fn rules_without_their_data_are_left_out() {
     ]
     .map(str::to_owned);
     let compile = |rules: &[String], perf| Router::new_with_perf(rules, dir.path(), perf);
-    let no_asn = RoutePerf { load_asndata: Off, ..Default::default() };
+    let no_asn = RoutePerf {
+        load_asndata: Off,
+        ..Default::default()
+    };
     // There is no database, so nothing may read it.
     let r = compile(&rules, no_asn).unwrap();
     assert_eq!(r.ignored().len(), 6, "{:?}", r.ignored());
-    for (host, target) in [("in-set.test", "set"), ("in-sub.test", "sub"), ("1.2.3.4", "last")] {
+    for (host, target) in [
+        ("in-set.test", "set"),
+        ("in-sub.test", "sub"),
+        ("1.2.3.4", "last"),
+    ] {
         assert_eq!(r.select(&context(host)).as_deref(), Some(target));
     }
     assert!(compile(&["IP-ASN,x,y".to_owned()], no_asn).is_err());
 
-    let rules = ["DST-GEOIP,CN,a", "SRC-GEOIP,!CN,a", "GEOSITE,cn,a", "DST-GEOIP,!lan,b", "MATCH,c"]
-        .map(str::to_owned);
-    let no_geo = RoutePerf { load_geoip: Off, load_geosite: Off, ..Default::default() };
+    let rules = [
+        "DST-GEOIP,CN,a",
+        "SRC-GEOIP,!CN,a",
+        "GEOSITE,cn,a",
+        "DST-GEOIP,!lan,b",
+        "MATCH,c",
+    ]
+    .map(str::to_owned);
+    let no_geo = RoutePerf {
+        load_geoip: Off,
+        load_geosite: Off,
+        ..Default::default()
+    };
     let r = compile(&rules, no_geo).unwrap();
     let settings: Vec<_> = r.ignored().iter().map(|ignored| ignored.setting).collect();
     assert_eq!(settings, ["load-geoip", "load-geoip", "load-geosite"]);
@@ -836,7 +973,10 @@ fn asn_database_is_loaded_when_a_connection_needs_it() {
     use calibox_route::{LoadTime, OwnerLookup, RoutePerf, Step};
     let dir = tempdir().unwrap();
     let rules = ["DOMAIN,early.test,early", "IP-ASN,64500,asn", "MATCH,last"].map(str::to_owned);
-    let perf = RoutePerf { load_asndata: LoadTime::OnDemand, ..Default::default() };
+    let perf = RoutePerf {
+        load_asndata: LoadTime::OnDemand,
+        ..Default::default()
+    };
     let compile = |rules: &[String]| Router::new_with_perf(rules, dir.path(), perf);
     // The file is only needed for such a rule, and has to be the right kind.
     assert!(compile(&rules[2..]).is_ok());
@@ -849,7 +989,8 @@ fn asn_database_is_loaded_when_a_connection_needs_it() {
         .insert_value(HashMap::from([("autonomous_system_number", 64500u32)]))
         .unwrap();
     db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
-    db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap()).unwrap();
+    db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap())
+        .unwrap();
     let r = compile(&rules).unwrap();
     let loads = |host: &str| {
         let ctx = context(host);
@@ -875,9 +1016,16 @@ fn asn_database_is_loaded_when_a_connection_needs_it() {
 #[test]
 fn decisions_without_a_script_are_cached() {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("r.lua"), "return function(m) return m.host == 'lua.test' end").unwrap();
+    fs::write(
+        dir.path().join("r.lua"),
+        "return function(m) return m.host == 'lua.test' end",
+    )
+    .unwrap();
     let rules = ["DOMAIN,early.test,early", "LUA,r.lua,lua", "MATCH,last"].map(str::to_owned);
-    let perf = calibox_route::RoutePerf { route_cache_max: 16, ..Default::default() };
+    let perf = calibox_route::RoutePerf {
+        route_cache_max: 16,
+        ..Default::default()
+    };
     let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
     for (host, target, hits) in [
         ("early.test", "early", 0),

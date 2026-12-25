@@ -5,7 +5,12 @@ sidebar_position: 3
 
 # perf / 性能
 
-```yaml
+```yaml typical
+perf:
+  profile: client   # 服务器用 server，内存小的设备用 low-mem
+```
+
+```yaml full
 perf:
   profile: client                            # 决定以下各项的预设，见预设档位对比．默认：client
   # route:

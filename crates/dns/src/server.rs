@@ -4,6 +4,7 @@ use super::{
     quic::QuicSites,
     *,
 };
+use calibox_transport::Upstream;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{
@@ -70,9 +71,13 @@ impl Resolver {
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
     ) -> Result<Self> {
-        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default(), &|_, _| {
-            anyhow::bail!("rules are not available here")
-        })
+        Self::new_with_perf(
+            config,
+            system_hosts,
+            previous_pool,
+            DnsPerf::default(),
+            &|_, _| anyhow::bail!("rules are not available here"),
+        )
     }
 
     pub fn new_with_perf(
@@ -86,8 +91,7 @@ impl Resolver {
         config.validate_mode()?;
         let filter = filter::NameFilter::new(std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
-        let answer_filter =
-            upstream::AnswerFilter::new(std::mem::take(&mut config.dns_filter));
+        let answer_filter = upstream::AnswerFilter::new(std::mem::take(&mut config.dns_filter));
         compile_filters(&filter, &answer_filter, compile_rules)?;
         if let Some(iface) = config.interface_name.as_deref() {
             calibox_transport::net::validate_interface_name(iface)?;
@@ -115,9 +119,17 @@ impl Resolver {
         };
         let upstream = pool_for(&config.ns)?;
         // When these are empty, `resolve_specialized` uses `ns`.
-        for (list, name) in [(&config.proxy_ns, "proxy-ns"), (&config.update_ns, "update-ns")] {
-            let has_outbound = list.iter().any(|raw| upstream::outbound_server(raw).is_some());
-            ensure!(!has_outbound, "dns.{name}: ts:// is only possible in dns.ns");
+        for (list, name) in [
+            (&config.proxy_ns, "proxy-ns"),
+            (&config.update_ns, "update-ns"),
+        ] {
+            let has_outbound = list
+                .iter()
+                .any(|raw| upstream::outbound_server(raw).is_some());
+            ensure!(
+                !has_outbound,
+                "dns.{name}: ts:// is only possible in dns.ns"
+            );
         }
         let proxy_server_upstream =
             pool_for(&upstream::without_outbounds(&config.proxy_ns, &config.ns))?;
@@ -193,10 +205,7 @@ impl Resolver {
     }
 
     /// Compiles the filter rules again after the files they refer to changed.
-    pub fn reload_filters(
-        &self,
-        compile_rules: filter::CompileRules<'_>,
-    ) -> Result<()> {
+    pub fn reload_filters(&self, compile_rules: filter::CompileRules<'_>) -> Result<()> {
         compile_filters(&self.filter, &self.answer_filter, compile_rules)?;
         // These answers were checked with the old rules.
         if !self.answer_filter.rules.is_empty() {
@@ -254,7 +263,10 @@ impl Resolver {
 
     /// Forgets which addresses belong to which domain.
     pub fn flush_mapping(&self) -> bool {
-        self.mapping.as_ref().inspect(|mapping| mapping.clear()).is_some()
+        self.mapping
+            .as_ref()
+            .inspect(|mapping| mapping.clear())
+            .is_some()
     }
 
     pub fn flush_dns(&self) {
@@ -323,6 +335,22 @@ impl Resolver {
             }
         };
         self.addresses_through(host, port, node.as_ref()).await
+    }
+
+    /// What DIRECT connects with. It refuses fake IPs, which would come back through TUN.
+    pub fn direct_upstream(&self) -> Upstream {
+        let (resolver, pool) = (self.clone(), self.clone());
+        Upstream {
+            resolver: Some(Arc::new(move |host, port| {
+                let resolver = resolver.clone();
+                Box::pin(async move {
+                    let addresses = resolver.direct_addresses(&host, port).await;
+                    addresses.map_err(std::io::Error::other)
+                })
+            })),
+            usable: Some(Arc::new(move |ip| pool.usable(ip))),
+            ..Default::default()
+        }
     }
 
     async fn addresses_through(
@@ -507,7 +535,10 @@ impl Resolver {
             let request = Message::from_vec(data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
             let mut response = resolver.respond(&request).await?;
-            let name = request.queries().first().map(|query| query.name().to_ascii());
+            let name = request
+                .queries()
+                .first()
+                .map(|query| query.name().to_ascii());
             if name.is_some_and(|name| resolver.answer_filter.blocks(&name).is_none()) {
                 resolver.quic.complete(&request, &mut response).await;
             }
@@ -1109,6 +1140,16 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn direct_refuses_fake_ips() -> Result<()> {
+        let cfg = serde_json::from_value(json!({ "fake-ip": { "mode": "sequential" } }))?;
+        let upstream = Resolver::new(cfg, "")?.direct_upstream();
+        assert!(upstream.addresses("198.18.0.9", 80).await.is_err());
+        assert!(upstream.addresses("::ffff:198.18.0.9", 80).await.is_err());
+        assert_eq!(upstream.addresses("192.0.2.1", 80).await?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn hosts_sources_override_by_name_and_bypass_leases() -> Result<()> {
         let system = "192.0.2.1 name.test ALIAS.test # comment\n2001:db8::1 name.test";
@@ -1246,7 +1287,9 @@ mod tests {
         drop(held);
 
         // Valid header with a truncated question: header-only FORMERR.
-        let raw = resolver.exchange_udp(wire[..wire.len() - 3].to_vec()).await?;
+        let raw = resolver
+            .exchange_udp(wire[..wire.len() - 3].to_vec())
+            .await?;
         assert_eq!(raw.len(), 12);
         assert_eq!(&raw[..2], &[0x42, 0x42]);
         assert_eq!(raw[2] & 0x80, 0x80);
@@ -1276,7 +1319,10 @@ mod tests {
                 interface_name: Some(bad.into()),
                 ..Config::default()
             };
-            assert!(Resolver::new(cfg, "").is_err(), "expected error for {bad:?}");
+            assert!(
+                Resolver::new(cfg, "").is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 }

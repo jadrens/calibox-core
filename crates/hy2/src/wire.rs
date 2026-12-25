@@ -1,8 +1,8 @@
-use std::net::Ipv6Addr;
+use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
 use bytes::BufMut;
-use calibox_transport::Flow;
+use calibox_transport::Target;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const TCP_REQUEST: u16 = 0x401;
@@ -21,18 +21,15 @@ impl std::fmt::Display for RejectedError {
 
 impl std::error::Error for RejectedError {}
 
-pub fn target(flow: &Flow) -> Result<String> {
-    let host = &flow.host;
-    let port = flow.port;
-    let addr = if host.contains(':') {
-        host.parse::<Ipv6Addr>()
-            .context("invalid HY2 IPv6 address")?;
-        format!("[{host}]:{port}")
-    } else {
-        validate_host(host)?;
-        format!("{host}:{port}")
-    };
-    ensure!(port != 0 && addr.len() <= MAX_FIELD, "invalid HY2 target");
+pub fn target(target: &Target) -> Result<String> {
+    if let Some(name) = target.host.domain() {
+        validate_host(name)?;
+    }
+    let addr = target.to_string();
+    ensure!(
+        target.port != 0 && addr.len() <= MAX_FIELD,
+        "invalid HY2 target"
+    );
     Ok(addr)
 }
 
@@ -46,18 +43,15 @@ fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn split_target(addr: &str) -> Result<(String, u16)> {
+pub fn split_target(addr: &str) -> Result<Target> {
     let (host, port) = addr.rsplit_once(':').context("missing HY2 port")?;
     let port = port.parse::<u16>()?;
     ensure!(port != 0, "zero HY2 port");
-    let host = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        ip.parse::<Ipv6Addr>()?;
-        ip
-    } else {
-        validate_host(host)?;
-        host
-    };
-    Ok((host.to_owned(), port))
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return Ok(Target::new(IpAddr::V6(ip.parse()?), port));
+    }
+    validate_host(host)?;
+    Ok(Target::new(host, port))
 }
 
 // All HY2 fields we emit fit in the one- or two-byte QUIC varint forms.
@@ -103,7 +97,7 @@ async fn skip_padding(input: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     Ok(())
 }
 
-pub async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<(String, u16)> {
+pub async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
     ensure!(
         varint(input).await? == u64::from(TCP_REQUEST),
         "unexpected HY2 frame"
@@ -209,7 +203,7 @@ mod tests {
     #[tokio::test]
     async fn reads_nonminimal_varints_and_skips_padding() -> Result<()> {
         let mut input = &b"\x44\x01\x80\0\0\x08[::1]:80\x40\x03padbody"[..];
-        assert_eq!(read_request(&mut input).await?, ("::1".into(), 80));
+        assert_eq!(read_request(&mut input).await?, Target::new("::1", 80));
         assert_eq!(input, b"body");
         assert!(field(&mut &[0xff; 8][..]).await.is_err());
         assert!(split_target("::1:80").is_err());
@@ -223,7 +217,7 @@ mod tests {
         let mut input = &frame[..];
         assert_eq!(
             read_request(&mut input).await?,
-            ("example.invalid".into(), 443)
+            Target::new("example.invalid", 443)
         );
         assert!(input.is_empty());
 

@@ -273,7 +273,10 @@ impl Link {
     ) -> Self {
         let now = Instant::now();
         let shaper_ov = shaper.overhead();
-        let max_wire = mtu.clamp(DATA_OVERHEAD + shaper_ov + STREAM_HDR + 1, sizing::MAX_UDP_PAYLOAD);
+        let max_wire = mtu.clamp(
+            DATA_OVERHEAD + shaper_ov + STREAM_HDR + 1,
+            sizing::MAX_UDP_PAYLOAD,
+        );
         sizing_params.overhead = DATA_OVERHEAD + shaper_ov;
         sizing_params.max_wire = max_wire;
 
@@ -385,9 +388,10 @@ impl Link {
     pub fn set_sizing(&self, mut params: sizing::Params) {
         let shaper_ov = self.shaper.overhead();
         params.overhead = DATA_OVERHEAD + shaper_ov;
-        params.max_wire = params
-            .max_wire
-            .clamp(DATA_OVERHEAD + shaper_ov + STREAM_HDR + 1, sizing::MAX_UDP_PAYLOAD);
+        params.max_wire = params.max_wire.clamp(
+            DATA_OVERHEAD + shaper_ov + STREAM_HDR + 1,
+            sizing::MAX_UDP_PAYLOAD,
+        );
         let mss = params.effective_max_wire().saturating_sub(shaper_ov);
         *self.sizing.lock() = params;
         for ps in &self.paths {
@@ -582,7 +586,8 @@ impl Link {
         let mut plain = vec![0u8; target_plain];
         plain[0] = FRAME_PROBE;
         plain[1..5].copy_from_slice(&round.to_be_bytes());
-        plain[5..7].copy_from_slice(&(target_wire_size.min(u16::MAX as usize) as u16).to_be_bytes());
+        plain[5..7]
+            .copy_from_slice(&(target_wire_size.min(u16::MAX as usize) as u16).to_be_bytes());
         self.seal_plain(0, &plain, true, now)
     }
 
@@ -1075,12 +1080,7 @@ impl Link {
                         .as_micros()
                         .min(u32::MAX as u128) as u32;
                     Some((
-                        idx as u8,
-                        rx.top_ctr,
-                        rx.packets,
-                        rx.bytes,
-                        recv_at_us,
-                        hold_us,
+                        idx as u8, rx.top_ctr, rx.packets, rx.bytes, recv_at_us, hold_us,
                     ))
                 } else {
                     None
@@ -1129,7 +1129,9 @@ impl Link {
         let (ctr, sealed) = self.session.seal(path, plain)?;
         let idx = (path as usize).min(MAX_PATHS - 1);
         let wire = self.shaper.wrap(&sealed);
-        self.paths[idx].estimator.on_send(ctr, wire.len(), filler, now);
+        self.paths[idx]
+            .estimator
+            .on_send(ctr, wire.len(), filler, now);
         Ok(wire)
     }
 }
@@ -1405,7 +1407,9 @@ mod tests {
         let (client, server) = make_pair(true);
         let t0 = Instant::now();
 
-        let pkt = client.seal_stream(0x1234_5678, b"hello", false, t0).unwrap();
+        let pkt = client
+            .seal_stream(0x1234_5678, b"hello", false, t0)
+            .unwrap();
         let out = server
             .open_packet_outcome(&pkt, t0 + Duration::from_millis(10))
             .unwrap();
@@ -1447,7 +1451,10 @@ mod tests {
         assert_eq!(s_out.declared_sizes, Some((win, 1400)));
         assert!(s_out.report_due);
 
-        let s_rep = server.seal_report(t0).unwrap().expect("seen + ports report");
+        let s_rep = server
+            .seal_report(t0)
+            .unwrap()
+            .expect("seen + ports report");
         let c_out = client.open_packet_outcome(&s_rep, t0).unwrap();
         assert_eq!(c_out.declared_ports, Some(vec![15300, 15301, 15302]));
         assert!(client.decls.lock().pending_sizes.is_none());
@@ -1470,10 +1477,7 @@ mod tests {
 
         let req = client.seal_probe_req(7, &specs, t0).unwrap();
         match server.open_packet(&req, t0).unwrap() {
-            LinkEvent::ProbeReq {
-                round,
-                specs: got,
-            } => {
+            LinkEvent::ProbeReq { round, specs: got } => {
                 assert_eq!(round, 7);
                 assert_eq!(got, specs);
             }

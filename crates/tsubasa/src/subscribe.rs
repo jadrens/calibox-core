@@ -143,8 +143,8 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
         }
     }
 
-    cfg.obfs = explicit_obfs_bool
-        .unwrap_or(!cfg.obfs_prefix.is_empty() && cfg.obfs_prefix != "none");
+    cfg.obfs =
+        explicit_obfs_bool.unwrap_or(!cfg.obfs_prefix.is_empty() && cfg.obfs_prefix != "none");
 
     if !cfg.look.is_empty() {
         ensure!(
@@ -363,10 +363,9 @@ mod tests {
 
     #[test]
     fn parse_obfs_prefix_and_look_name_aliases() {
-        let parsed = parse_link(
-            "tsubasa://pw@1.2.3.4:15300?obfs=1&obfs-prefix=tls&ports=15300-15302#Main",
-        )
-        .unwrap();
+        let parsed =
+            parse_link("tsubasa://pw@1.2.3.4:15300?obfs=1&obfs-prefix=tls&ports=15300-15302#Main")
+                .unwrap();
         assert!(parsed.obfs);
         assert_eq!(parsed.obfs_prefix, "tls");
         assert_eq!(parsed.ports, vec![15300, 15301, 15302]);

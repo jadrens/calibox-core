@@ -73,11 +73,24 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         bad_cfg["config"] = json!({ key: "x" });
         assert!(!check(&bad_cfg), "config.{key}");
     }
-    let group = |key: &str| json!([{"name":"g","type":"select","proxies":["DIRECT"], key: "keep-conn"}]);
+    let group =
+        |key: &str| json!([{"name":"g","type":"select","proxies":["DIRECT"], key: "keep-conn"}]);
     for (key, current, old) in [
-        ("perf", json!({"profile":"client"}), json!({"profile":"balanced"})),
-        ("perf", json!({"profile":"low-mem"}), json!({"profile":"low-memory"})),
-        ("groups", group("switch-behavior"), group("switch-behaviour")),
+        (
+            "perf",
+            json!({"profile":"client"}),
+            json!({"profile":"balanced"}),
+        ),
+        (
+            "perf",
+            json!({"profile":"low-mem"}),
+            json!({"profile":"low-memory"}),
+        ),
+        (
+            "groups",
+            group("switch-behavior"),
+            group("switch-behaviour"),
+        ),
         (
             "config",
             json!({"on-unprivileged":{"adtp-ftcp":"fallback-udp"}}),
@@ -114,6 +127,10 @@ fn only_canonical_fields_and_protocols_are_accepted() {
             "inbounds":[inbound],
             "route":["MATCH,DIRECT"]
         });
-        assert!(!check(&cfg), "single-user inbound must be rejected: {}", cfg["inbounds"][0]["type"]);
+        assert!(
+            !check(&cfg),
+            "single-user inbound must be rejected: {}",
+            cfg["inbounds"][0]["type"]
+        );
     }
 }

@@ -2,7 +2,7 @@ use crate::{Outbound, Server, encryption_tests::gen_mlkem_pair};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use calibox_transport::{
-    Flow, Handler, Stream,
+    Flow, Handler, Origin, Stream, Target,
     udp::{Association, Datagram},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
@@ -27,7 +27,10 @@ impl Datagram for EchoDatagram {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        self.1.recv().await.ok_or_else(|| anyhow!("echo datagram closed"))
+        self.1
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("echo datagram closed"))
     }
 }
 
@@ -116,18 +119,18 @@ fn build_ech_config_list(kem_id: u16, kdf_id: u16, aead_id: u16) -> Vec<u8> {
 }
 
 fn test_flow(host: &str, port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test-in".into(),
-        source: "127.0.0.1:40000".parse().unwrap(),
-        host: host.into(),
-        port,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, port),
+        Origin::new("test-in", "127.0.0.1:40000".parse().unwrap()),
+    )
 }
 
 async fn roundtrip_tcp(outbound: &Outbound, msg: &[u8]) -> Result<()> {
-    let mut stream = timeout(Duration::from_secs(5), outbound.connect(test_flow("echo.example", 80))).await??;
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        outbound.connect(test_flow("echo.example", 80)),
+    )
+    .await??;
     stream.write_all(msg).await?;
     stream.flush().await?;
     let mut got = vec![0u8; msg.len()];
@@ -561,8 +564,9 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
     let (cert_b, key_b) = ca.sign_leaf(vec!["dup.example".into()])?;
     let uuid = uuid::Uuid::from_bytes([7u8; 16]).to_string();
     let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 32]);
-    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([5u8; 32])).to_bytes());
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([5u8; 32])).to_bytes(),
+    );
 
     // Outbound semantic rejections.
     let bad_proxies = [
@@ -819,7 +823,9 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
     let no_udp_ln = no_udp_srv.bind("127.0.0.1:0".parse()?).await?;
     let no_udp_addr = no_udp_ln.local_addr()?;
     let srv2 = tokio::spawn(async move {
-        no_udp_srv.serve(no_udp_ln, "vless-no-udp".into(), handler).await
+        no_udp_srv
+            .serve(no_udp_ln, "vless-no-udp".into(), handler)
+            .await
     });
     let mut conn2 = tokio::net::TcpStream::connect(no_udp_addr).await?;
     conn2.write_all(&req).await?;
@@ -836,7 +842,7 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
 
 #[tokio::test]
 async fn ws_server_ignores_standard_sec_websocket_protocol_early_data() -> Result<()> {
-    use crate::ws::{WsConfig, accept_ws};
+    use calibox_link::ws::{WsConfig, accept};
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
 
     for max_early_data in [None, Some(2048)] {
@@ -845,10 +851,10 @@ async fn ws_server_ignores_standard_sec_websocket_protocol_early_data() -> Resul
             max_early_data,
             ..Default::default()
         }
-        .validate(true)?;
+        .validate()?;
 
         let (c_io, s_io) = duplex(32 * 1024);
-        let server_task = tokio::spawn(async move { accept_ws(s_io, &opts).await });
+        let server_task = tokio::spawn(async move { accept(Box::new(s_io), &opts).await });
 
         let mut req = "ws://example.test/ws".into_client_request()?;
         req.headers_mut().insert(

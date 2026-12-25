@@ -8,7 +8,19 @@ tag: outbounds
 
 # Direct Lab outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: LAB
+    type: direct-lab
+    tls-record-clienthello-split:       # Split the ClientHello into several TLS records
+      enable: true
+
+route:
+  - DOMAIN-SUFFIX,blocked.example,LAB   # Domains that use this outbound
+  - MATCH,DIRECT
+```
+
+```yaml full
 outbounds:
   - name: LAB                                   # Unique name. Required
     type: direct-lab                            # Required
@@ -55,8 +67,7 @@ outbounds:
     #   # ebpf-object: ./syn_bait.o             # Default: the built-in one
 
     # tcp-congestion:                       # Default: the OS setting
-    #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
-    <!-- quote: yaml-tcp-congestion -->
+    #   <!-- quote: yaml-tcp-congestion -->
 
 route:
   - DOMAIN-SUFFIX,blocked.example,LAB           # Use it for these domains

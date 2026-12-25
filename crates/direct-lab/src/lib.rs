@@ -10,14 +10,12 @@ pub mod tls_split;
 mod tests;
 
 pub use config::{
-    ClientHelloSplitPosition, DirectLabCongestion, DirectLabOptions, HappyEyeballsOptions,
-    HttpCrlfPrefixOptions, HttpHostEvasionMode, HttpHostEvasionOptions, MAX_SYN_BAIT_LEN,
-    PreferQuicOptions,
-    QuicCryptoBogusFrameOptions, QuicCryptoSplitOptions, QuicTransformConfig, SplitPoint,
-    SynBaitOptions, SynBaitPayload, TcpOobOptions, TcpPipelineConfig, TcpSplitOptions,
-    TlsRecordClientHelloSplitOptions,
+    ClientHelloSplitPosition, DirectLabOptions, HttpCrlfPrefixOptions, HttpHostEvasionMode,
+    HttpHostEvasionOptions, MAX_SYN_BAIT_LEN, PreferQuicOptions, QuicCryptoBogusFrameOptions,
+    QuicCryptoSplitOptions, QuicTransformConfig, SplitPoint, SynBaitOptions, SynBaitPayload,
+    TcpOobOptions, TcpPipelineConfig, TcpSplitOptions, TlsRecordClientHelloSplitOptions,
 };
-pub use handler::{DirectLab, DirectLabDialer};
+pub use handler::DirectLab;
 pub use http_evasion::{
     MAX_HTTP_HEADER_LEN, apply_http_crlf_prefix, apply_http_host_evasion, find_http_host_range,
     is_http_request, is_http_request_prefix, transform_http_request,

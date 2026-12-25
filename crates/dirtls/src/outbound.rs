@@ -1,5 +1,5 @@
 use crate::{
-    HANDSHAKE,
+    HANDSHAKE, adtp_udp,
     config::Id,
     encryption,
     flight_recorder::FlowRecorder,
@@ -11,10 +11,9 @@ use crate::{
         observe_splice_verdict, prefix, split_client_hello,
     },
     splice::Identity,
-    tls,
     transport::Connection,
     vision::Seed,
-    vless, ws, xhttp, xudp,
+    vless, xudp,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::{
@@ -24,12 +23,10 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-use calibox_reality::{
-    RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint,
-};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_link::{Client as Link, Opened};
+use calibox_reality::{RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint};
+use calibox_transport::{ConnectOptions, Flow, Handler, Stream, Target, Upstream};
 use std::{
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -45,34 +42,30 @@ use x25519_dalek::PublicKey;
 
 const PROBE: Duration = Duration::from_secs(10);
 const DIAL: Duration = Duration::from_secs(15);
-const ADTP_DNS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Outbound {
-    pub(crate) resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    pub(crate) dialer: Option<calibox_transport::Dialer>,
-    pub(crate) bind: calibox_transport::net::BindOptions,
+    pub(crate) upstream: Upstream,
     pub(crate) server: String,
     pub(crate) port: u16,
     pub(crate) id: Id,
     pub(crate) udp: bool,
-    pub(crate) tfo: bool,
+    pub(crate) options: ConnectOptions,
     pub(crate) udp443: bool,
     pub(crate) encryption: Option<Arc<encryption::ClientInstance>>,
     pub(crate) tunnels: Arc<xudp::Pool>,
+    pub(crate) adtp_udp: Arc<adtp_udp::ClientPool>,
     pub(crate) mode: OutboundMode,
 }
 
 #[derive(Clone)]
 pub(crate) enum OutboundMode {
     Reality(Box<RealityOutbound>),
-    Standard(Box<StandardOutbound>),
+    Standard(Box<Link>),
 }
 
 #[derive(Clone)]
 pub(crate) struct RealityOutbound {
-    pub(crate) tcp_cc: Option<calibox_transport::net::TcpCongestion>,
-    pub(crate) cc_scope: u64,
     pub(crate) public: PublicKey,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) reality: RealityClientConfig,
@@ -82,112 +75,12 @@ pub(crate) struct RealityOutbound {
     pub(crate) guards: Arc<Guards>,
 }
 
-pub(crate) struct CachedVlessAdtpPool {
-    addr: SocketAddr,
-    resolved_at: Instant,
-    pool: Arc<calibox_adtp::ClientPool>,
-}
-
-#[derive(Clone)]
-pub(crate) enum VlessAdtpOutbound {
-    Static {
-        pool: Arc<calibox_adtp::ClientPool>,
-        cfg: calibox_adtp::ClientConfig,
-    },
-    Dynamic {
-        base_cfg: calibox_adtp::ClientConfig,
-        cached: Arc<tokio::sync::Mutex<Option<CachedVlessAdtpPool>>>,
-    },
-}
-
-pub(crate) fn prepare_vless_adtp_client_config(
-    mut cfg: calibox_adtp::ClientConfig,
-    server_addr: SocketAddr,
-    bind: &calibox_transport::net::BindOptions,
-) -> Result<calibox_adtp::ClientConfig> {
-    cfg.server_addr = server_addr;
-    cfg.bind = bind.clone();
-    if !bind.is_empty() {
-        let is_v4 = cfg.server_addr.is_ipv4();
-        let local_addr = bind.local_udp_addr(is_v4)?;
-        if cfg.bind_addr.is_none() {
-            cfg.bind_addr = Some(local_addr);
-        }
-        if bind.interface.is_some() {
-            ensure!(
-                cfg.carrier.supports_interface_name(),
-                "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
-            );
-        }
-    }
-    Ok(cfg)
-}
-
-fn build_vless_adtp_pool_for_prepared(
-    cfg: calibox_adtp::ClientConfig,
-    bind: &calibox_transport::net::BindOptions,
-) -> Result<Arc<calibox_adtp::ClientPool>> {
-    if !bind.is_empty() && cfg.carrier == calibox_adtp::CarrierKind::Udp {
-        let raw = calibox_transport::net::udp_socket_with_bind(cfg.server_addr.is_ipv4(), bind)?;
-        calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-        let socket = tokio::net::UdpSocket::from_std(raw)?;
-        let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-        return Ok(Arc::new(calibox_adtp::ClientPool::with_carrier(
-            cfg, carrier,
-        )?));
-    }
-    Ok(Arc::new(calibox_adtp::ClientPool::new(cfg)?))
-}
-
-fn build_vless_adtp_pool_for_addr(
-    cfg: calibox_adtp::ClientConfig,
-    server_addr: SocketAddr,
-    bind: &calibox_transport::net::BindOptions,
-) -> Result<Arc<calibox_adtp::ClientPool>> {
-    let prepared = prepare_vless_adtp_client_config(cfg, server_addr, bind)?;
-    build_vless_adtp_pool_for_prepared(prepared, bind)
-}
-
-#[derive(Clone)]
-pub(crate) struct StandardOutbound {
-    pub(crate) tls: Option<tls::TlsConnectorWrap>,
-    pub(crate) ws: Option<ws::WsOptions>,
-    pub(crate) adtp: Option<VlessAdtpOutbound>,
-    pub(crate) xhttp: Option<Arc<xhttp::Client>>,
-}
-
-/// Raw connection opener for XHTTP; `download-settings` may name another server.
-struct XhttpDial {
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    dialer: Option<calibox_transport::Dialer>,
-    bind: calibox_transport::net::BindOptions,
-    tfo: bool,
-}
-
-impl xhttp::Dial for XhttpDial {
-    fn dial(&self, server: String, port: u16) -> xhttp::BoxFuture<Result<Stream>> {
-        let (resolver, dialer, bind, tfo) = (
-            self.resolver.clone(),
-            self.dialer.clone(),
-            self.bind.clone(),
-            self.tfo,
-        );
-        Box::pin(async move {
-            if let Some(dialer) = dialer {
-                return dialer.tcp(&server, port).await;
-            }
-            let addresses =
-                calibox_transport::net::resolve_host(&server, port, resolver.as_deref()).await?;
-            let socket = calibox_transport::net::connect_addresses_with_bind(
-                addresses.as_slice(),
-                tfo,
-                None,
-                &bind,
-            )
-            .await?;
-            Ok(Box::new(socket) as Stream)
-        })
-    }
+/// A connection to a standard VLESS server, before the stream that the application uses.
+struct RawStandard {
+    stream: Stream,
+    pending_write: Vec<u8>,
+    is_0rtt: bool,
+    early: Option<calibox_adtp::EarlyGate>,
 }
 
 impl Outbound {
@@ -335,142 +228,17 @@ impl Outbound {
         Ok(())
     }
 
-    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Self {
-        self.dialer = dialer;
-        self
-    }
-
-    pub fn with_resolver(
-        mut self,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    ) -> Self {
-        self.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Result<Self> {
-        if let OutboundMode::Standard(std) = &mut self.mode
-            && let Some(adtp) = &mut std.adtp
-        {
-            match adtp {
-                VlessAdtpOutbound::Static { pool, cfg } => {
-                    if !bind.is_empty() || !self.bind.is_empty() {
-                        let target = cfg.server_addr;
-                        let prepared =
-                            prepare_vless_adtp_client_config(cfg.clone(), target, &bind)?;
-                        *pool = build_vless_adtp_pool_for_prepared(prepared.clone(), &bind)?;
-                        *cfg = prepared;
-                    } else {
-                        cfg.bind = bind.clone();
-                    }
-                }
-                VlessAdtpOutbound::Dynamic { base_cfg, cached } => {
-                    if bind.interface.is_some() {
-                        ensure!(
-                            base_cfg.carrier.supports_interface_name(),
-                            "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
-                        );
-                    }
-                    base_cfg.bind = bind.clone();
-                    if !bind.is_empty() || !self.bind.is_empty() {
-                        *cached = Arc::new(tokio::sync::Mutex::new(None));
-                    }
-                }
-            }
+    pub fn with_upstream(mut self, upstream: Upstream) -> Result<Self> {
+        if let OutboundMode::Standard(link) = &mut self.mode {
+            **link = link.clone().with_upstream(upstream.clone())?;
         }
-        self.bind = bind;
+        self.upstream = upstream;
         Ok(self)
     }
 
-    async fn resolve_vless_adtp_pool(
-        &self,
-        base_cfg: &calibox_adtp::ClientConfig,
-        cached: &tokio::sync::Mutex<Option<CachedVlessAdtpPool>>,
-        force_refresh: bool,
-    ) -> Result<Arc<calibox_adtp::ClientPool>> {
-        if !force_refresh {
-            let guard = cached.lock().await;
-            if let Some(entry) = guard.as_ref()
-                && entry.resolved_at.elapsed() < ADTP_DNS_TTL
-            {
-                return Ok(entry.pool.clone());
-            }
-        }
-        let addresses =
-            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
-                .await?;
-        let filtered = if self.bind.is_empty() {
-            addresses
-        } else {
-            self.bind.filter_addresses(&addresses)?
-        };
-        let target = *filtered.first().ok_or_else(|| {
-            anyhow::anyhow!(
-                "failed to resolve VLESS ADTP host {}:{}",
-                self.server,
-                self.port
-            )
-        })?;
-        let mut guard = cached.lock().await;
-        if let Some(entry) = guard.as_mut()
-            && entry.addr == target
-        {
-            entry.resolved_at = Instant::now();
-            return Ok(entry.pool.clone());
-        }
-        let pool = build_vless_adtp_pool_for_addr(base_cfg.clone(), target, &self.bind)?;
-        *guard = Some(CachedVlessAdtpPool {
-            addr: target,
-            resolved_at: Instant::now(),
-            pool: pool.clone(),
-        });
-        Ok(pool)
-    }
-
-    async fn open_vless_adtp_stream(
-        &self,
-        adtp: &VlessAdtpOutbound,
-    ) -> Result<calibox_adtp::AdtpStream> {
-        match adtp {
-            VlessAdtpOutbound::Static { pool, .. } => Ok(pool.open_stream().await?),
-            VlessAdtpOutbound::Dynamic { base_cfg, cached } => {
-                let pool = self
-                    .resolve_vless_adtp_pool(base_cfg, cached, false)
-                    .await?;
-                match pool.open_stream().await {
-                    Ok(s) => Ok(s),
-                    Err(first_err) => {
-                        let refreshed = self
-                            .resolve_vless_adtp_pool(base_cfg, cached, true)
-                            .await?;
-                        if Arc::ptr_eq(&pool, &refreshed) {
-                            Err(first_err.into())
-                        } else {
-                            Ok(refreshed.open_stream().await?)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) async fn dial_tcp(&self) -> Result<TcpStream> {
-        let addresses =
-            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
-                .await?;
-        let socket = calibox_transport::net::connect_addresses_with_bind(
-            addresses.as_slice(),
-            self.tfo,
-            None,
-            &self.bind,
-        )
-        .await?;
-        if let OutboundMode::Reality(r) = &self.mode
-            && let Some(cc) = &r.tcp_cc
-        {
-            calibox_transport::net::apply_tcp_congestion(&socket, cc, r.cc_scope);
-        }
-        Ok(socket)
+        let (host, port) = (&self.server, self.port);
+        Ok(self.upstream.connect_tcp(host, port, &self.options).await?)
     }
 
     /// Two-phase Linux zero-copy relay after a spliced TLS 1.3 ServerHello:
@@ -663,10 +431,10 @@ impl Outbound {
         // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.port)
+            || guard::PLAINTEXT.contains(&flow.target.port)
             || r.guards
                 .skip
-                .lookup(&flow.host, flow.port, Instant::now())
+                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
                 == Some(true)
         {
             Duration::ZERO
@@ -678,7 +446,8 @@ impl Outbound {
         {
             result?;
         }
-        let (host, port) = (flow.host.as_str(), flow.port);
+        let host = &*flow.target.host.text();
+        let port = flow.target.port;
         let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
         let now = Instant::now();
@@ -710,7 +479,9 @@ impl Outbound {
             upstream.write_all(&sealed.record).await?;
             let (response, kind) = read_probe_server_hello(&mut upstream, PROBE).await;
             let probe_ms = probe_started.elapsed().as_millis() as u64;
-            rec.event("probe", || format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len()));
+            rec.event("probe", || {
+                format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len())
+            });
             if probe_ms >= 3000 {
                 rec.flag("slow_probe");
             }
@@ -767,7 +538,7 @@ impl Outbound {
                         let upstream = timeout(DIAL, self.dial()).await??;
                         let stream = timeout(
                             HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow)),
+                            self.fallback_reality(r, upstream, Some(&flow.target)),
                         )
                         .await??;
                         if let Some(m) = meter
@@ -827,7 +598,7 @@ impl Outbound {
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = match timeout(
             HANDSHAKE,
-            self.fallback_reality(r, Box::new(upstream), Some(&flow)),
+            self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
         )
         .await
         {
@@ -847,9 +618,7 @@ impl Outbound {
         {
             m.upload(original.len());
         }
-        if direct
-            && let Ok(raw_up) = stream.duplicate_socket()
-        {
+        if direct && let Ok(raw_up) = stream.duplicate_socket() {
             let res = vless::relay_direct_with(
                 stream,
                 raw_up,
@@ -895,7 +664,7 @@ impl Outbound {
                     let upstream = timeout(DIAL, self.dial_tcp()).await??;
                     let stream = timeout(
                         HANDSHAKE,
-                        self.fallback_reality(r, Box::new(upstream), Some(&flow)),
+                        self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
                     )
                     .await??;
                     let res = vless::relay(
@@ -936,44 +705,17 @@ impl Outbound {
     }
 
     pub(crate) async fn dial(&self) -> Result<Stream> {
-        if let Some(dialer) = &self.dialer {
-            return dialer.tcp(&self.server, self.port).await;
-        }
-        Ok(Box::new(self.dial_tcp().await?))
+        let (host, port) = (&self.server, self.port);
+        self.upstream.tcp(host, port, &self.options).await
     }
 
     async fn open_standard_raw(
         &self,
-        std: &StandardOutbound,
-        tcp: Option<&Flow>,
+        link: &Link,
+        tcp: Option<&Target>,
         defer_vless_header: bool,
-    ) -> Result<(Stream, Vec<u8>, bool)> {
-        let mut stream: Stream = if let Some(xhttp) = &std.xhttp {
-            xhttp
-                .open(Arc::new(XhttpDial {
-                    resolver: self.resolver.clone(),
-                    dialer: self.dialer.clone(),
-                    bind: self.bind.clone(),
-                    tfo: self.tfo,
-                }))
-                .await?
-        } else if let Some(adtp) = &std.adtp {
-            ensure!(
-                self.dialer.is_none(),
-                "ADTP outbound does not support dialer-proxy"
-            );
-            Box::new(self.open_vless_adtp_stream(adtp).await?)
-        } else {
-            self.dial().await?
-        };
-        if let Some(tls) = &std.tls {
-            stream = Box::new(tls.connect(stream).await?);
-        }
-        if let Some(ws_opts) = &std.ws {
-            let ws_host = std.tls.as_ref().map(|t| t.server_name());
-            let host = ws_host.as_deref().unwrap_or(&self.server);
-            stream = ws::connect_ws(stream, host, self.port, std.tls.is_some(), ws_opts).await?;
-        }
+    ) -> Result<RawStandard> {
+        let Opened { mut stream, early } = link.open().await?;
         let mut is_0rtt = false;
         if let Some(enc) = &self.encryption {
             let enc_stream = enc.handshake(stream).await?;
@@ -982,20 +724,30 @@ impl Outbound {
         }
         if defer_vless_header {
             let header = vless::encode_request_standard(self.id, tcp)?;
-            return Ok((stream, header, is_0rtt));
+            return Ok(RawStandard {
+                stream,
+                pending_write: header,
+                is_0rtt,
+                early,
+            });
         }
         let mut vstream = vless::VlessStream::raw(stream);
         vless::request_standard(&mut vstream, self.id, tcp).await?;
-        Ok((vstream.into_raw()?, Vec::new(), is_0rtt))
+        Ok(RawStandard {
+            stream: vstream.into_raw()?,
+            pending_write: Vec::new(),
+            is_0rtt,
+            early,
+        })
     }
 
     async fn open_standard_stream(
         &self,
-        std: &StandardOutbound,
-        tcp: Option<&Flow>,
+        link: &Link,
+        tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
-        let (stream, _, _) = self.open_standard_raw(std, tcp, false).await?;
-        Ok(vless::VlessStream::raw(stream))
+        let raw = self.open_standard_raw(link, tcp, false).await?;
+        Ok(vless::VlessStream::raw(raw.stream))
     }
 
     pub(crate) async fn open_mux(&self) -> Result<(vless::VlessStream, Option<Seed>)> {
@@ -1004,8 +756,8 @@ impl Outbound {
                 let stream = self.fallback_reality(r, self.dial().await?, None).await?;
                 Ok((stream, Some(r.seed.clone())))
             }
-            OutboundMode::Standard(std) => {
-                let stream = self.open_standard_stream(std, None).await?;
+            OutboundMode::Standard(link) => {
+                let stream = self.open_standard_stream(link, None).await?;
                 Ok((stream, None))
             }
         }
@@ -1015,7 +767,7 @@ impl Outbound {
         &self,
         r: &RealityOutbound,
         socket: Stream,
-        tcp: Option<&Flow>,
+        tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
         let conn = Connection::Client(RealityClientConnection::with_fingerprint(
             r.reality.clone(),
@@ -1043,10 +795,10 @@ impl Outbound {
         // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.port)
+            || guard::PLAINTEXT.contains(&flow.target.port)
             || r.guards
                 .skip
-                .lookup(&flow.host, flow.port, Instant::now())
+                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
                 == Some(true)
         {
             Duration::ZERO
@@ -1058,7 +810,8 @@ impl Outbound {
         {
             result?;
         }
-        let (host, port) = (flow.host.as_str(), flow.port);
+        let host = &*flow.target.host.text();
+        let port = flow.target.port;
         let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
         let now = Instant::now();
@@ -1142,7 +895,7 @@ impl Outbound {
                         let upstream = timeout(DIAL, self.dial()).await??;
                         let stream = timeout(
                             HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow)),
+                            self.fallback_reality(r, upstream, Some(&flow.target)),
                         )
                         .await??;
                         let res = vless::relay(
@@ -1166,7 +919,9 @@ impl Outbound {
                 tracing::debug!("dirtls splice negotiated");
                 rec.set_path("splice");
                 app.write_all(&response).await?;
-                return self.spliced(r, app, upstream, host, port, trailing, &mut rec).await;
+                return self
+                    .spliced(r, app, upstream, host, port, trailing, &mut rec)
+                    .await;
             }
             match kind {
                 guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
@@ -1186,7 +941,12 @@ impl Outbound {
         }
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-        let stream = match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow))).await {
+        let stream = match timeout(
+            HANDSHAKE,
+            self.fallback_reality(r, upstream, Some(&flow.target)),
+        )
+        .await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
                 rec.set_error(&err);
@@ -1222,19 +982,14 @@ impl Outbound {
                     let mut replay = original;
                     replay.extend_from_slice(&tracked.sent);
                     let upstream = timeout(DIAL, self.dial()).await??;
-                    let stream =
-                        timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
-                            .await??;
-                    let res = vless::relay(
-                        stream,
-                        app,
-                        self.id,
-                        r.seed.clone(),
-                        true,
-                        direct,
-                        &replay,
+                    let stream = timeout(
+                        HANDSHAKE,
+                        self.fallback_reality(r, upstream, Some(&flow.target)),
                     )
-                    .await;
+                    .await??;
+                    let res =
+                        vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
+                            .await;
                     if let Err(ref err) = res {
                         rec.set_error(err);
                     }
@@ -1278,35 +1033,36 @@ impl Handler for Outbound {
                 });
                 Ok(Box::new(app))
             }
-            OutboundMode::Standard(std) => {
-                let defer = std.ws.as_ref().is_some_and(|w| w.max_early_data > 0);
-                let (stream, pending_write, is_0rtt) = timeout(
+            OutboundMode::Standard(link) => {
+                let defer = link.has_early_data();
+                let raw = timeout(
                     HANDSHAKE,
-                    self.open_standard_raw(std, Some(&flow), defer),
+                    self.open_standard_raw(link, Some(&flow.target), defer),
                 )
                 .await??;
-                let retry: Option<vless::StandardRetryFn> = if is_0rtt {
+                let retry: Option<vless::StandardRetryFn> = if raw.is_0rtt {
                     let node = self.clone();
-                    let std_cloned = std.clone();
+                    let link = link.clone();
                     let flow_cloned = flow.clone();
                     Some(Box::new(move || {
                         Box::pin(async move {
-                            let (stream, _, _) = timeout(
+                            let raw = timeout(
                                 HANDSHAKE,
-                                node.open_standard_raw(&std_cloned, Some(&flow_cloned), false),
+                                node.open_standard_raw(&link, Some(&flow_cloned.target), false),
                             )
                             .await??;
-                            Ok(stream)
+                            Ok(raw.stream)
                         })
                     }))
                 } else {
                     None
                 };
-                Ok(Box::new(vless::StandardClientStream::with_options(
-                    stream,
-                    pending_write,
-                    retry,
-                )))
+                let stream =
+                    vless::StandardClientStream::with_options(raw.stream, raw.pending_write, retry);
+                Ok(match raw.early {
+                    Some(gate) => Box::new(gate.watch(stream)),
+                    None => Box::new(stream),
+                })
             }
         }
     }
@@ -1359,7 +1115,7 @@ impl Handler for Outbound {
         let OutboundMode::Reality(r) = &self.mode else {
             return Ok(Some(client));
         };
-        if self.dialer.is_some() {
+        if self.upstream.dialer.is_some() {
             return Ok(Some(client));
         }
         calibox_transport::net::apply_tcp_stream_options(&client);
@@ -1388,13 +1144,24 @@ impl Handler for Outbound {
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(
-            self.udp && (self.udp443 || flow.port != 443),
+            self.udp && (self.udp443 || flow.target.port != 443),
             "VLESS UDP disabled"
         );
+        if self.encryption.is_none()
+            && let OutboundMode::Standard(link) = &self.mode
+            && let Some(adtp) = link.adtp()
+        {
+            let conn = adtp.connection().await?;
+            return Ok(Some(self.adtp_udp.associate(conn, self.id, flow)?));
+        }
         Ok(Some(self.tunnels.associate(self, flow).await?))
     }
 
     fn on_network_changed(&self) {
         self.tunnels.evict_all();
+        self.adtp_udp.evict_all();
+        if let OutboundMode::Standard(link) = &self.mode {
+            link.on_network_changed();
+        }
     }
 }

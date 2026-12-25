@@ -15,6 +15,12 @@ on:
       seeds:
         description: Lab seeds per scenario
         default: '30'
+      mode:
+        description: 'Suite to run: pathbench, full, or all'
+        default: 'full'
+      cells:
+        description: Path benchmark runs per path and revision
+        default: '10'
 
 permissions:
   contents: read
@@ -36,6 +42,7 @@ defaults:
 jobs:
   # Wall-clock benchmarks: both revisions alternate on one runner.
   loopback:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'pathbench'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -66,7 +73,7 @@ jobs:
             timeout 300 ./bin/adtp_bench_base > "out/base_$i.txt" 2>&1
             timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1
           done
-          { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 docs/adtp_lab_results/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 tools/adtp_lab/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -112,10 +119,140 @@ jobs:
           merge-multiple: true
       - run: |
           for b in base legacy; do
-            python3 docs/adtp_lab_results/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
+            python3 tools/adtp_lab/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
             { echo "## Lab: $b -> new"; cat "lab/new.vs-$b.md"; } >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: comparison
           path: lab/new.vs-*.md
+
+  # Parallel release builds for `new` and `base` (keeps pathbench fast and strictly remote).
+  pathbench-build:
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'pathbench' || inputs.mode == 'all')
+    name: pathbench-build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: new
+            ref: ''
+          - name: base
+            ref: ${{ inputs.base || 'origin/main' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-release-${{ matrix.name }}
+          save-if: false
+      - name: Build binaries
+        run: |
+          mkdir -p "bin-${{ matrix.name }}"
+          cargo build --release --locked --bin calibox-core
+          cargo build --release --locked -p calibox-adtp --example adtp_path_probe --example fec_codec_bench
+          cp target/release/calibox-core "bin-${{ matrix.name }}/core"
+          cp target/release/examples/adtp_path_probe "bin-${{ matrix.name }}/probe"
+          cp target/release/examples/fec_codec_bench "bin-${{ matrix.name }}/fec_codec_bench"
+          git rev-parse HEAD > "bin-${{ matrix.name }}/sha.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pathbench-bin-${{ matrix.name }}
+          path: bin-${{ matrix.name }}
+
+  # Real calibox-core + adtp_path_probe over emulated lossy links (tools/adtp_pathbench).
+  # Every path has a runner of its own, where both revisions alternate.
+  pathbench:
+    needs: pathbench-build
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'pathbench' || inputs.mode == 'all')
+    name: pathbench (${{ matrix.suite }} ${{ matrix.path }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [download]
+        path: [loss0, loss5, loss10, loss20, loss30, burst5, burst10, shallow, policer, jitter5]
+        include:
+          - { suite: fetch, path: loss5 }
+          - { suite: fetch, path: loss20 }
+          - { suite: udp200, path: loss0 }
+          - { suite: udp200, path: loss5 }
+          - { suite: udp200, path: loss20 }
+          - { suite: udp200, path: burst5 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pathbench-bin-*
+          path: bin
+      - name: Prepare namespaces, TUN, and pathbench Go tool
+        run: |
+          mkdir -p out
+          chmod +x bin/pathbench-bin-new/* bin/pathbench-bin-base/*
+          go build -C tools/adtp_pathbench -o /tmp/pathbench .
+          sudo modprobe tun
+          sudo chmod 0666 /dev/net/tun
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - name: Run
+        env:
+          CELLS: ${{ inputs.cells }}
+        run: |
+          case ${{ matrix.suite }} in
+            download) args="--stacks adtp-fec --secs 15" ;;
+            fetch) args="--stacks adtp-fec" ;;
+            udp200) args="--stacks adtp-fec,dgram-analytic --secs 18" ;;
+          esac
+          python3 tools/adtp_pathbench/run.py --suite ${{ matrix.suite }} --paths ${{ matrix.path }} $args \
+            --pathbench /tmp/pathbench --seeds "$CELLS" --jobs 4 \
+            --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
+            --probe new=bin/pathbench-bin-new/probe --probe base=bin/pathbench-bin-base/probe \
+            --out out/${{ matrix.suite }}-${{ matrix.path }}.jsonl.gz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pathbench-${{ matrix.suite }}-${{ matrix.path }}
+          path: out
+
+  pathbench-report:
+    needs: pathbench
+    if: ${{ !cancelled() && needs.pathbench.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pathbench-*
+          path: in
+          merge-multiple: false
+      - name: Codec bench and emulator validation
+        run: |
+          mkdir -p out
+          chmod +x in/pathbench-bin-new/fec_codec_bench
+          { echo "## FEC codec bench"; in/pathbench-bin-new/fec_codec_bench; echo; } | tee out/fec_codec_bench.md >> "$GITHUB_STEP_SUMMARY"
+          go build -C tools/adtp_pathbench -o /tmp/pathbench .
+          sudo modprobe tun tcp_bbr
+          sudo chmod 0666 /dev/net/tun
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          { echo "## Emulator validation"; python3 tools/adtp_pathbench/validate.py /tmp/pathbench || echo "validation failed"; echo; } | tee out/validate.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Report
+        run: |
+          echo "base $(cat in/pathbench-bin-base/sha.txt)  new $(cat in/pathbench-bin-new/sha.txt)" > out/revisions.txt
+          cat in/pathbench-*/*.jsonl.gz > out/pathbench.jsonl.gz
+          { echo "## pathbench (base -> new)"; cat out/revisions.txt; echo; python3 tools/adtp_pathbench/report.py out/pathbench.jsonl.gz; } | tee out/report.md | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pathbench
+          path: out

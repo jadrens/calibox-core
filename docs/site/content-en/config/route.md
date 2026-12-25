@@ -5,7 +5,17 @@ sidebar_position: 9
 
 # route
 
-```yaml
+```yaml typical
+route:
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'     # Local network without a proxy
+  - 'DOMAIN-KEYWORD,tracker,REJECT'       # Block
+  - 'DOMAIN-SUFFIX,example.org,default'   # Use the group default
+  - 'GEOSITE,cn,DIRECT'                   # Domains in China without a proxy. Needs geosite.dat
+  - 'DST-GEOIP,CN,DIRECT'                 # IPs in China without a proxy. Needs geoip.dat
+  - 'MATCH,default'                       # Everything else. Keep it last
+```
+
+```yaml full
 route:
   - 'SLOT,default'                                           # Rules added at runtime are inserted here
   - 'NETWORK,UDP,default'                                    # TCP | UDP

@@ -1,6 +1,6 @@
 use super::Dispatcher;
 use anyhow::{Result, ensure};
-use calibox_transport::Flow;
+use calibox_transport::{Flow, Origin, Target};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -31,7 +31,10 @@ impl Dispatcher {
             }
         });
         targets.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
-        ensure!(!targets.is_empty(), "DIRECT ICMP found no usable address for {host}");
+        ensure!(
+            !targets.is_empty(),
+            "DIRECT ICMP found no usable address for {host}"
+        );
         let mut last_err = None;
         for ip in targets {
             match calibox_transport::icmp::send_icmp_echo(
@@ -55,24 +58,23 @@ impl Dispatcher {
         &self,
         req: calibox_transport::icmp::IcmpEchoRequest,
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
-        let flow = Flow {
-            user: None,
-            inbound: req.inbound.clone(),
-            source: std::net::SocketAddr::new(req.source, 0),
-            host: req.target.to_string(),
-            port: 0,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new(req.target, 0),
+            Origin::new(
+                req.inbound.clone(),
+                std::net::SocketAddr::new(req.source, 0),
+            ),
+        );
         let pre = self.prepare_icmp(&flow).await?;
         ensure!(
             !pre.unmapped_fake_ip,
             "unmapped fake IP: {}",
             pre.restored_host
         );
-        let bind = calibox_transport::net::BindOptions::default()
-            .with_interface(req.interface.as_deref());
+        let bind =
+            calibox_transport::net::BindOptions::default().with_interface(req.interface.as_deref());
         self.ping_direct_host(
-            &pre.restored_host,
+            &pre.restored_host.text(),
             req.target.is_ipv6(),
             req.id,
             req.seq,

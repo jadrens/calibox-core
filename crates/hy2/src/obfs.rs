@@ -395,7 +395,11 @@ impl AsyncUdpSocket for Socket {
                 meta.stride = 1;
                 continue;
             }
-            let stride = if meta.stride == 0 { orig_len } else { meta.stride };
+            let stride = if meta.stride == 0 {
+                orig_len
+            } else {
+                meta.stride
+            };
             if stride <= SALT_LEN {
                 meta.len = 0;
                 meta.stride = 1;
@@ -797,7 +801,8 @@ mod tests {
 
     #[test]
     fn xor_simd_matches_xor_scalar_across_lengths_0_to_257() {
-        let key: [u8; KEY_LEN] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let key: [u8; KEY_LEN] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
         for len in 0..=257 {
             let orig: Vec<u8> = (0..len)
                 .map(|i| ((i as u32).wrapping_mul(131).wrapping_add(len as u32) & 0xff) as u8)

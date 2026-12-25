@@ -209,6 +209,12 @@ impl SwitchRegistry {
                 });
 
                 if let Some((idx, target_group)) = group_pos {
+                    if groups.is_load_balance(target_group) {
+                        let chosen_member = &st.chains[idx - 1];
+                        if groups.is_member_alive(target_group, chosen_member) {
+                            continue;
+                        }
+                    }
                     let Ok(mut new_chains) = groups.chains(target_group) else {
                         continue;
                     };
@@ -492,7 +498,10 @@ impl SwitchUdp {
         }
         self.last_seq = cmd.seq;
         let Some(new_leaf) = cmd.new_chains.first().cloned() else {
-            tracing::warn!(seq = cmd.seq, "ignoring UDP migrate command with empty chains");
+            tracing::warn!(
+                seq = cmd.seq,
+                "ignoring UDP migrate command with empty chains"
+            );
             return Ok(());
         };
         if self.connector.is_reject_node(&new_leaf) {
@@ -874,11 +883,7 @@ mod tests {
                 migrate_tx: migrate_tx.clone(),
             },
         });
-        let guard = SwitchGuard {
-            registry,
-            id,
-            flow,
-        };
+        let guard = SwitchGuard { registry, id, flow };
         let last_reply_peer = initial.reply_peer();
         let udp = SwitchUdp {
             guard,
@@ -924,7 +929,10 @@ mod tests {
             new_chains: vec!["B".into(), "G".into()],
         }));
         udp.send(b"still-on-a".to_vec()).await.unwrap();
-        assert!(!dropped_a.load(Ordering::Acquire), "A must remain alive during A->B->B-dialer");
+        assert!(
+            !dropped_a.load(Ordering::Acquire),
+            "A must remain alive during A->B->B-dialer"
+        );
         assert_eq!(sent_a.recv().await.unwrap(), b"still-on-a");
         gate.notify_waiters();
 
@@ -960,7 +968,10 @@ mod tests {
         }));
         udp2.send(b"reconnected-a".to_vec()).await.unwrap();
         assert!(dropped_a2.load(Ordering::Acquire));
-        assert!(saw_dropped.load(Ordering::Acquire), "old A must be released before reconnecting A");
+        assert!(
+            saw_dropped.load(Ordering::Acquire),
+            "old A must be released before reconnecting A"
+        );
         assert_eq!(sent_new_rx.recv().await.unwrap(), b"reconnected-a");
     }
 
@@ -999,7 +1010,10 @@ mod tests {
         udp2.send(b"first".to_vec()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         udp2.send(b"still-alive".to_vec()).await.unwrap();
-        assert!(!close2.is_cancelled(), "candidate error must not cancel session while current exists");
+        assert!(
+            !close2.is_cancelled(),
+            "candidate error must not cancel session while current exists"
+        );
         assert!(!dropped_a2.load(Ordering::Acquire));
         assert_eq!(sent_a2.recv().await.unwrap(), b"first");
         assert_eq!(sent_a2.recv().await.unwrap(), b"still-alive");
@@ -1053,7 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn h6_and_l4a_recv_survives_current_error_and_drain_preserves_reply_peer_and_empty_chains()
-    {
+     {
         // 1. Current recv() returning Err while connecting is in-flight survives and switches to B.
         let peer_a: SocketAddr = "198.51.100.1:5000".parse().unwrap();
         let peer_b: SocketAddr = "198.51.100.2:6000".parse().unwrap();
@@ -1073,9 +1087,14 @@ mod tests {
             seq: 1,
             new_chains: vec!["B".into(), "G".into()],
         }));
-        recv_a_tx.send(Err(anyhow::anyhow!("current dead"))).unwrap();
+        recv_a_tx
+            .send(Err(anyhow::anyhow!("current dead")))
+            .unwrap();
         recv_b_tx.send(Ok(b"from-b".to_vec())).unwrap();
-        let pkt = timeout(Duration::from_secs(1), udp.recv()).await.unwrap().unwrap();
+        let pkt = timeout(Duration::from_secs(1), udp.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pkt, b"from-b");
         assert_eq!(udp.reply_peer(), Some(peer_b));
         assert!(!close.is_cancelled());
@@ -1096,14 +1115,20 @@ mod tests {
         }));
         recv_new_tx.send(Ok(b"new-pkt".to_vec())).unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(1), udp2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             b"new-pkt"
         );
         assert_eq!(udp2.reply_peer(), Some(peer_b));
         // Now deliver a late DrainPacket from old association (peer_a): reply_peer must stay peer_b!
         recv_old_tx.send(Ok(b"drain-pkt".to_vec())).unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(1), udp2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             b"drain-pkt"
         );
         assert_eq!(
@@ -1119,7 +1144,10 @@ mod tests {
         }));
         recv_new_tx.send(Ok(b"after-empty".to_vec())).unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(1), udp2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             b"after-empty"
         );
     }

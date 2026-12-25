@@ -34,7 +34,10 @@ impl Handler for PacketHandler {
         self.engine.relay_tcp(client, flow, reply).await
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn direct_tcp<'a>(&self, stream: &'a mut Stream) -> Option<calibox_transport::splice::Direct<'a>> {
+    fn direct_tcp<'a>(
+        &self,
+        stream: &'a mut Stream,
+    ) -> Option<calibox_transport::splice::Direct<'a>> {
         self.engine.direct_tcp(stream)
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -178,11 +181,14 @@ impl PacketHandler {
     ) -> Result<Association> {
         let source = match self.endpoint {
             Some(id) => Source::Tunnel(
-                flow.inbound.clone(),
-                flow.user.context("missing authenticated user")?,
+                flow.origin.client.inbound.clone(),
+                flow.origin
+                    .client
+                    .user
+                    .context("missing authenticated user")?,
                 id,
             ),
-            None => Source::Local(flow.source),
+            None => Source::Local(flow.origin.client.source),
         };
         self.mappings.associate(source, target, preserve_dest, bind)
     }
@@ -223,15 +229,10 @@ impl Mappings {
         {
             table.remove(&key);
         }
-        if !table.contains_key(&key)
-            && self.max_bindings > 0
-            && table.len() >= self.max_bindings
-        {
+        if !table.contains_key(&key) && self.max_bindings > 0 && table.len() >= self.max_bindings {
             table.retain(|_, binding| {
                 let keep = !binding.pump.is_finished() && !binding.peers.lock().is_empty();
-                if !keep
-                    && let Some(task) = binding.expiry.take()
-                {
+                if !keep && let Some(task) = binding.expiry.take() {
                     task.abort();
                 }
                 keep
@@ -398,7 +399,8 @@ mod tests {
         let target = UdpSocket::bind("127.0.0.1:0").await?;
         let probe = async |name: &str, user, global| -> Result<SocketAddr> {
             let source = Source::Tunnel(name.into(), user, global);
-            let mut session = mappings.associate(source, target.local_addr()?, false, &default_bind)?;
+            let mut session =
+                mappings.associate(source, target.local_addr()?, false, &default_bind)?;
             session.send(vec![1]).await?;
             Ok(timeout(Duration::from_secs(2), target.recv_from(&mut [0]))
                 .await??
@@ -512,8 +514,12 @@ mod tests {
             let target = UdpSocket::bind("127.0.0.1:0").await?;
             let third_party = UdpSocket::bind("127.0.0.1:0").await?;
 
-            let mut first =
-                mappings.associate(Source::Local(source), target.local_addr()?, true, &default_bind)?;
+            let mut first = mappings.associate(
+                Source::Local(source),
+                target.local_addr()?,
+                true,
+                &default_bind,
+            )?;
             first.send(vec![1]).await?;
             let mut buf = [0u8; 4];
             let (_, ext1) = target.recv_from(&mut buf).await?;
@@ -527,8 +533,12 @@ mod tests {
             assert_eq!(first.reply_peer(), Some(third_party.local_addr()?));
 
             // Duplicate target on the same source falls back to a dedicated private socket.
-            let mut dup =
-                mappings.associate(Source::Local(source), target.local_addr()?, true, &default_bind)?;
+            let mut dup = mappings.associate(
+                Source::Local(source),
+                target.local_addr()?,
+                true,
+                &default_bind,
+            )?;
             dup.send(vec![4]).await?;
             let (_, ext2) = target.recv_from(&mut buf).await?;
             assert_ne!(ext1, ext2);
@@ -553,16 +563,24 @@ mod tests {
         let bind2 = calibox_transport::net::BindOptions::default()
             .with_ips(Some(std::net::Ipv4Addr::new(127, 0, 0, 2)), None);
 
-        let mut s1 = mappings.associate(Source::Local(source), target_a.local_addr()?, false, &bind1)?;
-        let mut s2 = mappings.associate(Source::Local(source), target_b.local_addr()?, false, &bind2)?;
+        let mut s1 =
+            mappings.associate(Source::Local(source), target_a.local_addr()?, false, &bind1)?;
+        let mut s2 =
+            mappings.associate(Source::Local(source), target_b.local_addr()?, false, &bind2)?;
         s1.send(vec![0xaa]).await?;
         s2.send(vec![0xbb]).await?;
 
         let mut buf = [0u8; 4];
         let (_, peer1) = timeout(Duration::from_secs(2), target_a.recv_from(&mut buf)).await??;
         let (_, peer2) = timeout(Duration::from_secs(2), target_b.recv_from(&mut buf)).await??;
-        assert_eq!(peer1.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
-        assert_eq!(peer2.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)));
+        assert_eq!(
+            peer1.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            peer2.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))
+        );
         Ok(())
     }
 

@@ -177,7 +177,11 @@ impl AsnRecord<'_> {
 /// Other databases, such as the one for countries, have the same file format.
 fn validate_asn(path: &Path) -> Result<()> {
     let db = Reader::open_readfile(path).with_context(|| path.display().to_string())?;
-    let all = if db.metadata.ip_version == 6 { "::/0" } else { "0.0.0.0/0" };
+    let all = if db.metadata.ip_version == 6 {
+        "::/0"
+    } else {
+        "0.0.0.0/0"
+    };
     for item in db.within::<AsnRecord>(all.parse()?)? {
         if item?.info.number().is_some() {
             return Ok(());
@@ -214,7 +218,10 @@ impl Codes {
 }
 
 fn has_codes<S: AsRef<[u8]>>(db: &Reader<S>) -> bool {
-    matches!(db.metadata.database_type.as_str(), "sing-geoip" | "Meta-geoip0")
+    matches!(
+        db.metadata.database_type.as_str(),
+        "sing-geoip" | "Meta-geoip0"
+    )
 }
 
 fn country_is(record: &geoip2::Country, code: &str) -> bool {
@@ -242,8 +249,15 @@ impl Tree<'_> {
     /// The node or the data below a node. `nodes` means nothing.
     fn child(&self, node: usize, right: bool) -> Result<usize> {
         let size = self.record_bits / 4;
-        let record = self.bytes.get(node * size..(node + 1) * size).context("search tree is cut off")?;
-        let number = |bytes: &[u8]| bytes.iter().fold(0, |all, &byte| all << 8 | usize::from(byte));
+        let record = self
+            .bytes
+            .get(node * size..(node + 1) * size)
+            .context("search tree is cut off")?;
+        let number = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .fold(0, |all, &byte| all << 8 | usize::from(byte))
+        };
         Ok(match (self.record_bits, right) {
             // The byte in the middle has the highest bits of both.
             (28, false) => usize::from(record[3] >> 4) << 24 | number(&record[..3]),
@@ -290,7 +304,10 @@ fn country_nets(path: &Path, code: &str) -> Result<Vec<IpNet>> {
     let mut nets = Vec::new();
     let mut known = HashMap::new();
     let mut found = |net: IpNet, data: usize| {
-        if *known.entry(data).or_insert_with(|| country_matches(&db, net.addr(), code)) {
+        if *known
+            .entry(data)
+            .or_insert_with(|| country_matches(&db, net.addr(), code))
+        {
             nets.push(net);
         }
     };
@@ -359,7 +376,10 @@ impl GeoData {
         let country = if let Some(group) = self.geoip.as_ref().unwrap().group(&code) {
             Lazy::new(when, name, move || {
                 let (nets, invert) = read_country(&group.read()?)?;
-                Ok(Country { set: IpSet::new_with_perf(nets, &perf), invert })
+                Ok(Country {
+                    set: IpSet::new_with_perf(nets, &perf),
+                    invert,
+                })
             })?
         } else {
             const NAMES: [&str; 4] = [
@@ -381,7 +401,10 @@ impl GeoData {
             let code = code.clone();
             Lazy::new(when, name, move || {
                 let nets = country_nets(&path, &code)?;
-                Ok(Country { set: IpSet::new_with_perf(nets, &perf), invert: false })
+                Ok(Country {
+                    set: IpSet::new_with_perf(nets, &perf),
+                    invert: false,
+                })
             })?
         };
         self.countries.insert(code, country.clone());
@@ -405,8 +428,18 @@ impl GeoData {
                 .with_context(|| format!("missing geosite.dat in {}", dir.display()))?;
             self.geosite = Some(Index::open(&path)?);
         }
-        let group = self.geosite.as_ref().unwrap().group(name).context("missing GEOSITE group")?;
-        let RoutePerf { load_geosite, geosite_low_mem, domain_matcher, .. } = self.perf;
+        let group = self
+            .geosite
+            .as_ref()
+            .unwrap()
+            .group(name)
+            .context("missing GEOSITE group")?;
+        let RoutePerf {
+            load_geosite,
+            geosite_low_mem,
+            domain_matcher,
+            ..
+        } = self.perf;
         let set = Lazy::new(load_geosite, format!("GEOSITE group {key}"), move || {
             let mut set = DomainSetBuilder::new(geosite_low_mem);
             each_domain(&group.read()?, |domain| {
@@ -592,7 +625,9 @@ fn each_field(mut message: &[u8], mut f: impl FnMut(u32, Value<'_>) -> Result<()
             WireType::Varint => f(tag, Value::Number(decode_varint(&mut message)?))?,
             WireType::LengthDelimited => {
                 let size = usize::try_from(decode_varint(&mut message)?)?;
-                let (value, rest) = message.split_at_checked(size).context("the data is cut off")?;
+                let (value, rest) = message
+                    .split_at_checked(size)
+                    .context("the data is cut off")?;
                 message = rest;
                 f(tag, Value::Bytes(value))?;
             }
@@ -805,22 +840,38 @@ mod validate_tests {
         };
         let long = vec!["x"; 60].join("");
         let file = [
-            group("CN", &[
-                domain(2, "Example.CN", ""),
-                domain(3, "only.test", "ads"),
-                domain(0, "keyword", ""),
-                domain(1, r"^r[0-9]+\.test$", ""),
-            ]),
+            group(
+                "CN",
+                &[
+                    domain(2, "Example.CN", ""),
+                    domain(3, "only.test", "ads"),
+                    domain(0, "keyword", ""),
+                    domain(1, r"^r[0-9]+\.test$", ""),
+                ],
+            ),
             group(&long, &[domain(2, "long.test", "")]),
         ];
         fs::write(dir.path().join("geosite.dat"), file.concat()).unwrap();
         let hosts = [
-            "example.cn", "www.example.cn", "badexample.cn", "cn", "only.test", "a.only.test",
-            "my-keyword.org", "r12.test", "r.test", "long.test", "x.long.test",
+            "example.cn",
+            "www.example.cn",
+            "badexample.cn",
+            "cn",
+            "only.test",
+            "a.only.test",
+            "my-keyword.org",
+            "r12.test",
+            "r.test",
+            "long.test",
+            "x.long.test",
         ];
         for load_geosite in [LoadTime::Always, LoadTime::OnDemand] {
             for geosite_low_mem in [false, true] {
-                let perf = RoutePerf { load_geosite, geosite_low_mem, ..DEFAULT };
+                let perf = RoutePerf {
+                    load_geosite,
+                    geosite_low_mem,
+                    ..DEFAULT
+                };
                 let matches = |rule: &str| {
                     let router = router(dir.path(), &[rule], perf).unwrap();
                     let select = |host: &&str| router.domain_target(host).is_some();
@@ -828,11 +879,20 @@ mod validate_tests {
                 };
                 assert_eq!(
                     matches("GEOSITE,cn,x"),
-                    ["example.cn", "www.example.cn", "only.test", "my-keyword.org", "r12.test"]
+                    [
+                        "example.cn",
+                        "www.example.cn",
+                        "only.test",
+                        "my-keyword.org",
+                        "r12.test"
+                    ]
                 );
                 assert_eq!(matches("GEOSITE,cn@ads,x"), ["only.test"]);
                 assert_eq!(matches("GEOSITE,!cn@!ads,x").len(), hosts.len() - 4);
-                assert_eq!(matches(&format!("GEOSITE,{long},x")), ["long.test", "x.long.test"]);
+                assert_eq!(
+                    matches(&format!("GEOSITE,{long},x")),
+                    ["long.test", "x.long.test"]
+                );
             }
         }
     }
@@ -878,7 +938,13 @@ mod validate_tests {
     #[test]
     fn both_modes_match_the_same_countries() {
         use maxminddb_writer::{Database, paths::IpAddrWithMask};
-        let nets = ["::1.0.0.0/120", "::1.0.2.0/119", "::9.0.0.0/104", "2001:db8::/33", "2400::/12"];
+        let nets = [
+            "::1.0.0.0/120",
+            "::1.0.2.0/119",
+            "::9.0.0.0/104",
+            "2001:db8::/33",
+            "2400::/12",
+        ];
         let codes = ["CN", "us", "CN", "CN", "US"];
         for kind in ["sing-geoip", "GeoLite2-Country"] {
             let dir = tempfile::tempdir().unwrap();
@@ -894,10 +960,15 @@ mod validate_tests {
                 };
                 db.insert_node(net.parse::<IpAddrWithMask>().unwrap(), record.unwrap());
             }
-            db.write_to(File::create(dir.path().join("Country.mmdb")).unwrap()).unwrap();
+            db.write_to(File::create(dir.path().join("Country.mmdb")).unwrap())
+                .unwrap();
             for load_geoip in [LoadTime::Always, LoadTime::OnDemand] {
                 for geoip_low_mem in [false, true] {
-                    let perf = RoutePerf { load_geoip, geoip_low_mem, ..DEFAULT };
+                    let perf = RoutePerf {
+                        load_geoip,
+                        geoip_low_mem,
+                        ..DEFAULT
+                    };
                     let rules = ["DST-GEOIP,cn,cn", "DST-GEOIP,!us,other"];
                     let router = router(dir.path(), &rules, perf).unwrap();
                     let select = |ip: &str| {

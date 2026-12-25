@@ -56,9 +56,12 @@ impl Startup {
     }
 
     pub(super) fn validate(self, cc: CongestionConfig) -> Result<()> {
-        if self != Self::Normal && (cc.ml_startup || !matches!(cc.algo, CcAlgo::Auto | CcAlgo::Bbr3)) {
+        if self != Self::Normal
+            && (cc.ml_startup || !matches!(cc.algo, CcAlgo::Auto | CcAlgo::Bbr3))
+        {
             return Err(AdtpError::InvalidConfig(
-                "non-default startup requires FEC or retransmit auto/bbr3 with ml-startup disabled".into(),
+                "non-default startup requires FEC or retransmit auto/bbr3 with ml-startup disabled"
+                    .into(),
             ));
         }
         Ok(())
@@ -100,7 +103,8 @@ impl StartupOverrides {
     }
 
     pub(crate) fn initial_cwnd(&self, tier: Startup) -> u64 {
-        self.initial_cwnd_kib.map_or_else(|| tier.initial_cwnd(), |n| u64::from(n) * 1024)
+        self.initial_cwnd_kib
+            .map_or_else(|| tier.initial_cwnd(), |n| u64::from(n) * 1024)
     }
 
     pub(crate) fn initial_pacing(&self, tier: Startup) -> u64 {
@@ -109,11 +113,13 @@ impl StartupOverrides {
     }
 
     pub(crate) fn warm_cap(&self, tier: Startup) -> u64 {
-        self.warm_cap_kib.map_or_else(|| tier.warm_cap(), |n| u64::from(n) * 1024)
+        self.warm_cap_kib
+            .map_or_else(|| tier.warm_cap(), |n| u64::from(n) * 1024)
     }
 
     pub(crate) fn growth_percent(&self, tier: Startup) -> u64 {
-        self.ack_growth_percent.map_or_else(|| tier.growth_quarters() * 25, u64::from)
+        self.ack_growth_percent
+            .map_or_else(|| tier.growth_quarters() * 25, u64::from)
     }
 
     pub(crate) fn probe_percent(&self, tier: Startup) -> u64 {
@@ -128,13 +134,19 @@ impl StartupOverrides {
         )
     }
 
-    pub(super) fn validate(&self, tier: Startup, mode: AdtpMode, cc: CongestionConfig) -> Result<()> {
+    pub(super) fn validate(
+        &self,
+        tier: Startup,
+        mode: AdtpMode,
+        cc: CongestionConfig,
+    ) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
         if cc.ml_startup || !matches!(cc.algo, CcAlgo::Auto | CcAlgo::Bbr3) {
             return Err(AdtpError::InvalidConfig(
-                "startup-overrides requires FEC or retransmit auto/bbr3 with ml-startup disabled".into(),
+                "startup-overrides requires FEC or retransmit auto/bbr3 with ml-startup disabled"
+                    .into(),
             ));
         }
         macro_rules! check {

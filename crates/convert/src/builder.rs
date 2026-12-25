@@ -12,7 +12,9 @@ const DETOUR: &str = "dialer-proxy";
 struct Group {
     tag: String,
     name: String,
+    kind: String,
     members: Vec<String>,
+    options: Map<String, Value>,
 }
 
 pub struct Builder<'a> {
@@ -32,7 +34,14 @@ pub struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub fn new(warnings: &'a Warnings) -> Self {
-        let reserved = ["DIRECT", "REJECT", "REJECT-DROP", "GLOBAL", "PASS", "COMPATIBLE"];
+        let reserved = [
+            "DIRECT",
+            "REJECT",
+            "REJECT-DROP",
+            "GLOBAL",
+            "PASS",
+            "COMPATIBLE",
+        ];
         Self {
             warnings,
             clash: Map::new(),
@@ -82,7 +91,9 @@ impl<'a> Builder<'a> {
         // Port hopping does not work through an upstream hop; keep the chain, not the hopping.
         if proxy.contains_key(DETOUR) && proxy.remove("ports").is_some() {
             proxy.remove("hop-interval");
-            self.warn(format!("proxy {display:?}: port hopping is off behind an upstream hop"));
+            self.warn(format!(
+                "proxy {display:?}: port hopping is off behind an upstream hop"
+            ));
         }
         let name = self.unique(display);
         proxy.insert("name".to_owned(), json!(name));
@@ -92,6 +103,18 @@ impl<'a> Builder<'a> {
 
     /// Adds a select group whose members are source tags.
     pub fn group(&mut self, tag: &str, display: &str, members: Vec<String>) {
+        self.group_with(tag, display, "select", members, Map::new());
+    }
+
+    /// Adds a group of the given type (`select`, `url-test`, `fallback`, `load-balance`).
+    pub fn group_with(
+        &mut self,
+        tag: &str,
+        display: &str,
+        kind: &str,
+        members: Vec<String>,
+        options: Map<String, Value>,
+    ) {
         if self.names.contains_key(tag) {
             self.warn(format!("group {display:?} skipped: duplicate tag"));
             return;
@@ -101,7 +124,9 @@ impl<'a> Builder<'a> {
         self.groups.push(Group {
             tag: tag.to_owned(),
             name,
+            kind: kind.to_owned(),
             members,
+            options,
         });
     }
 
@@ -215,7 +240,9 @@ impl<'a> Builder<'a> {
                 dialers.insert(detour, name.clone());
                 name
             };
-            self.proxies[index].1.insert(DETOUR.to_owned(), json!(target));
+            self.proxies[index]
+                .1
+                .insert(DETOUR.to_owned(), json!(target));
         }
 
         let mut groups: Vec<Value> = self
@@ -228,7 +255,12 @@ impl<'a> Builder<'a> {
                         members.push(name);
                     }
                 }
-                json!({ "name": group.name, "type": "select", "proxies": members })
+                let mut obj = Map::new();
+                obj.insert("name".to_owned(), json!(group.name));
+                obj.insert("type".to_owned(), json!(group.kind));
+                obj.insert("proxies".to_owned(), json!(members));
+                obj.extend(group.options.clone());
+                Value::Object(obj)
             })
             .collect();
         groups.extend(dialer_groups);

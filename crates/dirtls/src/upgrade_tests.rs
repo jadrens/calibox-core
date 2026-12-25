@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -30,9 +30,9 @@ struct Route {
 #[async_trait::async_trait]
 impl Handler for Route {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        if flow.inbound.starts_with("dialer/") {
-            assert_eq!(flow.host, "edge.invalid");
-            assert_eq!(flow.port, self.origin.port());
+        if flow.origin.client.inbound.starts_with("dialer/") {
+            assert_eq!(flow.target.host, "edge.invalid");
+            assert_eq!(flow.target.port, self.origin.port());
         }
         self.opened.fetch_add(1, Ordering::SeqCst);
         let socket = TcpStream::connect(self.origin).await?;
@@ -179,15 +179,17 @@ async fn flows_with(
     let calls = lookups.clone();
     let address = front.local_addr()?;
     outbound.server = "edge.invalid".into();
-    outbound = outbound.with_resolver(Some(Arc::new(move |host, port| {
+    let mut upstream = calibox_transport::Upstream::default();
+    upstream.resolver = Some(Arc::new(move |host, port| {
         assert_eq!(host, "edge.invalid");
         assert_eq!(port, address.port());
         calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { Ok(vec![address]) })
-    })));
+    }));
     if matches!(redial, Redial::ViaDialer) {
-        outbound = outbound.with_dialer(Some(calibox_transport::Dialer::new(dialer.clone())));
+        upstream.dialer = Some(calibox_transport::Dialer::new(dialer.clone()));
     }
+    outbound = outbound.with_upstream(upstream)?;
     let corrupt = !matches!(redial, Redial::None);
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));
@@ -253,14 +255,10 @@ async fn flows_with(
     let mut got = vec![0; answer.len()];
     for _ in 0..count {
         let mut app = outbound
-            .connect(Flow {
-                user: None,
-                inbound: "test".into(),
-                source: "127.0.0.1:9".parse()?,
-                host: "origin.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .connect(Flow::new(
+                Target::new("origin.example", 443),
+                Origin::new("test", "127.0.0.1:9".parse()?),
+            ))
             .await?;
         app.write_all(&hello).await?;
         timeout(Duration::from_secs(10), app.read_exact(&mut got)).await??;
@@ -395,7 +393,10 @@ async fn direct_redial_resolves_the_server_again() -> Result<()> {
 async fn literal_server_skips_the_resolver() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let (outbound, _) = sample(listener.local_addr()?.port(), "127.0.0.1:443", None)?;
-    let outbound = outbound.with_resolver(Some(Arc::new(|_, _| panic!("unexpected DNS lookup"))));
+    let outbound = outbound.with_upstream(calibox_transport::Upstream {
+        resolver: Some(Arc::new(|_, _| panic!("unexpected DNS lookup"))),
+        ..Default::default()
+    })?;
     let _stream = outbound.dial().await?;
     Ok(())
 }
@@ -522,14 +523,10 @@ async fn direct_reality_roundtrip(opts: SampleOptions) -> Result<()> {
     tokio::spawn(server.serve(inbound, "in".into(), route));
 
     let mut app = outbound
-        .connect(Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:9".parse()?,
-            host: "origin.example".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("origin.example", 80),
+            Origin::new("test", "127.0.0.1:9".parse()?),
+        ))
         .await?;
     app.write_all(b"ping").await?;
     let mut got = [0; 4];
@@ -558,14 +555,10 @@ async fn reject_unlisted_splice_roundtrip(opts: SampleOptions) -> Result<()> {
     tokio::spawn(server.serve(inbound, "in".into(), route));
 
     let mut app = outbound
-        .connect(Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:9".parse()?,
-            host: "origin.example".into(),
-            port: 443,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("origin.example", 443),
+            Origin::new("test", "127.0.0.1:9".parse()?),
+        ))
         .await?;
     app.write_all(&client_hello()?).await?;
     let mut buf = [0; 16];
@@ -880,14 +873,10 @@ mod client_splice_tests {
         let outbound_c = outbound.clone();
         let relay_task = tokio::spawn(async move {
             let (client_sock, peer) = local.accept().await?;
-            let flow = Flow {
-                user: None,
-                inbound: "tproxy".into(),
-                source: peer,
-                host: "origin.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("origin.example", 443),
+                Origin::new("tproxy", peer),
+            );
             let rest = outbound_c
                 .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), Some(&*meter_c))
                 .await?;
@@ -971,14 +960,10 @@ mod client_splice_tests {
         let hello_prefix = hello.clone();
         let relay_task = tokio::spawn(async move {
             let (client_sock, peer) = local.accept().await?;
-            let flow = Flow {
-                user: None,
-                inbound: "socks5".into(),
-                source: peer,
-                host: "origin.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("origin.example", 443),
+                Origin::new("socks5", peer),
+            );
             const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             outbound
                 .relay_direct_tcp(
@@ -1050,14 +1035,10 @@ mod client_splice_tests {
         let outbound_c = outbound.clone();
         let relay_task = tokio::spawn(async move {
             let (client_sock, peer) = local.accept().await?;
-            let flow = Flow {
-                user: None,
-                inbound: "tproxy".into(),
-                source: peer,
-                host: "bad-mac.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("bad-mac.example", 443),
+                Origin::new("tproxy", peer),
+            );
             outbound_c
                 .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)
                 .await?;
@@ -1139,14 +1120,10 @@ mod client_splice_tests {
         let prefetched = [hello.as_slice(), trailing.as_slice()].concat();
         let relay_task = tokio::spawn(async move {
             let (client_sock, peer) = local.accept().await?;
-            let flow = Flow {
-                user: None,
-                inbound: "tproxy".into(),
-                source: peer,
-                host: "origin.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("origin.example", 443),
+                Origin::new("tproxy", peer),
+            );
             let rest = outbound
                 .relay_direct_tcp(
                     client_sock,
@@ -1239,14 +1216,10 @@ mod client_splice_tests {
         let prefetched = [hello.as_slice(), trailing.as_slice()].concat();
         let relay_task = tokio::spawn(async move {
             let (client_sock, peer) = local.accept().await?;
-            let flow = Flow {
-                user: None,
-                inbound: "tproxy".into(),
-                source: peer,
-                host: "origin.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("origin.example", 443),
+                Origin::new("tproxy", peer),
+            );
             let rest = outbound
                 .relay_direct_tcp(
                     client_sock,
@@ -1321,14 +1294,10 @@ mod client_splice_tests {
         });
 
         for (idx, host) in ["rst-a.example", "rst-b.example"].into_iter().enumerate() {
-            let flow = Flow {
-                user: None,
-                inbound: "socks".into(),
-                source: "127.0.0.1:12345".parse().unwrap(),
-                host: host.into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new(host, 443),
+                Origin::new("socks", "127.0.0.1:12345".parse().unwrap()),
+            );
             let mut stream = outbound.connect(flow).await?;
             stream.write_all(&hello).await?;
             let mut got_sh = vec![0u8; server_flight.len()];
@@ -1406,14 +1375,7 @@ mod client_splice_tests {
             let host_owned = host.to_string();
             let relay_task = tokio::spawn(async move {
                 let (client_sock, peer) = local.accept().await?;
-                let flow = Flow {
-                    user: None,
-                    inbound: "tproxy".into(),
-                    source: peer,
-                    host: host_owned,
-                    port: 443,
-                    ingress: Default::default(),
-                };
+                let flow = Flow::new(Target::new(host_owned, 443), Origin::new("tproxy", peer));
                 let _ = outbound_c
                     .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)
                     .await;

@@ -40,12 +40,15 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
 
 | Field | Description |
 | --- | --- |
-| `type` | `Selector` for a group. For a node `Direct`, `DirectLab`, `Reject`, `Http` (also for `https`), `Socks5`, `Hysteria2`, `VLESS`, `WireGuard`, `Tailscale`, otherwise the `type` from the configuration |
-| `now`, `all` | Groups only: selected member and all members |
+| `type` | `Selector`, `URLTest`, `Fallback`, or `LoadBalance` for a group. For a node `Direct`, `DirectLab`, `Reject`, `Http` (also for `https`), `Socks5`, `Hysteria2`, `VLESS`, `WireGuard`, `Tailscale`, otherwise the `type` from the configuration |
+| `now`, `all` | Groups only: selected member (empty string for `LoadBalance`) and all members |
+| `fixed` | `URLTest` and `Fallback` only: member pinned via `PUT`. Absent when unpinned |
+| `testUrl`, `expectedStatus` | Automatic groups only: configured probe URL and expected HTTP status |
+| `hidden`, `icon` | Groups only: present when `enable-hidden: true` or `icon` is configured |
 | `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
 | `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
 | `dialer-proxy` | The configured upstream hop. Absent if there is none |
-| `alive` | Whether the last delay test succeeded. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
+| `alive` | Whether the last delay test succeeded. Also `false` after [`max-failed-times`](/docs/config/group/#health-checks) failed connections in a row. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
 | `history` | Up to 10 delay tests, oldest first. `delay` is in milliseconds, `0` means failed |
 
 ## `GET /proxies/{name}`
@@ -54,7 +57,7 @@ Returns one entry of `/proxies`, without the outer object. An unknown name gives
 
 ## `PUT /proxies/{name}`
 
-Selects a member of a group.
+Selects a member of a group. For `Selector` the choice is saved in `select.db`. For `URLTest` and `Fallback`, it pins the member (`fixed`). `LoadBalance` returns `400`.
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
@@ -68,10 +71,20 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
 | Status | Meaning |
 | --- | --- |
 | `204` | Selected, or it was already selected |
-| `400` | Not a member, `{name}` is not a visible group, or the dialer chain would be invalid |
+| `400` | Not a member, `{name}` is not a visible group or is `LoadBalance`, or the dialer chain would be invalid |
 | `404` | Unknown name |
 
-The selection is saved in `select.db`. Open connections are handled as set in `switch-behavior`; by default they are closed.
+`Selector` choices are saved in `select.db`. Open connections are handled as set in `switch-behavior`; by default they are closed.
+
+## `DELETE /proxies/{name}`
+
+Releases the manually pinned member (`fixed`) of a `URLTest` or `Fallback` group and restores automatic selection.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Released |
+| `400` | `{name}` is not a `URLTest` or `Fallback` group |
+| `404` | Unknown name |
 
 ## `GET /proxies/{name}/delay`
 
@@ -127,13 +140,13 @@ Returns only the groups, as a list. The entries are the same as in `/proxies`.
 
 ## `GET /group/{name}/delay`
 
-Tests all members of a group at the same time. The parameters are those of [`GET /proxies/{name}/delay`](#get-proxies-name-delay).
+Tests all members of a group at the same time. The parameters are those of [`GET /proxies/{name}/delay`](#get-proxies-name-delay). For automatic groups (`URLTest`, `Fallback`, `LoadBalance`), `url` may be omitted to use the group's configured `url`, `timeout` and `expected-status`; for `URLTest` and `Fallback`, it also releases `fixed` and re-selects based on the fresh results.
 
 ```json
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }
 ```
 
-The answer has the delay of each member. A failed member is listed with `0`, so the status is `200` even if all fail. An unknown or hidden group gives `404`, and an invalid parameter `400`. The results are added to `history`, and the group gets the result of its selected member. The number of parallel tests is limited by [`probe-concurrency`](/docs/config/perf/).
+The answer has the delay of each member. A failed member is listed with `0`, so the status is `200` even if all fail. An unknown group or hidden `dialer` group gives `404`, and an invalid parameter `400`. The results are added to `history`; `LoadBalance` records the minimum alive delay while other groups record their selected member's result. The number of parallel tests is limited by [`probe-concurrency`](/docs/config/perf/).
 
 ## `GET /dialers`
 

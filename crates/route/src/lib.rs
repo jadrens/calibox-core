@@ -24,9 +24,9 @@ pub use store::{
 };
 
 pub(crate) use domain_set::{DomainSet, DomainSetBuilder};
+pub(crate) use ip_set::{DIR24_8_MIN_RANGES, IpSet, canonicalize_ipnet};
 #[cfg(test)]
 pub(crate) use ip_set::{Dir24_8, HUGE_PAGE_BYTES, HugeBitset};
-pub(crate) use ip_set::{DIR24_8_MIN_RANGES, IpSet, canonicalize_ipnet};
 pub(crate) use pipeline::Block;
 pub(crate) use predicate::{Flow, MatchOutcome, Pattern, Predicate};
 
@@ -273,7 +273,11 @@ impl Router {
             lookup: parser.lookup,
             ignored: parser.ignored,
             ingress: parser.ingress || has_lua,
-            protocols: if has_lua { ProtocolSet::ALL } else { parser.protocols },
+            protocols: if has_lua {
+                ProtocolSet::ALL
+            } else {
+                parser.protocols
+            },
             cache,
         })
     }
@@ -337,7 +341,10 @@ impl Router {
     pub fn has_qos_weight(&self) -> bool {
         let mut found = false;
         visit(&self.rules.entries, &mut |(_, info)| {
-            found |= info.qos.as_ref().is_some_and(|tag| tag.qos.weight.is_some());
+            found |= info
+                .qos
+                .as_ref()
+                .is_some_and(|tag| tag.qos.weight.is_some());
         });
         found
     }
@@ -456,7 +463,10 @@ impl Compiler<'_, '_> {
 
     fn rule(&mut self, line: &str) -> Result<Option<Entry>> {
         if store::parse_slot_directive(line)?.is_some() {
-            anyhow::ensure!(self.open.is_empty(), "SLOT is not supported in a SUB-RULE file");
+            anyhow::ensure!(
+                self.open.is_empty(),
+                "SLOT is not supported in a SUB-RULE file"
+            );
             return Ok(None);
         }
         let (kind, rest) = line
@@ -474,7 +484,11 @@ impl Compiler<'_, '_> {
                     spec.trim(),
                     &mut self.parser.lookup,
                 )?;
-                let payload = spec.rsplit_once(',').context("missing Lua target")?.0.trim();
+                let payload = spec
+                    .rsplit_once(',')
+                    .context("missing Lua target")?
+                    .0
+                    .trim();
                 (Rule::Script(function), payload, target, qos)
             }
             "SUB-RULE" => {
@@ -491,7 +505,12 @@ impl Compiler<'_, '_> {
                     condition = Predicate::NoResolve(Box::new(condition));
                 }
                 let rules = self.file(fields.target).context("SUB-RULE file")?;
-                (Rule::Sub(condition, rules), fields.value, fields.target.to_owned(), None)
+                (
+                    Rule::Sub(condition, rules),
+                    fields.value,
+                    fields.target.to_owned(),
+                    None,
+                )
             }
             _ => {
                 let (predicate, target) = self.parser.rule(line)?;

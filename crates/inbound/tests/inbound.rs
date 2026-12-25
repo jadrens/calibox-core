@@ -155,10 +155,10 @@ async fn listener_serves_mixed_http_and_socks5() -> Result<()> {
 
     let flows = handler.flows.lock().unwrap();
     assert_eq!(flows.len(), 2);
-    assert!(flows.iter().all(|f| f.inbound == "mix-in"
-        && f.host == "198.51.100.9"
-        && f.port == 443
-        && f.user == Some(0)));
+    assert!(flows.iter().all(|f| f.origin.client.inbound == "mix-in"
+        && f.target.host == "198.51.100.9"
+        && f.target.port == 443
+        && f.origin.client.user == Some(0)));
     task.abort();
     Ok(())
 }
@@ -204,7 +204,9 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
         "ip route add local default dev lo table 100",
         &format!("nft '{rules}'"),
     ] {
-        let output = std::process::Command::new("sh").args(["-c", command]).output()?;
+        let output = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()?;
         anyhow::ensure!(output.status.success(), "{command}: {output:?}");
     }
 
@@ -240,9 +242,8 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
     let flows = handler.flows.lock().unwrap();
     assert_eq!(flows.len(), 2);
     for flow in flows.iter() {
-        assert_eq!(flow.inbound, "tp-in");
-        assert_eq!(flow.host, target.ip().to_string());
-        assert_eq!(flow.port, target.port());
+        assert_eq!(flow.origin.client.inbound, "tp-in");
+        assert_eq!(flow.target, target.into());
     }
     task.abort();
     Ok(())

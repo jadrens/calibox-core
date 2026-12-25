@@ -134,7 +134,10 @@ mod tests {
         *answer.lock().unwrap() = iface(Some(9), Some(9));
         tx.send(1).unwrap();
         settle().await;
-        assert_eq!(applied.lock().unwrap().last(), Some(&iface(Some(9), Some(9))));
+        assert_eq!(
+            applied.lock().unwrap().last(),
+            Some(&iface(Some(9), Some(9)))
+        );
 
         // Network gone: the last interface is kept instead of unbinding.
         *answer.lock().unwrap() = iface(None, None);
@@ -146,7 +149,10 @@ mod tests {
         *answer.lock().unwrap() = iface(Some(12), Some(12));
         tokio::time::sleep(PERIODIC_RECHECK + Duration::from_secs(1)).await;
         settle().await;
-        assert_eq!(applied.lock().unwrap().last(), Some(&iface(Some(12), Some(12))));
+        assert_eq!(
+            applied.lock().unwrap().last(),
+            Some(&iface(Some(12), Some(12)))
+        );
         task.abort();
     }
 }

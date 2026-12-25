@@ -55,7 +55,7 @@ Outbound nodes. `DIRECT` and `REJECT` are built in and can be overridden by name
 
 **`groups`**: [`list of objects`](/docs/config/group/)
 
-`select` groups for choosing outbounds and `dialer` groups for proxy chains. The default is an empty array.
+`select`, `url-test`, `fallback`, `load-balance`, and `dialer` groups. The default is an empty array.
 
 **`route`**: `list of strings`
 
@@ -181,7 +181,7 @@ config:                                         # Global core runtime parameters
   # on-unprivileged:
   #   default: error                            # Default action for unspecified items (error | degrade)
   #   privileged-port: "x + 10000"              # Ports < 1024: error | skip | formula (supports x/port, arithmetic, ternary) | { overrides, formula, on-conflict }
-  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable (optional port formula)
+  #   adtp-ftcp-driver: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable (optional port formula)
   #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
   #   adtp-ftcp-raw: fallback-udp               # error | fallback-udp | fallback-tcp | disable
   #   tun: disable                              # error | strip-route | disable
@@ -302,15 +302,20 @@ inbounds:                                       # Inbound listener list (at leas
     #     plugin: /usr/local/bin/custom-sip003  # External SIP003 executable name or path
     #     opts: 'server;mode=custom'            # Semicolon string or key-value object passed to SS_PLUGIN_OPTIONS (optional)
     # transport:                                # [variant 5/6/7] Carried over ADTP (Adaptive Datagram Transport Protocol), a loss-resilient multiplexed transport
-    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-ftcp-mimic (built-in eBPF TCX/XDP zero-copy Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in userspace point-to-point TUN + Netlink nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
+    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (UDP that looks like QUIC, requires psks and a cipher other than none, no privileges) | adtp-ftcp-driver (built-in eBPF TCX/XDP zero-copy Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in userspace point-to-point TUN + Netlink nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
     #   config:                                 # ADTP server config
     #     cipher: none                          # Data-plane cipher: none (default, avoids double encryption) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
-    #     # ebpf-iface: eth0                    # [optional, adtp-ftcp-mimic only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # ebpf-object: built-in               # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # allow-udp-fallback: false           # [optional, adtp-ftcp-mimic only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
+    #     # obfs-password: '<password>'         # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
+    #     # target: 'www.example.com:443'       # [adtp-udp-quic only, optional] HTTP/3 website for strangers, host:port or a local port (no answer if omitted)
+    #     # driver-type: default                # [optional, adtp-ftcp-driver only] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
+    #     # driver-iface: eth0                  # [optional, adtp-ftcp-driver only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [optional, adtp-ftcp-driver only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
+    #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, adtp-ftcp-tun only] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, adtp-ftcp-tun only] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
+    #     # enable-tfo: false                   # [optional, adtp-ftcp-* only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
@@ -344,12 +349,9 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   # retx-flight-limit-percent: 150  # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
     #     #   # retx-early-brake: true          # Early queueing brake toggle (bool)
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
-    #     #   codec: rlc-gf256                  # Erasure codec: rlc-gf256 (default) | rs-block | xor-tail | none
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
-    #     #   max-window: 32                    # Max coding window in packets (1..=64, default 32)
+    #     #   max-window: 64                    # Max coding window in packets (1..=64, default 64)
     #     #   fixed-redundancy-bps: 2000        # Fixed redundancy in basis points when policy: fixed (0..=10000, default 2000 = 20%)
-    #     #   fixed-k: 10                       # Data shard count K for rs-block + fixed (K + M <= 64, default 10)
-    #     #   fixed-m: 3                        # Parity shard count M for rs-block + fixed (default 3)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
     #     #   warm-start: true                  # Enable local send-history warm start (default true)
@@ -386,7 +388,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   cipher: 2022-blake3-aes-128-gcm           # Cipher: standard 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B); Calibox proprietary (16B/32B both allowed) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64-encoded master key (or use user: alice to reference a global user)
   #   enable-udp: true                          # Enable native UDP and UoT (default true)
-  #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in local-ss)
+  #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw; fields as in local-ss)
 
   # - name: local-hy2                           # [optional] Hysteria 2 (QUIC/HTTP3) inbound
   #   type: hy2                                 # Inbound type: hy2
@@ -472,7 +474,7 @@ inbounds:                                       # Inbound listener list (at leas
 
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
   #   type: vless                               # Inbound type: vless
-  #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp, Fake-TCP for adtp-ftcp-mimic / adtp-ftcp-tun / adtp-ftcp-raw, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+  #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp / adtp-udp-obfs / adtp-udp-quic, Fake-TCP for adtp-ftcp-driver / adtp-ftcp-tun / adtp-ftcp-raw, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
   #   decryption: none                          # VLESS inner decryption: none (default) or post-quantum mlkem768x25519plus.native.600s.<server private key...>
   #   enable-udp: true                          # Allow UDP forwarding via XUDP / VLESS Mux (default true)
@@ -633,7 +635,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   #       certs:                            # Server certificate list
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
-  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
+  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
   #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
@@ -710,7 +712,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: chacha20-ietf-poly1305            # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox-specific none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<pass>'                        # Shared password (may be empty for none/plain; or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default) | true | 1 | 2 | { enabled: true, version: 2 } (adtp-* transports automatically use UoT v2)
+  #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default; native ADTP datagrams on adtp-*) | true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
   #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
   #   #   type: tcp-plug-obfs                   # [variant] Built-in simple-obfs client obfuscation transport
@@ -729,16 +731,20 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #   type: tcp-plug-sip003                 # Transport type: tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [variant] Carried over the ADTP client transport (mutually exclusive with dialer-proxy)
-  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-ftcp-mimic (built-in eBPF Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in point-to-point TUN + nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
+  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (looks like QUIC, requires sni, psk and a cipher other than none) | adtp-ftcp-driver (built-in eBPF Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in point-to-point TUN + nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
   #   #   config:                               # ADTP client configuration
   #   #     cipher: none                        # Data-plane cipher: none (default) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64-hex or Base64>'       # [optional] 32-byte pre-shared key (required when cipher != none)
+  #   #     # sni: www.example.com              # [adtp-udp-quic only, required] Server name in the ClientHello of the disguise
+  #   #     # obfs-password: '<password>'     # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
   #   #     # bind-addr: '0.0.0.0:0'            # [optional] Local bind address and source port
-  #   #     # ebpf-iface: eth0                  # [optional, adtp-ftcp-mimic only] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
-  #   #     # ebpf-object: built-in             # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
+  #   #     # driver-type: default              # [optional, adtp-ftcp-driver only] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
+  #   #     # driver-iface: eth0                # [optional, adtp-ftcp-driver only] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
+  #   #     # ebpf-object: built-in             # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, adtp-ftcp-tun only] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, adtp-ftcp-tun only] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
-  #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true)
+  #   #     # enable-tfo: false                   # [optional, adtp-ftcp-* only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
+  #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
@@ -769,12 +775,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   # retx-flight-limit-percent: 150 # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
   #   #     #   # retx-early-brake: true        # Early queueing brake toggle (bool)
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
-  #   #     #   codec: rlc-gf256                # Error-correction codec: rlc-gf256 (default) | rs-block | xor-tail | none
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
-  #   #     #   max-window: 32                  # Max coding window in packets (1..=64, default 32)
+  #   #     #   max-window: 64                  # Max coding window in packets (1..=64, default 64)
   #   #     #   fixed-redundancy-bps: 2000      # Fixed redundancy in basis points (0..=10000, default 2000 = 20%)
-  #   #     #   fixed-k: 10                     # Data shards K for rs-block + fixed (K + M <= 64, default 10)
-  #   #     #   fixed-m: 3                      # Parity shards M for rs-block + fixed (default 3)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
   #   #     #   warm-start: true                # Enable local send-history warm start (default true)
@@ -787,6 +790,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [optional] Per-node, per-field override of global perf
   #   #     max-streams: 256                    # Max concurrent streams per ADTP connection (>= 1, default 256)
   #   #     max-pool-connections: 1             # Concurrent connections in the client's underlying ADTP connection pool (>= 1, default 1)
+  #   #     sockets: 1                          # Concurrent local carrier sockets per connection (1..=8, udp and ftcp-*, default 1)
+  #   #     hop-interval-sec: 0                 # Port-hopping interval in seconds (0 off, or 5..=3600, default 0; udp and ftcp-*)
+  #   #     # hop-ports: '8443,20000-20100'     # [optional] Destination port set (requires hop-interval-sec >= 5 or sockets > 1)
   #   #     max-datagram-size: 1200             # Max payload bytes per datagram (default 1200)
   #   #     keepalive-interval-sec: 15          # Keepalive interval in seconds (5..=120, default 15)
   #   #     idle-timeout-sec: 120               # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)
@@ -794,7 +800,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     algo-switch-caps: 7                 # Bitmask of dynamic algorithm negotiation capabilities (default 7)
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
-  #   #     protocol-version: 1                 # ADTP protocol version proposed by the client (default 1)
+  #   #     protocol-version: 2                 # ADTP protocol version proposed by the client (default 2)
   #   #     supported-versions: [1]             # List of ADTP protocol versions supported by the client (default [1])
 
   # - name: upstream-ss2022                     # [optional] Shadowsocks 2022 outbound
@@ -804,7 +810,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: 2022-blake3-aes-256-gcm           # Cipher: standard 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305; Calibox-specific 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64 master key (or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in upstream-ss)
+  #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw; fields as in upstream-ss)
 
   # - name: upstream-hy2                        # [optional] Hysteria 2 outbound
   #   type: hy2                                 # Outbound type: hy2
@@ -985,7 +991,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     tls:                                # [optional] Client TLS (plaintext HTTP/1.1 if omitted; HTTP/1.1 only when alpn is just http/1.1, otherwise HTTP/2)
   #   #       server-name: xhttp.example.org    # SNI hostname
   #   # transport:                              # [variant] VLESS over ADTP client transport (mutually exclusive with dialer-proxy)
-  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
+  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
   #   #   config:                               # ADTP client parameters (full fields as for upstream-ss ADTP transport.config, incl. startup/startup-overrides/congestion)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
@@ -1093,14 +1099,38 @@ dns:                                            # Built-in Fake-IP DNS service a
 #   max-entries: 500                            # Max sessions kept in memory / capture store (1..=10000, default 500)
 #   max-body-size: 65536                        # Truncation limit in bytes per recorded request or response body (0..=4194304, default 64 KiB)
 
-groups:                                         # Policy group list (first entry is the default; nested references allowed; circular dependencies forbidden)
+groups:                                         # Policy group list (nested references allowed; circular dependencies forbidden)
   - name: default                               # Group name (referenced by route rules or other groups)
-    type: select                                # Group type: select (manual/API-switched group; persisted state stored in select.db)
+    type: select                                # Group type: select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # Existing connection handling on switch: reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
+    # enable-hidden: false                      # [optional] Hide in dashboards (default false for non-dialer groups; adds hidden: true in /proxies)
+    # icon: 'https://example.org/icon.png'      # [optional] Icon URL shown in dashboards (non-dialer groups only)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
+  # - name: auto                                # [optional] Automatic latency-based selection group
+  #   type: url-test
+  #   url: https://www.gstatic.com/generate_204 # Probe URL (default https://www.gstatic.com/generate_204)
+  #   interval: 300                             # Probe interval in seconds or duration string such as 5m (default 300)
+  #   timeout: 5000                             # Probe timeout in ms (1..=60000, default 5000)
+  #   tolerance: 50                             # Switching tolerance in ms (default 0)
+  #   enable-lazy: true                         # Only probe while traffic hits this group (default false)
+  #   expected-status: 204                      # Accepted HTTP status code or range (e.g. 200-299/302)
+  #   max-failed-times: 5                       # Consecutive dial failures before marking dead (default 5)
+  #   proxies: [DIRECT]
+  # - name: fb                                  # [optional] Failover group (uses the first alive member in order)
+  #   type: fallback
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
+  # - name: lb                                  # [optional] Load-balancing group
+  #   type: load-balance
+  #   strategy: round-robin                     # round-robin | consistent-hashing | sticky-sessions (default round-robin)
+  #   # hash-key: in-user                       # Optional: in-user (consistent-hashing or sticky-sessions only)
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
   # - name: pool                                # [optional] Pre-dial dialer group (for outbound dialer-proxy and switching chains via the /dialers API)
   #   type: dialer                              # Group type: dialer (name must not be GLOBAL)
-  #   enable-hidden: true                       # Hide from the regular /proxies panel (dialer groups only, default true; false makes it public and persisted in select.db)
+  #   enable-hidden: true                       # Hide from the regular /proxies panel (default true for dialer; false makes it public and persisted in select.db)
   #   switch-behavior: reset-conn               # Existing connection handling on dialer switch: reset-conn (default) | keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # Candidate pre-dial outbound nodes
 

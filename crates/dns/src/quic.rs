@@ -80,8 +80,13 @@ fn client_config(tls: Arc<rustls::ClientConfig>) -> Result<quinn::ClientConfig> 
 
 /// Whether the server completes a handshake for HTTP/3.
 async fn handshake(host: &str, node: QueryNode, config: quinn::ClientConfig) -> Result<()> {
-    let dial = Dial { node: Some(node), ..Dial::default() };
-    let (endpoint, remote) = dial.quic_endpoint(&Peer::Name(host.to_owned(), 443)).await?;
+    let dial = Dial {
+        node: Some(node),
+        ..Dial::default()
+    };
+    let (endpoint, remote) = dial
+        .quic_endpoint(&Peer::Name(host.to_owned(), 443))
+        .await?;
     let connection = endpoint.connect_with(config, remote, host)?.await?;
     connection.close(quinn::VarInt::from_u32(0x100), b""); // H3_NO_ERROR
     let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
@@ -100,7 +105,10 @@ impl QuicSites {
     /// Checks every site again when it is asked for, because the network is another one.
     pub(crate) fn expire(&self) {
         let now = Instant::now();
-        self.sites.lock().values_mut().for_each(|site| site.until = now);
+        self.sites
+            .lock()
+            .values_mut()
+            .for_each(|site| site.until = now);
     }
 
     fn client(&self) -> Result<quinn::ClientConfig> {
@@ -163,13 +171,17 @@ impl QuicSites {
         }
         let sites = self.sites.lock();
         let site = sites.get(&normalize(host));
-        let told = site.filter(|site| *site.accepts.borrow() == Some(true)).and_then(|s| s.told);
+        let told = site
+            .filter(|site| *site.accepts.borrow() == Some(true))
+            .and_then(|s| s.told);
         told.is_some_and(|at| at.elapsed() < Duration::from_secs(RECORD_TTL.into()))
     }
 
     /// Adds the HTTPS record if the site accepts HTTP/3 and has no such record.
     pub(crate) async fn complete(&self, request: &Message, response: &mut Message) {
-        let ([query], Some(find)) = (request.queries(), self.find.get()) else { return };
+        let ([query], Some(find)) = (request.queries(), self.find.get()) else {
+            return;
+        };
         if query.query_type() != RecordType::HTTPS
             || query.query_class() != DNSClass::IN
             || response.response_code() != ResponseCode::NoError
@@ -209,7 +221,11 @@ impl QuicSites {
             };
             let owner = response.answers().iter().rev().find_map(alias);
             let owner = owner.unwrap_or_else(|| query.name().clone());
-            response.add_answer(Record::from_rdata(owner, RECORD_TTL, RData::HTTPS(h3_record())));
+            response.add_answer(Record::from_rdata(
+                owner,
+                RECORD_TTL,
+                RData::HTTPS(h3_record()),
+            ));
             // They say that there is no record.
             response.take_name_servers();
             response.set_authentic_data(false);

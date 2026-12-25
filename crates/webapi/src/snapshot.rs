@@ -176,7 +176,7 @@ pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
         let fields = proxy.as_object_mut().ok_or(ControlError::Internal)?;
         fields.retain(|key, value| match key.as_str() {
             "name" | "type" | "now" | "fixed" | "icon" | "providerName" | "dialer-proxy"
-            | "expectedStatus" => value.is_string(),
+            | "testUrl" | "expectedStatus" => value.is_string(),
             "switch-behavior" => matches!(
                 value.as_str(),
                 Some("reset-conn" | "keep-conn" | "trans-conn")
@@ -251,6 +251,7 @@ mod tests {
                 "now": "Node-1",
                 "all": ["Node-1", "Node-2"],
                 "switch-behavior": "trans-conn",
+                "testUrl": "https://www.gstatic.com/generate_204",
                 "secret": "stripped"
             },
             "Invalid": {
@@ -261,6 +262,10 @@ mod tests {
         });
         let out = proxies(input).unwrap();
         assert_eq!(out["Proxy"]["switch-behavior"], "trans-conn");
+        assert_eq!(
+            out["Proxy"]["testUrl"],
+            "https://www.gstatic.com/generate_204"
+        );
         assert!(out["Proxy"].get("secret").is_none());
         assert!(out["Invalid"].get("switch-behavior").is_none());
     }

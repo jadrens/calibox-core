@@ -6,9 +6,7 @@
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
 use std::io::{self, Error, ErrorKind};
 
-use super::common::{
-    CONTENT_TYPE_ALERT, CONTENT_TYPE_HANDSHAKE, strip_content_type_with_padding,
-};
+use super::common::{CONTENT_TYPE_ALERT, CONTENT_TYPE_HANDSHAKE, strip_content_type_with_padding};
 use super::reality_cipher_suite::CipherSuite;
 
 /// AEAD key for TLS 1.3 encryption/decryption.

@@ -10,6 +10,7 @@ import "katex/dist/katex.min.css";
 import rehypeHighlight from "rehype-highlight";
 import { Box, Typography } from "@mui/material";
 import CodeBlock from "./CodeBlock";
+import CodeTabs, { type CodeExample, type ExampleKind } from "./CodeTabs";
 import { useReadingProgressActions } from "../reading/ReadingProgressContext";
 import { getHastText, isFieldSignatureParagraph, type HastNode } from "./hast";
 import { findMentionedKey, linkYamlKeys } from "./yaml-key-links";
@@ -261,6 +262,45 @@ function createRehypeKeyMentionLinks(headings: Heading[]) {
   };
 }
 
+/** "yaml typical tls" is the typical example of the variant `tls`. The variant may be left out. */
+function readExample(pre: HastNode | undefined): { kind: ExampleKind; variant: string } | null {
+  const meta = pre?.tagName === "pre" ? pre.children?.[0]?.data?.meta : null;
+  const [, kind, variant] = /^(typical|full)(?:\s+(\S+))?$/.exec(meta ?? "") ?? [];
+  return kind ? { kind: kind as ExampleKind, variant: variant ?? "" } : null;
+}
+
+/** Puts typical and full examples in a row into one frame with tabs. Runs after the plugins that read top-level blocks. */
+function rehypeCodeTabs() {
+  return (tree: HastNode) => {
+    const out: HastNode[] = [];
+    let group: HastNode | null = null;
+    for (const node of tree.children ?? []) {
+      if (group && node.type === "text" && !node.value?.trim()) continue;
+      const example = readExample(node);
+      if (!example) {
+        group = null;
+        out.push(node);
+        continue;
+      }
+      if (!group) {
+        group = {
+          type: "element",
+          tagName: "div",
+          properties: { "data-code-tabs": "" },
+          position: node.position,
+          children: [],
+        };
+        out.push(group);
+      }
+      group.children?.push({
+        ...node,
+        properties: { "data-example-kind": example.kind, "data-example-variant": example.variant },
+      });
+    }
+    tree.children = out;
+  };
+}
+
 /** Marks the HTTP method of endpoints such as `GET /version` in headings and tables. */
 function rehypeHttpMethods() {
   return (tree: HastNode) => {
@@ -378,6 +418,7 @@ function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "
       createRehypeKeyMentionLinks(headings),
       rehypeHttpMethods,
       createRehypeGroupFieldCards(idsByLine, locale),
+      rehypeCodeTabs,
     ],
     [headings, idsByLine, currentSlug, locale],
   );
@@ -736,14 +777,31 @@ function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "
               </Box>
             );
           },
-          pre: ({ children }) => {
+          pre: ({ node, children }) => {
             let className = "";
             React.Children.forEach(children, (child) => {
               if (React.isValidElement<{ className?: string }>(child) && child.type === "code") {
                 className = child.props.className || "";
               }
             });
-            return <CodeBlock className={className} locale={locale}>{children}</CodeBlock>;
+            const frameless = node?.properties["data-example-kind"] !== undefined;
+            return <CodeBlock className={className} locale={locale} frameless={frameless}>{children}</CodeBlock>;
+          },
+          div: ({ node, children, ...props }) => {
+            if (node?.properties["data-code-tabs"] === undefined) return <div {...props}>{children}</div>;
+            const contents = React.Children.toArray(children);
+            const examples = node.children.flatMap((pre, i): CodeExample[] =>
+              pre.type === "element"
+                ? [
+                    {
+                      kind: pre.properties["data-example-kind"] as ExampleKind,
+                      variant: String(pre.properties["data-example-variant"]),
+                      content: contents[i],
+                    },
+                  ]
+                : [],
+            );
+            return <CodeTabs examples={examples} locale={locale} />;
           },
           table: ({ children }) => (
             <Box

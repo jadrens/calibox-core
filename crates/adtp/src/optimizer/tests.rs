@@ -603,11 +603,16 @@ fn retx_weak_token_downgrades_cached_peak_after_lease_release() {
     // Driver 1 borrows lease, takes Weak identity token, then releases Arc lease once Resume finishes.
     let lease1 = cache.borrow_retx(ip, 1).unwrap();
     let weak1 = Arc::downgrade(&lease1);
-    assert!(cache.borrow_retx(ip, 1).is_none(), "active lease blocks concurrent borrow");
+    assert!(
+        cache.borrow_retx(ip, 1).is_none(),
+        "active lease blocks concurrent borrow"
+    );
     drop(lease1);
 
     // Concurrent driver 2 can now borrow immediately after lease release!
-    let lease2 = cache.borrow_retx(ip, 1).expect("concurrent borrow succeeds after release");
+    let lease2 = cache
+        .borrow_retx(ip, 1)
+        .expect("concurrent borrow succeeds after release");
     drop(lease2);
 
     // 2+ RTTs later, Driver 1's PeakProbe confirms decline and saves using `weak1`.
@@ -667,9 +672,18 @@ fn fec_entries_do_not_starve_put_retx_and_store_evicts_global_lru() {
     cache2.put_at(ip2, mk_fec(20_000_000.0), base);
     cache2.put_retx_at(ip3, 1, mk_retx(8_000_000, base), None, base);
     assert_eq!(cache2.len(), 2);
-    assert!(cache2.get_at(ip1, base).is_none(), "oldest FEC ip1 should be evicted");
-    assert!(cache2.get_at(ip2, base).is_some(), "newer FEC ip2 should remain");
-    assert!(cache2.borrow_retx(ip3, 1).is_some(), "newly inserted retx ip3 must exist");
+    assert!(
+        cache2.get_at(ip1, base).is_none(),
+        "oldest FEC ip1 should be evicted"
+    );
+    assert!(
+        cache2.get_at(ip2, base).is_some(),
+        "newer FEC ip2 should remain"
+    );
+    assert!(
+        cache2.borrow_retx(ip3, 1).is_some(),
+        "newly inserted retx ip3 must exist"
+    );
 
     // 3) store() evicts globally older FEC entry instead of newer retx entry.
     // Right now ip2 was accessed (older than ip3 which was just borrowed above).
@@ -677,8 +691,14 @@ fn fec_entries_do_not_starve_put_retx_and_store_evicts_global_lru() {
     let _ = cache2.borrow_retx(ip3, 1).unwrap();
     cache2.put_at(ip4, mk_fec(30_000_000.0), base + Duration::from_secs(1));
     assert_eq!(cache2.len(), 2);
-    assert!(cache2.get_at(ip2, base + Duration::from_secs(1)).is_none(), "globally older ip2 must be evicted");
-    assert!(cache2.borrow_retx(ip3, 1).is_some(), "more recently accessed retx ip3 must survive");
+    assert!(
+        cache2.get_at(ip2, base + Duration::from_secs(1)).is_none(),
+        "globally older ip2 must be evicted"
+    );
+    assert!(
+        cache2.borrow_retx(ip3, 1).is_some(),
+        "more recently accessed retx ip3 must survive"
+    );
     assert!(cache2.get_at(ip4, base + Duration::from_secs(1)).is_some());
 }
 
@@ -1033,12 +1053,7 @@ fn resume_rejects_compressed_sparse_lossy_and_queued_trains() {
             40_000,
             start + Duration::from_micros(micros / 2),
         );
-        opt.on_startup_ack(
-            20 * 1024,
-            loss,
-            rtt,
-            start + Duration::from_micros(micros),
-        );
+        opt.on_startup_ack(20 * 1024, loss, rtt, start + Duration::from_micros(micros));
         assert!(opt.is_resuming_from_cache());
     }
 }
@@ -1243,12 +1258,7 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     assert!(reopen.seed_from_profile(&warm_profile(2_500_000.0)));
     reopen.on_resume_sent(RESUME_TRAIN_BYTES);
     for n in 0..=10 {
-        reopen.on_startup_ack(
-            4096,
-            false,
-            40_000,
-            start + Duration::from_micros(1250 * n),
-        );
+        reopen.on_startup_ack(4096, false, 40_000, start + Duration::from_micros(1250 * n));
     }
     assert!(reopen.is_resuming_from_cache());
 
@@ -1299,10 +1309,18 @@ fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
         }
         assert_eq!(opt.y(), 0.0, "dial={dial}: no redundancy on a clean link");
         let onset = opt.on_loss_onset(0.08, 3.0, 0);
-        assert!(onset.y >= 0.10, "dial={dial}: sub-RTT onset must protect, y={}", onset.y);
+        assert!(
+            onset.y >= 0.10,
+            "dial={dial}: sub-RTT onset must protect, y={}",
+            onset.y
+        );
         opt.set_interval_app_limited(true);
         let closed = opt.on_observation(window(40.0, 2_500_000.0, 20, 90));
-        assert!(closed.y >= 0.10, "dial={dial}: RTT close must keep protection, y={}", closed.y);
+        assert!(
+            closed.y >= 0.10,
+            "dial={dial}: RTT close must keep protection, y={}",
+            closed.y
+        );
         assert_eq!(opt.policer_cooldown, 0, "dial={dial}");
         assert!(opt.w_max_ratio.is_none(), "dial={dial}");
     }
@@ -1441,4 +1459,355 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
         opt.src_pkt_rate = 500.0;
         opt.src_byte_rate = 600_000.0;
     });
+}
+
+/// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.
+fn run_lagged_link(
+    opt: &mut UtilityOptimizer,
+    capacity: f64,
+    rtt_us: f64,
+    lag: usize,
+    windows: usize,
+) -> Vec<f64> {
+    let mut sent = VecDeque::from(vec![opt.decision().pacing_rate_bps / 1.035; lag]);
+    let mut delivered = Vec::new();
+    for _ in 0..windows {
+        let rate = sent.pop_front().unwrap().min(capacity);
+        let pkts = (rate * rtt_us.min(OBS_WINDOW_MAX_US) / 1e6 / 1300.0) as u64;
+        let d = opt.on_observation(UtilityObservation {
+            rtt_us,
+            d_avg_us: rtt_us,
+            d_p95_us: rtt_us,
+            goodput_bps: rate,
+            delivery_rate_bps: rate,
+            phys_lost: 0,
+            phys_received: pkts,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        });
+        sent.push_back(d.pacing_rate_bps / 1.035);
+        delivered.push(rate);
+    }
+    delivered
+}
+
+/// A probe is acknowledged one round trip after it was sent. Judged any earlier it always
+/// fails, and a sender that left startup early then needs many seconds to find the capacity.
+#[test]
+fn steady_probe_waits_for_its_own_acknowledgements() {
+    for (rtt_us, lag) in [(40_000.0, 1), (120_000.0, 1), (300_000.0, 3)] {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.phase = OptPhase::Steady;
+        opt.bw_window = [0.0; 12];
+        opt.push_bw_sample(3_000_000.0);
+        opt.g_max_bps = 3_000_000.0;
+        opt.has_bw_sample = true;
+        opt.observe_min_rtt(rtt_us);
+        let got = run_lagged_link(&mut opt, 12_000_000.0, rtt_us, lag + 1, 80);
+        assert!(
+            got[40..].iter().any(|r| *r >= 11_000_000.0),
+            "rtt {rtt_us}: {:?}",
+            got.iter().map(|r| (*r / 1e5) as u32).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Five percent loss that leaves delivery growing is the path's own and must not slow
+/// startup down. The same loss once delivery stops following the sender is an overload.
+#[test]
+fn startup_opens_up_under_random_loss_but_not_under_overload() {
+    let window = |opt: &mut UtilityOptimizer, rate: f64| {
+        let pkts = (rate * 0.1 / 1300.0) as u64;
+        opt.on_observation(UtilityObservation {
+            rtt_us: 100_000.0,
+            d_avg_us: 100_000.0,
+            d_p95_us: 100_000.0,
+            goodput_bps: rate,
+            delivery_rate_bps: rate,
+            phys_lost: pkts / 20,
+            phys_received: pkts - pkts / 20,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        });
+    };
+    let growth = |opt: &mut UtilityOptimizer| {
+        let before = opt.startup_cwnd_bytes;
+        opt.on_ack_progress(10_000);
+        (opt.startup_cwnd_bytes - before) / 10_000.0
+    };
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(100_000.0);
+    for rate in [1e6, 2e6, 4e6] {
+        window(&mut opt, rate);
+        assert!(opt.startup_loss_random);
+    }
+    assert!(growth(&mut opt) > 1.5);
+    assert!(
+        opt.x() * (1.0 + opt.y()) > 2.3,
+        "x={} y={}",
+        opt.x(),
+        opt.y()
+    );
+    window(&mut opt, 4e6);
+    assert!(!opt.startup_loss_random);
+    assert!(growth(&mut opt) <= 1.0);
+}
+
+/// High loss counts as the path's own only if it was there at a lower rate already.
+#[test]
+fn startup_accepts_high_loss_only_if_it_did_not_come_with_the_rate() {
+    let random_after = |losses: [u64; 3]| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(100_000.0);
+        for (rate, percent) in [1e6, 2e6, 4e6].into_iter().zip(losses) {
+            let pkts = (rate * 0.1 / 1300.0) as u64;
+            opt.on_observation(UtilityObservation {
+                rtt_us: 100_000.0,
+                d_avg_us: 100_000.0,
+                d_p95_us: 100_000.0,
+                goodput_bps: rate,
+                delivery_rate_bps: rate,
+                phys_lost: pkts * percent / 100,
+                phys_received: pkts - pkts * percent / 100,
+                burst_len: 1.0,
+                rank_deficit: 0,
+            });
+        }
+        opt.phase == OptPhase::ColdStart && opt.startup_loss_random
+    };
+    assert!(random_after([20, 20, 22]));
+    assert!(!random_after([0, 0, 22]));
+}
+
+/// Bulk traffic relies on retransmission: a loss estimate alone must not bring repairs back.
+#[test]
+fn repair_share_covers_loss_only_when_the_plan_repairs() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.p_base = 0.2;
+    opt.p_slow = 0.2;
+    opt.p_fast = 0.2;
+    opt.y = 0.1;
+    opt.last_app_limited = true;
+    opt.last_unqueued = true;
+    opt.plan.y = 0.0;
+    assert_eq!(opt.repair_share(), 0.0);
+    opt.plan.y = 0.1;
+    let y = opt.repair_share();
+    assert!(y / (1.0 + y) > 0.2, "{y}");
+    opt.last_app_limited = false;
+    assert_eq!(opt.repair_share(), opt.decision().y);
+}
+
+#[test]
+fn shallow_fifo_15ms_tail_drop_exits_startup_and_suppresses_fec() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    // Two clean ramp windows on a 100 Mbit/s (12.5 MB/s) link.
+    for (rtt_ms, rate) in [(120.0, 2_000_000.0), (120.0, 8_000_000.0)] {
+        opt.on_observation(window(rtt_ms, rate, 0, 200));
+    }
+    // Hit 15 ms shallow FIFO tail-drop: rtt jumps to 135 ms and drops 28%.
+    opt.on_observation(window(135.0, 12_500_000.0, 56, 144));
+    assert_eq!(
+        opt.phase,
+        OptPhase::Steady,
+        "15ms queue + tail-drop must exit ColdStart"
+    );
+    assert!(
+        opt.bw_est_bps <= 13_500_000.0,
+        "shallow FIFO tail-drop must not inflate bw_est_bps, got {}",
+        opt.bw_est_bps
+    );
+    // Subsequent steady window at the same shallow cliff locks W_max and keeps FEC suppressed.
+    opt.on_observation(window(135.0, 12_500_000.0, 30, 170));
+    assert!(
+        opt.y() <= 0.02,
+        "shallow FIFO tail-drop must keep FEC suppressed, got y={}",
+        opt.y()
+    );
+}
+
+#[test]
+fn probe_rtt_prevents_standing_queue_from_poisoning_d0_and_adopts_real_shift() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    for _ in 0..4 {
+        opt.on_observation(window(120.0, 12_500_000.0, 0, 200));
+    }
+    opt.phase = OptPhase::Steady;
+
+    // 1) Expired min_rtt jump to 135ms triggers ProbeRTT drain instead of shifting d0_us.
+    opt.observe_min_rtt(135_000.0);
+    assert_eq!(opt.probe_rtt_rtts, 2);
+    assert!((opt.d0_us() - 120_000.0).abs() < 1e-3);
+    // Draining reveals the true 120ms base RTT -> clears ProbeRTT and keeps d0_us at 120ms.
+    opt.on_observation(window(120.5, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert!(opt.d0_us() <= 121_000.0);
+
+    // 2) If RTT stays genuinely elevated across the 2-window drain, adopt the route shift.
+    opt.observe_min_rtt(160_000.0);
+    assert_eq!(opt.probe_rtt_rtts, 2);
+    opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 1);
+    opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert!(
+        opt.d0_us() >= 158_000.0,
+        "expected real route shift adoption, got {}",
+        opt.d0_us()
+    );
+}
+
+#[test]
+fn burst_loss_in_cold_start_does_not_trigger_raw_wall_cliff_and_releases_stale_cap() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    // Clean first window -> startup_min_loss = Some(0.0).
+    for rate in [1_500_000.0, 4_000_000.0, 9_000_000.0] {
+        opt.on_observation(window(120.0, rate, 0, 180));
+    }
+    assert_eq!(opt.phase, OptPhase::ColdStart);
+    // Early burst fragment during ColdStart must NOT trip raw_wall_cliff.
+    opt.on_observation(UtilityObservation {
+        rtt_us: 120_500.0,
+        d_avg_us: 120_500.0,
+        d_p95_us: 121_000.0,
+        goodput_bps: 7_500_000.0,
+        delivery_rate_bps: 8_800_000.0,
+        phys_lost: 35,
+        phys_received: 165,
+        burst_len: 1.7,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_none(),
+        "ColdStart burst fragment must not lock policer_bw_cap_bps"
+    );
+
+    // Even if a stale policer cap was set, non-overpushed burst loss below cap releases it.
+    opt.phase = OptPhase::Steady;
+    opt.w_max_ratio = Some(1.05);
+    opt.policer_bw_cap_bps = Some(12_000_000.0);
+    opt.policer_cap_rtts = 35;
+    opt.policer_cooldown = 0;
+    opt.p_base = 0.005;
+    opt.x = 1.00;
+    opt.y = 0.0;
+    opt.probing_bw = false;
+    opt.probe_pending = 0;
+    opt.prev_rtt_x = 1.0;
+    opt.on_observation(UtilityObservation {
+        rtt_us: 120_500.0,
+        d_avg_us: 120_500.0,
+        d_p95_us: 121_000.0,
+        goodput_bps: 9_000_000.0,
+        delivery_rate_bps: 9_500_000.0,
+        phys_lost: 14,
+        phys_received: 186,
+        burst_len: 3.2,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_none() && opt.w_max_ratio.is_none(),
+        "persistent below-cap burst loss must release stale policer cap"
+    );
+}
+
+#[test]
+fn steady_uniform_zero_queue_wall_triggers_raw_wall_cliff_and_holds_cap() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    for rate in [2_000_000.0, 6_000_000.0, 12_000_000.0] {
+        opt.on_observation(window(120.0, rate, 0, 200));
+    }
+    opt.phase = OptPhase::Steady;
+    opt.startup_min_loss = Some(0.0);
+    opt.l_burst = 1.1;
+    opt.p_base = 0.004;
+    opt.x = 1.20;
+    opt.y = 0.0;
+    opt.prev_rtt_x = 1.20;
+    opt.prev_rtt_wire_load = 1.20;
+    opt.on_observation(UtilityObservation {
+        rtt_us: 121_000.0,
+        d_avg_us: 121_000.0,
+        d_p95_us: 122_000.0,
+        goodput_bps: 10_000_000.0,
+        delivery_rate_bps: 12_100_000.0,
+        phys_lost: 40,
+        phys_received: 160,
+        burst_len: 1.1,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_some() && opt.w_max_ratio.is_some(),
+        "uniform zero-queue rate wall in Steady must set policer cap"
+    );
+    let cap_before = opt.policer_bw_cap_bps;
+    // Clean cruising at cap keeps policer_bw_cap_bps locked.
+    opt.on_observation(window(120.5, 11_900_000.0, 0, 200));
+    assert!(opt.policer_bw_cap_bps.is_some() && opt.policer_cap_rtts > 0);
+    assert!(cap_before.unwrap() <= 12_100_000.0);
+}
+
+/// Startup may take more rounds on a lossy path, as long as the rate still rises.
+#[test]
+fn startup_keeps_opening_while_the_rate_rises_without_a_queue() {
+    let phase_after = |rounds: u32, growth: f64, rtt_ms: f64| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(100_000.0);
+        let mut rate = 300_000.0;
+        for round in 0..rounds {
+            let rtt_ms = if round < 3 { 100.0 } else { rtt_ms };
+            opt.on_observation(window(rtt_ms, rate, 20, 80));
+            rate *= growth;
+        }
+        opt.phase
+    };
+    assert_eq!(phase_after(14, 1.2, 100.0), OptPhase::ColdStart);
+    assert_eq!(phase_after(14, 1.0, 100.0), OptPhase::Steady);
+    assert_eq!(phase_after(14, 1.2, 125.0), OptPhase::Steady);
+    assert_eq!(phase_after(21, 1.2, 100.0), OptPhase::Steady);
+}
+
+/// Repairs that are planned but not sent must not pass for overload: the loss estimate
+/// would stay low and the rate would no longer make up for the loss.
+#[test]
+fn held_back_repairs_do_not_hide_the_loss_rate_of_the_path() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    opt.phase = OptPhase::Steady;
+    opt.has_bw_sample = true;
+    opt.rtt_count = 20;
+    opt.startup_min_loss = Some(0.25);
+    opt.bw_est_bps = 3_000_000.0;
+    opt.g_max_bps = 3_000_000.0;
+    opt.p_base = 0.08;
+    opt.p_fast = 0.08;
+    opt.p_slow = 0.08;
+    for _ in 0..12 {
+        opt.x = 1.0;
+        opt.y = 0.4;
+        opt.plan.y = 0.0;
+        opt.on_observation(window(120.0, 2_100_000.0, 60, 140));
+    }
+    assert!(opt.p_base > 0.25, "p_base={}", opt.p_base);
+}
+
+/// A few late arrivals among many real losses are no proof that the path only reorders.
+#[test]
+fn spurious_losses_count_by_their_share_of_all_losses() {
+    let p_base_after = |lost: u64, spurious: u64| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.p_base = 0.3;
+        opt.p_fast = 0.3;
+        opt.p_slow = 0.3;
+        opt.recent_lost = lost as f64;
+        opt.on_spurious_losses(spurious);
+        opt.p_base
+    };
+    assert!(p_base_after(60, 4) > 0.25);
+    assert!(p_base_after(4, 4) < 0.08);
+    assert!(p_base_after(0, 6) < 0.04);
 }

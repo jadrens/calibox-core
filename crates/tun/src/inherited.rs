@@ -35,20 +35,24 @@ impl Device {
 impl PacketDevice for Device {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.0
-            .async_io(Interest::READABLE, |mut file| loop {
-                match file.read(buf) {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    other => return other,
+            .async_io(Interest::READABLE, |mut file| {
+                loop {
+                    match file.read(buf) {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        other => return other,
+                    }
                 }
             })
             .await
     }
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
         self.0
-            .async_io(Interest::WRITABLE, |mut file| loop {
-                match file.write(packet) {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    other => return other,
+            .async_io(Interest::WRITABLE, |mut file| {
+                loop {
+                    match file.write(packet) {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        other => return other,
+                    }
                 }
             })
             .await
@@ -114,7 +118,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Handler for NoopHandler {
-        async fn connect(&self, _flow: calibox_transport::Flow) -> Result<calibox_transport::Stream> {
+        async fn connect(
+            &self,
+            _flow: calibox_transport::Flow,
+        ) -> Result<calibox_transport::Stream> {
             anyhow::bail!("unused")
         }
     }

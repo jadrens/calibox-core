@@ -2,7 +2,7 @@ use super::dns_route::DnsRoute;
 use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result};
-use calibox_config::{Config, FindMode, LoadMode};
+use calibox_config::{Config, FindMode, LoadMode, Role};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -35,15 +35,21 @@ impl Engine {
                     proxies.push(builtin.into());
                 }
             }
-            selectors.push(calibox_group::Group {
-                name: "GLOBAL".into(),
-                kind: "select".into(),
-                hidden: None,
-                switch_behavior: calibox_group::SwitchBehavior::ResetConn,
-                proxies,
-            });
+            selectors.push(calibox_group::Group::select("GLOBAL", proxies));
         }
         let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
+        let disabled_nodes: HashSet<String> = cfg
+            .outbounds
+            .iter()
+            .filter(|n| n.disabled_reason().is_some())
+            .map(|n| n.name.clone())
+            .collect();
+        groups.set_disabled_nodes(&disabled_nodes);
+        let hc_wake = Arc::new(tokio::sync::Notify::new());
+        {
+            let wake = Arc::clone(&hc_wake);
+            groups.set_wake_hook(Arc::new(move || wake.notify_one()));
+        }
         let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
         let perf = cfg.perf.resolve();
         let select_store = if check {
@@ -66,6 +72,9 @@ impl Engine {
                 }
             }
         };
+        if let Some(prev) = previous.filter(|_| !check) {
+            groups.inherit_runtime_state(&prev.groups, &disabled_nodes);
+        }
         let route_store = if check {
             None
         } else if !cfg.config.persist.route {
@@ -128,9 +137,16 @@ impl Engine {
             &groups,
         )?;
         for setting in ["load-asndata", "load-geoip", "load-geosite"] {
-            let rules = router.ignored().iter().filter(|ignored| ignored.setting == setting).count();
+            let rules = router
+                .ignored()
+                .iter()
+                .filter(|ignored| ignored.setting == setting)
+                .count();
             if rules > 0 {
-                tracing::warn!(rules, "rules are left out because perf.route.{setting} is off");
+                tracing::warn!(
+                    rules,
+                    "rules are left out because perf.route.{setting} is off"
+                );
             }
         }
         // Unchanged settings keep the learned bandwidth and the filled buckets.
@@ -196,7 +212,11 @@ impl Engine {
             })
         });
         let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
-        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(dns.clone()));
+        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(
+            "DIRECT",
+            calibox_outbound::DirectOptions::default(),
+            dns.direct_upstream(),
+        ));
         let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
         let mut direct_udp_transform_nodes = HashSet::new();
@@ -214,73 +234,34 @@ impl Engine {
             "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
         });
         for node in &cfg.outbounds {
-            match node.kind.as_str() {
-                "direct" => {
-                    let options: calibox_outbound::DirectOptions = node.decode()?;
-                    options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
+            let label = node.protocol().map_or(node.kind.as_str(), |p| p.label);
+            match node.role() {
+                Role::Direct => {
+                    let upstream = dns.direct_upstream();
+                    let handler = calibox_outbound::build_direct(node, upstream, Some(&dns))?;
+                    nodes.insert(node.name.clone(), handler);
                     direct_nodes.insert(node.name.clone());
+                    reject_nodes.remove(&node.name);
+                    direct_binds
+                        .insert(node.name.clone(), calibox_outbound::node_bind_options(node));
                     direct_udp_transform_nodes.remove(&node.name);
-                    direct_binds.insert(node.name.clone(), bind.clone());
-                    reject_nodes.remove(&node.name);
-                    nodes.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            calibox_outbound::Direct::with_options_and_bind(
-                                dns.clone(),
-                                options,
-                                bind,
-                            )
-                            .with_name(&node.name),
-                        ),
-                    );
+                    if node.kind == "direct-lab" {
+                        let options: calibox_outbound::DirectLabOptions = node.decode()?;
+                        if options.prefer_quic.enable {
+                            quic_nodes.insert(node.name.clone());
+                        }
+                        if options.has_udp_transforms() {
+                            direct_udp_transform_nodes.insert(node.name.clone());
+                        }
+                    }
                     public_nodes[&node.name] = json!({
                         "name": node.name,
-                        "type": "Direct",
+                        "type": label,
                         "udp": true,
                         "history": []
                     });
                 }
-                "direct-lab" => {
-                    let options: calibox_outbound::DirectLabOptions = node.decode()?;
-                    options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
-                    direct_nodes.insert(node.name.clone());
-                    if options.prefer_quic.enable {
-                        quic_nodes.insert(node.name.clone());
-                    }
-                    if options.has_udp_transforms() {
-                        direct_udp_transform_nodes.insert(node.name.clone());
-                    } else {
-                        direct_udp_transform_nodes.remove(&node.name);
-                    }
-                    direct_binds.insert(node.name.clone(), bind.clone());
-                    reject_nodes.remove(&node.name);
-                    nodes.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            calibox_outbound::DirectLab::with_options_and_bind(
-                                dns.clone(),
-                                options,
-                                bind,
-                            )
-                            .with_name(&node.name),
-                        ),
-                    );
-                    public_nodes[&node.name] = json!({
-                        "name": node.name,
-                        "type": "DirectLab",
-                        "udp": true,
-                        "history": []
-                    });
-                }
-                "reject" => {
+                Role::Reject => {
                     reject_nodes.insert(node.name.clone());
                     direct_nodes.remove(&node.name);
                     direct_udp_transform_nodes.remove(&node.name);
@@ -292,26 +273,16 @@ impl Engine {
                         "history": []
                     });
                 }
-                other => {
+                Role::Proxy => {
                     direct_nodes.remove(&node.name);
                     direct_udp_transform_nodes.remove(&node.name);
                     direct_binds.remove(&node.name);
                     reject_nodes.remove(&node.name);
                     let outbound = dialers.handler(&node.name);
                     nodes.insert(node.name.clone(), outbound);
-                    let kind = match other {
-                        "http" | "https" => "Http",
-                        "socks5" => "Socks5",
-                        "hy2" => "Hysteria2",
-                        "tsubasa" => "Tsubasa",
-                        "wireguard" => "WireGuard",
-                        "tailscale" => "Tailscale",
-                        "vless" => "VLESS",
-                        k => k,
-                    };
                     let mut entry = json!({
                         "name": node.name,
-                        "type": kind,
+                        "type": label,
                         "udp": node.udp_enabled(),
                         "history": []
                     });
@@ -357,12 +328,8 @@ impl Engine {
         }
         let mut unauth_ports = HashSet::new();
         for listener in cfg.inbounds.iter().filter(|inbound| !inbound.extra) {
-            let key = match listener.node.kind.as_str() {
-                "mixed" => "mixed-port",
-                "tproxy" => "tproxy-port",
-                "http" => "port",
-                "socks5" => "socks-port",
-                _ => continue,
+            let Some(key) = listener.node.protocol().and_then(|p| p.port_key) else {
+                continue;
             };
             let has_auth = listener
                 .node
@@ -424,13 +391,12 @@ impl Engine {
             .iter()
             .filter_map(|i| {
                 let node = &i.node;
-                let inline_users = matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
+                let inline_users = node
+                    .protocol()
+                    .is_some_and(|p| p.local_proxy)
                     .then(|| node.option("users").and_then(Value::as_array))
                     .flatten();
-                let len = node
-                    .accounts
-                    .len()
-                    .max(inline_users.map_or(0, Vec::len));
+                let len = node.accounts.len().max(inline_users.map_or(0, Vec::len));
                 let list: Vec<_> = (0..len)
                     .map(|index| {
                         if let Some(acc_name) =
@@ -490,7 +456,9 @@ impl Engine {
             (None, crate::state::SavedRuntimeConfig::default())
         };
         let has_any_users = !cfg.users.is_empty() || !inbound_users.is_empty();
-        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users, cfg.perf.route);
+        let mut resolved_stats = cfg
+            .stats
+            .resolve(cfg.api.enable, has_any_users, cfg.perf.route);
         if let Some(p) = saved_runtime.stats_persist {
             resolved_stats.persist = p;
         }
@@ -566,10 +534,14 @@ impl Engine {
             if !initial_sniffing {
                 tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
             } else if perf.route.find_protocol == FindMode::Off {
-                tracing::warn!("PROTOCOL rules match nothing while perf.route.find-protocol is off");
+                tracing::warn!(
+                    "PROTOCOL rules match nothing while perf.route.find-protocol is off"
+                );
             }
         }
-        let process = saved_runtime.find_process.unwrap_or(perf.route.find_process);
+        let process = saved_runtime
+            .find_process
+            .unwrap_or(perf.route.find_process);
         if resolved_stats.apps
             && (process == FindMode::Off || perf.route.find_socket == FindMode::Off)
         {
@@ -593,7 +565,9 @@ impl Engine {
             log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
             process,
             sniffing: initial_sniffing,
-            unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
+            unified_delay: saved_runtime
+                .unified_delay
+                .unwrap_or(cfg.config.unified_delay),
         }));
         let router = Arc::new(parking_lot::RwLock::new(Arc::new(router)));
         let groups = Arc::new(groups);
@@ -620,15 +594,24 @@ impl Engine {
         // The nodes hold the resolver, so it must not keep them alive.
         let weak = Arc::downgrade(&dns_route);
         dns.set_route(Box::new(move |domain, origin| {
-            weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
+            weak.upgrade()
+                .ok_or(calibox_dns::Retired)?
+                .route(domain, origin)
         }));
         if !dns_route.quic_nodes.is_empty() {
             let weak = Arc::downgrade(&dns_route);
             dns.set_prefer_quic(Box::new(move |domain| weak.upgrade()?.prefer_quic(domain)));
         }
-        for name in cfg.dns.ns.iter().filter_map(|raw| calibox_dns::outbound_server(raw)) {
+        for name in cfg
+            .dns
+            .ns
+            .iter()
+            .filter_map(|raw| calibox_dns::outbound_server(raw))
+        {
             anyhow::ensure!(
-                cfg.outbounds.iter().any(|node| node.name == name && node.kind == "tailscale"),
+                cfg.outbounds
+                    .iter()
+                    .any(|node| node.name == name && node.kind == "tailscale"),
                 "dns.ns: ts://{name} is not the name of a Tailscale outbound"
             );
         }
@@ -694,16 +677,12 @@ impl Engine {
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
+            hc_wake,
             routing,
             pipeline,
             sniffer,
             mitm,
-            disabled_nodes: cfg
-                .outbounds
-                .iter()
-                .filter(|n| n.disabled_reason().is_some())
-                .map(|n| n.name.clone())
-                .collect(),
+            disabled_nodes,
             capabilities: calibox_transport::privilege::Capabilities::all(),
             warnings: Vec::new(),
         };
@@ -801,7 +780,10 @@ fn add_ignored(
     inactive: &mut Vec<calibox_route::InactiveRouteRule>,
 ) {
     for rule in dynamic.iter().filter(|rule| rule.enabled) {
-        let ignored = router.ignored().iter().find(|ignored| ignored.rule == rule.rule.trim());
+        let ignored = router
+            .ignored()
+            .iter()
+            .find(|ignored| ignored.rule == rule.rule.trim());
         if let Some(ignored) = ignored
             && !inactive.iter().any(|item| item.id == rule.id)
         {

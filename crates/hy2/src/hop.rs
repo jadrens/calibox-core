@@ -444,7 +444,9 @@ impl UdpPoller for Pollers {
         } else if any_pending {
             Poll::Pending
         } else {
-            Poll::Ready(Err(first_err.unwrap_or_else(|| io::Error::other("no hop sockets"))))
+            Poll::Ready(Err(
+                first_err.unwrap_or_else(|| io::Error::other("no hop sockets"))
+            ))
         }
     }
 }
@@ -502,9 +504,7 @@ impl AsyncUdpSocket for Listener {
                 }
             }
         }
-        if !any_pending
-            && let Some(err) = last_err
-        {
+        if !any_pending && let Some(err) = last_err {
             return Poll::Ready(Err(err));
         }
         Poll::Pending

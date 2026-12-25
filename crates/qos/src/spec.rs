@@ -28,8 +28,9 @@ impl Rate {
             .find(|c: char| !c.is_ascii_alphabetic() && c != '/')
             .unwrap_or(rest.len());
         let (unit, rest) = rest.split_at(end);
-        let bytes = value * unit_bytes(unit)
-            .with_context(|| format!("invalid rate unit {unit:?}: use e.g. MiB, MB or Mbps"))?;
+        let bytes = value
+            * unit_bytes(unit)
+                .with_context(|| format!("invalid rate unit {unit:?}: use e.g. MiB, MB or Mbps"))?;
         ensure!(
             bytes >= Self::MIN as f64 && bytes <= Self::MAX as f64,
             "rate must be between 1KiB/s and 1TiB/s"
@@ -188,7 +189,9 @@ mod tests {
         ] {
             assert_eq!(Rate::parse(raw).unwrap().0, bytes, "{raw}");
         }
-        for raw in ["", "100", "MiB", "100Mb", "100mib", "1.2.3MB", "10B", "9999TiB", "5MB2"] {
+        for raw in [
+            "", "100", "MiB", "100Mb", "100mib", "1.2.3MB", "10B", "9999TiB", "5MB2",
+        ] {
             assert!(Rate::parse(raw).is_err(), "{raw}");
         }
     }
@@ -201,11 +204,24 @@ mod tests {
         assert_eq!((limit.rate.0, limit.burst), (100 << 20, 2.0));
         assert_eq!(RuleQos::parse(&qos.to_string()).unwrap(), qos);
 
-        assert_eq!(RuleQos::parse("l10Mbps0.5s").unwrap().limit.unwrap().burst, 0.5);
+        assert_eq!(
+            RuleQos::parse("l10Mbps0.5s").unwrap().limit.unwrap().burst,
+            0.5
+        );
         assert_eq!(RuleQos::parse("l10Mbps").unwrap().limit.unwrap().burst, 1.0);
         assert_eq!(RuleQos::parse("l10MB:p5").unwrap().weight, Some(5));
         for raw in [
-            "", "p", "p0", "p10001", "p1:p2", "l5", "l5MB:l6MB", "l5MB0", "l5MB61", "x1", "p1:",
+            "",
+            "p",
+            "p0",
+            "p10001",
+            "p1:p2",
+            "l5",
+            "l5MB:l6MB",
+            "l5MB0",
+            "l5MB61",
+            "x1",
+            "p1:",
             "p1:l5MB2x",
         ] {
             assert!(RuleQos::parse(raw).is_err(), "{raw}");

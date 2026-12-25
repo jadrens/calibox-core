@@ -14,4 +14,5 @@ calibox-group = { path = "../group" }
 calibox-qos = { path = "../qos" }
 calibox-mitm = { path = "../mitm" }
 calibox-sniffer = { path = "../sniffer" }
+calibox-transport = { path = "../core" }
 calibox-tun = { path = "../tun" }

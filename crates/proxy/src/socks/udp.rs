@@ -1,12 +1,9 @@
-use anyhow::{Result, bail, ensure};
-use calibox_transport::Flow;
-use std::net::{IpAddr, SocketAddr};
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpStream, UdpSocket},
-};
+use anyhow::{Context, Result, bail, ensure};
+use calibox_transport::{AddressFormat, ConnectOptions, Flow, Host, Stream, Target};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use tokio::{io::AsyncReadExt, net::TcpStream};
 
-use super::{UDP_ASSOCIATE, address, command, put_address, reply};
+use super::{UDP_ASSOCIATE, command, read_target, reply};
 use crate::{Outbound, Session};
 
 const MAX_DATAGRAM: usize = 65535;
@@ -45,15 +42,15 @@ fn is_transient_udp_error(error: &std::io::Error) -> bool {
     false
 }
 
-async fn unpack(mut packet: &[u8]) -> Result<(String, u16, &[u8])> {
+async fn unpack(mut packet: &[u8]) -> Result<(Target, &[u8])> {
     ensure!(
         packet.starts_with(&[0, 0, 0]),
         "invalid or fragmented SOCKS5 UDP datagram"
     );
     packet = &packet[3..];
-    let (host, port) = address(&mut packet).await?;
-    ensure!(port != 0, "invalid SOCKS5 UDP port");
-    Ok((host, port, packet))
+    let target = read_target(&mut packet).await?;
+    ensure!(target.port != 0, "invalid SOCKS5 UDP port");
+    Ok((target, packet))
 }
 
 fn source_allowed(source: SocketAddr, client_ip: IpAddr, expected_port: u16) -> bool {
@@ -79,7 +76,9 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
     let mut sessions = calibox_transport::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
     sessions.set_reply_peer(|(_, header), peer| {
         header.truncate(3);
-        put_address(header, &peer.ip().to_canonical().to_string(), peer.port())
+        let peer = Target::new(peer.ip().to_canonical(), peer.port());
+        AddressFormat::SOCKS
+            .put(header, &peer)
             .expect("valid UDP peer");
     });
     loop {
@@ -105,23 +104,21 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
         if !source_allowed(source, client_ip, port) {
             continue;
         }
-        let Ok((host, target_port, data)) = unpack(&buffer[..len]).await else {
+        let Ok((target, data)) = unpack(&buffer[..len]).await else {
             continue;
         };
         if port == 0 {
             port = source.port();
         }
-        let flow = Flow {
-            source,
-            ..session.flow(host, target_port)
-        };
+        let mut flow = session.flow(target);
+        flow.origin.client.source = source;
         let header = buffer[..len - data.len()].to_vec();
         sessions.send((source, header), &session.handler, flow, data.to_vec());
     }
 }
 
 struct Associate {
-    control: calibox_transport::Stream,
+    control: Stream,
     socket: calibox_transport::udp::Association,
     header: Vec<u8>,
 }
@@ -131,92 +128,48 @@ pub async fn associate(
     flow: Flow,
 ) -> Result<calibox_transport::udp::Association> {
     let config = &outbound.config;
+    let options = ConnectOptions::default();
+    let (server, port) = (&config.server, config.port);
     // A nested CONNECT stream's physical peer is not the SOCKS5 server.
-    let (mut control, peer): (calibox_transport::Stream, String) = match &outbound.dialer {
-        Some(dialer) => (
-            dialer.tcp(&config.server, config.port).await?,
-            config
-                .server
-                .parse::<IpAddr>()
-                .map(|ip| ip.to_canonical().to_string())
-                .unwrap_or_else(|_| config.server.clone()),
-        ),
+    let (mut control, peer): (Stream, Host) = match &outbound.upstream.dialer {
+        Some(dialer) => {
+            let peer = match Host::from(server.as_str()) {
+                Host::Ip(ip) => ip.to_canonical().into(),
+                name => name,
+            };
+            (dialer.tcp(server, port).await?, peer)
+        }
         None => {
-            let socket = outbound.dial_direct().await?;
-            let peer = socket.peer_addr()?.ip().to_canonical();
-            (Box::new(socket), peer.to_string())
+            let socket = outbound.upstream.connect_tcp(server, port, &options);
+            let socket = socket.await.context("connecting to upstream proxy")?;
+            let peer = socket.peer_addr()?.ip().to_canonical().into();
+            (Box::new(socket), peer)
         }
     };
-    let unspecified = if peer.parse::<std::net::Ipv6Addr>().is_ok() {
-        "::"
+    let unspecified: IpAddr = if peer.ip().is_some_and(|ip| ip.is_ipv6()) {
+        Ipv6Addr::UNSPECIFIED.into()
     } else {
-        "0.0.0.0"
+        Ipv4Addr::UNSPECIFIED.into()
     };
-    let (relay, port) = command(
+    let relay = command(
         &mut control,
         config.auth.as_ref(),
         UDP_ASSOCIATE,
-        unspecified,
-        0,
+        &Target::new(unspecified, 0),
     )
     .await?;
-    ensure!(port != 0, "invalid SOCKS5 relay port");
-    let host = match relay.parse::<IpAddr>() {
-        Ok(ip) => {
-            let ip = ip.to_canonical();
-            if ip.is_unspecified() {
-                peer
-            } else {
-                ip.to_string()
-            }
-        }
-        Err(_) => relay,
+    ensure!(relay.port != 0, "invalid SOCKS5 relay port");
+    let host = match relay.host {
+        Host::Ip(ip) if ip.to_canonical().is_unspecified() => peer,
+        Host::Ip(ip) => ip.to_canonical().into(),
+        name => name,
     };
-    let socket: calibox_transport::udp::Association = if let Some(dialer) = &outbound.dialer {
-        dialer.udp(&host, port).await?
-    } else {
-        let addresses = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip.to_canonical(), port)],
-            Err(_) => {
-                calibox_transport::net::resolve_host(&host, port, outbound.resolver.as_deref())
-                    .await?
-            }
-        };
-        let addresses = outbound.bind.filter_addresses(&addresses)?;
-        let mut last_error = None;
-        let mut connected = None;
-        for addr in addresses {
-            let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-            let socket = match calibox_transport::net::udp_socket_with_bind(
-                addr.is_ipv4(),
-                &outbound.bind,
-            )
-            .and_then(UdpSocket::from_std)
-            {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
-                }
-            };
-            if let Err(error) = socket.connect(addr).await {
-                last_error = Some(error);
-                continue;
-            }
-            connected = Some(socket);
-            break;
-        }
-        let socket = match connected {
-            Some(socket) => socket,
-            None => match last_error {
-                Some(error) => return Err(error.into()),
-                None => bail!("no SOCKS5 UDP relay address for {host}"),
-            },
-        };
-        Box::new(calibox_transport::udp::Connected(socket))
-    };
+    let socket = outbound
+        .upstream
+        .udp(&host.text(), relay.port, &options)
+        .await?;
     let mut header = vec![0, 0, 0];
-    put_address(&mut header, &flow.host, flow.port)?;
+    AddressFormat::SOCKS.put(&mut header, &flow.target)?;
     Ok(Box::new(Associate {
         control,
         socket,
@@ -238,7 +191,7 @@ impl calibox_transport::udp::Datagram for Associate {
                 _ = self.control.read_u8() => bail!("SOCKS5 UDP association closed"),
                 result = self.socket.recv() => result?,
             };
-            if let Ok((_, _, data)) = unpack(&packet).await {
+            if let Ok((_, data)) = unpack(&packet).await {
                 let header_len = packet.len() - data.len();
                 packet.drain(..header_len);
                 return Ok(packet);
@@ -254,14 +207,26 @@ mod tests {
     #[test]
     fn unspecified_port_allows_multiple_client_ports_from_same_ip() {
         let client_ip: IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(source_allowed("127.0.0.1:40001".parse().unwrap(), client_ip, 0));
-        assert!(source_allowed("127.0.0.1:40002".parse().unwrap(), client_ip, 0));
+        assert!(source_allowed(
+            "127.0.0.1:40001".parse().unwrap(),
+            client_ip,
+            0
+        ));
+        assert!(source_allowed(
+            "127.0.0.1:40002".parse().unwrap(),
+            client_ip,
+            0
+        ));
         assert!(source_allowed(
             "[::ffff:127.0.0.1]:40003".parse().unwrap(),
             client_ip,
             0
         ));
-        assert!(!source_allowed("127.0.0.2:40001".parse().unwrap(), client_ip, 0));
+        assert!(!source_allowed(
+            "127.0.0.2:40001".parse().unwrap(),
+            client_ip,
+            0
+        ));
 
         // Explicit non-zero port remains enforced.
         assert!(source_allowed(

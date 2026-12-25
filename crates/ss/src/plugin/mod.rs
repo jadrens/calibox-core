@@ -5,7 +5,7 @@ pub(crate) mod v2ray;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use calibox_transport::Stream;
+use calibox_transport::{ConnectOptions, Stream, Upstream};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use self::{
     obfs::{HttpObfsClient, HttpObfsServer, ObfsConfig, ObfsMode, TlsObfsClient, TlsObfsServer},
     sip003::Sip003Process,
-    v2ray::V2rayConfig,
+    v2ray::{V2rayClient, V2rayServer},
 };
 
 /// SIP003 plugin options: either a standard SIP003 option string (`k=v;flag`) or a structured JSON object.
@@ -175,7 +175,7 @@ fn get_headers(map: &BTreeMap<String, Value>) -> Result<BTreeMap<String, String>
 pub(crate) enum ClientPlugin {
     None,
     Obfs(ObfsConfig),
-    V2ray(V2rayConfig),
+    V2ray(V2rayClient),
     External(Arc<Sip003Process>),
 }
 
@@ -183,7 +183,7 @@ pub(crate) enum ClientPlugin {
 pub(crate) enum ServerPlugin {
     None,
     Obfs(ObfsMode),
-    V2ray(V2rayConfig),
+    V2ray(V2rayServer),
     External {
         program: String,
         opts: Option<String>,
@@ -289,7 +289,7 @@ pub(crate) fn build_client_v2ray(
     let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
     let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
     let skip_cert_verify = get_bool(&map, &["disable-cert-verify"])?.unwrap_or(false);
-    Ok(ClientPlugin::V2ray(V2rayConfig::build_client(
+    Ok(ClientPlugin::V2ray(V2rayClient::new(
         host,
         path,
         tls,
@@ -306,16 +306,17 @@ pub(crate) fn build_client_sip003(
     chained: bool,
 ) -> Result<ClientPlugin> {
     let program = program.trim();
-    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
-    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    ensure!(
+        !program.is_empty(),
+        "SIP003 plugin executable must not be empty"
+    );
+    ensure!(
+        program != "shadow-tls",
+        "shadow-tls plugin is not supported"
+    );
     ensure!(!chained, "external SIP003 cannot use dialer-proxy");
     let opts_str = plugin_opts.map(PluginOpts::to_sip003_string);
-    let proc = Sip003Process::spawn_client(
-        program,
-        server_host,
-        server_port,
-        opts_str.as_deref(),
-    )?;
+    let proc = Sip003Process::spawn_client(program, server_host, server_port, opts_str.as_deref())?;
     Ok(ClientPlugin::External(Arc::new(proc)))
 }
 
@@ -357,7 +358,7 @@ pub(crate) fn build_server_v2ray(plugin_opts: Option<&PluginOpts>) -> Result<Ser
     let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
     let cert = get_str(&map, &["certificate", "cert"]);
     let key = get_str(&map, &["private-key", "key"]);
-    Ok(ServerPlugin::V2ray(V2rayConfig::build_server(
+    Ok(ServerPlugin::V2ray(V2rayServer::new(
         host,
         path,
         tls,
@@ -371,8 +372,14 @@ pub(crate) fn build_server_sip003(
     plugin_opts: Option<&PluginOpts>,
 ) -> Result<ServerPlugin> {
     let program = program.trim();
-    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
-    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    ensure!(
+        !program.is_empty(),
+        "SIP003 plugin executable must not be empty"
+    );
+    ensure!(
+        program != "shadow-tls",
+        "shadow-tls plugin is not supported"
+    );
     let opts = plugin_opts.map(PluginOpts::to_sip003_string);
     Ok(ServerPlugin::External {
         program: program.to_owned(),
@@ -389,19 +396,14 @@ impl ClientPlugin {
         &self,
         host: &str,
         port: u16,
-        tfo: bool,
-        dialer: Option<&calibox_transport::Dialer>,
-        resolver: Option<&calibox_transport::net::HostResolver>,
-        bind: &calibox_transport::net::BindOptions,
+        upstream: &Upstream,
+        options: &ConnectOptions,
     ) -> Result<Stream> {
         if let Self::External(proc) = self {
             let stream = proc.connect_local().await?;
             return Ok(Box::new(stream));
         }
-        let tcp: Stream = match dialer {
-            Some(d) => d.tcp(host, port).await?,
-            None => Box::new(crate::tfo::connect(host, port, tfo, resolver, bind).await?),
-        };
+        let tcp = upstream.tcp(host, port, options).await?;
         match self {
             Self::None => Ok(tcp),
             Self::Obfs(cfg) => match cfg.mode {
@@ -413,7 +415,7 @@ impl ClientPlugin {
                 ))),
                 ObfsMode::Tls => Ok(Box::new(TlsObfsClient::new(tcp, cfg.host.clone()))),
             },
-            Self::V2ray(cfg) => cfg.wrap_client(tcp).await,
+            Self::V2ray(cfg) => cfg.wrap(tcp).await,
             Self::External(_) => unreachable!(),
         }
     }
@@ -445,7 +447,7 @@ impl ServerPlugin {
             Self::None | Self::External { .. } => Ok(Box::new(tcp)),
             Self::Obfs(ObfsMode::Http) => Ok(Box::new(HttpObfsServer::new(tcp))),
             Self::Obfs(ObfsMode::Tls) => Ok(Box::new(TlsObfsServer::new(tcp))),
-            Self::V2ray(cfg) => cfg.wrap_server(tcp).await,
+            Self::V2ray(cfg) => cfg.wrap(Box::new(tcp)).await,
         }
     }
 }

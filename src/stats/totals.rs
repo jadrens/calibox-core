@@ -95,7 +95,7 @@ impl Totals {
             }
             Self::record_bucket(
                 &mut self.inbounds,
-                c.flow.inbound.as_str(),
+                c.flow.origin.client.inbound.as_str(),
                 None,
                 upload,
                 download,
@@ -117,12 +117,13 @@ impl Totals {
             );
             drop(chains);
 
+            let host = c.flow.target.host.text();
             let raw_domain = c
                 .route
                 .sniff_host
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| (!c.flow.host.is_empty()).then_some(c.flow.host.as_str()))
+                .or_else(|| (!host.is_empty()).then_some(&*host))
                 .unwrap_or("unknown");
             let domain_lower = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
             let domain_key = if domain_lower.is_empty() {
@@ -165,9 +166,7 @@ impl Totals {
             );
         }
 
-        if USERS
-            && let Some(user) = c.user_name.as_deref().filter(|s| !s.is_empty())
-        {
+        if USERS && let Some(user) = c.user_name.as_deref().filter(|s| !s.is_empty()) {
             Self::record_bucket(
                 &mut self.users,
                 user,
@@ -295,7 +294,10 @@ pub(super) fn grouped(map: BTreeMap<Arc<str>, BucketStat>) -> Value {
     )
 }
 
-pub(super) fn sorted_bucket_list(map: BTreeMap<Arc<str>, BucketStat>, include_app_meta: bool) -> Vec<Value> {
+pub(super) fn sorted_bucket_list(
+    map: BTreeMap<Arc<str>, BucketStat>,
+    include_app_meta: bool,
+) -> Vec<Value> {
     let mut entries: Vec<(Arc<str>, BucketStat)> = map.into_iter().collect();
     entries.sort_by(|(ka, a), (kb, b)| {
         let ta = a.upload.saturating_add(a.download);

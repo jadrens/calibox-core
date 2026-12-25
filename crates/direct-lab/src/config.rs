@@ -1,26 +1,13 @@
 use anyhow::{Result, ensure};
-use calibox_transport::net::{HappyEyeballs, TcpCongestion, TcpCongestionConfig};
+use calibox_transport::net::{Congestion, HappyEyeballsOptions, deserialize_congestion};
 use serde::{
     Deserialize, Deserializer,
     de::{self, Error as _, MapAccess, SeqAccess, Visitor},
 };
-use std::{fmt, path::PathBuf, time::Duration};
-use tokio::net::TcpStream;
+use std::{fmt, path::PathBuf};
 
 fn default_true() -> bool {
     true
-}
-
-fn default_try_delay_ms() -> u64 {
-    250
-}
-
-fn default_interleave() -> usize {
-    1
-}
-
-fn default_max_concurrent_try() -> usize {
-    4
 }
 
 pub(crate) const MAX_TLS_RECORD_LEN: usize = 16384;
@@ -28,63 +15,6 @@ const MAX_SPLIT_POINTS: usize = 16;
 const MAX_WRITE_DELAY_MS: u64 = 500;
 const MAX_TCP_DELAY_MS: u64 = 2000;
 const MAX_SIGNED_OFFSET: i32 = 16383;
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct HappyEyeballsOptions {
-    #[serde(default = "default_true")]
-    pub enable: bool,
-    #[serde(default = "default_try_delay_ms")]
-    pub try_delay_ms: u64,
-    #[serde(default)]
-    #[serde(rename = "enable-prioritize-ipv6")]
-    pub prioritize_ipv6: Option<bool>,
-    #[serde(default = "default_interleave")]
-    pub interleave: usize,
-    #[serde(default = "default_max_concurrent_try")]
-    pub max_concurrent_try: usize,
-}
-
-impl Default for HappyEyeballsOptions {
-    fn default() -> Self {
-        Self {
-            enable: true,
-            try_delay_ms: default_try_delay_ms(),
-            prioritize_ipv6: None,
-            interleave: default_interleave(),
-            max_concurrent_try: default_max_concurrent_try(),
-        }
-    }
-}
-
-/// Validated while decoding, so a decoded node never holds a bad value.
-fn deserialize_tcp_congestion<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<TcpCongestion>, D::Error> {
-    TcpCongestionConfig::deserialize(deserializer)?
-        .resolve()
-        .map_err(D::Error::custom)
-}
-
-/// Congestion control for the calibox -> target leg of one direct-lab outbound.
-#[derive(Clone, Debug)]
-pub struct DirectLabCongestion {
-    cc: TcpCongestion,
-    /// Separates this node's path history from other nodes.
-    scope: u64,
-}
-
-impl DirectLabCongestion {
-    /// Keeps the path history of the node `name` across reloads and restarts.
-    pub fn with_name(mut self, name: &str) -> Self {
-        self.scope = calibox_transport::net::congestion_scope("outbound", name);
-        self
-    }
-
-    pub fn apply(&self, socket: &TcpStream) -> Option<&'static str> {
-        calibox_transport::net::apply_tcp_congestion(socket, &self.cc, self.scope)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitPoint {
@@ -418,7 +348,10 @@ where
             Ok(T::from(v))
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
             let inner = M::deserialize(de::value::MapAccessDeserializer::new(map))?;
             Ok(T::from(inner))
         }
@@ -613,7 +546,12 @@ impl TcpSplitOptions {
     }
 
     pub(crate) fn uses_http_layout(&self) -> bool {
-        self.enable && self.position.as_slice().iter().any(|p| p.uses_http_layout())
+        self.enable
+            && self
+                .position
+                .as_slice()
+                .iter()
+                .any(|p| p.uses_http_layout())
     }
 }
 
@@ -782,10 +720,7 @@ impl HttpHostEvasionOptions {
             );
             ensure!(
                 !self.decoy_host.is_empty()
-                    && !self
-                        .decoy_host
-                        .bytes()
-                        .any(|b| b <= 0x20 || b == 0x7f),
+                    && !self.decoy_host.bytes().any(|b| b <= 0x20 || b == 0x7f),
                 "http-host-evasion.decoy-host must be a non-empty host without whitespace or control characters"
             );
         }
@@ -876,10 +811,7 @@ impl SynBaitPayload {
         if s.eq_ignore_ascii_case("random") {
             return Ok(Self::Random);
         }
-        if let Some(hex_part) = s
-            .strip_prefix("hex:")
-            .or_else(|| s.strip_prefix("HEX:"))
-        {
+        if let Some(hex_part) = s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:")) {
             let hex = hex_part.trim();
             if hex.is_empty() {
                 return Err("syn-bait.payload hex: must not be empty".to_owned());
@@ -1097,8 +1029,8 @@ pub struct DirectLabOptions {
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
     /// `None` keeps the system default.
-    #[serde(default, deserialize_with = "deserialize_tcp_congestion")]
-    pub tcp_congestion: Option<TcpCongestion>,
+    #[serde(default, deserialize_with = "deserialize_congestion")]
+    pub tcp_congestion: Option<Congestion>,
     #[serde(default)]
     pub tls_record_clienthello_split: TlsRecordClientHelloSplitOptions,
     #[serde(default)]
@@ -1119,20 +1051,7 @@ pub struct DirectLabOptions {
 
 impl DirectLabOptions {
     pub fn validate(&self) -> Result<()> {
-        if self.happy_eyeballs.enable {
-            ensure!(
-                (10..=5000).contains(&self.happy_eyeballs.try_delay_ms),
-                "happy-eyeballs.try-delay-ms must be between 10 and 5000"
-            );
-            ensure!(
-                (1..=8).contains(&self.happy_eyeballs.interleave),
-                "happy-eyeballs.interleave must be between 1 and 8"
-            );
-            ensure!(
-                (1..=16).contains(&self.happy_eyeballs.max_concurrent_try),
-                "happy-eyeballs.max-concurrent-try must be between 1 and 16"
-            );
-        }
+        self.happy_eyeballs.validate()?;
         self.tls_record_clienthello_split.validate()?;
         self.tcp_split.validate()?;
         self.tcp_oob.validate()?;
@@ -1187,21 +1106,5 @@ impl DirectLabOptions {
 
     pub fn has_udp_transforms(&self) -> bool {
         self.quic_crypto_split.enable || self.quic_crypto_bogus_frame.enable
-    }
-
-    pub fn congestion(&self) -> Option<DirectLabCongestion> {
-        self.tcp_congestion.clone().map(|cc| DirectLabCongestion {
-            cc,
-            scope: rand::random(),
-        })
-    }
-
-    pub fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
-        self.happy_eyeballs.enable.then(|| HappyEyeballs {
-            try_delay: Duration::from_millis(self.happy_eyeballs.try_delay_ms),
-            prioritize_ipv6: self.happy_eyeballs.prioritize_ipv6,
-            interleave: self.happy_eyeballs.interleave,
-            max_concurrent_try: self.happy_eyeballs.max_concurrent_try,
-        })
     }
 }

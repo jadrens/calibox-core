@@ -8,57 +8,163 @@ tag: outbounds
 
 # Shadowsocks 出站
 
-```yaml
-outbounds:
-  - name: upstream-ss                           # 名称，不能重复．必填
-    type: ss                                    # ss | ss2022．必填
-    server: ss.example.org                      # 域名或 IP．必填
-    port: 8388                                  # 1-65535．必填
-    cipher: chacha20-ietf-poly1305              # 见下文 cipher．必填
-    password: '<password>'                      # ss2022 填写 Base64 密钥
-    # user: alice                               # 代替 password，引用顶层 users
-    # enable-udp: true                          # 默认：true
-    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }．默认：false，ADTP 为 true
-    # udp-over-tcp-version: 2                   # 1 | 2，与 udp-over-tcp 同用．默认：2
-    <!-- quote: yaml-dial -->
+```yaml typical tcp
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:      # 默认的传输，可以省略整个 transport
+      type: tcp
+```
 
-    # transport:                                # 默认：type 为 tcp
-    #   type: tcp                               # 原生 TCP
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml full tcp
+<!-- quote: yaml-ss-outbound -->
 
-    # transport:                                # simple-obfs．transport 只能选择一种
-    #   type: tcp-plug-obfs
-    #   config:
-    #     mode: http                            # http | tls．默认：http
-    #     host: cover.example.org               # 伪装的域名．默认：server
-    #     uri: /                                # 用于 http 的路径．默认：/
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
 
-    # transport:                                # v2ray-plugin
-    #   type: ws-plug-v2ray
-    #   config:
-    #     host: ws.example.org                  # Host 和 SNI．默认：server
-    #     path: /ws                             # 与服务端相同．默认：/
-    #     mode: websocket                       # 唯一可用的值．默认：websocket
-    #     mux: false                            # 唯一可用的值．默认：false
-    #     tls: false                            # 默认：false
-    #     disable-cert-verify: false            # 接受任何证书．默认：false
-    #     # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml typical tcp-plug-obfs
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http
+        host: cover.example.org
+        uri: /
+```
 
-    # transport:                                # 外部 SIP003 插件
-    #   type: tcp-plug-sip003
-    #   config:
-    #     plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
-    #     # opts: 'mode=example'                # 插件的参数．默认：无
+```yaml full tcp-plug-obfs
+<!-- quote: yaml-ss-outbound -->
 
-    # transport:                                # ADTP，用于丢包的线路．不能与 dialer-proxy 同用
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-client -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http                            # http | tls．默认：http
+        host: cover.example.org               # 伪装的域名．默认：server
+        uri: /                                # 用于 http 的路径．默认：/
+        # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical ws-plug-v2ray
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org
+        path: /ws
+        tls: true
+```
+
+```yaml full ws-plug-v2ray
+<!-- quote: yaml-ss-outbound -->
+
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org                  # Host 和 SNI．默认：server
+        path: /ws                             # 与服务端相同．默认：/
+        mode: websocket                       # 唯一可用的值．默认：websocket
+        mux: false                            # 唯一可用的值．默认：false
+        tls: false                            # 默认：false
+        disable-cert-verify: false            # 接受任何证书．默认：false
+        # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
+        # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical tcp-plug-sip003
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin
+```
+
+```yaml full tcp-plug-sip003
+<!-- quote: yaml-ss-outbound -->
+
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+        # opts: 'mode=example'                # 插件的参数．默认：无
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
 ```
 
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022，两者字段相同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
@@ -134,7 +240,7 @@ openssl rand -base64 16
 
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
-是否通过 TCP 传输 UDP（UoT）．默认为 `false`．可以填写 `true`、版本号 `1` 或 `2`，也可以填写对象 `{ enabled: true, version: 2 }`．使用 `adtp-*` 传输时自动采用 UoT v2，此时不能设为 `false`，除非 `enable-udp` 为 `false`．
+是否通过 TCP 传输 UDP（UoT）．默认为 `false`．可以填写 `true`、版本号 `1` 或 `2`，也可以填写对象 `{ enabled: true, version: 2 }`．使用 `adtp-*` 传输时，默认（`false`）直接走带自动分片的原生 ADTP Datagram；显式设为 `true`、`1` 或 `2` 时仍走 ADTP 流内的 UoT．
 
 **`udp-over-tcp-version`**: `integer`
 
@@ -161,7 +267,7 @@ transport:
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | 内置的 simple-obfs，伪装成 HTTP 或 TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | 内置的 v2ray-plugin，使用 WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | 外部 SIP003 插件 |
-| [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+<!-- quote: adtp/table -->
 
 以下字段可用于除 `adtp-*` 和 `tcp-plug-sip003` 以外所有类型的 `config`：
 
@@ -175,9 +281,10 @@ transport:
 transport:
   type: tcp-plug-obfs
   config:
-    mode: http
-    host: cover.example.org
-    uri: /
+    mode: http                            # http | tls．默认：http
+    host: cover.example.org               # 伪装的域名．默认：server
+    uri: /                                # 用于 http 的路径．默认：/
+    # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`mode`**: `string`
@@ -194,13 +301,27 @@ transport:
 
 ### `type: ws-plug-v2ray`
 
-```yaml
+```yaml typical
 transport:
   type: ws-plug-v2ray
   config:
     host: ws.example.org
     path: /ws
     tls: true
+```
+
+```yaml full
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org                  # Host 和 SNI．默认：server
+    path: /ws                             # 与服务端相同．默认：/
+    mode: websocket                       # 唯一可用的值．默认：websocket
+    mux: false                            # 唯一可用的值．默认：false
+    tls: false                            # 默认：false
+    disable-cert-verify: false            # 接受任何证书．默认：false
+    # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
+    # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`host`**: `string`
@@ -237,8 +358,8 @@ WebSocket 路径，两端一致．默认为 `/`．
 transport:
   type: tcp-plug-sip003
   config:
-    plugin: /usr/local/bin/my-plugin
-    opts: 'mode=example'
+    plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+    # opts: 'mode=example'                # 插件的参数．默认：无
 ```
 
 **`plugin`**: `string`
@@ -251,23 +372,4 @@ transport:
 
 > 注意：该传输不支持 `interface-name`、`bind-address`、`routing-mark` 和 `dialer-proxy`．
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`：标准 UDP，不需要特权．
-- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
-- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
-- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
-
-三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．不支持 `dialer-proxy` 和 `allowed-dialer-group`．
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-client -->
+<!-- quote: adtp/sections-client -->

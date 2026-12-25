@@ -229,7 +229,8 @@ pub struct BatchSocket;
 impl BatchSocket {
     /// Best-effort enables `UDP_GRO` on `sock`. Returns `false` on unsupported
     /// platforms or kernels.
-    pub fn enable_gro(sock: &UdpSocket) -> bool {
+    pub fn enable_gro<'s>(sock: impl Into<socket2::SockRef<'s>>) -> bool {
+        let sock = sock.into();
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -295,7 +296,10 @@ impl BatchSocket {
     /// Receives a datagram (or coalesced `UDP_GRO` super-datagram on Linux) and
     /// its sender address. Returns `(bytes_read, peer, gro_segment_size)` where
     /// `gro_segment_size == 0` indicates a single uncoalesced datagram.
-    pub fn recv_gro_from(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, usize)> {
+    pub fn recv_gro_from(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, usize)> {
         #[cfg(target_os = "linux")]
         {
             recv_gro_linux(sock, buf, true).map(|(n, addr, seg)| (n, addr.unwrap(), seg))
@@ -552,7 +556,8 @@ fn sendmmsg_once(
     use std::os::fd::AsRawFd;
 
     // SAFETY: `CMSG_SPACE` is a pure size calculation on Linux.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as libc::c_uint) } as usize;
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as libc::c_uint) } as usize;
     let can_gso = use_gso && cmsg_space <= std::mem::size_of::<CmsgBuf>();
 
     let sock_addr = dest.map(socket2::SockAddr::from);
@@ -729,10 +734,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while got.len() < 3 {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let (n, _peer, seg) = tokio::time::timeout(rem, BatchSocket::recv_gro_from_async(&rx, &mut buf))
-                .await
-                .expect("timed out waiting for batch UDP packets")
-                .unwrap();
+            let (n, _peer, seg) =
+                tokio::time::timeout(rem, BatchSocket::recv_gro_from_async(&rx, &mut buf))
+                    .await
+                    .expect("timed out waiting for batch UDP packets")
+                    .unwrap();
             if seg > 0 && seg < n {
                 for chunk in buf[..n].chunks(seg) {
                     got.push(chunk.to_vec());

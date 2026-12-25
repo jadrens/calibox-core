@@ -8,91 +8,229 @@ tag: inbounds
 
 # VLESS 入站
 
-```yaml
-inbounds:
-  - name: local-vless                           # 名称，不能重复．必填
-    type: vless                                 # 必填
-    listen: '0.0.0.0:443'                       # IP:port 或列表．必填
-    # interface-name: eth0                      # 绑定网卡．默认：不绑定
-    users:                                      # 至少一个
-      - uuid: '<UUID>'                          # 不能重复
-        # transconf-override:                   # 仅对该用户生效，仅用于 REALITY．默认：无
-        #   flow: xtls-rprx-vision              # 默认：同 config
-        #   vision-seed: { packets: 2 }         # 默认：同 config
-      # - user: alice                           # 或引用顶层 users
-    # decryption: none                          # none | mlkem768x25519plus 字符串．默认：none
-    # enable-udp: true                          # 默认：true
-
-    transport:                                  # 只能选择一种．默认：type 为 tcp
-      type: dirtls-reality-vision               # 或 reality-vision，不填写 splice-secret
+```yaml typical dirtls-reality-vision
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: dirtls-reality-vision
       config:
-        server-names: [cover.example.org]       # target 的 SNI，只有一个时可用 server-name．必填
-        target: 'cover.example.org:443'         # 其他访问者看到的网站．必填
-        private-key: '<X25519 private key>'     # 必填
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # 其他访问者看到的网站
+        private-key: '<X25519 private key>'
+        splice-secret: '<splice secret>'
+        short-ids: ['<short id>']
+```
+
+```yaml full dirtls-reality-vision
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: dirtls-reality-vision
+      config:
         splice-secret: '<splice secret>'        # 与客户端相同．必填
-        short-ids: ['<short id>']               # 只有一个时可用 short-id．默认：一个空标识
-        # flow: xtls-rprx-vision                # 唯一可用的值
-        # mldsa65-seed: '<ML-DSA-65 seed>'      # 后量子签名．默认：无
-        # max-time-diff: 60000                  # 允许的时钟偏差毫秒数，0 表示不限制．默认：60000
-        # ver-limit:                            # 允许的客户端版本．默认：全部
-        #   enable: true                        # 默认：true
-        #   min: '1.8.0'                        # 默认：不限制
-        #   max: '26.3.27'                      # 默认：不限制
-        # xver: 0                               # 发往 target 的 PROXY protocol：0 | 1 | 2．默认：0
-        # fallbacks:                            # 匹配的连接使用其他目标．默认：[]
-        #   - dest: '127.0.0.1:8443'            # 写法同 target．必填
-        #     name: cover.example.org           # SNI．默认：不限
-        #     alpn: h2                          # 默认：不限
-        #     path: /                           # HTTP 路径的开头．默认：不限
-        #     xver: 0                           # 0 | 1 | 2．默认：0
-        #     rxcap:                            # 来自访问者方向的限速．默认：无
-        #       after: 64 KiB                   # 此前不限速．默认：0
-        #       rate: 1 MiB/s                   # 默认：不限速
-        #       burst-rate: 2 MiB/s             # 默认：同 rate
-        #     txcap: { rate: 16 Mbps }          # 发往访问者方向的限速．默认：无
-        <!-- quote: yaml-vision-seed -->
-        # enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
-        # tcp-congestion:                       # 默认：dirtls-reality-vision 为以下值，否则为系统设置
-        #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
-        <!-- quote: yaml-tcp-congestion -->
+        <!-- quote: yaml-reality-server -->
+```
 
-    # transport:                                      # 使用自己证书的 TLS
-    #   type: tls
-    #   config:
-    #     <!-- quote: yaml-tls-server -->
-    #     # alpn: [h2, http/1.1]                      # 默认：无
-    #     # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml typical reality-vision
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality-vision
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # 其他访问者看到的网站
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+```
 
-    # transport:                                        # WebSocket
-    #   type: wss                                       # 或 ws，不填写 tls
-    #   config:
-    #     <!-- quote: yaml-ws -->
-    #     # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
-    #     tls:                                          # wss 必填
-    #       <!-- quote: yaml-tls-server -->
-    #       # alpn: [http/1.1]                          # 默认：无
+```yaml full reality-vision
+<!-- quote: yaml-vless-inbound -->
 
-    # transport:                                        # XHTTP
-    #   type: xhttp
-    #   config:
-    #     <!-- quote: yaml-xhttp-common -->
-    #     <!-- quote: yaml-xhttp-server -->
-    #     # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
-    #     tls:                                          # 默认：无，使用明文 HTTP
-    #       <!-- quote: yaml-tls-server -->
-    #       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
+    transport:
+      type: reality-vision
+      config:
+        <!-- quote: yaml-reality-server -->
+```
 
-    # transport:                                # ADTP，用于丢包的线路
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-server -->
+```yaml typical tls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: tls
+      config:
+        certs:
+          - cert-file: ./certs/fullchain.pem
+            key-file: ./certs/key.pem
+```
 
-    # transport:                                # 裸 TCP．默认值
-    #   type: tcp
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+```yaml full tls
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: tls
+      config:
+        <!-- quote: yaml-tls-server -->
+        # alpn: [h2, http/1.1]                      # 默认：无
+        # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical ws
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: ws
+      config:
+        path: /ws
+```
+
+```yaml full ws
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: ws
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+```
+
+```yaml typical wss
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: wss
+      config:
+        path: /ws
+        tls:
+          certs:
+            - cert-file: ./certs/fullchain.pem
+              key-file: ./certs/key.pem
+```
+
+```yaml full wss
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: wss
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tls:                                          # wss 必填
+          <!-- quote: yaml-tls-server -->
+          # alpn: [http/1.1]                          # 默认：无
+```
+
+```yaml typical xhttp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: xhttp
+      config:
+        path: /xhttp
+        tls:
+          certs:
+            - cert-file: ./certs/fullchain.pem
+              key-file: ./certs/key.pem
+```
+
+```yaml full xhttp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: xhttp
+      config:
+        <!-- quote: yaml-xhttp-common -->
+        <!-- quote: yaml-xhttp-server -->
+        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tls:                                          # 默认：无，使用明文 HTTP
+          <!-- quote: yaml-tls-server -->
+          alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
+```
+
+```yaml typical tcp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:      # 默认的传输，可以省略整个 transport
+      type: tcp
+```
+
+```yaml full tcp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
@@ -111,7 +249,7 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `ebpf-iface` 或 `tun-name`．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `driver-iface` 或 `tun-name`．
 
 **`users`**: `对象列表`
 
@@ -156,7 +294,7 @@ transport:
 | [`wss`](#type-wss) | WebSocket 加 TLS |
 | [`xhttp`](#type-xhttp) | 用普通 HTTP 请求承载，与 Xray 的 XHTTP 对应 |
 | `tcp` | 裸 TCP．省略 `transport` 时的默认值 |
-| [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+<!-- quote: adtp/table -->
 
 以下字段可用于除 `adtp-*` 以外所有类型的 `config`：
 
@@ -166,15 +304,23 @@ transport:
 
 ### `type: dirtls-reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: dirtls-reality-vision
   config:
     server-names: [cover.example.org]
-    target: 'cover.example.org:443'
-    private-key: '<X25519 私钥>'
-    splice-secret: '<共享拼接密钥>'
-    short-ids: ['<短标识>']
+    target: 'cover.example.org:443'       # 其他访问者看到的网站
+    private-key: '<X25519 private key>'
+    splice-secret: '<splice secret>'
+    short-ids: ['<short id>']
+```
+
+```yaml full
+transport:
+  type: dirtls-reality-vision
+  config:
+    splice-secret: '<splice secret>'        # 与客户端相同．必填
+    <!-- quote: yaml-reality-server -->
 ```
 
 **`server-name` / `server-names`**: `string` / `字符串列表`
@@ -238,14 +384,21 @@ Vision 填充参数．可选．支持 `dirtls-reality-vision` 与 `reality-visio
 
 ### `type: reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: reality-vision
   config:
     server-names: [cover.example.org]
-    target: 'cover.example.org:443'
-    private-key: '<X25519 私钥>'
-    short-ids: ['<短标识>']
+    target: 'cover.example.org:443'       # 其他访问者看到的网站
+    private-key: '<X25519 private key>'
+    short-ids: ['<short id>']
+```
+
+```yaml full
+transport:
+  type: reality-vision
+  config:
+    <!-- quote: yaml-reality-server -->
 ```
 
 `config` 的字段与 [`dirtls-reality-vision`](#type-dirtls-reality-vision) 相同，有两处区别：
@@ -255,13 +408,22 @@ transport:
 
 ### `type: tls`
 
-```yaml
+```yaml typical
 transport:
   type: tls
   config:
     certs:
       - cert-file: ./certs/fullchain.pem
         key-file: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: tls
+  config:
+    <!-- quote: yaml-tls-server -->
+    # alpn: [h2, http/1.1]                      # 默认：无
+    # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`certs`**: `对象列表`
@@ -282,11 +444,19 @@ TLS ALPN 列表．可选，省略时不协商 ALPN．
 
 ### `type: ws`
 
-```yaml
+```yaml typical
 transport:
   type: ws
   config:
     path: /ws
+```
+
+```yaml full
+transport:
+  type: ws
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`path`**: `string`
@@ -307,7 +477,7 @@ transport:
 
 ### `type: wss`
 
-```yaml
+```yaml typical
 transport:
   type: wss
   config:
@@ -318,6 +488,17 @@ transport:
           key-file: ./certs/key.pem
 ```
 
+```yaml full
+transport:
+  type: wss
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+    tls:                                          # wss 必填
+      <!-- quote: yaml-tls-server -->
+      # alpn: [http/1.1]                          # 默认：无
+```
+
 包含 [`ws`](#type-ws) 的全部字段，另加：
 
 **`tls`**: [`object`](#type-tls)
@@ -326,16 +507,27 @@ TLS 参数，必填．字段与 [`type: tls`](#type-tls) 的 `config` 相同．
 
 ### `type: xhttp`
 
-```yaml
+```yaml typical
 transport:
   type: xhttp
   config:
     path: /xhttp
-    mode: auto
     tls:
       certs:
         - cert-file: ./certs/fullchain.pem
           key-file: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: xhttp
+  config:
+    <!-- quote: yaml-xhttp-common -->
+    <!-- quote: yaml-xhttp-server -->
+    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+    tls:                                          # 默认：无，使用明文 HTTP
+      <!-- quote: yaml-tls-server -->
+      alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
 ```
 
 **`path`**: `string`
@@ -358,26 +550,7 @@ TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`
 
 <!-- quote: xhttp-server -->
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`：标准 UDP，不需要特权．
-- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
-- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
-- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
-
-三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-server -->
+<!-- quote: adtp/sections-server -->
 
 <!-- quote: vision-seed -->
 

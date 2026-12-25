@@ -1,0 +1,3 @@
+# Commits that only change the format. GitHub skips them in blame views. Locally:
+#   git blame --ignore-revs-file .git-blame-ignore-revs <file>
+51dbdc4aca4d04b69ca3993dc1399bbcaed4b64a

@@ -3,6 +3,10 @@ name = "calibox-inbound"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Its license forbids commercial use, so normal builds leave it out.
+tsubasa = ["dep:calibox-tsubasa"]
+
 [dependencies]
 calibox-ss = { path = "../ss" }
 anyhow = "1"
@@ -13,10 +17,10 @@ calibox-transport = { path = "../core" }
 calibox-config = { path = "../config" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
-calibox-tsubasa = { path = "../tsubasa" }
+calibox-tsubasa = { path = "../tsubasa", optional = true }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
-calibox-adtp = { path = "../adtp" }
+calibox-link = { path = "../link" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"

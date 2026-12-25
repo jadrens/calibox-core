@@ -51,7 +51,11 @@ impl Format {
     /// conversion then reports what is missing.
     pub fn detect(doc: &Value) -> Self {
         let Some(root) = doc.as_object() else {
-            return if doc.is_array() { Self::Xray } else { Self::Clash };
+            return if doc.is_array() {
+                Self::Xray
+            } else {
+                Self::Clash
+            };
         };
         if ["proxies", "proxy-groups", "proxy-providers", "rules"]
             .iter()
@@ -60,11 +64,13 @@ impl Format {
             return Self::Clash;
         }
         let entry_has = |key: &str| {
-            ["outbounds", "inbounds", "endpoints"].iter().any(|section| {
-                util::array(root, section)
-                    .iter()
-                    .any(|item| item.get(key).is_some())
-            })
+            ["outbounds", "inbounds", "endpoints"]
+                .iter()
+                .any(|section| {
+                    util::array(root, section)
+                        .iter()
+                        .any(|item| item.get(key).is_some())
+                })
         };
         if root.get("routing").is_some_and(Value::is_object) || entry_has("protocol") {
             Self::Xray

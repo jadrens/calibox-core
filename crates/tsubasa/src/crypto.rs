@@ -264,7 +264,11 @@ pub(crate) fn aead_seal_detached(
 ) -> Result<[u8; TAG_SIZE]> {
     let aead = new_gcm(key);
     let tag = aead
-        .seal_in_place_separate_tag(AwsNonce::assume_unique_for_key(*nonce), Aad::from(aad), in_out)
+        .seal_in_place_separate_tag(
+            AwsNonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            in_out,
+        )
         .map_err(|_| CryptoError::AuthFailed)?;
     let mut out = [0u8; TAG_SIZE];
     out.copy_from_slice(tag.as_ref());
@@ -938,8 +942,8 @@ impl Session {
 
         let nonce = nonce_for(ctr);
         let aad = [
-            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10],
-            out[11],
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9],
+            out[10], out[11],
         ];
         let tag = phase_keys
             .send
@@ -1262,14 +1266,20 @@ mod tests {
         assert_eq!(ctr, 10);
         assert_eq!(pt, 10u64.to_be_bytes());
         assert!(matches!(
-            server.open(&packets[10]).unwrap_err().downcast_ref::<CryptoError>(),
+            server
+                .open(&packets[10])
+                .unwrap_err()
+                .downcast_ref::<CryptoError>(),
             Some(CryptoError::Replay)
         ));
 
         // Advance head past REPLAY_WINDOW from packet 0.
         server.open(&packets[REPLAY_WINDOW as usize + 10]).unwrap();
         assert!(matches!(
-            server.open(&packets[0]).unwrap_err().downcast_ref::<CryptoError>(),
+            server
+                .open(&packets[0])
+                .unwrap_err()
+                .downcast_ref::<CryptoError>(),
             Some(CryptoError::ReplayTooOld)
         ));
     }
@@ -1288,7 +1298,10 @@ mod tests {
         tampered[last] ^= 0x01;
 
         assert!(matches!(
-            server.open(&tampered).unwrap_err().downcast_ref::<CryptoError>(),
+            server
+                .open(&tampered)
+                .unwrap_err()
+                .downcast_ref::<CryptoError>(),
             Some(CryptoError::AuthFailed)
         ));
         // Authentic packet with same counter must still succeed.
@@ -1303,7 +1316,14 @@ mod tests {
         let now = unix_now();
         let init = client_hello_versions(&psk, CAP_STREAM, 1, 1, now).unwrap();
         let (err, refusal) = cache
-            .accept_init_versions(std::slice::from_ref(&psk), &init.bytes, CAP_STREAM, 2, 2, now)
+            .accept_init_versions(
+                std::slice::from_ref(&psk),
+                &init.bytes,
+                CAP_STREAM,
+                2,
+                2,
+                now,
+            )
             .unwrap_err();
         let ve = err.downcast_ref::<VersionError>().expect("VersionError");
         assert_eq!(ve.peer_min, 1);
@@ -1324,10 +1344,7 @@ mod tests {
         let mut w = ReplayWindow::new();
         let head = 3 * REPLAY_WINDOW;
         assert_eq!(w.admit(head), ReplayVerdict::Accepted);
-        assert_eq!(
-            w.admit(head - (REPLAY_WINDOW - 1)),
-            ReplayVerdict::Accepted
-        );
+        assert_eq!(w.admit(head - (REPLAY_WINDOW - 1)), ReplayVerdict::Accepted);
         assert_eq!(w.admit(head - REPLAY_WINDOW), ReplayVerdict::TooOld);
 
         // Compare against unbounded reference window using deterministic xorshift stream.

@@ -81,7 +81,14 @@ fn ensure_link_up_and_mtu(name: &str, mtu: u16) -> io::Result<()> {
 
     let mut mtu_req = base_ifr;
     // SAFETY: ctl is live and mtu_req has valid interface name.
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), libc::SIOCGIFMTU as libc::Ioctl, &mut mtu_req) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            ctl.as_raw_fd(),
+            libc::SIOCGIFMTU as libc::Ioctl,
+            &mut mtu_req,
+        )
+    } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: reading union field populated by SIOCGIFMTU.
@@ -89,8 +96,13 @@ fn ensure_link_up_and_mtu(name: &str, mtu: u16) -> io::Result<()> {
     if current_mtu != i32::from(mtu) {
         mtu_req.ifr_ifru.ifru_mtu = i32::from(mtu);
         // SAFETY: ctl is live and mtu_req is populated.
-        if unsafe { libc::ioctl(ctl.as_raw_fd(), libc::SIOCSIFMTU as libc::Ioctl, &mut mtu_req) }
-            < 0
+        if unsafe {
+            libc::ioctl(
+                ctl.as_raw_fd(),
+                libc::SIOCSIFMTU as libc::Ioctl,
+                &mut mtu_req,
+            )
+        } < 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -319,7 +331,10 @@ fn open_android_tun(name: &str, mtu: u16) -> Result<(std::os::fd::OwnedFd, u32)>
     const IFF_NO_PI: libc::c_short = 0x1000;
 
     let name_bytes = name.as_bytes();
-    ensure!(name_bytes.len() < libc::IFNAMSIZ, "TUN device name too long");
+    ensure!(
+        name_bytes.len() < libc::IFNAMSIZ,
+        "TUN device name too long"
+    );
 
     let raw_fd = ["/dev/tun", "/dev/net/tun"]
         .into_iter()
@@ -347,8 +362,7 @@ fn open_android_tun(name: &str, mtu: u16) -> Result<(std::os::fd::OwnedFd, u32)>
     ifr.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
     // SAFETY: fd is live and ifr has valid device name + TUN flags.
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as libc::Ioctl, &mut ifr) } < 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("TUNSETIFF {name} failed"));
+        return Err(io::Error::last_os_error()).with_context(|| format!("TUNSETIFF {name} failed"));
     }
 
     // Configure MTU and bring interface UP via a temporary DGRAM socket.
@@ -365,7 +379,14 @@ fn open_android_tun(name: &str, mtu: u16) -> Result<(std::os::fd::OwnedFd, u32)>
     mtu_req.ifr_name = ifr.ifr_name;
     mtu_req.ifr_ifru.ifru_mtu = i32::from(mtu);
     // SAFETY: ctl is live and mtu_req is properly populated.
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), libc::SIOCSIFMTU as libc::Ioctl, &mut mtu_req) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            ctl.as_raw_fd(),
+            libc::SIOCSIFMTU as libc::Ioctl,
+            &mut mtu_req,
+        )
+    } < 0
+    {
         return Err(io::Error::last_os_error())
             .with_context(|| format!("SIOCSIFMTU {name} failed"));
     }
@@ -374,14 +395,26 @@ fn open_android_tun(name: &str, mtu: u16) -> Result<(std::os::fd::OwnedFd, u32)>
     let mut flags_req: libc::ifreq = unsafe { std::mem::zeroed() };
     flags_req.ifr_name = ifr.ifr_name;
     // SAFETY: ctl is live.
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), libc::SIOCGIFFLAGS as libc::Ioctl, &mut flags_req) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            ctl.as_raw_fd(),
+            libc::SIOCGIFFLAGS as libc::Ioctl,
+            &mut flags_req,
+        )
+    } < 0
+    {
         return Err(io::Error::last_os_error())
             .with_context(|| format!("SIOCGIFFLAGS {name} failed"));
     }
     // SAFETY: accessing valid ifru_flags union field initialized by SIOCGIFFLAGS.
     unsafe {
         flags_req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        if libc::ioctl(ctl.as_raw_fd(), libc::SIOCSIFFLAGS as libc::Ioctl, &mut flags_req) < 0 {
+        if libc::ioctl(
+            ctl.as_raw_fd(),
+            libc::SIOCSIFFLAGS as libc::Ioctl,
+            &mut flags_req,
+        ) < 0
+        {
             return Err(io::Error::last_os_error())
                 .with_context(|| format!("SIOCSIFFLAGS {name} failed"));
         }

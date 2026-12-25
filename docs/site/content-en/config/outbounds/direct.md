@@ -8,7 +8,14 @@ tag: outbounds
 
 # Direct outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: DIRECT           # Replaces the built-in node
+    type: direct
+    interface-name: eth0   # Connect through this interface
+```
+
+```yaml full
 outbounds:
   - name: DIRECT                                # Unique name. DIRECT replaces the built-in one. Required
     type: direct                                # Required
@@ -17,8 +24,7 @@ outbounds:
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # Default: the OS setting
-    #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
-    <!-- quote: yaml-tcp-congestion -->
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 Connects to the target directly through physical sockets. Domains are looked up in `dns.hosts` first, then resolved with `dns.ns` or the system resolver. Addresses in the Fake-IP ranges are filtered out.

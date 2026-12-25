@@ -333,10 +333,8 @@ unsafe fn mul_add_avx2(dst: &mut [u8], src: &[u8], coeff: u8) {
             let d = _mm256_loadu_si256(dst.as_ptr().add(i).cast());
             let lo = _mm256_and_si256(v, mask_0f);
             let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-            let prod = _mm256_xor_si256(
-                _mm256_shuffle_epi8(lo_v, lo),
-                _mm256_shuffle_epi8(hi_v, hi),
-            );
+            let prod =
+                _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo), _mm256_shuffle_epi8(hi_v, hi));
             _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(d, prod));
         }
         i += 32;
@@ -487,10 +485,8 @@ unsafe fn mul_in_place_avx2(buf: &mut [u8], coeff: u8) {
             let v = _mm256_loadu_si256(buf.as_ptr().add(i).cast());
             let lo = _mm256_and_si256(v, mask_0f);
             let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-            let prod = _mm256_xor_si256(
-                _mm256_shuffle_epi8(lo_v, lo),
-                _mm256_shuffle_epi8(hi_v, hi),
-            );
+            let prod =
+                _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo), _mm256_shuffle_epi8(hi_v, hi));
             _mm256_storeu_si256(buf.as_mut_ptr().add(i).cast(), prod);
         }
         i += 32;
@@ -557,7 +553,9 @@ mod tests {
         }
         let mut buf_scalar = vec![0u8; 1500];
         let mut buf_simd = vec![0u8; 1500];
-        for &len in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 1499, 1500] {
+        for &len in &[
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 1499, 1500,
+        ] {
             for coeff in 0u8..=255 {
                 buf_scalar[..len].copy_from_slice(&init_full[..len]);
                 buf_simd[..len].copy_from_slice(&init_full[..len]);
@@ -577,7 +575,10 @@ mod tests {
                 buf_simd.copy_from_slice(&init_full);
                 mul_slice_in_place_scalar(&mut buf_scalar, coeff);
                 mul_in_place_ssse3_entry(&mut buf_simd, coeff);
-                assert_eq!(buf_scalar, buf_simd, "ssse3 in_place mismatch coeff={coeff}");
+                assert_eq!(
+                    buf_scalar, buf_simd,
+                    "ssse3 in_place mismatch coeff={coeff}"
+                );
             }
         }
     }
@@ -611,7 +612,9 @@ mod tests {
         let mut dst_simd = vec![0u8; 1500];
 
         // 1) All 256 multipliers at key lengths including odd/unaligned & 1500B.
-        for &len in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 1024, 1499, 1500] {
+        for &len in &[
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 1024, 1499, 1500,
+        ] {
             for coeff in 0u8..=255 {
                 dst_scalar[..len].copy_from_slice(&init_full[..len]);
                 dst_simd[..len].copy_from_slice(&init_full[..len]);

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use calibox_transport::{
-    Flow, Handler, Stream,
+    Flow, Handler, Origin, Stream, Target,
     udp::{Association, Datagram},
 };
 use calibox_wireguard::Outbound;
@@ -122,7 +122,7 @@ impl Datagram for Echo {
 #[async_trait::async_trait]
 impl Handler for Internet {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let port = flow.port;
+        let port = flow.target.port;
         self.flows.lock().unwrap().push(flow);
         ensure!(port != REFUSED, "refused");
         let (client, mut server) = tokio::io::duplex(64 * 1024);
@@ -147,7 +147,7 @@ impl Handler for Internet {
         Ok(Box::new(client))
     }
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let port = flow.port;
+        let port = flow.target.port;
         self.flows.lock().unwrap().push(flow);
         Ok(Some(Box::new(Echo {
             port,
@@ -233,14 +233,10 @@ impl Setup {
 }
 
 fn flow(host: &str, port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:1".parse().unwrap(),
-        host: host.into(),
-        port,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, port),
+        Origin::new("test", "127.0.0.1:1".parse().unwrap()),
+    )
 }
 
 async fn echo(stream: Stream, len: usize) {
@@ -318,10 +314,13 @@ async fn carries_tcp() {
     }
     let flows = setup.internet.flows.lock().unwrap();
     assert_eq!(flows.len(), 42);
-    assert_eq!((flows[0].host.as_str(), flows[0].port), ("1.2.3.4", 80));
-    assert_eq!(flows[0].inbound, "wg-in");
-    assert_eq!(flows[0].source.ip().to_string(), "10.0.0.2");
-    assert_eq!(flows[1].source.ip().to_string(), "fd00::2");
+    assert_eq!(
+        flows[0].target,
+        calibox_transport::Target::new("1.2.3.4", 80)
+    );
+    assert_eq!(flows[0].origin.client.inbound, "wg-in");
+    assert_eq!(flows[0].origin.client.source.ip().to_string(), "10.0.0.2");
+    assert_eq!(flows[1].origin.client.source.ip().to_string(), "fd00::2");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -362,12 +361,12 @@ async fn resolves_domains_through_the_tunnel() {
     let flows = setup.internet.flows.lock().unwrap();
     let targets: Vec<_> = flows
         .iter()
-        .filter(|f| f.port == 80)
-        .map(|f| f.host.as_str())
+        .filter(|f| f.target.port == 80)
+        .map(|f| f.target.host.to_string())
         .collect();
     assert_eq!(targets, ["10.7.0.9"; 3]);
     // Two names with two record types each over UDP, and one name again over TCP.
-    assert_eq!(flows.iter().filter(|f| f.port == 53).count(), 6);
+    assert_eq!(flows.iter().filter(|f| f.target.port == 53).count(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -389,9 +388,13 @@ async fn supports_encrypted_dns_and_server_names() {
         ("http://10.7.0.1:8053/dns-query", 8053),
     ] {
         setup.internet.flows.lock().unwrap().clear();
-        let outbound = setup
-            .outbound(json!({ "dns": [server] }))
-            .with_resolver(Some(resolver.clone()));
+        let outbound =
+            setup
+                .outbound(json!({ "dns": [server] }))
+                .with_upstream(calibox_transport::Upstream {
+                    resolver: Some(resolver.clone()),
+                    ..Default::default()
+                });
         echo(
             outbound.connect(flow("example.test", 80)).await.unwrap(),
             1000,
@@ -399,10 +402,12 @@ async fn supports_encrypted_dns_and_server_names() {
         .await;
         let flows = setup.internet.flows.lock().unwrap();
         assert!(
-            flows.iter().any(|f| f.host == "10.7.0.1" && f.port == port),
+            flows
+                .iter()
+                .any(|f| f.target.host == "10.7.0.1" && f.target.port == port),
             "{server}"
         );
-        assert_eq!(flows.last().unwrap().host, "10.7.0.9", "{server}");
+        assert_eq!(flows.last().unwrap().target.host, "10.7.0.9", "{server}");
     }
 }
 

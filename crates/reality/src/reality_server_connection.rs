@@ -781,7 +781,9 @@ impl RealityServerConnection {
         if record_len > MAX_TLS_CIPHERTEXT_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Client Finished record length {record_len} exceeds maximum (record_overflow)"),
+                format!(
+                    "Client Finished record length {record_len} exceeds maximum (record_overflow)"
+                ),
             ));
         }
 
@@ -865,7 +867,8 @@ impl RealityServerConnection {
             handshake_hash_with_server_finished,
         )?;
 
-        if msg_len != expected_verify_data.len() || plaintext.len() != 4 + expected_verify_data.len()
+        if msg_len != expected_verify_data.len()
+            || plaintext.len() != 4 + expected_verify_data.len()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

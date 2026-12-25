@@ -400,11 +400,7 @@ pub fn parse_frames<'a>(
         }
         out.push(f);
     }
-    if let Some(e) = r.err {
-        Err(e)
-    } else {
-        Ok(())
-    }
+    if let Some(e) = r.err { Err(e) } else { Ok(()) }
 }
 
 #[cfg(test)]

@@ -211,7 +211,13 @@ impl InitialKeys {
         let nonce = self.nonce(pn);
         let ct = self
             .aead
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: payload, aad: hdr })
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: payload,
+                    aad: hdr,
+                },
+            )
             .map_err(|_| anyhow::anyhow!("mimic: Initial AEAD seal failed"))?;
         let mut out = Vec::with_capacity(hdr.len() + ct.len());
         out.extend_from_slice(hdr);
@@ -223,7 +229,10 @@ impl InitialKeys {
         } else {
             out[0] ^= mask[0] & 0x1f;
         }
-        for (dst, m) in out[pn_off..pn_off + pn_len].iter_mut().zip(mask[1..].iter()) {
+        for (dst, m) in out[pn_off..pn_off + pn_len]
+            .iter_mut()
+            .zip(mask[1..].iter())
+        {
             *dst ^= *m;
         }
         Ok(out)
@@ -231,7 +240,10 @@ impl InitialKeys {
 
     /// Unprotects and decrypts a single QUIC packet, returning `(header, packet_number, payload)`.
     pub fn open(&self, pkt: &[u8], pn_off: usize, largest: i64) -> Result<(Vec<u8>, u64, Vec<u8>)> {
-        ensure!(pn_off >= 1 && pkt.len() >= pn_off + 20, "mimic: packet too short");
+        ensure!(
+            pn_off >= 1 && pkt.len() >= pn_off + 20,
+            "mimic: packet too short"
+        );
         let mask = header_mask(&self.hp, &pkt[pn_off + 4..pn_off + 20]);
         let mut first = pkt[0];
         if (first & 0x80) != 0 {
@@ -240,11 +252,17 @@ impl InitialKeys {
             first ^= mask[0] & 0x1f;
         }
         let pn_len = usize::from(first & 0x03) + 1;
-        ensure!(pkt.len() >= pn_off + pn_len + AEAD_TAG_LEN, "mimic: packet too short");
+        ensure!(
+            pkt.len() >= pn_off + pn_len + AEAD_TAG_LEN,
+            "mimic: packet too short"
+        );
         let mut hdr = pkt[..pn_off + pn_len].to_vec();
         hdr[0] = first;
         let mut truncated = 0u64;
-        for (dst, m) in hdr[pn_off..pn_off + pn_len].iter_mut().zip(mask[1..].iter()) {
+        for (dst, m) in hdr[pn_off..pn_off + pn_len]
+            .iter_mut()
+            .zip(mask[1..].iter())
+        {
             *dst ^= *m;
             truncated = (truncated << 8) | u64::from(*dst);
         }
@@ -312,7 +330,8 @@ pub fn parse_initial_header(b: &[u8]) -> Result<InitialHeader<'_>> {
     let scid = &b[p..p + scid_len];
     p += scid_len;
 
-    let (tok_len, n) = read_varint(&b[p..]).ok_or_else(|| anyhow::anyhow!("mimic: bad token len"))?;
+    let (tok_len, n) =
+        read_varint(&b[p..]).ok_or_else(|| anyhow::anyhow!("mimic: bad token len"))?;
     p += n;
     ensure!(tok_len <= (b.len() - p) as u64, "mimic: packet too short");
     let token = &b[p..p + tok_len as usize];
@@ -382,9 +401,15 @@ pub fn initial_packet(
     size: usize,
 ) -> Result<Vec<u8>> {
     let overhead = initial_header_overhead(dcid, scid);
-    ensure!(size > overhead + AEAD_TAG_LEN, "mimic: Initial size too small");
+    ensure!(
+        size > overhead + AEAD_TAG_LEN,
+        "mimic: Initial size too small"
+    );
     let room = size - overhead - AEAD_TAG_LEN;
-    ensure!(room >= frames.len() && room >= 4, "mimic: Initial packet too small for frames");
+    ensure!(
+        room >= frames.len() && room >= 4,
+        "mimic: Initial packet too small for frames"
+    );
     let mut padded = Vec::with_capacity(room);
     padded.extend_from_slice(frames);
     padded.resize(room, FRAME_PADDING as u8);
@@ -489,9 +514,15 @@ pub fn assemble_client_initial(
         "mimic: handshake bytes exceed CRYPTO stream bound"
     );
     let overhead = initial_header_overhead(dcid, scid);
-    ensure!(datagram_size > overhead + AEAD_TAG_LEN, "mimic: datagram size too small");
+    ensure!(
+        datagram_size > overhead + AEAD_TAG_LEN,
+        "mimic: datagram size too small"
+    );
     let room = datagram_size - overhead - AEAD_TAG_LEN;
-    ensure!(room > CHAFF_RESERVE + 16, "mimic: datagram size too small for chaff headers");
+    ensure!(
+        room > CHAFF_RESERVE + 16,
+        "mimic: datagram size too small for chaff headers"
+    );
 
     let share = room - CHAFF_RESERVE;
     let max_datagrams = hello.len() / share + 2;
@@ -510,7 +541,10 @@ pub fn assemble_client_initial(
         off += take;
         let hdr = build_initial_header(dcid, scid, 1 + frames.len() + AEAD_TAG_LEN, pn);
         let pkt = keys.seal(&hdr, 1, pn, &frames)?;
-        ensure!(pkt.len() == datagram_size, "mimic: assembled datagram size mismatch");
+        ensure!(
+            pkt.len() == datagram_size,
+            "mimic: assembled datagram size mismatch"
+        );
         out.push(pkt);
         pn += 1;
     }
@@ -586,7 +620,10 @@ pub fn seal_handshake_packet(
 /// Unprotects a Handshake packet's header under `hp`, returning `(packet_number, payload)`.
 pub fn open_handshake_packet<'a>(hp: &Aes128, d: &'a [u8]) -> Result<(u32, &'a [u8])> {
     let (_, _, pn_off, end) = parse_handshake_header(d)?;
-    ensure!(end == d.len() && pn_off + 20 <= d.len(), "mimic: packet too short");
+    ensure!(
+        end == d.len() && pn_off + 20 <= d.len(),
+        "mimic: packet too short"
+    );
     let mask = header_mask(hp, &d[pn_off + 4..pn_off + 20]);
     ensure!(
         ((d[0] ^ (mask[0] & 0x0f)) & 0x03) == 3,
@@ -647,7 +684,10 @@ pub fn parse_frames(p: &[u8]) -> Result<Vec<QuicFrame<'_>>> {
                 let largest = take_varint(&mut i)?;
                 let delay = take_varint(&mut i)?;
                 let count = take_varint(&mut i)?;
-                ensure!(count <= p.len() as u64, "mimic: ACK range count out of bounds");
+                ensure!(
+                    count <= p.len() as u64,
+                    "mimic: ACK range count out of bounds"
+                );
                 let first_range = take_varint(&mut i)?;
                 let mut ranges = Vec::with_capacity(count as usize);
                 for _ in 0..count {
@@ -952,7 +992,8 @@ mod tests {
         let (initial_secret, _) = Hkdf::<Sha256>::extract(Some(&INITIAL_SALT_V1), &dcid);
         assert_eq!(
             initial_secret.as_slice(),
-            hex_bytes("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44").as_slice()
+            hex_bytes("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")
+                .as_slice()
         );
 
         let secrets = derive_initial_secrets(&dcid).unwrap();
@@ -1016,18 +1057,26 @@ mod tests {
 
         let mut client_payload = client_frames.clone();
         client_payload.resize(1162, 0);
-        let sealed_c = secrets.client.seal(&client_hdr, 4, 2, &client_payload).unwrap();
+        let sealed_c = secrets
+            .client
+            .seal(&client_hdr, 4, 2, &client_payload)
+            .unwrap();
         assert_eq!(sealed_c, client_pkt_expected);
 
         let hdr = parse_initial_header(&client_pkt_expected).unwrap();
         assert_eq!(hdr.dcid, dcid.as_slice());
         assert!(hdr.scid.is_empty());
         assert_eq!(hdr.end, client_pkt_expected.len());
-        let (opened_hdr, pn, opened_payload) =
-            secrets.client.open(&client_pkt_expected, hdr.pn_offset, -1).unwrap();
+        let (opened_hdr, pn, opened_payload) = secrets
+            .client
+            .open(&client_pkt_expected, hdr.pn_offset, -1)
+            .unwrap();
         assert_eq!(opened_hdr, client_hdr);
         assert_eq!(pn, 2);
-        assert_eq!(&opened_payload[..client_frames.len()], client_frames.as_slice());
+        assert_eq!(
+            &opened_payload[..client_frames.len()],
+            client_frames.as_slice()
+        );
 
         // Server Initial (Appendix A.3)
         let server_hdr = hex_bytes("c1000000010008f067a5502a4262b50040750001");
@@ -1049,10 +1098,16 @@ mod tests {
             "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4",
             "2158407dd074ee",
         ));
-        let sealed_s = secrets.server.seal(&server_hdr, 2, 1, &server_frames).unwrap();
+        let sealed_s = secrets
+            .server
+            .seal(&server_hdr, 2, 1, &server_frames)
+            .unwrap();
         assert_eq!(sealed_s, server_pkt_expected);
         let sh = parse_initial_header(&server_pkt_expected).unwrap();
-        let (oh, spn, sp) = secrets.server.open(&server_pkt_expected, sh.pn_offset, 0).unwrap();
+        let (oh, spn, sp) = secrets
+            .server
+            .open(&server_pkt_expected, sh.pn_offset, 0)
+            .unwrap();
         assert_eq!(oh, server_hdr);
         assert_eq!(spn, 1);
         assert_eq!(sp, server_frames);
@@ -1112,7 +1167,9 @@ mod tests {
 
     #[test]
     fn mimic_chaff_payload_reassembles_and_exact_size() {
-        let piece: Vec<u8> = (0..1000u32).map(|i| (i.wrapping_mul(73) & 0xff) as u8).collect();
+        let piece: Vec<u8> = (0..1000u32)
+            .map(|i| (i.wrapping_mul(73) & 0xff) as u8)
+            .collect();
         let room = 1200usize;
         let payload = chaff_payload(&piece, 17, room);
         assert_eq!(payload.len(), room);

@@ -87,27 +87,90 @@ fn config_parses_all_positions_and_rejects_invalid_values() {
     assert!(def.validate().is_ok());
 
     let cases = [
-        (r#""sni-mid""#, ClientHelloSplitPosition::Single(SplitPoint::SniMid)),
-        (r#""sni-start""#, ClientHelloSplitPosition::Single(SplitPoint::SniStart)),
-        (r#""sni""#, ClientHelloSplitPosition::Single(SplitPoint::SniStart)),
-        (r#""sub-header""#, ClientHelloSplitPosition::Single(SplitPoint::SubHeader)),
-        (r#""header""#, ClientHelloSplitPosition::Single(SplitPoint::SubHeader)),
-        (r#""extensions""#, ClientHelloSplitPosition::Single(SplitPoint::Extensions)),
-        (r#""before-extensions""#, ClientHelloSplitPosition::Single(SplitPoint::Extensions)),
-        (r#""extensions-len""#, ClientHelloSplitPosition::Single(SplitPoint::ExtensionsLen)),
-        (r#""midsld""#, ClientHelloSplitPosition::Single(SplitPoint::MidSld)),
-        (r#""mid""#, ClientHelloSplitPosition::Single(SplitPoint::Mid)),
-        (r#""half""#, ClientHelloSplitPosition::Single(SplitPoint::Mid)),
-        (r#""random""#, ClientHelloSplitPosition::Single(SplitPoint::Random)),
-        (r#""1+s""#, ClientHelloSplitPosition::Single(SplitPoint::SniOffset(1))),
-        (r#""-2+s""#, ClientHelloSplitPosition::Single(SplitPoint::SniOffset(-2))),
-        (r#""sni+2""#, ClientHelloSplitPosition::Single(SplitPoint::SniOffset(2))),
-        (r#""sni-1""#, ClientHelloSplitPosition::Single(SplitPoint::SniOffset(-1))),
-        (r#""extensions+1""#, ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(1))),
-        (r#""extensions-2""#, ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(-2))),
-        (r#""2+e""#, ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(2))),
-        (r#"2"#, ClientHelloSplitPosition::Single(SplitPoint::Offset(2))),
-        (r#"32"#, ClientHelloSplitPosition::Single(SplitPoint::Offset(32))),
+        (
+            r#""sni-mid""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniMid),
+        ),
+        (
+            r#""sni-start""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniStart),
+        ),
+        (
+            r#""sni""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniStart),
+        ),
+        (
+            r#""sub-header""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SubHeader),
+        ),
+        (
+            r#""header""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SubHeader),
+        ),
+        (
+            r#""extensions""#,
+            ClientHelloSplitPosition::Single(SplitPoint::Extensions),
+        ),
+        (
+            r#""before-extensions""#,
+            ClientHelloSplitPosition::Single(SplitPoint::Extensions),
+        ),
+        (
+            r#""extensions-len""#,
+            ClientHelloSplitPosition::Single(SplitPoint::ExtensionsLen),
+        ),
+        (
+            r#""midsld""#,
+            ClientHelloSplitPosition::Single(SplitPoint::MidSld),
+        ),
+        (
+            r#""mid""#,
+            ClientHelloSplitPosition::Single(SplitPoint::Mid),
+        ),
+        (
+            r#""half""#,
+            ClientHelloSplitPosition::Single(SplitPoint::Mid),
+        ),
+        (
+            r#""random""#,
+            ClientHelloSplitPosition::Single(SplitPoint::Random),
+        ),
+        (
+            r#""1+s""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniOffset(1)),
+        ),
+        (
+            r#""-2+s""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniOffset(-2)),
+        ),
+        (
+            r#""sni+2""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniOffset(2)),
+        ),
+        (
+            r#""sni-1""#,
+            ClientHelloSplitPosition::Single(SplitPoint::SniOffset(-1)),
+        ),
+        (
+            r#""extensions+1""#,
+            ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(1)),
+        ),
+        (
+            r#""extensions-2""#,
+            ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(-2)),
+        ),
+        (
+            r#""2+e""#,
+            ClientHelloSplitPosition::Single(SplitPoint::ExtensionsOffset(2)),
+        ),
+        (
+            r#"2"#,
+            ClientHelloSplitPosition::Single(SplitPoint::Offset(2)),
+        ),
+        (
+            r#"32"#,
+            ClientHelloSplitPosition::Single(SplitPoint::Offset(32)),
+        ),
         (
             r#"[2, "sni-mid"]"#,
             ClientHelloSplitPosition::Multiple(vec![SplitPoint::Offset(2), SplitPoint::SniMid]),
@@ -115,14 +178,16 @@ fn config_parses_all_positions_and_rejects_invalid_values() {
     ];
 
     for (raw, expected) in cases {
-        let json = format!(
-            r#"{{"tls-record-clienthello-split":{{"enable":true,"position":{raw}}}}}"#
-        );
+        let json =
+            format!(r#"{{"tls-record-clienthello-split":{{"enable":true,"position":{raw}}}}}"#);
         let parsed: DirectLabOptions = serde_json::from_str(&json).unwrap_or_else(|e| {
             panic!("failed to parse {json}: {e}");
         });
         parsed.validate().unwrap();
-        assert_eq!(parsed.tls_record_clienthello_split.position, expected, "{raw}");
+        assert_eq!(
+            parsed.tls_record_clienthello_split.position, expected,
+            "{raw}"
+        );
     }
 
     let full: DirectLabOptions = serde_json::from_str(
@@ -155,7 +220,10 @@ fn config_parses_all_positions_and_rejects_invalid_values() {
         r#"{"tls-record-clienthello-split":{"unknown-key":true}}"#,
         r#"{"unknown-top":1}"#,
     ] {
-        assert!(serde_json::from_str::<DirectLabOptions>(bad).is_err(), "{bad}");
+        assert!(
+            serde_json::from_str::<DirectLabOptions>(bad).is_err(),
+            "{bad}"
+        );
     }
 
     let bad_delay: DirectLabOptions = serde_json::from_str(
@@ -186,35 +254,58 @@ fn byte_level_split_positions_and_heterogeneous_versions() {
     };
 
     // 1. sub-header: first record payload length == 2
-    let segs = run(ClientHelloSplitPosition::Single(SplitPoint::SubHeader), false, true);
+    let segs = run(
+        ClientHelloSplitPosition::Single(SplitPoint::SubHeader),
+        false,
+        true,
+    );
     assert_eq!(segs.len(), 2);
     let recs = parse_records(&segs.concat());
     assert_eq!(recs[0].1.len(), 2);
-    assert_eq!(recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(), orig_payload);
+    assert_eq!(
+        recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(),
+        orig_payload
+    );
 
     // 2. sni-mid: splits right in the middle of hostname
-    let segs = run(ClientHelloSplitPosition::Single(SplitPoint::SniMid), false, true);
+    let segs = run(
+        ClientHelloSplitPosition::Single(SplitPoint::SniMid),
+        false,
+        true,
+    );
     let recs = parse_records(&segs.concat());
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].1.len(), sni_range.start + sni_range.len() / 2);
     assert_eq!(recs[0].1.len() + recs[1].1.len(), orig_payload.len());
 
     // 3. 1+s: splits 1 byte after SNI start
-    let segs = run(ClientHelloSplitPosition::Single(SplitPoint::SniOffset(1)), false, true);
+    let segs = run(
+        ClientHelloSplitPosition::Single(SplitPoint::SniOffset(1)),
+        false,
+        true,
+    );
     let recs = parse_records(&segs.concat());
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].1.len(), sni_range.start + 1);
     assert_eq!(recs[0].1.last().copied(), Some(b'w'));
 
     // 4. midsld: splits inside "cloudflare"
-    let segs = run(ClientHelloSplitPosition::Single(SplitPoint::MidSld), false, true);
+    let segs = run(
+        ClientHelloSplitPosition::Single(SplitPoint::MidSld),
+        false,
+        true,
+    );
     let recs = parse_records(&segs.concat());
     assert_eq!(recs.len(), 2);
     let sld_start = sni_range.start + b"www.".len();
     assert_eq!(recs[0].1.len(), sld_start + b"cloudflare".len() / 2);
 
     // 5. extensions: splits before extensions_length
-    let segs = run(ClientHelloSplitPosition::Single(SplitPoint::Extensions), false, true);
+    let segs = run(
+        ClientHelloSplitPosition::Single(SplitPoint::Extensions),
+        false,
+        true,
+    );
     let recs = parse_records(&segs.concat());
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].1.len(), ext_off);
@@ -235,10 +326,17 @@ fn byte_level_split_positions_and_heterogeneous_versions() {
     assert_eq!(recs[1].0, [0x03, 0x01]);
     assert_eq!(recs[2].0, [0x03, 0x01]);
     assert_eq!(recs[3].0, [0x03, 0x01]);
-    assert_eq!(recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(), orig_payload);
+    assert_eq!(
+        recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(),
+        orig_payload
+    );
 
     // 7. split_write = false merges all records into a single write buffer
-    let merged = run(ClientHelloSplitPosition::Single(SplitPoint::SubHeader), true, false);
+    let merged = run(
+        ClientHelloSplitPosition::Single(SplitPoint::SubHeader),
+        true,
+        false,
+    );
     assert_eq!(merged.len(), 1);
     let recs = parse_records(&merged[0]);
     assert_eq!(recs.len(), 2);
@@ -254,7 +352,10 @@ fn byte_level_split_positions_and_heterogeneous_versions() {
     };
     let recs = parse_records(&split_client_hello_record(&no_sni, &opts).concat());
     assert_eq!(recs.len(), 2);
-    assert_eq!(recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(), &no_sni[5..]);
+    assert_eq!(
+        recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(),
+        &no_sni[5..]
+    );
 }
 
 #[tokio::test]
@@ -324,7 +425,10 @@ async fn stream_handles_chunked_client_hello_and_delayed_drain_without_flush() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].0, [0x03, 0x03]);
     assert_eq!(recs[1].0, [0x03, 0x01]);
-    assert_eq!(recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(), &record[5..]);
+    assert_eq!(
+        recs.iter().flat_map(|r| r.1.clone()).collect::<Vec<_>>(),
+        &record[5..]
+    );
 }
 
 #[tokio::test]
@@ -437,7 +541,10 @@ async fn real_tls13_handshake_succeeds_with_split_records_on_wire() {
         hs_records.push((ver, len));
         pos += 5 + len;
     }
-    assert!(hs_records.len() >= 3, "expected >= 3 ClientHello records, got {hs_records:?}");
+    assert!(
+        hs_records.len() >= 3,
+        "expected >= 3 ClientHello records, got {hs_records:?}"
+    );
     assert_eq!(hs_records[0], ([0x03, 0x03], 2));
     assert_eq!(hs_records[1].0, [0x03, 0x01]);
     assert_eq!(hs_records[2].0, [0x03, 0x01]);
@@ -475,9 +582,21 @@ fn build_synthetic_quic_initial(
     };
 
     let (pkt_type, salt, kl, il, hl) = if version == 0x0000_0001 {
-        (0x00u8, &V1_SALT, b"quic key" as &[u8], b"quic iv" as &[u8], b"quic hp" as &[u8])
+        (
+            0x00u8,
+            &V1_SALT,
+            b"quic key" as &[u8],
+            b"quic iv" as &[u8],
+            b"quic hp" as &[u8],
+        )
     } else {
-        (0x01u8, &V2_SALT, b"quicv2 key" as &[u8], b"quicv2 iv" as &[u8], b"quicv2 hp" as &[u8])
+        (
+            0x01u8,
+            &V2_SALT,
+            b"quicv2 key" as &[u8],
+            b"quicv2 iv" as &[u8],
+            b"quicv2 hp" as &[u8],
+        )
     };
     let initial = Hkdf::<Sha256>::new(Some(salt), dcid);
     let mut secret = [0u8; 32];
@@ -748,7 +867,11 @@ fn quic_crypto_split_and_bogus_frame() {
 
 fn crypto_split(position: ClientHelloSplitPosition) -> QuicTransformConfig {
     QuicTransformConfig {
-        crypto_split: QuicCryptoSplitOptions { enable: true, position, leading_padding: 0 },
+        crypto_split: QuicCryptoSplitOptions {
+            enable: true,
+            position,
+            leading_padding: 0,
+        },
         ..Default::default()
     }
 }
@@ -767,7 +890,11 @@ fn crypto_frames(frames: &[ParsedFrame]) -> Vec<(u64, &[u8])> {
 #[test]
 fn quic_client_hello_with_gaps_keeps_every_byte() {
     let mut hello = build_synthetic_client_hello("lab.example.com")[5..].to_vec();
-    let sni_end = ClientHelloLayout::parse(&hello).unwrap().sni_range.unwrap().end;
+    let sni_end = ClientHelloLayout::parse(&hello)
+        .unwrap()
+        .sni_range
+        .unwrap()
+        .end;
     let body: Vec<u8> = (0..1500).map(|i| i as u8).collect();
     hello.extend_from_slice(&body);
     let len = (hello.len() - 4) as u32;
@@ -787,12 +914,20 @@ fn quic_client_hello_with_gaps_keeps_every_byte() {
     let end = hello.len();
     let first_end = sni_end + 20;
     // Not in order, and with an overlap of 10 bytes.
-    let pieces = [1300..end, 0..first_end, first_end - 10..first_end + 30, 400..700];
+    let pieces = [
+        1300..end,
+        0..first_end,
+        first_end - 10..first_end + 30,
+        400..700,
+    ];
     let first = packet(1, &pieces);
     let second = packet(2, &[first_end + 30..400, 700..1300]);
 
     let bogus = QuicTransformConfig {
-        bogus_frame: QuicCryptoBogusFrameOptions { enable: true, ..Default::default() },
+        bogus_frame: QuicCryptoBogusFrameOptions {
+            enable: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let split = crypto_split(ClientHelloSplitPosition::Single(SplitPoint::SniMid));
@@ -807,9 +942,8 @@ fn quic_client_hello_with_gaps_keeps_every_byte() {
                 if offset == 4096 {
                     continue;
                 }
-                stream[offset as usize..][..data.len()].copy_from_slice(
-                    &data.iter().copied().map(Some).collect::<Vec<_>>(),
-                );
+                stream[offset as usize..][..data.len()]
+                    .copy_from_slice(&data.iter().copied().map(Some).collect::<Vec<_>>());
             }
         }
         let stream: Option<Vec<u8>> = stream.into_iter().collect();
@@ -817,10 +951,17 @@ fn quic_client_hello_with_gaps_keeps_every_byte() {
 
         let payload = decrypt_quic_initial(&transform_quic_initial_datagram(&first, &cfg)).unwrap();
         let frames = parse_test_initial_frames(&payload[1..]);
-        let head = crypto_frames(&frames).iter().filter(|(at, _)| (*at as usize) < 400).count();
+        let head = crypto_frames(&frames)
+            .iter()
+            .filter(|(at, _)| (*at as usize) < 400)
+            .count();
         assert_eq!(head, starts, "{name}");
         // Without the start of the ClientHello there is nothing to change.
-        assert_eq!(transform_quic_initial_datagram(&second, &cfg), second, "{name}");
+        assert_eq!(
+            transform_quic_initial_datagram(&second, &cfg),
+            second,
+            "{name}"
+        );
     }
 }
 
@@ -836,7 +977,14 @@ fn quic_transform_leaves_other_datagrams_alone() {
         let sent = transform_quic_initial_datagram(&[&initial[..], &other].concat(), &cfg);
         assert!(sent.ends_with(&other));
         let frames = parse_test_initial_frames(&decrypt_quic_initial(&sent).unwrap());
-        assert_eq!(crypto_frames(&frames).iter().flat_map(|f| f.1).copied().collect::<Vec<_>>(), hello);
+        assert_eq!(
+            crypto_frames(&frames)
+                .iter()
+                .flat_map(|f| f.1)
+                .copied()
+                .collect::<Vec<_>>(),
+            hello
+        );
 
         let mut corrupted = initial.clone();
         *corrupted.last_mut().unwrap() ^= 0xff;
@@ -859,7 +1007,10 @@ fn removed_options_and_second_names_are_refused() {
         r#"{"quic-dualsni":true}"#,
         r#"{"quic-sni-punycode-hex":true}"#,
     ] {
-        assert!(serde_json::from_str::<DirectLabOptions>(option).is_err(), "{option}");
+        assert!(
+            serde_json::from_str::<DirectLabOptions>(option).is_err(),
+            "{option}"
+        );
     }
 }
 
@@ -922,10 +1073,8 @@ fn config_parses_tcp_split_oob_and_http_evasion_options() {
     assert_eq!(http.decoy_host, "example.com");
 
     // Disabled http-host-evasion without mode is valid and inactive
-    let disabled_http: DirectLabOptions = serde_json::from_str(
-        r#"{ "http-host-evasion": { "enable": false } }"#,
-    )
-    .unwrap();
+    let disabled_http: DirectLabOptions =
+        serde_json::from_str(r#"{ "http-host-evasion": { "enable": false } }"#).unwrap();
     disabled_http.validate().unwrap();
     assert!(!disabled_http.has_tcp_transforms());
 
@@ -956,7 +1105,10 @@ fn config_parses_tcp_split_oob_and_http_evasion_options() {
         r#"{"http-host-evasion":{"unknown":true}}"#,
         r#"{"http-host-evasion":{"mode":"bogus"}}"#,
     ] {
-        assert!(serde_json::from_str::<DirectLabOptions>(bad).is_err(), "{bad}");
+        assert!(
+            serde_json::from_str::<DirectLabOptions>(bad).is_err(),
+            "{bad}"
+        );
     }
 
     // Validation failures
@@ -1066,7 +1218,10 @@ fn http_evasion_modes_crlf_prefix_priority_and_passthrough() {
 
     // 8. Non-HTTP payloads pass through unchanged
     let non_http = b"SSH-2.0-OpenSSH_9.6\r\n";
-    assert_eq!(transform_http_request(non_http, Some(&decoy), true), non_http);
+    assert_eq!(
+        transform_http_request(non_http, Some(&decoy), true),
+        non_http
+    );
     let tls = build_synthetic_client_hello("example.com");
     assert_eq!(transform_http_request(&tls, Some(&lf), true), tls);
 
@@ -1174,7 +1329,11 @@ async fn tcp_split_segments_http_tls_other_and_poll_read_drives_delayed_drain() 
     assert_eq!(&received[req.len()..], b"BODY");
     let recorded = writes.lock().unwrap().clone();
     // Chunk 0 ends in the middle of "blocked.example.com", Chunk 1 finishes headers, Chunk 2 is "BODY".
-    assert_eq!(recorded.len(), 3, "expected 3 write chunks, got {recorded:?}");
+    assert_eq!(
+        recorded.len(),
+        3,
+        "expected 3 write chunks, got {recorded:?}"
+    );
     let host_range = find_http_host_range(req).unwrap();
     let expected_cut = host_range.start + host_range.len() / 2;
     assert_eq!(recorded[0], &req[..expected_cut]);
@@ -1195,7 +1354,10 @@ async fn tcp_split_segments_http_tls_other_and_poll_read_drives_delayed_drain() 
     // 3. Other TCP: numeric offset splits, while protocol-specific host-mid passes through unchanged
     let raw_tcp = b"SSH-2.0-OpenSSH_9.6\r\n";
     assert_eq!(
-        resolve_tcp_cut_points(raw_tcp, &ClientHelloSplitPosition::Single(SplitPoint::Offset(4))),
+        resolve_tcp_cut_points(
+            raw_tcp,
+            &ClientHelloSplitPosition::Single(SplitPoint::Offset(4))
+        ),
         vec![4]
     );
     assert_eq!(
@@ -1203,8 +1365,11 @@ async fn tcp_split_segments_http_tls_other_and_poll_read_drives_delayed_drain() 
         vec![raw_tcp.len() / 2]
     );
     assert!(
-        resolve_tcp_cut_points(raw_tcp, &ClientHelloSplitPosition::Single(SplitPoint::HostMid))
-            .is_empty()
+        resolve_tcp_cut_points(
+            raw_tcp,
+            &ClientHelloSplitPosition::Single(SplitPoint::HostMid)
+        )
+        .is_empty()
     );
 
     // 4. Oversized HTTP header (> 16 KiB) and short EOF flush unchanged
@@ -1280,11 +1445,18 @@ async fn tcp_split_composes_orthogonally_after_tls_record_split() {
     assert_eq!(recs[1].0, [0x03, 0x01]);
     let reassembled: Vec<u8> = recs.iter().flat_map(|r| r.1.clone()).collect();
     let layout = ClientHelloLayout::parse(&reassembled).unwrap();
-    assert_eq!(&reassembled[layout.sni_range.unwrap()], b"www.cloudflare.com");
+    assert_eq!(
+        &reassembled[layout.sni_range.unwrap()],
+        b"www.cloudflare.com"
+    );
 
     // Verify write boundaries: offset 2 (inside rec0), rec0/rec1 boundary (7), and sni-mid (inside rec1).
     let recorded = writes.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 4, "expected 4 TCP write chunks, got {recorded:?}");
+    assert_eq!(
+        recorded.len(),
+        4,
+        "expected 4 TCP write chunks, got {recorded:?}"
+    );
     assert_eq!(recorded[0].len(), 2); // bytes 0..2 of rec0
     assert_eq!(recorded[1].len(), 5); // bytes 2..7 of rec0 (rec0 total is 5+2=7)
     assert_eq!(recorded.concat(), wire);
@@ -1417,7 +1589,11 @@ async fn tcp_oob_sends_urgent_byte_on_unix_loopback_without_corrupting_stream() 
 
     let (full, oob) = server_oob.await.unwrap();
     assert_eq!(full, payload);
-    assert_eq!(oob, Some(0x61), "expected peer to receive MSG_OOB byte 0x61");
+    assert_eq!(
+        oob,
+        Some(0x61),
+        "expected peer to receive MSG_OOB byte 0x61"
+    );
 }
 
 #[test]
@@ -1488,7 +1664,10 @@ fn syn_bait_config_parsing_and_mutex_with_tfo() {
         r#"{"syn-bait":{"unknown":1}}"#,
         too_long_hex.as_str(),
     ] {
-        assert!(serde_json::from_str::<DirectLabOptions>(bad_json).is_err(), "{bad_json}");
+        assert!(
+            serde_json::from_str::<DirectLabOptions>(bad_json).is_err(),
+            "{bad_json}"
+        );
     }
 }
 
@@ -1515,7 +1694,10 @@ fn syn_bait_elf_parse_and_relocation() {
         }
         i += 8;
     }
-    assert!(found, "expected relocated LD_IMM64 with BPF_PSEUDO_MAP_FD=1 and imm=42");
+    assert!(
+        found,
+        "expected relocated LD_IMM64 with BPF_PSEUDO_MAP_FD=1 and imm=42"
+    );
 
     assert!(extract_and_relocate_syn_bait_prog(b"not-an-elf", 42).is_err());
 }
@@ -1577,45 +1759,87 @@ fn syn_bait_netlink_messages_format() {
     assert!((49_152..59_152).contains(&prio));
 
     let qdisc = build_clsact_qdisc_msg(7);
-    assert_eq!(u32::from_ne_bytes(qdisc[0..4].try_into().unwrap()) as usize, qdisc.len());
-    assert_eq!(u16::from_ne_bytes(qdisc[4..6].try_into().unwrap()), RTM_NEWQDISC);
+    assert_eq!(
+        u32::from_ne_bytes(qdisc[0..4].try_into().unwrap()) as usize,
+        qdisc.len()
+    );
+    assert_eq!(
+        u16::from_ne_bytes(qdisc[4..6].try_into().unwrap()),
+        RTM_NEWQDISC
+    );
     assert_eq!(
         u16::from_ne_bytes(qdisc[6..8].try_into().unwrap()),
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
     );
     assert_eq!(i32::from_ne_bytes(qdisc[20..24].try_into().unwrap()), 7);
-    assert_eq!(u32::from_ne_bytes(qdisc[24..28].try_into().unwrap()), TC_H_CLSACT_HANDLE);
-    assert_eq!(u32::from_ne_bytes(qdisc[28..32].try_into().unwrap()), TC_H_CLSACT);
+    assert_eq!(
+        u32::from_ne_bytes(qdisc[24..28].try_into().unwrap()),
+        TC_H_CLSACT_HANDLE
+    );
+    assert_eq!(
+        u32::from_ne_bytes(qdisc[28..32].try_into().unwrap()),
+        TC_H_CLSACT
+    );
     assert!(qdisc.windows(7).any(|w| w == b"clsact\0"));
 
     let filt = build_cls_bpf_filter_msg(7, prio, SYN_BAIT_FILTER_HANDLE, 99);
-    assert_eq!(u32::from_ne_bytes(filt[0..4].try_into().unwrap()) as usize, filt.len());
-    assert_eq!(u16::from_ne_bytes(filt[4..6].try_into().unwrap()), RTM_NEWTFILTER);
+    assert_eq!(
+        u32::from_ne_bytes(filt[0..4].try_into().unwrap()) as usize,
+        filt.len()
+    );
+    assert_eq!(
+        u16::from_ne_bytes(filt[4..6].try_into().unwrap()),
+        RTM_NEWTFILTER
+    );
     assert_eq!(
         u16::from_ne_bytes(filt[6..8].try_into().unwrap()),
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
     );
     assert_eq!(i32::from_ne_bytes(filt[20..24].try_into().unwrap()), 7);
-    assert_eq!(u32::from_ne_bytes(filt[24..28].try_into().unwrap()), SYN_BAIT_FILTER_HANDLE);
-    assert_eq!(u32::from_ne_bytes(filt[28..32].try_into().unwrap()), TC_EGRESS_PARENT);
+    assert_eq!(
+        u32::from_ne_bytes(filt[24..28].try_into().unwrap()),
+        SYN_BAIT_FILTER_HANDLE
+    );
+    assert_eq!(
+        u32::from_ne_bytes(filt[28..32].try_into().unwrap()),
+        TC_EGRESS_PARENT
+    );
     let expected_info = ((prio as u32) << 16) | (u16::to_be(ETH_P_ALL) as u32);
-    assert_eq!(u32::from_ne_bytes(filt[32..36].try_into().unwrap()), expected_info);
+    assert_eq!(
+        u32::from_ne_bytes(filt[32..36].try_into().unwrap()),
+        expected_info
+    );
     assert!(filt.windows(4).any(|w| w == b"bpf\0"));
     assert!(filt.windows(15).any(|w| w == b"direct_lab_syn\0"));
 
     let del = build_del_tfilter_msg(7, prio, SYN_BAIT_FILTER_HANDLE);
-    assert_eq!(u32::from_ne_bytes(del[0..4].try_into().unwrap()) as usize, del.len());
-    assert_eq!(u16::from_ne_bytes(del[4..6].try_into().unwrap()), RTM_DELTFILTER);
+    assert_eq!(
+        u32::from_ne_bytes(del[0..4].try_into().unwrap()) as usize,
+        del.len()
+    );
+    assert_eq!(
+        u16::from_ne_bytes(del[4..6].try_into().unwrap()),
+        RTM_DELTFILTER
+    );
     assert_eq!(i32::from_ne_bytes(del[20..24].try_into().unwrap()), 7);
-    assert_eq!(u32::from_ne_bytes(del[24..28].try_into().unwrap()), SYN_BAIT_FILTER_HANDLE);
-    assert_eq!(u32::from_ne_bytes(del[28..32].try_into().unwrap()), TC_EGRESS_PARENT);
-    assert_eq!(u32::from_ne_bytes(del[32..36].try_into().unwrap()), expected_info);
+    assert_eq!(
+        u32::from_ne_bytes(del[24..28].try_into().unwrap()),
+        SYN_BAIT_FILTER_HANDLE
+    );
+    assert_eq!(
+        u32::from_ne_bytes(del[28..32].try_into().unwrap()),
+        TC_EGRESS_PARENT
+    );
+    assert_eq!(
+        u32::from_ne_bytes(del[32..36].try_into().unwrap()),
+        expected_info
+    );
 }
 
 #[tokio::test]
 async fn syn_bait_fail_open_connects_over_loopback() {
-    use crate::{DirectLabDialer, SynBaitOptions};
-    use calibox_transport::{Flow, Handler, net::BindOptions};
+    use crate::{DirectLab, SynBaitOptions};
+    use calibox_transport::{Flow, Handler, Origin, Target, Upstream};
     use std::path::PathBuf;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1637,15 +1861,11 @@ async fn syn_bait_fail_open_connects_over_loopback() {
         },
         ..Default::default()
     };
-    let dialer = DirectLabDialer::new(None, fail_open_opts, BindOptions::default());
-    let flow = Flow {
-        user: None,
-        inbound: "test".to_owned(),
-        source: "127.0.0.1:0".parse().unwrap(),
-        host: "127.0.0.1".to_owned(),
-        port: addr.port(),
-        ingress: Default::default(),
-    };
+    let dialer = DirectLab::new("lab", fail_open_opts, Upstream::default());
+    let flow = Flow::new(
+        Target::new("127.0.0.1", addr.port()),
+        Origin::new("test", "127.0.0.1:0".parse().unwrap()),
+    );
     let mut stream = dialer.connect(flow.clone()).await.unwrap();
     stream.write_all(b"ping").await.unwrap();
     let mut got = [0u8; 4];
@@ -1663,7 +1883,7 @@ async fn syn_bait_fail_open_connects_over_loopback() {
         },
         ..Default::default()
     };
-    let strict_dialer = DirectLabDialer::new(None, strict_opts, BindOptions::default());
+    let strict_dialer = DirectLab::new("lab", strict_opts, Upstream::default());
     assert!(strict_dialer.connect(flow).await.is_err());
 }
 
@@ -1672,13 +1892,21 @@ fn prefer_quic_options() {
     let parse = |json: &str| serde_json::from_str::<DirectLabOptions>(json);
     let options = |json| {
         let options = parse(json).unwrap();
-        options.validate().map(|()| (options.prefer_quic.enable, options.prefer_quic.tcp_delay_ms))
+        options
+            .validate()
+            .map(|()| (options.prefer_quic.enable, options.prefer_quic.tcp_delay_ms))
     };
     assert_eq!(options("{}").unwrap(), (false, 200));
     assert_eq!(options(r#"{"prefer-quic": true}"#).unwrap(), (true, 200));
     assert_eq!(options(r#"{"prefer-quic": {}}"#).unwrap(), (true, 200));
-    assert_eq!(options(r#"{"prefer-quic": {"tcp-delay-ms": 0}}"#).unwrap(), (true, 0));
-    assert_eq!(options(r#"{"prefer-quic": {"enable": false}}"#).unwrap(), (false, 200));
+    assert_eq!(
+        options(r#"{"prefer-quic": {"tcp-delay-ms": 0}}"#).unwrap(),
+        (true, 0)
+    );
+    assert_eq!(
+        options(r#"{"prefer-quic": {"enable": false}}"#).unwrap(),
+        (false, 200)
+    );
     assert!(options(r#"{"prefer-quic": {"tcp-delay-ms": 2001}}"#).is_err());
     assert!(parse(r#"{"prefer-quic": {"delay": 1}}"#).is_err());
 }

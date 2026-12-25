@@ -709,8 +709,7 @@ impl NftSession {
                 0
             };
             // SAFETY: fd is live and rx is valid writable memory.
-            let n =
-                unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), flags) };
+            let n = unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), flags) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -774,11 +773,16 @@ impl NftSession {
                 );
             }
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
-            Err(err) if err.raw_os_error() == Some(libc::EBUSY) || err.raw_os_error() == Some(libc::EPERM) => {
+            Err(err)
+                if err.raw_os_error() == Some(libc::EBUSY)
+                    || err.raw_os_error() == Some(libc::EPERM) =>
+            {
                 // If owned by another live process, surface conflict cleanly.
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("nftables table inet {table_name} is already owned by another process: {err}"),
+                    format!(
+                        "nftables table inet {table_name} is already owned by another process: {err}"
+                    ),
                 ));
             }
             Err(_) => {}

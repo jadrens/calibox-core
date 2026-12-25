@@ -18,9 +18,7 @@ const WAIT: Duration = Duration::from_secs(5);
 
 async fn get_configs_json(address: SocketAddr) -> Result<Value> {
     let mut conn = TcpStream::connect(address).await?;
-    let request = format!(
-        "GET /configs HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    );
+    let request = format!("GET /configs HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
     conn.write_all(request.as_bytes()).await?;
     let mut response = String::new();
     conn.read_to_string(&mut response).await?;
@@ -109,7 +107,10 @@ route:
         .arg("--check")
         .status()
         .await?;
-    ensure!(check_status.success(), "--check failed on custom perf block");
+    ensure!(
+        check_status.success(),
+        "--check failed on custom perf block"
+    );
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
         .arg("-c")
@@ -261,6 +262,9 @@ route:
         .arg("--check")
         .status()
         .await?;
-    ensure!(doc_check.success(), "--check failed on documented perf reference block");
+    ensure!(
+        doc_check.success(),
+        "--check failed on documented perf reference block"
+    );
     Ok(())
 }

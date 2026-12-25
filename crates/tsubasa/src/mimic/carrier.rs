@@ -166,7 +166,13 @@ impl MimicDialer {
         ech_payload.extend_from_slice(&init.sealed);
 
         let params = chrome_transport_params();
-        let hello = build_client_hello(look_name, &init.kem_key, &init.x25519, &ech_payload, &params)?;
+        let hello = build_client_hello(
+            look_name,
+            &init.kem_key,
+            &init.x25519,
+            &ech_payload,
+            &params,
+        )?;
         let (ch, _) = parse_client_hello(&hello)?;
 
         Ok(Self {
@@ -283,8 +289,8 @@ impl MimicDialer {
             if stream.len() < 4 || stream[0] != 2 {
                 continue;
             }
-            let declared_len = 4
-                + ((stream[1] as usize) << 16 | (stream[2] as usize) << 8 | (stream[3] as usize));
+            let declared_len =
+                4 + ((stream[1] as usize) << 16 | (stream[2] as usize) << 8 | (stream[3] as usize));
             let missing = declared_len as isize - stream.len() as isize;
             if missing < 0 || missing > HELLO_TAIL_LEN as isize {
                 continue;
@@ -684,13 +690,9 @@ impl MimicAcceptor {
                 // Version mismatch refusal (sid = 0): still reply with a well-formed Initial+Handshake.
                 let server_psk = &self.psks[0];
                 let server_scid = [0u8; SHORT_CONN_ID_LEN];
-                let sh = build_server_hello(
-                    &ch.session_id,
-                    suite,
-                    &refusal.kem_cipher,
-                    &refusal.x25519,
-                )
-                .map_err(|_| MimicError::Malformed)?;
+                let sh =
+                    build_server_hello(&ch.session_id, suite, &refusal.kem_cipher, &refusal.x25519)
+                        .map_err(|_| MimicError::Malformed)?;
                 let mut init_frames = Vec::with_capacity(sh.len() + 16);
                 append_ack_frame(&mut init_frames, largest_pn);
                 append_crypto_frame(&mut init_frames, 0, &sh, 0, 2);
@@ -779,8 +781,15 @@ impl MimicAcceptor {
         let init_overhead = initial_header_overhead(hdr.scid, &server_scid);
         let min_init_size = init_overhead + init_frames.len().max(4) + AEAD_TAG_LEN;
         let init_size = self.shape.datagram.max(min_init_size);
-        let init_pkt = initial_packet(&secrets.server, hdr.scid, &server_scid, 0, &init_frames, init_size)
-            .map_err(|_| MimicError::Malformed)?;
+        let init_pkt = initial_packet(
+            &secrets.server,
+            hdr.scid,
+            &server_scid,
+            0,
+            &init_frames,
+            init_size,
+        )
+        .map_err(|_| MimicError::Malformed)?;
 
         let hp = handshake_hp(server_psk, &init.x25519, &reply.x25519)
             .map_err(|_| MimicError::Malformed)?;
@@ -983,12 +992,7 @@ impl ProbeRelay {
 
     /// Forwards a single non-mimic datagram from `client_addr` to `look_site`,
     /// relaying replies back over `reply_sock`.
-    pub async fn forward(
-        &self,
-        client_addr: SocketAddr,
-        pkt: &[u8],
-        reply_sock: Arc<UdpSocket>,
-    ) {
+    pub async fn forward(&self, client_addr: SocketAddr, pkt: &[u8], reply_sock: Arc<UdpSocket>) {
         let now = Instant::now();
         let existing = {
             let mut map = self.flows.lock();
@@ -1194,7 +1198,12 @@ mod tests {
         assert!(acceptor.on_datagram(peer, &flight[0]).unwrap().is_none());
 
         // Deliver server reply in reverse order (Handshake packet before ServerHello Initial).
-        assert!(dialer.on_datagram(&outcome.reply_datagrams[1]).unwrap().is_none());
+        assert!(
+            dialer
+                .on_datagram(&outcome.reply_datagrams[1])
+                .unwrap()
+                .is_none()
+        );
         let (client_sess, _) = dialer
             .on_datagram(&outcome.reply_datagrams[0])
             .unwrap()

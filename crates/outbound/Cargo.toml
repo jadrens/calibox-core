@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+# Its license forbids commercial use, so normal builds leave it out.
+tsubasa = ["dep:calibox-tsubasa"]
 flight-recorder = ["calibox-dirtls/flight-recorder"]
 
 [dependencies]
@@ -13,17 +15,16 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 calibox-transport = { path = "../core" }
 async-trait = "0.1"
-rand = "0.8"
 calibox-dns = { path = "../dns" }
 calibox-config = { path = "../config" }
 calibox-direct-lab = { path = "../direct-lab" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
-calibox-tsubasa = { path = "../tsubasa" }
+calibox-tsubasa = { path = "../tsubasa", optional = true }
 calibox-tailscale = { path = "../tailscale" }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
-calibox-adtp = { path = "../adtp" }
+calibox-link = { path = "../link" }
 
 [dev-dependencies]
 serde_json = "1"

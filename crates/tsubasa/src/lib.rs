@@ -213,7 +213,10 @@ impl Inbound {
             ensure!(ms >= 1, "tsubasa max-streams must be >= 1");
         }
         if let Some(workers) = self.workers {
-            ensure!((1..=64).contains(&workers), "tsubasa workers must be in 1..=64");
+            ensure!(
+                (1..=64).contains(&workers),
+                "tsubasa workers must be in 1..=64"
+            );
         }
         if let Some(ports_spec) = &self.ports {
             let _ = ports::parse_port_range(ports_spec)?;
@@ -227,10 +230,7 @@ impl Inbound {
                     !addr.trim().is_empty(),
                     "tsubasa carry-listen must not be empty"
                 );
-                ensure!(
-                    !pw.is_empty(),
-                    "tsubasa carry-password must not be empty"
-                );
+                ensure!(!pw.is_empty(), "tsubasa carry-password must not be empty");
                 if addr.parse::<SocketAddr>().is_err() {
                     let _ = link::parse_host_port(addr)?;
                 }

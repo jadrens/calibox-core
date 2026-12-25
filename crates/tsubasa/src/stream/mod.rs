@@ -18,8 +18,6 @@ pub mod stripe;
 pub mod tally;
 pub mod wire;
 
-pub use conn::{
-    Config, MaxPacketFn, PathFn, ReportingFn, ReserveFn, SendFn, Stats, StreamConn,
-};
+pub use conn::{Config, MaxPacketFn, PathFn, ReportingFn, ReserveFn, SendFn, Stats, StreamConn};
 pub use datagram::ERR_DATAGRAM_TOO_LARGE;
 pub use stream::TsubasaStream;

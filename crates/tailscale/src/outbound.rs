@@ -7,8 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use calibox_dns::QueryNode;
 use calibox_transport::{
-    Dialer, Flow, Handler, Stream,
-    net::{BindOptions, HostResolver},
+    Flow, Handler, Stream, Upstream,
     udp::{Association, Connected},
 };
 use calibox_wireguard::{Names, Target};
@@ -51,18 +50,8 @@ impl Outbound {
         })
     }
 
-    pub fn with_resolver(mut self, resolver: Option<Arc<HostResolver>>) -> Self {
-        self.net.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: BindOptions) -> Self {
-        self.net.bind = bind;
-        self
-    }
-
-    pub fn with_dialer(mut self, dialer: Option<Dialer>) -> Self {
-        self.net.dialer = dialer;
+    pub fn with_upstream(mut self, upstream: Upstream) -> Self {
+        self.net.upstream = upstream;
         self
     }
 
@@ -140,12 +129,12 @@ impl Outbound {
     }
 
     async fn targets(&self, view: &Arc<View>, flow: &Flow) -> Result<Vec<Target>> {
-        let ips = self.resolve(view, &flow.host).await?;
-        let targets = targets(view, &ips, flow.port);
+        let ips = self.resolve(view, &flow.target.host.text()).await?;
+        let targets = targets(view, &ips, flow.target.port);
         ensure!(
             !targets.is_empty(),
             "no node of the tailnet leads to {}; other addresses need an exit-node",
-            flow.host
+            flow.target.host
         );
         Ok(targets)
     }
@@ -243,9 +232,12 @@ struct Link {
 
 impl Link {
     async fn addresses(&self, flow: &Flow) -> Result<(Vec<IpAddr>, Vec<Target>)> {
-        let addresses = self.net.resolve(&flow.host, flow.port).await?;
+        let addresses = self
+            .net
+            .resolve(&flow.target.host.text(), flow.target.port)
+            .await?;
         let ips: Vec<_> = addresses.iter().map(SocketAddr::ip).collect();
-        let inside = targets(&self.view, &ips, flow.port);
+        let inside = targets(&self.view, &ips, flow.target.port);
         Ok((ips, inside))
     }
 }
@@ -255,7 +247,10 @@ impl Handler for Link {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         let (_, inside) = self.addresses(&flow).await?;
         if inside.is_empty() {
-            return self.net.tcp(&flow.host, flow.port).await;
+            return self
+                .net
+                .tcp(&flow.target.host.text(), flow.target.port)
+                .await;
         }
         calibox_wireguard::connect(&self.view.stack, inside).await
     }
@@ -266,13 +261,15 @@ impl Handler for Link {
             let socket = self.view.stack.bind_udp(*source, *target)?;
             return Ok(Some(Box::new(socket)));
         }
-        if let Some(dialer) = &self.net.dialer {
-            return dialer.udp(&flow.host, flow.port).await.map(Some);
+        if let Some(dialer) = &self.net.upstream.dialer {
+            return dialer
+                .udp(&flow.target.host.text(), flow.target.port)
+                .await
+                .map(Some);
         }
         let ip = *ips.first().context("the DNS server has no address")?;
-        let socket = calibox_transport::net::udp_socket_with_bind(ip.is_ipv4(), &self.net.bind)?;
-        let socket = tokio::net::UdpSocket::from_std(socket)?;
-        socket.connect((ip, flow.port)).await?;
+        let peer = (ip, flow.target.port).into();
+        let socket = self.net.upstream.connect_udp_to(peer, 0).await?;
         Ok(Some(Box::new(Connected(socket))))
     }
 }

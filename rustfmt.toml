@@ -1,0 +1,4 @@
+# The style of all Rust code: the rustfmt defaults of the 2024 edition. Run `cargo fmt --all`.
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"

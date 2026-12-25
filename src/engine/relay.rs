@@ -67,7 +67,9 @@ async fn relay_inspected_tcp(
             Ok(found)
         })
     });
-    let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await?;
+    let decision = dispatcher
+        .dispatch(&mut flow, pre, "tcp", sniffed, detection)
+        .await?;
     let chains = decision.chains.clone();
     let decision_sniff_host = decision.sniff_host.clone();
     let user_name = decision.user_name.clone();
@@ -100,14 +102,13 @@ async fn relay_inspected_tcp(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| decision_sniff_host.clone())
-                .unwrap_or_else(|| flow.host.clone());
+                .unwrap_or_else(|| flow.target.host.to_string());
             if mitm.should_intercept(&target_host) {
                 let conn_meta = meter.capture_metadata();
-                let port = flow.port;
+                let port = flow.target.port;
                 let stats_wrap = stats_ref.clone();
                 let upstream_fn = move || async move {
-                    let mut stream =
-                        timeout(Duration::from_secs(15), node.connect(flow)).await??;
+                    let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
                     if let Some(acc) = limited {
                         stream = acc.stream(stream);
                     }
@@ -129,8 +130,8 @@ async fn relay_inspected_tcp(
         }
         calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
             let conn_meta = meter.capture_metadata();
-            let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-            let port = flow.port;
+            let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
+            let port = flow.target.port;
             let stats_wrap = stats_ref.clone();
             let upstream_fn = move || async move {
                 let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
@@ -155,13 +156,16 @@ async fn relay_inspected_tcp(
         _ => {}
     }
 
-    let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-    let port = flow.port;
+    let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
+    let port = flow.target.port;
     let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
     if let Some(acc) = limited {
         stream = acc.stream(stream);
     }
-    let conn_meta = mitm.capture().is_enabled().then(|| meter.capture_metadata());
+    let conn_meta = mitm
+        .capture()
+        .is_enabled()
+        .then(|| meter.capture_metadata());
     let mut upstream = stats_ref.wrap_with_meter(stream, meter);
     if let Some(meta) = conn_meta {
         return calibox_mitm::with_connection_metadata(
@@ -186,7 +190,6 @@ async fn relay_inspected_tcp(
     tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf, buf).await?;
     Ok(())
 }
-
 
 #[async_trait::async_trait]
 impl Handler for Engine {
@@ -234,8 +237,7 @@ impl Handler for Engine {
         // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
         // accounts, and non-Linux platforms all receive full MITM/capture support.
         // Zero-overhead fast path: skipped completely when both MITM and capture are off.
-        if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned()
-        {
+        if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned() {
             let (client_end, bridge) = tokio::io::duplex(64 * 1024);
             let task_close = close.clone();
             tokio::spawn(async move {
@@ -303,9 +305,7 @@ impl Handler for Engine {
         mut flow: Flow,
         reply: calibox_transport::TcpReply<'_>,
     ) -> Result<()> {
-        use crate::pipeline::{
-            StageOutcome, TcpInterceptStage, TcpPreStage, TcpTransportStage,
-        };
+        use crate::pipeline::{StageOutcome, TcpInterceptStage, TcpPreStage, TcpTransportStage};
         use tokio::io::AsyncWriteExt;
 
         let account = match self.account(&flow) {
@@ -390,7 +390,10 @@ impl Handler for Engine {
                 Ok(found)
             })
         });
-        let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await {
+        let decision = match dispatcher
+            .dispatch(&mut flow, pre, "tcp", sniffed, detection)
+            .await
+        {
             Ok(decision) => decision,
             Err(error) => {
                 if !reply_sent && !reply.err.is_empty() {
@@ -427,7 +430,10 @@ impl Handler for Engine {
             &chains,
             self.dialers.entry_id(&chains[0]),
             close.clone(),
-            meter.as_ref().map(|m| m.chains_handle()).unwrap_or_default(),
+            meter
+                .as_ref()
+                .map(|m| m.chains_handle())
+                .unwrap_or_default(),
         );
 
         let mut client = Some(client);
@@ -453,7 +459,11 @@ impl Handler for Engine {
                                     .filter(|s| !s.is_empty())
                                     .or_else(|| decision_sniff_host.clone())
                                     .unwrap_or_else(|| {
-                                        flow.as_ref().expect("flow available").host.clone()
+                                        flow.as_ref()
+                                            .expect("flow available")
+                                            .target
+                                            .host
+                                            .to_string()
                                     });
                                 if mitm.should_intercept(&target_host) {
                                     let c = client.take().expect("client available");
@@ -465,11 +475,11 @@ impl Handler for Engine {
                                         .as_ref()
                                         .map(|m| m.capture_metadata())
                                         .unwrap_or_else(|| json!({}));
-                                    let port = f.port;
+                                    let port = f.target.port;
                                     let stats_wrap = self.stats.clone();
                                     let upstream_fn = move || async move {
-                                        let stream =
-                                            timeout(Duration::from_secs(15), n.connect(f)).await??;
+                                        let stream = timeout(Duration::from_secs(15), n.connect(f))
+                                            .await??;
                                         Ok(match m {
                                             Some(m) => stats_wrap.wrap_with_meter(stream, m),
                                             None => stream,
@@ -506,8 +516,8 @@ impl Handler for Engine {
                                     .unwrap_or_else(|| json!({}));
                                 let target_host = decision_sniff_host
                                     .take()
-                                    .unwrap_or_else(|| f.host.clone());
-                                let port = f.port;
+                                    .unwrap_or_else(|| f.target.host.to_string());
+                                let port = f.target.port;
                                 let stats_wrap = self.stats.clone();
                                 let upstream_fn = move || async move {
                                     let stream =
@@ -545,8 +555,8 @@ impl Handler for Engine {
                             let mitm = mitm.clone();
                             let target_host = decision_sniff_host
                                 .take()
-                                .unwrap_or_else(|| f.host.clone());
-                            let port = f.port;
+                                .unwrap_or_else(|| f.target.host.to_string());
+                            let port = f.target.port;
                             let Some(connect_res) = close
                                 .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
                                 .await

@@ -133,7 +133,10 @@ pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
 
 #[cfg(not(unix))]
 pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
-    anyhow::bail!("in-place exec restart is unsupported on this platform ({})", ctx.exe_path.display())
+    anyhow::bail!(
+        "in-place exec restart is unsupported on this platform ({})",
+        ctx.exe_path.display()
+    )
 }
 
 pub async fn run_cli_with(
@@ -643,7 +646,8 @@ impl Runtime {
         let prev_tun_patch = std::mem::replace(&mut *self.tun_patch.write(), exact_tun_patch);
         let prev_allow_lan = std::mem::replace(&mut *self.allow_lan.write(), exact_allow_lan);
         let prev_template = std::mem::replace(&mut *self.tun_template.write(), candidate_template);
-        let prev_tun_override = std::mem::replace(&mut *self.tun_override.write(), effective_tun_override);
+        let prev_tun_override =
+            std::mem::replace(&mut *self.tun_override.write(), effective_tun_override);
 
         let next = match self.prepare(cfg, false) {
             Ok(services) => services,
@@ -820,8 +824,7 @@ impl Runtime {
         let fields = body.as_object().ok_or(ControlError::Invalid)?;
         if action != "/configs" {
             let only_empty_reload_fields = fields.iter().all(|(k, v)| {
-                matches!(k.as_str(), "path" | "payload")
-                    && v.as_str().is_some_and(str::is_empty)
+                matches!(k.as_str(), "path" | "payload") && v.as_str().is_some_and(str::is_empty)
             });
             if !fields.is_empty() && !only_empty_reload_fields {
                 return Err(ControlError::Invalid);
@@ -829,7 +832,12 @@ impl Runtime {
         }
         let kind = match action {
             "/upgrade" if self.vpn.is_none() && self.updates.core.is_some() => "core",
-            "/upgrade/geo" if self.updates.sources().any(|(kind, _)| upgrade::is_geo(kind)) => {
+            "/upgrade/geo"
+                if self
+                    .updates
+                    .sources()
+                    .any(|(kind, _)| upgrade::is_geo(kind)) =>
+            {
                 "geo"
             }
             "/upgrade/ui" if self.updates.ui.is_some() => "ui",
@@ -985,7 +993,11 @@ impl Runtime {
         kind: &str,
         force_geo_reload: bool,
     ) -> Result<bool> {
-        let resolver = self.current.read().upgrade().map(|engine| engine.dns.clone());
+        let resolver = self
+            .current
+            .read()
+            .upgrade()
+            .map(|engine| engine.dns.clone());
         let paths = self.paths.read().clone();
         let geo_snapshot = if upgrade::is_geo(kind) {
             Some(crate::upgrade::GeoSnapshot::take(&paths.data_dir)?)
@@ -1030,7 +1042,9 @@ impl Runtime {
         if changed {
             tracing::info!(kind, "update installed");
             if kind == "core" && self.can_exec_restart() {
-                tracing::info!("scheduling in-place process restart into newly verified core binary");
+                tracing::info!(
+                    "scheduling in-place process restart into newly verified core binary"
+                );
                 self.schedule_process_restart(std::time::Duration::from_millis(80));
             }
         } else {
@@ -1144,7 +1158,9 @@ impl Runtime {
         match prepared {
             Ok(Ok(next)) => match self.handle.replace(Arc::new(next)).await {
                 Ok(()) => tracing::info!("reloaded configuration on SIGHUP"),
-                Err(error) => tracing::error!(%error, "failed to apply SIGHUP generation replacement"),
+                Err(error) => {
+                    tracing::error!(%error, "failed to apply SIGHUP generation replacement")
+                }
             },
             Ok(Err(error)) => tracing::error!(%error, "SIGHUP configuration reload rejected"),
             Err(error) => tracing::error!(%error, "SIGHUP reload task panicked"),
@@ -1228,12 +1244,11 @@ impl reload::Generation for Services {
         }
         let perf = cfg.perf.resolve();
         for inbound in &cfg.inbounds {
-            let use_nat = matches!(inbound.node.kind.as_str(), "tproxy" | "wireguard")
-                && inbound
-                    .node
-                    .option("enable-endpoint-independent-nat")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+            let use_nat = inbound
+                .node
+                .option("enable-endpoint-independent-nat")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let service = Listener::new_with_perf(inbound, perf)?
                 .start(packet_handler(engine.clone(), use_nat))
                 .await?;
@@ -1302,6 +1317,13 @@ impl reload::Generation for Services {
             stats_engine.run_stats_loop().await;
             Ok(())
         });
+        if engine.has_auto_groups() {
+            let hc_engine = engine.clone();
+            tasks.spawn_auxiliary("group-healthcheck", async move {
+                hc_engine.run_group_healthcheck_loop().await;
+                Ok(())
+            });
+        }
         for (name, server) in servers {
             tasks.spawn_critical(name, server);
         }

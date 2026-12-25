@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use calibox_transport::{Flow, Handler, Ingress};
+use calibox_transport::{Flow, Handler, Origin, Target};
 use parking_lot::{Mutex, RwLock};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -457,14 +457,11 @@ async fn run(
     report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut save_tick = tokio::time::interval(PATH_MEMORY_SAVE_INTERVAL);
     save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut score_tick = config
-        .report_interval
-        .filter(|&s| s > 0)
-        .map(|s| {
-            let mut t = tokio::time::interval(Duration::from_secs(s));
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            t
-        });
+    let mut score_tick = config.report_interval.filter(|&s| s > 0).map(|s| {
+        let mut t = tokio::time::interval(Duration::from_secs(s));
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        t
+    });
 
     loop {
         tokio::select! {
@@ -560,8 +557,8 @@ async fn carry_recv_loop(
     }
     let carry_mimic = (state.config.look == LookMode::Quic)
         .then(|| MimicAcceptor::new(vec![(*carry_psk).clone()], carry_caps, Shape::default()));
-    let carry_short =
-        (state.config.look == LookMode::Quic).then(|| Arc::new(ShortHeader::new(&carry_psk, false)));
+    let carry_short = (state.config.look == LookMode::Quic)
+        .then(|| Arc::new(ShortHeader::new(&carry_psk, false)));
 
     let mut buf = vec![0u8; 65536];
     let mut prune_tick = tokio::time::interval(PRUNE_INTERVAL);
@@ -977,7 +974,9 @@ fn dispatch_mimic(
                 state,
             );
         }
-        Ok(Some(MimicOutcome::PathJoin { reply_datagrams, .. }))
+        Ok(Some(MimicOutcome::PathJoin {
+            reply_datagrams, ..
+        }))
         | Ok(Some(MimicOutcome::Resend(reply_datagrams))) => {
             reply.send_batch(&reply_datagrams);
         }
@@ -1007,8 +1006,7 @@ fn register_session(
 ) {
     let sid = sess.id();
     let sess = Arc::new(sess);
-    let pq_exchange =
-        (sess.has_cap(CAP_PQ) && !sess.is_upgraded()).then(PqServerExchange::new);
+    let pq_exchange = (sess.has_cap(CAP_PQ) && !sess.is_upgraded()).then(PqServerExchange::new);
     let link = Arc::new(Link::new_with_shaper(
         sess,
         shaper,
@@ -1068,8 +1066,9 @@ fn handle_outcome(
             let mut burst = Vec::new();
             for spec in specs {
                 for _ in 0..spec.count {
-                    if let Ok(probe) =
-                        ss.link.seal_probe(round, spec.size as usize, Instant::now())
+                    if let Ok(probe) = ss
+                        .link
+                        .seal_probe(round, spec.size as usize, Instant::now())
                     {
                         burst.push(probe);
                     }
@@ -1140,7 +1139,9 @@ fn create_server_stream_conn(
         return Arc::clone(existing);
     }
 
-    let recalled = state.path_memory.recall(user_idx, source_ip, Instant::now());
+    let recalled = state
+        .path_memory
+        .recall(user_idx, source_ip, Instant::now());
     let (resume, resume_level) = match recalled {
         Some((r, lvl)) => (Some(r), Some(lvl)),
         None => (None, None),
@@ -1208,40 +1209,22 @@ fn create_server_stream_conn(
         while let Ok(stream) = conn.accept().await {
             let source = cur.read().reply.read().peer_addr();
             let addr = stream.addr().to_owned();
-            if let Some(target) = addr.strip_prefix(UDP_PREFIX) {
-                if !enable_udp {
-                    stream.reset(RESET_DIAL_FAILED);
-                    continue;
-                }
-                let Ok((host, port)) = parse_host_port(target) else {
-                    stream.reset(RESET_DIAL_FAILED);
-                    continue;
-                };
-                let flow = Flow {
-                    user: Some(user_idx),
-                    inbound: inbound_name.clone(),
-                    source,
-                    host,
-                    port,
-                    ingress: Ingress::default(),
-                };
-                let h = Arc::clone(&handler);
-                tokio::spawn(serve_udp(stream, flow, h, idle_timeout));
+            let (addr, is_udp) = match addr.strip_prefix(UDP_PREFIX) {
+                Some(addr) => (addr, true),
+                None => (addr.as_str(), false),
+            };
+            let Some((host, port)) = parse_host_port(addr).ok().filter(|_| enable_udp || !is_udp)
+            else {
+                stream.reset(RESET_DIAL_FAILED);
+                continue;
+            };
+            let origin = Origin::new(inbound_name.clone(), source).user(user_idx);
+            let flow = Flow::new(Target::new(host, port), origin);
+            let handler = Arc::clone(&handler);
+            if is_udp {
+                tokio::spawn(serve_udp(stream, flow, handler, idle_timeout));
             } else {
-                let Ok((host, port)) = parse_host_port(&addr) else {
-                    stream.reset(RESET_DIAL_FAILED);
-                    continue;
-                };
-                let flow = Flow {
-                    user: Some(user_idx),
-                    inbound: inbound_name.clone(),
-                    source,
-                    host,
-                    port,
-                    ingress: Ingress::default(),
-                };
-                let h = Arc::clone(&handler);
-                tokio::spawn(serve_tcp(stream, flow, h));
+                tokio::spawn(serve_tcp(stream, flow, handler));
             }
         }
         conn.close();

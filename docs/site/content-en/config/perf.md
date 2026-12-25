@@ -5,7 +5,12 @@ sidebar_position: 3
 
 # perf
 
-```yaml
+```yaml typical
+perf:
+  profile: client   # server for servers, low-mem for devices with little memory
+```
+
+```yaml full
 perf:
   profile: client                            # The preset that sets everything below. See Profiles. Default: client
   # route:

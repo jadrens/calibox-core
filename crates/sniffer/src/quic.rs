@@ -182,8 +182,8 @@ fn parse_long_header_packet(packet: &[u8]) -> Option<LongPacket> {
     let Some((salt, key_label, iv_label, hp_label)) = initial_params else {
         // Non-Initial QUIC v1/v2 long-header packet (0-RTT or Handshake): skip past payload_len
         // so any coalesced Initial packet after it can still be parsed.
-        let is_retry = (version == QUIC_V1 && pkt_type == 0x03)
-            || (version == QUIC_V2 && pkt_type == 0x00);
+        let is_retry =
+            (version == QUIC_V1 && pkt_type == 0x03) || (version == QUIC_V2 && pkt_type == 0x00);
         if is_retry {
             return None;
         }

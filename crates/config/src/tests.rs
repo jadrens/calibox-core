@@ -102,7 +102,12 @@ config:
         .collect();
     assert_eq!(
         schedules,
-        [("geoip", 86_400), ("geosite", 3600), ("asn", 604_800), ("ui", 129_600)]
+        [
+            ("geoip", 86_400),
+            ("geosite", 3600),
+            ("asn", 604_800),
+            ("ui", 129_600)
+        ]
     );
 
     for bad_updates in [
@@ -133,8 +138,11 @@ config:
         Config::parse(Path::new("cfg.yaml"), &base("api: { redact-logs: false }")).unwrap();
     assert!(!api_no_redact.api.redact_logs);
 
-    let api_disabled_nonloopback =
-        Config::parse(Path::new("cfg.yaml"), &base("api: { listen: '0.0.0.0:19090' }")).unwrap();
+    let api_disabled_nonloopback = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("api: { listen: '0.0.0.0:19090' }"),
+    )
+    .unwrap();
     assert!(!api_disabled_nonloopback.api.enable);
 
     let api_disabled_explicit = Config::parse(
@@ -512,7 +520,7 @@ fn adtp_inbounds_reserve_carrier_ports_and_resolve_ebpf_object() {
     let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
 
     // VLESS over adtp-udp shares port with TCP VLESS (UDP vs TCP);
-    // adtp-ftcp-mimic resolves custom ebpf-object paths while preserving 'built-in'.
+    // adtp-ftcp-driver resolves custom ebpf-object paths while preserving 'built-in'.
     let ok = parse(
         r#"
 inbounds:
@@ -526,14 +534,14 @@ inbounds:
     type: vless
     listen: '[::]:54447'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         ebpf-object: ./bpf/adtp_mimic.o
   - name: vless-mimic-builtin
     type: vless
     listen: '[::]:54448'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         ebpf-object: built-in
 route: ['MATCH,DIRECT']
@@ -582,6 +590,38 @@ inbounds:
     type: ss2022
     listen: '127.0.0.1:54450'
     transport: {{ type: adtp-ftcp-raw }}
+route: ['MATCH,DIRECT']
+"#
+        ));
+        assert_eq!(parsed.is_ok(), ok, "{other}");
+    }
+
+    // adtp-udp-quic takes the UDP port only
+    for (other, ok) in [("hy2", false), ("http", true)] {
+        let parsed = parse(&format!(
+            r#"
+inbounds:
+  - {{ name: other-in, type: {other}, listen: '127.0.0.1:54451' }}
+  - name: vless-quic
+    type: vless
+    listen: '127.0.0.1:54451'
+    transport: {{ type: adtp-udp-quic }}
+route: ['MATCH,DIRECT']
+"#
+        ));
+        assert_eq!(parsed.is_ok(), ok, "{other}");
+    }
+
+    // adtp-udp-obfs takes the UDP port only
+    for (other, ok) in [("hy2", false), ("http", true)] {
+        let parsed = parse(&format!(
+            r#"
+inbounds:
+  - {{ name: other-in, type: {other}, listen: '127.0.0.1:54451' }}
+  - name: ss-obfs
+    type: ss2022
+    listen: '127.0.0.1:54451'
+    transport: {{ type: adtp-udp-obfs, config: {{ obfs-password: test-password }} }}
 route: ['MATCH,DIRECT']
 "#
         ));
@@ -914,7 +954,7 @@ fn h1_node_server_port_and_host_if_missing() {
         "name": "adtp-only-addr",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-mimic",
+            "type": "adtp-ftcp-driver",
             "config": { "server-addr": "198.51.100.10:443" }
         }
     }));
@@ -960,7 +1000,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         "name": "vless-adtp-inner-tls",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-mimic",
+            "type": "adtp-ftcp-driver",
             "config": { "tls": { "server-name": "example.com" }, "reality": true }
         }
     }));
@@ -974,12 +1014,20 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         json!({"name": "c", "type": "vless", "transport": {"type": "reality-vision"}}),
         json!({"name": "d", "type": "vless", "transport": {"type": "dirtls-reality-vision"}}),
         json!({"name": "e", "type": "vless", "transport": {"type": "xhttp", "config": {"tls": {"server-name": "a.test"}}}}),
-        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-mimic"}}),
+        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-driver"}}),
         json!({"name": "g", "type": "vless", "security": {"type": "reality"}}),
     ] {
         let n = node_from_json(val);
-        assert!(n.has_outer_tls_or_reality(), "expected outer TLS/REALITY for {}", n.name);
-        assert!(n.has_transport_or_protocol_encryption(), "expected encryption for {}", n.name);
+        assert!(
+            n.has_outer_tls_or_reality(),
+            "expected outer TLS/REALITY for {}",
+            n.name
+        );
+        assert!(
+            n.has_transport_or_protocol_encryption(),
+            "expected encryption for {}",
+            n.name
+        );
     }
 
     // Explicitly disabled TLS object does not count.
@@ -1010,13 +1058,13 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
     }));
     assert!(!vless_none.has_transport_or_protocol_encryption());
 
-    // SS / Shadowsocks / SS2022 ciphers.
+    // Shadowsocks ciphers.
     for (kind, cipher, expected) in [
         ("ss", "aes-128-gcm", true),
-        ("shadowsocks", "chacha20-ietf-poly1305", true),
+        ("ss", "chacha20-ietf-poly1305", true),
         ("ss2022", "2022-blake3-aes-256-gcm", true),
         ("ss", "none", false),
-        ("shadowsocks", "plain", false),
+        ("ss", "plain", false),
         ("ss2022", "2022-blake3-none", false),
         ("ss", "", false),
     ] {
@@ -1024,7 +1072,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
             "name": format!("{kind}-{cipher}"),
             "type": kind,
             "cipher": cipher,
-            "transport": { "type": "adtp-ftcp-mimic" }
+            "transport": { "type": "adtp-ftcp-driver" }
         }));
         assert_eq!(
             n.has_transport_or_protocol_encryption(),
@@ -1034,28 +1082,10 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
     }
 
     // Inherently encrypted protocols.
-    for kind in ["trojan", "anytls", "hy2", "hysteria2"] {
+    for kind in ["hy2", "wireguard", "tailscale"] {
         let n = node_from_json(json!({"name": kind, "type": kind}));
         assert!(n.has_transport_or_protocol_encryption(), "kind={kind}");
     }
-
-    // VMess: reject none without TLS, allow auto/aes-128-gcm or none+TLS.
-    assert!(
-        !node_from_json(json!({"name": "vmess-none", "type": "vmess", "cipher": "none"}))
-            .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(json!({"name": "vmess-none-tls", "type": "vmess", "cipher": "none", "tls": true}))
-            .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(json!({"name": "vmess-auto", "type": "vmess", "cipher": "auto"}))
-            .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(json!({"name": "vmess-default", "type": "vmess"}))
-            .has_transport_or_protocol_encryption()
-    );
 
     // Unknown protocol: only encrypted if outer TLS/REALITY.
     assert!(
@@ -1081,7 +1111,10 @@ fn ebpf_congestion_is_the_default_of_dirtls_only() {
     assert!(uses("dirtls-reality-vision", json!(null)));
     assert!(!uses("reality-vision", json!(null)));
     assert!(uses("reality-vision", json!({"algorithm": "bbr"})));
-    assert!(!uses("dirtls-reality-vision", json!({"algorithm": "system"})));
+    assert!(!uses(
+        "dirtls-reality-vision",
+        json!({"algorithm": "system"})
+    ));
     assert!(!uses("dirtls-reality-vision", json!({"prefer": "kernel"})));
     assert!(
         node_from_json(json!({
@@ -1167,9 +1200,11 @@ fn h1_node_tcp_congestion_helpers() {
     assert!(!reality_kernel.tcp_congestion_requires_ebpf());
     assert!(reality_kernel.clear_tcp_congestion());
     assert!(!reality_kernel.has_tcp_congestion());
-    assert!(reality_kernel.options["transport"]["config"]
-        .get("tcp-congestion")
-        .is_none());
+    assert!(
+        reality_kernel.options["transport"]["config"]
+            .get("tcp-congestion")
+            .is_none()
+    );
 
     // Omitted algorithm in object form defaults to BBR + eBPF.
     let default_obj = node_from_json(json!({
@@ -1395,7 +1430,7 @@ inbounds:
     type: ss2022
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         perf:
           stream-window: 2097152
@@ -1569,7 +1604,13 @@ fn an_inbound_can_listen_on_several_ports() {
     let listen: Vec<_> = cfg.inbounds.iter().map(|i| i.listen.to_string()).collect();
     assert_eq!(
         listen,
-        ["127.0.0.1:1080", "127.0.0.1:2000", "127.0.0.1:2001", "127.0.0.1:2002", "[::1]:1080"]
+        [
+            "127.0.0.1:1080",
+            "127.0.0.1:2000",
+            "127.0.0.1:2001",
+            "127.0.0.1:2002",
+            "[::1]:1080"
+        ]
     );
     assert!(cfg.inbounds.iter().all(|i| i.node.name == "a"));
     assert_eq!(cfg.inbound("a").unwrap().listen.port(), 1080);
@@ -1604,9 +1645,16 @@ fn app_statistics_are_on_by_default_only_if_every_process_is_found() {
         (true, find(FindMode::OnDemand, FindMode::Off), false),
         (true, find(FindMode::Off, FindMode::Always), false),
     ] {
-        assert_eq!(default.resolve(api, false, find).apps, apps, "{api} {find:?}");
+        assert_eq!(
+            default.resolve(api, false, find).apps,
+            apps,
+            "{api} {find:?}"
+        );
         for wanted in [true, false] {
-            let stats = StatsConfig { apps: Some(wanted), ..default };
+            let stats = StatsConfig {
+                apps: Some(wanted),
+                ..default
+            };
             assert_eq!(stats.resolve(api, false, find).apps, wanted);
         }
     }

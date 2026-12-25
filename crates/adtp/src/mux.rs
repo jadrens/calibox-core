@@ -8,14 +8,15 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
+use crate::early::EarlyGate;
 use crate::wire::Frame;
 
 /// `error_code` carried by the `STOP_SENDING` a dropped handle emits for an unfinished stream.
@@ -25,11 +26,153 @@ pub const STREAM_ERR_REFUSED: u64 = 2;
 /// `Close` error code used when the peer ignores the advertised `max_streams` outright.
 pub const CONN_ERR_STREAM_LIMIT: u64 = 3;
 
+/// Zero-copy byte queue backed by immutable `Bytes` chunks plus a pooled write tail.
+#[derive(Default)]
+pub struct ChunkQueue {
+    chunks: VecDeque<Bytes>,
+    tail: BytesMut,
+    len: usize,
+}
+
+impl ChunkQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.tail.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push_back(self.tail.split().freeze());
+        }
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, b: Bytes) {
+        if b.is_empty() {
+            return;
+        }
+        self.flush_tail();
+        self.len += b.len();
+        self.chunks.push_back(b);
+    }
+
+    #[inline]
+    pub fn push_slice(&mut self, s: &[u8]) {
+        if s.is_empty() {
+            return;
+        }
+        let avail = self.tail.capacity() - self.tail.len();
+        if avail < s.len() {
+            self.tail.reserve(65_536.max(s.len()));
+        }
+        self.tail.extend_from_slice(s);
+        self.len += s.len();
+    }
+
+    pub fn pop_bytes(&mut self, n: usize) -> Bytes {
+        let take = n.min(self.len);
+        if take == 0 {
+            return Bytes::new();
+        }
+        if self.chunks.is_empty() {
+            self.flush_tail();
+        }
+        if let Some(front) = self.chunks.front_mut()
+            && front.len() >= take
+        {
+            let out = front.split_to(take);
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+            self.len -= take;
+            return out;
+        }
+        self.flush_tail();
+        let mut out = BytesMut::with_capacity(take);
+        let mut rem = take;
+        while rem > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let part = rem.min(front.len());
+            out.extend_from_slice(&front[..part]);
+            if part == front.len() {
+                self.chunks.pop_front();
+            } else {
+                let _ = front.split_to(part);
+            }
+            rem -= part;
+        }
+        self.len -= take - rem;
+        out.freeze()
+    }
+
+    pub fn read_into(&mut self, dst: &mut ReadBuf<'_>) -> usize {
+        let limit = dst.remaining().min(self.len);
+        if limit == 0 {
+            return 0;
+        }
+        let mut copied = 0usize;
+        while copied < limit {
+            if let Some(front) = self.chunks.front_mut() {
+                let part = (limit - copied).min(front.len());
+                dst.put_slice(&front[..part]);
+                if part == front.len() {
+                    self.chunks.pop_front();
+                } else {
+                    let _ = front.split_to(part);
+                }
+                copied += part;
+            } else {
+                let part = (limit - copied).min(self.tail.len());
+                if part == 0 {
+                    break;
+                }
+                dst.put_slice(&self.tail[..part]);
+                let _ = self.tail.split_to(part);
+                copied += part;
+            }
+        }
+        self.len -= copied;
+        copied
+    }
+
+    #[cfg(test)]
+    pub fn drain_to_vec(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        while let Some(c) = self.chunks.pop_front() {
+            out.extend_from_slice(&c);
+        }
+        if !self.tail.is_empty() {
+            out.extend_from_slice(&self.tail);
+            self.tail.clear();
+        }
+        self.len = 0;
+        out
+    }
+}
+
 /// Internal per-stream state shared between `AdtpStream` handle and `StreamMuxer`.
 pub struct StreamState {
     pub stream_id: u64,
     // Receive side
-    pub recv_buf: VecDeque<u8>,
+    pub recv_buf: ChunkQueue,
     pub reorder: BTreeMap<u64, Bytes>,
     pub recv_next_offset: u64,
     pub recv_consumed: u64,
@@ -49,19 +192,23 @@ pub struct StreamState {
     pub pending_reset: Option<(u64, u64)>,
     pub read_waker: Option<Waker>,
     // Send side
-    pub send_buf: VecDeque<u8>,
+    pub send_buf: ChunkQueue,
     pub send_buf_limit: usize,
     pub send_next_offset: u64,
     pub send_peer_max_offset: u64,
     pub send_fin_requested: bool,
     pub send_fin_sent: bool,
     pub flush_requested: bool,
+    /// May be sent before the handshake is complete, see `EarlyGate`.
+    pub early: bool,
     /// Peer sent `STOP_SENDING`: the send direction was aborted with this error code.
     pub send_stopped: Option<u64>,
     pub write_waker: Option<Waker>,
     // Lifecycle
     pub reset_error: Option<u64>,
     pub conn_closed: bool,
+    /// Why, for the error that readers and writers get.
+    pub close_reason: &'static str,
     pub handle_dropped: bool,
     pub deficit: usize,
 }
@@ -69,14 +216,16 @@ pub struct StreamState {
 impl StreamState {
     pub fn new(stream_id: u64, local_stream_window: u64, peer_stream_window: u64) -> Self {
         let local_win = local_stream_window.max(16 * 1024);
-        let scale = if local_win >= 1024 * 1024 { 8 } else { 4 };
-        let max_local_win = (local_win.saturating_mul(scale))
-            .min(8 * 1024 * 1024)
-            .max(local_win);
-        let send_limit = (peer_stream_window as usize).clamp(32 * 1024, 8 * 1024 * 1024);
+        let max_local_win = if local_win >= 1024 * 1024 {
+            local_win.saturating_mul(32).min(32 * 1024 * 1024)
+        } else {
+            local_win.saturating_mul(4).min(8 * 1024 * 1024)
+        }
+        .max(local_win);
+        let send_limit = (peer_stream_window as usize).clamp(32 * 1024, 32 * 1024 * 1024);
         Self {
             stream_id,
-            recv_buf: VecDeque::new(),
+            recv_buf: ChunkQueue::new(),
             reorder: BTreeMap::new(),
             recv_next_offset: 0,
             recv_consumed: 0,
@@ -90,17 +239,19 @@ impl StreamState {
             pending_stop_sending: None,
             pending_reset: None,
             read_waker: None,
-            send_buf: VecDeque::new(),
+            send_buf: ChunkQueue::new(),
             send_buf_limit: send_limit,
             send_next_offset: 0,
             send_peer_max_offset: peer_stream_window.max(16 * 1024),
             send_fin_requested: false,
             send_fin_sent: false,
             flush_requested: false,
+            early: false,
             send_stopped: None,
             write_waker: None,
             reset_error: None,
             conn_closed: false,
+            close_reason: "",
             handle_dropped: false,
             deficit: 0,
         }
@@ -225,10 +376,11 @@ impl StreamState {
             if end > self.recv_next_offset {
                 if offset <= self.recv_next_offset {
                     let skip = (self.recv_next_offset - offset) as usize;
-                    let slice = &data[skip..];
-                    self.recv_buf.extend(slice);
-                    self.recv_next_offset += slice.len() as u64;
-                    added += slice.len();
+                    let chunk = data.slice(skip..);
+                    let chunk_len = chunk.len();
+                    self.recv_buf.push_bytes(chunk);
+                    self.recv_next_offset += chunk_len as u64;
+                    added += chunk_len;
                 } else {
                     self.reorder
                         .entry(offset)
@@ -251,10 +403,29 @@ impl StreamState {
             let seg_end = seg_off.saturating_add(seg.len() as u64);
             if seg_end > self.recv_next_offset {
                 let skip = (self.recv_next_offset - seg_off) as usize;
-                let slice = &seg[skip..];
-                self.recv_buf.extend(slice);
-                self.recv_next_offset += slice.len() as u64;
-                added += slice.len();
+                let chunk = seg.slice(skip..);
+                let chunk_len = chunk.len();
+                self.recv_buf.push_bytes(chunk);
+                self.recv_next_offset += chunk_len as u64;
+                added += chunk_len;
+            }
+        }
+
+        if !self.handle_dropped
+            && !self.reorder.is_empty()
+            && self.recv_buf.len() <= 128 * 1024
+            && self.max_recv_window >= 8 * 1024 * 1024
+        {
+            let avail_headroom = self.recv_max_offset.saturating_sub(self.recv_highwater);
+            if avail_headroom <= self.recv_window / 2 {
+                if self.recv_window < self.max_recv_window {
+                    self.recv_window = (self.recv_window * 2).min(self.max_recv_window);
+                }
+                let new_max = self.recv_consumed.saturating_add(self.recv_window);
+                if new_max > self.recv_max_offset {
+                    self.recv_max_offset = new_max;
+                    self.pending_window_update = Some(new_max);
+                }
             }
         }
 
@@ -269,7 +440,12 @@ impl StreamState {
     /// Apply a peer `STREAM_RESET`: the peer's send direction ends at `final_size`.
     /// Returns `(highwater_growth, conn_bytes_to_credit)`; the credit covers every byte the
     /// peer charged to the connection window that will never reach `poll_read`.
-    pub fn on_peer_reset(&mut self, error_code: u64, final_size: u64, conn_budget: u64) -> (u64, u64) {
+    pub fn on_peer_reset(
+        &mut self,
+        error_code: u64,
+        final_size: u64,
+        conn_budget: u64,
+    ) -> (u64, u64) {
         let fin_reached = self
             .recv_fin_offset
             .is_some_and(|fin| self.recv_next_offset >= fin);
@@ -308,7 +484,7 @@ impl StreamState {
         if self.send_fin_sent || self.send_stopped.is_some() || self.reset_error.is_some() {
             return false;
         }
-        self.send_buf = VecDeque::new();
+        self.send_buf.clear();
         self.send_stopped = Some(error_code);
         self.send_fin_requested = true;
         self.send_fin_sent = true;
@@ -321,7 +497,9 @@ impl StreamState {
 
     /// How many bytes this stream can currently emit under peer's stream-level flow-control window.
     pub fn sendable_bytes(&self) -> usize {
-        let peer_avail = self.send_peer_max_offset.saturating_sub(self.send_next_offset) as usize;
+        let peer_avail = self
+            .send_peer_max_offset
+            .saturating_sub(self.send_next_offset) as usize;
         self.send_buf.len().min(peer_avail)
     }
 
@@ -363,7 +541,23 @@ pub struct AdtpStream {
     tx_notify: Arc<Notify>,
     conn_recv_consumed: Arc<AtomicU64>,
     conn_recv_update_threshold: Arc<AtomicU64>,
-    live_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    lease: Option<Lease>,
+}
+
+/// Counts a stream on its connection for as long as it is alive.
+pub(crate) struct Lease(Arc<AtomicUsize>);
+
+impl Lease {
+    pub(crate) fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AdtpStream {
@@ -382,13 +576,17 @@ impl AdtpStream {
             tx_notify,
             conn_recv_consumed,
             conn_recv_update_threshold,
-            live_counter: None,
+            lease: None,
         }
     }
 
-    pub(crate) fn attach_live_counter(&mut self, counter: Arc<std::sync::atomic::AtomicUsize>) {
-        counter.fetch_add(1, Ordering::Relaxed);
-        self.live_counter = Some(counter);
+    pub(crate) fn hold(&mut self, lease: Lease) {
+        self.lease = Some(lease);
+    }
+
+    /// Decides later whether the first data can go out with the handshake of the connection.
+    pub fn early_gate(&self) -> EarlyGate {
+        EarlyGate::new(self.state.clone())
     }
 
     pub fn stream_id(&self) -> u64 {
@@ -398,9 +596,6 @@ impl AdtpStream {
 
 impl Drop for AdtpStream {
     fn drop(&mut self) {
-        if let Some(counter) = self.live_counter.take() {
-            counter.fetch_sub(1, Ordering::Relaxed);
-        }
         let mut should_notify = false;
         if let Ok(mut st) = self.state.lock() {
             st.handle_dropped = true;
@@ -414,7 +609,7 @@ impl Drop for AdtpStream {
                 .unwrap_or(0);
             let max_seen = st.recv_next_offset.max(max_reo);
             let unconsumed = max_seen.saturating_sub(st.recv_consumed);
-            st.recv_buf = VecDeque::new();
+            st.recv_buf.clear();
             st.reorder.clear();
             st.recv_consumed = max_seen;
             st.recv_next_offset = max_seen;
@@ -459,15 +654,7 @@ impl AsyncRead for AdtpStream {
     ) -> Poll<io::Result<()>> {
         let mut st = self.state.lock().unwrap();
         if !st.recv_buf.is_empty() {
-            let to_read = buf.remaining().min(st.recv_buf.len());
-            let (head, tail) = st.recv_buf.as_slices();
-            if to_read <= head.len() {
-                buf.put_slice(&head[..to_read]);
-            } else {
-                buf.put_slice(head);
-                buf.put_slice(&tail[..to_read - head.len()]);
-            }
-            st.recv_buf.drain(..to_read);
+            let to_read = st.recv_buf.read_into(buf);
             st.recv_consumed += to_read as u64;
             let prev_conn = self
                 .conn_recv_consumed
@@ -512,7 +699,10 @@ impl AsyncRead for AdtpStream {
             // a clean EOF so callers do not mistake a cut-off transfer for a complete one.
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                format!("adtp connection closed before stream {} finished", st.stream_id),
+                format!(
+                    "adtp connection closed before stream {} finished: {}",
+                    st.stream_id, st.close_reason
+                ),
             )));
         }
         st.read_waker = Some(cx.waker().clone());
@@ -533,7 +723,7 @@ impl AsyncWrite for AdtpStream {
         if st.conn_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "adtp connection closed",
+                format!("adtp connection closed: {}", st.close_reason),
             )));
         }
         if let Some(code) = st.reset_error {
@@ -565,7 +755,7 @@ impl AsyncWrite for AdtpStream {
         if st.send_buf.is_empty() {
             self.ready.stage(self.stream_id);
         }
-        st.send_buf.extend(&buf[..n]);
+        st.send_buf.push_slice(&buf[..n]);
         drop(st);
         self.tx_notify.notify_one();
         Poll::Ready(Ok(n))
@@ -576,7 +766,7 @@ impl AsyncWrite for AdtpStream {
         if st.conn_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "adtp connection closed",
+                format!("adtp connection closed: {}", st.close_reason),
             )));
         }
         st.flush_requested = true;
@@ -645,9 +835,12 @@ impl StreamMuxer {
         accept_tx: mpsc::UnboundedSender<AdtpStream>,
     ) -> Self {
         let conn_win = local_conn_window.max(64 * 1024);
-        let max_conn_win = (conn_win.saturating_mul(4))
-            .min(16 * 1024 * 1024)
-            .max(conn_win);
+        let max_conn_win = if conn_win >= 4 * 1024 * 1024 {
+            conn_win.saturating_mul(16).min(64 * 1024 * 1024)
+        } else {
+            conn_win.saturating_mul(4).min(16 * 1024 * 1024)
+        }
+        .max(conn_win);
         let init_threshold = conn_win / 4;
         Self {
             is_client,
@@ -839,6 +1032,8 @@ impl StreamMuxer {
             let mut st = st_arc.lock().unwrap();
             if st.send_peer_max_offset < self.peer_stream_window {
                 st.send_peer_max_offset = self.peer_stream_window;
+                let limit = (stream_window as usize).clamp(32 * 1024, 32 * 1024 * 1024);
+                st.send_buf_limit = st.send_buf_limit.max(limit);
                 if let Some(w) = st.write_waker.take() {
                     w.wake();
                 }
@@ -866,37 +1061,6 @@ impl StreamMuxer {
         )
     }
 
-    /// Open a new locally initiated stream pre-populated with 0-RTT initial bytes,
-    /// returning `(AdtpStream, Frame::Stream)` to piggyback inside `CLIENT_HELLO`.
-    pub fn open_stream_with_early_data(&mut self, initial_data: Bytes, fin: bool) -> (AdtpStream, Frame) {
-        let id = self.next_local_stream_id;
-        self.next_local_stream_id += 2;
-        let mut st = StreamState::new(id, self.local_stream_window, self.peer_stream_window);
-        st.send_next_offset = initial_data.len() as u64;
-        if fin {
-            st.send_fin_requested = true;
-            st.send_fin_sent = true;
-        }
-        self.conn_send_offset += initial_data.len() as u64;
-        let state = Arc::new(Mutex::new(st));
-        self.insert_stream(id, state.clone());
-        let stream = AdtpStream::new(
-            id,
-            self.ready.clone(),
-            state,
-            self.tx_notify.clone(),
-            self.conn_recv_consumed.clone(),
-            self.conn_recv_update_threshold.clone(),
-        );
-        let frame = Frame::Stream {
-            stream_id: id,
-            offset: 0,
-            fin,
-            data: initial_data,
-        };
-        (stream, frame)
-    }
-
     /// Handle an incoming `STREAM` frame, auto-creating peer-initiated streams.
     pub fn on_stream_frame(&mut self, stream_id: u64, offset: u64, fin: bool, data: Bytes) {
         self.accept_stream_bytes(stream_id, offset, fin, data);
@@ -914,13 +1078,27 @@ impl StreamMuxer {
         };
         // Connection-level receive window: the peer may not push the sum of all stream
         // high-water marks past what `WINDOW_UPDATE(stream 0)` advertised.
-        let conn_budget = self.conn_recv_max_offset.saturating_sub(self.conn_recv_total);
+        let conn_budget = self
+            .conn_recv_max_offset
+            .saturating_sub(self.conn_recv_total);
         let mut st = state.lock().unwrap();
         let (added, discarded, growth) =
             st.on_incoming_data_limited(offset, fin, data, conn_budget);
+        let has_stream_wu = st.pending_window_update.is_some();
         drop(st);
         self.conn_recv_total += growth;
         self.credit_conn_window(discarded);
+        let conn_reorder_low = self.max_conn_window >= 16 * 1024 * 1024
+            && self
+                .conn_recv_max_offset
+                .saturating_sub(self.conn_recv_total)
+                <= self.local_conn_window / 2;
+        if has_stream_wu || conn_reorder_low {
+            if has_stream_wu {
+                self.ready.control_dirty.store(true, Ordering::Release);
+            }
+            self.tx_notify.notify_one();
+        }
         added
     }
 
@@ -929,7 +1107,9 @@ impl StreamMuxer {
         let Some(state) = self.get_or_create_stream(stream_id) else {
             return;
         };
-        let conn_budget = self.conn_recv_max_offset.saturating_sub(self.conn_recv_total);
+        let conn_budget = self
+            .conn_recv_max_offset
+            .saturating_sub(self.conn_recv_total);
         let mut st = state.lock().unwrap();
         let (growth, credit) = st.on_peer_reset(error_code, final_size, conn_budget);
         drop(st);
@@ -968,7 +1148,7 @@ impl StreamMuxer {
                 let advertised = max_offset.saturating_sub(st.send_next_offset) as usize;
                 st.send_buf_limit = st
                     .send_buf_limit
-                    .max(advertised.clamp(32 * 1024, 8 * 1024 * 1024));
+                    .max(advertised.clamp(32 * 1024, 32 * 1024 * 1024));
                 if let Some(w) = st.write_waker.take() {
                     w.wake();
                 }
@@ -981,16 +1161,24 @@ impl StreamMuxer {
     pub fn take_window_updates(&mut self) -> Vec<Frame> {
         let mut updates = Vec::new();
         let consumed = self.conn_recv_consumed.load(Ordering::Relaxed);
-        if self.conn_recv_max_offset.saturating_sub(consumed) <= (self.local_conn_window * 3) / 4 {
-            if self.local_conn_window < self.max_conn_window && consumed >= self.local_conn_window / 2
+        let reorder_conn_low = self.max_conn_window >= 16 * 1024 * 1024
+            && self
+                .conn_recv_max_offset
+                .saturating_sub(self.conn_recv_total)
+                <= self.local_conn_window / 2
+            && self.conn_recv_total.saturating_sub(consumed) < self.max_conn_window;
+        if self.conn_recv_max_offset.saturating_sub(consumed) <= (self.local_conn_window * 3) / 4
+            || reorder_conn_low
+        {
+            if self.local_conn_window < self.max_conn_window
+                && (consumed >= self.local_conn_window / 2 || reorder_conn_low)
             {
                 self.local_conn_window = (self.local_conn_window * 2).min(self.max_conn_window);
             }
             let new_max = consumed + self.local_conn_window;
             if new_max > self.conn_recv_max_offset {
                 self.conn_recv_max_offset = new_max;
-                let next_threshold =
-                    new_max.saturating_sub((self.local_conn_window * 3) / 4);
+                let next_threshold = new_max.saturating_sub((self.local_conn_window * 3) / 4);
                 self.conn_recv_update_threshold
                     .store(next_threshold, Ordering::Relaxed);
                 updates.push(Frame::WindowUpdate {
@@ -1031,7 +1219,14 @@ impl StreamMuxer {
 
     /// Deficit Round-Robin (DRR) scheduler: pop the next `STREAM` frame up to `max_data_len`.
     /// Streams blocked on their own per-stream window are skipped without stalling other streams.
-    pub fn pop_next_stream_frame(&mut self, max_data_len: usize) -> Option<Frame> {
+    ///
+    /// `min_backlog` leaves streams alone that have fewer bytes waiting, all ready streams taken
+    /// to be alike (0 takes any): a slower path must not delay what a faster one sends soon.
+    pub fn pop_next_stream_frame(
+        &mut self,
+        max_data_len: usize,
+        min_backlog: usize,
+    ) -> Option<Frame> {
         self.ready.drain_into(&mut self.drr_queue);
         if max_data_len == 0 || self.drr_queue.is_empty() {
             return None;
@@ -1050,21 +1245,18 @@ impl StreamMuxer {
             if st.reset_error.is_some() || st.conn_closed {
                 continue;
             }
+            if st.send_buf.len().saturating_mul(count) < min_backlog {
+                drop(st);
+                self.drr_queue.push_back(id);
+                continue;
+            }
 
             let stream_avail = st.sendable_bytes();
             let can_send = stream_avail.min(conn_avail).min(max_data_len);
 
             if can_send > 0 {
                 let offset = st.send_next_offset;
-                let mut payload = Vec::with_capacity(can_send);
-                let (head, tail) = st.send_buf.as_slices();
-                if can_send <= head.len() {
-                    payload.extend_from_slice(&head[..can_send]);
-                } else {
-                    payload.extend_from_slice(head);
-                    payload.extend_from_slice(&tail[..can_send - head.len()]);
-                }
-                st.send_buf.drain(..can_send);
+                let payload = st.send_buf.pop_bytes(can_send);
                 st.send_next_offset += can_send as u64;
                 self.conn_send_offset += can_send as u64;
                 st.flush_requested = false;
@@ -1085,7 +1277,7 @@ impl StreamMuxer {
                     stream_id: id,
                     offset,
                     fin,
-                    data: Bytes::from(payload),
+                    data: payload,
                 });
             } else if st.has_pending_fin() {
                 let offset = st.send_next_offset;
@@ -1108,16 +1300,33 @@ impl StreamMuxer {
         None
     }
 
-    /// True if any active or staged stream has sendable bytes or a pending FIN.
-    pub fn has_sendable_data(&self) -> bool {
+    /// Like [`Self::pop_next_stream_frame`], for streams that may send before the handshake.
+    pub(crate) fn pop_early_frame(&mut self, max_data_len: usize) -> Option<Frame> {
+        self.ready.drain_into(&mut self.drr_queue);
+        let next = self.drr_queue.iter().position(|id| {
+            self.streams.get(id).is_some_and(|s| {
+                let st = s.lock().unwrap();
+                st.early && (st.sendable_bytes() > 0 || st.has_pending_fin())
+            })
+        })?;
+        let id = self.drr_queue.remove(next)?;
+        self.drr_queue.push_front(id);
+        self.pop_next_stream_frame(max_data_len, 0)
+    }
+
+    /// True if any active or staged stream has sendable bytes or a pending FIN, and at least
+    /// `min_backlog` bytes waiting as in [`Self::pop_next_stream_frame`].
+    pub fn has_sendable_data(&self, min_backlog: usize) -> bool {
         let conn_avail = self
             .conn_send_max_offset
             .saturating_sub(self.conn_send_offset);
+        let count = self.drr_queue.len().max(1);
         let sendable = |id: &u64| {
             self.streams.get(id).is_some_and(|s| {
                 let st = s.lock().unwrap();
                 !st.conn_closed
                     && st.reset_error.is_none()
+                    && st.send_buf.len().saturating_mul(count) >= min_backlog
                     && ((conn_avail > 0 && st.sendable_bytes() > 0) || st.has_pending_fin())
             })
         };
@@ -1132,10 +1341,11 @@ impl StreamMuxer {
     }
 
     /// Mark all streams as closed and wake all pending readers/writers.
-    pub fn close_all(&mut self) {
+    pub fn close_all(&mut self, reason: &'static str) {
         for s in self.streams.values() {
             let mut st = s.lock().unwrap();
             st.conn_closed = true;
+            st.close_reason = reason;
             if let Some(w) = st.read_waker.take() {
                 w.wake();
             }
@@ -1168,7 +1378,7 @@ mod tests {
         assert_eq!(added, 15);
         assert_eq!(st.recv_next_offset, 15);
         assert!(!st.is_recv_eof()); // recv_buf still has 15 unread bytes
-        let got: Vec<u8> = st.recv_buf.drain(..).collect();
+        let got = st.recv_buf.drain_to_vec();
         assert_eq!(got, b"0123456789world");
         assert!(st.is_recv_eof());
     }
@@ -1200,15 +1410,29 @@ mod tests {
         mux.on_stream_frame(2, 12_000, true, Bytes::from(vec![0xDD; 8000]));
         assert_eq!(mux.conn_recv_consumed.load(Ordering::Relaxed), 20_000);
         let updates = mux.take_window_updates();
-        assert!(updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. })));
+        assert!(
+            updates
+                .iter()
+                .any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. }))
+        );
         // Pop automatic FIN emitted by dropped stream, then GC reclaims it completely
-        let fin_frame = mux.pop_next_stream_frame(1200);
-        assert!(matches!(fin_frame, Some(Frame::Stream { stream_id: 2, fin: true, .. })));
+        let fin_frame = mux.pop_next_stream_frame(1200, 0);
+        assert!(matches!(
+            fin_frame,
+            Some(Frame::Stream {
+                stream_id: 2,
+                fin: true,
+                ..
+            })
+        ));
         assert_eq!(mux.gc_closed_streams(), 1);
         assert_eq!(mux.active_stream_count(), 0);
     }
 
-    fn test_mux(conn_win: u64, stream_win: u64) -> (StreamMuxer, mpsc::UnboundedReceiver<AdtpStream>) {
+    fn test_mux(
+        conn_win: u64,
+        stream_win: u64,
+    ) -> (StreamMuxer, mpsc::UnboundedReceiver<AdtpStream>) {
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let mux = StreamMuxer::new(
             false,
@@ -1233,14 +1457,21 @@ mod tests {
         let updates = mux.take_window_updates();
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StopSending { stream_id: 2, error_code: STREAM_ERR_CANCELLED }
+            Frame::StopSending {
+                stream_id: 2,
+                error_code: STREAM_ERR_CANCELLED
+            }
         )));
 
         // The automatic FIN goes out; the peer has not finished, so the state must stay:
         // it is the only record of what the peer charged to the connection window.
         assert!(matches!(
-            mux.pop_next_stream_frame(1200),
-            Some(Frame::Stream { stream_id: 2, fin: true, .. })
+            mux.pop_next_stream_frame(1200, 0),
+            Some(Frame::Stream {
+                stream_id: 2,
+                fin: true,
+                ..
+            })
         ));
         assert_eq!(mux.gc_closed_streams(), 0);
 
@@ -1266,22 +1497,34 @@ mod tests {
         a.write_all(b"a").await.unwrap();
         a.write_all(b"b").await.unwrap();
         b.write_all(b"x").await.unwrap();
-        assert!(mux.has_sendable_data());
+        assert!(mux.has_sendable_data(0));
         for id in [a.stream_id(), b.stream_id(), a.stream_id()] {
-            assert!(matches!(mux.pop_next_stream_frame(1),
+            assert!(matches!(mux.pop_next_stream_frame(1, 0),
                 Some(Frame::Stream { stream_id, .. }) if stream_id == id));
         }
         assert!(mux.drr_queue.is_empty());
-        assert!(!mux.has_sendable_data());
+        assert!(!mux.has_sendable_data(0));
         a.write_all(b"c").await.unwrap();
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
-        assert!(matches!(mux.pop_next_stream_frame(1),
-            Some(Frame::Stream { offset: 2, fin: true, .. })));
-        assert!(matches!(mux.pop_next_stream_frame(1),
-            Some(Frame::Stream { offset: 1, fin: true, .. })));
+        assert!(matches!(
+            mux.pop_next_stream_frame(1, 0),
+            Some(Frame::Stream {
+                offset: 2,
+                fin: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mux.pop_next_stream_frame(1, 0),
+            Some(Frame::Stream {
+                offset: 1,
+                fin: true,
+                ..
+            })
+        ));
         assert!(mux.drr_queue.is_empty());
-        assert!(!mux.has_sendable_data());
+        assert!(!mux.has_sendable_data(0));
     }
 
     #[tokio::test]
@@ -1291,7 +1534,7 @@ mod tests {
         let id = s.stream_id();
         s.write_all(&[1u8; 3000]).await.unwrap();
         assert!(matches!(
-            mux.pop_next_stream_frame(1000),
+            mux.pop_next_stream_frame(1000, 0),
             Some(Frame::Stream { fin: false, .. })
         ));
         let sent = s.state.lock().unwrap().send_next_offset;
@@ -1304,7 +1547,7 @@ mod tests {
                 if *stream_id == id && *final_size == sent
         )));
         // Nothing more is emitted for the stream, and writers see the abort.
-        assert!(mux.pop_next_stream_frame(1000).is_none());
+        assert!(mux.pop_next_stream_frame(1000, 0).is_none());
         assert_eq!(s.state.lock().unwrap().send_stopped, Some(7));
     }
 
@@ -1336,15 +1579,25 @@ mod tests {
         }
         let _s2 = accept_rx.try_recv().unwrap();
         let _s4 = accept_rx.try_recv().unwrap();
-        assert!(accept_rx.try_recv().is_err(), "third stream must not reach the application");
+        assert!(
+            accept_rx.try_recv().is_err(),
+            "third stream must not reach the application"
+        );
         let updates = mux.take_window_updates();
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StopSending { stream_id: 6, error_code: STREAM_ERR_REFUSED }
+            Frame::StopSending {
+                stream_id: 6,
+                error_code: STREAM_ERR_REFUSED
+            }
         )));
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StreamReset { stream_id: 6, error_code: STREAM_ERR_REFUSED, .. }
+            Frame::StreamReset {
+                stream_id: 6,
+                error_code: STREAM_ERR_REFUSED,
+                ..
+            }
         )));
         // The refused stream's bytes are credited, not leaked.
         assert_eq!(mux.conn_recv_consumed.load(Ordering::Relaxed), 100);
@@ -1372,7 +1625,7 @@ mod tests {
         mux.on_stream_frame(4, 0, true, Bytes::from_static(b"complete"));
         let mut cut = accept_rx.try_recv().unwrap();
         let mut done = accept_rx.try_recv().unwrap();
-        mux.close_all();
+        mux.close_all("test");
 
         let mut buf = Vec::new();
         let err = cut.read_to_end(&mut buf).await.unwrap_err();
@@ -1403,7 +1656,15 @@ mod tests {
         // Small 64 KiB conn window, 64 KiB per-stream window.
         // Reading 10 KiB each from 2 streams = 20 KiB >= 16 KiB (25% conn window)
         // must wake tx_notify even though neither stream hit its own 16 KiB threshold.
-        let mut mux = StreamMuxer::new(false, 64 * 1024, 64 * 1024, 64 * 1024, 64 * 1024, tx_notify.clone(), accept_tx);
+        let mut mux = StreamMuxer::new(
+            false,
+            64 * 1024,
+            64 * 1024,
+            64 * 1024,
+            64 * 1024,
+            tx_notify.clone(),
+            accept_tx,
+        );
         mux.on_stream_frame(2, 0, false, Bytes::from(vec![1u8; 10 * 1024]));
         mux.on_stream_frame(4, 0, false, Bytes::from(vec![2u8; 10 * 1024]));
         let mut s2 = accept_rx.recv().await.unwrap();
@@ -1422,14 +1683,26 @@ mod tests {
             .expect("conn-level WINDOW_UPDATE must wake tx_notify");
 
         let updates = mux.take_window_updates();
-        assert!(updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. })));
+        assert!(
+            updates
+                .iter()
+                .any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. }))
+        );
     }
 
     #[test]
     fn gc_closed_streams_reclaims_memory_and_blocks_recreation() {
         let tx_notify = Arc::new(Notify::new());
         let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
-        let mut mux = StreamMuxer::new(false, 64 * 1024, 64 * 1024, 16 * 1024, 16 * 1024, tx_notify, accept_tx);
+        let mut mux = StreamMuxer::new(
+            false,
+            64 * 1024,
+            64 * 1024,
+            16 * 1024,
+            16 * 1024,
+            tx_notify,
+            accept_tx,
+        );
 
         // Peer opens stream 2 with empty FIN
         mux.on_stream_frame(2, 0, true, Bytes::new());
@@ -1449,5 +1722,25 @@ mod tests {
         mux.on_stream_frame(2, 0, true, Bytes::from_static(b"late"));
         assert_eq!(mux.active_stream_count(), 0);
         assert!(accept_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn high_bdp_reorder_head_of_line_autoscales_window_within_bound() {
+        let (mut mux, mut accept_rx) = test_mux(4 * 1024 * 1024, 1024 * 1024);
+        // First 64 KiB missing (simulated ARQ hole); deliver 700 KiB out of order.
+        let chunk = Bytes::from(vec![0x5Au8; 64 * 1024]);
+        for i in 1..=11u64 {
+            mux.on_stream_frame(2, i * 64 * 1024, false, chunk.clone());
+        }
+        let s2 = accept_rx.try_recv().unwrap();
+        let updates = mux.take_window_updates();
+        assert!(
+            updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 2, max_offset } if *max_offset > 1024 * 1024)),
+            "expected stream WindowUpdate autoscaling during reorder stall, got {:?}",
+            updates
+        );
+        let st = s2.state.lock().unwrap();
+        assert!(st.recv_window > 1024 * 1024);
+        assert!(st.recv_max_offset <= st.recv_consumed + st.max_recv_window);
     }
 }

@@ -5,14 +5,14 @@ sidebar_position: 2
 
 # 性能基准
 
-除 DirTLS 一节外，以下均为 ADTP 数据，来自两个版本．恢复 v2 指提交 `3ba8cdb` 引入的 FEC 与重传逻辑，已合入 `main`．数据按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
+除 DirTLS 一节外，以下均为 ADTP 数据，来自两个版本．恢复 v2 指提交 `eef5c1b` 引入的 FEC 与重传逻辑，已合入 `main`．数据按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
 
 - **v2 之前**：在该提交之前测得．
-- **恢复 v2**：来自研究报告 `docs/adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
+- **恢复 v2**：`adtp_lab` v2 与 `recovery_bench` 的结果．
 
 ## DirTLS
 
-`main` 提交 `32e90fe`，2026-12-22，`tests/interop/dirtls_bench.py`．表中为 5 轮的中位数，括号内为最小值–最大值．
+`main` 提交 `d10e7b2`，2026-12-22，`tests/interop/dirtls_bench.py`．表中为 5 轮的中位数，括号内为最小值–最大值．
 
 | 指标 | 直连 | `dirtls-reality-vision` | `reality-vision` | Xray REALITY + Vision |
 | --- | :---: | :---: | :---: | :---: |
@@ -91,7 +91,7 @@ v2 之前的 `adtp_sim` 在 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）
 
 ## 5. 已知短板与未测项
 
-- `fec(dial=0)` 传输短、中突发数据时，起速慢于 `retx(bbr3)`．该结果早于提交 `c8a8253`（修复 FEC 起速慢的问题），之后尚未重测．
+- `fec(dial=0)` 传输短、中突发数据时，起速慢于 `retx(bbr3)`．该结果早于提交 `8125d27`（修复 FEC 起速慢的问题），之后尚未重测．
 - `delay-model` 的开销增加 `+0.088`，暂未设为默认．
 - 高 RTT（300–600 ms）下 `qdrop` 的权衡仍待优化．短流 `x-flows-20k-rtt300-rand3` 的 p99 为 `877 ms`，oracle 为 `163 ms`．
 - 尚未在真实内核的 `tc netem` 环境中交叉验证．
@@ -99,7 +99,7 @@ v2 之前的 `adtp_sim` 在 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）
 ## 6. 复现命令
 
 ```sh
-# 测试 v2 之前的版本时，先运行 git checkout 3ba8cdb^
+# 测试 v2 之前的版本时，先运行 git checkout eef5c1b^
 cargo run --release -p calibox-adtp --example adtp_sim --offline
 cargo run --release -p calibox-adtp --example adtp_bench --offline
 

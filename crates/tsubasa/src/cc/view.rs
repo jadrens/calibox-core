@@ -128,7 +128,9 @@ impl Estimator {
         if (bw > 0.0 && inflight + (waiting_u as u64) < bdp)
             || (bw == 0.0 && waiting_u < mss && (inflight as usize) < cwnd)
         {
-            g.limited_until = g.limited_until.max(last_bytes + inflight + waiting_u as u64 + 1);
+            g.limited_until = g
+                .limited_until
+                .max(last_bytes + inflight + waiting_u as u64 + 1);
         }
         g.limited_until > 0
     }

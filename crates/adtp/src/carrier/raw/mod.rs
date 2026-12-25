@@ -1,6 +1,6 @@
 //! Userspace Fake-TCP over raw sockets (`adtp-ftcp-raw`).
 //!
-//! Same wire format as `adtp-ftcp-mimic` and `adtp-ftcp-tun`, without eBPF, a TUN device or
+//! Same wire format as `adtp-ftcp-driver` and `adtp-ftcp-tun`, without eBPF, a TUN device or
 //! NAT. The carrier builds whole IP packets for a header-included raw socket and reads the
 //! peer's segments from a raw TCP socket with a port filter. Three kernel objects belong to a
 //! carrier, all of them tied to its file descriptors:
@@ -11,17 +11,14 @@
 //!
 //! Received segments have passed the host's INPUT chain like those of any TCP service.
 
-mod flow;
 #[cfg(test)]
 mod netns_tests;
 mod nft;
-mod segment;
 mod sock;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,10 +27,11 @@ use calibox_transport::net::BindOptions;
 use crate::config::CarrierOptions;
 use crate::error::{AdtpError, Result};
 
+use super::ftcp::Stack;
+use super::ftcp::flow::{Endpoint, Flow, Outgoing, Peers, Role, Segment};
+use super::ftcp::segment::{Encoded, Header, encode, overhead};
 use super::{CarrierFuture, PacketCarrier};
-use flow::{Endpoint, Flow, Outgoing, Peers, Role, Segment, Verdict};
 use nft::{RstGuard, RstScope};
-use segment::{Encoded, Header, encode, next_frame, overhead};
 use sock::{BATCH, RawPair, Received, RxBatch};
 
 /// How often a sending client checks that its source address is still the right one.
@@ -47,16 +45,13 @@ pub struct RawCarrier {
     v6: Option<RawPair>,
     _port: OwnedFd,
     local_addr: SocketAddr,
-    endpoint: Endpoint,
+    stack: Stack,
     /// The only destination a client may use: the filter and the RST rule cover no other.
     server: Option<SocketAddr>,
     /// Configured source address.
     source: Option<IpAddr>,
     bind: BindOptions,
-    peers: Mutex<Peers>,
     rx: tokio::sync::Mutex<RxBatch>,
-    /// Wakes the receive loop, which owns the SYN timer, when a handshake starts.
-    dialing: tokio::sync::Notify,
     bad_checksums: AtomicU64,
 }
 
@@ -129,7 +124,11 @@ impl RawCarrier {
                 .map_or(u16::MAX, |(_, mtu)| mtu)
         };
         let endpoint = Endpoint {
-            role: if is_server { Role::Server } else { Role::Client },
+            role: if is_server {
+                Role::Server
+            } else {
+                Role::Client
+            },
             port,
             mtu_v4: mtu(use_v4, false),
             mtu_v6: mtu(use_v6, true),
@@ -147,13 +146,11 @@ impl RawCarrier {
             v6,
             _port: port_fd,
             local_addr,
-            endpoint,
+            stack: Stack::new(endpoint, opts.enable_tfo),
             server,
             source,
             bind,
-            peers: Mutex::new(Peers::new(Instant::now())),
             rx: tokio::sync::Mutex::new(RxBatch::new()),
-            dialing: tokio::sync::Notify::new(),
             bad_checksums: AtomicU64::new(0),
         })
     }
@@ -164,7 +161,10 @@ impl RawCarrier {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
-                    format!("adtp-ftcp-raw carrier on {} cannot reach {dst}", self.local_addr),
+                    format!(
+                        "adtp-ftcp-raw carrier on {} cannot reach {dst}",
+                        self.local_addr
+                    ),
                 )
             })
     }
@@ -177,7 +177,7 @@ impl RawCarrier {
         dst: SocketAddr,
         now: Instant,
     ) -> io::Result<Option<&'a mut Flow>> {
-        if self.endpoint.role == Role::Server {
+        if self.stack.endpoint.role == Role::Server {
             return Ok(peers.get(&dst));
         }
         if self.server.is_some_and(|s| s != dst) {
@@ -192,7 +192,7 @@ impl RawCarrier {
         if due {
             let (ip, _) = sock::probe_route(dst, self.source, &self.bind)?;
             if peers.get(&dst).is_none() {
-                peers.insert_trusted(dst, Flow::client(ip, now));
+                peers.insert_trusted(dst, self.stack.dial(ip, dst, now));
             }
             if let Some(flow) = peers.get(&dst) {
                 flow.route_checked = now;
@@ -220,13 +220,13 @@ impl RawCarrier {
         Ok(())
     }
 
-    /// Send a control segment. Losing it to a full buffer is like losing it on the path.
-    fn send_control(&self, h: &Header) {
-        self.send_now(h.src.ip(), h.dst, &[(encode(h, b""), b"")]);
-    }
-
     /// Send segments without waiting, returning the error if the kernel took none.
-    fn send_now(&self, src: IpAddr, dst: SocketAddr, segs: &[(Encoded, &[u8])]) -> Option<io::Error> {
+    fn send_now(
+        &self,
+        src: IpAddr,
+        dst: SocketAddr,
+        segs: &[(Encoded, &[u8])],
+    ) -> Option<io::Error> {
         let pair = match self.pair(dst) {
             Ok(pair) => pair,
             Err(e) => return Some(e),
@@ -251,39 +251,46 @@ impl RawCarrier {
         None
     }
 
-    async fn send_packet(&self, dst: SocketAddr, packet: &[u8]) -> io::Result<()> {
+    /// Send a packet, or several that shall share the SYN of a new connection.
+    async fn send_packets(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
         let dst = canonical(dst);
-        self.check_len(dst, packet.len())?;
-        let now = Instant::now();
-        let outgoing = {
-            let mut peers = self.peers.lock().unwrap();
-            match self.flow(&mut peers, dst, now)? {
-                Some(flow) => flow.send(&self.endpoint, dst, packet, now),
-                // Reset or evicted; the peer's next segment brings the flow back.
-                None => return Ok(()),
-            }
-        };
-        let (h, inner) = match outgoing {
-            Outgoing::Data(h) => (h, packet),
-            Outgoing::Syn(h) => {
-                self.dialing.notify_one();
-                (h, &[][..])
-            }
-            Outgoing::Queued => return Ok(()),
-        };
-        let sent = self
-            .pair(dst)?
-            .send(h.src.ip(), dst, &encode(&h, inner), inner)
-            .await;
-        if let Err(ref e) = sent
-            && e.raw_os_error() != Some(libc::EMSGSIZE)
-            && let Some(flow) = self.peers.lock().unwrap().get(&dst)
-            && let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
-        {
-            // The source address may be gone: look again before the next packet.
-            flow.route_checked = past;
+        for packet in packets {
+            self.check_len(dst, packet.len())?;
         }
-        sent
+        while let [first, rest @ ..] = packets {
+            let now = Instant::now();
+            let outgoing = {
+                let mut peers = self.stack.peers();
+                match self.flow(&mut peers, dst, now)? {
+                    Some(flow) => self.stack.send_on(flow, dst, packets, now),
+                    // Reset or evicted; the peer's next segment brings the flow back.
+                    None => return Ok(()),
+                }
+            };
+            let (h, inner) = match &outgoing {
+                Outgoing::Data(h) => (h, *first),
+                Outgoing::Syn(h, payload) => (h, &payload[..]),
+                Outgoing::Queued => return Ok(()),
+            };
+            let sent = self
+                .pair(dst)?
+                .send(h.src.ip(), dst, &encode(h, inner), inner)
+                .await;
+            if let Err(ref e) = sent
+                && e.raw_os_error() != Some(libc::EMSGSIZE)
+                && let Some(flow) = self.stack.peers().get(&dst)
+                && let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
+            {
+                // The source address may be gone: look again before the next packet.
+                flow.route_checked = past;
+            }
+            sent?;
+            if matches!(outgoing, Outgoing::Syn(..)) {
+                break;
+            }
+            packets = rest;
+        }
+        Ok(())
     }
 
     fn send_segments(&self, dst: SocketAddr, data: &[u8], segment: usize) -> io::Result<()> {
@@ -297,7 +304,7 @@ impl RawCarrier {
         let now = Instant::now();
         let count = data.len().div_ceil(segment);
         let headers: Vec<Header> = {
-            let mut peers = self.peers.lock().unwrap();
+            let mut peers = self.stack.peers();
             let Ok(Some(flow)) = self.flow(&mut peers, dst, now) else {
                 return Err(one_by_one());
             };
@@ -308,7 +315,7 @@ impl RawCarrier {
             // receiver's GRO merge the batch.
             data.chunks(segment)
                 .enumerate()
-                .map(|(i, p)| flow.data(&self.endpoint, dst, p.len(), i + 1 == count, now))
+                .map(|(i, p)| flow.data(&self.stack.endpoint, dst, p.len(), i + 1 == count, now))
                 .collect()
         };
         let segs: Vec<(Encoded, &[u8])> = headers
@@ -326,67 +333,24 @@ impl RawCarrier {
     /// Run one segment through the state machine and send whatever it calls for. Returns
     /// whether its payload goes up.
     fn on_segment(&self, batch: &RxBatch, seg: &Received) -> bool {
-        let payload = batch.payload(seg);
-        if seg.tcp.dst_port != self.endpoint.port || self.server.is_some_and(|s| s != seg.src) {
+        let port = self.stack.endpoint.port;
+        if seg.tcp.dst_port != port || self.server.is_some_and(|s| s != seg.src) {
             return false;
         }
-        let now = Instant::now();
-        let info = Segment {
-            peer: seg.src,
-            local_ip: seg.dst_ip,
-            seq: seg.tcp.seq,
-            ack: seg.tcp.ack,
-            flags: seg.tcp.flags,
-            len: payload.len(),
-            framed: next_frame(payload).is_some(),
-        };
-        let mut peers = self.peers.lock().unwrap();
-        let verdict = peers.on_segment(&self.endpoint, &info, now);
-        match verdict {
-            Verdict::Drop => false,
-            Verdict::Deliver { ack: false } => true,
-            Verdict::SynAck(h) => {
-                drop(peers);
-                self.send_control(&h);
-                false
-            }
-            Verdict::Deliver { ack: true } | Verdict::BareAck => {
-                let h = peers
-                    .get(&seg.src)
-                    .map(|flow| flow.bare_ack(&self.endpoint, seg.src));
-                drop(peers);
-                if let Some(h) = h {
-                    self.send_control(&h);
-                }
-                matches!(verdict, Verdict::Deliver { .. })
-            }
-            Verdict::Connected => {
-                let Some(flow) = peers.get(&seg.src) else {
-                    return false;
-                };
-                let pending = flow.take_pending();
-                let headers: Vec<Header> = pending
-                    .iter()
-                    .map(|p| flow.data(&self.endpoint, seg.src, p.len(), true, now))
-                    .collect();
-                let bare = headers
-                    .is_empty()
-                    .then(|| flow.bare_ack(&self.endpoint, seg.src));
-                drop(peers);
-                if let Some(h) = bare {
-                    self.send_control(&h);
-                } else {
-                    // The queued CLIENT_HELLO rides on the ACK that completes the handshake.
-                    let segs: Vec<(Encoded, &[u8])> = headers
-                        .iter()
-                        .zip(&pending)
-                        .map(|(h, p)| (encode(h, p), &p[..]))
-                        .collect();
-                    self.send_now(headers[0].src.ip(), seg.src, &segs);
-                }
-                false
-            }
+        let payload = batch.payload(seg);
+        let reaction = self
+            .stack
+            .on_segment(&Segment::new(seg.src, seg.dst_ip, &seg.tcp, payload));
+        if let Some((first, _)) = reaction.segments.first() {
+            // Losing them to a full buffer is like losing them on the path.
+            let segs: Vec<(Encoded, &[u8])> = reaction
+                .segments
+                .iter()
+                .map(|(h, inner)| (encode(h, inner), &inner[..]))
+                .collect();
+            self.send_now(first.src.ip(), first.dst, &segs);
         }
+        reaction.deliver
     }
 
     /// Wait for segments, repeating an unanswered SYN meanwhile.
@@ -408,18 +372,12 @@ impl RawCarrier {
                     done => return done,
                 }
             }
-            let deadline = match self.endpoint.role {
-                Role::Client => self.peers.lock().unwrap().syn_deadline(),
-                Role::Server => None,
-            };
             tokio::select! {
                 r = readable(&self.v4) => r?,
                 r = readable(&self.v6) => r?,
-                () = self.dialing.notified() => {}
-                () = sleep_until(deadline) => {
-                    let due = self.peers.lock().unwrap().due_syns(&self.endpoint, Instant::now());
-                    for h in &due {
-                        self.send_control(h);
+                due = self.stack.due_syns() => {
+                    for (h, payload) in &due {
+                        self.send_now(h.src.ip(), h.dst, &[(encode(h, payload), payload)]);
                     }
                 }
             }
@@ -460,19 +418,12 @@ async fn readable(pair: &Option<RawPair>) -> io::Result<()> {
     }
 }
 
-async fn sleep_until(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
 impl PacketCarrier for RawCarrier {
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
         let mtu = if is_ipv6 {
-            self.endpoint.mtu_v6
+            self.stack.endpoint.mtu_v6
         } else {
-            self.endpoint.mtu_v4
+            self.stack.endpoint.mtu_v4
         };
         link_mtu
             .min(usize::from(mtu))
@@ -492,11 +443,19 @@ impl PacketCarrier for RawCarrier {
     }
 
     fn confirm_authenticated_peer(&self, peer: SocketAddr) {
-        self.peers.lock().unwrap().trust(&canonical(peer));
+        self.stack.peers().trust(&canonical(peer));
     }
 
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
-        Box::pin(self.send_packet(dst, packet))
+        Box::pin(async move { self.send_packets(dst, &[packet]).await })
+    }
+
+    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
+        self.stack.syn_room(canonical(dst))
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(self.send_packets(dst, packets))
     }
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {

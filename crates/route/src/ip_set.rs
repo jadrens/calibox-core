@@ -349,8 +349,7 @@ impl IpSet {
             }
         }
         v6.shrink_to_fit();
-        let (dir24_8, v4_lookup) = if mode == IpMatcher::Dir24_8 && v4.len() >= dir24_8_min_ranges
-        {
+        let (dir24_8, v4_lookup) = if mode == IpMatcher::Dir24_8 && v4.len() >= dir24_8_min_ranges {
             let table = Box::new(Dir24_8::build(&v4, huge_pages));
             v4 = Vec::new();
             (Some(table), lookup_v4_dir24_8 as fn(&IpSet, u32) -> bool)

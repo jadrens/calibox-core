@@ -308,13 +308,7 @@ impl Rate {
         self.cwnd_gain = BBR_HIGH_GAIN;
     }
 
-    pub(crate) fn on_ack(
-        &mut self,
-        now: Instant,
-        delivered: u64,
-        rs: RateSample,
-        inflight: usize,
-    ) {
+    pub(crate) fn on_ack(&mut self, now: Instant, delivered: u64, rs: RateSample, inflight: usize) {
         if !rs.out.is_zero() && (self.round_min_rtt.is_zero() || rs.out < self.round_min_rtt) {
             self.round_min_rtt = rs.out;
         }
@@ -843,8 +837,8 @@ impl Rate {
         if self.mode == BbrMode::ProbeRTT {
             return (MIN_CWND_PACKETS * self.mss).max(self.bdp_gain(0.5));
         }
-        let mut w = (self.bdp_gain(self.cwnd_gain) as f64 * self.loss_factor()) as usize
-            + 3 * self.mss;
+        let mut w =
+            (self.bdp_gain(self.cwnd_gain) as f64 * self.loss_factor()) as usize + 3 * self.mss;
         if self.bw.get() == 0.0 || (!self.path_sampled && w < self.init_cwnd) {
             w = self.init_cwnd;
         }

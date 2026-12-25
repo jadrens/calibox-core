@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
-    AdtpListener, AdtpMode, ServerConfig, SimdMode,
+    AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CcAlgo, CipherSuite, ClientConfig,
+    FecPolicy, ServerConfig, SimdMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -364,16 +364,7 @@ fn spawn_l2_direction(in_fd: i32, out_fd: i32, cfg: ImpairCfg, seed: u64) {
                 sll_addr: [0u8; 8],
             };
             let mut slen = std::mem::size_of::<SockAddrLl>() as u32;
-            let n = unsafe {
-                recvfrom(
-                    in_fd,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    0,
-                    &mut sll,
-                    &mut slen,
-                )
-            };
+            let n = unsafe { recvfrom(in_fd, buf.as_mut_ptr(), buf.len(), 0, &mut sll, &mut slen) };
             if n <= 14 {
                 continue;
             }
@@ -514,7 +505,9 @@ async fn run_tcp_client(
             s.read_exact(&mut ack).await?;
             let rx = u64::from_be_bytes(ack);
             if rx != bytes_per_stream as u64 {
-                return Err(anyhow!("tcp size mismatch: got {rx}, want {bytes_per_stream}"));
+                return Err(anyhow!(
+                    "tcp size mismatch: got {rx}, want {bytes_per_stream}"
+                ));
             }
             Ok::<(), anyhow::Error>(())
         }));
@@ -531,8 +524,12 @@ async fn run_tcp_client(
         let mut lats = rh.await??;
         lats.sort_by(|a, b| a.total_cmp(b));
         let p50 = lats[lats.len() / 2];
-        let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(lats.len() - 1)];
-        let p99 = lats[((lats.len() as f64 * 0.99).ceil() as usize).saturating_sub(1).min(lats.len() - 1)];
+        let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(lats.len() - 1)];
+        let p99 = lats[((lats.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(lats.len() - 1)];
         println!(
             "RESULT proto=tcp_{cc} mbps={mbps:.2} elapsed_ms={:.1} rpc_p50_ms={p50:.1} rpc_p95_ms={p95:.1} rpc_p99_ms={p99:.1}",
             elapsed.as_secs_f64() * 1000.0
@@ -571,7 +568,6 @@ async fn run_adtp_server(listen: &str, adtp_mode: AdtpMode, dial: i8) -> Result<
         ..Default::default()
     };
     if adtp_mode == AdtpMode::Fec {
-        cfg.fec.codec = FecCodec::RlcGf256;
         cfg.fec.policy = FecPolicy::Auto;
         cfg.fec.max_window = 32;
     } else {
@@ -637,7 +633,6 @@ async fn run_adtp_client(
         ..Default::default()
     };
     if adtp_mode == AdtpMode::Fec {
-        cfg.fec.codec = FecCodec::RlcGf256;
         cfg.fec.policy = FecPolicy::Auto;
         cfg.fec.max_window = 32;
     } else {
@@ -693,7 +688,9 @@ async fn run_adtp_client(
                 s.read_exact(&mut ack).await?;
                 let rx = u64::from_be_bytes(ack);
                 if rx != bytes_per_stream as u64 {
-                    return Err(anyhow!("adtp size mismatch: got {rx}, want {bytes_per_stream}"));
+                    return Err(anyhow!(
+                        "adtp size mismatch: got {rx}, want {bytes_per_stream}"
+                    ));
                 }
                 Ok::<(), anyhow::Error>(())
             }));
@@ -715,8 +712,12 @@ async fn run_adtp_client(
             let mut lats = rh.await??;
             lats.sort_by(|a, b| a.total_cmp(b));
             let p50 = lats[lats.len() / 2];
-            let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(lats.len() - 1)];
-            let p99 = lats[((lats.len() as f64 * 0.99).ceil() as usize).saturating_sub(1).min(lats.len() - 1)];
+            let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(lats.len() - 1)];
+            let p99 = lats[((lats.len() as f64 * 0.99).ceil() as usize)
+                .saturating_sub(1)
+                .min(lats.len() - 1)];
             println!(
                 "RESULT proto={label} round={round} cache_hit={} mbps={mbps:.2} elapsed_ms={:.1} red_pct={:.1} fec_rec={} retx={} rpc_p50_ms={p50:.1} rpc_p95_ms={p95:.1} rpc_p99_ms={p99:.1}",
                 st.path_cache_hit,
@@ -857,7 +858,6 @@ async fn run_b3_stress() -> Result<()> {
         cipher: CipherSuite::None,
         ..Default::default()
     };
-    scfg.fec.codec = FecCodec::RlcGf256;
     scfg.fec.policy = FecPolicy::Auto;
     scfg.fec.max_window = 32;
     let listener = AdtpListener::with_carrier(scfg, server_carrier)?;
@@ -886,7 +886,6 @@ async fn run_b3_stress() -> Result<()> {
         handshake_timeout_ms: 10_000,
         ..Default::default()
     };
-    ccfg.fec.codec = FecCodec::RlcGf256;
     ccfg.fec.policy = FecPolicy::Auto;
     ccfg.fec.max_window = 32;
 
@@ -943,18 +942,43 @@ async fn main() -> Result<()> {
             let if_a = parse_arg(&args, "--if-a").context("missing --if-a")?;
             let if_b = parse_arg(&args, "--if-b").context("missing --if-b")?;
             let cfg = ImpairCfg {
-                delay_ms: parse_arg(&args, "--delay-ms").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                jitter_min_ms: parse_arg(&args, "--jitter-min-ms").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                jitter_max_ms: parse_arg(&args, "--jitter-max-ms").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                random_loss: parse_arg(&args, "--loss").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                ge_p: parse_arg(&args, "--ge-p").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                ge_r: parse_arg(&args, "--ge-r").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                reorder_prob: parse_arg(&args, "--reorder").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                reorder_ms: parse_arg(&args, "--reorder-ms").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                rate_mbps: parse_arg(&args, "--rate-mbps").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                bucket_bytes: parse_arg(&args, "--bucket-kb").and_then(|v| v.parse::<f64>().ok()).unwrap_or(32.0) * 1024.0,
-                step_ms: parse_arg(&args, "--step-ms").and_then(|v| v.parse().ok()).unwrap_or(0),
-                step_rate_mbps: parse_arg(&args, "--step-rate-mbps").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                delay_ms: parse_arg(&args, "--delay-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                jitter_min_ms: parse_arg(&args, "--jitter-min-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                jitter_max_ms: parse_arg(&args, "--jitter-max-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                random_loss: parse_arg(&args, "--loss")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                ge_p: parse_arg(&args, "--ge-p")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                ge_r: parse_arg(&args, "--ge-r")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                reorder_prob: parse_arg(&args, "--reorder")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                reorder_ms: parse_arg(&args, "--reorder-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                rate_mbps: parse_arg(&args, "--rate-mbps")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
+                bucket_bytes: parse_arg(&args, "--bucket-kb")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(32.0)
+                    * 1024.0,
+                step_ms: parse_arg(&args, "--step-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                step_rate_mbps: parse_arg(&args, "--step-rate-mbps")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.0),
             };
             let mut rev_cfg = cfg;
             if let Some(rl) = parse_arg(&args, "--rev-loss").and_then(|v| v.parse().ok()) {
@@ -974,10 +998,16 @@ async fn main() -> Result<()> {
         "tcp-client" => {
             let connect = parse_arg(&args, "--connect").context("missing --connect")?;
             let cc = parse_arg(&args, "--cc").unwrap_or_else(|| "cubic".into());
-            let streams = parse_arg(&args, "--streams").and_then(|v| v.parse().ok()).unwrap_or(1);
-            let bytes = parse_arg(&args, "--bytes").and_then(|v| v.parse().ok()).unwrap_or(2 * 1024 * 1024);
+            let streams = parse_arg(&args, "--streams")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let bytes = parse_arg(&args, "--bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2 * 1024 * 1024);
             let rpc = parse_arg(&args, "--rpc-connect");
-            let rpc_count = parse_arg(&args, "--rpc-count").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let rpc_count = parse_arg(&args, "--rpc-count")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             run_tcp_client(&connect, &cc, streams, bytes, rpc.as_deref(), rpc_count).await
         }
         "adtp-server" => {
@@ -986,7 +1016,9 @@ async fn main() -> Result<()> {
                 Some("retx") => AdtpMode::Retransmit,
                 _ => AdtpMode::Fec,
             };
-            let dial = parse_arg(&args, "--dial").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let dial = parse_arg(&args, "--dial")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             run_adtp_server(&listen, lm, dial).await
         }
         "adtp-client" => {
@@ -995,11 +1027,21 @@ async fn main() -> Result<()> {
                 Some("retx") => AdtpMode::Retransmit,
                 _ => AdtpMode::Fec,
             };
-            let dial = parse_arg(&args, "--dial").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let streams = parse_arg(&args, "--streams").and_then(|v| v.parse().ok()).unwrap_or(1);
-            let bytes = parse_arg(&args, "--bytes").and_then(|v| v.parse().ok()).unwrap_or(2 * 1024 * 1024);
-            let rpc_count = parse_arg(&args, "--rpc-count").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let repeat = parse_arg(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let dial = parse_arg(&args, "--dial")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let streams = parse_arg(&args, "--streams")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let bytes = parse_arg(&args, "--bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2 * 1024 * 1024);
+            let rpc_count = parse_arg(&args, "--rpc-count")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let repeat = parse_arg(&args, "--repeat")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
             run_adtp_client(&connect, lm, dial, streams, bytes, rpc_count, repeat).await
         }
         "b3-stress" => run_b3_stress().await,

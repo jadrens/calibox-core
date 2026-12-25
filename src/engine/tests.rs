@@ -1,5 +1,6 @@
-use super::*;
 use super::control::parse_config_patch;
+use super::*;
+use calibox_transport::{Origin, Target};
 use calibox_webapi::Control;
 use tokio::time::timeout;
 
@@ -50,14 +51,10 @@ mod happy_path_tests {
         let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: client.local_addr()?,
-            host: "127.0.0.1".into(),
-            port: 1,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("127.0.0.1", 1),
+            Origin::new("local", client.local_addr()?),
+        );
         let relay = engine.relay_tcp(client, flow, Default::default());
         let size = std::mem::size_of_val(&*relay);
         assert!(size < 16 * 1024, "the relay future has {size} bytes");
@@ -112,7 +109,11 @@ mod happy_path_tests {
         ] {
             build(good)?;
         }
-        for bad in ["DST-IP-CIDR,0.0.0.0/8,DIRECT", "DST-GEOIP,CN,NOERROR", "DST-IP-CIDR,REFUSED"] {
+        for bad in [
+            "DST-IP-CIDR,0.0.0.0/8,DIRECT",
+            "DST-GEOIP,CN,NOERROR",
+            "DST-IP-CIDR,REFUSED",
+        ] {
             assert!(build(bad).is_err(), "{bad}");
         }
         Ok(())
@@ -181,8 +182,15 @@ mod happy_path_tests {
         assert!(is_real("www.bb.example").await);
         assert!(!is_real("www.aa.example").await);
 
-        for bad in ["'DST-GEOIP,CN'", "'DST-IP-CIDR,10.0.0.0/8'", "'GEOSITE,cn,DIRECT'"] {
-            assert!(Engine::build(&parse(bad)?, Arc::new(Native), true, None).is_err(), "{bad}");
+        for bad in [
+            "'DST-GEOIP,CN'",
+            "'DST-IP-CIDR,10.0.0.0/8'",
+            "'GEOSITE,cn,DIRECT'",
+        ] {
+            assert!(
+                Engine::build(&parse(bad)?, Arc::new(Native), true, None).is_err(),
+                "{bad}"
+            );
         }
         Ok(())
     }
@@ -225,7 +233,10 @@ mod happy_path_tests {
         let error = build(dir.path(), "", &["DOMAIN,x.test,DIRECT", "MATCH,missing"])
             .err()
             .expect("static rule with unknown target must fail");
-        assert!(format!("{error:#}").contains("unknown target missing"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("unknown target missing"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -273,7 +284,8 @@ mod happy_path_tests {
             dir.path().display()
         );
         let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
-        let build = |previous: Option<&Engine>| Engine::build(&cfg, Arc::new(Native), false, previous);
+        let build =
+            |previous: Option<&Engine>| Engine::build(&cfg, Arc::new(Native), false, previous);
         let rule = "DOMAIN,a.test,REJECT".to_owned();
         let engine = build(None)?;
         Control::create_route_rule(&engine, json!({"rule": rule})).unwrap();
@@ -390,8 +402,7 @@ mod patch_tests {
     fn parse_config_patch_accepts_tun_dns_and_rejects_invalid_shapes() {
         let base = default_routing();
 
-        let (_, saved, tun) =
-            parse_config_patch(&json!({"tun": {"enable": false}}), base).unwrap();
+        let (_, saved, tun) = parse_config_patch(&json!({"tun": {"enable": false}}), base).unwrap();
         assert_eq!(tun, Some(false));
         assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
 
@@ -681,21 +692,19 @@ route:
         );
         let cfg = Config::parse(&dir.join(format!("node-{port}.yaml")), &yaml)?;
         let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
-        let svc = Listener::new(&cfg.inbounds[0])?.start(engine.clone()).await?;
+        let svc = Listener::new(&cfg.inbounds[0])?
+            .start(engine.clone())
+            .await?;
         let task = tokio::spawn(svc);
         wait_tcp_ready(port).await?;
         Ok((port, engine, task))
     }
 
     fn test_flow(host: &str, port: u16) -> Flow {
-        Flow {
-            user: None,
-            inbound: "client-in".into(),
-            source: "127.0.0.1:40000".parse().unwrap(),
-            host: host.into(),
-            port,
-            ingress: Default::default(),
-        }
+        Flow::new(
+            Target::new(host, port),
+            Origin::new("client-in", "127.0.0.1:40000".parse().unwrap()),
+        )
     }
 
     #[tokio::test]
@@ -884,7 +893,10 @@ route:
         Control::select(&*engine, "reset-group", "node-b").unwrap();
         assert!(open_close.is_cancelled());
         let tcp_res = timeout(Duration::from_secs(1), blocked_read).await??;
-        assert!(tcp_res.is_err(), "Handler::connect stream must abort on reset-conn");
+        assert!(
+            tcp_res.is_err(),
+            "Handler::connect stream must abort on reset-conn"
+        );
         let udp_res = timeout(Duration::from_secs(1), blocked_udp).await??;
         assert!(udp_res.is_err(), "UDP association must abort on reset-conn");
 
@@ -897,7 +909,10 @@ route:
         tokio::time::sleep(Duration::from_millis(50)).await;
         Control::select(&*engine, "reset-group", "node-b").unwrap();
         let inflight_res = timeout(Duration::from_millis(500), inflight).await??;
-        assert!(inflight_res.is_err(), "in-flight slow handshake must abort immediately");
+        assert!(
+            inflight_res.is_err(),
+            "in-flight slow handshake must abort immediately"
+        );
 
         Ok(())
     }
@@ -1127,7 +1142,8 @@ route:
 
         udp_assoc.send(b"before-switch".to_vec()).await?;
         let mut srv_buf = [0u8; 256];
-        let (n1, peer_a) = timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
+        let (n1, peer_a) =
+            timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
         assert_eq!(&srv_buf[..n1], b"before-switch");
         udp_srv.send_to(b"reply-from-a", peer_a).await?;
         assert_eq!(
@@ -1152,7 +1168,10 @@ route:
         //      once `node-b` connects, post-switch datagrams exit via `peer_b`, `chains`
         //      updates in-place, AND in-flight late packets on `peer_a` still drain!
         Control::select(&*engine, "trans-group", "node-b").unwrap();
-        assert!(tcp_close.is_cancelled(), "trans-conn must reset TCP immediately");
+        assert!(
+            tcp_close.is_cancelled(),
+            "trans-conn must reset TCP immediately"
+        );
 
         let mut peer_b = peer_a;
         for _ in 0..40 {
@@ -1166,7 +1185,10 @@ route:
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_ne!(peer_a, peer_b, "post-switch UDP datagram must exit via node-b");
+        assert_ne!(
+            peer_a, peer_b,
+            "post-switch UDP datagram must exit via node-b"
+        );
 
         // Inject a late packet back to `peer_a` (old exit-a NAT binding) AND a normal reply to `peer_b`!
         udp_srv.send_to(b"late-drain-a", peer_a).await?;
@@ -1321,7 +1343,10 @@ route:
         // 1. Switch `keep-dialer` (keep-conn) from hop-1 -> hop-2: flow stays alive AND
         //    its stored `dialer_entry_id` is refreshed.
         Control::select(&*engine, "keep-dialer", "hop-2").unwrap();
-        assert!(!close.is_cancelled(), "keep-conn dialer switch must keep flow alive");
+        assert!(
+            !close.is_cancelled(),
+            "keep-conn dialer switch must keep flow alive"
+        );
 
         // 2. Switch an unrelated `reset-conn` non-dialer group: MUST NOT kill the retained flow!
         Control::select(&*engine, "unrelated-reset", "other-b").unwrap();
@@ -1344,9 +1369,8 @@ route:
         let dir = tempfile::tempdir()?;
         let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
         let tcp_port = tcp_srv.local_addr()?.port();
-        let _accept = tokio::spawn(async move {
-            while let Ok((_s, _)) = tcp_srv.accept().await {}
-        });
+        let _accept =
+            tokio::spawn(async move { while let Ok((_s, _)) = tcp_srv.accept().await {} });
 
         let (hop1_port, _e1, _t1) = spawn_socks5_node(dir.path(), None).await?;
         let (hop2_port, _e2, _t2) = spawn_socks5_node(dir.path(), None).await?;
@@ -1411,7 +1435,10 @@ route:
         let (_s, close) = Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
         assert!(!close.is_cancelled());
         Control::set_dialer(&*engine, "reset-mid", Some("hop-2")).unwrap();
-        assert!(close.is_cancelled(), "transitive dependents must be reset on a dialer switch");
+        assert!(
+            close.is_cancelled(),
+            "transitive dependents must be reset on a dialer switch"
+        );
         Ok(())
     }
 }
@@ -1557,7 +1584,12 @@ mod qos_tests {
     use crate::platform::Native;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn build(dir: &std::path::Path, qos: &str, rules: &str, prev: Option<&Engine>) -> Result<Engine> {
+    fn build(
+        dir: &std::path::Path,
+        qos: &str,
+        rules: &str,
+        prev: Option<&Engine>,
+    ) -> Result<Engine> {
         let yaml = format!(
             "config: {{data-dir: '{}'}}\nqos: {qos}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\nroute: {rules}\n",
             dir.display()
@@ -1567,14 +1599,10 @@ mod qos_tests {
     }
 
     fn flow(host: &str, port: u16) -> Flow {
-        Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse().unwrap(),
-            host: host.into(),
-            port,
-            ingress: Default::default(),
-        }
+        Flow::new(
+            Target::new(host, port),
+            Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+        )
     }
 
     /// Whether the outbound of a flow to `host` is wrapped by the shaper.
@@ -1582,7 +1610,10 @@ mod qos_tests {
         let dispatcher = engine.dispatcher();
         let mut flow = flow(host, 80);
         let pre = dispatcher.prepare(&flow).await.unwrap();
-        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await.unwrap();
+        let decision = dispatcher
+            .dispatch(&mut flow, pre, "tcp", None, None)
+            .await
+            .unwrap();
         !Arc::ptr_eq(&dispatcher.tcp_outbound(&decision), &engine.nodes["DIRECT"])
     }
 
@@ -1599,8 +1630,8 @@ mod qos_tests {
         let original = Some("192.0.2.1:443".parse()?);
         let peer = |inbound: &str, port, original| {
             let mut flow = flow("192.0.2.1", 443);
-            flow.inbound = inbound.into();
-            flow.ingress.port = port;
+            flow.origin.client.inbound = inbound.into();
+            flow.origin.ingress.port = port;
             dispatcher.client_peer(&flow, original)
         };
         let listener = Some("127.0.0.1:1080".parse()?);
@@ -1631,7 +1662,12 @@ mod qos_tests {
 
         let first = build(dir.path(), "{enable: true}", weighted, None)?;
         let same = build(dir.path(), "{enable: true}", weighted, Some(&first))?;
-        let other = build(dir.path(), "{enable: true, up: 1MB}", weighted, Some(&first))?;
+        let other = build(
+            dir.path(),
+            "{enable: true, up: 1MB}",
+            weighted,
+            Some(&first),
+        )?;
         let qos = |engine: &Engine| engine.qos.clone().unwrap();
         assert!(Arc::ptr_eq(&qos(&first), &qos(&same)));
         assert!(!Arc::ptr_eq(&qos(&first), &qos(&other)));
@@ -1669,7 +1705,10 @@ mod qos_tests {
         });
         let mut session = engine.associate(flow("127.0.0.1", port)).await?.unwrap();
         session.send(b"ping".to_vec()).await?;
-        assert_eq!(timeout(Duration::from_secs(5), session.recv()).await??, b"ping");
+        assert_eq!(
+            timeout(Duration::from_secs(5), session.recv()).await??,
+            b"ping"
+        );
         Ok(())
     }
 }
@@ -1734,7 +1773,9 @@ mod dns_route_tests {
                         let mut request = [0; 10];
                         stream.read_exact(&mut request).await?;
                         let status = if request[1] == 1 { 0 } else { 7 };
-                        stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                        stream
+                            .write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0])
+                            .await?;
                         if status != 0 {
                             return Ok(());
                         }
@@ -1800,13 +1841,18 @@ mod dns_route_tests {
     #[tokio::test]
     async fn queries_follow_the_route_in_both_modes() -> Result<()> {
         let setup = Setup::new().await?;
-        for dns in ["mode: redir-host", "dns-route: follow-route, fake-ip-filter: ['+.example']"] {
+        for dns in [
+            "mode: redir-host",
+            "dns-route: follow-route, fake-ip-filter: ['+.example']",
+        ] {
             let engine = setup.build(dns, None)?;
             assert_eq!(query(&engine, "www.direct.example").await, DIRECT, "{dns}");
             assert_eq!(query(&engine, "www.other.example").await, EXIT, "{dns}");
             assert_eq!(query(&engine, "www.ads.example").await, "3", "{dns}");
             for name in ["localhost", "app.LOCALHOST"] {
-                let route = engine.dns_route.route(name, calibox_dns::QueryOrigin::Client)?;
+                let route = engine
+                    .dns_route
+                    .route(name, calibox_dns::QueryOrigin::Client)?;
                 assert!(matches!(route, calibox_dns::QueryRoute::Direct), "{name}");
             }
             // A connection that already leaves through DIRECT.
@@ -1870,7 +1916,10 @@ mod dns_route_tests {
         }
         engine.groups.select("PICK", "PLAIN")?;
         assert!(!prefers(&engine, "group.example"));
-        engine.routing.store(Routing { mode: Mode::Direct, ..engine.routing.load() });
+        engine.routing.store(Routing {
+            mode: Mode::Direct,
+            ..engine.routing.load()
+        });
         assert!(!prefers(&engine, "lab.example"));
 
         // Sites that are decrypted stay on TCP.
@@ -1894,7 +1943,12 @@ mod dns_route_tests {
         assert_eq!(query(&engine, "a.other.example").await, DIRECT);
         assert_eq!(query(&engine, "b.other.example").await, EXIT);
         let host = "www.direct.example";
-        assert_eq!(engine.dns.direct_addresses(host, 80).await?[0].ip().to_string(), EXIT);
+        assert_eq!(
+            engine.dns.direct_addresses(host, 80).await?[0]
+                .ip()
+                .to_string(),
+            EXIT
+        );
         let server = engine.dns.proxy_server_addresses(host, 80).await?;
         assert_eq!(server[0].ip().to_string(), DIRECT);
         engine.reload_router()?;
@@ -1918,8 +1972,9 @@ mod dns_route_tests {
     async fn real_addresses_are_routed_by_domain_and_connected_to() -> Result<()> {
         let setup = Setup::new().await?;
         for mode in ["mode: redir-host", "fake-ip-filter: ['+.example']"] {
-            let dns =
-                format!("{mode}, hosts: {{enable: true, entries: {{nas.direct.example: 192.0.2.7}}}}");
+            let dns = format!(
+                "{mode}, hosts: {{enable: true, entries: {{nas.direct.example: 192.0.2.7}}}}"
+            );
             let mut engine = setup.build(&dns, None)?;
             assert_eq!(engine.dns.pool.is_none(), mode == "mode: redir-host");
             assert_eq!(query(&engine, "www.direct.example").await, DIRECT);
@@ -1928,23 +1983,27 @@ mod dns_route_tests {
             engine = setup.build(&dns, Some(&engine))?;
 
             let dispatch = async |engine: &Engine, ip: &str| {
-                let mut flow = Flow {
-                    user: None,
-                    inbound: "local".into(),
-                    source: "127.0.0.1:50000".parse().unwrap(),
-                    host: ip.into(),
-                    port: 443,
-                    ingress: Default::default(),
-                };
+                let mut flow = Flow::new(
+                    Target::new(ip, 443),
+                    Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+                );
                 let dispatcher = engine.dispatcher();
                 let pre = dispatcher.prepare(&flow).await?;
-                let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await?;
-                assert_eq!(flow.host, ip);
+                let decision = dispatcher
+                    .dispatch(&mut flow, pre, "tcp", None, None)
+                    .await?;
+                assert_eq!(flow.target.host, ip);
                 Result::<_>::Ok((decision.chains[0].clone(), decision.sniff_host))
             };
             let direct = |domain: &str| ("DIRECT".to_owned(), Some(domain.to_owned()));
-            assert_eq!(dispatch(&engine, DIRECT).await?, direct("www.direct.example"));
-            assert_eq!(dispatch(&engine, "192.0.2.7").await?, direct("nas.direct.example"));
+            assert_eq!(
+                dispatch(&engine, DIRECT).await?,
+                direct("www.direct.example")
+            );
+            assert_eq!(
+                dispatch(&engine, "192.0.2.7").await?,
+                direct("nas.direct.example")
+            );
             assert_eq!(dispatch(&engine, "192.0.2.8").await?, ("exit".into(), None));
 
             Control::flush_fakeip(&engine).unwrap();
@@ -1957,14 +2016,10 @@ mod dns_route_tests {
     async fn proxy_relookup_sends_the_domain_to_proxies() -> Result<()> {
         let setup = Setup::new().await?;
         let dispatch = async |engine: &Engine, ip: &str, sniffed: Option<&str>| {
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse().unwrap(),
-                host: ip.into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new(ip, 443),
+                Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+            );
             let dispatcher = engine.dispatcher();
             let pre = dispatcher.prepare(&flow).await?;
             let sniffed = sniffed.map(|domain| calibox_sniffer::SniffResult {
@@ -1972,12 +2027,17 @@ mod dns_route_tests {
                 protocol: calibox_sniffer::Protocol::Tls,
                 override_destination: false,
             });
-            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, None).await?;
-            Result::<_>::Ok((decision.chains[0].clone(), flow.host))
+            let decision = dispatcher
+                .dispatch(&mut flow, pre, "tcp", sniffed, None)
+                .await?;
+            Result::<_>::Ok((decision.chains[0].clone(), flow.target.host.to_string()))
         };
         let exit = |host: &str| ("exit".to_owned(), host.to_owned());
         let hosts = "hosts: {enable: true, entries: {nas.other.example: 192.0.2.7}}";
-        for mode in ["mode: redir-host", "fake-ip-filter: ['+.other.example', '+.direct.example']"] {
+        for mode in [
+            "mode: redir-host",
+            "fake-ip-filter: ['+.other.example', '+.direct.example']",
+        ] {
             let (name, other) = ("www.other.example", "www.unrelated.example");
             let engine = setup.build(&format!("{mode}, {hosts}"), None)?;
             assert_eq!(query(&engine, name).await, EXIT);
@@ -1989,26 +2049,47 @@ mod dns_route_tests {
             assert_eq!(query(&engine, name).await, EXIT);
             engine = setup.build(&dns, Some(&engine))?;
             assert_eq!(dispatch(&engine, EXIT, None).await?, exit(name), "{mode}");
-            assert_eq!(dispatch(&engine, EXIT, Some(name)).await?, exit(name), "{mode}");
-            assert_eq!(dispatch(&engine, EXIT, Some(other)).await?, exit(EXIT), "{mode}");
+            assert_eq!(
+                dispatch(&engine, EXIT, Some(name)).await?,
+                exit(name),
+                "{mode}"
+            );
+            assert_eq!(
+                dispatch(&engine, EXIT, Some(other)).await?,
+                exit(EXIT),
+                "{mode}"
+            );
             // The proxy does not know the addresses in `hosts`.
             assert_eq!(query(&engine, "nas.other.example").await, "192.0.2.7");
-            assert_eq!(dispatch(&engine, "192.0.2.7", None).await?, exit("192.0.2.7"), "{mode}");
+            assert_eq!(
+                dispatch(&engine, "192.0.2.7", None).await?,
+                exit("192.0.2.7"),
+                "{mode}"
+            );
 
             Control::flush_fakeip(&engine).unwrap();
             assert_eq!(dispatch(&engine, EXIT, None).await?, exit(EXIT), "{mode}");
 
             // DIRECT connects to the address that the client chose.
-            engine.routing.store(Routing { mode: Mode::Direct, ..engine.routing.load() });
+            engine.routing.store(Routing {
+                mode: Mode::Direct,
+                ..engine.routing.load()
+            });
             let ip = query(&engine, name).await;
             let direct = ("DIRECT".to_owned(), ip.clone());
             assert_eq!(dispatch(&engine, &ip, None).await?, direct, "{mode}");
         }
 
         // A flush clears the Fake-IPs as well.
-        let engine = setup.build("fake-ip-filter: ['+.direct.example'], proxy-relookup: true", None)?;
+        let engine = setup.build(
+            "fake-ip-filter: ['+.direct.example'], proxy-relookup: true",
+            None,
+        )?;
         let fake = query(&engine, "www.other.example").await;
-        assert_eq!(dispatch(&engine, &fake, None).await?, exit("www.other.example"));
+        assert_eq!(
+            dispatch(&engine, &fake, None).await?,
+            exit("www.other.example")
+        );
         Control::flush_fakeip(&engine).unwrap();
         assert!(dispatch(&engine, &fake, None).await.is_err());
         Ok(())
@@ -2020,20 +2101,18 @@ mod dns_route_tests {
         let engine = setup.build("mode: redir-host, proxy-relookup: true", None)?;
         let (routed, later) = ("a.other.example", "b.other.example");
         assert_eq!(query(&engine, routed).await, EXIT);
-        let mut flow = Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse()?,
-            host: EXIT.into(),
-            port: 443,
-            ingress: Default::default(),
-        };
+        let mut flow = Flow::new(
+            Target::new(EXIT, 443),
+            Origin::new("local", "127.0.0.1:50000".parse()?),
+        );
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         assert_eq!(query(&engine, later).await, EXIT);
-        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await?;
+        let decision = dispatcher
+            .dispatch(&mut flow, pre, "tcp", None, None)
+            .await?;
         assert_eq!(decision.sniff_host.as_deref(), Some(routed));
-        assert_eq!(flow.host, routed);
+        assert_eq!(flow.target.host, routed);
         Ok(())
     }
 
@@ -2122,25 +2201,27 @@ mod dns_route_tests {
         moved.store(true, std::sync::atomic::Ordering::SeqCst);
         engine.dns.flush_dns();
 
-        let flow = Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse()?,
-            host: "127.0.0.1".into(),
-            port: target.local_addr()?.port(),
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("127.0.0.1", target.local_addr()?.port()),
+            Origin::new("local", "127.0.0.1:50000".parse()?),
+        );
         let mut udp = Handler::associate(&*engine, flow).await?.unwrap();
         udp.send(b"one".to_vec()).await?;
         let wait = Duration::from_secs(3);
-        assert_eq!(timeout(wait, at_proxy.recv()).await?.unwrap(), "www.example");
+        assert_eq!(
+            timeout(wait, at_proxy.recv()).await?.unwrap(),
+            "www.example"
+        );
 
         Control::select(&*engine, "pick", "DIRECT").unwrap();
         let mut buf = [0; 64];
         timeout(wait, async {
             loop {
                 udp.send(b"two".to_vec()).await?;
-                if timeout(Duration::from_millis(20), target.recv_from(&mut buf)).await.is_ok() {
+                if timeout(Duration::from_millis(20), target.recv_from(&mut buf))
+                    .await
+                    .is_ok()
+                {
                     return Result::<_>::Ok(());
                 }
             }
@@ -2216,7 +2297,11 @@ mod find_tests {
         let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
         let platform = Arc::new(OneProcess::default());
         let engine = Engine::build(&cfg, platform.clone(), false, None)?;
-        Ok(Setup { dir, platform, engine })
+        Ok(Setup {
+            dir,
+            platform,
+            engine,
+        })
     }
 
     impl Setup {
@@ -2224,20 +2309,24 @@ mod find_tests {
         async fn connect(&self) -> (String, Option<String>, Option<u32>, usize) {
             let before = self.platform.0.load(Ordering::Relaxed);
             let dispatcher = self.engine.dispatcher();
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse().unwrap(),
-                host: "a.test".into(),
-                port: 80,
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new("a.test", 80),
+                Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+            );
             let pre = dispatcher.prepare(&flow).await.unwrap();
-            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await.unwrap();
+            let decision = dispatcher
+                .dispatch(&mut flow, pre, "tcp", None, None)
+                .await
+                .unwrap();
             assert_eq!(decision.process.is_some(), decision.path.is_some());
             let lookups = self.platform.0.load(Ordering::Relaxed) - before;
             assert!(self.engine.needs_owner() || lookups == 0);
-            (decision.chains[0].clone(), decision.process, decision.uid, lookups)
+            (
+                decision.chains[0].clone(),
+                decision.process,
+                decision.uid,
+                lookups,
+            )
         }
     }
 
@@ -2247,24 +2336,68 @@ mod find_tests {
         for (find, rule, expected) in [
             // On demand by default. A lookup keeps everything that it finds.
             ("{}", "DOMAIN,x.test,hit", ("DIRECT", None, None, 0)),
-            ("{}", "PROCESS-NAME,curl,hit", ("hit", curl(), Some(1000), 1)),
+            (
+                "{}",
+                "PROCESS-NAME,curl,hit",
+                ("hit", curl(), Some(1000), 1),
+            ),
             ("{}", "UID,1000,hit", ("hit", None, Some(1000), 1)),
             ("{}", "GID,100,hit", ("hit", curl(), Some(1000), 1)),
             ("{}", "FWMARK,7,hit", ("hit", None, Some(1000), 1)),
-            ("{}", "AND,((UID,1000),(PROCESS-PATH,/usr/bin/curl)),hit", ("hit", curl(), Some(1000), 1)),
-            ("{find-process: off}", "PROCESS-NAME,curl,hit", ("DIRECT", None, None, 0)),
-            ("{find-process: off}", "GID,100,hit", ("DIRECT", None, Some(1000), 1)),
-            ("{find-process: off}", "UID,1000,hit", ("hit", None, Some(1000), 1)),
-            ("{find-process: always}", "DOMAIN,x.test,hit", ("DIRECT", curl(), Some(1000), 1)),
-            ("{find-socket: always}", "DOMAIN,x.test,hit", ("DIRECT", None, Some(1000), 1)),
-            ("{find-socket: off}", "UID,1000,hit", ("DIRECT", None, None, 0)),
-            ("{find-socket: off}", "FWMARK,7,hit", ("DIRECT", None, None, 0)),
+            (
+                "{}",
+                "AND,((UID,1000),(PROCESS-PATH,/usr/bin/curl)),hit",
+                ("hit", curl(), Some(1000), 1),
+            ),
+            (
+                "{find-process: off}",
+                "PROCESS-NAME,curl,hit",
+                ("DIRECT", None, None, 0),
+            ),
+            (
+                "{find-process: off}",
+                "GID,100,hit",
+                ("DIRECT", None, Some(1000), 1),
+            ),
+            (
+                "{find-process: off}",
+                "UID,1000,hit",
+                ("hit", None, Some(1000), 1),
+            ),
+            (
+                "{find-process: always}",
+                "DOMAIN,x.test,hit",
+                ("DIRECT", curl(), Some(1000), 1),
+            ),
+            (
+                "{find-socket: always}",
+                "DOMAIN,x.test,hit",
+                ("DIRECT", None, Some(1000), 1),
+            ),
+            (
+                "{find-socket: off}",
+                "UID,1000,hit",
+                ("DIRECT", None, None, 0),
+            ),
+            (
+                "{find-socket: off}",
+                "FWMARK,7,hit",
+                ("DIRECT", None, None, 0),
+            ),
             // The process is found through the socket.
-            ("{find-socket: off, find-process: always}", "PROCESS-NAME,curl,hit", ("DIRECT", None, None, 0)),
+            (
+                "{find-socket: off, find-process: always}",
+                "PROCESS-NAME,curl,hit",
+                ("DIRECT", None, None, 0),
+            ),
         ] {
             let result = setup(find, &[rule, "MATCH,DIRECT"])?.connect().await;
             let (target, process, uid, lookups) = expected;
-            assert_eq!(result, (target.to_owned(), process, uid, lookups), "{find} {rule}");
+            assert_eq!(
+                result,
+                (target.to_owned(), process, uid, lookups),
+                "{find} {rule}"
+            );
         }
         Ok(())
     }
@@ -2273,14 +2406,41 @@ mod find_tests {
     async fn owner_is_not_looked_up_for_connections_decided_before() -> Result<()> {
         let curl = || Some("curl".to_owned());
         for (find, rules, expected) in [
-            ("{}", ["DOMAIN,a.test,hit", "PROCESS-NAME,curl,DIRECT"], ("hit", None, None, 0)),
-            ("{}", ["AND,((DST-PORT,443),(UID,1000)),hit", "MATCH,DIRECT"], ("DIRECT", None, None, 0)),
-            ("{}", ["PROCESS-NAME,wget,hit", "DOMAIN,a.test,DIRECT"], ("DIRECT", curl(), Some(1000), 1)),
+            (
+                "{}",
+                ["DOMAIN,a.test,hit", "PROCESS-NAME,curl,DIRECT"],
+                ("hit", None, None, 0),
+            ),
+            (
+                "{}",
+                ["AND,((DST-PORT,443),(UID,1000)),hit", "MATCH,DIRECT"],
+                ("DIRECT", None, None, 0),
+            ),
+            (
+                "{}",
+                ["PROCESS-NAME,wget,hit", "DOMAIN,a.test,DIRECT"],
+                ("DIRECT", curl(), Some(1000), 1),
+            ),
             // Nothing is looked up twice.
-            ("{}", ["PROCESS-NAME,wget,hit", "AND,((UID,1000),(GID,100),(FWMARK,7)),hit"], ("hit", curl(), Some(1000), 1)),
+            (
+                "{}",
+                [
+                    "PROCESS-NAME,wget,hit",
+                    "AND,((UID,1000),(GID,100),(FWMARK,7)),hit",
+                ],
+                ("hit", curl(), Some(1000), 1),
+            ),
             // The UID does not need the search for the process.
-            ("{}", ["UID,1000,hit", "PROCESS-NAME,curl,DIRECT"], ("hit", None, Some(1000), 1)),
-            ("{}", ["UID,1,hit", "PROCESS-NAME,curl,hit"], ("hit", curl(), Some(1000), 2)),
+            (
+                "{}",
+                ["UID,1000,hit", "PROCESS-NAME,curl,DIRECT"],
+                ("hit", None, Some(1000), 1),
+            ),
+            (
+                "{}",
+                ["UID,1,hit", "PROCESS-NAME,curl,hit"],
+                ("hit", curl(), Some(1000), 2),
+            ),
             (
                 "{find-socket: always}",
                 ["DOMAIN,a.test,hit", "PROCESS-NAME,curl,DIRECT"],
@@ -2301,7 +2461,10 @@ mod find_tests {
         assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0));
         let rule = Control::create_route_rule(&s.engine, json!({"rule": "PROCESS-NAME,curl,hit"}))
             .unwrap();
-        assert_eq!(s.connect().await, ("hit".into(), Some("curl".into()), Some(1000), 1));
+        assert_eq!(
+            s.connect().await,
+            ("hit".into(), Some("curl".into()), Some(1000), 1)
+        );
         let patch = |patch| {
             let (next, ..) = parse_config_patch(&patch, s.engine.routing.load())?;
             s.engine.routing.store(next);
@@ -2314,9 +2477,15 @@ mod find_tests {
         assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0));
         // Rules are not used in the other modes.
         patch(json!({"find-process": "always", "mode": "direct"})).unwrap();
-        assert_eq!(s.connect().await, ("DIRECT".into(), Some("curl".into()), Some(1000), 1));
+        assert_eq!(
+            s.connect().await,
+            ("DIRECT".into(), Some("curl".into()), Some(1000), 1)
+        );
         assert_eq!(Control::configs(&s.engine)["find-process"], "always");
-        for old in [json!({"find-process": "strict"}), json!({"find-process-mode": "always"})] {
+        for old in [
+            json!({"find-process": "strict"}),
+            json!({"find-process-mode": "always"}),
+        ] {
             assert!(patch(old).is_err());
         }
         Ok(())
@@ -2326,7 +2495,11 @@ mod find_tests {
     async fn app_statistics_look_up_every_process() -> Result<()> {
         for find in ["{}", "{find-process: off}", "{find-socket: off}"] {
             let s = setup(find, &["MATCH,DIRECT"])?;
-            assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0), "{find}");
+            assert_eq!(
+                s.connect().await,
+                ("DIRECT".into(), None, None, 0),
+                "{find}"
+            );
             let mut flags = s.engine.stats.flags();
             assert!(!flags.apps);
             flags.apps = true;
@@ -2358,7 +2531,12 @@ mod find_tests {
         s.engine.reload_router()?;
         let view = Control::route_rules(&s.engine).unwrap();
         assert_eq!(view["inactive"][0]["id"], stored.id);
-        assert!(view["inactive"][0]["reason"].as_str().unwrap().contains("load-asndata"));
+        assert!(
+            view["inactive"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("load-asndata")
+        );
         Ok(())
     }
 }
@@ -2374,7 +2552,9 @@ mod protocol_tests {
 
     const WAIT: Duration = Duration::from_millis(1000);
     const HELLO: &[u8] = b"220 hello";
-    const STUN: [u8; 20] = [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    const STUN: [u8; 20] = [
+        0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    ];
 
     /// How a connection gets into the engine.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2438,30 +2618,38 @@ mod protocol_tests {
             .replace("<port>", &target.local_addr()?.port().to_string());
             let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
             let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
-            assert_eq!(engine.mitm.as_ref().is_some_and(|m| m.is_active()), entry == Entry::Captured);
-            Ok(Self { _dir: dir, engine, entry, target, trap })
+            assert_eq!(
+                engine.mitm.as_ref().is_some_and(|m| m.is_active()),
+                entry == Entry::Captured
+            );
+            Ok(Self {
+                _dir: dir,
+                engine,
+                entry,
+                target,
+                trap,
+            })
         }
 
         async fn connect(&self) -> Result<calibox_transport::Stream> {
             let target = self.target.local_addr()?;
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse()?,
-                host: target.ip().to_string(),
-                port: target.port(),
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new(target.ip().to_string(), target.port()),
+                Origin::new("local", "127.0.0.1:50000".parse()?),
+            );
             if self.entry != Entry::Socket {
                 return Ok(self.engine.open_tcp(flow).await?.0);
             }
             let inbound = listen().await;
             let client = TcpStream::connect(inbound.local_addr()?).await?;
             let (socket, source) = inbound.accept().await?;
-            flow.source = source;
+            flow.origin.client.source = source;
             let engine = self.engine.clone();
             tokio::spawn(async move {
-                let reply = TcpReply { ok: b"ok", err: b"no" };
+                let reply = TcpReply {
+                    ok: b"ok",
+                    err: b"no",
+                };
                 engine.relay_tcp(socket, flow, reply).await
             });
             Ok(Box::new(client))
@@ -2559,7 +2747,14 @@ mod protocol_tests {
             ("{}", domain, miss, silent, "DIRECT", true),
             // It is read first, whatever the rules are, if it replaces the destination.
             ("{}", replace, before, silent, "DIRECT", true),
-            ("{}", replace, &["AND,((PROTOCOL,http),(DOMAIN,a.test)),trap"], http, "trap", false),
+            (
+                "{}",
+                replace,
+                &["AND,((PROTOCOL,http),(DOMAIN,a.test)),trap"],
+                http,
+                "trap",
+                false,
+            ),
             (always, domain, before, silent, "DIRECT", true),
             (always, "{}", before, silent, "DIRECT", true),
             (always, "{}", &["MATCH,DIRECT"], silent, "DIRECT", true),
@@ -2607,9 +2802,15 @@ mod protocol_tests {
             ("{}", "trap"),
             ("{find-server-first-protocol: always}", "trap"),
             ("{find-server-first-protocol: off}", "DIRECT"),
-            ("{find-protocol: always, find-server-first-protocol: off}", "DIRECT"),
+            (
+                "{find-protocol: always, find-server-first-protocol: off}",
+                "DIRECT",
+            ),
             // Switches both off.
-            ("{find-protocol: off, find-server-first-protocol: always}", "DIRECT"),
+            (
+                "{find-protocol: off, find-server-first-protocol: always}",
+                "DIRECT",
+            ),
         ] {
             for entry in [Entry::Socket, Entry::Stream] {
                 let target = listen_on(5900..=5909).await;
@@ -2630,28 +2831,37 @@ mod protocol_tests {
     /// The capture needs more stack than a test thread has in debug builds.
     #[test]
     fn detects_the_protocol_of_a_captured_stream() -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let thread = std::thread::Builder::new().stack_size(8 << 20);
-        thread.spawn(move || runtime.block_on(tcp(Entry::Captured)))?.join().unwrap()
+        thread
+            .spawn(move || runtime.block_on(tcp(Entry::Captured)))?
+            .join()
+            .unwrap()
     }
 
     /// Scripts run on blocking threads, of which there can be few.
     #[test]
     fn a_silent_client_occupies_no_blocking_thread() -> Result<()> {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
-        runtime.enable_all().max_blocking_threads(1).build()?.block_on(async {
-            let rules = ["LUA,ssh.lua,trap", "MATCH,DIRECT"];
-            let setup = Setup::new(Entry::Stream, &options("{}", "{}"), &rules).await?;
-            let free = async {
-                tokio::time::sleep(WAIT / 4).await;
-                timeout(WAIT / 4, tokio::task::spawn_blocking(|| ())).await??;
+        runtime
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let rules = ["LUA,ssh.lua,trap", "MATCH,DIRECT"];
+                let setup = Setup::new(Entry::Stream, &options("{}", "{}"), &rules).await?;
+                let free = async {
+                    tokio::time::sleep(WAIT / 4).await;
+                    timeout(WAIT / 4, tokio::task::spawn_blocking(|| ())).await??;
+                    Ok(())
+                };
+                let ((went, took), ()) = tokio::try_join!(setup.send(&[]), free)?;
+                assert_eq!(went, "DIRECT");
+                assert!(took >= WAIT);
                 Ok(())
-            };
-            let ((went, took), ()) = tokio::try_join!(setup.send(&[]), free)?;
-            assert_eq!(went, "DIRECT");
-            assert!(took >= WAIT);
-            Ok(())
-        })
+            })
     }
 
     #[tokio::test]
@@ -2673,14 +2883,10 @@ mod protocol_tests {
             let setup = Setup::new(Entry::Stream, &options, rules).await?;
             let port = setup.target.local_addr()?.port();
             let target = UdpSocket::bind(("127.0.0.1", port)).await?;
-            let flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse()?,
-                host: "127.0.0.1".into(),
-                port,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("127.0.0.1", port),
+                Origin::new("local", "127.0.0.1:50000".parse()?),
+            );
             let session = setup.engine.associate(flow).await;
             assert_eq!(session.is_ok(), opens, "{case}");
             let Ok(Some(mut session)) = session else {
@@ -2699,6 +2905,212 @@ mod protocol_tests {
             }
             assert_eq!(timeout(WAIT, session.recv()).await??, b"answer", "{case}");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mihomo_groups_tests {
+    use super::*;
+    use crate::platform::Native;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_delay_server(delay_ms: u64, status: u16) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let resp = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn url_test_fix_unfix_and_delay_api() -> Result<()> {
+        let (port_ok, srv_ok) = spawn_delay_server(5, 204).await;
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+  - {{ name: n3, type: direct }}
+groups:
+  - name: auto
+    type: url-test
+    url: http://127.0.0.1:{port_ok}/generate_204
+    expected-status: 204
+    enable-hidden: true
+    tolerance: 20
+    proxies: [n1, n2, n3]
+  - name: lb
+    type: load-balance
+    strategy: round-robin
+    proxies: [n1, n2]
+route:
+  - MATCH,auto
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+
+        let proxies = Control::proxies(&engine);
+        assert_eq!(proxies["auto"]["type"], "URLTest");
+        assert_eq!(proxies["auto"]["hidden"], true);
+        assert_eq!(
+            proxies["auto"]["testUrl"],
+            format!("http://127.0.0.1:{port_ok}/generate_204")
+        );
+        assert_eq!(proxies["auto"]["expectedStatus"], "204");
+        assert_eq!(proxies["lb"]["type"], "LoadBalance");
+        assert_eq!(proxies["lb"]["now"], "");
+
+        // load-balance rejects manual select/unselect.
+        assert!(matches!(
+            Control::select(&engine, "lb", "n1"),
+            Err(ControlError::Invalid)
+        ));
+        assert!(matches!(
+            Control::unselect(&engine, "lb"),
+            Err(ControlError::Invalid)
+        ));
+
+        // Fix even if now is already n1.
+        Control::select(&engine, "auto", "n1").unwrap();
+        assert_eq!(Control::proxies(&engine)["auto"]["fixed"], "n1");
+
+        // GET /group/auto/delay without url uses group's configured url and releases fixed.
+        let res = Control::delay(
+            &engine,
+            "auto",
+            true,
+            calibox_webapi::Delay {
+                url: String::new(),
+                timeout: None,
+                expected: None,
+                unified: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res["n1"].as_u64().unwrap() > 0);
+        assert!(Control::proxies(&engine)["auto"].get("fixed").is_none());
+
+        // Fix again, then unselect via DELETE /proxies/auto.
+        Control::select(&engine, "auto", "n3").unwrap();
+        assert_eq!(Control::proxies(&engine)["auto"]["fixed"], "n3");
+        Control::unselect(&engine, "auto").unwrap();
+        assert!(Control::proxies(&engine)["auto"].get("fixed").is_none());
+
+        srv_ok.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn load_balance_switch_preserves_surviving_member_flows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+groups:
+  - name: lb
+    type: load-balance
+    strategy: round-robin
+    proxies: [n1, n2]
+route:
+  - MATCH,lb
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+
+        let tok1 = calibox_transport::CancellationToken::new();
+        let tok2 = calibox_transport::CancellationToken::new();
+        let _g1 = engine.switches.register_tcp(
+            &["n1".into(), "lb".into()],
+            None,
+            tok1.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
+        let _g2 = engine.switches.register_tcp(
+            &["n2".into(), "lb".into()],
+            None,
+            tok2.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
+
+        let changed = engine.groups.update_node_delay("n1", 0);
+        assert_eq!(changed, vec!["lb"]);
+        engine.apply_group_switches(&changed);
+
+        assert!(tok1.is_cancelled(), "flow on dead member must be reset");
+        assert!(
+            !tok2.is_cancelled(),
+            "flow on surviving healthy member must stay alive"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reload_inherits_auto_group_health_and_fixed_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+groups:
+  - name: fb
+    type: fallback
+    proxies: [n1, n2]
+route:
+  - MATCH,fb
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine1 = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let _ = engine1.groups.update_node_delay("n1", 0);
+        assert_eq!(engine1.groups.resolve("fb")?, "n2");
+        let _ = engine1.groups.fix_selection("fb", "n2")?;
+
+        let engine2 = Engine::build(&cfg, Arc::new(Native), false, Some(&engine1))?;
+        assert_eq!(engine2.groups.resolve("fb")?, "n2");
+        assert_eq!(Control::proxies(&engine2)["fb"]["fixed"], "n2");
         Ok(())
     }
 }

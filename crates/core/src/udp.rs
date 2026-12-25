@@ -400,6 +400,7 @@ async fn relay<K: Clone + Send + 'static>(
 mod tests {
     use super::*;
     use crate::Stream;
+    use crate::{Origin, Target};
 
     struct Echo;
 
@@ -416,14 +417,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn capacity_is_reused_after_idle_and_on_drop() {
         let handler: Arc<dyn Handler> = Arc::new(Echo);
-        let flow = Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:32000".parse().unwrap(),
-            host: "localhost".into(),
-            port: 53,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("localhost", 53),
+            Origin::new("test", "127.0.0.1:32000".parse().unwrap()),
+        );
         let mut sessions = Sessions::new(1);
         sessions.send(1, &handler, flow.clone(), vec![1]);
         assert_eq!(sessions.recv().await, (1, vec![1]));
@@ -439,14 +436,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn evicts_lru_session_when_at_capacity() {
         let handler: Arc<dyn Handler> = Arc::new(Echo);
-        let flow = Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:32000".parse().unwrap(),
-            host: "localhost".into(),
-            port: 53,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("localhost", 53),
+            Origin::new("test", "127.0.0.1:32000".parse().unwrap()),
+        );
         let mut sessions = Sessions::new(2);
         sessions.send(1, &handler, flow.clone(), vec![10]);
         assert_eq!(sessions.recv().await, (1, vec![10]));
@@ -471,14 +464,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn custom_tuning_controls_idle_timeout_and_burst_queue_depth() {
         let handler: Arc<dyn Handler> = Arc::new(Echo);
-        let flow = Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:32001".parse().unwrap(),
-            host: "localhost".into(),
-            port: 53,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("localhost", 53),
+            Origin::new("test", "127.0.0.1:32001".parse().unwrap()),
+        );
         let custom_idle = Duration::from_secs(12);
         let mut sessions = Sessions::with_tuning(4, custom_idle, 128);
         assert_eq!(sessions.idle(), custom_idle);

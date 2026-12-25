@@ -12,11 +12,8 @@ use std::sync::Mutex;
 /// 1. `100.127.{40..=240}.0/30` (RFC 6598 CGNAT upper block)
 /// 2. `198.18.{40..=240}.0/30` (RFC 2544 benchmarking block)
 /// 3. `172.31.{128..=250}.0/30` (RFC 1918 upper private block)
-const SUBNET_POOLS: &[(u8, u8, u8, u8)] = &[
-    (100, 127, 40, 240),
-    (198, 18, 40, 240),
-    (172, 31, 128, 250),
-];
+const SUBNET_POOLS: &[(u8, u8, u8, u8)] =
+    &[(100, 127, 40, 240), (198, 18, 40, 240), (172, 31, 128, 250)];
 
 /// In-process table of reserved `/30` network addresses (`cand_net`), ensuring concurrent
 /// TUN carriers in the same process never race to claim the same point-to-point subnet

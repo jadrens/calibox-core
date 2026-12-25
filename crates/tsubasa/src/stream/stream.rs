@@ -31,7 +31,9 @@ pub enum StreamError {
 impl StreamError {
     pub fn to_io(&self) -> io::Error {
         match self {
-            Self::Closed => io::Error::new(io::ErrorKind::ConnectionReset, "stream: connection closed"),
+            Self::Closed => {
+                io::Error::new(io::ErrorKind::ConnectionReset, "stream: connection closed")
+            }
             Self::Reset => io::Error::new(io::ErrorKind::ConnectionReset, "stream: reset"),
         }
     }
@@ -840,7 +842,10 @@ mod tests {
         // Cut a hole in the middle
         rs.remove(15, 22);
         assert_eq!(rs.size(), 13);
-        assert_eq!(rs.overlapping(14, 23), &[Span { start: 10, end: 15 }, Span { start: 22, end: 30 }]);
+        assert_eq!(
+            rs.overlapping(14, 23),
+            &[Span { start: 10, end: 15 }, Span { start: 22, end: 30 }]
+        );
 
         // Trim and keep_newest
         rs.add(40, 50);

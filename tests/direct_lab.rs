@@ -47,7 +47,10 @@ async fn socks5_connect(proxy: SocketAddr, target_ip: &str, target_port: u16) ->
 
     let mut resp = [0u8; 10];
     s.read_exact(&mut resp).await?;
-    ensure!(resp[0] == 0x05 && resp[1] == 0x00, "socks5 connect failed {resp:?}");
+    ensure!(
+        resp[0] == 0x05 && resp[1] == 0x00,
+        "socks5 connect failed {resp:?}"
+    );
     Ok(s)
 }
 
@@ -244,9 +247,10 @@ async fn direct_lab_works_as_dialer_proxy_for_socks5_outbound() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     });
 
-    // Upstream SOCKS5 server started via calibox-core.
-    let dir = tempfile::tempdir()?;
-    let upstream_cfg = dir.path().join("upstream.yaml");
+    // Upstream SOCKS5 server started via calibox-core. A core keeps its databases next to its
+    // configuration, so each of the two needs a folder of its own.
+    let (dir, upstream_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let upstream_cfg = upstream_dir.path().join("upstream.yaml");
     std::fs::write(
         &upstream_cfg,
         format!(
@@ -352,7 +356,10 @@ route:
         .arg(&bad_dialer)
         .status()
         .await?;
-    ensure!(!status.success(), "expected dialer-proxy on direct-lab to fail");
+    ensure!(
+        !status.success(),
+        "expected dialer-proxy on direct-lab to fail"
+    );
 
     let bad_pos = dir.path().join("bad_pos.yaml");
     std::fs::write(
@@ -521,7 +528,10 @@ route:
         rec_count += 1;
         pos += 5 + len;
     }
-    ensure!(rec_count >= 2, "expected >= 2 split records, got {rec_count}");
+    ensure!(
+        rec_count >= 2,
+        "expected >= 2 split records, got {rec_count}"
+    );
     let layout = calibox_outbound::ClientHelloLayout::parse(&reassembled)
         .ok_or_else(|| anyhow::anyhow!("failed to parse reassembled ClientHello"))?;
     let sni_range = layout
@@ -852,10 +862,7 @@ async fn direct_lab_rejects_invalid_tcp_and_http_evasion_configs_on_check() -> R
             "bad_tcp_split_pos.yaml",
             "    tcp-split:\n      position: invalid-pos",
         ),
-        (
-            "bad_tcp_oob_pos.yaml",
-            "    tcp-oob:\n      position: 0",
-        ),
+        ("bad_tcp_oob_pos.yaml", "    tcp-oob:\n      position: 0"),
         (
             "missing_http_mode.yaml",
             "    http-host-evasion:\n      enable: true",
@@ -924,7 +931,10 @@ route:
         .arg(&valid)
         .status()
         .await?;
-    ensure!(status.success(), "expected valid syn-bait: true config to pass --check");
+    ensure!(
+        status.success(),
+        "expected valid syn-bait: true config to pass --check"
+    );
 
     let mutex = dir.path().join("syn_bait_tfo_mutex.yaml");
     std::fs::write(

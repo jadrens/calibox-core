@@ -20,8 +20,7 @@ pub fn attach_tcp_guard(
         tracked.guard = guard;
         return (stream, handle);
     }
-    if let Some(passthrough) =
-        (stream.as_mut() as &mut dyn Any).downcast_mut::<DirectPassthrough>()
+    if let Some(passthrough) = (stream.as_mut() as &mut dyn Any).downcast_mut::<DirectPassthrough>()
     {
         passthrough.1 = guard;
         return (stream, ConnChainsHandle::default());
@@ -88,7 +87,10 @@ where
     })
 }
 
-pub(super) struct DirectPassthrough(pub(super) tokio::net::TcpStream, pub(super) Option<Box<dyn Send + Sync>>);
+pub(super) struct DirectPassthrough(
+    pub(super) tokio::net::TcpStream,
+    pub(super) Option<Box<dyn Send + Sync>>,
+);
 
 impl AsyncRead for DirectPassthrough {
     #[inline(always)]
@@ -272,7 +274,8 @@ impl AsyncWrite for Tracked {
                 if *n > 0 {
                     self.pending_up = self.pending_up.saturating_add(*n as u64);
                     self.pending_up_ops = self.pending_up_ops.saturating_add(1);
-                    if self.pending_up >= self.flush_bytes || self.pending_up_ops >= self.flush_ops {
+                    if self.pending_up >= self.flush_bytes || self.pending_up_ops >= self.flush_ops
+                    {
                         self.flush_up();
                     }
                     self.maybe_flush_interval();

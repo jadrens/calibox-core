@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
-use calibox_transport::{Flow, Handler};
+use calibox_transport::{Flow, Handler, Origin};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes, join},
@@ -19,9 +19,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    Inbound, TIMEOUT, auth, hop, masquerade::Site, options::Tuning, tls, udp, wire,
-};
+use crate::{Inbound, TIMEOUT, auth, hop, masquerade::Site, options::Tuning, tls, udp, wire};
 
 // Keep room for new streams when UDP exchanges are waiting for replies.
 const MAX_REQUESTS: usize = 384;
@@ -292,8 +290,8 @@ async fn connection(
             }
             packet = receiver.receive(&conn), if udp_enabled => {
                 let packet = packet?;
-                let Ok((host, port)) = wire::split_target(&packet.address) else { continue };
-                let flow = Flow {user: Some(user), inbound: name.clone(), source: conn.remote_address(), host, port, ingress: Default::default()};
+                let Ok(target) = wire::split_target(&packet.address) else { continue };
+                let flow = Flow::new(target, Origin::new(name.clone(), conn.remote_address()).user(user));
                 let item = (flow, packet.address, packet.payload);
                 let item = match udp_sessions.get(&packet.session) {
                     Some(tx) => match tx.try_send(item) {
@@ -362,20 +360,18 @@ async fn relay(
     user: usize,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
-    let (host, port) = timeout(TIMEOUT, wire::read_request(&mut io)).await??;
-    let flow = Flow {
-        user: Some(user),
-        inbound,
-        source,
-        host,
-        port,
-        ingress: Default::default(),
-    };
+    let target = timeout(TIMEOUT, wire::read_request(&mut io)).await??;
+    let flow = Flow::new(target, Origin::new(inbound, source).user(user));
     let upstream = timeout(TIMEOUT, handler.open_tcp(flow)).await;
     wire::respond(&mut io, matches!(upstream, Ok(Ok(_)))).await?;
     let (mut upstream, close) = upstream??;
     close
-        .run_until_cancelled(copy_bidirectional_with_sizes(&mut io, &mut upstream, 131072, 131072))
+        .run_until_cancelled(copy_bidirectional_with_sizes(
+            &mut io,
+            &mut upstream,
+            131072,
+            131072,
+        ))
         .await
         .transpose()?;
     Ok(())

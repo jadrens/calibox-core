@@ -48,7 +48,10 @@ impl Default for SocketTuning {
 /// Atomically install process-wide kernel socket tuning parameters.
 pub fn configure_socket_tuning(tuning: SocketTuning) {
     TCP_NODELAY.store(tuning.tcp_nodelay, Ordering::Relaxed);
-    TCP_LISTEN_BACKLOG.store(tuning.tcp_listen_backlog.clamp(16, 65535), Ordering::Relaxed);
+    TCP_LISTEN_BACKLOG.store(
+        tuning.tcp_listen_backlog.clamp(16, 65535),
+        Ordering::Relaxed,
+    );
     TCP_KEEPALIVE_SECS.store(tuning.tcp_keepalive_secs.min(7200), Ordering::Relaxed);
     TCP_RECV_BUFFER_BYTES.store(tuning.tcp_recv_buffer_bytes, Ordering::Relaxed);
     TCP_SEND_BUFFER_BYTES.store(tuning.tcp_send_buffer_bytes, Ordering::Relaxed);
@@ -271,13 +274,7 @@ pub fn mark(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
 
     #[link(name = "ws2_32")]
     unsafe extern "system" {
-        fn setsockopt(
-            s: usize,
-            level: i32,
-            optname: i32,
-            optval: *const u8,
-            optlen: i32,
-        ) -> i32;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
         fn WSAGetLastError() -> i32;
     }
 

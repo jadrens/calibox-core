@@ -14,8 +14,14 @@ fn broken_optional_databases_do_not_prevent_startup() {
     // A directory in place of the file cannot be opened as a database.
     std::fs::create_dir(dir.path().join("capture.db")).unwrap();
 
-    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None)
-        .expect("runtime must start without mitm.db / capture.db");
+    let runtime = MitmRuntime::new(
+        &MitmConfig::default(),
+        &capture_cfg(),
+        dir.path(),
+        false,
+        None,
+    )
+    .expect("runtime must start without mitm.db / capture.db");
 
     // Capture still works in memory; the dynamic store reports itself unavailable.
     runtime.capture().set_enabled(true);
@@ -29,7 +35,11 @@ fn mitm_is_off_when_cert_db_is_damaged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cert.db");
     std::fs::write(&path, b"this is not a sqlite database").unwrap();
-    let enabled = MitmConfig { enable: true, hosts: vec!["*".into()], ..Default::default() };
+    let enabled = MitmConfig {
+        enable: true,
+        hosts: vec!["*".into()],
+        ..Default::default()
+    };
     let start = |cfg: &MitmConfig| MitmRuntime::new(cfg, &capture_cfg(), dir.path(), false, None);
 
     let runtime = start(&enabled).expect("runtime must start without cert.db");
@@ -38,7 +48,10 @@ fn mitm_is_off_when_cert_db_is_damaged() {
     assert!(runtime.set_mitm_enabled(true).is_err());
     assert!(!runtime.is_mitm_enabled());
     // The file may still be repaired, so it is not replaced.
-    assert_eq!(std::fs::read(&path).unwrap(), b"this is not a sqlite database");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"this is not a sqlite database"
+    );
 
     std::fs::remove_file(&path).unwrap();
     runtime.set_mitm_enabled(true).unwrap();
@@ -46,15 +59,28 @@ fn mitm_is_off_when_cert_db_is_damaged() {
 
     // CA files from the configuration must work.
     let missing = Some(dir.path().join("missing.pem"));
-    assert!(start(&MitmConfig { ca_cert: missing.clone(), ca_key: missing, ..enabled }).is_err());
+    assert!(
+        start(&MitmConfig {
+            ca_cert: missing.clone(),
+            ca_key: missing,
+            ..enabled
+        })
+        .is_err()
+    );
 }
 
 #[test]
 fn one_bad_stored_rule_is_skipped_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let runtime =
-            MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None).unwrap();
+        let runtime = MitmRuntime::new(
+            &MitmConfig::default(),
+            &capture_cfg(),
+            dir.path(),
+            false,
+            None,
+        )
+        .unwrap();
         runtime
             .create_rule(CreateMitmRule {
                 name: Some("good".into()),
@@ -83,11 +109,25 @@ fn one_bad_stored_rule_is_skipped_and_can_be_deleted() {
     .unwrap();
     drop(conn);
 
-    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None)
-        .expect("bad dynamic rows must not prevent startup");
-    assert_eq!(runtime.status().rules_count, 1, "only the valid rule is active");
+    let runtime = MitmRuntime::new(
+        &MitmConfig::default(),
+        &capture_cfg(),
+        dir.path(),
+        false,
+        None,
+    )
+    .expect("bad dynamic rows must not prevent startup");
+    assert_eq!(
+        runtime.status().rules_count,
+        1,
+        "only the valid rule is active"
+    );
     let rules = runtime.list_rules().unwrap();
-    assert_eq!(rules.len(), 3, "bad rules stay visible so they can be removed");
+    assert_eq!(
+        rules.len(),
+        3,
+        "bad rules stay visible so they can be removed"
+    );
     for rule in rules.iter().filter(|rule| rule.name != "good") {
         assert!(runtime.delete_rule(rule.id).unwrap());
     }
@@ -135,7 +175,12 @@ fn failed_reload_rolls_back_the_persisted_change() {
     );
 
     // Neither the store nor the running rule set changed.
-    let names: Vec<_> = runtime.list_rules().unwrap().into_iter().map(|r| r.name).collect();
+    let names: Vec<_> = runtime
+        .list_rules()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
     assert_eq!(names, ["kept"]);
     assert!(runtime.get_hosts().unwrap().hosts.is_empty());
     assert_eq!(runtime.status().rules_count, 1);

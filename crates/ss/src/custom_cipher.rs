@@ -24,10 +24,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use bytes::{BufMut, BytesMut};
-use calibox_transport::Stream;
+use calibox_transport::{AddressFormat, Stream};
+
 use chacha20::{
     ChaCha8, ChaCha12,
     cipher::{KeyIvInit, StreamCipher, StreamCipherSeek, consts::U4, consts::U6},
@@ -44,6 +45,8 @@ use shadowsocks::{
 };
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::to_address;
 
 const SALT_LEN: usize = 32;
 const KEY_LEN: usize = 32;
@@ -642,70 +645,14 @@ fn check_timestamp(ts: u64) -> Result<()> {
 }
 
 fn parse_address(buf: &[u8]) -> Result<(Address, usize)> {
-    ensure!(!buf.is_empty(), "empty Shadowsocks address");
-    match buf[0] {
-        0x01 => {
-            ensure!(buf.len() >= 1 + 4 + 2, "truncated IPv4 address");
-            let ip = std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
-            let port = u16::from_be_bytes([buf[5], buf[6]]);
-            Ok((Address::SocketAddress((ip, port).into()), 7))
-        }
-        0x04 => {
-            ensure!(buf.len() >= 1 + 16 + 2, "truncated IPv6 address");
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[1..17]);
-            let ip = std::net::Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([buf[17], buf[18]]);
-            Ok((Address::SocketAddress((ip, port).into()), 19))
-        }
-        0x03 => {
-            ensure!(buf.len() >= 2, "truncated domain address");
-            let len = usize::from(buf[1]);
-            ensure!(buf.len() >= 2 + len + 2, "truncated domain payload");
-            let host = std::str::from_utf8(&buf[2..2 + len])
-                .map_err(|_| anyhow!("invalid UTF-8 domain in Shadowsocks address"))?
-                .to_owned();
-            let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
-            Ok((Address::DomainNameAddress(host, port), 4 + len))
-        }
-        other => bail!("invalid Shadowsocks ATYP: {other}"),
-    }
+    let (target, rest) = AddressFormat::SOCKS
+        .split(buf)?
+        .context("truncated Shadowsocks address")?;
+    Ok((to_address(target), buf.len() - rest.len()))
 }
 
 async fn read_exact_address(inner: &mut Stream) -> Result<Address> {
-    let mut atyp = [0u8; 1];
-    inner.read_exact(&mut atyp).await?;
-    match atyp[0] {
-        0x01 => {
-            let mut rest = [0u8; 6];
-            inner.read_exact(&mut rest).await?;
-            let ip = std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
-            let port = u16::from_be_bytes([rest[4], rest[5]]);
-            Ok(Address::SocketAddress((ip, port).into()))
-        }
-        0x04 => {
-            let mut rest = [0u8; 18];
-            inner.read_exact(&mut rest).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&rest[..16]);
-            let ip = std::net::Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([rest[16], rest[17]]);
-            Ok(Address::SocketAddress((ip, port).into()))
-        }
-        0x03 => {
-            let mut dlen = [0u8; 1];
-            inner.read_exact(&mut dlen).await?;
-            let len = usize::from(dlen[0]);
-            let mut rest = vec![0u8; len + 2];
-            inner.read_exact(&mut rest).await?;
-            let host = std::str::from_utf8(&rest[..len])
-                .map_err(|_| anyhow!("invalid UTF-8 domain in Shadowsocks address"))?
-                .to_owned();
-            let port = u16::from_be_bytes([rest[len], rest[len + 1]]);
-            Ok(Address::DomainNameAddress(host, port))
-        }
-        other => bail!("invalid Shadowsocks ATYP: {other}"),
-    }
+    Ok(to_address(AddressFormat::SOCKS.read(inner).await?))
 }
 
 // ── TCP Stream (Zero Steady-State Heap Allocations) ─────────────────────────
@@ -1809,7 +1756,10 @@ pub(crate) fn decrypt_udp_packet(
                 let offset = min_hdr - 2;
                 let pad_len = usize::from(u16::from_be_bytes([plain[offset], plain[offset + 1]]));
                 let addr_start = offset + 2 + pad_len;
-                ensure!(plain.len() >= addr_start + 2, "truncated SS2022 UDP address");
+                ensure!(
+                    plain.len() >= addr_start + 2,
+                    "truncated SS2022 UDP address"
+                );
                 cipher.apply_keystream(&mut plain[min_hdr..addr_start + 2]);
                 let addr_total = match plain[addr_start] {
                     0x01 => 7,

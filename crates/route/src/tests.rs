@@ -50,11 +50,7 @@ fn ipv4_mapped_ipv6_matches_ipv4_rules_and_ipset() {
         Some("DST_MATCH".into())
     );
     assert_eq!(
-        router.select(&ctx_with(
-            "example.com",
-            None,
-            "[::ffff:192.168.1.2]:54321"
-        )),
+        router.select(&ctx_with("example.com", None, "[::ffff:192.168.1.2]:54321")),
         Some("LAN_MATCH".into())
     );
 
@@ -266,8 +262,7 @@ fn not_geoip_resolves_on_demand_unless_no_resolve() {
         "NOT,(DST-GEOIP,LAN,no-resolve),PROXY",
         "NOT,(DST-GEOIP,LAN),PROXY,no-resolve",
     ] {
-        let no_res_router =
-            Router::new(&[rule.into(), "MATCH,DIRECT".into()], dir.path()).unwrap();
+        let no_res_router = Router::new(&[rule.into(), "MATCH,DIRECT".into()], dir.path()).unwrap();
         let mut calls = 0;
         let hit = no_res_router
             .matched_with_resolver(
@@ -661,28 +656,59 @@ fn route_cache_case_sensitive_process_path_regex_does_not_cross_contaminate() {
 #[test]
 fn qos_parameters() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("a.lua"), "return function(f) return true end")?;
+    std::fs::write(
+        dir.path().join("a.lua"),
+        "return function(f) return true end",
+    )?;
     let compile = |rule: &str| Router::new(&[rule.to_owned()], dir.path());
     for (rule, payload, qos) in [
-        ("DOMAIN,api.example.org,default,p100:l100MiB2", "api.example.org", "p100:l104857600B2"),
-        ("DST-IP-CIDR,203.0.113.0/24,default,no-resolve,p5", "203.0.113.0/24", "p5"),
-        ("DST-IP-CIDR,203.0.113.0/24,default,qos=p5,no-resolve", "203.0.113.0/24", "p5"),
+        (
+            "DOMAIN,api.example.org,default,p100:l100MiB2",
+            "api.example.org",
+            "p100:l104857600B2",
+        ),
+        (
+            "DST-IP-CIDR,203.0.113.0/24,default,no-resolve,p5",
+            "203.0.113.0/24",
+            "p5",
+        ),
+        (
+            "DST-IP-CIDR,203.0.113.0/24,default,qos=p5,no-resolve",
+            "203.0.113.0/24",
+            "p5",
+        ),
         ("MATCH,default,l8Mbps", "", "l1000000B1"),
-        ("AND,((NETWORK,TCP),(DST-PORT,443)),default,p7", "(NETWORK,TCP),(DST-PORT,443)", "p7"),
+        (
+            "AND,((NETWORK,TCP),(DST-PORT,443)),default,p7",
+            "(NETWORK,TCP),(DST-PORT,443)",
+            "p7",
+        ),
         ("DOMAIN-REGEX,^a{1,3}$,default,qos=p9", "^a{1,3}$", "p9"),
         ("LUA,a.lua,default,qos=p9", "a.lua", "p9"),
     ] {
         let router = compile(rule)?;
         let info = router.rules().next().unwrap();
-        assert_eq!((info.payload.as_str(), info.target.as_str()), (payload, "default"), "{rule}");
+        assert_eq!(
+            (info.payload.as_str(), info.target.as_str()),
+            (payload, "default"),
+            "{rule}"
+        );
         assert_eq!(info.qos.as_ref().unwrap().qos.to_string(), qos, "{rule}");
         assert_eq!(router.has_qos_weight(), qos.starts_with('p'), "{rule}");
     }
     // A target that reads like QoS keeps working, also where the regex swallows commas.
-    for rule in ["DOMAIN,a.test,p100", "DOMAIN-REGEX,^a{1,3}$,p100", "LUA,a.lua,p100"] {
+    for rule in [
+        "DOMAIN,a.test,p100",
+        "DOMAIN-REGEX,^a{1,3}$,p100",
+        "LUA,a.lua,p100",
+    ] {
         let router = compile(rule)?;
         let info = router.rules().next().unwrap();
-        assert_eq!((info.target.as_str(), info.qos.is_none()), ("p100", true), "{rule}");
+        assert_eq!(
+            (info.target.as_str(), info.qos.is_none()),
+            ("p100", true),
+            "{rule}"
+        );
     }
     for rule in [
         "DOMAIN,a.test,default,p0",

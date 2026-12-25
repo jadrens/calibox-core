@@ -8,14 +8,14 @@ use crate::{
     },
     relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
     splice::Identity,
-    tls,
     transport::{self, Connection, Transport},
     vision::Seed,
-    vless, ws, xhttp,
+    vless,
 };
 use anyhow::{Context, Result, ensure};
+use calibox_link::{Listener, adtp::Streams, xhttp::OnStream};
 use calibox_reality::{RealityServerConfig, RealityServerConnection, in_place::InPlace};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     time::{timeout, timeout_at},
 };
 use x25519_dalek::StaticSecret;
@@ -48,12 +48,11 @@ pub struct Server {
 
 pub(crate) enum ServerMode {
     Reality(Box<RealityServer>),
-    Standard(Box<StandardServer>),
+    Standard(Box<calibox_link::Server>),
 }
 
 pub(crate) struct RealityServer {
-    pub(crate) tcp_cc: Option<calibox_transport::net::TcpCongestion>,
-    pub(crate) cc_scope: u64,
+    pub(crate) congestion: Option<calibox_transport::net::Congestion>,
     pub(crate) covers: Vec<String>,
     pub(crate) identity: Option<Identity>,
     pub(crate) private: StaticSecret,
@@ -69,39 +68,6 @@ pub(crate) struct RealityServer {
 impl RealityServer {
     fn matched_cover(&self, ext: &[u8]) -> Option<&str> {
         crate::splice::matched_cover_in(&self.covers, ext)
-    }
-}
-
-pub(crate) struct StandardServer {
-    pub(crate) tls: Option<tls::TlsAcceptorWrap>,
-    pub(crate) ws: Option<ws::WsOptions>,
-    pub(crate) adtp: Option<calibox_adtp::ServerConfig>,
-    pub(crate) xhttp: Option<Arc<xhttp::Server>>,
-}
-
-pub enum BoundListener {
-    Tcp(TcpListener),
-    Adtp(calibox_adtp::Listener),
-}
-
-impl BoundListener {
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        match self {
-            Self::Tcp(listener) => listener.local_addr(),
-            Self::Adtp(listener) => Ok(listener.local_addr()),
-        }
-    }
-}
-
-impl From<TcpListener> for BoundListener {
-    fn from(listener: TcpListener) -> Self {
-        Self::Tcp(listener)
-    }
-}
-
-impl From<calibox_adtp::Listener> for BoundListener {
-    fn from(listener: calibox_adtp::Listener) -> Self {
-        Self::Adtp(listener)
     }
 }
 
@@ -253,41 +219,6 @@ async fn read_initial(input: &mut TcpStream) -> Result<InitialRead> {
     read_initial_from(input).await
 }
 
-pub(crate) fn prepare_adtp_server_config_with_mark(
-    base: &calibox_adtp::ServerConfig,
-    address: SocketAddr,
-    interface: Option<&str>,
-    fallback_mark: u32,
-) -> Result<calibox_adtp::ServerConfig> {
-    let mut cfg = base.clone();
-    cfg.listen_addr = address;
-    if let Some(iface) = interface {
-        ensure!(
-            cfg.carrier.supports_interface_name(),
-            "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
-        );
-        cfg.bind = cfg.bind.with_interface(Some(iface));
-    }
-    if cfg.bind.routing_mark.is_none_or(|m| m == 0) {
-        cfg.bind.routing_mark = (fallback_mark != 0).then_some(fallback_mark);
-    }
-    cfg.validate()?;
-    Ok(cfg)
-}
-
-pub(crate) fn prepare_adtp_server_config(
-    base: &calibox_adtp::ServerConfig,
-    address: SocketAddr,
-    interface: Option<&str>,
-) -> Result<calibox_adtp::ServerConfig> {
-    prepare_adtp_server_config_with_mark(
-        base,
-        address,
-        interface,
-        calibox_transport::net::routing_mark(),
-    )
-}
-
 /// Returns once the client has closed its connection. A client waiting for a
 /// ServerHello sends nothing, so there is no data in front of the end.
 async fn client_left(client: &TcpStream) {
@@ -330,7 +261,10 @@ impl Server {
     }
 
     #[cfg(test)]
-    pub(crate) fn validate_reality(&self, bytes: &[u8]) -> Result<(RealityServerConnection, String)> {
+    pub(crate) fn validate_reality(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(RealityServerConnection, String)> {
         match &self.mode {
             ServerMode::Reality(r) => Self::validate_reality_with(r, bytes),
             ServerMode::Standard(_) => anyhow::bail!("expected dirtls-reality-vision server"),
@@ -344,7 +278,7 @@ impl Server {
         }
     }
 
-    pub async fn bind(&self, address: SocketAddr) -> Result<BoundListener> {
+    pub async fn bind(&self, address: SocketAddr) -> Result<Listener> {
         self.bind_with_interface(address, None).await
     }
 
@@ -352,29 +286,14 @@ impl Server {
         &self,
         address: SocketAddr,
         interface: Option<&str>,
-    ) -> Result<BoundListener> {
-        if let ServerMode::Standard(std) = &self.mode
-            && let Some(cfg) = &std.adtp
-        {
-            let cfg = prepare_adtp_server_config(cfg, address, interface)?;
-            if let Some(iface) = interface {
-                let std_udp = calibox_transport::net::std_udp_listener_with_interface(
-                    address,
-                    false,
-                    Some(iface),
-                )?;
-                calibox_transport::net::tune_udp_socket(&std_udp, 2 * 1024 * 1024);
-                let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-                let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(udp));
-                return Ok(BoundListener::Adtp(calibox_adtp::Listener::with_carrier(
-                    cfg, carrier,
-                )?));
+    ) -> Result<Listener> {
+        match &self.mode {
+            ServerMode::Standard(link) => link.bind(address, self.tfo, interface).await,
+            ServerMode::Reality(_) => {
+                let bind = calibox_transport::net::listen_tcp_with_interface;
+                Ok(bind(address, self.tfo, interface)?.into())
             }
-            return Ok(BoundListener::Adtp(calibox_adtp::Listener::bind(cfg).await?));
         }
-        Ok(BoundListener::Tcp(
-            calibox_transport::net::listen_tcp_with_interface(address, self.tfo, interface)?,
-        ))
     }
 
     fn remember(r: &RealityServer, nonce: [u8; 32]) -> Result<()> {
@@ -573,50 +492,24 @@ impl Server {
             .map_err(Into::into)
     }
 
+    /// A connection of `transport`. With XHTTP it carries many streams, each its own VLESS
+    /// connection.
     async fn accept_standard(
-        &self,
-        std: &StandardServer,
-        mut stream: Stream,
+        self: &Arc<Self>,
+        link: &calibox_link::Server,
+        stream: Stream,
         source: SocketAddr,
         inbound: String,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
-        if let Some(tls) = &std.tls {
-            stream = Box::new(timeout(HANDSHAKE, tls.accept(stream)).await??);
-        }
-        if let Some(ws_opts) = &std.ws {
-            stream = timeout(HANDSHAKE, ws::accept_ws(stream, ws_opts)).await??;
-        }
-        ensure!(
-            std.xhttp.is_none(),
-            "xhttp inbound must be served through Server::serve"
-        );
-        self.serve_standard_stream(stream, source, inbound, handler)
-            .await
-    }
-
-    /// One TCP/TLS connection carrying XHTTP requests; every XHTTP stream is
-    /// served as its own VLESS connection.
-    async fn accept_xhttp(
-        self: Arc<Self>,
-        client: TcpStream,
-        source: SocketAddr,
-        inbound: String,
-        handler: Arc<dyn Handler>,
-    ) -> Result<()> {
-        let ServerMode::Standard(std) = &self.mode else {
-            anyhow::bail!("xhttp requires standard VLESS server");
+        let stream = link.accept(stream).await?;
+        let Some(xhttp) = link.xhttp() else {
+            return self
+                .serve_standard_stream(stream, source, inbound, handler)
+                .await;
         };
-        let Some(xhttp) = &std.xhttp else {
-            anyhow::bail!("xhttp is not configured");
-        };
-        calibox_transport::net::apply_tcp_stream_options(&client);
-        let mut stream: Stream = Box::new(client);
-        if let Some(tls) = &std.tls {
-            stream = Box::new(timeout(HANDSHAKE, tls.accept(stream)).await??);
-        }
         let server = self.clone();
-        let on_stream: xhttp::OnStream = Arc::new(move |stream, source| {
+        let on_stream: OnStream = Arc::new(move |stream, source| {
             let (server, inbound, handler) = (server.clone(), inbound.clone(), handler.clone());
             tokio::spawn(async move {
                 if let Err(error) = server
@@ -683,7 +576,7 @@ impl Server {
     }
 
     pub(crate) async fn accept(
-        &self,
+        self: &Arc<Self>,
         client: TcpStream,
         source: SocketAddr,
         inbound: String,
@@ -694,9 +587,9 @@ impl Server {
                 self.accept_reality(r, client, source, inbound, handler)
                     .await
             }
-            ServerMode::Standard(std) => {
+            ServerMode::Standard(link) => {
                 calibox_transport::net::apply_tcp_stream_options(&client);
-                self.accept_standard(std, Box::new(client), source, inbound, handler)
+                self.accept_standard(link, Box::new(client), source, inbound, handler)
                     .await
             }
         }
@@ -750,14 +643,10 @@ impl Server {
                 && Self::remember(r, opened.ephemeral).is_ok()
             {
                 let deadline = tokio::time::Instant::now() + SPLICE_ANSWER;
-                let mut open = handler.open_tcp(Flow {
-                    user: Some(opened.user),
-                    source,
-                    inbound,
-                    host: opened.host,
-                    port: opened.port,
-                    ingress: Default::default(),
-                });
+                let mut open = handler.open_tcp(Flow::new(
+                    Target::new(opened.host, opened.port),
+                    Origin::new(inbound, source).user(opened.user),
+                ));
                 let session = tokio::select! {
                     session = timeout_at(deadline, &mut open) => session,
                     () = client_left(&client) => {
@@ -920,13 +809,7 @@ impl Server {
                                 anyhow::bail!("no matching VLESS fallback");
                             };
                             fallback::relay(
-                                stream,
-                                &rule.dest,
-                                rule.xver,
-                                source,
-                                local,
-                                &initial,
-                                rule.rxcap,
+                                stream, &rule.dest, rule.xver, source, local, &initial, rule.rxcap,
                                 rule.txcap,
                             )
                             .await
@@ -958,12 +841,12 @@ impl Server {
 
     pub async fn serve(
         self,
-        listener: impl Into<BoundListener>,
+        listener: impl Into<Listener>,
         name: String,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
         match listener.into() {
-            BoundListener::Tcp(listener) => {
+            Listener::Tcp(listener) => {
                 let server = Arc::new(self);
                 let limit = Arc::new(tokio::sync::Semaphore::new(1024));
                 loop {
@@ -971,78 +854,54 @@ impl Server {
                     let (client, source) = calibox_transport::net::accept(&listener).await?;
                     calibox_transport::net::apply_tcp_stream_options(&client);
                     if let ServerMode::Reality(r) = &server.mode
-                        && let Some(cc) = &r.tcp_cc
+                        && let Some(congestion) = &r.congestion
                     {
-                        calibox_transport::net::apply_tcp_congestion(&client, cc, r.cc_scope);
+                        congestion.apply(&client);
                     }
                     let server = server.clone();
                     let handler = calibox_transport::Tagged::accepted(&handler, &client);
                     let name = name.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let xhttp = matches!(&server.mode, ServerMode::Standard(std) if std.xhttp.is_some());
-                        let result = if xhttp {
-                            server.accept_xhttp(client, source, name, handler).await
-                        } else {
-                            server.accept(client, source, name, handler).await
-                        };
+                        let result = server.accept(client, source, name, handler).await;
                         if let Err(error) = result {
                             tracing::debug!(%error, "dirtls inbound ended");
                         }
                     });
                 }
             }
-            BoundListener::Adtp(listener) => {
-                let ServerMode::Standard(_) = &self.mode else {
-                    anyhow::bail!("ADTP listener requires standard VLESS server");
-                };
+            Listener::Adtp(listener) => {
+                ensure!(
+                    matches!(self.mode, ServerMode::Standard(_)),
+                    "ADTP listener requires standard VLESS server"
+                );
                 let server = Arc::new(self);
                 let limit = Arc::new(tokio::sync::Semaphore::new(1024));
-                let mut conn_tasks = tokio::task::JoinSet::new();
-                let (stream_tx, mut stream_rx) =
-                    tokio::sync::mpsc::channel::<(calibox_adtp::AdtpStream, SocketAddr)>(256);
+                let mut streams = Streams::new(listener);
+                if server.udp && server.decryption.is_none() {
+                    let (server, handler, name) = (server.clone(), handler.clone(), name.clone());
+                    streams = streams.with_datagrams(move |connection, peer| {
+                        crate::adtp_udp::serve_connection(
+                            connection,
+                            peer,
+                            name.clone(),
+                            server.clone(),
+                            handler.clone(),
+                        )
+                    });
+                }
                 loop {
-                    tokio::select! {
-                        accepted = listener.accept() => {
-                            let conn = accepted?;
-                            let peer = conn.peer_addr();
-                            let tx = stream_tx.clone();
-                            conn_tasks.spawn(async move {
-                                loop {
-                                    match conn.accept_stream().await {
-                                        Ok(stream) => {
-                                            if tx.send((stream, peer)).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(error) => {
-                                            tracing::debug!(%error, %peer, "dirtls ADTP connection closed");
-                                            break;
-                                        }
-                                    }
-                                }
-                            });
+                    let permit = limit.clone().acquire_owned().await?;
+                    let (stream, source) = streams.next().await?;
+                    let (server, handler, name) = (server.clone(), handler.clone(), name.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let stream = Box::new(stream);
+                        let result = server.serve_standard_stream(stream, source, name, handler);
+                        if let Err(error) = result.await {
+                            tracing::debug!(%error, "dirtls ADTP inbound stream ended");
                         }
-                        Some((stream, source)) = stream_rx.recv() => {
-                            let permit = limit.clone().acquire_owned().await?;
-                            let server = server.clone();
-                            let handler = handler.clone();
-                            let name = name.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let ServerMode::Standard(std) = &server.mode else {
-                                    return;
-                                };
-                                if let Err(error) = server
-                                    .accept_standard(std, Box::new(stream), source, name, handler)
-                                    .await
-                                {
-                                    tracing::debug!(%error, "dirtls ADTP inbound stream ended");
-                                }
-                            });
-                        }
-                        Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    }
+                    });
                 }
             }
         }

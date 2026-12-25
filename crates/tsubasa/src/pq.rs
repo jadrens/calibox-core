@@ -416,7 +416,10 @@ pub fn accept_hybrid_init_multi_or_path(
         return Err((CryptoError::ShortPacket.into(), None));
     }
     if reply_sealed_len < HYBRID_REPLY_MIN {
-        return Err((anyhow!("crypto: hybrid reply shorter than its fields"), None));
+        return Err((
+            anyhow!("crypto: hybrid reply shorter than its fields"),
+            None,
+        ));
     }
 
     let aad = concat_slices(&init.x25519, &init.kem_key);
@@ -1097,8 +1100,8 @@ mod tests {
         assert_eq!(pt_s, b"hybrid hello client");
 
         // Replaying the same hybrid init must be rejected.
-        let replay_err = accept_hybrid_init(&cache, &psk, &init_msg, CAPABILITIES, 112)
-            .unwrap_err();
+        let replay_err =
+            accept_hybrid_init(&cache, &psk, &init_msg, CAPABILITIES, 112).unwrap_err();
         assert!(matches!(
             replay_err.downcast_ref::<CryptoError>(),
             Some(CryptoError::Replay)
@@ -1111,7 +1114,9 @@ mod tests {
 
         // Clearing phase 0 on a non-upgraded session causes seal to return MissingPhaseKeys(0).
         let raw_init = client_hello(&psk, CAPABILITIES).unwrap();
-        let (raw_resp, plain_server) = cache.accept_init(&psk, &raw_init.bytes, CAPABILITIES).unwrap();
+        let (raw_resp, plain_server) = cache
+            .accept_init(&psk, &raw_init.bytes, CAPABILITIES)
+            .unwrap();
         let plain_client = raw_init.state.finish(&raw_resp).unwrap();
         let (_, phase0_pkt) = plain_client.seal(0, b"phase0").unwrap();
         plain_server.clear_phase0();

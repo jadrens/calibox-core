@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use calibox_transport::Client as Source;
 use quinn::Connection;
 use tokio::sync::mpsc;
 
@@ -74,9 +75,7 @@ impl Packet {
                 let sent = send_frame(frame.freeze());
                 match sent {
                     Ok(()) => {}
-                    Err(quinn::SendDatagramError::TooLarge)
-                        if attempt + 1 < MAX_PMTUD_RETRIES =>
-                    {
+                    Err(quinn::SendDatagramError::TooLarge) if attempt + 1 < MAX_PMTUD_RETRIES => {
                         if index > 0 {
                             Self::set_packet_id(&mut header, next_id());
                         }
@@ -104,11 +103,7 @@ impl Packet {
         Ok(())
     }
 
-    pub fn send_nowait(
-        self,
-        conn: &Connection,
-        next_id: impl FnMut() -> u16,
-    ) -> Result<()> {
+    pub fn send_nowait(self, conn: &Connection, next_id: impl FnMut() -> u16) -> Result<()> {
         self.send_with_nowait(
             || conn.max_datagram_size(),
             next_id,
@@ -116,11 +111,7 @@ impl Packet {
         )
     }
 
-    pub async fn send(
-        self,
-        conn: &Connection,
-        mut next_id: impl FnMut() -> u16,
-    ) -> Result<()> {
+    pub async fn send(self, conn: &Connection, mut next_id: impl FnMut() -> u16) -> Result<()> {
         let mut header = self.prepare_header(next_id())?;
         let header_len = header.len();
 
@@ -145,9 +136,7 @@ impl Packet {
                 let sent = conn.send_datagram_wait(frame.freeze()).await;
                 match sent {
                     Ok(()) => {}
-                    Err(quinn::SendDatagramError::TooLarge)
-                        if attempt + 1 < MAX_PMTUD_RETRIES =>
-                    {
+                    Err(quinn::SendDatagramError::TooLarge) if attempt + 1 < MAX_PMTUD_RETRIES => {
                         if index > 0 {
                             Self::set_packet_id(&mut header, next_id());
                         }
@@ -268,8 +257,6 @@ impl Receiver {
 }
 
 type Reply = (String, Vec<u8>);
-/// Local flows that may share one HY2 session: inbound name, account and client endpoint.
-pub type Source = (String, Option<usize>, SocketAddr);
 
 enum Route {
     Single(mpsc::Sender<Reply>),
@@ -577,11 +564,8 @@ mod tests {
         let mut table = Table::default();
         let next = AtomicU32::new(1);
         let source = |port| {
-            (
-                "in".to_owned(),
-                None,
-                SocketAddr::from(([192, 0, 2, 1], port)),
-            )
+            let source = SocketAddr::from(([192, 0, 2, 1], port));
+            calibox_transport::Origin::new("in", source).client
         };
         let target = |port| Some(SocketAddr::from(([198, 51, 100, 1], port)));
         let tx = || mpsc::channel(1).0;
@@ -709,7 +693,10 @@ mod tests {
         // First attempt sent fragment 0 with pid=1 (count=2); retry allocated pid=2 (count=3).
         assert_eq!(next_pid, 2);
         assert_eq!(sent_frames.len(), 4);
-        assert_eq!(u16::from_be_bytes([sent_frames[0][4], sent_frames[0][5]]), 1);
+        assert_eq!(
+            u16::from_be_bytes([sent_frames[0][4], sent_frames[0][5]]),
+            1
+        );
         assert_eq!(sent_frames[0][7], 2);
         for (idx, frame) in sent_frames[1..].iter().enumerate() {
             assert_eq!(u16::from_be_bytes([frame[4], frame[5]]), 2);

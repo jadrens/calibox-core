@@ -176,7 +176,7 @@ impl Capabilities {
         }
     }
 
-    pub const fn can_adtp_ftcp_mimic(&self) -> bool {
+    pub const fn can_adtp_ftcp_driver(&self) -> bool {
         self.linux_kernel_ebpf && self.bpf && self.net_admin
     }
 
@@ -339,8 +339,14 @@ mod tests {
 
     #[test]
     fn parse_cap_eff_handles_zero_full_partial_and_malformed() {
-        assert_eq!(parse_cap_eff("Name:\tcalibox\nCapEff:\t0000000000000000\n"), Some(0));
-        assert_eq!(parse_cap_eff("CapEff:\t000001ffffffffff\n"), Some(0x0000_01ff_ffff_ffff));
+        assert_eq!(
+            parse_cap_eff("Name:\tcalibox\nCapEff:\t0000000000000000\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_cap_eff("CapEff:\t000001ffffffffff\n"),
+            Some(0x0000_01ff_ffff_ffff)
+        );
         let net_admin_and_bpf = (1u64 << CAP_NET_ADMIN) | (1u64 << CAP_BPF);
         let text = format!("State:\tS (sleeping)\nCapEff:\t{net_admin_and_bpf:016x}\n");
         assert_eq!(parse_cap_eff(&text), Some(net_admin_and_bpf));
@@ -360,7 +366,7 @@ mod tests {
     #[test]
     fn capability_helpers_distinguish_modes() {
         let mut caps = Capabilities::unprivileged(false);
-        assert!(!caps.can_adtp_ftcp_mimic());
+        assert!(!caps.can_adtp_ftcp_driver());
         assert!(!caps.can_adtp_ftcp_tun());
         assert!(!caps.can_open_tun());
         assert!(!caps.can_icmp_direct());
@@ -372,7 +378,7 @@ mod tests {
         assert!(caps.can_open_tun());
 
         let all = Capabilities::all();
-        assert!(all.can_adtp_ftcp_mimic());
+        assert!(all.can_adtp_ftcp_driver());
         assert!(all.can_adtp_ftcp_tun());
         assert!(all.can_adtp_ftcp_raw());
         assert!(all.can_open_tun());
@@ -409,7 +415,7 @@ mod tests {
         assert!(!root.linux_ftcp_tun);
         assert!(root.can_open_tun());
         assert!(root.can_icmp_direct());
-        assert!(!root.can_adtp_ftcp_mimic());
+        assert!(!root.can_adtp_ftcp_driver());
         assert!(!root.can_adtp_ftcp_tun());
         assert!(!root.can_adtp_ftcp_raw());
     }

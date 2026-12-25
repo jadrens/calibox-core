@@ -8,57 +8,163 @@ tag: outbounds
 
 # Shadowsocks outbound
 
-```yaml
-outbounds:
-  - name: upstream-ss                           # Unique name. Required
-    type: ss                                    # ss | ss2022. Required
-    server: ss.example.org                      # Domain or IP. Required
-    port: 8388                                  # 1-65535. Required
-    cipher: chacha20-ietf-poly1305              # See cipher below. Required
-    password: '<password>'                      # A Base64 key for ss2022
-    # user: alice                               # Instead of password, refers to the top-level users
-    # enable-udp: true                          # Default: true
-    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }. Default: false, true with ADTP
-    # udp-over-tcp-version: 2                   # 1 | 2, with udp-over-tcp. Default: 2
-    <!-- quote: yaml-dial -->
+```yaml typical tcp
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:      # The default, so transport can be left out
+      type: tcp
+```
 
-    # transport:                                # Default: type tcp
-    #   type: tcp                               # Plain TCP
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml full tcp
+<!-- quote: yaml-ss-outbound -->
 
-    # transport:                                # simple-obfs. Only one transport is possible
-    #   type: tcp-plug-obfs
-    #   config:
-    #     mode: http                            # http | tls. Default: http
-    #     host: cover.example.org               # Domain to show. Default: server
-    #     uri: /                                # Path for http. Default: /
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+```
 
-    # transport:                                # v2ray-plugin
-    #   type: ws-plug-v2ray
-    #   config:
-    #     host: ws.example.org                  # Host and SNI. Default: server
-    #     path: /ws                             # Same as on the server. Default: /
-    #     mode: websocket                       # The only value. Default: websocket
-    #     mux: false                            # The only value. Default: false
-    #     tls: false                            # Default: false
-    #     disable-cert-verify: false            # Accept any certificate. Default: false
-    #     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml typical tcp-plug-obfs
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http
+        host: cover.example.org
+        uri: /
+```
 
-    # transport:                                # External SIP003 plugin
-    #   type: tcp-plug-sip003
-    #   config:
-    #     plugin: /usr/local/bin/my-plugin      # Executable. Required
-    #     # opts: 'mode=example'                # Options for the plugin. Default: none
+```yaml full tcp-plug-obfs
+<!-- quote: yaml-ss-outbound -->
 
-    # transport:                                # ADTP, for lossy links. Not with dialer-proxy
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-client -->
+    transport:
+      type: tcp-plug-obfs
+      config:
+        mode: http                            # http | tls. Default: http
+        host: cover.example.org               # Domain to show. Default: server
+        uri: /                                # Path for http. Default: /
+        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical ws-plug-v2ray
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org
+        path: /ws
+        tls: true
+```
+
+```yaml full ws-plug-v2ray
+<!-- quote: yaml-ss-outbound -->
+
+    transport:
+      type: ws-plug-v2ray
+      config:
+        host: ws.example.org                  # Host and SNI. Default: server
+        path: /ws                             # Same as on the server. Default: /
+        mode: websocket                       # The only value. Default: websocket
+        mux: false                            # The only value. Default: false
+        tls: false                            # Default: false
+        disable-cert-verify: false            # Accept any certificate. Default: false
+        # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
+        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical tcp-plug-sip003
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin
+```
+
+```yaml full tcp-plug-sip003
+<!-- quote: yaml-ss-outbound -->
+
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: /usr/local/bin/my-plugin      # Executable. Required
+        # opts: 'mode=example'                # Options for the plugin. Default: none
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
 ```
 
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
@@ -132,7 +238,7 @@ Whether to enable UDP. Default value is `true`.
 
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
-Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2 and do not accept `false` unless `enable-udp` is `false`.
+Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. Over `adtp-*`, `false` (default) uses native ADTP datagrams with automatic fragmentation; explicit `true`/`1`/`2` uses UoT over ADTP streams.
 
 **`udp-over-tcp-version`**: `integer`
 
@@ -159,7 +265,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | Built-in simple-obfs. Looks like HTTP or TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | Built-in v2ray-plugin. Uses WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | An external SIP003 plugin |
-| [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+<!-- quote: adtp/table -->
 
 This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
 
@@ -173,9 +279,10 @@ Whether to enable TCP Fast Open. Only supported on Linux and Android. Default va
 transport:
   type: tcp-plug-obfs
   config:
-    mode: http
-    host: cover.example.org
-    uri: /
+    mode: http                            # http | tls. Default: http
+    host: cover.example.org               # Domain to show. Default: server
+    uri: /                                # Path for http. Default: /
+    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`mode`**: `string`
@@ -192,13 +299,27 @@ The request path in `http` mode. Default value is `/`.
 
 ### `type: ws-plug-v2ray`
 
-```yaml
+```yaml typical
 transport:
   type: ws-plug-v2ray
   config:
     host: ws.example.org
     path: /ws
     tls: true
+```
+
+```yaml full
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org                  # Host and SNI. Default: server
+    path: /ws                             # Same as on the server. Default: /
+    mode: websocket                       # The only value. Default: websocket
+    mux: false                            # The only value. Default: false
+    tls: false                            # Default: false
+    disable-cert-verify: false            # Accept any certificate. Default: false
+    # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
+    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`host`**: `string`
@@ -235,8 +356,8 @@ Can only be `false`. Can be omitted.
 transport:
   type: tcp-plug-sip003
   config:
-    plugin: /usr/local/bin/my-plugin
-    opts: 'mode=example'
+    plugin: /usr/local/bin/my-plugin      # Executable. Required
+    # opts: 'mode=example'                # Options for the plugin. Default: none
 ```
 
 **`plugin`**: `string`
@@ -249,23 +370,4 @@ The plugin options, passed through `SS_PLUGIN_OPTIONS`. Optional.
 
 > Note: This transport does not support `interface-name`, `bind-address`, `routing-mark` or `dialer-proxy`.
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`: plain UDP. No privileges are required.
-- `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
-- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
-- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
-
-All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They support neither `dialer-proxy` nor `allowed-dialer-group`.
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-client -->
+<!-- quote: adtp/sections-client -->

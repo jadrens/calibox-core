@@ -557,9 +557,8 @@ impl<'de> Deserialize<'de> for AdtpFtcpPolicy {
         let value = serde_json::Value::deserialize(deserializer)?;
         match value {
             serde_json::Value::String(s) => {
-                let action: AdtpFtcpAction =
-                    serde_json::from_value(serde_json::Value::String(s))
-                        .map_err(D::Error::custom)?;
+                let action: AdtpFtcpAction = serde_json::from_value(serde_json::Value::String(s))
+                    .map_err(D::Error::custom)?;
                 Ok(Self { action, port: None })
             }
             serde_json::Value::Object(_) => {
@@ -635,7 +634,7 @@ pub struct OnUnprivilegedConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adtp_ftcp: Option<AdtpFtcpPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adtp_ftcp_mimic: Option<AdtpFtcpPolicy>,
+    pub adtp_ftcp_driver: Option<AdtpFtcpPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -658,7 +657,7 @@ impl OnUnprivilegedConfig {
             default: UnprivilegedDefault::Degrade,
             privileged_port: None,
             adtp_ftcp: None,
-            adtp_ftcp_mimic: None,
+            adtp_ftcp_driver: None,
             adtp_ftcp_tun: None,
             adtp_ftcp_raw: None,
             tun: None,
@@ -686,8 +685,8 @@ impl OnUnprivilegedConfig {
                     PrivilegedPortPolicy::Error
                 }
             }),
-            adtp_ftcp_mimic: self
-                .adtp_ftcp_mimic
+            adtp_ftcp_driver: self
+                .adtp_ftcp_driver
                 .clone()
                 .unwrap_or_else(|| shared_ftcp.clone()),
             adtp_ftcp_tun: self
@@ -732,7 +731,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
             default: UnprivilegedDefault,
             privileged_port: Option<PrivilegedPortPolicy>,
             adtp_ftcp: Option<AdtpFtcpPolicy>,
-            adtp_ftcp_mimic: Option<AdtpFtcpPolicy>,
+            adtp_ftcp_driver: Option<AdtpFtcpPolicy>,
             adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
             adtp_ftcp_raw: Option<AdtpFtcpPolicy>,
             tun: Option<TunPrivilegePolicy>,
@@ -757,7 +756,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
                     default: obj.default,
                     privileged_port: obj.privileged_port,
                     adtp_ftcp: obj.adtp_ftcp,
-                    adtp_ftcp_mimic: obj.adtp_ftcp_mimic,
+                    adtp_ftcp_driver: obj.adtp_ftcp_driver,
                     adtp_ftcp_tun: obj.adtp_ftcp_tun,
                     adtp_ftcp_raw: obj.adtp_ftcp_raw,
                     tun: obj.tun,
@@ -780,7 +779,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
 pub struct ResolvedOnUnprivileged {
     pub default: UnprivilegedDefault,
     pub privileged_port: PrivilegedPortPolicy,
-    pub adtp_ftcp_mimic: AdtpFtcpPolicy,
+    pub adtp_ftcp_driver: AdtpFtcpPolicy,
     pub adtp_ftcp_tun: AdtpFtcpPolicy,
     pub adtp_ftcp_raw: AdtpFtcpPolicy,
     pub tun: TunPrivilegePolicy,
@@ -824,13 +823,16 @@ mod tests {
         let resolved = err_cfg.resolve();
         assert_eq!(resolved.default, UnprivilegedDefault::Error);
         assert_eq!(resolved.privileged_port, PrivilegedPortPolicy::Error);
-        assert_eq!(resolved.adtp_ftcp_mimic, AdtpFtcpPolicy::error());
+        assert_eq!(resolved.adtp_ftcp_driver, AdtpFtcpPolicy::error());
         assert_eq!(resolved.tun, TunPrivilegePolicy::Error);
 
         let deg_cfg: OnUnprivilegedConfig = serde_json::from_value(json!("degrade")).unwrap();
         let resolved_deg = deg_cfg.resolve();
         assert_eq!(resolved_deg.default, UnprivilegedDefault::Degrade);
-        assert_eq!(resolved_deg.adtp_ftcp_mimic, AdtpFtcpPolicy::fallback_udp());
+        assert_eq!(
+            resolved_deg.adtp_ftcp_driver,
+            AdtpFtcpPolicy::fallback_udp()
+        );
         assert_eq!(resolved_deg.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(resolved_deg.adtp_ftcp_raw, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(resolved_deg.tun, TunPrivilegePolicy::Disable);
@@ -843,7 +845,7 @@ mod tests {
             "default": "error",
             "privileged-port": "x + 10000",
             "adtp-ftcp": "fallback-udp",
-            "adtp-ftcp-mimic": {
+            "adtp-ftcp-driver": {
                 "action": "fallback-tcp",
                 "port": "x + 1000"
             },
@@ -854,10 +856,15 @@ mod tests {
         .unwrap();
         let rc = custom.resolve();
         assert_eq!(rc.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
-        assert_eq!(rc.adtp_ftcp_mimic.action, AdtpFtcpAction::FallbackTcp);
+        assert_eq!(rc.adtp_ftcp_driver.action, AdtpFtcpAction::FallbackTcp);
         assert_eq!(rc.adtp_ftcp_raw.action, AdtpFtcpAction::Disable);
         assert_eq!(
-            rc.adtp_ftcp_mimic.port.as_ref().unwrap().eval_port(443).unwrap(),
+            rc.adtp_ftcp_driver
+                .port
+                .as_ref()
+                .unwrap()
+                .eval_port(443)
+                .unwrap(),
             1443
         );
         assert_eq!(rc.tun, TunPrivilegePolicy::StripRoute);
@@ -866,7 +873,7 @@ mod tests {
 
         assert!(
             serde_json::from_value::<OnUnprivilegedConfig>(json!({
-                "adtp-ftcp-mimic": { "action": "error", "port": "x + 1000" }
+                "adtp-ftcp-driver": { "action": "error", "port": "x + 1000" }
             }))
             .is_err()
         );

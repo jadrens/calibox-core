@@ -47,6 +47,12 @@ function isSuffix(path: string, suffix: string): boolean {
   return path === suffix || path.endsWith(`.${suffix}`);
 }
 
+function commonPrefix(a: string, b: string): number {
+  let length = 0;
+  while (length < a.length && a[length] === b[length]) length++;
+  return length;
+}
+
 const fieldNames = (h: Heading) => h.text.split(/\s*\/\s*/);
 const sectionsOf = (h: Heading) => h.children.filter((c) => !c.isField);
 const findField = (h: Heading, name: string) =>
@@ -94,12 +100,7 @@ export function linkYamlKeys(
     const type = keys.find((k) => k.parent === parent && k.item === item && k.key === "type");
     const scope = parent && contents(parent);
     if (!type || !scope) return null;
-    // `type: adtp-*` covers several values.
-    const matches = (h: Heading) =>
-      h.text.endsWith("*")
-        ? `type: ${type.value}`.startsWith(h.text.slice(0, -1))
-        : h.text === `type: ${type.value}`;
-    return sectionsOf(scope).find(matches) ?? null;
+    return sectionsOf(scope).find((h) => h.text === `type: ${type.value}`) ?? null;
   };
 
   /** The section that lists the fields inside a key. */
@@ -130,12 +131,20 @@ export function linkYamlKeys(
       if (section && section !== root) return section.id;
     }
     if (scope) {
-      const field = fieldIn(scope, node.key);
+      const typed = node.parent && typeSection(node.parent, node.item);
+      const field = (typed && findField(typed, node.key)) ?? fieldIn(scope, node.key);
       if (field) return field.id;
       // "Takes the same fields as ..." sections do not repeat them.
       if (scope.text.startsWith("type:") && node.key !== "type") {
-        const siblings = sections.find((h) => h.children.includes(scope))?.children ?? [];
-        const shared = siblings.map((h) => findField(h, node.key)).find(Boolean);
+        const parent = sections.find((h) => h.children.includes(scope));
+        const siblings = parent ? sectionsOf(parent) : [];
+        // `adtp-udp-obfs` takes `mode` from `adtp-udp`, not from `xhttp`.
+        const family = siblings
+          .filter((h) => commonPrefix(h.text, scope.text) > "type: ".length)
+          .toSorted((x, y) => commonPrefix(y.text, scope.text) - commonPrefix(x.text, scope.text));
+        const shared = [...family, ...(parent ? [parent] : []), ...siblings]
+          .map((h) => findField(h, node.key))
+          .find(Boolean);
         if (shared) return shared.id;
       }
     }

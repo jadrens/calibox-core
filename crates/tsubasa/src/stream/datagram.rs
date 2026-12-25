@@ -42,10 +42,7 @@ pub(crate) fn send_datagram(
             return Err(err.to_io());
         }
         if s.reset_sent || s.reset_recv || s.write_closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "stream: closed",
-            ));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream: closed"));
         }
     }
     conn.enqueue_datagram(inner.id, data.to_vec())

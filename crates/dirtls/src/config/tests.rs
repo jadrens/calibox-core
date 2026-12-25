@@ -5,9 +5,10 @@ use super::{
     parsers::client_version,
     tcp_cc::tcp_congestion,
 };
-use crate::{Outbound, OutboundMode, Server, ServerMode, xudp::XudpReuseMode};
+use crate::{Outbound, Server, ServerMode, xudp::XudpReuseMode};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use calibox_link::OrAdtp;
 use calibox_transport::net::{BbrOverrides, TcpCongestion};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -337,7 +338,7 @@ fn base_proxy(pub_b64: &str) -> Proxy {
 
 #[test]
 fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
-    use calibox_transport::net::{BbrProfile, CcImpl};
+    use calibox_transport::net::{BbrProfile, CcImpl, Congestion};
     let (private, public, _, _) = test_keys();
     let default_bbr = Some(TcpCongestion::Bbr {
         profile: BbrProfile::Standard,
@@ -345,19 +346,17 @@ fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
         warm_start: true,
         prefer: CcImpl::Ebpf,
     });
+    let algorithm = |congestion: Option<Congestion>| congestion.map(|c| c.algorithm);
     let ServerMode::Reality(server) = Server::new(base_inbound(&private)).unwrap().mode else {
         panic!()
     };
-    assert_eq!(server.tcp_cc, default_bbr);
-    let OutboundMode::Reality(out) = Outbound::new(base_proxy(&public)).unwrap().mode else {
-        panic!()
-    };
-    assert_eq!(out.tcp_cc, default_bbr);
-    assert_ne!(out.cc_scope, server.cc_scope);
+    assert_eq!(algorithm(server.congestion), default_bbr);
+    let out = Outbound::new(base_proxy(&public)).unwrap();
+    assert_eq!(algorithm(out.options.congestion), default_bbr);
 
     let parse = |json: &str| -> Result<Option<TcpCongestion>> {
         let cfg: OutboundRealityConfig = serde_json::from_str(json)?;
-        tcp_congestion(cfg.tcp_congestion, true)
+        Ok(algorithm(tcp_congestion(cfg.tcp_congestion, true)?))
     };
     assert_eq!(
         parse(r#"{"tcp-congestion":{"algorithm":"system"}}"#).unwrap(),
@@ -405,14 +404,15 @@ fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
         assert!(parse(bad).is_err(), "{bad}");
     }
     // Plain reality-vision keeps the system default unless configured.
-    assert_eq!(tcp_congestion(None, false).unwrap(), None);
+    assert!(tcp_congestion(None, false).unwrap().is_none());
 }
 
 #[test]
 fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
     let parse = |json: &str| -> Result<BbrOverrides> {
         let cfg = serde_json::from_str(json)?;
-        let Some(TcpCongestion::Bbr { overrides, .. }) = tcp_congestion(Some(cfg), true)? else {
+        let congestion = tcp_congestion(Some(cfg), true)?.map(|c| c.algorithm);
+        let Some(TcpCongestion::Bbr { overrides, .. }) = congestion else {
             anyhow::bail!("expected BBR")
         };
         Ok(overrides)
@@ -633,8 +633,7 @@ fn client_version_config_validation() {
     }
 
     // Omitted `enabled` defaults to true.
-    let limit_default: VerLimit =
-        serde_json::from_str(r#"{"min":"1.8","max":"26.3.27"}"#).unwrap();
+    let limit_default: VerLimit = serde_json::from_str(r#"{"min":"1.8","max":"26.3.27"}"#).unwrap();
     assert!(limit_default.enabled);
     let mut ok = base_inbound(&priv_b64);
     ok.reality_cfg().ver_limit = Some(limit_default);
@@ -644,17 +643,15 @@ fn client_version_config_validation() {
 
     // `enable: false` still checks syntax/order, but clears enforced bounds.
     let mut disabled = base_inbound(&priv_b64);
-    disabled.reality_cfg().ver_limit = Some(
-        serde_json::from_str(r#"{"enable":false,"min":"1.8.0","max":"26.3.27"}"#).unwrap(),
-    );
+    disabled.reality_cfg().ver_limit =
+        Some(serde_json::from_str(r#"{"enable":false,"min":"1.8.0","max":"26.3.27"}"#).unwrap());
     let server = Server::new(disabled).unwrap();
     assert_eq!(server.reality().min_client_version, None);
     assert_eq!(server.reality().max_client_version, None);
 
     let mut disabled_inverted = base_inbound(&priv_b64);
-    disabled_inverted.reality_cfg().ver_limit = Some(
-        serde_json::from_str(r#"{"enable":false,"min":"2.0.0","max":"1.9.9"}"#).unwrap(),
-    );
+    disabled_inverted.reality_cfg().ver_limit =
+        Some(serde_json::from_str(r#"{"enable":false,"min":"2.0.0","max":"1.9.9"}"#).unwrap());
     assert!(Server::new(disabled_inverted).is_err());
 
     assert!(serde_json::from_str::<VerLimit>(r#"{"enabled":false}"#).is_err());
@@ -1058,16 +1055,36 @@ fn enable_tfo_belongs_to_the_transport() {
             "users": [{ "uuid": uuid }], "transport": transport
         }))
     };
-    for kind in ["dirtls-reality-vision", "reality-vision", "tls", "ws", "wss", "xhttp", "tcp"] {
+    for kind in [
+        "dirtls-reality-vision",
+        "reality-vision",
+        "tls",
+        "ws",
+        "wss",
+        "xhttp",
+        "tcp",
+    ] {
         let transport = serde_json::json!({ "type": kind, "config": { "enable-tfo": true } });
         assert!(proxy(transport.clone()).unwrap().transport.tfo, "{kind}");
         assert!(inbound(transport).unwrap().transport.tfo, "{kind}");
-        assert!(!proxy(serde_json::json!({ "type": kind })).unwrap().transport.tfo);
+        assert!(
+            !proxy(serde_json::json!({ "type": kind }))
+                .unwrap()
+                .transport
+                .tfo
+        );
     }
+    // The Fake-TCP carriers have their own, which does not depend on the kernel.
+    let raw = serde_json::json!({ "type": "adtp-ftcp-raw", "config": { "enable-tfo": true } });
+    let raw = proxy(raw).unwrap().transport;
+    assert!(!raw.tfo);
+    assert!(matches!(
+        raw.kind,
+        OutboundTransport::Link(OrAdtp::Adtp(config)) if config.enable_tfo
+    ));
     let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
     assert!(!proxy(ws).unwrap().transport.tfo);
     for bad in [
-        serde_json::json!({ "type": "adtp-udp", "config": { "enable-tfo": true } }),
         serde_json::json!({ "type": "tcp", "config": { "enable-tfo": "yes" } }),
         serde_json::json!({ "type": "tcp", "enable-tfo": true }),
         serde_json::json!({ "type": "wss", "config": { "tls": { "enable-tfo": true } } }),

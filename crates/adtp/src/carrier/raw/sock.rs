@@ -10,7 +10,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
-use super::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_ipv4, parse_tcp};
+use super::super::ftcp::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_ipv4, parse_tcp};
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Messages per `sendmmsg` / `recvmmsg`.
@@ -60,7 +60,10 @@ fn with_bind(sock: &Socket, bind: &BindOptions) -> io::Result<()> {
 
 /// Hold the TCP port with a bound socket that never listens: `connect`, `bind` and `listen` in
 /// other programs then skip or refuse it, and the kernel still has nothing to accept with.
-pub(super) fn reserve_port(addr: SocketAddr, bind: &BindOptions) -> io::Result<(OwnedFd, SocketAddr)> {
+pub(super) fn reserve_port(
+    addr: SocketAddr,
+    bind: &BindOptions,
+) -> io::Result<(OwnedFd, SocketAddr)> {
     let sock = Socket::new(domain(addr.is_ipv6()), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);
@@ -69,7 +72,10 @@ pub(super) fn reserve_port(addr: SocketAddr, bind: &BindOptions) -> io::Result<(
         bind_interface(&sock, iface)?;
     }
     sock.bind(&addr.into()).map_err(|e| {
-        io::Error::new(e.kind(), format!("adtp-ftcp-raw: reserving TCP port {addr} failed: {e}"))
+        io::Error::new(
+            e.kind(),
+            format!("adtp-ftcp-raw: reserving TCP port {addr} failed: {e}"),
+        )
     })?;
     let local = sock
         .local_addr()?
@@ -175,7 +181,12 @@ fn attach_filter(sock: &Socket, prog: &[libc::sock_filter]) -> io::Result<()> {
         len: prog.len() as u16,
         filter: prog.as_ptr().cast_mut(),
     };
-    setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &fprog)
+    setsockopt(
+        sock.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_ATTACH_FILTER,
+        &fprog,
+    )
 }
 
 fn sockaddr_ip(addr: SocketAddr) -> SockAddr {
@@ -201,7 +212,12 @@ impl RawPair {
         bind: &BindOptions,
     ) -> io::Result<Self> {
         let raw = |proto: i32| {
-            Socket::new(domain(v6), Type::RAW.nonblocking(), Some(Protocol::from(proto))).map_err(|e| {
+            Socket::new(
+                domain(v6),
+                Type::RAW.nonblocking(),
+                Some(Protocol::from(proto)),
+            )
+            .map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!("adtp-ftcp-raw: raw socket (needs CAP_NET_RAW): {e}"),
@@ -213,15 +229,26 @@ impl RawPair {
         // Whatever arrived before the filter was in place.
         let mut scratch = [0u8; 1];
         // SAFETY: `scratch` is a live buffer of the given length.
-        while unsafe { libc::recv(rx.as_raw_fd(), scratch.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) }
-            >= 0
+        while unsafe {
+            libc::recv(
+                rx.as_raw_fd(),
+                scratch.as_mut_ptr().cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        } >= 0
         {}
         with_bind(&rx, bind)?;
         if let Some(ip) = local_ip {
             rx.bind(&SocketAddr::new(ip, 0).into())?;
         }
         if v6 {
-            setsockopt(rx.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, &1i32)?;
+            setsockopt(
+                rx.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_RECVPKTINFO,
+                &1i32,
+            )?;
         }
         // IPPROTO_RAW receives nothing and implies header-included sending.
         let tx = raw(libc::IPPROTO_RAW)?;
@@ -244,7 +271,13 @@ impl RawPair {
         })
     }
 
-    pub(super) async fn send(&self, src: IpAddr, dst: SocketAddr, head: &Encoded, inner: &[u8]) -> io::Result<()> {
+    pub(super) async fn send(
+        &self,
+        src: IpAddr,
+        dst: SocketAddr,
+        head: &Encoded,
+        inner: &[u8],
+    ) -> io::Result<()> {
         self.tx
             .async_io(Interest::WRITABLE, |sock| {
                 send_batch(sock.as_raw_fd(), src, dst, &[(head.as_slice(), inner)])
@@ -255,7 +288,12 @@ impl RawPair {
 
     /// Send up to [`BATCH`] segments without waiting. Returns how many the kernel took; an
     /// error means none.
-    pub(super) fn try_send(&self, src: IpAddr, dst: SocketAddr, segs: &[(&[u8], &[u8])]) -> io::Result<usize> {
+    pub(super) fn try_send(
+        &self,
+        src: IpAddr,
+        dst: SocketAddr,
+        segs: &[(&[u8], &[u8])],
+    ) -> io::Result<usize> {
         send_batch(self.tx.get_ref().as_raw_fd(), src, dst, segs)
     }
 
@@ -265,8 +303,9 @@ impl RawPair {
 
     /// Fill `batch` with what has arrived; `WouldBlock` if nothing has.
     pub(super) fn try_recv(&self, batch: &mut RxBatch) -> io::Result<()> {
-        self.rx
-            .try_io(Interest::READABLE, |sock| batch.recv(sock.as_raw_fd(), self.v6))
+        self.rx.try_io(Interest::READABLE, |sock| {
+            batch.recv(sock.as_raw_fd(), self.v6)
+        })
     }
 }
 
@@ -314,7 +353,12 @@ fn source_control(src: IpAddr, dst: SocketAddr) -> (Control, usize) {
     }
 }
 
-fn send_batch(fd: RawFd, src: IpAddr, dst: SocketAddr, segs: &[(&[u8], &[u8])]) -> io::Result<usize> {
+fn send_batch(
+    fd: RawFd,
+    src: IpAddr,
+    dst: SocketAddr,
+    segs: &[(&[u8], &[u8])],
+) -> io::Result<usize> {
     let segs = &segs[..segs.len().min(BATCH)];
     let name = sockaddr_ip(dst);
     let (mut control, control_len) = source_control(src, dst);
@@ -339,7 +383,12 @@ fn send_batch(fd: RawFd, src: IpAddr, dst: SocketAddr, segs: &[(&[u8], &[u8])]) 
         if segs.len() == 1 {
             libc::sendmsg(fd, &msgs[0].msg_hdr, libc::MSG_DONTWAIT).min(1)
         } else {
-            libc::sendmmsg(fd, msgs.as_mut_ptr(), segs.len() as _, libc::MSG_DONTWAIT as _) as isize
+            libc::sendmmsg(
+                fd,
+                msgs.as_mut_ptr(),
+                segs.len() as _,
+                libc::MSG_DONTWAIT as _,
+            ) as isize
         }
     };
     cvt(rc)
@@ -473,9 +522,13 @@ impl RxBatch {
         // SAFETY: the kernel wrote a sockaddr_in6, which is smaller than the storage. The
         // control buffer is aligned, was zeroed initially and holds at most one IPV6_PKTINFO.
         let (name, head, info) = unsafe {
-            let name = std::ptr::from_ref(&self.names[slot]).cast::<libc::sockaddr_in6>().read();
+            let name = std::ptr::from_ref(&self.names[slot])
+                .cast::<libc::sockaddr_in6>()
+                .read();
             let head = self.control[slot].0.as_ptr().cast::<libc::cmsghdr>();
-            let info = libc::CMSG_DATA(head).cast::<libc::in6_pktinfo>().read_unaligned();
+            let info = libc::CMSG_DATA(head)
+                .cast::<libc::in6_pktinfo>()
+                .read_unaligned();
             (name, head.read(), info)
         };
         if (head.cmsg_level, head.cmsg_type) != (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) {
@@ -524,7 +577,9 @@ mod tests {
             } else {
                 (data, k as usize)
             };
-            buf[at..at + n].iter().fold(0, |v, b| v << 8 | u32::from(*b))
+            buf[at..at + n]
+                .iter()
+                .fold(0, |v, b| v << 8 | u32::from(*b))
         };
         let (mut pc, mut a, mut x) = (0usize, 0u32, 0u32);
         loop {
@@ -550,16 +605,17 @@ mod tests {
         ] {
             let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
             let v6 = src.is_ipv6();
-            let head = super::super::segment::encode(
-                &super::super::segment::Header {
+            let head = super::super::super::ftcp::segment::encode(
+                &super::super::super::ftcp::segment::Header {
                     src,
                     dst,
                     seq: 1,
                     ack: 1,
-                    flags: super::super::segment::ACK,
+                    flags: super::super::super::ftcp::segment::ACK,
                     ip_id: 0,
                     flow_label: 0,
                     mss: 0,
+                    tfo: Default::default(),
                 },
                 b"",
             );

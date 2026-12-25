@@ -19,11 +19,7 @@ use rustls::{
     sign::CertifiedKey,
     version::TLS13,
 };
-use x509_parser::{
-    certificate::X509Certificate,
-    extensions::GeneralName,
-    prelude::FromDer,
-};
+use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer};
 
 use crate::{Inbound, Proxy, obfs::Obfs};
 
@@ -34,8 +30,8 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 fn inline_certificates(lines: &[String]) -> Result<Vec<CertificateDer<'static>>> {
-    let certs =
-        CertificateDer::pem_slice_iter(lines.join("\n").as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    let certs = CertificateDer::pem_slice_iter(lines.join("\n").as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
     ensure!(!certs.is_empty(), "empty HY2 inline certificate");
     Ok(certs)
 }
@@ -264,11 +260,9 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
         for cert in ca_certs {
             roots.add(cert)?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            provider,
-        )
-        .build()?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()?;
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -291,8 +285,14 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
 
 pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     let options = &config.tls;
-    ServerName::try_from(options.server_name.as_ref().unwrap_or(&config.server).as_str())
-        .context("invalid HY2 TLS server name")?;
+    ServerName::try_from(
+        options
+            .server_name
+            .as_ref()
+            .unwrap_or(&config.server)
+            .as_str(),
+    )
+    .context("invalid HY2 TLS server name")?;
     let has_client_cert = options.client_cert_file.is_some() || options.client_cert.is_some();
     let has_client_key = options.client_key_file.is_some() || options.client_key.is_some();
     let client_auth = if !has_client_cert && !has_client_key {
@@ -382,8 +382,10 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     if chrome {
         client.initial_dst_cid_provider(Arc::new(|| {
             use quinn::ConnectionIdGenerator;
-            quinn_proto::RandomConnectionIdGenerator::new(crate::chrome::INITIAL_CONNECTION_ID_LEN)
-                .generate_cid()
+            quinn_proto::RandomConnectionIdGenerator::new(
+                calibox_chrome_quic::INITIAL_CONNECTION_ID_LEN,
+            )
+            .generate_cid()
         }));
     }
     client.transport_config(config.quic.transport(

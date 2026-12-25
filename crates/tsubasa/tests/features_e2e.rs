@@ -10,14 +10,17 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_transport::udp::Association;
-use calibox_transport::{Flow, Handler, Stream};
-use calibox_tsubasa::{Inbound, LookMode, ObfsPrefix, Outbound, Proxy, prepare_with_interface, sizing};
+use calibox_transport::{Flow, Handler, Origin, Stream};
+use calibox_tsubasa::{
+    Inbound, LookMode, ObfsPrefix, Outbound, Proxy, prepare_with_interface, sizing,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn pick_udp_port() -> SocketAddr {
-    static NEXT: std::sync::LazyLock<AtomicU64> =
-        std::sync::LazyLock::new(|| AtomicU64::new((std::process::id() as u64).wrapping_mul(173) + 500));
+    static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        AtomicU64::new((std::process::id() as u64).wrapping_mul(173) + 500)
+    });
     loop {
         let port = 10_000 + (NEXT.fetch_add(1, Ordering::Relaxed) % 22_000) as u16;
         if let Ok(sock) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
@@ -27,8 +30,9 @@ fn pick_udp_port() -> SocketAddr {
 }
 
 fn pick_udp_port_range(len: usize) -> (SocketAddr, String) {
-    static NEXT: std::sync::LazyLock<AtomicU64> =
-        std::sync::LazyLock::new(|| AtomicU64::new((std::process::id() as u64).wrapping_mul(211) + 1200));
+    static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        AtomicU64::new((std::process::id() as u64).wrapping_mul(211) + 1200)
+    });
     'outer: loop {
         let start = 10_000 + (NEXT.fetch_add(len as u64, Ordering::Relaxed) % 20_000) as u16;
         let mut socks = Vec::with_capacity(len);
@@ -89,7 +93,7 @@ struct EchoHandler {
 #[async_trait]
 impl Handler for EchoHandler {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let s = tokio::net::TcpStream::connect(format!("{}:{}", flow.host, flow.port)).await?;
+        let s = tokio::net::TcpStream::connect(flow.target.to_string()).await?;
         Ok(Box::new(s))
     }
 
@@ -104,20 +108,21 @@ impl Handler for EchoHandler {
 }
 
 fn make_flow(addr: SocketAddr) -> Flow {
-    Flow {
-        user: None,
-        inbound: "feat-test".into(),
-        source: "127.0.0.1:22222".parse().unwrap(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        ingress: Default::default(),
-    }
+    Flow::new(
+        addr,
+        Origin::new("feat-test", "127.0.0.1:22222".parse().unwrap()),
+    )
 }
 
 async fn echo_check(outbound: &Outbound, tcp_addr: SocketAddr, size: usize) {
-    let payload: Vec<u8> = (0..size).map(|i| ((i * 97 + i / 13) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..size)
+        .map(|i| ((i * 97 + i / 13) & 0xFF) as u8)
+        .collect();
     let got = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut s = outbound.connect(make_flow(tcp_addr)).await.expect("connect");
+        let mut s = outbound
+            .connect(make_flow(tcp_addr))
+            .await
+            .expect("connect");
         s.write_all(&payload).await.expect("write_all");
         s.shutdown().await.expect("shutdown");
         let mut buf = Vec::new();
@@ -163,7 +168,10 @@ async fn pq_two_step_loopback_e2e() {
         };
         let outbound = Outbound::new(proxy).unwrap();
         echo_check(&outbound, tcp_addr, 128 * 1024).await;
-        assert!(outbound.is_pq_upgraded(), "expected PQ upgrade (obfs={obfs})");
+        assert!(
+            outbound.is_pq_upgraded(),
+            "expected PQ upgrade (obfs={obfs})"
+        );
         srv_task.abort();
     }
     tcp_task.abort();
@@ -220,7 +228,10 @@ async fn look_quic_loopback_and_probe_fallback_e2e() {
     };
     let outbound = Outbound::new(proxy).unwrap();
     echo_check(&outbound, tcp_addr, 192 * 1024).await;
-    assert!(outbound.is_pq_upgraded(), "look: quic must start PQ upgraded");
+    assert!(
+        outbound.is_pq_upgraded(),
+        "look: quic must start PQ upgraded"
+    );
 
     let mut assoc = outbound
         .associate(make_flow(udp_addr))

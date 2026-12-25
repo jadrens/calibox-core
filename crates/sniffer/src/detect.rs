@@ -39,32 +39,82 @@ struct Method {
 }
 
 const METHODS: [Method; Protocol::COUNT] = [
-    Method { protocol: Protocol::Tls, tcp: Some(tls), udp: None },
-    Method { protocol: Protocol::Ssh, tcp: Some(|data| prefix(data, b"SSH-")), udp: None },
-    Method { protocol: Protocol::Http, tcp: Some(http), udp: None },
+    Method {
+        protocol: Protocol::Tls,
+        tcp: Some(tls),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Ssh,
+        tcp: Some(|data| prefix(data, b"SSH-")),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Http,
+        tcp: Some(http),
+        udp: None,
+    },
     Method {
         protocol: Protocol::BitTorrent,
         tcp: Some(|data| prefix(data, b"\x13BitTorrent protocol")),
         udp: Some(bittorrent),
     },
-    Method { protocol: Protocol::Rdp, tcp: Some(rdp), udp: None },
-    Method { protocol: Protocol::Smb, tcp: Some(smb), udp: None },
-    Method { protocol: Protocol::Mqtt, tcp: Some(mqtt), udp: None },
-    Method { protocol: Protocol::Postgres, tcp: Some(postgres), udp: None },
-    Method { protocol: Protocol::Quic, tcp: None, udp: Some(quic) },
+    Method {
+        protocol: Protocol::Rdp,
+        tcp: Some(rdp),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Smb,
+        tcp: Some(smb),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Mqtt,
+        tcp: Some(mqtt),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Postgres,
+        tcp: Some(postgres),
+        udp: None,
+    },
+    Method {
+        protocol: Protocol::Quic,
+        tcp: None,
+        udp: Some(quic),
+    },
     Method {
         protocol: Protocol::Stun,
         tcp: Some(|data| stun(data, false)),
         udp: Some(|packet| stun(packet, true) == Match::Yes),
     },
-    Method { protocol: Protocol::Dtls, tcp: None, udp: Some(dtls) },
-    Method { protocol: Protocol::WireGuard, tcp: None, udp: Some(wireguard) },
-    Method { protocol: Protocol::Dns, tcp: Some(dns_over_tcp), udp: Some(dns) },
-    Method { protocol: Protocol::Ntp, tcp: None, udp: Some(ntp) },
+    Method {
+        protocol: Protocol::Dtls,
+        tcp: None,
+        udp: Some(dtls),
+    },
+    Method {
+        protocol: Protocol::WireGuard,
+        tcp: None,
+        udp: Some(wireguard),
+    },
+    Method {
+        protocol: Protocol::Dns,
+        tcp: Some(dns_over_tcp),
+        udp: Some(dns),
+    },
+    Method {
+        protocol: Protocol::Ntp,
+        tcp: None,
+        udp: Some(ntp),
+    },
 ];
 
 fn methods(wanted: ProtocolSet) -> impl Iterator<Item = &'static Method> {
-    METHODS.iter().filter(move |method| wanted.contains(method.protocol))
+    METHODS
+        .iter()
+        .filter(move |method| wanted.contains(method.protocol))
 }
 
 /// Only checks the `wanted` protocols.
@@ -138,7 +188,16 @@ fn tls(data: &[u8]) -> Match {
 
 /// A connection request of X.224 in a TPKT header.
 fn rdp(data: &[u8]) -> Match {
-    let header = [Some(3), Some(0), None, None, None, Some(0xe0), Some(0), Some(0)];
+    let header = [
+        Some(3),
+        Some(0),
+        None,
+        None,
+        None,
+        Some(0xe0),
+        Some(0),
+        Some(0),
+    ];
     match pattern(data, &header) {
         // Both lengths count the same request.
         Match::Yes if u16::from_be_bytes([data[2], data[3]]) != u16::from(data[4]) + 5 => Match::No,
@@ -174,7 +233,16 @@ fn mqtt(data: &[u8]) -> Match {
 
 /// A request for encryption, or the start of a session with version 3 of the protocol.
 fn postgres(data: &[u8]) -> Match {
-    let start = [Some(0), Some(0), None, None, Some(0), Some(3), Some(0), None];
+    let start = [
+        Some(0),
+        Some(0),
+        None,
+        None,
+        Some(0),
+        Some(3),
+        Some(0),
+        None,
+    ];
     any([
         prefix(data, &[0, 0, 0, 8, 4, 210, 22, 47]),
         prefix(data, &[0, 0, 0, 8, 4, 210, 22, 48]),
@@ -264,10 +332,29 @@ fn dns_over_tcp(data: &[u8]) -> Match {
     };
     let len = usize::from(u16::from_be_bytes([data[0], data[1]]));
     // Only the opcode and the counters are fixed, so check them as early as possible.
-    let expected = [None, None, Some(0xf8), None, Some(0), Some(1), Some(0), Some(0)];
-    let fits = message.iter().zip(expected).enumerate().all(|(i, (byte, expected))| {
-        expected.is_none_or(|value| if i == 2 { byte & value == 0 } else { *byte == value })
-    });
+    let expected = [
+        None,
+        None,
+        Some(0xf8),
+        None,
+        Some(0),
+        Some(1),
+        Some(0),
+        Some(0),
+    ];
+    let fits = message
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .all(|(i, (byte, expected))| {
+            expected.is_none_or(|value| {
+                if i == 2 {
+                    byte & value == 0
+                } else {
+                    *byte == value
+                }
+            })
+        });
     if !fits || !(17..=4096).contains(&len) || message.len() > len {
         Match::No
     } else if message.len() < len {
@@ -334,7 +421,11 @@ mod tests {
             (b"PUT /x HTTP/1.1\r\n", Protocol::Http, 4),
             (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Protocol::Http, 16),
             (b"\x13BitTorrent protocol\0\0", Protocol::BitTorrent, 20),
-            (b"\x03\0\0\x13\x0e\xe0\0\0\0\0\0\x01\0\x08\0\x03\0\0\0", Protocol::Rdp, 8),
+            (
+                b"\x03\0\0\x13\x0e\xe0\0\0\0\0\0\x01\0\x08\0\x03\0\0\0",
+                Protocol::Rdp,
+                8,
+            ),
             (b"\0\0\0\x45\xffSMBr", Protocol::Smb, 8),
             (b"\0\0\x01\x08\xfeSMB@", Protocol::Smb, 8),
             (b"\x10\x10\0\x04MQTT\x04\x02", Protocol::Mqtt, 8),
@@ -350,7 +441,14 @@ mod tests {
             assert_eq!(tcp(&data[..enough]), Detected::Yes(protocol));
             assert_eq!(tcp(data), Detected::Yes(protocol));
         }
-        for other in [&b"EHLO example.org\r\n"[..], b"\x13BitTorrent?", b"PUSH", b"\x03\0\0\x13\x0f\xe0\0\0", b"\x10\xff\xff\xff\xff", &[255; 9]] {
+        for other in [
+            &b"EHLO example.org\r\n"[..],
+            b"\x13BitTorrent?",
+            b"PUSH",
+            b"\x03\0\0\x13\x0f\xe0\0\0",
+            b"\x10\xff\xff\xff\xff",
+            &[255; 9],
+        ] {
             assert_eq!(tcp(other), Detected::No, "{other:?}");
         }
         // The server's half of a TLS handshake.
@@ -367,8 +465,12 @@ mod tests {
         handshake.resize(148, 9);
         let mut time = vec![0x23, 0, 6, 0xec];
         time.resize(48, 0);
-        let mut utp = vec![0x41, 0, 0x12, 0x34, 9, 9, 9, 9, 0, 0, 0, 0, 0, 16, 0, 0, 0x56, 0x78, 0, 0];
-        let tracker = [0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 1, 2, 3, 4];
+        let mut utp = vec![
+            0x41, 0, 0x12, 0x34, 9, 9, 9, 9, 0, 0, 0, 0, 0, 16, 0, 0, 0x56, 0x78, 0, 0,
+        ];
+        let tracker = [
+            0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 1, 2, 3, 4,
+        ];
         let ping = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
         assert_eq!(udp(&handshake), Some(Protocol::WireGuard));
         assert_eq!(udp(&handshake[..147]), None);
@@ -389,7 +491,14 @@ mod tests {
         assert_eq!(udp(&dtls), Some(Protocol::Dtls));
         assert_eq!(udp(&quic), Some(Protocol::Quic));
         quic[0] = 0xe3; // Handshake
-        for other in [&quic[..], &quic[..100], &DNS[..20], &dtls[..20], &[], &[0; 40]] {
+        for other in [
+            &quic[..],
+            &quic[..100],
+            &DNS[..20],
+            &dtls[..20],
+            &[],
+            &[0; 40],
+        ] {
             assert_eq!(udp(other), None);
         }
         // A reply is not a query.
@@ -402,11 +511,22 @@ mod tests {
     fn checks_only_the_wanted_protocols() {
         for (index, method) in METHODS.iter().enumerate() {
             assert_eq!(method.protocol as usize, index);
-            assert_eq!(method.tcp.is_some(), ProtocolSet::TCP.contains(method.protocol));
-            assert_eq!(method.udp.is_some(), ProtocolSet::UDP.contains(method.protocol));
+            assert_eq!(
+                method.tcp.is_some(),
+                ProtocolSet::TCP.contains(method.protocol)
+            );
+            assert_eq!(
+                method.udp.is_some(),
+                ProtocolSet::UDP.contains(method.protocol)
+            );
         }
-        let wanted = [Protocol::Tls, Protocol::Ssh, Protocol::Dtls].into_iter().collect();
-        assert_eq!(super::tcp(b"SSH-2.0-x", wanted), Detected::Yes(Protocol::Ssh));
+        let wanted = [Protocol::Tls, Protocol::Ssh, Protocol::Dtls]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            super::tcp(b"SSH-2.0-x", wanted),
+            Detected::Yes(Protocol::Ssh)
+        );
         assert_eq!(super::tcp(b"GET / HTTP/1.1\r\n", wanted), Detected::No);
         // Could become a DNS query or a STUN message, but nobody asks for those.
         assert_eq!(super::tcp(&[0], ProtocolSet::ALL), Detected::NeedMore);

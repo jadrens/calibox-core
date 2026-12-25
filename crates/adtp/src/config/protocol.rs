@@ -61,34 +61,6 @@ impl AdtpMode {
     }
 }
 
-/// FEC codec variants per ADTP v1 §7.1.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-#[repr(u8)]
-pub enum FecCodec {
-    None = 0x00,
-    XorTail = 0x01,
-    #[default]
-    RlcGf256 = 0x02,
-    RsBlock = 0x03,
-}
-
-impl FecCodec {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0x00 => Some(Self::None),
-            0x01 => Some(Self::XorTail),
-            0x02 => Some(Self::RlcGf256),
-            0x03 => Some(Self::RsBlock),
-            _ => None,
-        }
-    }
-
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
 /// FEC scheduling policy per ADTP v1 §5.4 / §7.2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -298,15 +270,11 @@ pub enum RecoveryPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct FecConfig {
-    pub codec: FecCodec,
     pub policy: FecPolicy,
+    /// Most packets one repair covers.
     pub max_window: u8,
     /// Fixed redundancy in basis points (1000 = 10.0%) when `policy == Fixed`.
     pub fixed_redundancy_bps: u16,
-    /// Fixed RS/block data shards K (optional; defaults to `max_window.min(16)`).
-    pub fixed_k: u8,
-    /// Fixed RS/block parity shards M.
-    pub fixed_m: u8,
     /// Redundancy decision rule under `policy = auto`.
     pub recovery: RecoveryPolicy,
     /// Price of redundancy in the recovery cost model, in thousandths: sending `y` extra
@@ -321,12 +289,9 @@ pub struct FecConfig {
 impl Default for FecConfig {
     fn default() -> Self {
         Self {
-            codec: FecCodec::RlcGf256,
             policy: FecPolicy::Auto,
-            max_window: 32,
+            max_window: 64,
             fixed_redundancy_bps: 2000,
-            fixed_k: 10,
-            fixed_m: 3,
             recovery: RecoveryPolicy::default(),
             overhead_price_milli: 250,
             exogenous_delay_filter: true,
@@ -345,18 +310,6 @@ impl FecConfig {
             return Err(AdtpError::InvalidConfig(
                 "fec.fixed_redundancy_bps must be in 0..=10000".into(),
             ));
-        }
-        if self.policy == FecPolicy::Fixed && self.codec == FecCodec::RsBlock {
-            if self.fixed_k == 0 || self.fixed_m == 0 {
-                return Err(AdtpError::InvalidConfig(
-                    "rs-block requires fixed_k >= 1 and fixed_m >= 1".into(),
-                ));
-            }
-            if usize::from(self.fixed_k) + usize::from(self.fixed_m) > 64 {
-                return Err(AdtpError::InvalidConfig(
-                    "rs-block requires fixed_k + fixed_m <= 64".into(),
-                ));
-            }
         }
         Ok(())
     }

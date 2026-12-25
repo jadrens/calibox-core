@@ -37,7 +37,6 @@ flowchart LR
 **目前的限制**：
 
 - 尚无发布版，需要自行从源码构建
-- 策略组只能手动选择，没有自动测速切换、故障转移和负载均衡
 - 命令行版使用自己的配置格式，不能直接读取 Clash 配置或订阅链接；路由规则的写法与 Clash / mihomo 相近
 
 ## 功能
@@ -48,6 +47,7 @@ flowchart LR
 | **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/wireguard/) |
 | **组网**（仅出站） | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/) |
 | **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
+| **[策略组](https://jadrens.github.io/calibox-core/zh/docs/config/group/)** | `select`、`url-test`（自动测速）、`fallback`（故障转移）、`load-balance`（轮询 / 一致性哈希 / 粘性会话）、链式 `dialer` |
 | **[路由](https://jadrens.github.io/calibox-core/zh/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
 | **[DNS](https://jadrens.github.io/calibox-core/zh/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |
 | **[带宽调度](https://jadrens.github.io/calibox-core/zh/docs/config/qos/)** | 按路由规则分配带宽权重和限速 |
@@ -220,7 +220,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UDP 限速的线路，例如中转服务器之间。
 
 - **两种抗丢包模式**：前向纠错（FEC，冗余量随丢包自动调整）和重传
-- **四种承载方式**：普通 UDP（`adtp-udp`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）、基于原始套接字的 `adtp-ftcp-raw`（另需 `CAP_NET_RAW`）和基于 eBPF 的 `adtp-ftcp-mimic`（另需 `CAP_BPF`）
+- **六种承载方式**：普通 UDP（`adtp-udp`，无需特权）；加扰整个报文的 UDP（`adtp-udp-obfs`，无需特权）；伪装成 QUIC 的 `adtp-udp-quic`（无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）、基于原始套接字的 `adtp-ftcp-raw`（另需 `CAP_NET_RAW`）和基于 eBPF 的 `adtp-ftcp-driver`（另需 `CAP_BPF`）
 - **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
 协议细节见 [ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。
@@ -245,6 +245,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](rustfmt.toml)，CI 会检查。克隆后运行一次 `git config core.hooksPath .githooks`，提交时就会先在本地检查。
+
 本地反复调试优化版时用 `cargo build --profile release-fast --locked`，它关闭 LTO 并启用增量编译，改动后重编快得多。二进制略大，性能未做对比，发布和跑基准仍用 `--release`。产物在 `target/release-fast/calibox-core`。
 
 <picture>
@@ -262,7 +264,10 @@ Copyright 2026 Jadren
 | --- | --- |
 | `crates/reality/`，其中改编自 [shoes](https://github.com/cfal/shoes) 的文件见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) | [MIT](crates/reality/LICENSE) |
 | `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
+| `crates/link/` | [MPL-2.0](crates/link/LICENSE) |
+| `crates/tsubasa/`，只在使用 `--features tsubasa` 编译时包含，不可用于商业用途 | [PolyForm Noncommercial 1.0.0](crates/tsubasa/LICENSE) |
 | `crates/hy2/` 中的拥塞控制和 `chrome.rs`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust)，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
+| `crates/chrome-quic/`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust) 和 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto)，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) | [MPL-2.0](crates/chrome-quic/LICENSE-MPL-2.0) 和 [MIT](crates/chrome-quic/LICENSE-MIT-quinn) |
 | `crates/hy2/src/dispatch.rs`，改编自 [h3-quinn](https://github.com/hyperium/h3) | [MIT](crates/hy2/LICENSE-MIT-h3) |
 | `crates/adtp/bpf/` | GPL-2.0 或 MIT |
 | `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |

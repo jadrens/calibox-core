@@ -320,11 +320,7 @@ impl Stack {
         Ok(stream)
     }
 
-    pub fn bind_udp(
-        self: &Arc<Self>,
-        source: IpAddr,
-        target: SocketAddr,
-    ) -> Result<UdpFlow> {
+    pub fn bind_udp(self: &Arc<Self>, source: IpAddr, target: SocketAddr) -> Result<UdpFlow> {
         let state = &mut *self.state.lock();
         ensure!(!state.closed, "the tunnel is closed");
         let buffer = || {
@@ -480,10 +476,7 @@ impl UdpFlow {
 impl Datagram for UdpFlow {
     async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
         if packet.len() > self.max_payload {
-            tracing::debug!(
-                len = packet.len(),
-                "UDP packet too large for the tunnel"
-            );
+            tracing::debug!(len = packet.len(), "UDP packet too large for the tunnel");
             return Ok(());
         }
         poll_fn(|cx| {

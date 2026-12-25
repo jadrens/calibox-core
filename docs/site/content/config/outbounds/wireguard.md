@@ -8,7 +8,18 @@ tag: outbounds
 
 # WireGuard 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: upstream-wg
+    type: wireguard
+    server: wg.example.org
+    port: 51820
+    private-key: '<client private key>'
+    public-key: '<server public key>'
+    addresses: [10.0.0.2/32]              # 本机的隧道地址
+```
+
+```yaml full
 outbounds:
   - name: upstream-wg                           # 名称，不能重复．必填
     type: wireguard                             # 必填

@@ -293,14 +293,10 @@ route:
         let proxy = calibox_outbound::build(&serde_json::from_value(serde_json::json!({
             "name":"test", "type":"socks5", "server":"127.0.0.1", "port":listener.port()
         }))?)?;
-        let flow = calibox_transport::Flow {
-            user: None,
-            inbound: "test".into(),
-            source: listener,
-            host: destination.to_string(),
-            port: 53,
-            ingress: Default::default(),
-        };
+        let flow = calibox_transport::Flow::new(
+            calibox_transport::Target::new(destination.to_string(), 53),
+            calibox_transport::Origin::new("test", listener),
+        );
         for id in [7, 8] {
             let mut request = Message::new();
             request
@@ -390,8 +386,15 @@ route: ["MATCH,DIRECT"]
             .output()
             .await?;
         let stderr = String::from_utf8(result.stderr)?;
-        assert_eq!(result.status.success(), valid, "TUN options {stack}: {stderr}");
-        assert!(valid || !stderr.contains("CAP_NET_ADMIN"), "{stack}: {stderr}");
+        assert_eq!(
+            result.status.success(),
+            valid,
+            "TUN options {stack}: {stderr}"
+        );
+        assert!(
+            valid || !stderr.contains("CAP_NET_ADMIN"),
+            "{stack}: {stderr}"
+        );
     }
     Ok(())
 }
@@ -641,7 +644,10 @@ route: ['MATCH,DIRECT']
         client.write_all(b"x").await?;
         server.accept().await?.0.read_u8().await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        anyhow::Ok((TERMINAL.load(Relaxed) - before.0, LOGS.load(Relaxed) - before.1))
+        anyhow::Ok((
+            TERMINAL.load(Relaxed) - before.0,
+            LOGS.load(Relaxed) - before.1,
+        ))
     };
     let set_level = async |level: &str| {
         let body = format!(r#"{{"log-level":"{level}"}}"#);
@@ -654,7 +660,8 @@ route: ['MATCH,DIRECT']
     assert_eq!(events().await?, (0, 0));
 
     let mut logs = TcpStream::connect(api_address).await?;
-    logs.write_all(b"GET /logs?level=debug HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+    logs.write_all(b"GET /logs?level=debug HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
     logs.read_u8().await?;
     count(logs, &LOGS);
     assert_eq!(events().await?, (0, 1));
@@ -781,13 +788,15 @@ route:
             Result::<TcpStream>::Ok(conn)
         };
 
-        let (mut c_alice, mut s_a) = tokio::try_join!(dial_auth(b"alice", b"p1"), upstream(&upstream_a))?;
+        let (mut c_alice, mut s_a) =
+            tokio::try_join!(dial_auth(b"alice", b"p1"), upstream(&upstream_a))?;
         c_alice.write_all(b"from-alice").await?;
         let mut buf_a = [0u8; 10];
         s_a.read_exact(&mut buf_a).await?;
         assert_eq!(&buf_a, b"from-alice");
 
-        let (mut c_bob, mut s_b) = tokio::try_join!(dial_auth(b"bob", b"p2"), upstream(&upstream_b))?;
+        let (mut c_bob, mut s_b) =
+            tokio::try_join!(dial_auth(b"bob", b"p2"), upstream(&upstream_b))?;
         c_bob.write_all(b"from-bob").await?;
         let mut buf_b = [0u8; 8];
         s_b.read_exact(&mut buf_b).await?;
