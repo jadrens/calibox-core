@@ -69,10 +69,14 @@ pub fn sd_notify(state: &str) {
 }
 
 pub fn notify_ready() {
+    #[cfg(windows)]
+    calibox_windows::service::notify_ready();
     sd_notify("READY=1\nSTATUS=Running\n");
 }
 
 pub fn notify_reloading() {
+    #[cfg(windows)]
+    calibox_windows::service::notify_reloading();
     #[cfg(unix)]
     {
         // Include MONOTONIC_USEC for full systemd Type=notify / Type=notify-reload compatibility.
@@ -94,6 +98,8 @@ pub fn notify_reloading() {
 }
 
 pub fn notify_stopping() {
+    #[cfg(windows)]
+    calibox_windows::service::notify_stopping();
     sd_notify("STOPPING=1\nSTATUS=Shutting down\n");
 }
 
@@ -130,6 +136,13 @@ pub trait Platform: Send + Sync {
 #[cfg(windows)]
 pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let scm_stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stop_for_cb = scm_stop.clone();
+    let reload_notify = windows_reload_notify();
+    calibox_windows::service::set_control_callbacks(
+        std::sync::Arc::new(move || stop_for_cb.notify_one()),
+        std::sync::Arc::new(move || reload_notify.notify_one()),
+    );
     let mut c = ctrl_c()?;
     let mut brk = ctrl_break()?;
     let mut close = ctrl_close()?;
@@ -137,6 +150,7 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     let mut shutdown = ctrl_shutdown()?;
     Ok(async move {
         tokio::select! {
+            _ = scm_stop.notified() => {},
             _ = c.recv() => {},
             _ = brk.recv() => {},
             _ = close.recv() => {},
@@ -144,6 +158,15 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
             _ = shutdown.recv() => {},
         }
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_reload_notify() -> std::sync::Arc<tokio::sync::Notify> {
+    static RELOAD: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+        std::sync::OnceLock::new();
+    RELOAD
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new()))
+        .clone()
 }
 
 pub struct Native;
