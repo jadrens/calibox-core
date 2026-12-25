@@ -7,6 +7,7 @@ use std::{
 
 #[cfg(unix)]
 mod unix_tests {
+    use super::super::PRESSURE_LOCK;
     use super::*;
     use crate::net::io::{accept_error_is_fatal, pressure, record_result, resolve_udp_buffer_size};
 
@@ -34,9 +35,6 @@ mod unix_tests {
             );
         }
     }
-
-    static PRESSURE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     #[test]
     fn backoff_recovers_and_preserves_other_errors() {
