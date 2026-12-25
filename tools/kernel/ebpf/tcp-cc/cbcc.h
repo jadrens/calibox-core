@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* ABI shared by cc.bpf.c, hook.bpf.c, ctl.py and calibox (crates/core/src/net/tcp_cc.rs). */
 #ifndef CBCC_H
 #define CBCC_H

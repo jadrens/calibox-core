@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Closed loop around the real model: one flow, one bottleneck, 100 us steps.
  * Emulates the parts of tcp_input.c / tcp_output.c each kernel interface relies
  * on, including PRR and tcp_update_pacing_rate() for the 5.15 object. */

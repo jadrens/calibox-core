@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * calibox TCP congestion control as BPF struct_ops (Linux 5.15+).
  *

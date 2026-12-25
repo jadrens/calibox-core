@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Records on every inet socket which process opened it, and finds the record for a connection.
 //
 // The record is socket storage, so it goes away with the socket. `find` is not attached: calibox runs it

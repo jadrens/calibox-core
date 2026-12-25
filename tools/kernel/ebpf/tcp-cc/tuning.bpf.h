@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 #ifndef CBCC_TUNING_BPF_H
 #define CBCC_TUNING_BPF_H
 
