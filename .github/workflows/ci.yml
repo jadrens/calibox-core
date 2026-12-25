@@ -225,8 +225,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    env:
-      INTEROP_BIN_DIR: ${{ runner.temp }}/calibox-interop-bins
     steps:
       - uses: actions/checkout@v4
         with:
@@ -245,10 +243,10 @@ jobs:
       - name: Cache external official binaries
         uses: actions/cache@v4
         with:
-          path: ${{ env.INTEROP_BIN_DIR }}
+          path: ~/.cache/calibox-interop/v1/bin
           key: interop-bins-linux-x64-${{ hashFiles('tests/interop/fetch_external_bins.sh') }}
       - name: Fetch and SHA-256 verify external binaries
-        run: ./tests/interop/fetch_external_bins.sh "$INTEROP_BIN_DIR"
+        run: ./tests/interop/fetch_external_bins.sh
       - name: Build calibox-core
         run: cargo build --bin calibox-core --locked
       - name: Native loopback (DirTLS Fake-IP & protocol accounting)
