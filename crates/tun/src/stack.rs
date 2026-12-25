@@ -36,7 +36,7 @@ use tokio::{
 };
 use tracing::debug;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 pub(crate) const DEFAULT_MTU: u16 = 1500;
