@@ -1,13 +1,3 @@
-## `quic`
-
-```yaml
-quic:
-  congestion: bbr
-  bbr-profile: standard
-  max-idle-timeout: 30
-  keep-alive-period: 10
-```
-
 **`congestion`**: `string`
 
 The congestion control algorithm. Available values: `bbr`, `cubic`, `reno`, `brutal`, `force-brutal`. Default value is `bbr`.

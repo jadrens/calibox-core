@@ -5,7 +5,14 @@ sidebar_position: 8
 
 # tun / 虚拟网卡
 
-```yaml
+```yaml typical
+proxy:
+  tun:
+    inbound: local-mixed      # 流量所属的入站
+    enable-auto-route: true   # 将本机流量导入 TUN
+```
+
+```yaml full
 proxy:
   tun:
     inbound: local-mixed                              # 流量所属的入站．必填

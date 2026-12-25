@@ -59,6 +59,10 @@ export interface UiStrings {
     copied: string;
     expand: (lines: number) => string;
     collapse: string;
+    tabs: string;
+    variants: string;
+    typical: string;
+    full: string;
   };
   home: {
     subtitle: string;
@@ -139,6 +143,10 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       copied: "已复制",
       expand: (lines) => `展开全部 ${lines} 行`,
       collapse: "收起",
+      tabs: "配置示例",
+      variants: "传输方式",
+      typical: "典型配置",
+      full: "全部配置",
     },
     home: {
       subtitle: "用 Rust 编写的网络代理内核，运行于 Linux 和 Android（arm64）．",
@@ -217,6 +225,10 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       copied: "Copied",
       expand: (lines) => `Show all ${lines} lines`,
       collapse: "Show less",
+      tabs: "Configuration examples",
+      variants: "Transport",
+      typical: "Typical",
+      full: "All options",
     },
     home: {
       subtitle: "A network proxy core written in Rust. Runs on Linux and Android (arm64).",

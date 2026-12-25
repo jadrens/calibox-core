@@ -5,7 +5,17 @@ sidebar_position: 7
 
 # dns / 域名解析
 
-```yaml
+```yaml typical
+dns:
+  enable: true
+  ns:                                      # 上游服务器
+    - 'https://dns.example.org/dns-query'
+    - '198.51.100.53'                      # 也用来解析上一行的域名
+  fake-ip-filter:                          # 返回真实 IP 的域名
+    - '+.home.arpa'
+```
+
+```yaml full
 dns:
   enable: true                                # 默认：true．以下选项均可省略
   # listen: '127.0.0.1:1053'                  # TCP 和 UDP 监听地址．默认：127.0.0.1:1053

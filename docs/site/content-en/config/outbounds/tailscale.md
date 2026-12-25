@@ -8,7 +8,19 @@ tag: outbounds
 
 # Tailscale outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: tailnet
+    type: tailscale
+    auth-key: '<auth key>'
+
+route:
+  - DOMAIN-SUFFIX,ts.net,tailnet        # MagicDNS names
+  - DST-IP-CIDR,100.64.0.0/10,tailnet   # IPv4 addresses of the devices
+  - MATCH,DIRECT
+```
+
+```yaml full
 outbounds:
   - name: tailnet                                      # Unique name. Required
     type: tailscale                                    # Required

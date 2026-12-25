@@ -5,7 +5,12 @@ sidebar_position: 11
 
 # sniffer / 嗅探
 
-```yaml
+```yaml typical
+sniffer:
+  enable: true   # 从首批数据包中读取域名
+```
+
+```yaml full
 sniffer:
   enable: true                             # 从首批数据包中读取域名．默认：false
   # enable-override-destination: true      # 连接到嗅探到的域名，而不是 IP．默认：true

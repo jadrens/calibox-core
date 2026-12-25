@@ -1,16 +1,7 @@
 ## `transport.config.vision-seed`
 
 ```yaml
-vision-seed:
-  packets: 2
-  regular-min: 8
-  regular-max: 16
-  long-min: 16
-  long-max: 32
-  delay-min-ms: 0
-  delay-max-ms: 1
-  interval-ms: 1
-  scheme: ['0=128-256', '1=256', 'stop=2']
+<!-- quote: yaml-vision-seed -->
 ```
 
 Sets the padding length and timing of the Vision handshake phase. Without this object, the padding is the same as in Xray.

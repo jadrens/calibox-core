@@ -5,7 +5,19 @@ sidebar_position: 12
 
 # mitm
 
-```yaml
+```yaml typical
+mitm:
+  enable: true
+  hosts: ['api.example.org']                  # Hosts to decrypt
+  rewrites:
+    - kind: request-header                    # Add a header to requests
+      pattern: '^https://api\.example\.org/'
+      action: add
+      target: X-Debug
+      value: Calibox
+```
+
+```yaml full
 mitm:
   enable: true                                  # Decrypt HTTPS and rewrite requests. Default: false
   hosts: ['api.example.org', '*.example.net']   # Hosts to decrypt. Default: []

@@ -247,55 +247,186 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
 
 ### Server configuration
 
-```yaml
-inbounds:
-  - name: vless-adtp
-    type: vless                                 # Or ss, ss2022
-    listen: '0.0.0.0:8443'
-    users:
-      - uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-server -->
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
-      config:
-        cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-server -->
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
 ```
 
 **`transport.type`**: `string`
 
-The carrier used by ADTP. Available values:
+<!-- quote: adtp/types -->
 
-- `adtp-udp`: plain UDP. No privileges are required.
-- `adtp-udp-obfs`: UDP with every datagram scrambled by `obfs-password`. No privileges are required.
-- `adtp-udp-quic`: UDP that looks like QUIC. No privileges are required. See [The disguise of `adtp-udp-quic`](#the-disguise-of-adtp-udp-quic).
-- `adtp-ftcp-driver`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
-- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
-- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-server -->
 
-<!-- quote: adtp-server -->
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-target -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-udp-fallback -->
+
+<!-- quote: adtp/fields-tun -->
 
 ### Client configuration
 
-```yaml
-outbounds:
-  - name: vless-adtp
-    type: vless                                 # Or ss, ss2022
-    server: relay.example.org
-    port: 8443
-    uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-client -->
     transport:
-      type: adtp-udp                            # Same as on the server
-      config:
-        cipher: none                            # Same as on the server. Default: none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-client -->
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
 ```
 
 ADTP outbounds support neither `dialer-proxy` nor `allowed-dialer-group`.
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-client -->
+<!-- quote: adtp/fields-client -->
+
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-sni -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-tun -->
+
+<!-- quote: adtp/unprivileged -->

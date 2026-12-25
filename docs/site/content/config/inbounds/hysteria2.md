@@ -8,7 +8,20 @@ tag: inbounds
 
 # Hysteria 2 入站
 
-```yaml
+```yaml typical
+inbounds:
+  - name: local-hy2
+    type: hy2
+    listen: '0.0.0.0:443'
+    users:
+      - auth: '<auth password>'   # 客户端的口令
+    tls:
+      certs:
+        - cert-file: ./certs/fullchain.pem
+          key-file: ./certs/key.pem
+```
+
+```yaml full
 inbounds:
   - name: local-hy2                             # 名称，不能重复．必填
     type: hy2                                   # 必填
@@ -19,7 +32,7 @@ inbounds:
       # - user: alice                           # 或引用顶层 users
     # enable-udp: true                          # 转发 UDP．默认：true
     # udp-idle-timeout: 60                      # 秒，2-600．默认：60
-    <!-- quote: yaml-hy2-quic -->
+    # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
     #   enable-zero-rtt: false                  # 接受首包中的数据．默认：false
     #   # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
@@ -96,14 +109,17 @@ QUIC 拥塞控制与窗口参数．可选．
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
-  alpn: [h3]
-  client-ca-file: ./certs/client-ca.pem
   certs:
     - cert-file: ./certs/fullchain.pem
       key-file: ./certs/key.pem
-      server-names: [a.example.org, '*.a.example.org']
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-server -->
+  # alpn: [h3]                                # 默认：[h3]
 ```
 
 **`certs`**: `对象列表`
@@ -136,12 +152,27 @@ TLS ALPN 列表．默认为 `[h3]`．
 
 ### `type: masque`
 
-```yaml
+```yaml typical
 security:
   type: masque
   config:
-    type: proxy
+    type: proxy                    # 向访问者展示另一个网站
     url: 'http://127.0.0.1:8080'
+```
+
+```yaml full
+security:
+  type: masque
+  config:
+    type: string                          # '404' | string | file | proxy．默认：'404'
+    content: Hello                        # 用于 string．默认：空
+    status-code: 200                      # 用于 string，200-599，233 除外．默认：200
+    # headers: { X-Custom: value }        # 用于 string．默认：无
+    # dir: ./www                          # 用于 file，必填
+    # url: 'http://127.0.0.1:8080'        # 用于 proxy：http、https 或 unix，必填
+    # enable-rewrite-host: false          # 用于 proxy，发送 url 的 Host．默认：false
+    # enable-x-forwarded: false           # 用于 proxy，添加 X-Forwarded-*．默认：false
+    # disable-cert-verify: false          # 用于 proxy．默认：false
 ```
 
 `config.type` 决定访问者看到的内容．省略 `config` 时为 `'404'`：
@@ -152,6 +183,21 @@ security:
 | `string` | 固定文本 | `content`、`status-code`（`200–599`，不能为 `233`，默认为 `200`）、`headers`（不能包含 `connection`、`transfer-encoding` 和 `content-length`） |
 | `file` | 静态网站 | `dir` |
 | `proxy` | 另一个网站 | `url`（支持 `http://`、`https://` 和 `unix:`）、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify` |
+
+## `quic`
+
+```yaml typical
+quic:
+  congestion: bbr
+  bbr-profile: standard
+```
+
+```yaml full
+<!-- quote: yaml-hy2-quic -->
+  disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
+  enable-zero-rtt: false                  # 接受首包中的数据．默认：false
+  # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
+```
 
 <!-- quote: hy2-quic -->
 
