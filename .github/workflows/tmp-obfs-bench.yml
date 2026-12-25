@@ -1,0 +1,44 @@
+name: Temporary obfs benchmark
+on:
+  push:
+    branches: [feat/adtp-udp-obfs]
+permissions:
+  contents: read
+concurrency:
+  group: tmp-obfs-bench
+  cancel-in-progress: true
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - run: cargo build --release --locked -p calibox-adtp --example carrier_bench
+      - name: Carriers
+        run: lscpu | grep 'Model name'; target/release/examples/carrier_bench 11 256
+      - name: Keystreams
+        run: |
+          mkdir -p "$RUNNER_TEMP/ks/src" && cp .github/tmp-ks.rs "$RUNNER_TEMP/ks/src/main.rs" && cd "$RUNNER_TEMP/ks"
+          cat > Cargo.toml <<'TOML'
+          [package]
+          name = "ks"
+          version = "0.1.0"
+          edition = "2024"
+          [dependencies]
+          aes = "0.8"
+          ctr = "0.9"
+          aws-lc-rs = "1"
+          chacha20 = "0.9"
+          blake2 = "0.10"
+          rand = "0.8"
+          [profile.release]
+          lto = "thin"
+          codegen-units = 1
+          TOML
+          cargo run --release
