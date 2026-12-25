@@ -298,7 +298,7 @@ impl Quic {
     /// What differs from the handshake values. Chrome Parrot fixes those, so
     /// configured windows and stream limit then apply from here.
     pub fn tuning(&self, client: bool, early: bool) -> Result<Tuning> {
-        use crate::chrome;
+        use calibox_chrome_quic as chrome_quic;
         let chrome = client && self.chrome(early);
         let [stream, connection] = self.windows()?;
         let differs = |(advertised, target): (Option<VarInt>, Option<VarInt>), fixed: u64| {
@@ -310,11 +310,11 @@ impl Quic {
             target.filter(|size| Some(*size) != advertised)
         };
         Ok(Tuning {
-            stream_window: differs(stream, chrome::INITIAL_STREAM_RECEIVE_WINDOW),
-            connection_window: differs(connection, chrome::INITIAL_CONNECTION_RECEIVE_WINDOW),
+            stream_window: differs(stream, chrome_quic::INITIAL_STREAM_RECEIVE_WINDOW),
+            connection_window: differs(connection, chrome_quic::INITIAL_CONNECTION_RECEIVE_WINDOW),
             streams: (chrome
                 && self.max_incoming_streams != 0
-                && u64::from(self.max_incoming_streams) != chrome::MAX_INCOMING_STREAMS)
+                && u64::from(self.max_incoming_streams) != chrome_quic::MAX_INCOMING_STREAMS)
                 .then(|| self.max_incoming_streams.into()),
         })
     }
@@ -323,13 +323,13 @@ impl Quic {
     pub fn idle_timeout_overridden(&self, early: bool) -> bool {
         self.chrome(early)
             && self.max_idle_timeout != 0
-            && Duration::from_secs(self.max_idle_timeout) != crate::chrome::MAX_IDLE_TIMEOUT
+            && Duration::from_secs(self.max_idle_timeout) != calibox_chrome_quic::MAX_IDLE_TIMEOUT
     }
 
     pub fn keep_alive_exceeds_chrome_idle(&self, early: bool) -> bool {
         self.chrome(early)
             && self.keep_alive_period != 0
-            && Duration::from_secs(self.keep_alive_period) >= crate::chrome::MAX_IDLE_TIMEOUT
+            && Duration::from_secs(self.keep_alive_period) >= calibox_chrome_quic::MAX_IDLE_TIMEOUT
     }
 
     pub fn transport(
@@ -459,12 +459,12 @@ impl Quic {
         }
         t.enable_segmentation_offload(!self.disable_gso && obfs.is_none());
         if chrome {
-            crate::chrome::configure(&mut t)?;
+            calibox_chrome_quic::configure(&mut t)?;
         }
         if self.udp_mtu != 0 {
             t.initial_mtu(self.udp_mtu);
             if chrome {
-                t.min_mtu(self.udp_mtu.min(crate::chrome::INITIAL_PACKET_SIZE));
+                t.min_mtu(self.udp_mtu.min(calibox_chrome_quic::INITIAL_PACKET_SIZE));
             }
             if self.disable_path_mtu_discovery {
                 t.mtu_discovery_config(None);
@@ -474,7 +474,7 @@ impl Quic {
                 t.mtu_discovery_config(Some(mtu));
             }
         } else {
-            if chrome && max_quic_mtu < crate::chrome::INITIAL_PACKET_SIZE {
+            if chrome && max_quic_mtu < calibox_chrome_quic::INITIAL_PACKET_SIZE {
                 t.initial_mtu(max_quic_mtu).min_mtu(max_quic_mtu);
             }
             if self.disable_path_mtu_discovery {

@@ -25,6 +25,8 @@ use tokio::sync::mpsc;
 
 #[path = "adtp_e2e/multipath.rs"]
 mod multipath;
+#[path = "adtp_e2e/quic.rs"]
+mod quic;
 
 const TEST_PSK: [u8; 32] = [0x42; 32];
 
@@ -1452,7 +1454,7 @@ async fn e2e_pool_does_not_serialize_callers_behind_a_failing_handshake() {
     let mut cfg = base_client_config(server_addr);
     cfg.handshake_timeout_ms = 1_000;
     // Otherwise the first caller gets a stream at once.
-    cfg.enable_zero_rtt = false;
+    cfg.enable_zero_rtt = Some(false);
     let pool = Arc::new(AdtpClientPool::with_carrier(cfg, client_carrier).unwrap());
 
     let t0 = std::time::Instant::now();

@@ -113,6 +113,10 @@ pub enum SsTransport<T> {
         #[serde(default)]
         config: Box<T>,
     },
+    AdtpUdpQuic {
+        #[serde(default)]
+        config: Box<T>,
+    },
     AdtpUdpObfs {
         #[serde(default)]
         config: Box<T>,
@@ -143,6 +147,7 @@ impl<T> SsTransport<T> {
     pub fn adtp_carrier(&self) -> Option<calibox_adtp::CarrierKind> {
         match self {
             Self::AdtpUdp { .. } => Some(calibox_adtp::CarrierKind::Udp),
+            Self::AdtpUdpQuic { .. } => Some(calibox_adtp::CarrierKind::UdpQuic),
             Self::AdtpUdpObfs { .. } => Some(calibox_adtp::CarrierKind::UdpObfs),
             Self::AdtpFtcpDriver { .. } => Some(calibox_adtp::CarrierKind::FtcpDriver),
             Self::AdtpFtcpTun { .. } => Some(calibox_adtp::CarrierKind::FtcpTun),
@@ -269,6 +274,7 @@ pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
             plugin::build_server_sip003(&sip.plugin, sip.opts.as_ref())?;
         }
         SsTransport::AdtpUdp { config: adtp_cfg }
+        | SsTransport::AdtpUdpQuic { config: adtp_cfg }
         | SsTransport::AdtpUdpObfs { config: adtp_cfg }
         | SsTransport::AdtpFtcpDriver { config: adtp_cfg }
         | SsTransport::AdtpFtcpTun { config: adtp_cfg }
@@ -652,6 +658,10 @@ pub async fn prepare_with_options(
             cfg.carrier = calibox_adtp::CarrierKind::Udp;
             (plugin::ServerPlugin::None, Some(cfg))
         }
+        SsTransport::AdtpUdpQuic { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
+            (plugin::ServerPlugin::None, Some(cfg))
+        }
         SsTransport::AdtpUdpObfs { config: mut cfg } => {
             cfg.carrier = calibox_adtp::CarrierKind::UdpObfs;
             (plugin::ServerPlugin::None, Some(cfg))
@@ -687,19 +697,7 @@ pub async fn prepare_with_options(
     let (listener, udp, external_guard) = match adtp_inbound_cfg {
         Some(adtp_cfg) => {
             let adtp_cfg = prepare_adtp_server_config(*adtp_cfg, listen, interface, adtp_perf)?;
-            let adtp_listener = if let Some(iface) = interface {
-                let std_udp = calibox_transport::net::std_udp_listener_with_interface(
-                    listen,
-                    false,
-                    Some(iface),
-                )?;
-                calibox_transport::net::tune_udp_socket(&std_udp, 2 * 1024 * 1024);
-                let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-                let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(udp));
-                calibox_adtp::Listener::with_carrier(adtp_cfg, carrier)?
-            } else {
-                calibox_adtp::Listener::bind(adtp_cfg).await?
-            };
+            let adtp_listener = calibox_adtp::Listener::bind(adtp_cfg).await?;
             // ADTP owns the outer carrier port; UDP traffic is served via UoT over ADTP streams.
             (tcp::SsListener::Adtp(adtp_listener), None, None)
         }
@@ -861,6 +859,10 @@ fn build_client(
         ),
         SsTransport::AdtpUdp { config: mut cfg } => {
             cfg.carrier = calibox_adtp::CarrierKind::Udp;
+            (plugin::ClientPlugin::None, Some(cfg))
+        }
+        SsTransport::AdtpUdpQuic { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
             (plugin::ClientPlugin::None, Some(cfg))
         }
         SsTransport::AdtpUdpObfs { config: mut cfg } => {

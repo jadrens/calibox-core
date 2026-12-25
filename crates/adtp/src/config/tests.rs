@@ -539,3 +539,103 @@ fn multi_socket_and_hop_ports_validation() {
     s.max_paths = 4;
     assert!(s.validate().is_ok());
 }
+
+#[test]
+fn udp_quic_needs_a_name_a_key_and_encryption() {
+    let client = ClientConfig {
+        carrier: CarrierKind::UdpQuic,
+        psk: Some([7; 32]),
+        cipher: CipherSuite::Auto,
+        sni: Some("www.example.com".into()),
+        sockets: 4,
+        ..Default::default()
+    };
+    client.validate().unwrap();
+    for sni in ["", "192.0.2.1", "bad name", "-a.example", "a..example"] {
+        let sni = Some(sni.into());
+        assert!(
+            ClientConfig {
+                sni,
+                ..client.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for broken in [
+        ClientConfig {
+            sni: None,
+            ..client.clone()
+        },
+        ClientConfig {
+            cipher: CipherSuite::None,
+            ..client.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::Udp,
+            ..client.clone()
+        },
+    ] {
+        assert!(broken.validate().is_err());
+    }
+
+    let server = ServerConfig {
+        carrier: CarrierKind::UdpQuic,
+        psks: vec![[7; 32]],
+        cipher: CipherSuite::Auto,
+        ..Default::default()
+    };
+    server.validate().unwrap();
+    for broken in [
+        ServerConfig {
+            cipher: CipherSuite::None,
+            ..server.clone()
+        },
+        ServerConfig {
+            psks: Vec::new(),
+            ..server.clone()
+        },
+    ] {
+        assert!(broken.validate().is_err());
+    }
+    assert!(
+        serde_json::from_value::<ServerConfig>(serde_json::json!({ "sni": "www.example.com" }))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ClientConfig>(serde_json::json!({ "target": "443" })).is_err()
+    );
+    for (target, valid) in [
+        ("8443", true),
+        ("www.example.com:443", true),
+        ("[2001:db8::1]:443", true),
+        ("www.example.com", false),
+        ("/run/site.sock", false),
+    ] {
+        let mut server = ServerConfig {
+            target: Some(target.into()),
+            ..server.clone()
+        };
+        assert_eq!(server.validate().is_ok(), valid, "{target}");
+        server.carrier = CarrierKind::Udp;
+        assert!(server.validate().is_err());
+    }
+}
+
+#[test]
+fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
+    for (carrier, default) in [
+        (CarrierKind::Udp, true),
+        (CarrierKind::UdpObfs, true),
+        (CarrierKind::UdpQuic, false),
+    ] {
+        for (chosen, expected) in [(None, default), (Some(true), true), (Some(false), false)] {
+            let client = ClientConfig {
+                carrier,
+                enable_zero_rtt: chosen,
+                ..Default::default()
+            };
+            assert_eq!(client.zero_rtt(), expected);
+        }
+    }
+}

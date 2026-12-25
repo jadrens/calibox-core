@@ -49,7 +49,7 @@ inbounds:
     #     # opts: 'mode=example'                # 插件的参数．默认：无
 
     # transport:                                # ADTP，用于丢包的线路
-    #   type: adtp-udp                          # adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
+    #   type: adtp-udp                          # adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
     #   config:
     #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
     #     <!-- quote: yaml-adtp-common -->
@@ -219,6 +219,7 @@ transport:
 
 - `adtp-udp`：标准 UDP，不需要特权．
 - `adtp-udp-obfs`：同样是 UDP，但用 `obfs-password` 加扰整个报文，不需要特权．
+- `adtp-udp-quic`：外形是 QUIC 的 UDP，不需要特权．必须设置 `psks`，`cipher` 不能为 `none`．
 - `adtp-ftcp-driver`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 - `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．

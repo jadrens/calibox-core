@@ -80,6 +80,10 @@ impl Opening {
         }
     }
 
+    pub(super) fn forbid_early_data(&mut self) {
+        self.allowed = false;
+    }
+
     fn command(&mut self, cmd: ConnCommand) {
         match cmd {
             ConnCommand::OpenStream { reply } => {

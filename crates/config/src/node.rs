@@ -187,8 +187,8 @@ impl Node {
         }
         match self.transport_type() {
             Some(
-                t @ ("adtp-udp" | "adtp-udp-obfs" | "adtp-ftcp-driver" | "adtp-ftcp-tun"
-                | "adtp-ftcp-raw"),
+                t @ ("adtp-udp" | "adtp-udp-obfs" | "adtp-udp-quic" | "adtp-ftcp-driver"
+                | "adtp-ftcp-tun" | "adtp-ftcp-raw"),
             ) => Some(t),
             _ => None,
         }
@@ -297,6 +297,7 @@ impl Node {
                 Some(
                     "adtp-udp"
                         | "adtp-udp-obfs"
+                        | "adtp-udp-quic"
                         | "adtp-ftcp-driver"
                         | "adtp-ftcp-tun"
                         | "adtp-ftcp-raw"
