@@ -71,7 +71,7 @@ fn bind(listen: SocketAddr, interface: Option<&str>, config: &Inbound) -> Result
         .obfs()
         .map(|o| o.salamander_with_simd(use_simd))
         .transpose()?;
-    let runtime = Arc::new(quinn::TokioRuntime);
+    let runtime = Arc::new(crate::QuicRuntime);
     if ports.is_none() && obfs.is_none() {
         let socket = bind_udp(listen, interface)
             .with_context(|| format!("binding HY2 port {}", listen.port()))?;

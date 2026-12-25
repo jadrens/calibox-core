@@ -402,7 +402,7 @@ impl DialConfig {
                     sleep(Duration::from_millis(250 * i as u64)).await;
                 }
                 let is_v4 = remote.is_ipv4();
-                let runtime = Arc::new(quinn::TokioRuntime);
+                let runtime = Arc::new(crate::QuicRuntime);
                 let mut socket: Arc<dyn AsyncUdpSocket> = match tunnel {
                     Some(tunnel) => Arc::new(tunnel),
                     None => runtime.wrap_udp_socket(upstream.open_udp(is_v4, UDP_BUFFER)?)?,
