@@ -79,7 +79,7 @@ Everything else waits for the handshake, such as a plain HTTP request. Protocols
 
 The server recognizes replays by their `client_nonce`. After a restart it does not know what it received before, so it refuses early data for `replay-window-ms`. The client then sends it again after the handshake. Nothing is lost or duplicated. Servers that share a PSK do not know each other's nonces, so a recorded first flight can be replayed once to another one. If you cannot accept that, turn off [`allow-zero-rtt`](#server-configuration) on the servers.
 
-The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again.
+The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again. Early data is only for the first connection of a pool. While another one is open, a flow that needs a new connection waits for the handshake, so that it can still use the open one if the handshake fails.
 
 ## Core Mechanisms
 
@@ -210,8 +210,13 @@ Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedb
 Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic` and all `adtp-ftcp-*` (`driver`, `tun`, `raw`) carriers are supported:
 
 - **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
-- **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), promote to `Active`, and only then send `PathAbandon` (`0x0F`) and drain the retiring path for zero-loss cutover.
-- **Shared congestion control & per-path RACK**: all active paths share one congestion window and pacer (never scaled by `N`), while `ArqSender` tracks loss and reordering per `path_id` so cross-path RTT skew does not trigger spurious retransmissions.
+- **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), and only then carry data. A replaced 5-tuple is still accepted for 6 seconds, so packets in flight are not lost.
+- **Independent paths**: every path has its own packet numbers, ACKs, RTT, loss detection, congestion control, pacer, FEC and MTU. Streams are shared by all paths. When the 5-tuples take different routes, throughput comes close to the sum of the routes. The path number is in the top 3 bits of the packet number and adds no bytes.
+- **Fast paths first**: a slower path helps only when more data is waiting than the faster ones can send in time. Interactive traffic stays on the fastest path.
+- **One path per bottleneck**: when several paths go through the same bottleneck queue, only one carries data. The others stand by and are tested again from time to time, so the connection takes about as much as a single flow. This takes a few seconds of steady traffic to find out. Until then it takes more.
+- **Failover**: a path that does not answer for a whole PTO gets no more data and is pinged. If that stays without an answer too, its unacknowledged data moves to the other paths, and the client gives it a new 5-tuple.
+
+Several sockets are no faster when all 5-tuples take the same route. They are worth it when routes have separate limits, or when each 5-tuple is limited on its own. If the shared bottleneck has only a small buffer, four sockets in FEC mode can take more than a single flow, resend more, and stall for seconds in rare cases. Start with two.
 
 ## Configuration
 

@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 use super::connection::AdtpConnection;
 use super::pool::PoolInner;
+use crate::arq::RttEstimator;
 use crate::clock::Instant;
 
 /// Silence of the server after which its connection is in doubt, at least and at most.
@@ -26,10 +27,21 @@ const MAX_PAUSE: Duration = Duration::from_secs(15);
 /// `Some` while the server owes an answer for too long, with the patience that ran out.
 pub(super) type Doubt = watch::Receiver<Option<Duration>>;
 
+/// How long the server may take to answer.
+///
+/// A young connection knows its round trip but not yet how much that varies, and assumes half of
+/// it. Three probe timeouts would be nine round trips then. Two are enough: by then the first
+/// packet and a `PING` have had the time for an answer, and doubt alone ends nothing.
+pub(super) fn patience(rtt: &RttEstimator) -> Duration {
+    // The probe timeout has an upper limit, so it is too short on extremely slow paths.
+    let slow = Duration::from_micros(rtt.srtt_us.saturating_mul(3));
+    (rtt.pto() * 2).max(slow).clamp(PATIENCE.0, PATIENCE.1)
+}
+
 /// Watches in the driver whether the server answers.
 pub(super) struct Liveness {
     doubt: watch::Sender<Option<Duration>>,
-    /// When the oldest packet was sent that asks for an answer, with nothing heard since.
+    /// Since when the server owes an answer without anything heard from it.
     waiting_since: Option<Instant>,
     pings: u32,
 }
@@ -50,9 +62,12 @@ impl Liveness {
         }
     }
 
+    /// Call this after the acknowledgements of a packet are processed. `owed` tells whether some
+    /// are still missing: the packet can be older than what waits for them.
     #[inline]
-    pub(super) fn heard(&mut self) {
-        if self.waiting_since.take().is_some() {
+    pub(super) fn heard(&mut self, now: Instant, owed: bool) {
+        self.waiting_since = owed.then_some(now);
+        if self.pings > 0 {
             self.pings = 0;
             if self.doubt.borrow().is_some() {
                 self.doubt.send_replace(None);
@@ -61,11 +76,10 @@ impl Liveness {
     }
 
     /// Whether to send a `PING` now. Lost ones are not sent again, so one is not enough.
-    pub(super) fn tick(&mut self, now: Instant, pto: Duration) -> bool {
+    pub(super) fn tick(&mut self, now: Instant, patience: Duration) -> bool {
         let Some(since) = self.waiting_since else {
             return false;
         };
-        let patience = (pto * 3).clamp(PATIENCE.0, PATIENCE.1);
         let silence = now.saturating_duration_since(since);
         if silence >= patience && self.doubt.borrow().is_none() {
             self.doubt.send_replace(Some(patience));
@@ -101,8 +115,10 @@ pub(super) async fn watch_over(pool: Weak<PoolInner>, conn: AdtpConnection, mut 
             tracing::info!(cid = conn.cid(), reason, "adtp connection is dead");
             conn.abandon(reason);
             conn.closed().await;
+            pool.changed();
+        } else {
+            pool.regained();
         }
-        pool.changed();
     }
 }
 
@@ -141,36 +157,50 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const SEC: Duration = Duration::from_secs(1);
 
     #[test]
     fn doubts_after_unanswered_pings_and_trusts_the_first_answer() {
         let (tx, doubt) = watch::channel(None);
         let mut live = Liveness::new(tx);
         let start = Instant::now();
-        assert!(!live.tick(start + MS * 60_000, MS * 50), "nothing was sent");
+        assert!(
+            !live.tick(start + MS * 60_000, MS * 1000),
+            "nothing was sent"
+        );
         live.sent(start);
         live.sent(start + MS * 900);
         let pings: Vec<u32> = (0..=999)
-            .filter(|ms| live.tick(start + MS * *ms, MS * 50))
+            .filter(|ms| live.tick(start + MS * *ms, MS * 1000))
             .collect();
         assert_eq!(pings, [334, 667]);
         assert!(doubt.borrow().is_none());
-        assert!(live.tick(start + MS * 1001, MS * 50));
+        assert!(live.tick(start + MS * 1001, MS * 1000));
         assert_eq!(*doubt.borrow(), Some(MS * 1000));
-        live.heard();
+        live.heard(start + MS * 1500, true);
         assert!(doubt.borrow().is_none());
-        assert!(!live.tick(start + MS * 5000, MS * 50));
+        assert!(!live.tick(start + MS * 1800, MS * 1000));
+        assert!(live.tick(start + MS * 2500, MS * 1000));
+        assert!(doubt.borrow().is_some(), "the rest was never answered");
+        live.heard(start + MS * 2600, false);
+        assert!(doubt.borrow().is_none());
+        assert!(!live.tick(start + MS * 5000, MS * 1000));
     }
 
     #[test]
-    fn waits_longer_on_slow_paths() {
-        let (tx, doubt) = watch::channel(None);
-        let mut live = Liveness::new(tx);
-        let start = Instant::now();
-        live.sent(start);
-        live.tick(start + MS * 2399, MS * 800);
-        assert!(doubt.borrow().is_none());
-        live.tick(start + MS * 2400, MS * 800);
-        assert!(doubt.borrow().is_some());
+    fn waits_longer_on_slow_and_unsteady_paths() {
+        let after = |rtts: &[u64]| {
+            let mut rtt = RttEstimator::default();
+            for ms in rtts {
+                rtt.update(ms * 1000, 0);
+            }
+            patience(&rtt)
+        };
+        assert_eq!(after(&[50]), SEC);
+        assert_eq!(after(&[200]), MS * 1200);
+        assert_eq!(after(&[200; 20]), SEC);
+        assert!(after(&[100, 900, 100, 900, 100, 900]) >= MS * 1800);
+        assert_eq!(after(&[1500]), MS * 4500);
+        assert_eq!(after(&[2500]), SEC * 5);
     }
 }

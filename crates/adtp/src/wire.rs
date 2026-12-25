@@ -1131,19 +1131,20 @@ pub fn open_short_packet_into<'a>(
 
 /// Open a steady-state 1-RTT `Short` packet into an owned `Bytes` payload without copying on
 /// `CipherSuite::None` (slices directly from `pkt`) and with a single exact-sized buffer on AEAD.
+/// `full_pn` expands the packet number of the header.
 pub fn open_short_packet_bytes(
     keys: &DirectionKeys,
-    largest_pn: u64,
+    full_pn: impl FnOnce(u32) -> u64,
     pkt: &Bytes,
 ) -> Result<(PacketHeader, u64, Bytes)> {
-    open_data_packet_bytes(PacketType::Short, keys, largest_pn, pkt)
+    open_data_packet_bytes(PacketType::Short, keys, full_pn, pkt)
 }
 
 /// Open a packet of type `Short` or `EarlyData`.
 pub fn open_data_packet_bytes(
     pkt_type: PacketType,
     keys: &DirectionKeys,
-    largest_pn: u64,
+    full_pn: impl FnOnce(u32) -> u64,
     pkt: &Bytes,
 ) -> Result<(PacketHeader, u64, Bytes)> {
     if pkt.len() < BASE_HDR_LEN {
@@ -1169,7 +1170,7 @@ pub fn open_data_packet_bytes(
     }
 
     if keys.suite.is_none() {
-        let full_pn = decode_pn_u32(largest_pn, pre_hdr.pn);
+        let full_pn = full_pn(pre_hdr.pn);
         return Ok((pre_hdr, full_pn, pkt.slice(BASE_HDR_LEN..)));
     }
 
@@ -1183,7 +1184,7 @@ pub fn open_data_packet_bytes(
     tag.copy_from_slice(&pkt[tag_start..]);
     keys.apply_header_hp(&mut hdr_bytes, &tag);
     let hdr = PacketHeader::decode(&hdr_bytes)?;
-    let full_pn = decode_pn_u32(largest_pn, hdr.pn);
+    let full_pn = full_pn(hdr.pn);
 
     let mut plain = pkt[BASE_HDR_LEN..tag_start].to_vec();
     keys.open_in_place_slice(full_pn, &hdr_bytes, plain.as_mut_slice(), &tag)?;
@@ -1244,8 +1245,6 @@ pub enum Frame {
     PathResponse {
         data: [u8; 8],
     },
-    /// Signals that the sender is retiring the path on which this packet arrived (`0x0F`).
-    PathAbandon,
     Close {
         error_code: u64,
         reason: String,
@@ -1303,7 +1302,6 @@ impl Frame {
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
                 | Frame::FecFeedback { .. }
-                | Frame::PathAbandon
         )
     }
 
@@ -1371,7 +1369,6 @@ impl Frame {
                 out.push(0x07);
                 out.extend_from_slice(data);
             }
-            Frame::PathAbandon => out.push(0x0F),
             Frame::Close { error_code, reason } => {
                 out.push(0x08);
                 encode_varint(*error_code, out);
@@ -1510,7 +1507,6 @@ impl Frame {
                 data.copy_from_slice(slice);
                 Ok(Frame::PathResponse { data })
             }
-            0x0F => Ok(Frame::PathAbandon),
             0x08 => {
                 let error_code = read_varint_at(buf, pos)?;
                 let len = read_varint_at(buf, pos)? as usize;
@@ -1842,7 +1838,6 @@ mod tests {
             },
             Frame::PathChallenge { data: [1; 8] },
             Frame::PathResponse { data: [2; 8] },
-            Frame::PathAbandon,
             Frame::Close {
                 error_code: 0,
                 reason: "bye".into(),

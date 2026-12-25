@@ -71,6 +71,23 @@ async fn a_restarted_server_costs_about_a_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restarted_server_is_noticed_with_several_sockets() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let net = Net::new(RTT / 2);
+        let (server, mut client) = configs(mode, CipherSuite::None, false);
+        client.sockets = 4;
+        net.serve(server.clone());
+        let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+        let mut old = visit(&pool).await;
+        sleep(SEC * 3).await;
+        net.serve(server);
+        let error = timeout(SEC * 5, echo(&mut old)).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("does not know"), "{error}");
+        visit(&pool).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_flow_does_not_wait_for_the_verdict() {
     let net = Net::new(RTT / 2);
     let (server, client) = plain();
@@ -85,7 +102,8 @@ async fn a_new_flow_does_not_wait_for_the_verdict() {
         (!asked).then_some(Duration::ZERO)
     });
     old.write_all(b"lost").await.unwrap();
-    sleep(SEC + Duration::from_millis(100)).await;
+    // The doubt comes 1.2 seconds after the last packet of the old server.
+    sleep(SEC * 3 / 2).await;
     let start = Instant::now();
     visit(&pool).await;
     assert!(start.elapsed() < RTT * 5 / 2, "{:?}", start.elapsed());
@@ -137,7 +155,9 @@ async fn an_outage_of_seconds_ends_nothing() {
             assert_eq!(pool.get_connection().await.unwrap().cid(), cid);
         }
         echo(&mut stream).await.unwrap();
-        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        // When the network is back, the CLIENT_HELLO of the new flow can arrive before the old
+        // connection is heard. The client drops it then, but the server has answered it.
+        assert!(accepted.load(Ordering::Relaxed) <= 4);
     }
 }
 
@@ -157,6 +177,43 @@ async fn heavy_loss_ends_nothing() {
     for _ in 0..200 {
         echo(&mut stream).await.unwrap();
     }
+}
+
+/// Between 0.2 and 1.8 seconds for every round trip, in any order.
+#[tokio::test(start_paused = true)]
+async fn jitter_ends_nothing() {
+    let net = Net::new(RTT / 2);
+    let (server, client) = plain();
+    net.serve(server);
+    let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+    let mut stream = visit(&pool).await;
+    let mut n = 0u32;
+    net.set_rule(move |_, _, _| {
+        n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        Some(Duration::from_millis(u64::from((n >> 16) % 800)))
+    });
+    for i in 0..200 {
+        echo(&mut stream).await.unwrap();
+        sleep(SEC * (i % 4)).await;
+    }
+}
+
+/// Every answer takes longer than the usual patience.
+#[tokio::test(start_paused = true)]
+async fn a_very_slow_path_keeps_its_connection() {
+    let net = Net::new(SEC);
+    let (server, client) = plain();
+    let accepted = net.serve(server);
+    let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+    let mut stream = visit(&pool).await;
+    let cid = pool.get_connection().await.unwrap().cid();
+    let before = accepted.load(Ordering::Relaxed);
+    for i in 0..20 {
+        echo(&mut stream).await.unwrap();
+        sleep(SEC * (i % 4)).await;
+        assert_eq!(pool.get_connection().await.unwrap().cid(), cid);
+    }
+    assert_eq!(accepted.load(Ordering::Relaxed), before);
 }
 
 /// The server lives and knows the connection, but its 5-tuple is blocked.
