@@ -5,7 +5,17 @@ sidebar_position: 7
 
 # dns
 
-```yaml
+```yaml typical
+dns:
+  enable: true
+  ns:                                      # Upstream servers
+    - 'https://dns.example.org/dns-query'
+    - '198.51.100.53'                      # Also resolves the domain above
+  fake-ip-filter:                          # Domains answered with their real IP
+    - '+.home.arpa'
+```
+
+```yaml full
 dns:
   enable: true                                # Default: true. All options below are optional
   # listen: '127.0.0.1:1053'                  # TCP and UDP listen address. Default: 127.0.0.1:1053

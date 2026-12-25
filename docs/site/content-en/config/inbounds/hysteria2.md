@@ -8,7 +8,20 @@ tag: inbounds
 
 # Hysteria 2 inbound
 
-```yaml
+```yaml typical
+inbounds:
+  - name: local-hy2
+    type: hy2
+    listen: '0.0.0.0:443'
+    users:
+      - auth: '<auth password>'   # Password of the client
+    tls:
+      certs:
+        - cert-file: ./certs/fullchain.pem
+          key-file: ./certs/key.pem
+```
+
+```yaml full
 inbounds:
   - name: local-hy2                             # Unique name. Required
     type: hy2                                   # Required
@@ -19,7 +32,7 @@ inbounds:
       # - user: alice                           # Or refer to the top-level users
     # enable-udp: true                          # Relay UDP. Default: true
     # udp-idle-timeout: 60                      # Seconds, 2-600. Default: 60
-    <!-- quote: yaml-hy2-quic -->
+    # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
     #   enable-zero-rtt: false                  # Accept data in the first packet. Default: false
     #   # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
@@ -96,14 +109,17 @@ The QUIC congestion control and window settings. Optional.
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
-  alpn: [h3]
-  client-ca-file: ./certs/client-ca.pem
   certs:
     - cert-file: ./certs/fullchain.pem
       key-file: ./certs/key.pem
-      server-names: [a.example.org, '*.a.example.org']
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-server -->
+  # alpn: [h3]                                # Default: [h3]
 ```
 
 **`certs`**: `list of objects`
@@ -136,12 +152,27 @@ The CA used to verify client certificates. Setting it enables mTLS. Optional. On
 
 ### `type: masque`
 
-```yaml
+```yaml typical
 security:
   type: masque
   config:
-    type: proxy
+    type: proxy                    # Show another website to visitors
     url: 'http://127.0.0.1:8080'
+```
+
+```yaml full
+security:
+  type: masque
+  config:
+    type: string                          # '404' | string | file | proxy. Default: '404'
+    content: Hello                        # For string. Default: empty
+    status-code: 200                      # For string, 200-599 except 233. Default: 200
+    # headers: { X-Custom: value }        # For string. Default: none
+    # dir: ./www                          # For file. Required there
+    # url: 'http://127.0.0.1:8080'        # For proxy: http, https or unix. Required there
+    # enable-rewrite-host: false          # For proxy. Send the Host of url. Default: false
+    # enable-x-forwarded: false           # For proxy. Add X-Forwarded-*. Default: false
+    # disable-cert-verify: false          # For proxy. Default: false
 ```
 
 `config.type` decides what visitors see. Without `config` it is `'404'`:
@@ -152,6 +183,21 @@ security:
 | `string` | Fixed text | `content`, `status-code` (`200–599` except `233`, default `200`), `headers` (not `connection`, `transfer-encoding` or `content-length`) |
 | `file` | A static website | `dir` |
 | `proxy` | Another website | `url` (`http://`, `https://` or `unix:`), `enable-rewrite-host`, `enable-x-forwarded`, `disable-cert-verify` |
+
+## `quic`
+
+```yaml typical
+quic:
+  congestion: bbr
+  bbr-profile: standard
+```
+
+```yaml full
+<!-- quote: yaml-hy2-quic -->
+  disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
+  enable-zero-rtt: false                  # Accept data in the first packet. Default: false
+  # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
+```
 
 <!-- quote: hy2-quic -->
 

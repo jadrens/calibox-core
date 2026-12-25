@@ -4,8 +4,9 @@
 security:
   type: obfs
   config:
-    type: salamander
-    password: '<obfs password>'
+    type: salamander                      # The only value. Required
+    password: '<obfs password>'           # 4-4096 bytes, the same on both ends. Required
+    # max-packet-size: 1400               # 1208-65507. Default: no limit
 ```
 
 **`type`**: `string`

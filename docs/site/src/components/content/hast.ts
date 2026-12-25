@@ -4,6 +4,8 @@ export interface HastNode {
   value?: string;
   properties?: Record<string, unknown>;
   position?: { start: { line: number } };
+  /** The words after the language of a code block. */
+  data?: { meta?: string | null };
   children?: HastNode[];
 }
 

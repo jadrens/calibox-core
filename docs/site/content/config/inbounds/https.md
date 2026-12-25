@@ -8,7 +8,21 @@ tag: inbounds
 
 # HTTPS 入站
 
-```yaml
+```yaml typical
+inbounds:
+  - name: local-https
+    type: https
+    listen: '127.0.0.1:17892'
+    tls:
+      certs:
+        - cert-file: ./certs/fullchain.pem
+          key-file: ./certs/key.pem
+    users:
+      - username: my-username
+        password: my-password
+```
+
+```yaml full
 inbounds:
   - name: local-https                   # 名称，不能重复．必填
     type: https                         # 必填
@@ -16,6 +30,7 @@ inbounds:
     # interface-name: eth0              # 绑定网卡．默认：不绑定
     tls:                                # 必填
       <!-- quote: yaml-tls-server -->
+      # alpn: [http/1.1]                          # 默认：不协商
     <!-- quote: yaml-users -->
 ```
 
@@ -47,11 +62,17 @@ Basic 认证用户列表．可选，填写时不能为空列表．用户名不�
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
   certs:
     - cert-file: ./certs/fullchain.pem
       key-file: ./certs/key.pem
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-server -->
+  # alpn: [http/1.1]                          # 默认：不协商
 ```
 
 **`certs`**: `对象列表`

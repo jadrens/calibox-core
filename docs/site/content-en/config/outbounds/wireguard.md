@@ -8,7 +8,18 @@ tag: outbounds
 
 # WireGuard outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: upstream-wg
+    type: wireguard
+    server: wg.example.org
+    port: 51820
+    private-key: '<client private key>'
+    public-key: '<server public key>'
+    addresses: [10.0.0.2/32]              # Tunnel address of this device
+```
+
+```yaml full
 outbounds:
   - name: upstream-wg                           # Unique name. Required
     type: wireguard                             # Required

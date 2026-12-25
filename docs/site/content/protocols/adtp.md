@@ -270,55 +270,186 @@ ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` �
 
 ### 服务端配置
 
-```yaml
-inbounds:
-  - name: vless-adtp
-    type: vless                                 # 或 ss、ss2022
-    listen: '0.0.0.0:8443'
-    users:
-      - uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-server -->
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
-      config:
-        cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-server -->
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
 ```
 
 **`transport.type`**: `string`
 
-ADTP 的承载方式．
+<!-- quote: adtp/types -->
 
-- `adtp-udp`：标准 UDP，不需要特权．
-- `adtp-udp-obfs`：同样是 UDP，但用 `obfs-password` 加扰整个报文，不需要特权．
-- `adtp-udp-quic`：外形是 QUIC 的 UDP，不需要特权．见 [`adtp-udp-quic` 的伪装](#adtp-udp-quic-de-wei-zhuang)．
-- `adtp-ftcp-driver`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
-- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
-- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-server -->
 
-<!-- quote: adtp-server -->
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-target -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-udp-fallback -->
+
+<!-- quote: adtp/fields-tun -->
 
 ### 客户端配置
 
-```yaml
-outbounds:
-  - name: vless-adtp
-    type: vless                                 # 或 ss、ss2022
-    server: relay.example.org
-    port: 8443
-    uuid: '<UUID>'
+```yaml typical adtp-udp
+<!-- quote: adtp/yaml-example-client -->
     transport:
-      type: adtp-udp                            # 与服务端相同
-      config:
-        cipher: none                            # 与服务端相同．默认：none
-        # <!-- quote: yaml-adtp-common -->
-        # <!-- quote: yaml-adtp-client -->
+      <!-- quote: adtp/yaml-udp-client-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-client -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-client -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-client -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-client -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-client -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-client -->
 ```
 
 ADTP 出站不支持 `dialer-proxy` 和 `allowed-dialer-group`．
 
-<!-- quote: adtp-common -->
+<!-- quote: adtp/fields-common -->
 
-<!-- quote: adtp-client -->
+<!-- quote: adtp/fields-client -->
+
+<!-- quote: adtp/fields-obfs -->
+
+<!-- quote: adtp/fields-sni -->
+
+<!-- quote: adtp/fields-ftcp -->
+
+<!-- quote: adtp/fields-driver -->
+
+<!-- quote: adtp/fields-tun -->
+
+<!-- quote: adtp/unprivileged -->

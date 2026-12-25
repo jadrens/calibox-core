@@ -8,91 +8,229 @@ tag: inbounds
 
 # VLESS inbound
 
-```yaml
-inbounds:
-  - name: local-vless                           # Unique name. Required
-    type: vless                                 # Required
-    listen: '0.0.0.0:443'                       # IP:port or a list. Required
-    # interface-name: eth0                      # Bind to one interface. Default: not bound
-    users:                                      # At least one
-      - uuid: '<UUID>'                          # Must be unique
-        # transconf-override:                   # For this user, only with REALITY. Default: none
-        #   flow: xtls-rprx-vision              # Default: same as config
-        #   vision-seed: { packets: 2 }         # Default: same as config
-      # - user: alice                           # Or refer to the top-level users
-    # decryption: none                          # none | mlkem768x25519plus string. Default: none
-    # enable-udp: true                          # Default: true
-
-    transport:                                  # Only one transport is possible. Default: type tcp
-      type: dirtls-reality-vision               # Or reality-vision, without splice-secret
+```yaml typical dirtls-reality-vision
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: dirtls-reality-vision
       config:
-        server-names: [cover.example.org]       # SNIs of the target, or server-name for one. Required
-        target: 'cover.example.org:443'         # Website shown to others. Required
-        private-key: '<X25519 private key>'     # Required
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # Website shown to others
+        private-key: '<X25519 private key>'
+        splice-secret: '<splice secret>'
+        short-ids: ['<short id>']
+```
+
+```yaml full dirtls-reality-vision
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: dirtls-reality-vision
+      config:
         splice-secret: '<splice secret>'        # Same as in the client. Required
-        short-ids: ['<short id>']               # Or short-id for one. Default: one empty ID
-        # flow: xtls-rprx-vision                # The only value
-        # mldsa65-seed: '<ML-DSA-65 seed>'      # Post-quantum signature. Default: none
-        # max-time-diff: 60000                  # Allowed clock difference in ms, 0 is no limit. Default: 60000
-        # ver-limit:                            # Client versions to accept. Default: all
-        #   enable: true                        # Default: true
-        #   min: '1.8.0'                        # Default: no limit
-        #   max: '26.3.27'                      # Default: no limit
-        # xver: 0                               # PROXY protocol to target: 0 | 1 | 2. Default: 0
-        # fallbacks:                            # Other targets for matching connections. Default: []
-        #   - dest: '127.0.0.1:8443'            # Like target. Required
-        #     name: cover.example.org           # SNI. Default: any
-        #     alpn: h2                          # Default: any
-        #     path: /                           # Start of the HTTP path. Default: any
-        #     xver: 0                           # 0 | 1 | 2. Default: 0
-        #     rxcap:                            # Limit for data from the visitor. Default: none
-        #       after: 64 KiB                   # Not limited up to here. Default: 0
-        #       rate: 1 MiB/s                   # Default: no limit
-        #       burst-rate: 2 MiB/s             # Default: same as rate
-        #     txcap: { rate: 16 Mbps }          # Limit for data to the visitor. Default: none
-        <!-- quote: yaml-vision-seed -->
-        # enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
-        # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
-        #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
-        <!-- quote: yaml-tcp-congestion -->
+        <!-- quote: yaml-reality-server -->
+```
 
-    # transport:                                      # TLS with your own certificate
-    #   type: tls
-    #   config:
-    #     <!-- quote: yaml-tls-server -->
-    #     # alpn: [h2, http/1.1]                      # Default: none
-    #     # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+```yaml typical reality-vision
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality-vision
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # Website shown to others
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+```
 
-    # transport:                                        # WebSocket
-    #   type: wss                                       # Or ws, without the tls block
-    #   config:
-    #     <!-- quote: yaml-ws -->
-    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
-    #     tls:                                          # Required with wss
-    #       <!-- quote: yaml-tls-server -->
-    #       # alpn: [http/1.1]                          # Default: none
+```yaml full reality-vision
+<!-- quote: yaml-vless-inbound -->
 
-    # transport:                                        # XHTTP
-    #   type: xhttp
-    #   config:
-    #     <!-- quote: yaml-xhttp-common -->
-    #     <!-- quote: yaml-xhttp-server -->
-    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
-    #     tls:                                          # Default: none, plain HTTP
-    #       <!-- quote: yaml-tls-server -->
-    #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
+    transport:
+      type: reality-vision
+      config:
+        <!-- quote: yaml-reality-server -->
+```
 
-    # transport:                                # ADTP, for lossy links
-    #   type: adtp-udp                          # adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
-    #   config:
-    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
-    #     <!-- quote: yaml-adtp-common -->
-    #     <!-- quote: yaml-adtp-server -->
+```yaml typical tls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: tls
+      config:
+        certs:
+          - cert-file: ./certs/fullchain.pem
+            key-file: ./certs/key.pem
+```
 
-    # transport:                                # Raw TCP. The default
-    #   type: tcp
-    #   config:
-    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+```yaml full tls
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: tls
+      config:
+        <!-- quote: yaml-tls-server -->
+        # alpn: [h2, http/1.1]                      # Default: none
+        # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical ws
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: ws
+      config:
+        path: /ws
+```
+
+```yaml full ws
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: ws
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+```
+
+```yaml typical wss
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: wss
+      config:
+        path: /ws
+        tls:
+          certs:
+            - cert-file: ./certs/fullchain.pem
+              key-file: ./certs/key.pem
+```
+
+```yaml full wss
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: wss
+      config:
+        <!-- quote: yaml-ws -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        tls:                                          # Required with wss
+          <!-- quote: yaml-tls-server -->
+          # alpn: [http/1.1]                          # Default: none
+```
+
+```yaml typical xhttp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: xhttp
+      config:
+        path: /xhttp
+        tls:
+          certs:
+            - cert-file: ./certs/fullchain.pem
+              key-file: ./certs/key.pem
+```
+
+```yaml full xhttp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: xhttp
+      config:
+        <!-- quote: yaml-xhttp-common -->
+        <!-- quote: yaml-xhttp-server -->
+        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        tls:                                          # Default: none, plain HTTP
+          <!-- quote: yaml-tls-server -->
+          alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
+```
+
+```yaml typical adtp-udp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-server-typical -->
+```
+
+```yaml full adtp-udp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-server -->
+```
+
+```yaml typical adtp-udp-obfs
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server-typical -->
+```
+
+```yaml full adtp-udp-obfs
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-obfs-server -->
+```
+
+```yaml typical adtp-udp-quic
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server-typical -->
+```
+
+```yaml full adtp-udp-quic
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-udp-quic-server -->
+```
+
+```yaml typical adtp-ftcp-raw
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+```
+
+```yaml full adtp-ftcp-raw
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-raw-server -->
+```
+
+```yaml typical adtp-ftcp-driver
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
+```
+
+```yaml full adtp-ftcp-driver
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-driver-server -->
+```
+
+```yaml typical adtp-ftcp-tun
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
+```
+
+```yaml full adtp-ftcp-tun
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tun-server -->
+```
+
+```yaml typical tcp
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:      # The default, so transport can be left out
+      type: tcp
+```
+
+```yaml full tcp
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      type: tcp
+      config:
+        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
 ```
 
 A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -154,7 +292,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`wss`](#type-wss) | WebSocket over TLS |
 | [`xhttp`](#type-xhttp) | Carried in ordinary HTTP requests, like XHTTP in Xray |
 | `tcp` | Raw TCP. The default when `transport` is omitted |
-| [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+<!-- quote: adtp/table -->
 
 This field goes into the `config` of every type except `adtp-*`:
 
@@ -164,15 +302,23 @@ Whether to enable TCP Fast Open. Only supported on Linux and Android. Default va
 
 ### `type: dirtls-reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: dirtls-reality-vision
   config:
     server-names: [cover.example.org]
-    target: 'cover.example.org:443'
+    target: 'cover.example.org:443'       # Website shown to others
     private-key: '<X25519 private key>'
-    splice-secret: '<shared splice secret>'
+    splice-secret: '<splice secret>'
     short-ids: ['<short id>']
+```
+
+```yaml full
+transport:
+  type: dirtls-reality-vision
+  config:
+    splice-secret: '<splice secret>'        # Same as in the client. Required
+    <!-- quote: yaml-reality-server -->
 ```
 
 **`server-name` / `server-names`**: `string` / `list of strings`
@@ -234,14 +380,21 @@ TCP congestion control for each connection. Optional. If not specified, `dirtls-
 
 ### `type: reality-vision`
 
-```yaml
+```yaml typical
 transport:
   type: reality-vision
   config:
     server-names: [cover.example.org]
-    target: 'cover.example.org:443'
+    target: 'cover.example.org:443'       # Website shown to others
     private-key: '<X25519 private key>'
     short-ids: ['<short id>']
+```
+
+```yaml full
+transport:
+  type: reality-vision
+  config:
+    <!-- quote: yaml-reality-server -->
 ```
 
 `config` takes the same fields as [`dirtls-reality-vision`](#type-dirtls-reality-vision), with two differences:
@@ -251,13 +404,22 @@ transport:
 
 ### `type: tls`
 
-```yaml
+```yaml typical
 transport:
   type: tls
   config:
     certs:
       - cert-file: ./certs/fullchain.pem
         key-file: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: tls
+  config:
+    <!-- quote: yaml-tls-server -->
+    # alpn: [h2, http/1.1]                      # Default: none
+    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`certs`**: `list of objects`
@@ -278,11 +440,19 @@ The CA used to verify client certificates. Optional. Only one of the two fields 
 
 ### `type: ws`
 
-```yaml
+```yaml typical
 transport:
   type: ws
   config:
     path: /ws
+```
+
+```yaml full
+transport:
+  type: ws
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -303,7 +473,7 @@ The HTTP header that carries early data. Default value is `Sec-WebSocket-Protoco
 
 ### `type: wss`
 
-```yaml
+```yaml typical
 transport:
   type: wss
   config:
@@ -314,6 +484,17 @@ transport:
           key-file: ./certs/key.pem
 ```
 
+```yaml full
+transport:
+  type: wss
+  config:
+    <!-- quote: yaml-ws -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    tls:                                          # Required with wss
+      <!-- quote: yaml-tls-server -->
+      # alpn: [http/1.1]                          # Default: none
+```
+
 Takes every field of [`ws`](#type-ws), plus:
 
 **`tls`**: [`object`](#type-tls)
@@ -322,16 +503,27 @@ The TLS settings. Required. The fields are the same as `config` of [`type: tls`]
 
 ### `type: xhttp`
 
-```yaml
+```yaml typical
 transport:
   type: xhttp
   config:
     path: /xhttp
-    mode: auto
     tls:
       certs:
         - cert-file: ./certs/fullchain.pem
           key-file: ./certs/key.pem
+```
+
+```yaml full
+transport:
+  type: xhttp
+  config:
+    <!-- quote: yaml-xhttp-common -->
+    <!-- quote: yaml-xhttp-server -->
+    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    tls:                                          # Default: none, plain HTTP
+      <!-- quote: yaml-tls-server -->
+      alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
 ```
 
 **`path`**: `string`
@@ -354,28 +546,7 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 
 <!-- quote: xhttp-server -->
 
-### `type: adtp-*`
-
-```yaml
-transport:
-  type: adtp-udp
-  config:
-    mode: fec
-    startup: normal
-```
-
-- `adtp-udp`: plain UDP. No privileges are required.
-- `adtp-udp-obfs`: UDP with every datagram scrambled by `obfs-password`. No privileges are required.
-- `adtp-udp-quic`: UDP that looks like QUIC. No privileges are required. Requires `psks` and a `cipher` other than `none`.
-- `adtp-ftcp-driver`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
-- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
-- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
-
-All of them take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details.
-
-<!-- quote: adtp-common -->
-
-<!-- quote: adtp-server -->
+<!-- quote: adtp/sections-server -->
 
 <!-- quote: vision-seed -->
 

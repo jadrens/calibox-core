@@ -5,7 +5,14 @@ sidebar_position: 2
 
 # config
 
-```yaml
+```yaml typical
+config:
+  data-dir: .       # Folder of databases, Geo data and rule files
+  mode: rule        # Choose the outbound by the rules in route
+  log-level: info
+```
+
+```yaml full
 config:
   data-dir: .                                    # Directory for databases, Geo data, rule files and scripts. Default: .
   mode: rule                                     # rule | global | direct. Default: rule

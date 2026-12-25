@@ -5,7 +5,14 @@ sidebar_position: 2
 
 # config / 内核配置
 
-```yaml
+```yaml typical
+config:
+  data-dir: .       # 数据库、Geo 数据和规则文件的目录
+  mode: rule        # 按 route 的规则选择出站
+  log-level: info
+```
+
+```yaml full
 config:
   data-dir: .                                    # 存放数据库、Geo 数据、规则文件和脚本的目录．默认：.
   mode: rule                                     # rule | global | direct．默认：rule

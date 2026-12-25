@@ -8,7 +8,16 @@ tag: outbounds
 
 # Hysteria 2 outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: upstream-hy2
+    type: hy2
+    server: hy2.example.org
+    port: 443
+    password: '<auth password>'
+```
+
+```yaml full
 outbounds:
   - name: upstream-hy2                          # Unique name. Required
     type: hy2                                   # Required
@@ -17,7 +26,7 @@ outbounds:
     password: '<auth password>'                 # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Default: true
-    <!-- quote: yaml-hy2-quic -->
+    # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
     #   enable-zero-rtt: false                  # Send data in the first packet. Default: false
     #   # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
@@ -106,10 +115,16 @@ The QUIC congestion control and window settings. Optional.
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
-  server-name: hy2.example.org
-  ca-file: ./certs/ca.pem
+  server-name: hy2.example.org   # Must match the certificate of the server
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-client -->
+  # pin-sha256: '<SHA-256 in hex>'            # Also check this fingerprint. Default: none
+  # alpn: [h3]                                # Default: [h3]
 ```
 
 **`server-name`**: `string`
@@ -148,6 +163,22 @@ The ECHConfigList in Base64. Optional. Setting it disables Chrome Parrot.
 | [`obfs`](#type-obfs) | Scrambles packets so they do not look like QUIC |
 
 <!-- quote: hy2-obfs -->
+
+## `quic`
+
+```yaml typical
+quic:
+  congestion: bbr
+  bbr-profile: standard
+```
+
+```yaml full
+<!-- quote: yaml-hy2-quic -->
+  disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
+  enable-zero-rtt: false                  # Send data in the first packet. Default: false
+  # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
+  # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
+```
 
 <!-- quote: hy2-quic -->
 

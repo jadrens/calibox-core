@@ -8,7 +8,21 @@ tag: inbounds
 
 # HTTPS inbound
 
-```yaml
+```yaml typical
+inbounds:
+  - name: local-https
+    type: https
+    listen: '127.0.0.1:17892'
+    tls:
+      certs:
+        - cert-file: ./certs/fullchain.pem
+          key-file: ./certs/key.pem
+    users:
+      - username: my-username
+        password: my-password
+```
+
+```yaml full
 inbounds:
   - name: local-https                   # Unique name. Required
     type: https                         # Required
@@ -16,6 +30,7 @@ inbounds:
     # interface-name: eth0              # Bind to one interface. Default: not bound
     tls:                                # Required
       <!-- quote: yaml-tls-server -->
+      # alpn: [http/1.1]                          # Default: not negotiated
     <!-- quote: yaml-users -->
 ```
 
@@ -47,11 +62,17 @@ The users for Basic authentication. Optional. If set, the list must not be empty
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
   certs:
     - cert-file: ./certs/fullchain.pem
       key-file: ./certs/key.pem
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-server -->
+  # alpn: [http/1.1]                          # Default: not negotiated
 ```
 
 **`certs`**: `list of objects`
