@@ -165,12 +165,12 @@ The client makes the connection ID in its first datagram from the PSK. To others
 
 With `target`, the server also starts a handshake with that website once an hour, with the `sni` of its clients. It notes the form of the ServerHello and the number and sizes of the datagrams, and copies them in its own full handshakes. Without `target` it uses a fixed, common shape.
 
-Relaying has limits. There are at most 512 strangers at a time, and at most 256 new ones per second. A stranger is dropped after 60 idle seconds, or after 10 while the address is not verified. An unverified address gets at most 3 times the bytes that it sent. `target` must not be the listener itself. The server's own clients never go through the website.
+Relaying has limits. There are at most 512 strangers at a time, and at most 256 new ones per second. A stranger is dropped after 60 idle seconds, or after 10 while the address is not verified. An unverified address gets at most 3 times the bytes that it sent. `target` must not be the listener itself. The sockets towards the website use the `routing-mark` and `interface-name` of the inbound. If the website runs on the same machine, `interface-name` does not apply, because that interface does not lead there. The server's own clients never go through the website.
 
 Replay protection has these requirements:
 
 - The clocks of client and server must not differ by more than 5 minutes. Otherwise the client counts as a stranger, and the server logs a warning.
-- After a restart, the server refuses openings that were made before it. A client whose clock is slow has to wait that much longer until it can connect.
+- After a restart, the server refuses openings that were made before it. A client whose clock is slow has to wait that much longer until it can connect. If its clock is fast, its openings from just before the restart still pass. With a clock that is 20 seconds fast, an opening recorded in the last 20 seconds before the restart can be replayed once more. Whoever replays it gets an answer in the right form, but no certificate and no usable connection. Keep the clocks of clients right.
 - If several servers share a PSK, an opening recorded at one can be replayed once at another. Use a different PSK for every server.
 
 #### What still differs
