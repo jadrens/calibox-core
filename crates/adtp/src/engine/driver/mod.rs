@@ -75,6 +75,7 @@ pub(super) struct ConnDriver {
     pub(super) ctrl_queue: VecDeque<Frame>,
     pub(super) retransmit_queue: VecDeque<(Frame, u8)>,
     pub(super) pending_repairs: VecDeque<crate::fec::FecRepair>,
+    pub(super) repair_stagger_at: Option<Instant>,
     pub(super) datagram_queue: VecDeque<Bytes>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) keepalive: Duration,
@@ -262,6 +263,7 @@ impl ConnDriver {
             ctrl_queue: VecDeque::new(),
             retransmit_queue: VecDeque::new(),
             pending_repairs: VecDeque::new(),
+            repair_stagger_at: None,
             datagram_queue: VecDeque::new(),
             stats: p.stats,
             keepalive: p.keepalive,
@@ -348,7 +350,7 @@ impl ConnDriver {
 
     pub(super) fn take_fec_feedback_frame(&mut self, now: Instant) -> Option<Frame> {
         if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl {
-            let min_iv = Duration::from_micros((self.arq.rtt.srtt_us / 4).clamp(12_000, 40_000));
+            let min_iv = Duration::from_micros((self.arq.rtt.srtt_us / 8).clamp(8_000, 20_000));
             fec_dec
                 .take_feedback_at(now, min_iv)
                 .map(|(first_sn, len, needed)| Frame::FecFeedback {
@@ -362,9 +364,16 @@ impl ConnDriver {
     }
 
     fn fec_tail_at(&self) -> Option<Instant> {
-        match &self.ctrl {
+        let tail = match &self.ctrl {
             ModeController::Fec { fec_enc, .. } => fec_enc.tail_at(),
             ModeController::Retransmit { .. } => None,
+        };
+        let stagger = (!self.pending_repairs.is_empty())
+            .then_some(self.repair_stagger_at)
+            .flatten();
+        match (tail, stagger) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 

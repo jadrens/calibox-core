@@ -1480,12 +1480,15 @@ async fn segmented_fallback_requeues_partial_send() {
     client.fail_every.store(4, Ordering::Relaxed);
     let listener = AdtpListener::with_carrier(base_server_config(addr), server).unwrap();
     let srv = spawn_echo_server(listener);
-    let pool = AdtpClientPool::with_carrier(base_client_config(addr), client.clone()).unwrap();
+    let mut cli_cfg = base_client_config(addr);
+    cli_cfg.startup_overrides.initial_pacing_mib_s = Some(128);
+    let pool = AdtpClientPool::with_carrier(cli_cfg, client.clone()).unwrap();
     let conn = pool.connect().await.unwrap();
+    echo_roundtrip(&conn, 4096).await;
     client.fail_budget.store(8, Ordering::Relaxed);
     tokio::time::timeout(
         Duration::from_secs(20),
-        echo_roundtrip(&conn, 512 * 1024 + 3),
+        echo_roundtrip(&conn, 1024 * 1024 + 3),
     )
     .await
     .unwrap();

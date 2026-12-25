@@ -248,6 +248,7 @@ impl ConnDriver {
                             now,
                         );
                         if !repairs.is_empty() {
+                            self.repair_stagger_at = None;
                             self.pending_repairs.extend(repairs);
                             self.tx_notify.notify_one();
                         }

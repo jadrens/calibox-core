@@ -282,7 +282,13 @@ impl ConnDriver {
         if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
             && let Some(repair) = fec_enc.tail_repair(now)
         {
+            self.repair_stagger_at = None;
             self.pending_repairs.push_back(repair);
+            for _ in 0..fec_enc.extra_burst_tail_repairs() {
+                if let Some(extra) = fec_enc.repair() {
+                    self.pending_repairs.push_back(extra);
+                }
+            }
         }
         let repair_pacer_deadline = self.send_due_repairs().await;
 
@@ -434,7 +440,29 @@ impl ConnDriver {
             if protected && let ModeController::Fec { fec_enc, .. } = &self.ctrl {
                 Frame::FecSource { sn: fec_enc.next_sn() }.encode(&mut self.tx_plain_buf);
             }
-            if has_datagram && let ModeController::Fec { optimizer, .. } = &mut self.ctrl {
+            if has_datagram
+                && let ModeController::Fec {
+                    optimizer,
+                    fec_enc,
+                    fec_policy: FecPolicy::Auto,
+                    last_redundancy_bps,
+                    ..
+                } = &mut self.ctrl
+            {
+                optimizer.note_datagram_sent(pacer_now);
+                if !fec_enc.active() {
+                    optimizer.refresh_plan();
+                    let bps = (optimizer.repair_share() * 10_000.0)
+                        .round()
+                        .clamp(0.0, 6500.0) as u16;
+                    if bps > 0 {
+                        *last_redundancy_bps = bps;
+                        fec_enc.set_redundancy(bps);
+                    }
+                }
+            } else if has_datagram
+                && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
+            {
                 optimizer.note_datagram_sent(pacer_now);
             }
 
@@ -492,7 +520,16 @@ impl ConnDriver {
                 .await
             {
                 self.on_send_error(&e, Instant::now());
-                self.requeue_unsent(packet.frames, packet.retx_gen);
+                let frames = if super::super::types::is_msg_too_big(&e) {
+                    packet
+                        .frames
+                        .into_iter()
+                        .filter(|f| !matches!(f, Frame::Datagram { .. }))
+                        .collect()
+                } else {
+                    packet.frames
+                };
+                self.requeue_unsent(frames, packet.retx_gen);
                 break;
             }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
@@ -554,8 +591,18 @@ impl ConnDriver {
                 } = &mut self.ctrl
             {
                 fec_enc.push(pn, &self.tx_plain_buf, pacer_now);
+                let mut pushed_proactive = false;
                 while let Some(repair) = fec_enc.next_repair() {
                     self.pending_repairs.push_back(repair);
+                    pushed_proactive = true;
+                }
+                if pushed_proactive
+                    && has_datagram
+                    && fec_enc.gap() >= Duration::from_millis(2)
+                    && self.pending_repairs.len() <= 2
+                {
+                    let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
+                    self.repair_stagger_at = Some(pacer_now + stagger);
                 }
                 for _ in 0..selective {
                     if let Some(repair) = fec_enc.repair() {
@@ -601,6 +648,12 @@ impl ConnDriver {
     /// Send queued repairs as fast as the pacer lets them, never in a burst a policer would
     /// drop. Returns when to go on if some are left.
     async fn send_due_repairs(&mut self) -> Option<Instant> {
+        if let Some(at) = self.repair_stagger_at {
+            if !self.pending_repairs.is_empty() && Instant::now() < at {
+                return Some(at);
+            }
+            self.repair_stagger_at = None;
+        }
         while !self.pending_repairs.is_empty() {
             if self.pacer.rate(self.ctrl.pacing_rate_bps()) < 500_000_000 {
                 let now = Instant::now();

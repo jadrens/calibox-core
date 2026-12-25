@@ -1129,13 +1129,17 @@ impl UtilityOptimizer {
             } else {
                 (1.5 * base_min_loss + 0.05).max(0.12)
             };
-            self.startup_loss_random = rate_grew
+            let burst_hold_random = self.startup_loss_random
+                && obs.burst_len >= 3.0
+                && self.cold_start_plateau <= 1;
+            self.startup_loss_random = (rate_grew || burst_hold_random)
                 && eff_q_us < 4_000.0
                 && instant_q_us < 6_000.0
                 && instant_loss < loss_ceiling;
 
             let p_eff = self.effective_loss();
             self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
+            self.refresh_plan();
 
             let q_exit_us = (4_000.0_f64).max(0.10 * self.d0_us);
             let queue_exit = !is_ultra_low_rtt
@@ -1218,11 +1222,13 @@ impl UtilityOptimizer {
             } else if self.startup_loss_random {
                 // The wire, repairs included, runs at the clean path's gain.
                 let gain = 1.0 + self.startup_growth_gain;
-                self.x = (self.x * gain).min(gain / (1.0 + self.y)).max(1.0);
+                let wire_y = self.output_y();
+                self.x = (self.x * gain).min(gain / (1.0 + wire_y)).max(1.0);
             } else if instant_loss >= 0.03 || self.p_base >= 0.02 {
                 let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
                 let wire_push = 2.15 + 0.50 * dial_pos;
-                let x_loss_cap = (wire_push / (1.0 + self.y)).clamp(1.35, 2.45);
+                let wire_y = self.output_y();
+                let x_loss_cap = (wire_push / (1.0 + wire_y)).clamp(1.35, 2.45);
                 let x_step = 1.35 + 0.35 * dial_pos;
                 self.x = (self.x * x_step).min(x_loss_cap);
                 let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);

@@ -207,6 +207,8 @@ pub struct FecEncoder {
     credit: i32,
     /// Packets sent after the last repair.
     fresh: u32,
+    /// Consecutive packets in the current burst (gap <= 20 ms).
+    burst_pkts: u32,
     /// Smoothed time between packets.
     gap: Duration,
 }
@@ -228,6 +230,7 @@ impl FecEncoder {
             redundancy_bps,
             credit: 0,
             fresh: 0,
+            burst_pkts: 0,
             gap: Duration::ZERO,
         }
     }
@@ -240,10 +243,15 @@ impl FecEncoder {
         self.window.len()
     }
 
+    pub fn gap(&self) -> Duration {
+        self.gap
+    }
+
     pub fn set_redundancy(&mut self, bps: u16) {
         if bps == 0 {
             self.credit = 0;
             self.fresh = 0;
+            self.burst_pkts = 0;
         }
         self.redundancy_bps = bps;
     }
@@ -261,8 +269,16 @@ impl FecEncoder {
     /// Record a protected packet that was sent.
     pub fn push(&mut self, pn: u64, plain: &[u8], now: Instant) {
         if let Some(last) = self.window.back() {
-            let gap = now.saturating_duration_since(last.sent).min(self.span);
+            let prev_gap = now.saturating_duration_since(last.sent);
+            if prev_gap > Duration::from_millis(20) {
+                self.burst_pkts = 1;
+            } else {
+                self.burst_pkts = self.burst_pkts.saturating_add(1);
+            }
+            let gap = prev_gap.min(self.span);
             self.gap = (self.gap * 3 + gap) / 4;
+        } else {
+            self.burst_pkts = 1;
         }
         let mut symbol = self.pool.pop().unwrap_or_default();
         write_symbol(pn, plain, &mut symbol);
@@ -303,7 +319,12 @@ impl FecEncoder {
     pub fn tail_at(&self) -> Option<Instant> {
         let last = self.window.back()?;
         let wait = (self.gap * 2).clamp(Duration::from_millis(2), Duration::from_millis(20));
-        (self.active() && self.fresh > 0 && self.credit >= 0).then(|| last.sent + wait)
+        let min_credit = if self.burst_pkts >= 12 && self.redundancy_bps >= 1_800 {
+            -(Self::REPAIR / 2)
+        } else {
+            0
+        };
+        (self.active() && self.fresh > 0 && self.credit >= min_credit).then(|| last.sent + wait)
     }
 
     /// A repair for the last packets of a flow that paused.
@@ -314,6 +335,22 @@ impl FecEncoder {
         self.advance_head(now);
         self.credit -= Self::REPAIR;
         self.repair()
+    }
+
+    /// Extra tail repairs emitted after `tail_repair` when a substantial burst ends on a lossy
+    /// path, preventing a full RTT stall if the final 2–3 packets are lost together.
+    pub fn extra_burst_tail_repairs(&mut self) -> usize {
+        let burst = self.burst_pkts;
+        self.burst_pkts = 0;
+        if burst >= 24 && self.redundancy_bps >= 3_000 {
+            self.credit = (self.credit - Self::REPAIR).max(-Self::REPAIR);
+            2
+        } else if burst >= 12 && self.redundancy_bps >= 1_800 {
+            self.credit = (self.credit - Self::REPAIR / 2).max(-Self::REPAIR);
+            1
+        } else {
+            0
+        }
     }
 
     /// A repair over the current window, whatever the budget.

@@ -143,7 +143,17 @@ impl UtilityOptimizer {
         }
         let p = self.effective_loss().min(0.5);
         let needed = 1.25 * p / (1.0 - p) + 0.02;
-        y.max(needed.min(dial_redundancy_cap(self.dial)))
+        let base = y.max(needed.min(dial_redundancy_cap(self.dial)));
+        if self.dial <= 0
+            && self.l_burst >= 2.2
+            && self.src_pkt_rate >= 20.0
+            && (!self.has_bw_sample || self.src_byte_rate < 0.25 * self.bw_est_bps)
+        {
+            let burst_share =
+                ((self.l_burst * 1.05) / (0.042 * self.src_pkt_rate)).clamp(0.0, 0.58);
+            return base.max(burst_share);
+        }
+        base
     }
 
     /// Number of single-packet selective FEC repairs to emit for a short/interactive packet
@@ -214,7 +224,7 @@ impl UtilityOptimizer {
         self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)
     }
 
-    pub(super) fn refresh_plan(&mut self) {
+    pub(crate) fn refresh_plan(&mut self) {
         if !self.model_active() {
             return;
         }

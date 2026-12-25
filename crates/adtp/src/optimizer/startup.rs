@@ -178,13 +178,17 @@ impl UtilityOptimizer {
         self.startup_queued =
             rtt_us as f64 - self.d0_us > (self.d0_us / 16.0).clamp(4_000.0, 10_000.0);
         let Some(train) = &mut self.resume_train else {
-            if self.resume_cached_d0_us == 0.0 && !loss {
-                self.initial_train.observe(
-                    bytes,
-                    now.checked_sub(self.ack_delay).unwrap_or(now),
-                    self.d0_us as u64,
-                    self.overrides.initial_cwnd(self.startup),
-                );
+            if self.resume_cached_d0_us == 0.0 {
+                if loss && (rtt_us as f64) <= self.d0_us + 5_000.0 {
+                    self.initial_train.limit = None;
+                } else if !loss {
+                    self.initial_train.observe(
+                        bytes,
+                        now.checked_sub(self.ack_delay).unwrap_or(now),
+                        self.d0_us as u64,
+                        self.overrides.initial_cwnd(self.startup),
+                    );
+                }
             }
             return;
         };
@@ -397,9 +401,12 @@ impl UtilityOptimizer {
         // If loss & FEC ramp up mid-RTT during bold exponential ColdStart, trim `x` gently
         // so `x * (1 + y)` stays bounded without freezing ColdStart growth at 1.0x on 2-8%
         // random WAN loss.
-        if self.phase == OptPhase::ColdStart && self.y > 0.05 {
-            let wire_budget = if instant_loss > 0.12 { 1.70 } else { 2.10 };
-            let x_loss_cap = (wire_budget / (1.0 + self.y)).clamp(1.25, 1.85);
+        if self.phase == OptPhase::ColdStart
+            && !(self.startup_loss_random && !self.startup_queued)
+            && self.output_y() > 0.05
+        {
+            let wire_budget = if instant_loss > 0.12 { 1.85 } else { 2.15 };
+            let x_loss_cap = (wire_budget / (1.0 + self.output_y())).clamp(1.30, 2.00);
             self.x = self.x.min(x_loss_cap);
         }
         self.decision()
@@ -436,7 +443,8 @@ impl UtilityOptimizer {
                     .clamp(min_cwnd, MAX_CWND_BYTES);
                 let rtt_s = (self.d0_us / 1_000_000.0).max(0.002);
                 let cwnd_rate = cwnd_f / rtt_s;
-                let loss_active = self.p_fast >= 0.02 || self.p_base >= 0.02;
+                let loss_active =
+                    !self.startup_loss_random && (self.p_fast >= 0.02 || self.p_base >= 0.02);
                 let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
                 let cwnd_pace_mult = if self.resuming_from_cache {
                     1.0
