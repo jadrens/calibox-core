@@ -56,6 +56,8 @@ pub struct ConnectionStats {
     pub startup_profile: &'static str,
     pub active_streams: usize,
     pub peer_addr: SocketAddr,
+    pub active_paths: usize,
+    pub path_switches: u64,
 }
 
 impl Default for ConnectionStats {
@@ -92,6 +94,8 @@ impl Default for ConnectionStats {
             startup_profile: "base",
             active_streams: 0,
             peer_addr: "0.0.0.0:0".parse().unwrap(),
+            active_paths: 1,
+            path_switches: 0,
         }
     }
 }
@@ -186,6 +190,12 @@ pub(super) fn split_stream_frame(frame: Frame, max_data: usize) -> (Frame, Optio
     }
 }
 
+pub(super) struct InboundPkt {
+    pub(super) local_id: u16,
+    pub(super) src: SocketAddr,
+    pub(super) pkt: Bytes,
+}
+
 pub(super) enum ConnCommand {
     OpenStream {
         reply: tokio::sync::oneshot::Sender<Result<AdtpStream>>,
@@ -217,6 +227,11 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
         cipher_suites: cfg.cipher.preferred_list(),
         mode: cfg.mode,
         dial: cfg.dial,
+        target_sockets: cfg.sockets.clamp(1, 8),
+        max_paths: cfg
+            .sockets
+            .saturating_add(u8::from(cfg.hop_interval_sec > 0))
+            .clamp(1, 8),
     }
 }
 
@@ -238,6 +253,8 @@ pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) 
         cipher_suites: cfg.cipher.preferred_list(),
         mode,
         dial,
+        target_sockets: 1,
+        max_paths: cfg.max_paths.clamp(1, 8),
     }
 }
 

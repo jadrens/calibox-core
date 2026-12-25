@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -5,11 +8,11 @@ use crate::clock::Instant;
 
 use bytes::Bytes;
 use rand::RngCore;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_client};
 use crate::cc::RateCap;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, HopPorts};
 use crate::crypto::{
     BASE_HDR_LEN, DirectionKeys, EarlyKeys, SessionKeys, compute_transcript_hash,
     derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
@@ -25,9 +28,89 @@ use crate::wire::{
 use super::connection::AdtpConnection;
 use super::driver::{ConnDriver, ConnInitParams};
 use super::types::{
-    ConnectionStats, DATAGRAM_RX_QUEUE, RecvErrorAction, classify_recv_error, client_capabilities,
-    now_ms,
+    ConnectionStats, DATAGRAM_RX_QUEUE, InboundPkt, RecvErrorAction, classify_recv_error,
+    client_capabilities, now_ms,
 };
+
+/// Factory opening a fresh client-side `PacketCarrier` targeting `server_addr`
+/// (used by multi-socket `sockets > 1` and port-hopping `hop-interval-sec > 0`).
+pub type CarrierFactory = Arc<
+    dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = Result<Arc<dyn PacketCarrier>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Spawn an RX reader loop feeding `inbound_tx`, exiting cleanly when either `inbound_tx`
+/// closes or `stop_rx` flips to `true`.
+pub(super) fn spawn_client_rx_loop(
+    carrier: Arc<dyn PacketCarrier>,
+    local_id: u16,
+    cid: u32,
+    inbound_tx: mpsc::UnboundedSender<InboundPkt>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 65_535];
+        let mut recv_errors = 0u32;
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = inbound_tx.closed() => break,
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                res = carrier.recv_packet_bytes(&mut rbuf) => {
+                    match res {
+                        Ok((pkt, rsrc)) => {
+                            recv_errors = 0;
+                            if inbound_tx.send(InboundPkt { local_id, src: rsrc, pkt }).is_err() {
+                                break;
+                            }
+                            while let Some((pkt2, rsrc2)) = carrier.try_recv_packet_bytes() {
+                                if inbound_tx.send(InboundPkt { local_id, src: rsrc2, pkt: pkt2 }).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            recv_errors += 1;
+                            match classify_recv_error(&e, recv_errors) {
+                                RecvErrorAction::Retry(backoff) => {
+                                    if recv_errors.is_power_of_two() {
+                                        tracing::warn!(
+                                            cid,
+                                            local_id,
+                                            error = %e,
+                                            consecutive = recv_errors,
+                                            "adtp client carrier recv failed; continuing"
+                                        );
+                                    }
+                                    if !backoff.is_zero() {
+                                        tokio::time::sleep(backoff).await;
+                                    }
+                                }
+                                RecvErrorAction::Fatal => {
+                                    tracing::error!(
+                                        cid,
+                                        local_id,
+                                        error = %e,
+                                        "adtp client carrier recv failed; closing path"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
 
 type PooledConn = (AdtpConnection, Arc<std::sync::atomic::AtomicUsize>);
 
@@ -66,6 +149,7 @@ enum PoolPick {
 pub struct AdtpClientPool {
     config: ClientConfig,
     custom_carrier: Option<Arc<dyn PacketCarrier>>,
+    carrier_factory: Option<CarrierFactory>,
     /// Never held across an `.await`: a handshake to an unreachable server must not block
     /// other callers behind the lock.
     pool: std::sync::Mutex<PoolState>,
@@ -82,10 +166,27 @@ impl AdtpClientPool {
             config.path_cache_capacity,
             Duration::from_secs(config.path_cache_ttl_secs),
         ));
+        let carrier_kind = config.carrier;
+        let opts = config.carrier_options();
+        let bind_ip = config.bind_addr.map(|a| SocketAddr::new(a.ip(), 0));
+        let factory: CarrierFactory = Arc::new(move |server_addr: SocketAddr| {
+            let opts = opts.clone();
+            let bind_addr = bind_ip.unwrap_or_else(|| {
+                if server_addr.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                }
+            });
+            Box::pin(async move {
+                bind_carrier_for_client(carrier_kind, bind_addr, server_addr, &opts).await
+            })
+        });
         Ok(Self {
             rate_cap: RateCap::new(config.max_rate_bps),
             config,
             custom_carrier: None,
+            carrier_factory: Some(factory),
             pool: std::sync::Mutex::new(PoolState::default()),
             pool_changed: Notify::new(),
             next_rr: std::sync::atomic::AtomicUsize::new(0),
@@ -103,6 +204,27 @@ impl AdtpClientPool {
             rate_cap: RateCap::new(config.max_rate_bps),
             config,
             custom_carrier: Some(carrier),
+            carrier_factory: None,
+            pool: std::sync::Mutex::new(PoolState::default()),
+            pool_changed: Notify::new(),
+            next_rr: std::sync::atomic::AtomicUsize::new(0),
+            path_cache,
+        })
+    }
+
+    /// Build a pool using a custom carrier factory (enables multi-socket & port-hopping tests
+    /// across simulated UDP or Fake-TCP handshake-gated carriers).
+    pub fn with_carrier_factory(config: ClientConfig, factory: CarrierFactory) -> Result<Self> {
+        config.validate()?;
+        let path_cache = Arc::new(PathProfileCache::new(
+            config.path_cache_capacity,
+            Duration::from_secs(config.path_cache_ttl_secs),
+        ));
+        Ok(Self {
+            rate_cap: RateCap::new(config.max_rate_bps),
+            config,
+            custom_carrier: None,
+            carrier_factory: Some(factory),
             pool: std::sync::Mutex::new(PoolState::default()),
             pool_changed: Notify::new(),
             next_rr: std::sync::atomic::AtomicUsize::new(0),
@@ -325,24 +447,34 @@ impl AdtpClientPool {
     }
 
     async fn connect_with_early_frames(&self, early_frames: Vec<Frame>) -> Result<AdtpConnection> {
+        let hop_ports = self
+            .config
+            .hop_ports
+            .as_deref()
+            .map(HopPorts::parse)
+            .transpose()?;
+        let target_addr = if let Some(ref hp) = hop_ports {
+            SocketAddr::new(
+                self.config.server_addr.ip(),
+                hp.pick_different(self.config.server_addr.port()),
+            )
+        } else {
+            self.config.server_addr
+        };
         let carrier: Arc<dyn PacketCarrier> = if let Some(ref c) = self.custom_carrier {
             Arc::clone(c)
+        } else if let Some(ref factory) = self.carrier_factory {
+            factory(target_addr).await?
         } else {
             let bind_addr = self.config.bind_addr.unwrap_or_else(|| {
-                if self.config.server_addr.is_ipv6() {
+                if target_addr.is_ipv6() {
                     "[::]:0".parse().unwrap()
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 }
             });
             let opts = self.config.carrier_options();
-            bind_carrier_for_client(
-                self.config.carrier,
-                bind_addr,
-                self.config.server_addr,
-                &opts,
-            )
-            .await?
+            bind_carrier_for_client(self.config.carrier, bind_addr, target_addr, &opts).await?
         };
 
         let mut proposed_ver = self.config.protocol_version;
@@ -410,7 +542,7 @@ impl AdtpClientPool {
                 early_keys.as_ref().map(|e| &e.c2s_early),
                 mac_keys.as_ref().map(|(c2s, _)| c2s),
             )?;
-            carrier.send_inner(self.config.server_addr, &ch_pkt).await?;
+            carrier.send_inner(target_addr, &ch_pkt).await?;
             attempts.push(PendingAttempt {
                 cid,
                 c_sk,
@@ -518,53 +650,14 @@ impl AdtpClientPool {
                         }));
 
                         // Spawn client RX reader loop
-                        let rx_carrier = Arc::clone(&carrier);
-                        tokio::spawn(async move {
-                            let mut rbuf = vec![0u8; 65_535];
-                            let mut recv_errors = 0u32;
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = inbound_tx.closed() => break,
-                                    res = rx_carrier.recv_inner(&mut rbuf) => {
-                                        match res {
-                                            Ok((rn, rsrc)) => {
-                                                recv_errors = 0;
-                                                if inbound_tx.send((rsrc, Bytes::copy_from_slice(&rbuf[..rn]))).is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                recv_errors += 1;
-                                                match classify_recv_error(&e, recv_errors) {
-                                                    RecvErrorAction::Retry(backoff) => {
-                                                        if recv_errors.is_power_of_two() {
-                                                            tracing::warn!(
-                                                                cid = final_cid,
-                                                                error = %e,
-                                                                consecutive = recv_errors,
-                                                                "adtp client carrier recv failed; continuing"
-                                                            );
-                                                        }
-                                                        if !backoff.is_zero() {
-                                                            tokio::time::sleep(backoff).await;
-                                                        }
-                                                    }
-                                                    RecvErrorAction::Fatal => {
-                                                        tracing::error!(
-                                                            cid = final_cid,
-                                                            error = %e,
-                                                            "adtp client carrier recv failed; closing connection"
-                                                        );
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                        let (stop_tx, stop_rx) = watch::channel(false);
+                        spawn_client_rx_loop(
+                            Arc::clone(&carrier),
+                            0,
+                            final_cid,
+                            inbound_tx.clone(),
+                            stop_rx,
+                        );
 
                         let driver = ConnDriver::new(ConnInitParams {
                             cid: final_cid,
@@ -592,6 +685,14 @@ impl AdtpClientPool {
                             on_close: None,
                             path_cache: Some(Arc::clone(&self.path_cache)),
                             rate_cap: self.rate_cap.clone(),
+                            inbound_tx_mp: Some(inbound_tx),
+                            carrier_factory: self.carrier_factory.clone(),
+                            initial_stop_tx: Some(stop_tx),
+                            target_sockets: self.config.sockets,
+                            hop_interval: (self.config.hop_interval_sec > 0)
+                                .then(|| Duration::from_secs(u64::from(self.config.hop_interval_sec))),
+                            hop_ports: hop_ports.clone(),
+                            local_max_paths: 8,
                         });
                         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 

@@ -1,9 +1,6 @@
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::clock::Instant;
-
-use bytes::Bytes;
 
 use crate::config::FecPolicy;
 use crate::mux::CONN_ERR_STREAM_LIMIT;
@@ -14,13 +11,16 @@ use crate::wire::{
 };
 
 use super::super::controller::ModeController;
+use super::super::types::InboundPkt;
 use super::ConnDriver;
+use rand::RngCore;
 
 impl ConnDriver {
-    pub(super) async fn on_raw_packet(&mut self, src: SocketAddr, pkt: &Bytes) {
+    pub(super) async fn on_raw_packet(&mut self, inbound: InboundPkt) {
+        let InboundPkt { local_id, src, pkt } = inbound;
         let now = Instant::now();
         let Ok((hdr, full_pn, plain)) =
-            open_short_packet_bytes(&self.rx_keys, self.largest_rx_pn, pkt)
+            open_short_packet_bytes(&self.rx_keys, self.largest_rx_pn, &pkt)
         else {
             return;
         };
@@ -28,7 +28,15 @@ impl ConnDriver {
             return;
         }
         // Promote authenticated fallback peer immediately after short-packet open + CID match.
-        self.carrier.confirm_authenticated_peer(src);
+        let path_carrier = if self.paths.is_enabled() {
+            self.paths
+                .get_by_tuple(local_id, src)
+                .map(|e| std::sync::Arc::clone(&e.carrier))
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.carrier))
+        } else {
+            std::sync::Arc::clone(&self.carrier)
+        };
+        path_carrier.confirm_authenticated_peer(src);
 
         if !self.replay_win.is_acceptable(full_pn) {
             if self.ack_rx.is_fec_only_recovered(full_pn) {
@@ -53,6 +61,28 @@ impl ConnDriver {
             return;
         }
 
+        if self.paths.is_enabled() {
+            let Some((path_id, challenge_action)) = self.paths.on_authenticated_rx(
+                local_id,
+                src,
+                pkt.len(),
+                || {
+                    let mut token = [0u8; 8];
+                    rand::thread_rng().fill_bytes(&mut token);
+                    token
+                },
+                now,
+            ) else {
+                return;
+            };
+            self.rx_path_id = path_id;
+            if let Some(action) = challenge_action {
+                self.send_path_action(action).await;
+            }
+        } else {
+            self.rx_path_id = 0;
+        }
+
         let is_fec_repair = (hdr.flags & FLAG_FEC_REPAIR) != 0;
         let sn = frames.iter().find_map(|f| match f {
             Frame::FecSource { sn } => Some(*sn),
@@ -71,7 +101,7 @@ impl ConnDriver {
             self.largest_rx_pn = full_pn;
         }
         self.last_activity = now;
-        if src != self.peer_addr {
+        if !self.paths.is_enabled() && src != self.peer_addr {
             self.update_peer_addr(src);
         }
         let rx_spin = (hdr.flags & FLAG_SPIN) != 0;
@@ -186,9 +216,64 @@ impl ConnDriver {
                 self.mux.on_window_update(stream_id, max_offset);
             }
             Frame::PathChallenge { data } => {
-                self.ctrl_queue.push_back(Frame::PathResponse { data });
+                if self.paths.is_enabled() {
+                    if let Some(route) = self.paths.route_for_id(self.rx_path_id) {
+                        self.paths.pending_ctrl.push_back((
+                            route.path_id,
+                            route.peer_addr,
+                            route.carrier,
+                            Frame::PathResponse { data },
+                        ));
+                    }
+                } else {
+                    self.ctrl_queue.push_back(Frame::PathResponse { data });
+                }
             }
-            Frame::PathResponse { .. } => {}
+            Frame::PathResponse { data } => {
+                if self.paths.is_enabled() {
+                    let actions = self.paths.on_path_response(
+                        self.rx_path_id,
+                        data,
+                        self.arq.rtt.srtt_us,
+                        now,
+                    );
+                    for action in actions {
+                        match action {
+                            super::paths::PathAction::SendAbandon {
+                                path_id,
+                                peer_addr,
+                                carrier,
+                            } => {
+                                self.paths.pending_ctrl.push_back((
+                                    path_id,
+                                    peer_addr,
+                                    carrier,
+                                    Frame::PathAbandon,
+                                ));
+                            }
+                            super::paths::PathAction::SendChallenge {
+                                path_id,
+                                peer_addr,
+                                carrier,
+                                data,
+                            } => {
+                                self.paths.pending_ctrl.push_back((
+                                    path_id,
+                                    peer_addr,
+                                    carrier,
+                                    Frame::PathChallenge { data },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Frame::PathAbandon => {
+                if self.paths.is_enabled() {
+                    self.paths
+                        .on_path_abandon(self.rx_path_id, self.arq.rtt.srtt_us, now);
+                }
+            }
             Frame::Close { .. } => {
                 self.closed = true;
             }

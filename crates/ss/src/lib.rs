@@ -388,10 +388,18 @@ fn build_adtp_pool_for_addr(
     let adtp_cfg = prepare_adtp_client_config(adtp_cfg, server_addr, bind)?;
     let pool = if !bind.is_empty() && adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp {
         let raw = calibox_transport::net::udp_socket_with_bind(adtp_cfg.server_addr.is_ipv4(), bind)?;
-        calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-        let socket = tokio::net::UdpSocket::from_std(raw)?;
-        let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-        calibox_adtp::ClientPool::with_carrier(adtp_cfg, carrier)?
+        if adtp_cfg.sockets <= 1
+            && adtp_cfg.hop_interval_sec == 0
+            && adtp_cfg.max_pool_connections <= 1
+        {
+            calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
+            let socket = tokio::net::UdpSocket::from_std(raw)?;
+            let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
+            calibox_adtp::ClientPool::with_carrier(adtp_cfg, carrier)?
+        } else {
+            drop(raw);
+            calibox_adtp::ClientPool::new(adtp_cfg)?
+        }
     } else {
         calibox_adtp::ClientPool::new(adtp_cfg)?
     };

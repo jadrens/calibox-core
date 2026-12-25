@@ -1621,3 +1621,95 @@ fn probe_rtt_prevents_standing_queue_from_poisoning_d0_and_adopts_real_shift() {
     assert_eq!(opt.probe_rtt_rtts, 0);
     assert!(opt.d0_us() >= 158_000.0, "expected real route shift adoption, got {}", opt.d0_us());
 }
+
+#[test]
+fn burst_loss_in_cold_start_does_not_trigger_raw_wall_cliff_and_releases_stale_cap() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    // Clean first window -> startup_min_loss = Some(0.0).
+    for rate in [1_500_000.0, 4_000_000.0, 9_000_000.0] {
+        opt.on_observation(window(120.0, rate, 0, 180));
+    }
+    assert_eq!(opt.phase, OptPhase::ColdStart);
+    // Early burst fragment during ColdStart must NOT trip raw_wall_cliff.
+    opt.on_observation(UtilityObservation {
+        rtt_us: 120_500.0,
+        d_avg_us: 120_500.0,
+        d_p95_us: 121_000.0,
+        goodput_bps: 7_500_000.0,
+        delivery_rate_bps: 8_800_000.0,
+        phys_lost: 35,
+        phys_received: 165,
+        burst_len: 1.7,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_none(),
+        "ColdStart burst fragment must not lock policer_bw_cap_bps"
+    );
+
+    // Even if a stale policer cap was set, non-overpushed burst loss below cap releases it.
+    opt.phase = OptPhase::Steady;
+    opt.w_max_ratio = Some(1.05);
+    opt.policer_bw_cap_bps = Some(12_000_000.0);
+    opt.policer_cap_rtts = 35;
+    opt.policer_cooldown = 0;
+    opt.p_base = 0.005;
+    opt.x = 1.00;
+    opt.y = 0.0;
+    opt.probing_bw = false;
+    opt.probe_pending = 0;
+    opt.prev_rtt_x = 1.0;
+    opt.on_observation(UtilityObservation {
+        rtt_us: 120_500.0,
+        d_avg_us: 120_500.0,
+        d_p95_us: 121_000.0,
+        goodput_bps: 9_000_000.0,
+        delivery_rate_bps: 9_500_000.0,
+        phys_lost: 14,
+        phys_received: 186,
+        burst_len: 3.2,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_none() && opt.w_max_ratio.is_none(),
+        "persistent below-cap burst loss must release stale policer cap"
+    );
+}
+
+#[test]
+fn steady_uniform_zero_queue_wall_triggers_raw_wall_cliff_and_holds_cap() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    for rate in [2_000_000.0, 6_000_000.0, 12_000_000.0] {
+        opt.on_observation(window(120.0, rate, 0, 200));
+    }
+    opt.phase = OptPhase::Steady;
+    opt.startup_min_loss = Some(0.0);
+    opt.l_burst = 1.1;
+    opt.p_base = 0.004;
+    opt.x = 1.20;
+    opt.y = 0.0;
+    opt.prev_rtt_x = 1.20;
+    opt.prev_rtt_wire_load = 1.20;
+    opt.on_observation(UtilityObservation {
+        rtt_us: 121_000.0,
+        d_avg_us: 121_000.0,
+        d_p95_us: 122_000.0,
+        goodput_bps: 10_000_000.0,
+        delivery_rate_bps: 12_100_000.0,
+        phys_lost: 40,
+        phys_received: 160,
+        burst_len: 1.1,
+        rank_deficit: 0,
+    });
+    assert!(
+        opt.policer_bw_cap_bps.is_some() && opt.w_max_ratio.is_some(),
+        "uniform zero-queue rate wall in Steady must set policer cap"
+    );
+    let cap_before = opt.policer_bw_cap_bps;
+    // Clean cruising at cap keeps policer_bw_cap_bps locked.
+    opt.on_observation(window(120.5, 11_900_000.0, 0, 200));
+    assert!(opt.policer_bw_cap_bps.is_some() && opt.policer_cap_rtts > 0);
+    assert!(cap_before.unwrap() <= 12_100_000.0);
+}

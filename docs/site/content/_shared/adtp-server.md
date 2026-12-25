@@ -13,3 +13,7 @@
 **`allow-udp-fallback`**: `boolean`
 
 是否在同一端口上兼收原生 `adtp-udp` 报文．默认为 `false`．仅用于 `adtp-ftcp-mimic`．
+
+**`max-paths`**: `integer`
+
+单个客户端连接允许同时存在的已验证路径上限，取值范围 `1–8`，默认为 `8`．设为 `1` 可禁用多套接字与端口跳跃验证．

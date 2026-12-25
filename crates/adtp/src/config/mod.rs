@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
 
-pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
+pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, HopPorts, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
@@ -65,6 +65,16 @@ pub struct ClientConfig {
     pub handshake_timeout_ms: u64,
     pub algo_switch_caps: u8,
     pub max_pool_connections: usize,
+    /// Concurrent local carrier sockets per connection (`1..=8`, default `1`).
+    /// Supported on both `adtp-udp` and `adtp-ftcp-*` carriers.
+    pub sockets: u8,
+    /// Optional port-hopping rotation interval in seconds (`0` disables, or `5..=3600`).
+    /// Opens and validates a fresh local socket (and destination port when `hop-ports` is set)
+    /// before retiring the oldest active path.
+    pub hop_interval_sec: u16,
+    /// Optional destination port list/ranges on `server-addr` IP for port-hopping
+    /// (e.g. `"8443,20000-20100"`). Requires `hop-interval-sec >= 5` or `sockets > 1`.
+    pub hop_ports: Option<String>,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
@@ -105,6 +115,9 @@ impl Default for ClientConfig {
             handshake_timeout_ms: 5_000,
             algo_switch_caps: 0x07,
             max_pool_connections: 1,
+            sockets: 1,
+            hop_interval_sec: 0,
+            hop_ports: None,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
             protocol_version: crate::crypto::ADTP_VERSION,
@@ -195,6 +208,38 @@ impl ClientConfig {
                 "max_pool_connections must be >= 1".into(),
             ));
         }
+        if !(1..=8).contains(&self.sockets) {
+            return Err(AdtpError::InvalidConfig(
+                "sockets must be in 1..=8".into(),
+            ));
+        }
+        if self.hop_interval_sec != 0 && !(5..=3600).contains(&self.hop_interval_sec) {
+            return Err(AdtpError::InvalidConfig(
+                "hop_interval_sec must be 0 or in 5..=3600".into(),
+            ));
+        }
+        if let Some(ref spec) = self.hop_ports {
+            let _ = HopPorts::parse(spec)?;
+            if self.hop_interval_sec == 0 && self.sockets <= 1 {
+                return Err(AdtpError::InvalidConfig(
+                    "hop_ports requires hop_interval_sec >= 5 or sockets > 1".into(),
+                ));
+            }
+        }
+        if self.sockets > 1 || self.hop_interval_sec > 0 {
+            if self.bind_addr.is_some_and(|a| a.port() != 0) {
+                return Err(AdtpError::InvalidConfig(
+                    "sockets > 1 or hop_interval_sec > 0 requires an ephemeral bind_addr port (0 or omitted)".into(),
+                ));
+            }
+            if self.carrier == CarrierKind::FtcpTun
+                && (self.tun_name.is_some() || self.tun_ip.is_some())
+            {
+                return Err(AdtpError::InvalidConfig(
+                    "sockets > 1 or hop_interval_sec > 0 on adtp-ftcp-tun requires automatic tun-name and tun-ip".into(),
+                ));
+            }
+        }
         if self.supported_versions.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "supported_versions must not be empty".into(),
@@ -256,6 +301,8 @@ pub struct ServerConfig {
     pub keepalive_interval_sec: u16,
     pub idle_timeout_sec: u16,
     pub algo_switch_caps: u8,
+    /// Maximum concurrent validated paths allowed per client connection (`1..=8`, default `8`).
+    pub max_paths: u8,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
@@ -293,6 +340,7 @@ impl Default for ServerConfig {
             keepalive_interval_sec: 15,
             idle_timeout_sec: 120,
             algo_switch_caps: 0x07,
+            max_paths: 8,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
             supported_versions: vec![crate::crypto::ADTP_VERSION],
@@ -377,6 +425,11 @@ impl ServerConfig {
         if self.idle_timeout_sec < self.keepalive_interval_sec {
             return Err(AdtpError::InvalidConfig(
                 "idle_timeout_sec must be >= keepalive_interval_sec".into(),
+            ));
+        }
+        if !(1..=8).contains(&self.max_paths) {
+            return Err(AdtpError::InvalidConfig(
+                "max_paths must be in 1..=8".into(),
             ));
         }
         if self.supported_versions.is_empty() {

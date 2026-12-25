@@ -97,6 +97,14 @@ Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender 
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
+### Optional Multi-Socket & Port Hopping
+
+Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). Both `adtp-udp` and all `adtp-ftcp-*` (`mimic`, `tun`, `raw`) carriers are supported:
+
+- **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
+- **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), promote to `Active`, and only then send `PathAbandon` (`0x0F`) and drain the retiring path for zero-loss cutover.
+- **Shared congestion control & per-path RACK**: all active paths share one congestion window and pacer (never scaled by `N`), while `ArqSender` tracks loss and reordering per `path_id` so cross-path RTT skew does not trigger spurious retransmissions.
+
 ## Configuration
 
 ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` and `vless`, configured in `transport.config`.

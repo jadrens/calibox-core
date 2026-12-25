@@ -41,6 +41,29 @@ pub trait PacketCarrier: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Like `try_send_segments`, returning how many leading segments were accepted by the OS
+    /// (allowing `sendmmsg` partial batch progress without resending accepted segments).
+    fn try_send_segments_count(
+        &self,
+        dst: SocketAddr,
+        data: &[u8],
+        segment: u16,
+    ) -> io::Result<usize> {
+        self.try_send_segments(dst, data, segment).map(|()| {
+            if segment == 0 || data.is_empty() {
+                0
+            } else {
+                data.len().div_ceil(usize::from(segment))
+            }
+        })
+    }
+
+    /// Non-blocking send fast path avoiding `Box::pin` future allocation when the socket is
+    /// immediately writable. Returns `None` on `WouldBlock` or when unsupported.
+    fn try_send_inner(&self, _dst: SocketAddr, _packet: &[u8]) -> Option<io::Result<()>> {
+        None
+    }
+
     /// Notify the carrier that `peer` passed ADTP packet authentication (e.g. valid
     /// `ClientHello` or authenticated short packet), allowing fallback peer tables to
     /// promote `peer` out of unauthenticated pending slots.
@@ -51,6 +74,22 @@ pub trait PacketCarrier: Send + Sync {
 
     /// Receive one complete ADTP inner packet and its source `SocketAddr`.
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)>;
+
+    /// Pop an already-buffered received packet from a prior `recvmmsg` batch, if any.
+    fn try_recv_packet_bytes(&self) -> Option<(bytes::Bytes, SocketAddr)> {
+        None
+    }
+
+    /// Receive one complete ADTP inner packet directly as `Bytes`, enabling `recvmmsg` batching.
+    fn recv_packet_bytes<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> CarrierFuture<'a, (bytes::Bytes, SocketAddr)> {
+        Box::pin(async move {
+            let (n, src) = self.recv_inner(buf).await?;
+            Ok((bytes::Bytes::copy_from_slice(&buf[..n]), src))
+        })
+    }
 }
 
 /// Bind a carrier with explicit server/client role and optional target peer hint.

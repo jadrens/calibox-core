@@ -27,8 +27,8 @@ use crate::wire::{
 use super::connection::AdtpConnection;
 use super::driver::{ConnDriver, ConnInitParams};
 use super::types::{
-    ConnectionStats, DATAGRAM_RX_QUEUE, RecvErrorAction, classify_recv_error, negotiate_cipher,
-    now_ms, server_capabilities,
+    ConnectionStats, DATAGRAM_RX_QUEUE, InboundPkt, RecvErrorAction, classify_recv_error,
+    negotiate_cipher, now_ms, server_capabilities,
 };
 
 pub struct AdtpListener {
@@ -141,7 +141,7 @@ async fn run_server_demux(
         EarlyReplayGuard::new(config.replay_window_ms, config.replay_cache_capacity);
     let mut retry_secret = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut retry_secret);
-    type ConnMap = Arc<RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Bytes)>>>>;
+    type ConnMap = Arc<RwLock<HashMap<u32, mpsc::UnboundedSender<InboundPkt>>>>;
     let conns: ConnMap = Arc::new(RwLock::new(HashMap::new()));
     // Cache recent ServerHello packets keyed by CID so a lost ServerHello can be
     // retransmitted immediately when the client resends its authenticated ClientHello.
@@ -150,40 +150,49 @@ async fn run_server_demux(
     let rate_cap = RateCap::new(config.max_rate_bps);
     let mut buf = vec![0u8; 65_535];
     let mut recv_errors = 0u32;
+    let mut pending_batch: std::collections::VecDeque<(Bytes, SocketAddr)> =
+        std::collections::VecDeque::new();
     loop {
-        let (n, src) = match carrier.recv_inner(&mut buf).await {
-            Ok(v) => {
-                recv_errors = 0;
-                v
-            }
-            Err(e) => {
-                recv_errors += 1;
-                match classify_recv_error(&e, recv_errors) {
-                    RecvErrorAction::Retry(backoff) if !accept_tx.is_closed() => {
-                        if recv_errors.is_power_of_two() {
-                            tracing::warn!(
+        let (pkt_bytes, src) = if let Some(item) = pending_batch.pop_front() {
+            item
+        } else {
+            match carrier.recv_packet_bytes(&mut buf).await {
+                Ok(v) => {
+                    recv_errors = 0;
+                    while let Some(extra) = carrier.try_recv_packet_bytes() {
+                        pending_batch.push_back(extra);
+                    }
+                    v
+                }
+                Err(e) => {
+                    recv_errors += 1;
+                    match classify_recv_error(&e, recv_errors) {
+                        RecvErrorAction::Retry(backoff) if !accept_tx.is_closed() => {
+                            if recv_errors.is_power_of_two() {
+                                tracing::warn!(
+                                    error = %e,
+                                    consecutive = recv_errors,
+                                    "adtp server carrier recv failed; continuing"
+                                );
+                            }
+                            if !backoff.is_zero() {
+                                tokio::time::sleep(backoff).await;
+                            }
+                            continue;
+                        }
+                        _ => {
+                            tracing::error!(
                                 error = %e,
                                 consecutive = recv_errors,
-                                "adtp server carrier recv failed; continuing"
+                                "adtp server carrier recv failed; listener stopped"
                             );
+                            break;
                         }
-                        if !backoff.is_zero() {
-                            tokio::time::sleep(backoff).await;
-                        }
-                        continue;
-                    }
-                    _ => {
-                        tracing::error!(
-                            error = %e,
-                            consecutive = recv_errors,
-                            "adtp server carrier recv failed; listener stopped"
-                        );
-                        break;
                     }
                 }
             }
         };
-        let pkt = &buf[..n];
+        let pkt = pkt_bytes.as_ref();
         // Ingress 2-bit chk2 validation: immediately drop malformed/garbage packets!
         let Ok(hdr) = PacketHeader::decode(pkt) else {
             continue;
@@ -192,7 +201,11 @@ async fn run_server_demux(
         if hdr.pkt_type == PacketType::Short {
             let tx_opt = conns.read().unwrap().get(&hdr.cid).cloned();
             if let Some(tx) = tx_opt {
-                let _ = tx.send((src, Bytes::copy_from_slice(pkt)));
+                let _ = tx.send(InboundPkt {
+                    local_id: 0,
+                    src,
+                    pkt: pkt_bytes,
+                });
             }
             continue;
         }
@@ -421,6 +434,13 @@ async fn run_server_demux(
             })),
             path_cache: Some(Arc::clone(&path_cache)),
             rate_cap: rate_cap.clone(),
+            inbound_tx_mp: None,
+            carrier_factory: None,
+            initial_stop_tx: None,
+            target_sockets: 1,
+            hop_interval: None,
+            hop_ports: None,
+            local_max_paths: config.max_paths,
         });
         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 

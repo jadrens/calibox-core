@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::error::{AdtpError, Result};
@@ -232,5 +233,96 @@ impl CarrierOptions {
             return Err(AdtpError::InvalidConfig("tun-name cannot be empty".into()));
         }
         Ok(())
+    }
+}
+
+/// Destination port set for ADTP port-hopping (comma-separated ports or `start-end` ranges,
+/// e.g. `"8443,20000-20100"`). Works with both `adtp-udp` and `adtp-ftcp-*` carriers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HopPorts {
+    ranges: Vec<(u16, u16)>,
+    count: u32,
+}
+
+impl HopPorts {
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(AdtpError::InvalidConfig("hop-ports must not be empty".into()));
+        }
+        let mut ranges = Vec::new();
+        for item in trimmed.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "invalid empty entry in hop-ports '{spec}'"
+                )));
+            }
+            let (first_s, last_s) = item.split_once('-').unwrap_or((item, item));
+            let first: u16 = first_s.trim().parse().map_err(|_| {
+                AdtpError::InvalidConfig(format!("invalid port '{first_s}' in hop-ports '{spec}'"))
+            })?;
+            let last: u16 = last_s.trim().parse().map_err(|_| {
+                AdtpError::InvalidConfig(format!("invalid port '{last_s}' in hop-ports '{spec}'"))
+            })?;
+            if first == 0 || first > last {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "invalid port range '{item}' in hop-ports '{spec}'"
+                )));
+            }
+            ranges.push((first, last));
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].1 >= pair[1].0 {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "overlapping port ranges in hop-ports '{spec}'"
+                )));
+            }
+        }
+        let count = ranges.iter().map(|(a, b)| u32::from(b - a) + 1).sum();
+        Ok(Self { ranges, count })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.ranges.iter().any(|(a, b)| (*a..=*b).contains(&port))
+    }
+
+    fn pick(&self) -> u16 {
+        let mut index = rand::thread_rng().gen_range(0..self.count);
+        for &(first, last) in &self.ranges {
+            let size = u32::from(last - first) + 1;
+            if index < size {
+                return first + index as u16;
+            }
+            index -= size;
+        }
+        self.ranges[0].0
+    }
+
+    pub fn pick_different(&self, current: u16) -> u16 {
+        let mut next = self.pick();
+        if self.count > 1 && next == current {
+            for _ in 0..8 {
+                next = self.pick();
+                if next != current {
+                    break;
+                }
+            }
+            if next == current {
+                next = self.ranges.iter().flat_map(|&(a, b)| a..=b).find(|&p| p != current).unwrap_or(current);
+            }
+        }
+        next
     }
 }

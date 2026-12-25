@@ -309,6 +309,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     # ebpf-iface: eth0                    # [optional, adtp-ftcp-mimic only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # allow-udp-fallback: false           # [optional, adtp-ftcp-mimic only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
+    #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, adtp-ftcp-tun only] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, adtp-ftcp-tun only] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
@@ -781,6 +782,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [optional] Per-node, per-field override of global perf
   #   #     max-streams: 256                    # Max concurrent streams per ADTP connection (>= 1, default 256)
   #   #     max-pool-connections: 1             # Concurrent connections in the client's underlying ADTP connection pool (>= 1, default 1)
+  #   #     sockets: 1                          # Concurrent local carrier sockets per connection (1..=8, udp and ftcp-*, default 1)
+  #   #     hop-interval-sec: 0                 # Port-hopping interval in seconds (0 off, or 5..=3600, default 0; udp and ftcp-*)
+  #   #     # hop-ports: '8443,20000-20100'     # [optional] Destination port set (requires hop-interval-sec >= 5 or sockets > 1)
   #   #     max-datagram-size: 1200             # Max payload bytes per datagram (default 1200)
   #   #     keepalive-interval-sec: 15          # Keepalive interval in seconds (5..=120, default 15)
   #   #     idle-timeout-sec: 120               # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)

@@ -196,8 +196,60 @@ pub struct SentPacket {
     pub is_fec_repair: bool,
     /// Retransmission generation (`0` = original transmission, incremented on each recovery).
     pub retx_gen: u8,
+    /// Logical path identifier used for per-path RACK loss detection in multi-socket mode.
+    pub path_id: u16,
     /// Retransmittable frames carried in this packet.
     pub frames: Vec<Frame>,
+}
+
+#[derive(Clone, Debug)]
+struct PathArqState {
+    path_id: u16,
+    largest_acked: Option<u64>,
+    largest_phys_acked: Option<u64>,
+    srtt_us: u64,
+    has_rtt: bool,
+    acked_pkts: u64,
+    lost_pkts: u64,
+    loss_ema: f64,
+}
+
+impl PathArqState {
+    fn new(path_id: u16) -> Self {
+        Self {
+            path_id,
+            largest_acked: None,
+            largest_phys_acked: None,
+            srtt_us: INITIAL_RTT_US,
+            has_rtt: false,
+            acked_pkts: 0,
+            lost_pkts: 0,
+            loss_ema: 0.0,
+        }
+    }
+
+    fn note_acked(&mut self, pn: u64, is_phys: bool, rtt_us: Option<u64>) {
+        self.largest_acked = Some(self.largest_acked.map_or(pn, |cur| cur.max(pn)));
+        if is_phys {
+            self.largest_phys_acked = Some(self.largest_phys_acked.map_or(pn, |cur| cur.max(pn)));
+        }
+        if let Some(rtt) = rtt_us {
+            let r = rtt.max(100);
+            if !self.has_rtt {
+                self.has_rtt = true;
+                self.srtt_us = r;
+            } else {
+                self.srtt_us = (7 * self.srtt_us + r) / 8;
+            }
+        }
+        self.acked_pkts = self.acked_pkts.saturating_add(1);
+        self.loss_ema *= 0.96;
+    }
+
+    fn note_lost(&mut self) {
+        self.lost_pkts = self.lost_pkts.saturating_add(1);
+        self.loss_ema = 0.96 * self.loss_ema + 0.04;
+    }
 }
 
 /// Packet-level delivery rate sample (IETF `draft-cheng-iccrg-delivery-rate-estimation`).
@@ -292,6 +344,8 @@ pub struct ArqSender {
     cur_loss_last_pn: Option<u64>,
     cur_loss_run: u32,
     last_detect_max_run: u32,
+    /// Per-path RACK & loss tracking for multi-socket / port-hopping connections.
+    paths: Vec<PathArqState>,
 }
 
 impl ArqSender {
@@ -325,7 +379,35 @@ impl ArqSender {
             cur_loss_last_pn: None,
             cur_loss_run: 0,
             last_detect_max_run: 0,
+            paths: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn path_mut(&mut self, path_id: u16) -> &mut PathArqState {
+        if let Some(pos) = self.paths.iter().position(|p| p.path_id == path_id) {
+            &mut self.paths[pos]
+        } else {
+            self.paths.push(PathArqState::new(path_id));
+            self.paths.last_mut().unwrap()
+        }
+    }
+
+    #[inline]
+    fn path_get(&self, path_id: u16) -> Option<&PathArqState> {
+        self.paths.iter().find(|p| p.path_id == path_id)
+    }
+
+    /// Return `(loss_ema, total_outcomes)` tracked for `path_id`.
+    pub fn path_loss_info(&self, path_id: u16) -> (f64, u64) {
+        self.path_get(path_id).map_or((0.0, 0), |p| {
+            (p.loss_ema, p.acked_pkts.saturating_add(p.lost_pkts))
+        })
+    }
+
+    /// Forget retired `path_id` state once its packets have drained.
+    pub fn forget_path(&mut self, path_id: u16) {
+        self.paths.retain(|p| p.path_id != path_id);
     }
 
     #[inline]
@@ -410,6 +492,10 @@ impl ArqSender {
         };
         if !entry.pkt.is_pmtud_probe {
             self.bytes_in_flight = self.bytes_in_flight.saturating_add(entry.pkt.bytes as u64);
+        }
+        let pid = entry.pkt.path_id;
+        if pid != 0 || !self.paths.is_empty() {
+            let _ = self.path_mut(pid);
         }
         self.in_flight.insert(entry.pkt.pn, entry);
     }
@@ -517,15 +603,21 @@ impl ArqSender {
                     }
                     outcome.max_acked_wire_bytes = outcome.max_acked_wire_bytes.max(pkt.bytes);
 
-                    // RFC 8985 RACK reordering detection: if a packet arrives physically
-                    // out-of-order (`pn < prev_largest_phys`), learn its excess reordering
-                    // delay proactively before `PACKET_THRESHOLD` triggers false loss.
-                    if let Some(prev_max) = prev_largest_phys
+                    // RFC 8985 RACK reordering detection: compare against the same path's
+                    // largest physically acknowledged PN when multiple paths are active so
+                    // cross-socket RTT skew never inflates `reo_extra_grace`.
+                    let multi_path = self.paths.len() > 1;
+                    let path_prev_max = if multi_path {
+                        self.path_get(pkt.path_id).and_then(|p| p.largest_phys_acked)
+                    } else {
+                        prev_largest_phys
+                    };
+                    let rtt_sample_us =
+                        now.saturating_duration_since(pkt.sent_at).as_micros() as u64;
+                    if let Some(prev_max) = path_prev_max
                         && pn < prev_max
                         && !pkt.is_fec_repair
                     {
-                        let rtt_sample_us =
-                            now.saturating_duration_since(pkt.sent_at).as_micros() as u64;
                         let excess_us = rtt_sample_us.saturating_sub(self.rtt.min_rtt_us);
                         let reo_cap = if self.total_spurious_losses.saturating_mul(2) >= self.total_lost.max(1)
                             || self.total_lost == 0
@@ -545,13 +637,19 @@ impl ArqSender {
                         && prev_largest_phys.is_none_or(|p| pn > p)
                         && !pkt.is_fec_repair
                     {
-                        let rtt_us = now.saturating_duration_since(pkt.sent_at).as_micros() as u64;
-                        self.rtt.update_at(rtt_us, ack_delay_us, now);
+                        self.rtt.update_at(rtt_sample_us, ack_delay_us, now);
                         outcome.rtt_updated = true;
                     }
                     if !pkt.is_fec_repair {
                         self.largest_phys_acked =
                             Some(self.largest_phys_acked.map_or(pn, |cur| cur.max(pn)));
+                        if multi_path || !self.paths.is_empty() {
+                            self.path_mut(pkt.path_id).note_acked(
+                                pn,
+                                true,
+                                Some(rtt_sample_us.saturating_sub(ack_delay_us)),
+                            );
+                        }
                     }
                 }
             }
@@ -665,6 +763,9 @@ impl ArqSender {
                         outcome.fec_recovered_packets += 1;
                         self.total_fec_recovered += 1;
                         max_run = max_run.max(self.note_lost_pn(pn));
+                        if !self.paths.is_empty() {
+                            self.path_mut(pkt.path_id).note_lost();
+                        }
                     }
                 }
             }
@@ -724,18 +825,36 @@ impl ArqSender {
         let mut lost_pns = std::mem::take(&mut self.scratch_pns);
         lost_pns.clear();
 
+        let multi_path = self.paths.len() > 1;
         for (&pn, entry) in &self.in_flight {
             if pn >= largest {
                 break;
             }
             let age = now.saturating_duration_since(entry.pkt.sent_at);
-            let pn_gap = largest - pn;
-            let time_lost = age >= loss_delay;
+            let (path_largest, path_loss_delay) = if multi_path {
+                if let Some(ps) = self.path_get(entry.pkt.path_id) {
+                    let p_rtt = if ps.has_rtt {
+                        ps.srtt_us.max(base_rtt_us)
+                    } else {
+                        base_rtt_us
+                    };
+                    let d = Duration::from_micros(((p_rtt * 9) / 8).max(10_000))
+                        + effective_reo
+                        + (jitter_margin / 2);
+                    let stalled_d = d.max(Duration::from_micros(base_rtt_us * 2 + 25_000));
+                    (ps.largest_acked, if ps.largest_acked.is_some_and(|l| l > pn) { d } else { stalled_d })
+                } else {
+                    (None, loss_delay.max(Duration::from_micros(base_rtt_us * 2 + 25_000)))
+                }
+            } else {
+                (Some(largest), loss_delay)
+            };
+            let time_lost = age >= path_loss_delay;
             // When active path reordering is observed (`reo_extra_grace > 0`), follow RFC 8985
             // RACK and disable the 3-packet threshold shortcut so pure reordering never triggers
             // spurious retransmissions or false FEC inflation.
             let pkt_lost = self.reo_extra_grace.is_zero()
-                && pn_gap >= PACKET_THRESHOLD
+                && path_largest.is_some_and(|pl| pl > pn && pl - pn >= PACKET_THRESHOLD)
                 && age >= pkt_age_guard;
             if time_lost || pkt_lost {
                 lost_pns.push(pn);
@@ -759,6 +878,9 @@ impl ArqSender {
                     self.recently_lost.insert(pn, now);
                     let run = self.note_lost_pn(pn);
                     self.last_detect_max_run = self.last_detect_max_run.max(run);
+                    if !self.paths.is_empty() {
+                        self.path_mut(pkt.path_id).note_lost();
+                    }
                 }
                 lost.push(pkt);
             }
@@ -1163,6 +1285,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1202,6 +1325,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1253,6 +1377,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1289,6 +1414,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1306,6 +1432,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1335,6 +1462,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            path_id: 0,
             frames: vec![Frame::Ping],
         });
         sender.mark_app_limited();
@@ -1351,6 +1479,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1383,6 +1512,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1406,5 +1536,56 @@ mod tests {
         rx.on_physical_recv(2, false, true, t0);
         rx.on_physical_recv(3, true, false, t0);
         assert!(!rx.ack_immediate, "interleaved FEC repair PN must not look like a data gap");
+    }
+
+    #[test]
+    fn multipath_rack_ignores_cross_path_rtt_skew_and_detects_real_loss() {
+        let t0 = Instant::now();
+        let mut sender = ArqSender::new(Duration::ZERO);
+        // Path 0 (fast 20 ms) and Path 1 (slower 55 ms -> 35 ms skew).
+        let mk = |pn, sent_at, path_id| SentPacket {
+            pn,
+            sent_at,
+            bytes: 1200,
+            ack_eliciting: true,
+            is_pmtud_probe: false,
+            is_fec_repair: false,
+            retx_gen: 0,
+            path_id,
+            frames: vec![Frame::Ping],
+        };
+        let p1 = sender.alloc_pn(); // path 1 slow
+        sender.on_packet_sent(mk(p1, t0, 1));
+        for _ in 0..4 {
+            let pn = sender.alloc_pn(); // path 0 fast
+            sender.on_packet_sent(mk(pn, t0, 0));
+        }
+        // ACKs for all 4 fast path-0 packets arrive at t0 + 20 ms.
+        let out_fast = sender.on_ack_received(5, 0, &[(2, 4)], &[], t0 + Duration::from_millis(20));
+        assert!(
+            out_fast.lost_packets.is_empty(),
+            "cross-path RTT skew must not falsely declare path-1 packet lost"
+        );
+        // Path-1 packet arrives at t0 + 55 ms -> must NOT inflate reo_extra_grace.
+        let out_slow = sender.on_ack_received(5, 0, &[(1, 1)], &[], t0 + Duration::from_millis(55));
+        assert!(out_slow.lost_packets.is_empty());
+        assert_eq!(sender.reo_extra_grace(), Duration::ZERO);
+
+        // Real loss on path 0: send 4 packets on path 0, ACK only the last 3 -> detects PN 6 lost.
+        let lost_pn = sender.alloc_pn();
+        sender.on_packet_sent(mk(lost_pn, t0 + Duration::from_millis(60), 0));
+        for _ in 0..3 {
+            let pn = sender.alloc_pn();
+            sender.on_packet_sent(mk(pn, t0 + Duration::from_millis(60), 0));
+        }
+        let out_real = sender.on_ack_received(
+            lost_pn + 3,
+            0,
+            &[(lost_pn + 1, 3)],
+            &[],
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(out_real.lost_packets.len(), 1);
+        assert_eq!(out_real.lost_packets[0].pn, lost_pn);
     }
 }

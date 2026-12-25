@@ -614,3 +614,53 @@ fn bench_against_udp_on_loopback() {
         }
     }
 }
+
+#[test]
+fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
+    if !namespaced("multi_socket_raw_carrier_transfers_across_three_tcp_flows") {
+        return;
+    }
+    let seen = Arc::new(Wire::default());
+    let seen_srv = Arc::clone(&seen);
+    let server = "10.77.0.2:4433".parse::<SocketAddr>().unwrap();
+    joined(&seen, move |ready| async move {
+        let mut cfg = server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433");
+        cfg.max_paths = 8;
+        let listener = AdtpListener::bind(cfg).await.unwrap();
+        let _ = ready.send(());
+        let conn = listener.accept().await.unwrap();
+        let mut s = conn.accept_stream().await.unwrap();
+        let mut data = Vec::new();
+        s.read_to_end(&mut data).await.unwrap();
+        s.write_all(&data).await.unwrap();
+        s.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(seen_srv.rst.load(Ordering::Relaxed), 0);
+    }, async {
+        let mut cli = client_cfg(CarrierKind::FtcpRaw, &server.to_string(), AdtpMode::Fec);
+        cli.sockets = 3;
+        let pool = AdtpClientPool::new(cli).unwrap();
+        let conn = pool.connect().await.unwrap();
+        let wait_paths = async {
+            loop {
+                if conn.stats().active_paths == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait_paths)
+            .await
+            .expect("raw multi-socket must validate all 3 Fake-TCP flows");
+        let payload: Vec<u8> = (0..(128 * 1024 + 5)).map(|i| (i * 17 % 251) as u8).collect();
+        let mut s = conn.open_stream().await.unwrap();
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(conn.stats().active_paths, 3);
+        assert!(conn.stats().path_switches >= 2);
+        conn.close(0, "done");
+    });
+}

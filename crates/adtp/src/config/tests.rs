@@ -423,3 +423,70 @@ fn max_rate_defaults_off_and_is_validated_in_both_modes() {
         }
     }
 }
+
+#[test]
+fn multi_socket_and_hop_ports_validation() {
+    let ports = HopPorts::parse("8443, 20000-20003").unwrap();
+    assert_eq!(ports.len(), 5);
+    assert!(ports.contains(8443));
+    assert!(ports.contains(20002));
+    assert!(!ports.contains(20004));
+    assert_ne!(ports.pick_different(8443), 8443);
+    for bad in ["", "0", "20010-20000", "100-105,105-110", "100,,200", "abc"] {
+        assert!(HopPorts::parse(bad).is_err(), "expected error for {bad}");
+    }
+
+    // Defaults remain single-socket, hopping disabled.
+    assert_eq!(ClientConfig::default().sockets, 1);
+    assert_eq!(ClientConfig::default().hop_interval_sec, 0);
+    assert!(ClientConfig::default().hop_ports.is_none());
+    assert_eq!(ServerConfig::default().max_paths, 8);
+
+    // Valid for both UDP and Fake-TCP carriers.
+    for carrier in [
+        CarrierKind::Udp,
+        CarrierKind::FtcpRaw,
+        CarrierKind::FtcpMimic,
+        CarrierKind::FtcpTun,
+    ] {
+        let cfg = ClientConfig {
+            carrier,
+            sockets: 4,
+            hop_interval_sec: 15,
+            hop_ports: Some("8443,20000-20010".into()),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "expected ok for {carrier:?}");
+    }
+
+    // Invalid bounds & incompatible pinned port / static TUN settings.
+    let mut c = ClientConfig::default();
+    c.sockets = 0;
+    assert!(c.validate().is_err());
+    c.sockets = 9;
+    assert!(c.validate().is_err());
+    c.sockets = 1;
+    c.hop_interval_sec = 4;
+    assert!(c.validate().is_err());
+    c.hop_interval_sec = 3601;
+    assert!(c.validate().is_err());
+    c.hop_interval_sec = 0;
+    c.hop_ports = Some("20000-20010".into());
+    assert!(c.validate().is_err());
+    c.sockets = 2;
+    c.bind_addr = Some("127.0.0.1:45000".parse().unwrap());
+    assert!(c.validate().is_err());
+    c.bind_addr = Some("127.0.0.1:0".parse().unwrap());
+    assert!(c.validate().is_ok());
+    c.carrier = CarrierKind::FtcpTun;
+    c.tun_name = Some("adtp0".into());
+    assert!(c.validate().is_err());
+
+    let mut s = ServerConfig::default();
+    s.max_paths = 0;
+    assert!(s.validate().is_err());
+    s.max_paths = 9;
+    assert!(s.validate().is_err());
+    s.max_paths = 4;
+    assert!(s.validate().is_ok());
+}

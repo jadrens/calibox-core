@@ -18,6 +18,18 @@
 
 底层 ADTP 连接池的并发连接数．默认为 `1`．
 
+**`sockets`**: `integer`
+
+单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．同时支持 `adtp-udp` 与 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
+
+**`hop-interval-sec`**: `integer`
+
+端口跳跃轮换间隔（秒），`0` 表示关闭，或取值 `5–3600`．默认为 `0`．同时支持 `adtp-udp` 与 `adtp-ftcp-*`．每次轮换先在后台建立并验证新路径（Fake-TCP 载体先完成三次握手与 `PathChallenge`/`PathResponse`），再发送 `PathAbandon` 平滑排空旧路径，实现零丢包切换．
+
+**`hop-ports`**: `string`
+
+可选的目的端口集合（如 `'8443,20000-20100'`），用于多套接字与端口跳跃时在 `server-addr` 同一 IP 上切换目标端口．需要同时设置 `hop-interval-sec >= 5` 或 `sockets > 1`．
+
 **`handshake-timeout-ms`**: `integer`
 
 握手超时，单位为毫秒．默认为 `5000`，必须 `>= 100`．

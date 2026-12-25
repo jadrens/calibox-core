@@ -11,15 +11,18 @@ use crate::wire::{
 
 use super::super::controller::ModeController;
 use super::super::types::split_stream_frame;
-use super::ConnDriver;
+use super::paths::TxRoute;
+use super::{ConnDriver, send_carrier_packet};
 
 impl ConnDriver {
     /// Transmit any queued control frames (e.g. `Frame::Close`) immediately without
     /// touching stream data or EDT pacer state, ensuring graceful peer shutdown on close.
     pub(super) async fn flush_ctrl_only(&mut self) {
+        self.flush_path_ctrl().await;
         if self.ctrl_queue.is_empty() {
             return;
         }
+        let route = self.paths.primary_route();
         let budget = self.max_frame_budget();
         while !self.ctrl_queue.is_empty() {
             self.tx_plain_buf.clear();
@@ -54,9 +57,7 @@ impl ConnDriver {
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
             ) {
-                Ok(_) => self
-                    .carrier
-                    .send_inner(self.peer_addr, &self.tx_wire_buf)
+                Ok(_) => send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf)
                     .await
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -163,6 +164,7 @@ impl ConnDriver {
     async fn send_stream_batch(
         &mut self,
         first: SentPacket,
+        route: &TxRoute,
         cwnd: u64,
         limit: usize,
         pacing_bps: u64,
@@ -205,6 +207,7 @@ impl ConnDriver {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: route.path_id,
                 frames: vec![frame],
             });
             if bytes != segment {
@@ -213,13 +216,13 @@ impl ConnDriver {
         }
         let mut packets = std::mem::take(&mut self.batch);
         let count = packets.len();
-        let mut segmented = false;
+        let mut pre_sent = 0usize;
         if count > 1 && packets[count - 1].bytes <= segment {
-            match self
+            match route
                 .carrier
-                .try_send_segments(self.peer_addr, &self.batch_wire, segment as u16)
+                .try_send_segments_count(route.peer_addr, &self.batch_wire, segment as u16)
             {
-                Ok(()) => segmented = true,
+                Ok(n) => pre_sent = n.min(count),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => self.batch_enabled = false,
             }
@@ -230,11 +233,13 @@ impl ConnDriver {
             let mut remaining = packets.drain(..);
             while let Some(packet) = remaining.next() {
                 let end = offset + packet.bytes;
-                if !segmented
-                    && let Err(e) = self
-                        .carrier
-                        .send_inner(self.peer_addr, &self.batch_wire[offset..end])
-                        .await
+                if sent >= pre_sent
+                    && let Err(e) = send_carrier_packet(
+                        &route.carrier,
+                        route.peer_addr,
+                        &self.batch_wire[offset..end],
+                    )
+                    .await
                 {
                     self.on_send_error(&e, Instant::now());
                     for unsent in remaining.rev() {
@@ -484,6 +489,15 @@ impl ConnDriver {
                 break;
             }
             let wire_len = self.tx_wire_buf.len();
+            let route = if self.paths.is_enabled() {
+                let r = self
+                    .paths
+                    .select_tx_path(pacer_now, |pid| self.arq.path_loss_info(pid));
+                self.paths.note_tx_on_path(r.path_id);
+                r
+            } else {
+                self.paths.primary_route()
+            };
 
             let packet = SentPacket {
                 pn,
@@ -493,11 +507,16 @@ impl ConnDriver {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: pkt_retx_gen,
+                path_id: route.path_id,
                 frames,
             };
+            let batch_limit = self
+                .pacer
+                .ready_batch_packets(wire_len as u64 + 42, pacing_bps, pacer_now)
+                .min(64 - burst_sent);
             if self.batch_enabled
-                && pacing_bps >= 500_000_000
-                && burst_sent < 63
+                && route.carrier.supports_segments()
+                && batch_limit >= 2
                 && matches!(packet.frames.as_slice(), [Frame::Stream { .. }])
                 && self.retransmit_queue.is_empty()
                 && self.ctrl_queue.is_empty()
@@ -506,7 +525,7 @@ impl ConnDriver {
                 && self.mux.has_sendable_data()
             {
                 let (sent, failed) = self
-                    .send_stream_batch(packet, cwnd, 64 - burst_sent, pacing_bps)
+                    .send_stream_batch(packet, &route, cwnd, batch_limit, pacing_bps)
                     .await;
                 burst_sent += sent;
                 if failed {
@@ -514,10 +533,8 @@ impl ConnDriver {
                 }
                 continue;
             }
-            if let Err(e) = self
-                .carrier
-                .send_inner(self.peer_addr, &self.tx_wire_buf)
-                .await
+            if let Err(e) =
+                send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf).await
             {
                 self.on_send_error(&e, Instant::now());
                 let frames = if super::super::types::is_msg_too_big(&e) {
@@ -556,10 +573,8 @@ impl ConnDriver {
                 .is_ok()
                 {
                     let dup_wire_len = self.tx_wire_buf.len();
-                    if let Err(e) = self
-                        .carrier
-                        .send_inner(self.peer_addr, &self.tx_wire_buf)
-                        .await
+                    if let Err(e) =
+                        send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf).await
                     {
                         self.on_send_error(&e, Instant::now());
                         break;
@@ -573,6 +588,7 @@ impl ConnDriver {
                             is_pmtud_probe: false,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            path_id: route.path_id,
                             frames: Vec::new(),
                         },
                         true,
@@ -688,7 +704,10 @@ impl ConnDriver {
             let r_len = self.tx_wire_buf.len();
             let pacing_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
             let now = Instant::now();
-            if let Err(e) = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+            let route = self.paths.primary_route();
+            if let Err(e) =
+                send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf).await
+            {
                 self.on_send_error(&e, now);
                 return;
             }
@@ -704,6 +723,7 @@ impl ConnDriver {
                 is_pmtud_probe: false,
                 is_fec_repair: true,
                 retx_gen: 0,
+                path_id: route.path_id,
                 frames: Vec::new(),
             });
         }

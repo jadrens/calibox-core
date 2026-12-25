@@ -853,10 +853,11 @@ impl UtilityOptimizer {
                             && instant_loss > 0.04))));
         let raw_wall_cliff = !is_ultra_low_rtt
             && !raw_app_lim
+            && self.phase == OptPhase::Steady
             && self.has_bw_sample
             && self.rtt_count >= 3
-            && self.l_burst < 1.85
-            && obs.burst_len < 2.0
+            && self.l_burst < 1.55
+            && obs.burst_len < 1.45
             && eff_q_us < 4_500.0
             && eff_wire_load > 1.14
             && self.startup_min_loss.is_some_and(|m| m < 0.045)
@@ -943,9 +944,21 @@ impl UtilityOptimizer {
                 }
                 self.p_slow = 0.85 * self.p_slow + 0.15 * loss_for_fec;
                 if self.w_max_ratio.is_some() {
-                    if eff_wire_load <= 0.94 && self.policer_cooldown <= 4 {
+                    let cruising = !self.probing_bw
+                        && self.probe_pending == 0
+                        && !prev_overpushed
+                        && eff_wire_load <= 1.01
+                        && self.policer_cooldown <= 4;
+                    if cruising {
                         self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
-                        if self.p_base >= 0.025 {
+                        let b = obs.burst_len.clamp(1.0, 8.0);
+                        self.l_burst = 0.75 * self.l_burst + 0.25 * b;
+                        let below_cap_burst = obs.burst_len >= 2.2
+                            && instant_loss >= 0.025
+                            && self
+                                .policer_bw_cap_bps
+                                .is_none_or(|cap| raw_rate_sample < cap * 0.92);
+                        if self.p_base >= 0.022 || below_cap_burst {
                             self.w_max_ratio = None;
                             self.overload_slope = 0.0;
                             self.policer_bw_cap_bps = None;
@@ -960,11 +973,13 @@ impl UtilityOptimizer {
                     && self.policer_cooldown <= 4
                 {
                     self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
+                    let b = obs.burst_len.clamp(1.0, 8.0);
+                    self.l_burst = 0.75 * self.l_burst + 0.25 * b;
                 } else if self.policer_cooldown == 0 {
                     self.p_base = 0.88 * self.p_base + 0.12 * loss_for_fec;
+                    let b = obs.burst_len.clamp(1.0, 8.0);
+                    self.l_burst = 0.75 * self.l_burst + 0.25 * b;
                 }
-                let b = obs.burst_len.clamp(1.0, 8.0);
-                self.l_burst = 0.75 * self.l_burst + 0.25 * b;
             }
         }
 

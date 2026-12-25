@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::clock::Instant;
 use crate::config::SimdMode;
@@ -170,6 +170,8 @@ impl RecoveredPacket {
 }
 
 /// What repairs are computed over: length, packet, low half of its packet number.
+#[cfg(test)]
+#[allow(dead_code)]
 fn write_symbol(pn: u64, plain: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(&(plain.len() as u16 + 4).to_be_bytes());
@@ -182,12 +184,12 @@ const ENCODER_HISTORY_LEN: usize = 256;
 #[derive(Clone, Default)]
 struct HistorySlot {
     sn: Option<u64>,
-    symbol: Vec<u8>,
+    symbol: Bytes,
 }
 
 struct Source {
     sent: Instant,
-    symbol: Vec<u8>,
+    symbol: Bytes,
 }
 
 /// Sender side: the most recent protected packets and the budget for repairs.
@@ -196,7 +198,8 @@ pub struct FecEncoder {
     window: VecDeque<Source>,
     history: Vec<HistorySlot>,
     feedback_inflight: VecDeque<(u64, u64, u8, Instant)>,
-    pool: Vec<Vec<u8>>,
+    sym_slab: BytesMut,
+    repair_slab: BytesMut,
     next_sn: u64,
     next_seed: u16,
     max_window: usize,
@@ -222,7 +225,8 @@ impl FecEncoder {
             window: VecDeque::with_capacity(MAX_FEC_WINDOW),
             history: vec![HistorySlot::default(); ENCODER_HISTORY_LEN],
             feedback_inflight: VecDeque::new(),
-            pool: Vec::new(),
+            sym_slab: BytesMut::with_capacity(65_536),
+            repair_slab: BytesMut::with_capacity(65_536),
             next_sn: 0,
             next_seed: 1,
             max_window: usize::from(max_window).clamp(1, MAX_FEC_WINDOW),
@@ -280,12 +284,17 @@ impl FecEncoder {
         } else {
             self.burst_pkts = 1;
         }
-        let mut symbol = self.pool.pop().unwrap_or_default();
-        write_symbol(pn, plain, &mut symbol);
+        let needed = 6 + plain.len();
+        if self.sym_slab.capacity() - self.sym_slab.len() < needed {
+            self.sym_slab.reserve(65_536.max(needed));
+        }
+        self.sym_slab.extend_from_slice(&(plain.len() as u16 + 4).to_be_bytes());
+        self.sym_slab.extend_from_slice(plain);
+        self.sym_slab.extend_from_slice(&(pn as u32).to_be_bytes());
+        let symbol = self.sym_slab.split().freeze();
         let slot = &mut self.history[(self.next_sn as usize) & (ENCODER_HISTORY_LEN - 1)];
         slot.sn = Some(self.next_sn);
-        slot.symbol.clear();
-        slot.symbol.extend_from_slice(&symbol);
+        slot.symbol = symbol.clone();
         self.window.push_back(Source { sent: now, symbol });
         self.next_sn += 1;
         self.fresh += 1;
@@ -302,7 +311,7 @@ impl FecEncoder {
             {
                 break;
             }
-            self.pool.extend(self.window.pop_front().map(|s| s.symbol));
+            self.window.pop_front();
         }
     }
 
@@ -362,15 +371,19 @@ impl FecEncoder {
         let len = self.window.len();
         let mut coeffs = [0u8; MAX_FEC_WINDOW];
         TinyMt32::fill_nonzero_coeffs(u32::from(seed), &mut coeffs[..len]);
-        let mut payload = vec![0u8; size];
+        if self.repair_slab.capacity() < size {
+            self.repair_slab.reserve(65_536.max(size));
+        }
+        self.repair_slab.clear();
+        self.repair_slab.resize(size, 0);
         for (source, &coeff) in self.window.iter().zip(&coeffs) {
-            (self.mul_add)(&mut payload[..source.symbol.len()], &source.symbol, coeff);
+            (self.mul_add)(&mut self.repair_slab[..source.symbol.len()], &source.symbol, coeff);
         }
         Some(FecRepair {
             first_sn: self.next_sn - len as u64,
             len: len as u8,
             seed,
-            payload: Bytes::from(payload),
+            payload: self.repair_slab.split().freeze(),
         })
     }
 
@@ -439,16 +452,20 @@ impl FecEncoder {
             let seed = self.next_seed;
             self.next_seed = seed.wrapping_add(1).max(1);
             TinyMt32::fill_nonzero_coeffs(u32::from(seed), &mut coeffs[..win_len]);
-            let mut payload = vec![0u8; size];
+            if self.repair_slab.capacity() < size {
+                self.repair_slab.reserve(65_536.max(size));
+            }
+            self.repair_slab.clear();
+            self.repair_slab.resize(size, 0);
             for (sn, &coeff) in (start..end_sn).zip(&coeffs[..win_len]) {
                 let sym = &self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].symbol;
-                (self.mul_add)(&mut payload[..sym.len()], sym, coeff);
+                (self.mul_add)(&mut self.repair_slab[..sym.len()], sym, coeff);
             }
             out.push(FecRepair {
                 first_sn: start,
                 len: win_len as u8,
                 seed,
-                payload: Bytes::from(payload),
+                payload: self.repair_slab.split().freeze(),
             });
         }
         if self.feedback_inflight.len() >= 64 {

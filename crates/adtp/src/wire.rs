@@ -381,6 +381,10 @@ pub struct Capabilities {
     pub cipher_suites: Vec<u8>,
     pub mode: AdtpMode,
     pub dial: i8,
+    /// Client's requested active sockets (`1..=8`), omitted on wire when both fields are `1`.
+    pub target_sockets: u8,
+    /// Maximum validated paths accepted by this endpoint (`1..=8`).
+    pub max_paths: u8,
 }
 
 impl Default for Capabilities {
@@ -398,6 +402,8 @@ impl Default for Capabilities {
             cipher_suites: vec![0x00],
             mode: AdtpMode::Fec,
             dial: 0,
+            target_sockets: 1,
+            max_paths: 1,
         }
     }
 }
@@ -420,6 +426,11 @@ impl Capabilities {
         out.extend_from_slice(&self.cipher_suites);
         out.push(self.mode.as_u8());
         out.push(self.dial as u8);
+        let path_caps =
+            ((self.target_sockets.clamp(1, 8) - 1) << 4) | (self.max_paths.clamp(1, 8) - 1);
+        if path_caps != 0 {
+            out.push(path_caps);
+        }
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -454,6 +465,15 @@ impl Capabilities {
         } else {
             0
         };
+        let (target_sockets, max_paths) = if pos < buf.len() {
+            let raw = read_u8(buf, &mut pos)?;
+            (
+                ((raw >> 4) & 0x0F).saturating_add(1).clamp(1, 8),
+                (raw & 0x0F).saturating_add(1).clamp(1, 8),
+            )
+        } else {
+            (1, 1)
+        };
         Ok(Self {
             fec_policy,
             fec_max_window,
@@ -467,6 +487,8 @@ impl Capabilities {
             cipher_suites,
             mode,
             dial,
+            target_sockets,
+            max_paths,
         })
     }
 }
@@ -1178,6 +1200,8 @@ pub enum Frame {
     PathResponse {
         data: [u8; 8],
     },
+    /// Signals that the sender is retiring the path on which this packet arrived (`0x0F`).
+    PathAbandon,
     Close {
         error_code: u64,
         reason: String,
@@ -1235,6 +1259,7 @@ impl Frame {
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
                 | Frame::FecFeedback { .. }
+                | Frame::PathAbandon
         )
     }
 
@@ -1302,6 +1327,7 @@ impl Frame {
                 out.push(0x07);
                 out.extend_from_slice(data);
             }
+            Frame::PathAbandon => out.push(0x0F),
             Frame::Close { error_code, reason } => {
                 out.push(0x08);
                 encode_varint(*error_code, out);
@@ -1440,6 +1466,7 @@ impl Frame {
                 data.copy_from_slice(slice);
                 Ok(Frame::PathResponse { data })
             }
+            0x0F => Ok(Frame::PathAbandon),
             0x08 => {
                 let error_code = read_varint_at(buf, pos)?;
                 let len = read_varint_at(buf, pos)? as usize;
@@ -1762,6 +1789,7 @@ mod tests {
             },
             Frame::PathChallenge { data: [1; 8] },
             Frame::PathResponse { data: [2; 8] },
+            Frame::PathAbandon,
             Frame::Close {
                 error_code: 0,
                 reason: "bye".into(),

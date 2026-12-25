@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
@@ -25,11 +25,153 @@ pub const STREAM_ERR_REFUSED: u64 = 2;
 /// `Close` error code used when the peer ignores the advertised `max_streams` outright.
 pub const CONN_ERR_STREAM_LIMIT: u64 = 3;
 
+/// Zero-copy byte queue backed by immutable `Bytes` chunks plus a pooled write tail.
+#[derive(Default)]
+pub struct ChunkQueue {
+    chunks: VecDeque<Bytes>,
+    tail: BytesMut,
+    len: usize,
+}
+
+impl ChunkQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.tail.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push_back(self.tail.split().freeze());
+        }
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, b: Bytes) {
+        if b.is_empty() {
+            return;
+        }
+        self.flush_tail();
+        self.len += b.len();
+        self.chunks.push_back(b);
+    }
+
+    #[inline]
+    pub fn push_slice(&mut self, s: &[u8]) {
+        if s.is_empty() {
+            return;
+        }
+        let avail = self.tail.capacity() - self.tail.len();
+        if avail < s.len() {
+            self.tail.reserve(65_536.max(s.len()));
+        }
+        self.tail.extend_from_slice(s);
+        self.len += s.len();
+    }
+
+    pub fn pop_bytes(&mut self, n: usize) -> Bytes {
+        let take = n.min(self.len);
+        if take == 0 {
+            return Bytes::new();
+        }
+        if self.chunks.is_empty() {
+            self.flush_tail();
+        }
+        if let Some(front) = self.chunks.front_mut()
+            && front.len() >= take
+        {
+            let out = front.split_to(take);
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+            self.len -= take;
+            return out;
+        }
+        self.flush_tail();
+        let mut out = BytesMut::with_capacity(take);
+        let mut rem = take;
+        while rem > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let part = rem.min(front.len());
+            out.extend_from_slice(&front[..part]);
+            if part == front.len() {
+                self.chunks.pop_front();
+            } else {
+                let _ = front.split_to(part);
+            }
+            rem -= part;
+        }
+        self.len -= take - rem;
+        out.freeze()
+    }
+
+    pub fn read_into(&mut self, dst: &mut ReadBuf<'_>) -> usize {
+        let limit = dst.remaining().min(self.len);
+        if limit == 0 {
+            return 0;
+        }
+        let mut copied = 0usize;
+        while copied < limit {
+            if let Some(front) = self.chunks.front_mut() {
+                let part = (limit - copied).min(front.len());
+                dst.put_slice(&front[..part]);
+                if part == front.len() {
+                    self.chunks.pop_front();
+                } else {
+                    let _ = front.split_to(part);
+                }
+                copied += part;
+            } else {
+                let part = (limit - copied).min(self.tail.len());
+                if part == 0 {
+                    break;
+                }
+                dst.put_slice(&self.tail[..part]);
+                let _ = self.tail.split_to(part);
+                copied += part;
+            }
+        }
+        self.len -= copied;
+        copied
+    }
+
+    #[cfg(test)]
+    pub fn drain_to_vec(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        while let Some(c) = self.chunks.pop_front() {
+            out.extend_from_slice(&c);
+        }
+        if !self.tail.is_empty() {
+            out.extend_from_slice(&self.tail);
+            self.tail.clear();
+        }
+        self.len = 0;
+        out
+    }
+}
+
 /// Internal per-stream state shared between `AdtpStream` handle and `StreamMuxer`.
 pub struct StreamState {
     pub stream_id: u64,
     // Receive side
-    pub recv_buf: VecDeque<u8>,
+    pub recv_buf: ChunkQueue,
     pub reorder: BTreeMap<u64, Bytes>,
     pub recv_next_offset: u64,
     pub recv_consumed: u64,
@@ -49,7 +191,7 @@ pub struct StreamState {
     pub pending_reset: Option<(u64, u64)>,
     pub read_waker: Option<Waker>,
     // Send side
-    pub send_buf: VecDeque<u8>,
+    pub send_buf: ChunkQueue,
     pub send_buf_limit: usize,
     pub send_next_offset: u64,
     pub send_peer_max_offset: u64,
@@ -78,7 +220,7 @@ impl StreamState {
         let send_limit = (peer_stream_window as usize).clamp(32 * 1024, 32 * 1024 * 1024);
         Self {
             stream_id,
-            recv_buf: VecDeque::new(),
+            recv_buf: ChunkQueue::new(),
             reorder: BTreeMap::new(),
             recv_next_offset: 0,
             recv_consumed: 0,
@@ -92,7 +234,7 @@ impl StreamState {
             pending_stop_sending: None,
             pending_reset: None,
             read_waker: None,
-            send_buf: VecDeque::new(),
+            send_buf: ChunkQueue::new(),
             send_buf_limit: send_limit,
             send_next_offset: 0,
             send_peer_max_offset: peer_stream_window.max(16 * 1024),
@@ -227,10 +369,11 @@ impl StreamState {
             if end > self.recv_next_offset {
                 if offset <= self.recv_next_offset {
                     let skip = (self.recv_next_offset - offset) as usize;
-                    let slice = &data[skip..];
-                    self.recv_buf.extend(slice);
-                    self.recv_next_offset += slice.len() as u64;
-                    added += slice.len();
+                    let chunk = data.slice(skip..);
+                    let chunk_len = chunk.len();
+                    self.recv_buf.push_bytes(chunk);
+                    self.recv_next_offset += chunk_len as u64;
+                    added += chunk_len;
                 } else {
                     self.reorder
                         .entry(offset)
@@ -253,10 +396,11 @@ impl StreamState {
             let seg_end = seg_off.saturating_add(seg.len() as u64);
             if seg_end > self.recv_next_offset {
                 let skip = (self.recv_next_offset - seg_off) as usize;
-                let slice = &seg[skip..];
-                self.recv_buf.extend(slice);
-                self.recv_next_offset += slice.len() as u64;
-                added += slice.len();
+                let chunk = seg.slice(skip..);
+                let chunk_len = chunk.len();
+                self.recv_buf.push_bytes(chunk);
+                self.recv_next_offset += chunk_len as u64;
+                added += chunk_len;
             }
         }
 
@@ -328,7 +472,7 @@ impl StreamState {
         if self.send_fin_sent || self.send_stopped.is_some() || self.reset_error.is_some() {
             return false;
         }
-        self.send_buf = VecDeque::new();
+        self.send_buf.clear();
         self.send_stopped = Some(error_code);
         self.send_fin_requested = true;
         self.send_fin_sent = true;
@@ -434,7 +578,7 @@ impl Drop for AdtpStream {
                 .unwrap_or(0);
             let max_seen = st.recv_next_offset.max(max_reo);
             let unconsumed = max_seen.saturating_sub(st.recv_consumed);
-            st.recv_buf = VecDeque::new();
+            st.recv_buf.clear();
             st.reorder.clear();
             st.recv_consumed = max_seen;
             st.recv_next_offset = max_seen;
@@ -479,15 +623,7 @@ impl AsyncRead for AdtpStream {
     ) -> Poll<io::Result<()>> {
         let mut st = self.state.lock().unwrap();
         if !st.recv_buf.is_empty() {
-            let to_read = buf.remaining().min(st.recv_buf.len());
-            let (head, tail) = st.recv_buf.as_slices();
-            if to_read <= head.len() {
-                buf.put_slice(&head[..to_read]);
-            } else {
-                buf.put_slice(head);
-                buf.put_slice(&tail[..to_read - head.len()]);
-            }
-            st.recv_buf.drain(..to_read);
+            let to_read = st.recv_buf.read_into(buf);
             st.recv_consumed += to_read as u64;
             let prev_conn = self
                 .conn_recv_consumed
@@ -585,7 +721,7 @@ impl AsyncWrite for AdtpStream {
         if st.send_buf.is_empty() {
             self.ready.stage(self.stream_id);
         }
-        st.send_buf.extend(&buf[..n]);
+        st.send_buf.push_slice(&buf[..n]);
         drop(st);
         self.tx_notify.notify_one();
         Poll::Ready(Ok(n))
@@ -1096,15 +1232,7 @@ impl StreamMuxer {
 
             if can_send > 0 {
                 let offset = st.send_next_offset;
-                let mut payload = Vec::with_capacity(can_send);
-                let (head, tail) = st.send_buf.as_slices();
-                if can_send <= head.len() {
-                    payload.extend_from_slice(&head[..can_send]);
-                } else {
-                    payload.extend_from_slice(head);
-                    payload.extend_from_slice(&tail[..can_send - head.len()]);
-                }
-                st.send_buf.drain(..can_send);
+                let payload = st.send_buf.pop_bytes(can_send);
                 st.send_next_offset += can_send as u64;
                 self.conn_send_offset += can_send as u64;
                 st.flush_requested = false;
@@ -1125,7 +1253,7 @@ impl StreamMuxer {
                     stream_id: id,
                     offset,
                     fin,
-                    data: Bytes::from(payload),
+                    data: payload,
                 });
             } else if st.has_pending_fin() {
                 let offset = st.send_next_offset;
@@ -1208,7 +1336,7 @@ mod tests {
         assert_eq!(added, 15);
         assert_eq!(st.recv_next_offset, 15);
         assert!(!st.is_recv_eof()); // recv_buf still has 15 unread bytes
-        let got: Vec<u8> = st.recv_buf.drain(..).collect();
+        let got = st.recv_buf.drain_to_vec();
         assert_eq!(got, b"0123456789world");
         assert!(st.is_recv_eof());
     }

@@ -130,12 +130,15 @@ fn build_vless_adtp_pool_for_prepared(
 ) -> Result<Arc<calibox_adtp::ClientPool>> {
     if !bind.is_empty() && cfg.carrier == calibox_adtp::CarrierKind::Udp {
         let raw = calibox_transport::net::udp_socket_with_bind(cfg.server_addr.is_ipv4(), bind)?;
-        calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-        let socket = tokio::net::UdpSocket::from_std(raw)?;
-        let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-        return Ok(Arc::new(calibox_adtp::ClientPool::with_carrier(
-            cfg, carrier,
-        )?));
+        if cfg.sockets <= 1 && cfg.hop_interval_sec == 0 && cfg.max_pool_connections <= 1 {
+            calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
+            let socket = tokio::net::UdpSocket::from_std(raw)?;
+            let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
+            return Ok(Arc::new(calibox_adtp::ClientPool::with_carrier(
+                cfg, carrier,
+            )?));
+        }
+        drop(raw);
     }
     Ok(Arc::new(calibox_adtp::ClientPool::new(cfg)?))
 }

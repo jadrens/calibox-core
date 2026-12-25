@@ -13,3 +13,7 @@ The time window and cache size for handshake replay protection. The defaults are
 **`allow-udp-fallback`**: `boolean`
 
 Whether to also accept native `adtp-udp` packets on the same port. Default value is `false`. This option is only valid for `adtp-ftcp-mimic`.
+
+**`max-paths`**: `integer`
+
+Maximum concurrent validated paths accepted per client connection (`1–8`, default `8`). Set to `1` to keep connections strictly single-path.

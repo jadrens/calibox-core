@@ -1,3 +1,4 @@
+mod paths;
 mod rx;
 mod tx;
 
@@ -10,12 +11,12 @@ use crate::clock::Instant;
 
 use bytes::Bytes;
 use rand::RngCore;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::arq::{AckReceiver, ArqSender, SentPacket};
 use crate::carrier::PacketCarrier;
 use crate::cc::{CappedPacer, RateCap};
-use crate::config::{AdtpMode, CcAlgo, FecPolicy};
+use crate::config::{AdtpMode, CcAlgo, FecPolicy, HopPorts};
 use crate::crypto::{BASE_HDR_LEN, DirectionKeys, PacketReplayWindow};
 use crate::error::AdtpError;
 use crate::mux::{AdtpStream, StreamMuxer};
@@ -26,7 +27,29 @@ use crate::wire::{
 };
 
 use super::controller::{ModeController, RxSampler};
-use super::types::{ConnCommand, ConnectionStats, MTU_BLACKHOLE_LOSSES, is_msg_too_big};
+use super::pool::{CarrierFactory, spawn_client_rx_loop};
+use super::types::{ConnCommand, ConnectionStats, InboundPkt, MTU_BLACKHOLE_LOSSES, is_msg_too_big};
+use paths::{PathAction, PathTable};
+
+pub(super) struct NewClientCarrier {
+    peer_addr: SocketAddr,
+    carrier: Arc<dyn PacketCarrier>,
+    retire_oldest: bool,
+}
+
+/// Send a sealed packet via the non-blocking `try_send_inner` fast path, falling back to
+/// `send_inner(...).await` only on `WouldBlock` or unsupported carriers.
+#[inline]
+pub(super) async fn send_carrier_packet(
+    carrier: &Arc<dyn PacketCarrier>,
+    dst: SocketAddr,
+    packet: &[u8],
+) -> std::io::Result<()> {
+    match carrier.try_send_inner(dst, packet) {
+        Some(res) => res,
+        None => carrier.send_inner(dst, packet).await,
+    }
+}
 
 pub(super) struct ConnInitParams {
     pub(super) cid: u32,
@@ -55,13 +78,31 @@ pub(super) struct ConnInitParams {
     pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     pub(super) path_cache: Option<Arc<PathProfileCache>>,
     pub(super) rate_cap: Option<Arc<RateCap>>,
+    pub(super) inbound_tx_mp: Option<mpsc::UnboundedSender<InboundPkt>>,
+    pub(super) carrier_factory: Option<CarrierFactory>,
+    pub(super) initial_stop_tx: Option<watch::Sender<bool>>,
+    pub(super) target_sockets: u8,
+    pub(super) hop_interval: Option<Duration>,
+    pub(super) hop_ports: Option<HopPorts>,
+    pub(super) local_max_paths: u8,
 }
 
 pub(super) struct ConnDriver {
     pub(super) cid: u32,
+    pub(super) is_client: bool,
     pub(super) mode: AdtpMode,
     pub(super) peer_addr: SocketAddr,
     pub(super) carrier: Arc<dyn PacketCarrier>,
+    pub(super) paths: PathTable,
+    pub(super) rx_path_id: u16,
+    pub(super) inbound_tx_mp: Option<mpsc::UnboundedSender<InboundPkt>>,
+    pub(super) carrier_factory: Option<CarrierFactory>,
+    pub(super) new_carrier_tx: mpsc::UnboundedSender<NewClientCarrier>,
+    pub(super) new_carrier_rx: mpsc::UnboundedReceiver<NewClientCarrier>,
+    pub(super) hop_interval: Option<Duration>,
+    pub(super) hop_ports: Option<HopPorts>,
+    pub(super) last_hop_at: Instant,
+    pub(super) last_dest_port: u16,
     pub(super) tx_keys: DirectionKeys,
     pub(super) rx_keys: DirectionKeys,
     pub(super) mux: StreamMuxer,
@@ -244,12 +285,48 @@ impl ConnDriver {
             p.accept_stream_tx,
         );
         mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
+        let (new_carrier_tx, new_carrier_rx) = mpsc::unbounded_channel();
+        let (allowed_max, desired_active) = if p.is_client {
+            let max_p = usize::from(
+                p.target_sockets
+                    .saturating_add(u8::from(p.hop_interval.is_some()))
+                    .min(p.peer_caps.max_paths)
+                    .clamp(1, 8),
+            );
+            let want = usize::from(p.target_sockets.min(p.peer_caps.max_paths).clamp(1, 8));
+            (max_p, want)
+        } else {
+            let max_p = usize::from(p.local_max_paths.min(p.peer_caps.max_paths).clamp(1, 8));
+            let want = usize::from(p.peer_caps.target_sockets.clamp(1, 8)).min(max_p);
+            (max_p, want)
+        };
+        let paths = PathTable::new(
+            p.is_client,
+            p.peer_addr,
+            Arc::clone(&p.carrier),
+            p.initial_stop_tx,
+            allowed_max,
+            desired_active,
+            now,
+        );
+        let last_dest_port = p.peer_addr.port();
         let mut drv = Self {
             cid: p.cid,
+            is_client: p.is_client,
             mode: p.mode,
             peer_addr: p.peer_addr,
             batch_enabled: p.carrier.supports_segments(),
             carrier: p.carrier,
+            paths,
+            rx_path_id: 0,
+            inbound_tx_mp: p.inbound_tx_mp,
+            carrier_factory: p.carrier_factory,
+            new_carrier_tx,
+            new_carrier_rx,
+            hop_interval: p.hop_interval,
+            hop_ports: p.hop_ports,
+            last_hop_at: now,
+            last_dest_port,
             tx_keys: p.tx_keys,
             rx_keys: p.rx_keys,
             mux,
@@ -315,8 +392,142 @@ impl ConnDriver {
         for f in p.initial_frames_in {
             drv.handle_frame(f, now);
         }
+        if drv.is_client && drv.paths.is_enabled() && drv.paths.desired_active > 1 {
+            let extra = drv.paths.desired_active - 1;
+            for _ in 0..extra {
+                drv.spawn_extra_carrier(false);
+            }
+        }
         drv.sync_stats();
         drv
+    }
+
+    fn next_dest_addr(&mut self) -> SocketAddr {
+        if let Some(ref hp) = self.hop_ports {
+            let port = hp.pick_different(self.last_dest_port);
+            self.last_dest_port = port;
+            SocketAddr::new(self.peer_addr.ip(), port)
+        } else {
+            self.peer_addr
+        }
+    }
+
+    fn spawn_extra_carrier(&mut self, retire_oldest: bool) {
+        let Some(factory) = self.carrier_factory.clone() else {
+            return;
+        };
+        let dst = self.next_dest_addr();
+        let tx = self.new_carrier_tx.clone();
+        let cid = self.cid;
+        tokio::spawn(async move {
+            match factory(dst).await {
+                Ok(carrier) => {
+                    let _ = tx.send(NewClientCarrier {
+                        peer_addr: dst,
+                        carrier,
+                        retire_oldest,
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!(cid, dst = %dst, error = %e, "adtp extra carrier bind failed");
+                }
+            }
+        });
+    }
+
+    pub(super) async fn send_path_action(&mut self, action: PathAction) {
+        match action {
+            PathAction::SendChallenge {
+                path_id,
+                peer_addr,
+                carrier,
+                data,
+            } => {
+                self.tx_plain_buf.clear();
+                Frame::PathChallenge { data }.encode(&mut self.tx_plain_buf);
+                let pn = self.arq.alloc_pn();
+                let flags = FLAG_ACK_ELICITING | if self.spin_bit { FLAG_SPIN } else { 0 };
+                if seal_short_packet_into(
+                    &self.tx_keys,
+                    self.cid,
+                    pn,
+                    flags,
+                    &self.tx_plain_buf,
+                    &mut self.tx_wire_buf,
+                )
+                .is_ok()
+                {
+                    let wire_len = self.tx_wire_buf.len();
+                    if !self.paths.allow_ctrl_tx(path_id, wire_len) {
+                        return;
+                    }
+                    if send_carrier_packet(&carrier, peer_addr, &self.tx_wire_buf)
+                        .await
+                        .is_ok()
+                    {
+                        self.packets_sent += 1;
+                    }
+                }
+            }
+            PathAction::SendAbandon {
+                path_id: _,
+                peer_addr,
+                carrier,
+            } => {
+                self.tx_plain_buf.clear();
+                Frame::PathAbandon.encode(&mut self.tx_plain_buf);
+                let pn = self.arq.alloc_pn();
+                let flags = if self.spin_bit { FLAG_SPIN } else { 0 };
+                if seal_short_packet_into(
+                    &self.tx_keys,
+                    self.cid,
+                    pn,
+                    flags,
+                    &self.tx_plain_buf,
+                    &mut self.tx_wire_buf,
+                )
+                .is_ok()
+                    && send_carrier_packet(&carrier, peer_addr, &self.tx_wire_buf)
+                        .await
+                        .is_ok()
+                {
+                    self.packets_sent += 1;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn flush_path_ctrl(&mut self) {
+        while let Some((path_id, peer_addr, carrier, frame)) = self.paths.pending_ctrl.pop_front() {
+            self.tx_plain_buf.clear();
+            frame.encode(&mut self.tx_plain_buf);
+            let pn = self.arq.alloc_pn();
+            let mut flags = if self.spin_bit { FLAG_SPIN } else { 0 };
+            if frame.is_ack_eliciting() {
+                flags |= FLAG_ACK_ELICITING;
+            }
+            if seal_short_packet_into(
+                &self.tx_keys,
+                self.cid,
+                pn,
+                flags,
+                &self.tx_plain_buf,
+                &mut self.tx_wire_buf,
+            )
+            .is_ok()
+            {
+                let wire_len = self.tx_wire_buf.len();
+                if !self.paths.allow_ctrl_tx(path_id, wire_len) {
+                    continue;
+                }
+                if send_carrier_packet(&carrier, peer_addr, &self.tx_wire_buf)
+                    .await
+                    .is_ok()
+                {
+                    self.packets_sent += 1;
+                }
+            }
+        }
     }
 
     pub(super) fn max_frame_budget(&self) -> usize {
@@ -441,6 +652,7 @@ impl ConnDriver {
             self.fallback_to_initial_mtu(Instant::now());
         }
         self.peer_addr = new_peer;
+        self.paths.update_single_peer_addr(new_peer);
     }
 
     /// Drop back to the base MTU and restart discovery (path MTU shrank or path changed).
@@ -503,7 +715,7 @@ impl ConnDriver {
 
     pub(super) async fn run(
         mut self,
-        mut inbound_rx: mpsc::UnboundedReceiver<(SocketAddr, Bytes)>,
+        mut inbound_rx: mpsc::UnboundedReceiver<InboundPkt>,
         mut cmd_rx: mpsc::UnboundedReceiver<ConnCommand>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_millis(5));
@@ -523,10 +735,10 @@ impl ConnDriver {
                 biased;
                 maybe_pkt = inbound_rx.recv() => {
                     match maybe_pkt {
-                        Some((src, pkt)) => {
-                            self.on_raw_packet(src, &pkt).await;
-                            while let Ok((src2, pkt2)) = inbound_rx.try_recv() {
-                                self.on_raw_packet(src2, &pkt2).await;
+                        Some(pkt) => {
+                            self.on_raw_packet(pkt).await;
+                            while let Ok(pkt2) = inbound_rx.try_recv() {
+                                self.on_raw_packet(pkt2).await;
                                 if self.closed { break; }
                                 if self.packets_recv <= 80
                                     && self.ack_rx.ack_eliciting_since_ack() >= 2
@@ -536,9 +748,38 @@ impl ConnDriver {
                                     self.flush_ctrl_only().await;
                                 }
                             }
+                            self.flush_path_ctrl().await;
                             self.sync_stats_throttled(Instant::now());
                         }
                         None => break,
+                    }
+                }
+                maybe_new = self.new_carrier_rx.recv() => {
+                    if let Some(new_c) = maybe_new
+                        && let Some(ref inbound_tx) = self.inbound_tx_mp
+                    {
+                        let local_id = self.paths.alloc_local_id();
+                        let (stop_tx, stop_rx) = watch::channel(false);
+                        spawn_client_rx_loop(
+                            Arc::clone(&new_c.carrier),
+                            local_id,
+                            self.cid,
+                            inbound_tx.clone(),
+                            stop_rx,
+                        );
+                        let mut token = [0u8; 8];
+                        rand::thread_rng().fill_bytes(&mut token);
+                        if let Some(action) = self.paths.add_client_validating(
+                            local_id,
+                            new_c.peer_addr,
+                            new_c.carrier,
+                            Some(stop_tx),
+                            token,
+                            new_c.retire_oldest,
+                            Instant::now(),
+                        ) {
+                            self.send_path_action(action).await;
+                        }
                     }
                 }
                 maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
@@ -572,6 +813,7 @@ impl ConnDriver {
             self.save_path_profile(self.peer_addr.ip());
         }
 
+        self.paths.stop_all();
         self.sync_stats();
         self.mux.close_all();
         if let Some(cb) = self.on_close.take() {
@@ -698,7 +940,8 @@ impl ConnDriver {
             .is_ok()
             {
                 let wire_len = self.tx_wire_buf.len();
-                match self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+                let route = self.paths.primary_route();
+                match send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf).await {
                     Ok(()) => {
                         self.arq.on_packet_sent(SentPacket {
                             pn,
@@ -708,6 +951,7 @@ impl ConnDriver {
                             is_pmtud_probe: true,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            path_id: route.path_id,
                             frames: vec![Frame::Ping],
                         });
                         self.pmtud_probe_pn = Some((pn, probe_mtu));
@@ -723,6 +967,28 @@ impl ConnDriver {
                         }
                         tracing::debug!(cid = self.cid, error = %e, "adtp PMTUD probe send failed");
                     }
+                }
+            }
+        }
+        if self.paths.is_enabled() {
+            let (actions, retired) =
+                self.paths
+                    .on_timer(self.arq.rtt.srtt_us, self.arq.rtt.pto(), now);
+            for pid in retired {
+                self.arq.forget_path(pid);
+            }
+            for action in actions {
+                self.send_path_action(action).await;
+            }
+            if self.is_client {
+                if self.paths.total_live_count() < self.paths.desired_active {
+                    self.spawn_extra_carrier(false);
+                } else if let Some(hop_iv) = self.hop_interval
+                    && now.saturating_duration_since(self.last_hop_at) >= hop_iv
+                    && !self.paths.has_validating_hop()
+                {
+                    self.last_hop_at = now;
+                    self.spawn_extra_carrier(true);
                 }
             }
         }
@@ -793,6 +1059,8 @@ impl ConnDriver {
         }
         st.active_streams = self.mux.active_stream_count();
         st.peer_addr = self.peer_addr;
+        st.active_paths = self.paths.active_count();
+        st.path_switches = self.paths.path_switches;
         match &self.ctrl {
             ModeController::Fec {
                 optimizer,
@@ -893,6 +1161,13 @@ mod tests {
             on_close: None,
             path_cache: Some(cache),
             rate_cap: None,
+            inbound_tx_mp: None,
+            carrier_factory: None,
+            initial_stop_tx: None,
+            target_sockets: 1,
+            hop_interval: None,
+            hop_ports: None,
+            local_max_paths: 8,
         });
         (drv, accept_stream_rx, datagram_rx)
     }
@@ -945,6 +1220,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            path_id: 0,
             frames: Vec::new(),
         });
         // Establish 100ms min_rtt and trigger Resume revert via loss (or delay).
@@ -960,6 +1236,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            path_id: 0,
             frames: Vec::new(),
         });
         drv.on_ack(p1, 0, &[(p1, 1)], &[], 0, 0, 0, start + Duration::from_millis(140));
@@ -989,6 +1266,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            path_id: 0,
             frames: Vec::new(),
         });
         drv.on_ack(p2, 0, &[(p2, 1)], &[], 0, 0, 0, start + Duration::from_millis(275));
@@ -1015,6 +1293,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, true, has_new_data, u64::MAX);
@@ -1052,6 +1331,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                path_id: 0,
                 frames: Vec::new(),
             });
             drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, ack_at);

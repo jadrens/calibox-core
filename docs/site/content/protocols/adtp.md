@@ -118,6 +118,14 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 基础 RTT 超过 360 ms 时，非 `legacy` 的 FEC 控制器会延长默认起速观察期并收紧稳态排队阈值．显式设置的 `fec-max-rounds` 仍然优先．
 
+### 多套接字与端口跳跃（可选）
+
+客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp` 与全部 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）载体：
+
+- **默认零开销**：当 `sockets: 1` 且 `hop-interval-sec: 0` 时不发送额外能力字节，也不启动后台任务，保持单路径与现有 NAT 迁移行为．
+- **先建后切（Fake-TCP 零丢包）**：新增或轮换路径在后台绑定独立本地套接字，完成 Fake-TCP 三次握手与加密 `PathChallenge`/`PathResponse` 双向验证（服务端校验前执行 3× 防放大限额）后才晋升为 `Active`，随后向旧路径发送 `PathAbandon`（`0x0F`）并排空在途报文．
+- **共享拥塞窗口 + 按路径判丢**：所有活跃路径共用同一个拥塞窗口与 pacer（不按套接字数放大速率），`ArqSender` 按 `path_id` 独立比较乱序与 `RACK` 丢包，避免跨路径 RTT 差异误触发重传．
+
 ## 配置
 
 ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` 的一种 `transport`，参数写在 `transport.config` 中．

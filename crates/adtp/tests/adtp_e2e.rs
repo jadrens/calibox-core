@@ -1612,3 +1612,158 @@ async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn multi_socket_stripes_across_distinct_client_ports_in_fec_and_retransmit() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut srv_cfg = base_server_config("127.0.0.1:0".parse().unwrap());
+        srv_cfg.mode = mode;
+        srv_cfg.max_paths = 8;
+        let listener = AdtpListener::bind(srv_cfg).await.unwrap();
+        let srv_addr = listener.local_addr();
+
+        let mut cli_cfg = base_client_config(srv_addr);
+        cli_cfg.mode = mode;
+        cli_cfg.sockets = 4;
+        let pool = AdtpClientPool::new(cli_cfg).unwrap();
+
+        let conn = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut s = remote.accept_stream().await.unwrap();
+            let mut data = Vec::new();
+            s.read_to_end(&mut data).await.unwrap();
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+            remote
+        });
+
+        let wait_paths = async {
+            loop {
+                if conn.stats().active_paths == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait_paths)
+            .await
+            .expect("client must validate all 4 sockets");
+
+        let payload = pattern(512 * 1024 + 13);
+        let mut s = conn.open_stream().await.unwrap();
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, payload, "mode={mode:?} payload mismatch");
+
+        let remote = echo_task.await.unwrap();
+        assert_eq!(conn.stats().active_paths, 4);
+        assert_eq!(remote.stats().active_paths, 4);
+        assert!(conn.stats().path_switches >= 3);
+        conn.close(0, "done");
+        remote.closed().await;
+    }
+}
+
+/// Wrapper simulating a Fake-TCP 3-way handshake delay before forwarding inner ADTP packets.
+struct GatedCarrier {
+    inner: Arc<UdpCarrier>,
+    ready: std::sync::atomic::AtomicBool,
+    gate_delay: Duration,
+}
+
+impl GatedCarrier {
+    fn new(inner: Arc<UdpCarrier>, gate_delay: Duration) -> Self {
+        Self {
+            inner,
+            ready: std::sync::atomic::AtomicBool::new(false),
+            gate_delay,
+        }
+    }
+}
+
+impl PacketCarrier for GatedCarrier {
+    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.inner.max_inner_payload(link_mtu, is_ipv6)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.ready.load(Ordering::Relaxed) {
+                tokio::time::sleep(self.gate_delay).await;
+                self.ready.store(true, Ordering::Relaxed);
+            }
+            self.inner.send_inner(dst, packet).await
+        })
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        self.inner.recv_inner(buf)
+    }
+}
+
+#[tokio::test]
+async fn port_hopping_prevalidates_faketcp_and_udp_paths_with_zero_loss() {
+    let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let srv_addr = listener.local_addr();
+    let created_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+    let ports_clone = Arc::clone(&created_ports);
+    let factory: calibox_adtp::CarrierFactory = Arc::new(move |_dst: SocketAddr| {
+        let ports_clone = Arc::clone(&ports_clone);
+        Box::pin(async move {
+            let udp = Arc::new(UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await?);
+            let port = udp.local_addr()?.port();
+            ports_clone.lock().unwrap().push(port);
+            Ok(Arc::new(GatedCarrier::new(udp, Duration::from_millis(60))) as Arc<dyn PacketCarrier>)
+        })
+    });
+
+    let mut cli_cfg = base_client_config(srv_addr);
+    cli_cfg.sockets = 1;
+    cli_cfg.hop_interval_sec = 5;
+    let pool = AdtpClientPool::with_carrier_factory(cli_cfg, factory).unwrap();
+    let conn = pool.connect().await.unwrap();
+    let remote = listener.accept().await.unwrap();
+    let srv = tokio::spawn(async move {
+        let mut s = remote.accept_stream().await.unwrap();
+        let mut data = Vec::new();
+        s.read_to_end(&mut data).await.unwrap();
+        s.write_all(&data).await.unwrap();
+        s.shutdown().await.unwrap();
+        remote
+    });
+
+    // Stream continuously across the 5s port-hop rotation window.
+    let mut s = conn.open_stream().await.unwrap();
+    let mut total = Vec::new();
+    let chunk = pattern(8192);
+    for _ in 0..64 {
+        s.write_all(&chunk).await.unwrap();
+        total.extend_from_slice(&chunk);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, total);
+
+    let remote = srv.await.unwrap();
+    let ports = created_ports.lock().unwrap().clone();
+    assert!(ports.len() >= 2, "expected at least one hopped carrier, got {ports:?}");
+    assert_ne!(ports[0], ports[1], "hopped carrier must bind a fresh local port");
+    assert!(
+        conn.stats().path_switches >= 1,
+        "expected path_switches >= 1, got {:?}",
+        conn.stats()
+    );
+    conn.close(0, "done");
+    remote.closed().await;
+}

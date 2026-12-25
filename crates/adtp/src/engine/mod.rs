@@ -17,5 +17,5 @@ mod types;
 
 pub use connection::AdtpConnection;
 pub use listener::AdtpListener;
-pub use pool::AdtpClientPool;
+pub use pool::{AdtpClientPool, CarrierFactory};
 pub use types::ConnectionStats;

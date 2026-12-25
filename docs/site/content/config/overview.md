@@ -311,6 +311,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     # ebpf-iface: eth0                    # [可选，仅 adtp-ftcp-mimic] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # allow-udp-fallback: false           # [可选，仅 adtp-ftcp-mimic] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
+    #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
@@ -783,6 +784,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [可选] 单节点按字段覆盖全局 perf
   #   #     max-streams: 256                    # 单 ADTP 连接并发流上限（>= 1，默认 256）
   #   #     max-pool-connections: 1             # 客户端底层 ADTP 连接池并发连接数（>= 1，默认 1）
+  #   #     sockets: 1                          # 单连接并行本地套接字数（1..=8，支持 adtp-udp 与 adtp-ftcp-*，默认 1）
+  #   #     hop-interval-sec: 0                 # 端口跳跃间隔秒数（0 关闭，或 5..=3600，默认 0；支持 udp 与 ftcp-*）
+  #   #     # hop-ports: '8443,20000-20100'     # [可选] 目的端口集合（需 hop-interval-sec >= 5 或 sockets > 1）
   #   #     max-datagram-size: 1200             # 单数据报最大有效载荷字节数（默认 1200）
   #   #     keepalive-interval-sec: 15          # 保活间隔秒数（5..=120，默认 15）
   #   #     idle-timeout-sec: 120               # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
