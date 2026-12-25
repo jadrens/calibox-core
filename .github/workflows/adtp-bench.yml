@@ -70,7 +70,7 @@ jobs:
             timeout 300 ./bin/adtp_bench_base > "out/base_$i.txt" 2>&1
             timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1
           done
-          { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 docs/adtp_lab_results/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 tools/adtp_lab/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -116,7 +116,7 @@ jobs:
           merge-multiple: true
       - run: |
           for b in base legacy; do
-            python3 docs/adtp_lab_results/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
+            python3 tools/adtp_lab/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
             { echo "## Lab: $b -> new"; cat "lab/new.vs-$b.md"; } >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v4

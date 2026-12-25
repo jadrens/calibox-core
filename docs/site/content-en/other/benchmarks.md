@@ -5,14 +5,14 @@ sidebar_position: 2
 
 # Benchmarks
 
-Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `3ba8cdb`, now in `main`. The methods are SIMD microbenchmarks, real loopback, CPU time of decisions, and simulation with a virtual clock. Results from different sources or methods cannot be compared directly.
+Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `eef5c1b`, now in `main`. The methods are SIMD microbenchmarks, real loopback, CPU time of decisions, and simulation with a virtual clock. Results from different sources or methods cannot be compared directly.
 
 - **Before v2**: measured before that commit.
-- **Recovery v2**: from `adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
+- **Recovery v2**: results of `adtp_lab` v2 and `recovery_bench`.
 
 ## DirTLS
 
-Commit `32e90fe` on `main`, 2026-12-22, `tests/interop/dirtls_bench.py`. The table shows the median of 5 rounds, with minimum–maximum in parentheses.
+Commit `d10e7b2` on `main`, 2026-12-22, `tests/interop/dirtls_bench.py`. The table shows the median of 5 rounds, with minimum–maximum in parentheses.
 
 | Metric | Direct | `dirtls-reality-vision` | `reality-vision` | Xray REALITY + Vision |
 | --- | :---: | :---: | :---: | :---: |
@@ -94,7 +94,7 @@ Before v2, `adtp_sim` has a mean efficiency of `94.85%` and a minimum of `87.72%
 
 ## 5. Known Gaps
 
-- `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows. These results predate commit `c8a8253`, which fixes a slow FEC start, and have not been measured again.
+- `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows. These results predate commit `8125d27`, which fixes a slow FEC start, and have not been measured again.
 - `delay-model` adds `+0.088` overhead and is not the default.
 - The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. For the short flow `x-flows-20k-rtt300-rand3`, p99 is `877 ms`, against `163 ms` for the oracle.
 - The results have not been checked against `tc netem` on a real kernel.
@@ -102,7 +102,7 @@ Before v2, `adtp_sim` has a mean efficiency of `94.85%` and a minimum of `87.72%
 ## 6. Reproducing
 
 ```sh
-# To test the version before v2, run git checkout 3ba8cdb^ first
+# To test the version before v2, run git checkout eef5c1b^ first
 cargo run --release -p calibox-adtp --example adtp_sim --offline
 cargo run --release -p calibox-adtp --example adtp_bench --offline
 
