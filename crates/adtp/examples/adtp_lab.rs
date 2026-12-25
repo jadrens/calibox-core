@@ -9,6 +9,7 @@
 //! Usage:
 //!   cargo run --release -p calibox-adtp --example adtp_lab -- [--variant default] [--seeds 5]
 //!       [--scenario <substring>] [--json out.json] [--list]
+//!   With `--multipath`, sockets with a route each: see `adtp_lab/multipath.rs`.
 //!
 //! Metrics (per scenario, averaged over seeds):
 //!   goodput    useful application bytes / (last delivery - first send), dominant workload
@@ -36,6 +37,9 @@ use calibox_adtp::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
+
+#[path = "adtp_lab/multipath.rs"]
+mod multipath;
 
 const PSK: [u8; 32] = [0x42; 32];
 const MSG_HDR: usize = 12;
@@ -2412,6 +2416,9 @@ fn main() -> Result<()> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    if args.iter().any(|a| a == "--multipath") {
+        return multipath::main(arg, args.iter().any(|a| a == "--down"));
+    }
     let variant = arg("--variant").unwrap_or_else(|| "default".into());
     let seeds: u64 = arg("--seeds").map_or(5, |s| s.parse().expect("--seeds"));
     let filter = arg("--scenario");

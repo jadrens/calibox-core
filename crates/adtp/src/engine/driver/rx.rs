@@ -1,8 +1,11 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clock::Instant;
 
 use crate::config::FecPolicy;
+use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq_of_wire_pn};
 use crate::mux::CONN_ERR_STREAM_LIMIT;
 use crate::optimizer::{OBS_WINDOW_MAX_US, UtilityObservation};
 use crate::wire::{
@@ -13,37 +16,46 @@ use crate::wire::{
 use super::super::controller::ModeController;
 use super::super::types::InboundPkt;
 use super::ConnDriver;
-use rand::RngCore;
+use super::paths::Link;
 
 impl ConnDriver {
     pub(super) async fn on_raw_packet(&mut self, inbound: InboundPkt) {
         let InboundPkt { local_id, src, pkt } = inbound;
         let now = Instant::now();
-        let Ok((hdr, full_pn, plain)) =
-            open_short_packet_bytes(&self.rx_keys, self.largest_rx_pn, &pkt)
-        else {
+        let expand = |wire_pn: u32| {
+            if !self.multi() {
+                return decode_pn_u32(self.path.largest_rx_pn, wire_pn);
+            }
+            let id = path_of_wire_pn(wire_pn);
+            let seq = self
+                .paths()
+                .find(|p| p.id == id)
+                .map_or_else(|| seq_of_wire_pn(0, wire_pn), |p| p.seq_of(wire_pn));
+            path_pn(id, seq)
+        };
+        let Ok((hdr, full_pn, plain)) = open_short_packet_bytes(&self.rx_keys, expand, &pkt) else {
             return;
         };
         if hdr.cid != self.cid {
             return;
         }
-        // Promote authenticated fallback peer immediately after short-packet open + CID match.
-        let path_carrier = if self.paths.is_enabled() {
-            self.paths
-                .get_by_tuple(local_id, src)
-                .map(|e| std::sync::Arc::clone(&e.carrier))
-                .unwrap_or_else(|| std::sync::Arc::clone(&self.carrier))
+        let full_pn = if self.multi() {
+            let Some(seq) = self.select_rx_path(local_id, src, full_pn, pkt.len(), now) else {
+                return;
+            };
+            seq
         } else {
-            std::sync::Arc::clone(&self.carrier)
+            full_pn
         };
-        path_carrier.confirm_authenticated_peer(src);
+        // Promote authenticated fallback peer immediately after short-packet open + CID match.
+        self.rx_link.carrier.confirm_authenticated_peer(src);
 
-        if !self.replay_win.is_acceptable(full_pn) {
-            if self.ack_rx.is_fec_only_recovered(full_pn) {
+        if !self.path.replay_win.is_acceptable(full_pn) {
+            if self.path.ack_rx.is_fec_only_recovered(full_pn) {
                 // Late physical arrival of a packet previously recovered via FEC
                 // (e.g. Wi-Fi jitter reordering). Record physical reception so the
                 // sender deducts this spurious FEC loss, without re-delivering frames.
-                self.ack_rx.on_physical_recv(
+                self.path.ack_rx.on_physical_recv(
                     full_pn,
                     false,
                     (hdr.flags & FLAG_FEC_REPAIR) != 0,
@@ -63,34 +75,12 @@ impl ConnDriver {
             return;
         }
 
-        if self.paths.is_enabled() {
-            let Some((path_id, challenge_action)) = self.paths.on_authenticated_rx(
-                local_id,
-                src,
-                pkt.len(),
-                || {
-                    let mut token = [0u8; 8];
-                    rand::thread_rng().fill_bytes(&mut token);
-                    token
-                },
-                now,
-            ) else {
-                return;
-            };
-            self.rx_path_id = path_id;
-            if let Some(action) = challenge_action {
-                self.send_path_action(action).await;
-            }
-        } else {
-            self.rx_path_id = 0;
-        }
-
         let is_fec_repair = (hdr.flags & FLAG_FEC_REPAIR) != 0;
         let sn = frames.iter().find_map(|f| match f {
             Frame::FecSource { sn } => Some(*sn),
             _ => None,
         });
-        let fec_recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl
+        let fec_recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.path.ctrl
             && let Some(sn) = sn
         {
             fec_dec.on_source(sn, full_pn, &plain)
@@ -98,29 +88,31 @@ impl ConnDriver {
             Vec::new()
         };
 
-        self.replay_win.mark_received(full_pn);
-        if full_pn > self.largest_rx_pn {
-            self.largest_rx_pn = full_pn;
+        self.path.replay_win.mark_received(full_pn);
+        if full_pn > self.path.largest_rx_pn {
+            self.path.largest_rx_pn = full_pn;
         }
         self.last_activity = now;
-        if !self.paths.is_enabled() && src != self.peer_addr {
+        if !self.multi() && src != self.peer_addr {
             self.update_peer_addr(src);
         }
         let rx_spin = (hdr.flags & FLAG_SPIN) != 0;
-        self.peer_spin = rx_spin;
-        self.spin_bit = !rx_spin;
+        self.path.peer_spin = rx_spin;
+        self.path.spin_bit = !rx_spin;
 
         let ack_eliciting = (hdr.flags & FLAG_ACK_ELICITING) != 0;
-        self.ack_rx
+        self.path
+            .ack_rx
             .on_physical_recv(full_pn, ack_eliciting, is_fec_repair, now);
-        self.packets_recv += 1;
+        self.path.packets_recv += 1;
         if ack_eliciting {
             let was_quiet = self
+                .path
                 .last_rx_ack_eliciting_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80));
-            self.last_rx_ack_eliciting_at = Some(now);
-            if self.packets_recv <= 160 || was_quiet {
-                self.ack_echo_left = 2;
+            self.path.last_rx_ack_eliciting_at = Some(now);
+            if self.path.packets_recv <= 160 || was_quiet {
+                self.path.ack_echo_left = 2;
             }
         }
 
@@ -131,31 +123,71 @@ impl ConnDriver {
         for frame in frames {
             self.handle_frame(frame, now);
         }
+        // On a dead route answers stay missing for good.
+        let owed = self.paths().any(|p| p.usable() && p.arq.awaits_ack());
         if let Some(live) = &mut self.liveness {
-            live.heard(now, self.arq.awaits_ack());
+            live.heard(now, owed);
         }
-        if self.packets_recv >= 20
-            && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
+        if self.path.packets_recv >= 20
+            && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
         {
-            let rx_loss_hint = self.fec_recovered as f64 / self.packets_recv as f64;
+            let rx_loss_hint = self.path.fec_recovered as f64 / self.path.packets_recv as f64;
             if rx_loss_hint >= 0.015 {
                 optimizer.hint_asymmetric_rx_loss(rx_loss_hint);
             }
         }
     }
 
+    /// Select the path an authenticated packet belongs to, and return its number there. On the
+    /// server a new number opens the path and a new address makes it prove itself.
+    fn select_rx_path(
+        &mut self,
+        local_id: u16,
+        src: SocketAddr,
+        full_pn: u64,
+        bytes: usize,
+        now: Instant,
+    ) -> Option<u64> {
+        let id = path_of_wire_pn(full_pn as u32);
+        let seq = seq_of_path_pn(full_pn);
+        let known = self.select(id);
+        if usize::from(id) >= self.max_paths || (!known && self.is_client) {
+            return None;
+        }
+        let link = self.path.link_of(local_id, src).filter(|_| known).cloned();
+        self.rx_link = match link {
+            Some(link) => link,
+            None if self.is_client => return None,
+            None => {
+                let link = Link {
+                    local_id,
+                    peer: src,
+                    carrier: Arc::clone(&self.carrier),
+                    _reader: None,
+                };
+                if !known || (seq > self.path.largest_rx_pn && self.path.may_probe(now)) {
+                    self.probe_link(id, link.clone(), now);
+                }
+                link
+            }
+        };
+        self.path.note_rx(&self.rx_link, bytes, now);
+        Some(seq)
+    }
+
     fn process_fec_recovered(&mut self, recovered: Vec<crate::fec::RecoveredPacket>, now: Instant) {
         for rec in recovered {
-            let pn = rec.full_pn(self.largest_rx_pn);
+            let pn = rec.full_pn(self.path.largest_rx_pn);
             if pn == 0
-                || (self.largest_rx_pn > 0 && pn > self.largest_rx_pn.saturating_add(4096))
-                || !self.replay_win.is_acceptable(pn)
+                || (self.path.largest_rx_pn > 0
+                    && pn > self.path.largest_rx_pn.saturating_add(4096))
+                || !self.path.replay_win.is_acceptable(pn)
             {
                 continue;
             }
-            self.replay_win.mark_received(pn);
-            self.ack_rx.on_fec_recovered(pn, now);
-            self.fec_recovered += 1;
+            self.path.replay_win.mark_received(pn);
+            self.path.ack_rx.on_fec_recovered(pn, now);
+            self.path.fec_recovered += 1;
             if let Ok(rec_frames) = decode_frames(&rec.plaintext) {
                 for rf in rec_frames {
                     self.handle_frame(rf, now);
@@ -165,13 +197,13 @@ impl ConnDriver {
     }
 
     fn observe_rx(&mut self, bytes: usize, now: Instant) {
-        if let Some(rx) = &mut self.rx_sampler
+        if let Some(rx) = &mut self.path.rx_sampler
             && rx.record(bytes, now)
             && !rx.tx_started
-            && !self.arq.rtt.has_sample()
+            && !self.path.arq.rtt.has_sample()
         {
             // ACK-only packets elicit no RTT feedback. One PING is sufficient.
-            self.ctrl_queue.push_back(Frame::Ping);
+            self.path.ctrl_queue.push_back(Frame::Ping);
         }
     }
 
@@ -221,64 +253,15 @@ impl ConnDriver {
                 self.mux.on_window_update(stream_id, max_offset);
             }
             Frame::PathChallenge { data } => {
-                if self.paths.is_enabled() {
-                    if let Some(route) = self.paths.route_for_id(self.rx_path_id) {
-                        self.paths.pending_ctrl.push_back((
-                            route.path_id,
-                            route.peer_addr,
-                            route.carrier,
-                            Frame::PathResponse { data },
-                        ));
-                    }
+                let answer = Frame::PathResponse { data };
+                if self.multi() {
+                    let link = self.rx_link.clone();
+                    self.path.link_queue.push_back((link, answer));
                 } else {
-                    self.ctrl_queue.push_back(Frame::PathResponse { data });
+                    self.path.ctrl_queue.push_back(answer);
                 }
             }
-            Frame::PathResponse { data } => {
-                if self.paths.is_enabled() {
-                    let actions = self.paths.on_path_response(
-                        self.rx_path_id,
-                        data,
-                        self.arq.rtt.srtt_us,
-                        now,
-                    );
-                    for action in actions {
-                        match action {
-                            super::paths::PathAction::SendAbandon {
-                                path_id,
-                                peer_addr,
-                                carrier,
-                            } => {
-                                self.paths.pending_ctrl.push_back((
-                                    path_id,
-                                    peer_addr,
-                                    carrier,
-                                    Frame::PathAbandon,
-                                ));
-                            }
-                            super::paths::PathAction::SendChallenge {
-                                path_id,
-                                peer_addr,
-                                carrier,
-                                data,
-                            } => {
-                                self.paths.pending_ctrl.push_back((
-                                    path_id,
-                                    peer_addr,
-                                    carrier,
-                                    Frame::PathChallenge { data },
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Frame::PathAbandon => {
-                if self.paths.is_enabled() {
-                    self.paths
-                        .on_path_abandon(self.rx_path_id, self.arq.rtt.srtt_us, now);
-                }
-            }
+            Frame::PathResponse { data } => self.on_path_response(data, now),
             Frame::Close { .. } => {
                 self.close_reason = "closed by the peer";
                 self.closed = true;
@@ -318,15 +301,16 @@ impl ConnDriver {
             } => {
                 if let ModeController::Fec {
                     fec_enc, optimizer, ..
-                } = &mut self.ctrl
+                } = &mut self.path.ctrl
                 {
                     let allow_fb = fec_enc.active()
                         || optimizer.datagrams_recently_active(now)
-                        || !self.mux.has_sendable_data()
-                        || self.arq.in_flight_count() <= 80;
+                        || !self.mux.has_sendable_data(self.path.hold)
+                        || self.path.arq.in_flight_count() <= 80;
                     if allow_fb {
                         let hold = Duration::from_micros(
-                            (self.arq.rtt.srtt_us.saturating_mul(5) / 4).clamp(25_000, 600_000),
+                            (self.path.arq.rtt.srtt_us.saturating_mul(5) / 4)
+                                .clamp(25_000, 600_000),
                         );
                         let repairs = fec_enc.on_feedback(
                             first_sn,
@@ -337,15 +321,15 @@ impl ConnDriver {
                             now,
                         );
                         if !repairs.is_empty() {
-                            self.repair_stagger_at = None;
-                            self.pending_repairs.extend(repairs);
+                            self.path.repair_stagger_at = None;
+                            self.path.pending_repairs.extend(repairs);
                             self.tx_notify.notify_one();
                         }
                     }
                 }
             }
             Frame::FecRepair(repair) => {
-                let recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl {
+                let recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.path.ctrl {
                     fec_dec.on_repair(&repair)
                 } else {
                     Vec::new()
@@ -353,20 +337,14 @@ impl ConnDriver {
                 self.process_fec_recovered(recovered, now);
             }
             Frame::DialUpdate { seq, dial } => {
-                if let ModeController::Fec {
-                    optimizer,
-                    peer_dial_seq,
-                    ..
-                } = &mut self.ctrl
-                    && seq > *peer_dial_seq
-                {
-                    *peer_dial_seq = seq;
-                    optimizer.set_dial(dial);
+                if seq > self.peer_dial_seq {
+                    self.peer_dial_seq = seq;
+                    self.set_dial(dial);
                 }
             }
         }
         if self.mux.stream_limit_violated() && !self.closed {
-            self.ctrl_queue.push_back(Frame::Close {
+            self.path.ctrl_queue.push_back(Frame::Close {
                 error_code: CONN_ERR_STREAM_LIMIT,
                 reason: "max_streams exceeded".into(),
             });
@@ -386,25 +364,39 @@ impl ConnDriver {
         rank_deficit: u16,
         now: Instant,
     ) {
-        let outcome =
-            self.arq
-                .on_ack_received(largest_acked, ack_delay_us, recv_ranges, fec_ranges, now);
+        let outcome = self.path.arq.on_ack_received(
+            largest_acked,
+            ack_delay_us,
+            recv_ranges,
+            fec_ranges,
+            now,
+        );
+
+        if outcome.physical_acked_packets > 0 {
+            self.path.stalled = None;
+        }
+        if self.multi()
+            && let Some(sent_at) = outcome.rtt_sent_at
+        {
+            let rtt = self.path.arq.rtt.latest_rtt_us.saturating_sub(ack_delay_us);
+            self.path.delays.note(sent_at, rtt);
+        }
 
         // Check PMTUD probe acknowledgement
-        if let Some((probe_pn, probe_mtu)) = self.pmtud_probe_pn
+        if let Some((probe_pn, probe_mtu)) = self.path.pmtud_probe_pn
             && largest_acked >= probe_pn
         {
             let probe_acked = recv_ranges
                 .iter()
                 .any(|&(s, l)| l > 0 && probe_pn >= s && probe_pn < s + l);
-            if probe_acked && probe_mtu > self.current_mtu {
-                self.current_mtu = probe_mtu;
-                self.pmtud_probe_pn = None;
+            if probe_acked && probe_mtu > self.path.current_mtu {
+                self.path.current_mtu = probe_mtu;
+                self.path.pmtud_probe_pn = None;
             }
         }
 
-        if outcome.max_acked_wire_bytes > usize::from(self.initial_mtu) {
-            self.mtu_blackhole_losses = 0;
+        if outcome.max_acked_wire_bytes > usize::from(self.path.initial_mtu) {
+            self.path.mtu_blackhole_losses = 0;
         }
 
         // Queue lost retransmittable frames (Stream/control only; DATAGRAM is never retransmitted)
@@ -415,8 +407,12 @@ impl ConnDriver {
                 self.note_large_packet_loss(lost.bytes, now);
             }
             if lost.is_pmtud_probe {
-                if self.pmtud_probe_pn.is_some_and(|(pn, _)| pn == lost.pn) {
-                    self.pmtud_probe_pn = None;
+                if self
+                    .path
+                    .pmtud_probe_pn
+                    .is_some_and(|(pn, _)| pn == lost.pn)
+                {
+                    self.path.pmtud_probe_pn = None;
                 }
                 continue;
             }
@@ -428,17 +424,29 @@ impl ConnDriver {
             self.recover_lost(lost.frames, lost.retx_gen.saturating_add(1));
         }
 
-        let rtt_us = self.arq.rtt.latest_rtt_us;
-        let min_rtt_us = self.arq.rtt.min_rtt_us;
-        let srtt_us = self.arq.rtt.srtt_us;
-        let q_delay_us = self.arq.rtt.queueing_delay_us();
+        let rtt_us = self.path.arq.rtt.latest_rtt_us;
+        let min_rtt_us = self.path.arq.rtt.min_rtt_us;
+        let srtt_us = self.path.arq.rtt.srtt_us;
+        let q_delay_us = self.path.arq.rtt.queueing_delay_us();
         let frame_budget = self.max_frame_budget().max(512);
+        // A new path starts with probes. Timed from their ACK, the first flight looks slow.
+        let before_data = self.multi()
+            && self
+                .path
+                .data_from
+                .is_none_or(|first| largest_acked < first);
 
         let mut retx_post_action: Option<(bool, bool, bool)> = None;
-        match &mut self.ctrl {
+        match &mut self.path.ctrl {
             ModeController::Retransmit { cc, .. } => {
                 // Before data starts only ARQ needs the control packet RTT.
-                if self.rx_sampler.as_ref().is_some_and(|rx| !rx.tx_started) {
+                if self
+                    .path
+                    .rx_sampler
+                    .as_ref()
+                    .is_some_and(|rx| !rx.tx_started)
+                    || before_data
+                {
                     return;
                 }
                 let was_confirmed = cc.confirmed_decline();
@@ -456,11 +464,11 @@ impl ConnDriver {
                 let is_resuming = cc.is_resuming();
                 let just_confirmed_decline = !was_confirmed && cc.confirmed_decline();
                 let rtt_period = Duration::from_micros(srtt_us.clamp(4_000, 500_000));
-                if now.saturating_duration_since(self.retx_rtt_window_start) >= rtt_period {
-                    self.retx_rtt_window_start = now;
-                    self.retx_rtt_count = self.retx_rtt_count.saturating_add(1);
+                if now.saturating_duration_since(self.path.retx_rtt_window_start) >= rtt_period {
+                    self.path.retx_rtt_window_start = now;
+                    self.path.retx_rtt_count = self.path.retx_rtt_count.saturating_add(1);
                 }
-                let periodic_due = self.retx_rtt_count >= self.last_retx_save_rtt + 16;
+                let periodic_due = self.path.retx_rtt_count >= self.path.last_retx_save_rtt + 16;
                 retx_post_action = Some((is_resuming, just_confirmed_decline, periodic_due));
             }
             ModeController::Fec {
@@ -503,7 +511,7 @@ impl ConnDriver {
                     *interval_burst_cnt = 0;
                     *interval_rank_deficit = 0;
                 }
-                if self.arq.rtt.has_sample() {
+                if self.path.arq.rtt.has_sample() {
                     optimizer.observe_min_rtt(min_rtt_us as f64);
                 }
 
@@ -590,7 +598,7 @@ impl ConnDriver {
                     } else {
                         1.0
                     };
-                    let (sender_avg, sender_p95) = self.arq.rtt.window_avg_p95_us();
+                    let (sender_avg, sender_p95) = self.path.arq.rtt.window_avg_p95_us();
                     let d_avg = if rx_d_avg_us > 100 {
                         f64::from(rx_d_avg_us)
                     } else {
@@ -631,19 +639,19 @@ impl ConnDriver {
                     // tracking so repeated saves never double-count `samples_rtts`.
                     let opt_rtts = optimizer.rtt_count();
                     if !self.peer_ip_migrated
-                        && opt_rtts >= self.last_cache_save_rtt + 16
-                        && let Some(ref cache) = self.path_cache
+                        && opt_rtts >= self.path.last_cache_save_rtt + 16
+                        && let Some(ref cache) = self.path.path_cache
                     {
                         cache.save_fec_with_delta(
                             self.peer_addr.ip(),
                             optimizer,
-                            &mut self.last_saved_samples_rtts,
+                            &mut self.path.last_saved_samples_rtts,
                         );
-                        self.last_cache_save_rtt = opt_rtts;
+                        self.path.last_cache_save_rtt = opt_rtts;
                     }
                 } else if (ack_phys_lost > 0 || rank_deficit > 0)
                     && outcome.spurious_losses == 0
-                    && (self.arq.reo_extra_grace().is_zero() || rank_deficit > 0)
+                    && (self.path.arq.reo_extra_grace().is_zero() || rank_deficit > 0)
                     && (!optimizer.is_high_jitter() || ack_phys_lost >= 3 || rank_deficit > 0)
                 {
                     let expected_pkts =
@@ -690,10 +698,10 @@ impl ConnDriver {
                         *last_redundancy_bps = target_bps;
                         fec_enc.set_redundancy(target_bps);
                     }
-                    let (sender_avg, sender_p95) = self.arq.rtt.window_avg_p95_us();
+                    let (sender_avg, sender_p95) = self.path.arq.rtt.window_avg_p95_us();
                     let jitter_spread_us = u64::from(sender_p95.saturating_sub(sender_avg));
                     let jitter_grace = if (*last_redundancy_bps > 0
-                        || !self.arq.reo_extra_grace().is_zero())
+                        || !self.path.arq.reo_extra_grace().is_zero())
                         && optimizer.is_high_jitter()
                         && jitter_spread_us > 5_000
                     {
@@ -710,27 +718,27 @@ impl ConnDriver {
                     };
                     let grace = base_fec_grace
                         .max(jitter_grace)
-                        .max(self.arq.reo_extra_grace());
-                    self.arq.set_fec_grace(grace);
+                        .max(self.path.arq.reo_extra_grace());
+                    self.path.arq.set_fec_grace(grace);
                 }
             }
         }
 
         if let Some((is_resuming, just_confirmed_decline, periodic_due)) = retx_post_action {
-            if self.retx_peak.is_some() && !is_resuming {
+            if self.path.retx_peak.is_some() && !is_resuming {
                 // Resume finished (confirmed or reverted): save any learned profile and
                 // IMMEDIATELY release `retx_peak` Arc lease so concurrent pool connections
                 // can Warm-Start, while keeping `retx_peak_weak` alive for PeakProbe decline.
                 if !self.peer_ip_migrated {
                     self.save_path_profile(self.peer_addr.ip());
                 }
-                self.retx_peak = None;
+                self.path.retx_peak = None;
             } else if !self.peer_ip_migrated
                 && !is_resuming
                 && (just_confirmed_decline || periodic_due)
             {
                 if periodic_due {
-                    self.last_retx_save_rtt = self.retx_rtt_count;
+                    self.path.last_retx_save_rtt = self.path.retx_rtt_count;
                 }
                 self.save_path_profile(self.peer_addr.ip());
             }

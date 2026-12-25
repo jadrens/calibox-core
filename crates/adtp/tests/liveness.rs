@@ -89,6 +89,23 @@ async fn a_restarted_server_costs_about_a_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restarted_server_is_noticed_with_several_sockets() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let net = Net::new(RTT / 2);
+        let (server, mut client) = configs(mode, CipherSuite::None, false);
+        client.sockets = 4;
+        net.serve(server.clone());
+        let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+        let mut old = visit(&pool).await;
+        sleep(SEC * 3).await;
+        net.serve(server);
+        let error = timeout(SEC * 5, echo(&mut old)).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("does not know"), "{error}");
+        visit(&pool).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_flow_does_not_wait_for_the_verdict() {
     let net = Net::new(RTT / 2);
     let (server, client) = plain();

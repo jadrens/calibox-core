@@ -1,661 +1,640 @@
+//! One path of a connection: a 5-tuple with everything that depends on the route it takes.
+//!
+//! Every path numbers, acknowledges, paces and repairs its own packets, as a connection of its
+//! own would. The streams above are shared: what a path loses may be sent again on any other.
+//! A path can move to a new 5-tuple (port hopping, a dead route) and keeps its number space.
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::arq::{AckReceiver, ArqSender};
 use crate::carrier::PacketCarrier;
+use crate::cc::{CappedPacer, RateCap, RetxPath};
 use crate::clock::Instant;
+use crate::config::{
+    AdtpMode, AdtpPerf, CcAlgo, CongestionConfig, FecConfig, FecPolicy, MtuConfig, Startup,
+    StartupOverrides,
+};
+use crate::crypto::{BASE_HDR_LEN, PacketReplayWindow, path_pn, seq_of_wire_pn};
+use crate::fec::FecRepair;
+use crate::optimizer::PathProfileCache;
+use crate::wire::Frame;
 
-/// Maximum pending unvalidated paths allowed concurrently per connection.
-pub(super) const MAX_VALIDATING_PATHS: usize = 2;
-/// Maximum retries for an unanswered `PathChallenge` during validation.
-pub(super) const MAX_VALIDATION_RETRIES: u8 = 4;
-/// Anti-amplification factor before a server validates a new client source address.
-pub(super) const ANTI_AMP_FACTOR: u64 = 3;
-/// Minimum interval before sending a single probe packet over a sidelined lossy path.
-const SIDELINE_PROBE_INTERVAL: Duration = Duration::from_millis(2_500);
-/// Minimum sample count before sidelining a lossy path.
-const SIDELINE_MIN_SAMPLES: u64 = 24;
-/// Loss-rate delta above the healthiest active path required to sideline a path.
-const SIDELINE_LOSS_DELTA: f64 = 0.05;
+use super::super::controller::{ModeController, RxSampler};
+use super::super::types::PathStats;
+use super::shared::DelayTrace;
 
-#[derive(Clone, Debug)]
-pub(super) enum PathState {
-    Validating {
-        challenge: [u8; 8],
-        retries: u8,
-        last_sent: Instant,
-        rx_bytes: u64,
-        tx_bytes: u64,
-        /// When promoted on the client, retire the oldest other active path (port-hopping).
-        retire_oldest: bool,
-    },
-    Active {
-        promoted_at: Instant,
-        last_rx: Instant,
-        last_probe: Instant,
-        tx_packets_since_rx: u32,
-    },
-    Draining {
-        until: Instant,
-    },
-}
+const PROBE_RETRIES: u8 = 4;
+/// What a server may send to an address before it has answered, per byte received from it.
+const ANTI_AMP_FACTOR: u64 = 3;
+/// How long packets still in flight on a replaced 5-tuple are accepted.
+const DRAIN: Duration = Duration::from_secs(6);
+/// First and longest wait before the client opens another socket for a path without a route.
+const REDIAL_MIN: Duration = Duration::from_secs(2);
+const REDIAL_MAX: Duration = Duration::from_secs(60);
+/// How long a path stays silent, while the connection is in use, before it is pinged.
+const QUIET_MIN: Duration = Duration::from_secs(1);
 
-pub(super) struct PathEntry {
-    pub(super) path_id: u16,
-    pub(super) local_id: u16,
-    pub(super) peer_addr: SocketAddr,
-    pub(super) carrier: Arc<dyn PacketCarrier>,
-    /// Dropping or sending `true` stops the client-side RX reader task for this carrier.
-    pub(super) stop_tx: Option<watch::Sender<bool>>,
-    pub(super) state: PathState,
-}
+/// Ends the reader task of a client socket with the last 5-tuple that uses it.
+pub(super) struct StopReader(pub(super) watch::Sender<bool>);
 
-impl PathEntry {
-    #[inline]
-    pub(super) fn is_active(&self) -> bool {
-        matches!(self.state, PathState::Active { .. })
-    }
-
-    #[inline]
-    pub(super) fn is_validating(&self) -> bool {
-        matches!(self.state, PathState::Validating { .. })
-    }
-
-    #[inline]
-    pub(super) fn is_draining(&self) -> bool {
-        matches!(self.state, PathState::Draining { .. })
+impl Drop for StopReader {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
     }
 }
 
-/// Outbound path choice returned by [`PathTable::select_tx_path`].
+/// A 5-tuple.
 #[derive(Clone)]
-pub(super) struct TxRoute {
-    pub(super) path_id: u16,
-    pub(super) peer_addr: SocketAddr,
+pub(super) struct Link {
+    /// Which client socket. Always 0 on the server, which has one for everything.
+    pub(super) local_id: u16,
+    pub(super) peer: SocketAddr,
     pub(super) carrier: Arc<dyn PacketCarrier>,
+    pub(super) _reader: Option<Arc<StopReader>>,
 }
 
-/// Action emitted by [`PathTable`] for the driver to execute.
-pub(super) enum PathAction {
-    /// Send a `PathChallenge` on the specified path.
-    SendChallenge {
-        path_id: u16,
-        peer_addr: SocketAddr,
-        carrier: Arc<dyn PacketCarrier>,
-        data: [u8; 8],
-    },
-    /// Send a `PathAbandon` frame on the retiring path.
-    SendAbandon {
-        path_id: u16,
-        peer_addr: SocketAddr,
-        carrier: Arc<dyn PacketCarrier>,
-    },
+impl Link {
+    fn is(&self, local_id: u16, peer: SocketAddr) -> bool {
+        self.local_id == local_id && self.peer == peer
+    }
 }
 
-/// Multi-path state machine supporting both `adtp-udp` and `adtp-ftcp-*` carriers.
-pub(super) struct PathTable {
-    is_client: bool,
-    entries: Vec<PathEntry>,
-    next_path_id: u16,
-    next_local_id: u16,
-    pub(super) allowed_max: usize,
-    pub(super) desired_active: usize,
-    rr_cursor: usize,
-    rr_batch_left: u8,
-    last_selected_id: u16,
-    pub(super) path_switches: u64,
-    pub(super) pending_ctrl:
-        VecDeque<(u16, SocketAddr, Arc<dyn PacketCarrier>, crate::wire::Frame)>,
+/// A 5-tuple that has yet to prove that it works in both directions.
+struct Probe {
+    link: Link,
+    challenge: [u8; 8],
+    sent_at: Instant,
+    retries: u8,
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
-impl PathTable {
+/// Settings every path of a connection starts from.
+pub(super) struct PathConfig {
+    pub(super) epoch: Instant,
+    pub(super) is_client: bool,
+    /// Several paths were negotiated, so packet numbers name theirs.
+    pub(super) multi: bool,
+    pub(super) mode: AdtpMode,
+    pub(super) dial: i8,
+    pub(super) tag_len: usize,
+    pub(super) fec: FecConfig,
+    pub(super) startup: Startup,
+    pub(super) startup_overrides: StartupOverrides,
+    pub(super) cc: CongestionConfig,
+    pub(super) mtu: MtuConfig,
+    pub(super) perf: AdtpPerf,
+    pub(super) rate_cap: Option<Arc<RateCap>>,
+}
+
+impl PathConfig {
+    fn controller(&self, mtu: u16, now: Instant) -> ModeController {
+        let max_payload = usize::from(mtu).saturating_sub(BASE_HDR_LEN + self.tag_len);
+        let mut ctrl = match self.mode {
+            AdtpMode::Fec => ModeController::new_fec(
+                self.dial,
+                max_payload,
+                self.fec.policy,
+                self.fec.max_window.min(self.perf.fec_max_window),
+                self.fec.fixed_redundancy_bps,
+                (
+                    self.fec.recovery,
+                    f64::from(self.fec.overhead_price_milli) / 1000.0,
+                    self.fec.exogenous_delay_filter,
+                ),
+                self.perf.gf256_fec,
+                now,
+            ),
+            AdtpMode::Retransmit => ModeController::new_retransmit(
+                self.cc.algo,
+                self.cc.up_bps,
+                self.cc.guard_delay_ms,
+                self.cc.ml_startup,
+            ),
+        };
+        // Set the local policy before either controller consumes path history.
+        match &mut ctrl {
+            ModeController::Fec { optimizer, .. } => {
+                optimizer.lab_is_client = self.is_client;
+                optimizer.configure_startup(self.startup, self.startup_overrides);
+            }
+            ModeController::Retransmit { cc, .. } => {
+                cc.configure_startup(self.startup, self.startup_overrides);
+            }
+        }
+        ctrl
+    }
+}
+
+pub(super) struct Path {
+    pub(super) id: u8,
+    multi: bool,
+    pub(super) link: Link,
+    /// `link` works in both directions. Before that a path carries no data.
+    pub(super) validated: bool,
+    /// Nothing comes back although packets are in flight. Others take over its data.
+    pub(super) stalled: Option<Instant>,
+    /// Silent since then, and pinged. It gets no more data until it answers.
+    doubt: Option<Instant>,
+    probe: Option<Probe>,
+    replaced: Vec<(Link, Instant)>,
+    /// When `link` became the 5-tuple of this path.
+    pub(super) link_since: Instant,
+    pub(super) redial_at: Instant,
+    redial_wait: Duration,
+    pub(super) ping_at: Instant,
+    ping_wait: Duration,
+    /// Path frames bound to a 5-tuple.
+    pub(super) link_queue: VecDeque<(Link, Frame)>,
+    /// How many bytes must wait before this path helps the faster ones (0: it is the fastest).
+    pub(super) hold: usize,
+
+    pub(super) delays: DelayTrace,
+    /// Leaves the data to others, see [`super::shared`].
+    pub(super) resting: bool,
+    pub(super) arq: ArqSender,
+    pub(super) ack_rx: AckReceiver,
+    pub(super) replay_win: PacketReplayWindow,
+    pub(super) largest_rx_pn: u64,
+    pub(super) pacer: CappedPacer,
+    pub(super) pacer_deadline: Option<Instant>,
+    pub(super) ctrl: ModeController,
+    pub(super) ctrl_queue: VecDeque<Frame>,
+    pub(super) pending_repairs: VecDeque<FecRepair>,
+    pub(super) repair_stagger_at: Option<Instant>,
+    pub(super) batch_enabled: bool,
+    pub(super) current_mtu: u16,
+    pub(super) max_mtu: u16,
+    /// Base MTU the path started with; PMTUD falls back to it on a suspected blackhole.
+    pub(super) initial_mtu: u16,
+    pub(super) mtu_blackhole_losses: u32,
+    pub(super) last_pmtud_probe: Instant,
+    pub(super) pmtud_probe_pn: Option<(u64, u16)>,
+    pub(super) last_send: Instant,
+    pub(super) spin_bit: bool,
+    pub(super) peer_spin: bool,
+    pub(super) ack_echo_left: u8,
+    pub(super) last_rx_ack_eliciting_at: Option<Instant>,
+    pub(super) packets_recv: u64,
+    pub(super) fec_recovered: u64,
+    /// The first packet with data on this route.
+    pub(super) data_from: Option<u64>,
+
+    /// Only the path of the handshake learns from and adds to the history of the peer's address.
+    pub(super) path_cache: Option<Arc<PathProfileCache>>,
+    pub(super) path_cache_hit: bool,
+    pub(super) retx_generation: Option<u64>,
+    pub(super) rx_sampler: Option<RxSampler>,
+    /// Active Warm-Start Resume lease (`Arc::strong_count == 2` while resuming); released
+    /// immediately once `!cc.is_resuming()` so concurrent pool connections can Warm-Start.
+    pub(super) retx_peak: Option<Arc<RetxPath>>,
+    /// ABA-safe identity token for the resumed peak (does NOT bump `strong_count`); kept
+    /// alive after `retx_peak` release so `PeakProbe` decline confirmation 2+ RTTs later
+    /// can still downgrade the stale peak in `PathProfileCache`.
+    pub(super) retx_peak_weak: Option<Weak<RetxPath>>,
+    pub(super) retx_resumed_rate: u64,
+    pub(super) retx_resumed_reverse: bool,
+    pub(super) retx_rtt_window_start: Instant,
+    pub(super) retx_rtt_count: u64,
+    pub(super) last_retx_save_rtt: u64,
+    pub(super) last_cache_save_rtt: u64,
+    pub(super) last_saved_samples_rtts: u64,
+}
+
+impl Path {
     pub(super) fn new(
-        is_client: bool,
-        initial_peer: SocketAddr,
-        initial_carrier: Arc<dyn PacketCarrier>,
-        initial_stop_tx: Option<watch::Sender<bool>>,
-        allowed_max: usize,
-        desired_active: usize,
+        cfg: &PathConfig,
+        id: u8,
+        link: Link,
+        path_cache: Option<Arc<PathProfileCache>>,
         now: Instant,
-    ) -> Self {
-        let allowed_max = allowed_max.clamp(1, 8);
-        let desired_active = desired_active.clamp(1, allowed_max);
-        Self {
-            is_client,
-            entries: vec![PathEntry {
-                path_id: 0,
-                local_id: 0,
-                peer_addr: initial_peer,
-                carrier: initial_carrier,
-                stop_tx: initial_stop_tx,
-                state: PathState::Active {
-                    promoted_at: now,
-                    last_rx: now,
-                    last_probe: now,
-                    tx_packets_since_rx: 0,
-                },
-            }],
-            next_path_id: 1,
-            next_local_id: 1,
-            allowed_max,
-            desired_active,
-            rr_cursor: 0,
-            rr_batch_left: 0,
-            last_selected_id: 0,
-            path_switches: 0,
-            pending_ctrl: VecDeque::new(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn is_enabled(&self) -> bool {
-        self.allowed_max > 1
-    }
-
-    #[inline]
-    pub(super) fn alloc_local_id(&mut self) -> u16 {
-        let id = self.next_local_id;
-        self.next_local_id = self.next_local_id.wrapping_add(1).max(1);
-        id
-    }
-
-    #[inline]
-    pub(super) fn active_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_active()).count()
-    }
-
-    #[inline]
-    pub(super) fn validating_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_validating()).count()
-    }
-
-    #[inline]
-    pub(super) fn total_live_count(&self) -> usize {
-        self.entries.iter().filter(|e| !e.is_draining()).count()
-    }
-
-    pub(super) fn has_validating_hop(&self) -> bool {
-        self.entries.iter().any(|e| {
-            matches!(
-                e.state,
-                PathState::Validating {
-                    retire_oldest: true,
-                    ..
-                }
-            )
-        })
-    }
-
-    pub(super) fn get_by_id(&self, path_id: u16) -> Option<&PathEntry> {
-        self.entries.iter().find(|e| e.path_id == path_id)
-    }
-
-    pub(super) fn get_by_tuple(&self, local_id: u16, peer_addr: SocketAddr) -> Option<&PathEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.local_id == local_id && e.peer_addr == peer_addr)
-    }
-
-    pub(super) fn primary_route(&self) -> TxRoute {
-        let e = self
-            .entries
-            .iter()
-            .find(|e| e.is_active())
-            .unwrap_or(&self.entries[0]);
-        TxRoute {
-            path_id: e.path_id,
-            peer_addr: e.peer_addr,
-            carrier: Arc::clone(&e.carrier),
-        }
-    }
-
-    pub(super) fn route_for_id(&self, path_id: u16) -> Option<TxRoute> {
-        let e = self.get_by_id(path_id)?;
-        Some(TxRoute {
-            path_id: e.path_id,
-            peer_addr: e.peer_addr,
-            carrier: Arc::clone(&e.carrier),
-        })
-    }
-
-    /// Register a newly bound client-side carrier in `Validating` state and return the
-    /// `PathChallenge` action to transmit over it.
-    pub(super) fn add_client_validating(
-        &mut self,
-        local_id: u16,
-        peer_addr: SocketAddr,
-        carrier: Arc<dyn PacketCarrier>,
-        stop_tx: Option<watch::Sender<bool>>,
-        challenge: [u8; 8],
-        retire_oldest: bool,
-        now: Instant,
-    ) -> Option<PathAction> {
-        if self.entries.len() >= 16 || self.validating_count() >= MAX_VALIDATING_PATHS + 4 {
-            if let Some(tx) = stop_tx {
-                let _ = tx.send(true);
-            }
-            return None;
-        }
-        let path_id = self.next_path_id;
-        self.next_path_id = self.next_path_id.wrapping_add(1).max(1);
-        self.entries.push(PathEntry {
-            path_id,
-            local_id,
-            peer_addr,
-            carrier: Arc::clone(&carrier),
-            stop_tx,
-            state: PathState::Validating {
-                challenge,
-                retries: 0,
-                last_sent: now,
-                rx_bytes: 0,
-                tx_bytes: 0,
-                retire_oldest,
-            },
-        });
-        Some(PathAction::SendChallenge {
-            path_id,
-            peer_addr,
-            carrier,
-            data: challenge,
-        })
-    }
-
-    /// Admit an authenticated packet arriving on `(local_id, src)`. Returns `(path_id, optional_challenge)`.
-    pub(super) fn on_authenticated_rx(
-        &mut self,
-        local_id: u16,
-        src: SocketAddr,
-        pkt_len: usize,
-        server_challenge_fn: impl FnOnce() -> [u8; 8],
-        now: Instant,
-    ) -> Option<(u16, Option<PathAction>)> {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.local_id == local_id && e.peer_addr == src)
+    ) -> Box<Self> {
+        let (initial_mtu, max_mtu) = mtu_range(cfg, &link);
+        let mut ctrl = cfg.controller(initial_mtu, now);
+        // Each mode uses its own history within the shared cache capacity.
+        let mut path_cache_hit = false;
+        let mut retx_generation = None;
+        let mut retx_peak = None;
+        let mut retx_peak_weak = None;
+        let mut retx_resumed_rate = 0u64;
+        let mut retx_resumed_reverse = false;
+        if let ModeController::Retransmit {
+            cc,
+            cc_algo: CcAlgo::Bbr3,
+        } = &mut ctrl
+            && cfg.cc.warm_start
+            && let Some(cache) = &path_cache
+            && cache.capacity() > 0
         {
-            let entry = &mut self.entries[pos];
-            match &mut entry.state {
-                PathState::Active {
-                    last_rx,
-                    tx_packets_since_rx,
-                    ..
-                } => {
-                    *last_rx = now;
-                    *tx_packets_since_rx = 0;
-                }
-                PathState::Validating { rx_bytes, .. } => {
-                    *rx_bytes = rx_bytes.saturating_add(pkt_len as u64);
-                }
-                PathState::Draining { .. } => {}
+            let generation = calibox_transport::net::network_generation();
+            retx_generation = Some(generation);
+            if let Some(path) = cache.borrow_retx(link.peer.ip(), generation)
+                && (!path.reverse || cfg.cc.rx_warm_start)
+                && cc.resume(*path)
+            {
+                path_cache_hit = true;
+                retx_peak_weak = Some(Arc::downgrade(&path));
+                retx_resumed_rate = path.rate;
+                retx_resumed_reverse = path.reverse;
+                retx_peak = Some(path);
             }
-            return Some((entry.path_id, None));
         }
-
-        if self.is_client {
-            return None;
+        if let ModeController::Fec {
+            ref mut optimizer,
+            ref mut fec_enc,
+            fec_policy,
+            ref mut last_redundancy_bps,
+            ..
+        } = ctrl
+            && let Some(ref cache) = path_cache
+            && cache.resume_fec(link.peer.ip(), optimizer)
+        {
+            path_cache_hit = true;
+            if fec_policy == FecPolicy::Auto && optimizer.y() > 0.0 {
+                let target_bps = (optimizer.y() * 10_000.0).round().clamp(0.0, 6500.0) as u16;
+                if target_bps > 0 {
+                    *last_redundancy_bps = target_bps;
+                    fec_enc.set_redundancy(target_bps);
+                }
+            }
         }
-        // Server admits new authenticated client source addresses into Validating slots.
-        if self.validating_count() >= MAX_VALIDATING_PATHS {
-            // Evict the oldest validating slot only if it is stale (> 1s).
-            let stale_idx = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| match e.state {
-                    PathState::Validating { last_sent, .. }
-                        if now.saturating_duration_since(last_sent) >= Duration::from_secs(1) =>
-                    {
-                        Some((i, last_sent))
-                    }
-                    _ => None,
-                })
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(i, _)| i);
-            let Some(idx) = stale_idx else {
-                return None;
-            };
-            self.entries.remove(idx);
-        }
-        if self.entries.len() >= 16 {
-            return None;
-        }
-        let path_id = self.next_path_id;
-        self.next_path_id = self.next_path_id.wrapping_add(1).max(1);
-        let carrier = Arc::clone(&self.entries[0].carrier);
-        let challenge = server_challenge_fn();
-        self.entries.push(PathEntry {
-            path_id,
-            local_id,
-            peer_addr: src,
-            carrier: Arc::clone(&carrier),
-            stop_tx: None,
-            state: PathState::Validating {
-                challenge,
-                retries: 0,
-                last_sent: now,
-                rx_bytes: pkt_len as u64,
-                tx_bytes: 0,
-                retire_oldest: false,
-            },
-        });
-        Some((
-            path_id,
-            Some(PathAction::SendChallenge {
-                path_id,
-                peer_addr: src,
-                carrier,
-                data: challenge,
-            }),
-        ))
+        Box::new(Self {
+            id,
+            multi: cfg.multi,
+            batch_enabled: link.carrier.supports_segments(),
+            link,
+            validated: false,
+            stalled: None,
+            doubt: None,
+            probe: None,
+            replaced: Vec::new(),
+            link_since: now,
+            redial_at: now + REDIAL_MIN,
+            redial_wait: REDIAL_MIN,
+            ping_at: now + QUIET_MIN,
+            ping_wait: QUIET_MIN,
+            link_queue: VecDeque::new(),
+            hold: 0,
+            delays: DelayTrace::new(cfg.epoch),
+            resting: false,
+            // The grace starts at 0 on a clean link and is raised once loss is seen.
+            arq: ArqSender::new(Duration::ZERO),
+            ack_rx: AckReceiver::new(cfg.perf.replay_window_packets),
+            replay_win: PacketReplayWindow::new(cfg.perf.replay_window_packets),
+            largest_rx_pn: 0,
+            pacer: CappedPacer::new(24 * 1024, cfg.rate_cap.clone()),
+            pacer_deadline: None,
+            ctrl,
+            ctrl_queue: VecDeque::new(),
+            pending_repairs: VecDeque::new(),
+            repair_stagger_at: None,
+            current_mtu: initial_mtu,
+            max_mtu,
+            initial_mtu,
+            mtu_blackhole_losses: 0,
+            last_pmtud_probe: now,
+            pmtud_probe_pn: None,
+            last_send: now,
+            spin_bit: false,
+            peer_spin: false,
+            ack_echo_left: 0,
+            last_rx_ack_eliciting_at: None,
+            packets_recv: 0,
+            fec_recovered: 0,
+            data_from: None,
+            rx_sampler: (retx_generation.is_some() && cfg.cc.rx_warm_start)
+                .then(RxSampler::default),
+            path_cache,
+            path_cache_hit,
+            retx_generation,
+            retx_peak,
+            retx_peak_weak,
+            retx_resumed_rate,
+            retx_resumed_reverse,
+            retx_rtt_window_start: now,
+            retx_rtt_count: 0,
+            last_retx_save_rtt: 0,
+            last_cache_save_rtt: 0,
+            last_saved_samples_rtts: 0,
+        })
     }
 
-    /// Check and account anti-amplification budget before sending on a `Validating` path.
-    pub(super) fn allow_ctrl_tx(&mut self, path_id: u16, bytes: usize) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.path_id == path_id) else {
+    /// The number packet `seq` of this path is sealed with.
+    #[inline]
+    pub(super) fn full_pn(&self, seq: u64) -> u64 {
+        if self.multi {
+            path_pn(self.id, seq)
+        } else {
+            seq
+        }
+    }
+
+    #[inline]
+    pub(super) fn seq_of(&self, wire_pn: u32) -> u64 {
+        seq_of_wire_pn(self.largest_rx_pn, wire_pn)
+    }
+
+    #[inline]
+    pub(super) fn usable(&self) -> bool {
+        self.validated && self.stalled.is_none()
+    }
+
+    /// How fit the path is to carry data. Only the fittest ones do. A path that rests has the
+    /// same bottleneck as a working one, so it takes over only if that one is dead.
+    fn fitness(&self) -> u8 {
+        match (self.usable(), self.resting, self.doubt.is_some()) {
+            (false, ..) => 0,
+            (_, true, _) => 1,
+            (.., true) => 2,
+            _ => 3,
+        }
+    }
+
+    /// Look for signs that the route died. Silence alone may be a lost burst or a busy peer, so
+    /// the path is pinged first. Returns whether that stayed without an answer too.
+    pub(super) fn is_dead(&mut self, now: Instant) -> bool {
+        let silent = self.arq.is_silent(now);
+        let timeouts = self.arq.unanswered_timeouts();
+        if !self.usable() || self.resting || !(silent || timeouts > 0) {
+            self.doubt = None;
+            return false;
+        }
+        let Some(since) = self.doubt else {
+            self.doubt = Some(now);
+            self.ctrl_queue.push_back(Frame::Ping);
             return false;
         };
-        if let PathState::Validating {
-            rx_bytes, tx_bytes, ..
-        } = &mut entry.state
-            && !self.is_client
+        let rtt = Duration::from_micros(self.arq.rtt.srtt_us);
+        // One timeout is enough to use another path, but full queues drop a few packets in a row.
+        (silent || timeouts > 2)
+            && now.saturating_duration_since(since)
+                >= rtt + (rtt / 2).max(Duration::from_millis(50))
+    }
+
+    pub(super) fn is_answering(&self) -> bool {
+        self.usable() && self.doubt.is_none() && self.arq.unanswered_timeouts() == 0
+    }
+
+    pub(super) fn is_probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// The 5-tuple of this path a packet came in on.
+    pub(super) fn link_of(&self, local_id: u16, src: SocketAddr) -> Option<&Link> {
+        std::iter::once(&self.link)
+            .chain(self.probe.as_ref().map(|p| &p.link))
+            .chain(self.replaced.iter().map(|(l, _)| l))
+            .find(|l| l.is(local_id, src))
+    }
+
+    /// Whether `link` may become the 5-tuple of this path: a probe that is getting nowhere may
+    /// be replaced, a fresh one not.
+    pub(super) fn may_probe(&self, now: Instant) -> bool {
+        self.probe
+            .as_ref()
+            .is_none_or(|p| now.saturating_duration_since(p.sent_at) >= Duration::from_secs(1))
+    }
+
+    /// Ask for proof that `link` works, and move there once it is given.
+    pub(super) fn start_probe(&mut self, link: Link, challenge: [u8; 8], now: Instant) {
+        self.link_queue
+            .push_back((link.clone(), Frame::PathChallenge { data: challenge }));
+        self.probe = Some(Probe {
+            link,
+            challenge,
+            sent_at: now,
+            retries: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        });
+    }
+
+    pub(super) fn note_rx(&mut self, link: &Link, bytes: usize, now: Instant) {
+        if let Some(p) = &mut self.probe
+            && p.link.is(link.local_id, link.peer)
         {
-            let budget = rx_bytes.saturating_mul(ANTI_AMP_FACTOR);
-            if tx_bytes.saturating_add(bytes as u64) > budget {
-                return false;
-            }
-            *tx_bytes = tx_bytes.saturating_add(bytes as u64);
+            p.rx_bytes = p.rx_bytes.saturating_add(bytes as u64);
         }
+        self.ping_wait = QUIET_MIN;
+        self.ping_at = now + QUIET_MIN;
+    }
+
+    /// Account for `bytes` about to go to `link`. A server must not flood an unproven address.
+    pub(super) fn may_send_to(&mut self, link: &Link, bytes: usize, is_client: bool) -> bool {
+        let Some(p) = &mut self.probe else {
+            return true;
+        };
+        if is_client || !p.link.is(link.local_id, link.peer) {
+            return true;
+        }
+        let total = p.tx_bytes.saturating_add(bytes as u64);
+        if total > p.rx_bytes.saturating_mul(ANTI_AMP_FACTOR) {
+            return false;
+        }
+        p.tx_bytes = total;
         true
     }
 
-    /// Promote a `Validating` path when its matching `PathResponse` arrives.
-    /// Returns any `SendAbandon` action for a retired older path.
+    /// The peer answered a challenge. Returns whether the path moved to the proven 5-tuple.
     pub(super) fn on_path_response(
         &mut self,
-        path_id: u16,
         data: [u8; 8],
-        srtt_us: u64,
+        cfg: &PathConfig,
         now: Instant,
-    ) -> Vec<PathAction> {
-        let mut actions = Vec::new();
-        let Some(pos) = self.entries.iter().position(|e| e.path_id == path_id) else {
-            return actions;
+    ) -> bool {
+        let Some(probe) = self.probe.take_if(|p| p.challenge == data) else {
+            return false;
         };
-        let retire_oldest = match self.entries[pos].state {
-            PathState::Validating {
-                challenge,
-                retire_oldest,
-                ..
-            } if challenge == data => retire_oldest,
-            _ => return actions,
-        };
-        self.entries[pos].state = PathState::Active {
-            promoted_at: now,
-            last_rx: now,
-            last_probe: now,
-            tx_packets_since_rx: 0,
-        };
-        self.path_switches = self.path_switches.saturating_add(1);
-        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3))
-            .clamp(Duration::from_secs(2), Duration::from_secs(6));
-        let promoted_id = path_id;
-        let should_retire =
-            |table: &PathTable| retire_oldest || table.active_count() > table.desired_active;
-        while should_retire(self) && self.active_count() > 1 {
-            let Some(old_idx) = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| match e.state {
-                    PathState::Active { promoted_at, .. } if e.path_id != promoted_id => {
-                        Some((i, promoted_at))
-                    }
-                    _ => None,
-                })
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(i, _)| i)
-            else {
-                break;
-            };
-            let old = &mut self.entries[old_idx];
-            old.state = PathState::Draining {
-                until: now + drain_dur,
-            };
-            if self.is_client {
-                actions.push(PathAction::SendAbandon {
-                    path_id: old.path_id,
-                    peer_addr: old.peer_addr,
-                    carrier: Arc::clone(&old.carrier),
-                });
-            }
-            // Only retire one oldest path for a single hop unless strictly over cap.
-            if retire_oldest && self.active_count() <= self.desired_active {
-                break;
-            }
+        let rtt = now.saturating_duration_since(probe.sent_at);
+        let new_route = self.validated && self.stalled.is_some();
+        if new_route {
+            self.reset_route(cfg, now);
         }
-        actions
+        if (!self.validated || new_route) && probe.retries == 0 {
+            self.arq.rtt.update_at(rtt.as_micros() as u64, 0, now);
+        }
+        let old = std::mem::replace(&mut self.link, probe.link);
+        if self.validated {
+            self.replaced.push((old, now + DRAIN));
+        }
+        self.batch_enabled = self.link.carrier.supports_segments();
+        self.validated = true;
+        self.stalled = None;
+        self.resting = false;
+        self.delays = DelayTrace::new(cfg.epoch);
+        self.link_since = now;
+        self.redial_wait = REDIAL_MIN;
+        true
     }
 
-    /// Handle an incoming `PathAbandon` frame on `path_id`.
-    pub(super) fn on_path_abandon(&mut self, path_id: u16, srtt_us: u64, now: Instant) {
-        if self.active_count() <= 1 {
+    /// Forget what was learned about a route that died. The number spaces and the repair code go
+    /// on, the peer keeps its half of them.
+    fn reset_route(&mut self, cfg: &PathConfig, now: Instant) {
+        let (initial_mtu, max_mtu) = mtu_range(cfg, &self.link);
+        (self.initial_mtu, self.current_mtu) = (initial_mtu, initial_mtu);
+        self.max_mtu = max_mtu;
+        self.mtu_blackhole_losses = 0;
+        self.pmtud_probe_pn = None;
+        let mut fresh = cfg.controller(initial_mtu, now);
+        if let (
+            ModeController::Fec {
+                fec_enc: new_enc,
+                fec_dec: new_dec,
+                last_redundancy_bps,
+                ..
+            },
+            ModeController::Fec {
+                fec_enc, fec_dec, ..
+            },
+        ) = (&mut fresh, &mut self.ctrl)
+        {
+            std::mem::swap(new_enc, fec_enc);
+            std::mem::swap(new_dec, fec_dec);
+            new_enc.set_redundancy(*last_redundancy_bps);
+        }
+        self.ctrl = fresh;
+        self.arq.reset_route();
+        self.data_from = None;
+        self.pacer = CappedPacer::new(24 * 1024, cfg.rate_cap.clone());
+        self.path_cache = None;
+        self.rx_sampler = None;
+        self.retx_generation = None;
+        self.retx_peak = None;
+        self.retx_peak_weak = None;
+    }
+
+    /// Repeat or give up the probe and let go of replaced 5-tuples.
+    pub(super) fn on_probe_timer(&mut self, now: Instant) {
+        self.replaced.retain(|(_, until)| now < *until);
+        let retry = Duration::from_micros(self.arq.rtt.srtt_us.saturating_mul(2))
+            .max(Duration::from_millis(250));
+        let Some(p) = &mut self.probe else {
+            return;
+        };
+        if now.saturating_duration_since(p.sent_at) < retry {
             return;
         }
-        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3))
-            .clamp(Duration::from_secs(2), Duration::from_secs(6));
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.path_id == path_id)
-            && entry.is_active()
-        {
-            entry.state = PathState::Draining {
-                until: now + drain_dur,
-            };
-            self.path_switches = self.path_switches.saturating_add(1);
+        if p.retries >= PROBE_RETRIES {
+            self.probe = None;
+            return;
+        }
+        p.retries += 1;
+        p.sent_at = now;
+        self.link_queue
+            .push_back((p.link.clone(), Frame::PathChallenge { data: p.challenge }));
+    }
+
+    /// Whether the client should open another socket for this path now.
+    pub(super) fn wants_redial(&mut self, now: Instant) -> bool {
+        let broken = !self.validated
+            || self
+                .stalled
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(500));
+        if !broken || self.probe.is_some() || now < self.redial_at {
+            return false;
+        }
+        self.redial_at = now + self.redial_wait;
+        self.redial_wait = (self.redial_wait * 2).min(REDIAL_MAX);
+        true
+    }
+
+    /// Whether to ping now: a stalled path until it answers, a quiet one ever more rarely.
+    pub(super) fn wants_ping(&mut self, in_use: bool, keepalive: Duration, now: Instant) -> bool {
+        if now < self.ping_at || !self.validated {
+            return false;
+        }
+        if self.stalled.is_none() && !in_use {
+            return false;
+        }
+        self.ping_at = now + self.ping_wait;
+        self.ping_wait = (self.ping_wait * 2).min(keepalive);
+        true
+    }
+
+    pub(super) fn set_stalled(&mut self, now: Instant) {
+        self.stalled = Some(now);
+        self.doubt = None;
+        self.ping_at = now;
+        self.ping_wait = Duration::from_millis(200);
+        self.pending_repairs.clear();
+        self.repair_stagger_at = None;
+        self.pacer_deadline = None;
+    }
+
+    pub(super) fn fec_tail_at(&self) -> Option<Instant> {
+        let tail = match &self.ctrl {
+            ModeController::Fec { fec_enc, .. } => fec_enc.tail_at(),
+            ModeController::Retransmit { .. } => None,
+        };
+        let stagger = (!self.pending_repairs.is_empty())
+            .then_some(self.repair_stagger_at)
+            .flatten();
+        match (tail, stagger) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
-    /// Update single-path peer address (used only when multi-path is NOT negotiated).
-    pub(super) fn update_single_peer_addr(&mut self, new_peer: SocketAddr) {
-        if let Some(entry) = self.entries.first_mut() {
-            entry.peer_addr = new_peer;
-        }
+    /// Bytes per second the path carries with a full window.
+    pub(super) fn capacity(&self) -> u64 {
+        self.ctrl.cwnd_bytes().saturating_mul(1_000_000) / self.arq.rtt.srtt_us.max(1)
     }
 
-    /// Select an outbound active path. Keeps each GSO/mmsg batch on one carrier by advancing
-    /// round-robin every `batch_stride` packets (default 8).
-    pub(super) fn select_tx_path(
-        &mut self,
-        now: Instant,
-        loss_fn: impl Fn(u16) -> (f64, u64),
-    ) -> TxRoute {
-        let active_indices: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| e.is_active().then_some(i))
-            .collect();
-        if active_indices.len() <= 1 {
-            return self.primary_route();
-        }
-        if self.rr_batch_left > 0
-            && let Some(e) = self
-                .entries
-                .iter()
-                .find(|e| e.path_id == self.last_selected_id && e.is_active())
-        {
-            self.rr_batch_left -= 1;
-            return TxRoute {
-                path_id: e.path_id,
-                peer_addr: e.peer_addr,
-                carrier: Arc::clone(&e.carrier),
-            };
-        }
-
-        let mut best_loss = f64::MAX;
-        let mut has_healthy = false;
-        let mut stats = Vec::with_capacity(active_indices.len());
-        for &idx in &active_indices {
-            let (loss, samples) = loss_fn(self.entries[idx].path_id);
-            if samples >= SIDELINE_MIN_SAMPLES {
-                best_loss = best_loss.min(loss);
-                has_healthy = true;
-            }
-            stats.push((idx, loss, samples));
-        }
-
-        let len = stats.len();
-        let mut chosen_idx = stats[self.rr_cursor % len].0;
-        for step in 0..len {
-            let pos = (self.rr_cursor + step) % len;
-            let (idx, loss, samples) = stats[pos];
-            let sidelined = has_healthy
-                && samples >= SIDELINE_MIN_SAMPLES
-                && loss > best_loss + SIDELINE_LOSS_DELTA;
-            if !sidelined {
-                chosen_idx = idx;
-                self.rr_cursor = (pos + 1) % len;
-                break;
-            }
-            if let PathState::Active { last_probe, .. } = &mut self.entries[idx].state
-                && now.saturating_duration_since(*last_probe) >= SIDELINE_PROBE_INTERVAL
-            {
-                *last_probe = now;
-                self.rr_cursor = (pos + 1) % len;
-                self.rr_batch_left = 0;
-                self.last_selected_id = self.entries[idx].path_id;
-                return TxRoute {
-                    path_id: self.entries[idx].path_id,
-                    peer_addr: self.entries[idx].peer_addr,
-                    carrier: Arc::clone(&self.entries[idx].carrier),
-                };
-            }
-        }
-        let chosen = &mut self.entries[chosen_idx];
-        if let PathState::Active {
-            tx_packets_since_rx,
-            ..
-        } = &mut chosen.state
-        {
-            *tx_packets_since_rx = tx_packets_since_rx.saturating_add(1);
-        }
-        self.last_selected_id = chosen.path_id;
-        self.rr_batch_left = 7;
-        TxRoute {
-            path_id: chosen.path_id,
-            peer_addr: chosen.peer_addr,
-            carrier: Arc::clone(&chosen.carrier),
+    pub(super) fn stats(&self) -> PathStats {
+        PathStats {
+            id: self.id,
+            peer_addr: self.link.peer,
+            usable: self.usable(),
+            resting: self.resting,
+            srtt_us: self.arq.rtt.srtt_us,
+            min_rtt_us: self.arq.rtt.min_rtt_us,
+            cwnd_bytes: self.ctrl.cwnd_bytes(),
+            pacing_rate_bps: self.pacer.rate(self.ctrl.pacing_rate_bps()),
+            packets_acked: self.arq.total_phys_acked,
+            packets_lost: self.arq.total_lost,
         }
     }
+}
 
-    pub(super) fn note_tx_on_path(&mut self, path_id: u16) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.path_id == path_id)
-            && let PathState::Active {
-                tx_packets_since_rx,
-                ..
-            } = &mut entry.state
-        {
-            *tx_packets_since_rx = tx_packets_since_rx.saturating_add(1);
-        }
-    }
+fn mtu_range(cfg: &PathConfig, link: &Link) -> (u16, u16) {
+    let assumed_link_mtu = if cfg.mtu.max <= 1500 {
+        1500
+    } else {
+        usize::from(cfg.mtu.max) + 64
+    };
+    let carrier_max = link
+        .carrier
+        .max_inner_payload(assumed_link_mtu, link.peer.is_ipv6())
+        .clamp(1200, usize::from(u16::MAX)) as u16;
+    let max = cfg.mtu.max.min(carrier_max);
+    (cfg.mtu.initial.min(max), max)
+}
 
-    /// Periodic maintenance: retry/expire validating paths, sideline dead paths, reap drained paths.
-    /// Returns `(actions_to_send, retired_path_ids)`.
-    pub(super) fn on_timer(
-        &mut self,
-        srtt_us: u64,
-        pto: Duration,
-        now: Instant,
-    ) -> (Vec<PathAction>, Vec<u16>) {
-        let mut actions = Vec::new();
-        let mut retired = Vec::new();
-        let retry_interval =
-            Duration::from_micros(srtt_us.saturating_mul(2)).max(Duration::from_millis(250));
-        let dead_idle = (pto * 2).max(Duration::from_millis(1_500));
-
-        // 1) Retry or expire validating paths.
-        let mut drop_indices = Vec::new();
-        for (i, entry) in self.entries.iter_mut().enumerate() {
-            match &mut entry.state {
-                PathState::Validating {
-                    challenge,
-                    retries,
-                    last_sent,
-                    ..
-                } => {
-                    if now.saturating_duration_since(*last_sent) >= retry_interval {
-                        if *retries >= MAX_VALIDATION_RETRIES {
-                            drop_indices.push(i);
-                        } else {
-                            *retries += 1;
-                            *last_sent = now;
-                            actions.push(PathAction::SendChallenge {
-                                path_id: entry.path_id,
-                                peer_addr: entry.peer_addr,
-                                carrier: Arc::clone(&entry.carrier),
-                                data: *challenge,
-                            });
-                        }
-                    }
-                }
-                PathState::Draining { until } if now >= *until => {
-                    drop_indices.push(i);
-                }
-                _ => {}
-            }
-        }
-
-        // Remove expired entries from highest index down.
-        drop_indices.sort_unstable();
-        drop_indices.dedup();
-        for idx in drop_indices.into_iter().rev() {
-            let entry = self.entries.remove(idx);
-            if let Some(tx) = entry.stop_tx {
-                let _ = tx.send(true);
-            }
-            retired.push(entry.path_id);
-        }
-
-        // 2) Move completely silent active paths to Draining when another active path is healthy.
-        let active_n = self.active_count();
-        if active_n > 1 {
-            let mut to_drain = Vec::new();
-            for entry in &self.entries {
-                if let PathState::Active {
-                    last_rx,
-                    tx_packets_since_rx,
-                    ..
-                } = entry.state
-                    && tx_packets_since_rx >= 4
-                    && now.saturating_duration_since(last_rx) >= dead_idle
-                {
-                    to_drain.push(entry.path_id);
-                }
-            }
-            for pid in to_drain {
-                if self.active_count() <= 1 {
-                    break;
-                }
-                if let Some(entry) = self.entries.iter_mut().find(|e| e.path_id == pid) {
-                    entry.state = PathState::Draining {
-                        until: now + Duration::from_secs(2),
-                    };
-                    self.path_switches = self.path_switches.saturating_add(1);
-                }
-            }
-        }
-
-        (actions, retired)
-    }
-
-    pub(super) fn stop_all(&mut self) {
-        for entry in &mut self.entries {
-            if let Some(tx) = entry.stop_tx.take() {
-                let _ = tx.send(true);
-            }
-        }
-    }
+/// Which paths may send data, fastest first, each with the backlog it needs before it helps.
+///
+/// Data sent on a slow path arrives later than data sent on a fast one at the same time. It is
+/// worth it only if the fast paths need longer than that difference for what is waiting.
+pub(super) fn schedule<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<(u8, usize)> {
+    let mut all: Vec<(u64, u8, u64, u8)> = paths
+        .filter(|p| p.validated)
+        .map(|p| (p.arq.rtt.srtt_us, p.id, p.capacity(), p.fitness()))
+        .collect();
+    let fittest = all.iter().map(|p| p.3).max().unwrap_or_default();
+    all.retain(|p| p.3 == fittest);
+    all.sort_unstable();
+    let mut rate = 0u64;
+    let fastest = all.first().map_or(0, |p| p.0);
+    all.iter()
+        .map(|&(srtt, id, capacity, _)| {
+            let later_us = (srtt - fastest) / 2;
+            let hold = (u128::from(rate) * u128::from(later_us) / 1_000_000) as usize;
+            rate = rate.saturating_add(capacity);
+            (id, hold)
+        })
+        .collect()
 }
