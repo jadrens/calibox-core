@@ -12,7 +12,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 name = "calibox"
 
 [features]
-# Its license forbids commercial use, so normal builds leave it out.
+# Commercial use needs permission from the author of tsubasa, so normal builds leave it out.
 tsubasa = ["calibox-inbound/tsubasa", "calibox-outbound/tsubasa"]
 flight-recorder = ["calibox-outbound/flight-recorder"]
 
