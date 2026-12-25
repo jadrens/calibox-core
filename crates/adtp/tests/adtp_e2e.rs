@@ -567,6 +567,7 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
             ..Capabilities::default()
         },
         retry_token: Vec::new(),
+        check_only: false,
         early_frames: vec![],
     };
     let ch_pkt = seal_client_hello(0x2000, &ch, Some(&early_keys.c2s_early), None).unwrap();
@@ -613,6 +614,7 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
         mode: AdtpMode::Fec,
         capabilities: Capabilities::default(),
         retry_token: Vec::new(),
+        check_only: false,
         early_frames: vec![],
     };
     let ch2_pkt = seal_client_hello(0x3000, &ch2, None, Some(&c2s_mac)).unwrap();

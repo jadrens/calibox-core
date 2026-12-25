@@ -57,6 +57,18 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
 4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-driver` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
 
+### 失效连接的检测
+
+服务端重启后不再认识旧连接，并静默丢弃其数据包，因为任何回复都会让探测者发现这里有服务．因此由客户端主动确认：
+
+1. 数据包得不到任何回应时，客户端在约 1 秒内补发两次 `PING`．RTT 较高时等待更久，最多 5 秒．
+2. 仍无回应时，新的流改用新连接．客户端同时用旧连接 ID 发送一个带 `CHECK_ONLY` 扩展的 `CLIENT_HELLO`．它与普通握手经过相同的认证和防重放检查．服务端认识该 ID 时保持沉默，不认识时才回复，且不建立连接．
+3. 收到回复即关闭旧连接，其中的流立即报错．如果新连接可用而旧连接仍无回应，也会关闭旧连接．
+
+服务端完全不可达时不会关闭连接，因此几秒的中断不影响已打开的流，直到 `idle-timeout-sec` 为止．设备的网络发生变化时，客户端立即检查所有连接．
+
+`adtp-ftcp-tun` 指定了网卡名或地址时只能有一条连接，此时在 10 秒无回应后关闭．
+
 ## 核心机制
 
 ### 双模式硬隔离（`cid & 1`）

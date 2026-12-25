@@ -133,6 +133,14 @@ impl AdtpConnection {
             })
     }
 
+    pub(super) fn probe(&self) {
+        let _ = self.cmd_tx.send(ConnCommand::Probe);
+    }
+
+    pub(super) fn abandon(&self, reason: &'static str) {
+        let _ = self.cmd_tx.send(ConnCommand::Abandon(reason));
+    }
+
     pub fn close(&self, code: u64, reason: impl Into<String>) {
         let _ = self.cmd_tx.send(ConnCommand::Close {
             code,

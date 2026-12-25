@@ -1,0 +1,163 @@
+//! A network in memory. With a paused clock its delays are exact, and cost no time.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
+use calibox_adtp::{AdtpListener, CarrierFactory, ServerConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+pub const SERVER: &str = "10.0.0.2:443";
+
+/// What happens to a packet: extra delay, or `None` if it gets lost.
+type Rule = Box<dyn FnMut(SocketAddr, SocketAddr, &[u8]) -> Option<Duration> + Send>;
+
+#[derive(Default)]
+struct Inbox {
+    packets: Mutex<BTreeMap<(Instant, u64), (Vec<u8>, SocketAddr)>>,
+    arrived: Notify,
+}
+
+pub struct Net {
+    one_way: Duration,
+    ends: Mutex<HashMap<SocketAddr, Arc<Inbox>>>,
+    rule: Mutex<Rule>,
+    sent: AtomicU64,
+}
+
+impl Net {
+    pub fn new(one_way: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            one_way,
+            ends: Mutex::default(),
+            rule: Mutex::new(Box::new(|_, _, _| Some(Duration::ZERO))),
+            sent: AtomicU64::new(0),
+        })
+    }
+
+    pub fn set_rule(
+        &self,
+        rule: impl FnMut(SocketAddr, SocketAddr, &[u8]) -> Option<Duration> + Send + 'static,
+    ) {
+        *self.rule.lock().unwrap() = Box::new(rule);
+    }
+
+    pub fn lossless(&self) {
+        self.set_rule(|_, _, _| Some(Duration::ZERO));
+    }
+
+    /// Take over an address. Whoever had it before is cut off, like a process that ended.
+    pub fn bind(self: &Arc<Self>, addr: SocketAddr) -> Arc<End> {
+        let inbox = Arc::new(Inbox::default());
+        self.ends.lock().unwrap().insert(addr, inbox.clone());
+        Arc::new(End {
+            net: self.clone(),
+            addr,
+            inbox,
+        })
+    }
+
+    /// Every client connection gets a port of its own, from 10.0.0.1:1000 on.
+    pub fn factory(self: &Arc<Self>) -> CarrierFactory {
+        let net = self.clone();
+        let port = Arc::new(AtomicU64::new(1000));
+        Arc::new(move |_| {
+            let port = port.fetch_add(1, Ordering::Relaxed);
+            let end = net.bind(format!("10.0.0.1:{port}").parse().unwrap());
+            Box::pin(async move { Ok(end as Arc<dyn PacketCarrier>) })
+        })
+    }
+
+    /// Start a server that echoes every stream. A second call restarts it: the new one knows
+    /// nothing of the connections of the old one.
+    pub fn serve(self: &Arc<Self>, config: ServerConfig) -> Arc<AtomicU64> {
+        let carrier = self.bind(SERVER.parse().unwrap());
+        let listener = AdtpListener::with_carrier(config, carrier).unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok(conn) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    while let Ok(stream) = conn.accept_stream().await {
+                        tokio::spawn(async move {
+                            let (mut r, mut w) = tokio::io::split(stream);
+                            let mut buf = vec![0; 16 * 1024];
+                            while let Ok(n @ 1..) = r.read(&mut buf).await {
+                                if w.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                                let _ = w.flush().await;
+                            }
+                            let _ = w.shutdown().await;
+                        });
+                    }
+                });
+            }
+        });
+        accepted
+    }
+}
+
+pub struct End {
+    net: Arc<Net>,
+    addr: SocketAddr,
+    inbox: Arc<Inbox>,
+}
+
+impl PacketCarrier for End {
+    fn max_inner_payload(&self, link_mtu: usize, _is_ipv6: bool) -> usize {
+        link_mtu - 28
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.addr)
+    }
+
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        let net = &self.net;
+        let ends = net.ends.lock().unwrap();
+        let current = ends
+            .get(&self.addr)
+            .is_some_and(|i| Arc::ptr_eq(i, &self.inbox));
+        if current
+            && let Some(extra) = (net.rule.lock().unwrap())(self.addr, dst, packet)
+            && let Some(to) = ends.get(&dst)
+        {
+            let at = Instant::now() + net.one_way + extra;
+            let order = net.sent.fetch_add(1, Ordering::Relaxed);
+            let mut packets = to.packets.lock().unwrap();
+            packets.insert((at, order), (packet.to_vec(), self.addr));
+            to.arrived.notify_one();
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            loop {
+                let next = {
+                    let mut packets = self.inbox.packets.lock().unwrap();
+                    match packets.first_entry() {
+                        Some(first) if first.key().0 <= Instant::now() => {
+                            let (packet, src) = first.remove();
+                            buf[..packet.len()].copy_from_slice(&packet);
+                            return Ok((packet.len(), src));
+                        }
+                        first => first.map(|f| f.key().0),
+                    }
+                };
+                tokio::select! {
+                    () = self.inbox.arrived.notified() => {}
+                    () = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {}
+                }
+            }
+        })
+    }
+}

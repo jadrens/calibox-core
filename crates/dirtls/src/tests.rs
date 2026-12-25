@@ -489,7 +489,7 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
     )?;
     assert_eq!(prepared_static.carrier_options().bind, udp_bind);
 
-    // 3. Static sync outbound (UDP with ONLY routing_mark, interface = None) must invoke udp_socket_with_bind
+    // 3. Static sync outbound (UDP with only a routing mark)
     let static_udp_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
         "server": "127.0.0.1",
         "port": 443,
@@ -500,27 +500,14 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         }
     }))?;
     let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
-    match crate::Outbound::new(static_udp_proxy)?.with_bind(mark_only.clone()) {
-        Ok(out) => {
-            let crate::OutboundMode::Standard(std_out) = &out.mode else {
-                panic!("expected standard outbound");
-            };
-            let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &std_out.adtp else {
-                panic!("expected static ADTP outbound");
-            };
-            assert_eq!(cfg.carrier_options().bind, mark_only);
-        }
-        Err(err) => {
-            // Unprivileged Linux returns EPERM from SO_MARK inside udp_socket_with_bind,
-            // confirming udp_socket_with_bind was actually invoked when interface is None.
-            let io_err = err.downcast_ref::<std::io::Error>();
-            assert_eq!(
-                io_err.map(std::io::Error::kind),
-                Some(std::io::ErrorKind::PermissionDenied),
-                "unexpected error when binding UDP with routing_mark only: {err:#}"
-            );
-        }
-    }
+    let out = crate::Outbound::new(static_udp_proxy)?.with_bind(mark_only.clone())?;
+    let crate::OutboundMode::Standard(std_out) = &out.mode else {
+        panic!("expected standard outbound");
+    };
+    let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &std_out.adtp else {
+        panic!("expected static ADTP outbound");
+    };
+    assert_eq!(cfg.carrier_options().bind, mark_only);
 
     // 4. Dynamic async outbound (hostname + interface + routing_mark)
     let dyn_udp_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
