@@ -541,7 +541,7 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
     let mut early = None;
     let socket: Stream = if endpoint.adtp.is_some() {
         ensure!(
-            endpoint.dialer.is_none(),
+            endpoint.upstream.dialer.is_none(),
             "Shadowsocks over ADTP does not support dialer-proxy"
         );
         let stream = endpoint
@@ -556,10 +556,8 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
             .dial(
                 addr.host().as_str(),
                 addr.port(),
-                endpoint.tfo,
-                endpoint.dialer.as_ref(),
-                endpoint.resolver.as_deref(),
-                &endpoint.bind,
+                &endpoint.upstream,
+                &endpoint.options,
             )
             .await?
     };

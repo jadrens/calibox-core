@@ -5,7 +5,7 @@ use super::{
     parsers::client_version,
     tcp_cc::tcp_congestion,
 };
-use crate::{Outbound, OutboundMode, Server, ServerMode, xudp::XudpReuseMode};
+use crate::{Outbound, Server, ServerMode, xudp::XudpReuseMode};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use calibox_transport::net::{BbrOverrides, TcpCongestion};
@@ -337,7 +337,7 @@ fn base_proxy(pub_b64: &str) -> Proxy {
 
 #[test]
 fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
-    use calibox_transport::net::{BbrProfile, CcImpl};
+    use calibox_transport::net::{BbrProfile, CcImpl, Congestion};
     let (private, public, _, _) = test_keys();
     let default_bbr = Some(TcpCongestion::Bbr {
         profile: BbrProfile::Standard,
@@ -345,19 +345,17 @@ fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
         warm_start: true,
         prefer: CcImpl::Ebpf,
     });
+    let algorithm = |congestion: Option<Congestion>| congestion.map(|c| c.algorithm);
     let ServerMode::Reality(server) = Server::new(base_inbound(&private)).unwrap().mode else {
         panic!()
     };
-    assert_eq!(server.tcp_cc, default_bbr);
-    let OutboundMode::Reality(out) = Outbound::new(base_proxy(&public)).unwrap().mode else {
-        panic!()
-    };
-    assert_eq!(out.tcp_cc, default_bbr);
-    assert_ne!(out.cc_scope, server.cc_scope);
+    assert_eq!(algorithm(server.congestion), default_bbr);
+    let out = Outbound::new(base_proxy(&public)).unwrap();
+    assert_eq!(algorithm(out.options.congestion), default_bbr);
 
     let parse = |json: &str| -> Result<Option<TcpCongestion>> {
         let cfg: OutboundRealityConfig = serde_json::from_str(json)?;
-        tcp_congestion(cfg.tcp_congestion, true)
+        Ok(algorithm(tcp_congestion(cfg.tcp_congestion, true)?))
     };
     assert_eq!(
         parse(r#"{"tcp-congestion":{"algorithm":"system"}}"#).unwrap(),
@@ -405,14 +403,15 @@ fn tcp_congestion_is_local_and_defaults_to_bbr_for_dirtls() {
         assert!(parse(bad).is_err(), "{bad}");
     }
     // Plain reality-vision keeps the system default unless configured.
-    assert_eq!(tcp_congestion(None, false).unwrap(), None);
+    assert!(tcp_congestion(None, false).unwrap().is_none());
 }
 
 #[test]
 fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
     let parse = |json: &str| -> Result<BbrOverrides> {
         let cfg = serde_json::from_str(json)?;
-        let Some(TcpCongestion::Bbr { overrides, .. }) = tcp_congestion(Some(cfg), true)? else {
+        let congestion = tcp_congestion(Some(cfg), true)?.map(|c| c.algorithm);
+        let Some(TcpCongestion::Bbr { overrides, .. }) = congestion else {
             anyhow::bail!("expected BBR")
         };
         Ok(overrides)

@@ -450,20 +450,6 @@ route: ['MATCH,a']
     let dialers = Dialers::new(&cfg, &groups, Some(resolver), None)?;
 
     let direct_v6 = &dialers.direct_handlers["direct-v6"];
-    assert!(direct_v6.options.tfo);
-    assert_eq!(
-        direct_v6.happy_eyeballs,
-        Some(calibox_transport::net::HappyEyeballs {
-            try_delay: std::time::Duration::from_millis(50),
-            prioritize_ipv6: Some(true),
-            interleave: 2,
-            max_concurrent_try: 3,
-        })
-    );
-    let direct_plain = &dialers.direct_handlers["direct-plain"];
-    assert!(!direct_plain.options.tfo);
-    assert!(direct_plain.happy_eyeballs.is_none());
-
     assert_eq!(dialers.snapshot(Some("a")).unwrap()["now"], "direct-v6");
     let before = dialers.graph.read().entries["a"].clone();
     assert_eq!(before.via.as_deref(), Some("direct-v6"));
@@ -479,7 +465,7 @@ route: ['MATCH,a']
     assert!(!Arc::ptr_eq(&mid, &after));
     assert_eq!(after.via, None);
 
-    // Verify DirectDialer TCP & UDP paths use the configured resolver and options.
+    // Verify that the TCP & UDP paths use the configured resolver and options.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let accept = tokio::spawn(async move {
         let (mut peer, _) = tcp_server.accept().await?;
@@ -828,12 +814,8 @@ async fn direct_tcp_congestion_applies_to_each_dialed_socket() -> Result<()> {
         ("{}", false),
     ] {
         let options: calibox_outbound::DirectOptions = serde_json::from_str(json)?;
-        let dns = calibox_dns::Resolver::new(calibox_dns::Config::default(), "")?;
-        let handlers: [Arc<dyn Handler>; 2] = [
-            Arc::new(calibox_outbound::Direct::with_options(dns, options.clone())),
-            Arc::new(DirectDialer::new(None, options, Default::default())),
-        ];
-        for handler in handlers {
+        let handler = calibox_outbound::Direct::new("test", options, Default::default());
+        {
             let stream = handler
                 .connect(Flow::new(
                     Target::new(addr.ip().to_string(), addr.port()),

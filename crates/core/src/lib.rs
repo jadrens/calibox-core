@@ -16,6 +16,8 @@ pub mod splice;
 mod target;
 pub use target::{AddressFormat, Host, Target};
 pub mod udp;
+mod upstream;
+pub use upstream::{ConnectOptions, Upstream};
 pub mod units;
 use anyhow::Result;
 use async_trait::async_trait;

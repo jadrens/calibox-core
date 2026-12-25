@@ -5,7 +5,7 @@ pub(crate) mod v2ray;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use calibox_transport::Stream;
+use calibox_transport::{ConnectOptions, Stream, Upstream};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -396,19 +396,14 @@ impl ClientPlugin {
         &self,
         host: &str,
         port: u16,
-        tfo: bool,
-        dialer: Option<&calibox_transport::Dialer>,
-        resolver: Option<&calibox_transport::net::HostResolver>,
-        bind: &calibox_transport::net::BindOptions,
+        upstream: &Upstream,
+        options: &ConnectOptions,
     ) -> Result<Stream> {
         if let Self::External(proc) = self {
             let stream = proc.connect_local().await?;
             return Ok(Box::new(stream));
         }
-        let tcp: Stream = match dialer {
-            Some(d) => d.tcp(host, port).await?,
-            None => Box::new(crate::tfo::connect(host, port, tfo, resolver, bind).await?),
-        };
+        let tcp = upstream.tcp(host, port, options).await?;
         match self {
             Self::None => Ok(tcp),
             Self::Obfs(cfg) => match cfg.mode {

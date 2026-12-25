@@ -186,7 +186,7 @@ impl Server {
     /// Keeps the path history of the node `name` across reloads and restarts.
     pub fn with_name(mut self, name: &str) -> Self {
         if let ServerMode::Reality(r) = &mut self.mode {
-            r.cc_scope = calibox_transport::net::congestion_scope("inbound", name);
+            r.congestion = r.congestion.take().map(|c| c.with_name("inbound", name));
         }
         self
     }
@@ -365,8 +365,7 @@ impl Server {
                     udp: c.udp,
                     tfo: c.transport.tfo,
                     mode: ServerMode::Reality(Box::new(RealityServer {
-                        tcp_cc: tcp_congestion(sec.tcp_congestion, with_splice)?,
-                        cc_scope: rand::random(),
+                        congestion: tcp_congestion(sec.tcp_congestion, with_splice)?,
                         covers,
                         identity,
                         private: StaticSecret::from(private_key),

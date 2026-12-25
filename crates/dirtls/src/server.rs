@@ -52,8 +52,7 @@ pub(crate) enum ServerMode {
 }
 
 pub(crate) struct RealityServer {
-    pub(crate) tcp_cc: Option<calibox_transport::net::TcpCongestion>,
-    pub(crate) cc_scope: u64,
+    pub(crate) congestion: Option<calibox_transport::net::Congestion>,
     pub(crate) covers: Vec<String>,
     pub(crate) identity: Option<Identity>,
     pub(crate) private: StaticSecret,
@@ -953,9 +952,9 @@ impl Server {
                     let (client, source) = calibox_transport::net::accept(&listener).await?;
                     calibox_transport::net::apply_tcp_stream_options(&client);
                     if let ServerMode::Reality(r) = &server.mode
-                        && let Some(cc) = &r.tcp_cc
+                        && let Some(congestion) = &r.congestion
                     {
-                        calibox_transport::net::apply_tcp_congestion(&client, cc, r.cc_scope);
+                        congestion.apply(&client);
                     }
                     let server = server.clone();
                     let handler = calibox_transport::Tagged::accepted(&handler, &client);

@@ -2,8 +2,8 @@
 use crate::config::Config;
 use anyhow::{Context, Result, bail, ensure};
 use calibox_transport::{
-    Dialer, Stream,
-    net::{BindOptions, HappyEyeballs, HostResolver},
+    ConnectOptions, Stream, Upstream,
+    net::{HappyEyeballs, resolve_host},
 };
 use rustls::{
     ClientConfig, RootCertStore,
@@ -22,9 +22,7 @@ const MAX_BODY: u64 = 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Net {
-    pub(crate) resolver: Option<Arc<HostResolver>>,
-    pub(crate) bind: BindOptions,
-    pub(crate) dialer: Option<Dialer>,
+    pub(crate) upstream: Upstream,
     tls: Arc<ClientConfig>,
 }
 
@@ -45,36 +43,22 @@ impl Net {
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self {
-            resolver: None,
-            bind: BindOptions::default(),
-            dialer: None,
+            upstream: Upstream::default(),
             tls: Arc::new(tls),
         })
     }
 
     pub(crate) async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        let resolver = self.resolver.as_deref();
-        Ok(calibox_transport::net::resolve_host(host, port, resolver).await?)
+        let resolver = self.upstream.resolver.as_deref();
+        Ok(resolve_host(host, port, resolver).await?)
     }
 
     pub(crate) async fn tcp(&self, host: &str, port: u16) -> Result<Stream> {
-        if let Some(dialer) = &self.dialer {
-            return dialer.tcp(host, port).await;
-        }
-        let addresses = self.resolve(host, port).await?;
-        let race = HappyEyeballs {
-            try_delay: Duration::from_millis(250),
-            prioritize_ipv6: None,
-            interleave: 1,
-            max_concurrent_try: 4,
+        let options = ConnectOptions {
+            happy_eyeballs: Some(HappyEyeballs::default()),
+            ..Default::default()
         };
-        let stream = calibox_transport::net::connect_addresses_with_bind(
-            &addresses,
-            false,
-            Some(&race),
-            &self.bind,
-        );
-        Ok(Box::new(stream.await?))
+        self.upstream.tcp(host, port, &options).await
     }
 
     pub(crate) async fn tls(&self, stream: Stream, name: &str) -> Result<Stream> {

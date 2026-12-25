@@ -1351,7 +1351,10 @@ async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
         "server": "hy2-server.invalid",
         "tls": {"server-name": "localhost"},
     }))?)?
-    .with_resolver(Some(resolver));
+    .with_upstream(calibox_transport::Upstream {
+        resolver: Some(resolver),
+        ..Default::default()
+    })?;
     echo(&outbound, b"resolved-via-hook").await?;
     assert!(calls.load(Ordering::SeqCst) >= 1);
     Ok(())

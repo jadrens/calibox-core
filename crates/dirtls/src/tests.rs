@@ -463,7 +463,10 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         .with_ips(Some(Ipv4Addr::LOCALHOST), None)
         .with_routing_mark(Some(0x1357));
     let outbound_static =
-        crate::Outbound::new(static_mimic_proxy)?.with_bind(static_bind.clone())?;
+        crate::Outbound::new(static_mimic_proxy)?.with_upstream(calibox_transport::Upstream {
+            bind: static_bind.clone(),
+            ..Default::default()
+        })?;
     let crate::OutboundMode::Standard(std_out) = &outbound_static.mode else {
         panic!("expected standard outbound");
     };
@@ -496,7 +499,11 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         }
     }))?;
     let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
-    let out = crate::Outbound::new(static_udp_proxy)?.with_bind(mark_only.clone())?;
+    let out =
+        crate::Outbound::new(static_udp_proxy)?.with_upstream(calibox_transport::Upstream {
+            bind: mark_only.clone(),
+            ..Default::default()
+        })?;
     let crate::OutboundMode::Standard(std_out) = &out.mode else {
         panic!("expected standard outbound");
     };
@@ -515,7 +522,11 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
             "config": { "psk": psk }
         }
     }))?;
-    let outbound_dyn = crate::Outbound::new(dyn_udp_proxy)?.with_bind(udp_bind.clone())?;
+    let outbound_dyn =
+        crate::Outbound::new(dyn_udp_proxy)?.with_upstream(calibox_transport::Upstream {
+            bind: udp_bind.clone(),
+            ..Default::default()
+        })?;
     let crate::OutboundMode::Standard(std_dyn) = &outbound_dyn.mode else {
         panic!("expected standard outbound");
     };
@@ -526,7 +537,7 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
     let prepared_dyn = crate::outbound::prepare_vless_adtp_client_config(
         base_cfg.clone(),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
-        &outbound_dyn.bind,
+        &outbound_dyn.upstream.bind,
     )?;
     assert_eq!(prepared_dyn.carrier_options().bind, udp_bind);
 
@@ -588,7 +599,10 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         interface: Some("eth0".into()),
         ..Default::default()
     };
-    let raw_out = crate::Outbound::new(raw_proxy)?.with_bind(raw_bind.clone())?;
+    let raw_out = crate::Outbound::new(raw_proxy)?.with_upstream(calibox_transport::Upstream {
+        bind: raw_bind.clone(),
+        ..Default::default()
+    })?;
     let crate::OutboundMode::Standard(raw_out) = &raw_out.mode else {
         panic!("expected standard outbound");
     };

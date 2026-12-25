@@ -179,15 +179,17 @@ async fn flows_with(
     let calls = lookups.clone();
     let address = front.local_addr()?;
     outbound.server = "edge.invalid".into();
-    outbound = outbound.with_resolver(Some(Arc::new(move |host, port| {
+    let mut upstream = calibox_transport::Upstream::default();
+    upstream.resolver = Some(Arc::new(move |host, port| {
         assert_eq!(host, "edge.invalid");
         assert_eq!(port, address.port());
         calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { Ok(vec![address]) })
-    })));
+    }));
     if matches!(redial, Redial::ViaDialer) {
-        outbound = outbound.with_dialer(Some(calibox_transport::Dialer::new(dialer.clone())));
+        upstream.dialer = Some(calibox_transport::Dialer::new(dialer.clone()));
     }
+    outbound = outbound.with_upstream(upstream)?;
     let corrupt = !matches!(redial, Redial::None);
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));
@@ -391,7 +393,10 @@ async fn direct_redial_resolves_the_server_again() -> Result<()> {
 async fn literal_server_skips_the_resolver() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let (outbound, _) = sample(listener.local_addr()?.port(), "127.0.0.1:443", None)?;
-    let outbound = outbound.with_resolver(Some(Arc::new(|_, _| panic!("unexpected DNS lookup"))));
+    let outbound = outbound.with_upstream(calibox_transport::Upstream {
+        resolver: Some(Arc::new(|_, _| panic!("unexpected DNS lookup"))),
+        ..Default::default()
+    })?;
     let _stream = outbound.dial().await?;
     Ok(())
 }

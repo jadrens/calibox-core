@@ -411,8 +411,11 @@ async fn ss2022_via_dialer() -> Result<()> {
     let (inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
     let (addr, server) = bind_server("ss2022", inbound, &mut proxy).await?;
     proxy.server = "ss.invalid".into();
-    let dialer = calibox_transport::Dialer::new(Arc::new(Relay(addr)));
-    let client = calibox_ss::outbound_with_dialer("ss2022", proxy, Some(dialer))?;
+    let upstream = calibox_transport::Upstream {
+        dialer: Some(calibox_transport::Dialer::new(Arc::new(Relay(addr)))),
+        ..Default::default()
+    };
+    let client = calibox_ss::outbound_with("ss2022", proxy, upstream, None)?;
     let check = async {
         tcp_roundtrip(client.as_ref()).await?;
         udp_roundtrip(client.as_ref()).await

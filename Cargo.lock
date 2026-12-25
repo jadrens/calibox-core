@@ -795,7 +795,6 @@ dependencies = [
  "calibox-tailscale",
  "calibox-transport",
  "calibox-wireguard",
- "rand 0.8.8",
  "serde",
  "serde_json",
  "tokio",
