@@ -317,7 +317,7 @@ impl MimicCarrier {
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .map(|m| m.clamp(1280, u16::MAX as u32) as u16)
                 .unwrap_or(1500);
-            if opts.ebpf_iface.is_some() && iface != "lo" {
+            if opts.driver_iface.is_some() && iface != "lo" {
                 let _ = sock.bind_device(Some(iface.as_bytes()));
             }
             disable_udp_checksum_offload(sock.as_raw_fd(), bind_addr.is_ipv6())?;
@@ -436,7 +436,7 @@ fn resolve_mimic_interface(
     peer_hint: Option<SocketAddr>,
     opts: &CarrierOptions,
 ) -> Result<String> {
-    if let Some(ref explicit) = opts.ebpf_iface
+    if let Some(ref explicit) = opts.driver_iface
         && !explicit.trim().is_empty()
     {
         return Ok(explicit.trim().to_owned());
@@ -507,7 +507,7 @@ fn resolve_mimic_interface(
         }
     }
     Err(AdtpError::InvalidConfig(
-        "unable to auto-detect egress network interface for adtp-ftcp-mimic; set transport.config.ebpf-iface".into(),
+        "unable to auto-detect egress network interface for adtp-ftcp-driver; set transport.config.driver-iface".into(),
     ))
 }
 

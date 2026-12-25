@@ -459,7 +459,7 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         "port": 443,
         "uuid": uuid,
         "transport": {
-            "type": "adtp-ftcp-mimic",
+            "type": "adtp-ftcp-driver",
             "config": { "psk": psk }
         }
     }))?;
@@ -561,7 +561,7 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
 
     // Fake-TCP inbound preserves fallback routing_mark and rejects interface-name
     let mut mimic_srv = calibox_adtp::ServerConfig::default();
-    mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpMimic;
+    mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpDriver;
     assert!(
         crate::server::prepare_adtp_server_config_with_mark(&mimic_srv, listen, Some("eth0"), 0)
             .is_err()

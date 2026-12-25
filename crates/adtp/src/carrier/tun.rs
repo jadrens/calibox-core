@@ -431,7 +431,7 @@ impl TunCarrier {
         {
             if bind_addr.is_ipv6() {
                 return Err(AdtpError::Unsupported(
-                    "adtp-ftcp-tun currently supports IPv4 carrier endpoints on Linux; use adtp-ftcp-mimic for IPv6".into(),
+                    "adtp-ftcp-tun currently supports IPv4 carrier endpoints on Linux; use adtp-ftcp-driver for IPv6".into(),
                 ));
             }
             if let Some(cidr) = opts.tun_ip

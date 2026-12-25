@@ -77,9 +77,13 @@ It works in both modes and is shared by all connections of the node. It only low
 
 The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`. `initial` is at least `1200`, and `max` at most `9000`.
 
-**`ebpf-iface` / `ebpf-object`**: `string`
+**`driver-type`**: `string`
 
-The interface to attach to and the eBPF object to load. Optional. These options are only valid for `adtp-ftcp-mimic`. If not specified, the interface is detected from the routes and the object is `built-in`.
+The kernel driver that builds the Fake-TCP segments: `default` or `ebpf`. Defaults to `default`, which lets calibox choose and is `ebpf` today. Only for `adtp-ftcp-driver`.
+
+**`driver-iface` / `ebpf-object`**: `string`
+
+The interface to attach to and the eBPF object to load. Optional. These options are only valid for `adtp-ftcp-driver`. If not specified, the interface is detected from the routes and the object is `built-in`.
 
 **`tun-name` / `tun-ip`**: `string`
 

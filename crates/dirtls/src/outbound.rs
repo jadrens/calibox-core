@@ -131,7 +131,7 @@ pub(crate) fn prepare_vless_adtp_client_config(
         if bind.interface.is_some() {
             ensure!(
                 cfg.carrier.supports_interface_name(),
-                "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+                "VLESS ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
             );
         }
     }
@@ -367,7 +367,7 @@ impl Outbound {
                     if bind.interface.is_some() {
                         ensure!(
                             base_cfg.carrier.supports_interface_name(),
-                            "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+                            "VLESS ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
                         );
                     }
                     base_cfg.bind = bind.clone();

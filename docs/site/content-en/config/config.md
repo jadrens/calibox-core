@@ -19,7 +19,7 @@ config:
   #   default: error                             # error | degrade. For the fields below that are not set. Default: error
   #   privileged-port: error                     # error | skip | 'x + 10000' | object. Default: same as default
   #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable. Default: same as default
-  #   adtp-ftcp-mimic:                           # This object or a value as above. Default: same as adtp-ftcp
+  #   adtp-ftcp-driver:                          # This object or a value as above. Default: same as adtp-ftcp
   #     action: fallback-udp                     # Required
   #     port: 'x + 1000'                         # New port. Default: the same port
   #   adtp-ftcp-tun: fallback-tcp                # As above. Default: same as adtp-ftcp
@@ -158,7 +158,7 @@ config:
       formula: "x < 100 ? x + 10000 : x + 1000"
       on-conflict: error
     adtp-ftcp: fallback-udp
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-udp
       port: "x + 1000"
     adtp-ftcp-tun: fallback-tcp
@@ -190,7 +190,7 @@ How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_
 
 Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The new port must be in `1024–65535`. `on-conflict` decides what happens if it is already used in the configuration: `error` (default) or `skip`.
 
-**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
+**`adtp-ftcp` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
 
 How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for the other three keys. Available values:
 

@@ -20,7 +20,7 @@
 
 **`sockets`**: `integer`
 
-单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．同时支持 `adtp-udp`、`adtp-udp-obfs` 与 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
+单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．同时支持 `adtp-udp`、`adtp-udp-obfs` 与 `adtp-ftcp-*`（`driver` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
 
 **`hop-interval-sec`**: `integer`
 
