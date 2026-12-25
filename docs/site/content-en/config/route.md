@@ -173,13 +173,13 @@ Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-
 
 ### Socket and process lookup
 
-On Linux, both lookups are faster with eBPF:
+On Linux, both lookups are faster with eBPF. On Windows, one search gives the process directly:
 
-| | Without eBPF | With eBPF |
-| --- | --- | --- |
-| `find-socket` | Asks the kernel over netlink. Gives the UID and the mark | Reads what the eBPF program recorded when the socket was opened. Gives the UID, the GID and the mark |
-| `find-process` | Searches `/proc` for the process that has the socket open. Gives the name, the path and the GID | The process is already in the record. Its name and path are read from `/proc` once, then remembered |
-| Time for both | About `10`–`16` ms | About `2`–`4` µs |
+| | Linux without eBPF | Linux with eBPF | Windows |
+| --- | --- | --- | --- |
+| `find-socket` | Asks the kernel over netlink. Gives the UID and the mark | Reads what the eBPF program recorded when the socket was opened. Gives the UID, the GID and the mark | Searches the connection table of the system. Gives the process ID |
+| `find-process` | Searches `/proc` for the process that has the socket open. Gives the name, the path and the GID | The process is already in the record. Its name and path are read from `/proc` once, then remembered | Gets the name and the path from the process ID |
+| Time for both | About `10`–`16` ms | About `2`–`4` µs | About `0.1` ms, with `1000` TCP connections about `1` ms |
 
 calibox loads the eBPF program by itself when a lookup is needed. The slower way is used if:
 
@@ -187,7 +187,7 @@ calibox loads the eBPF program by itself when a lookup is needed. The slower way
 - the socket was opened before the program was loaded;
 - calibox runs in a container with its own PID namespace.
 
-Android asks the system instead and does not use eBPF. On macOS and Windows, neither lookup is available, so `UID`, `GID` and `PROCESS-*` rules never match.
+Android asks the system instead and does not use eBPF. Sockets on Windows have no UID, GID or mark, so `UID`, `GID` and `FWMARK` rules never match there, and finding processes of other users needs administrator rights. On macOS, neither lookup is available, so `PROCESS-*` rules never match either.
 
 ### Caching
 
