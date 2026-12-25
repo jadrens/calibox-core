@@ -132,6 +132,24 @@ def download(port, target, size):
             size -= count
 
 
+def connect_all(port, target, count):
+    """Returns how many of the connections worked."""
+
+    def attempt(_):
+        try:
+            download(port, target, 100)
+            return True
+        except (OSError, EOFError, RuntimeError) as error:
+            print(f"connection failed: {error!r}", file=sys.stderr)
+            return False
+
+    with ThreadPoolExecutor(16) as pool:
+        worked = sum(pool.map(attempt, range(count)))
+    if worked < count * 0.99:
+        raise RuntimeError(f"only {worked} of {count} connections worked")
+    return worked
+
+
 def datagrams(port, target, count, window=32):
     """Returns how many datagrams came back."""
     control, relay = socks(port, 3, ("0.0.0.0", 0))
@@ -167,7 +185,8 @@ def measure(core, path, clients, tcp, udp, scale):
     results = {}
     with tempfile.TemporaryDirectory() as data, open(Path(data, "log"), "w+") as log:
         process = subprocess.Popen(
-            [core, "-c", path, "-d", data], stdout=log, stderr=log, cwd=data
+            [core, "-c", path, "-d", data], stdout=log, stderr=log, cwd=data,
+            env={**os.environ, "RUST_LOG": "info,calibox_proxy=debug", "NO_COLOR": "1"},
         )
         try:
             for port in clients.values():
@@ -183,20 +202,20 @@ def measure(core, path, clients, tcp, udp, scale):
             for name, port in clients.items():
                 download(port, tcp, 1)
                 work = {
-                    "connection": (connections, lambda: list(pool.map(lambda _: download(port, tcp, 100), range(connections)))),
-                    "MiB": (mib, lambda: download(port, tcp, mib << 20)),
+                    "connection": (connections, lambda: connect_all(port, tcp, connections)),
+                    "MiB": (mib, lambda: download(port, tcp, mib << 20) or mib),
                 }
                 if name != "http":
                     work["datagram"] = (packets, lambda: datagrams(port, udp, packets))
-                with ThreadPoolExecutor(16) as pool:
-                    for unit, (count, run) in work.items():
-                        before = cpu_seconds(process.pid)
-                        done = run()
-                        used = cpu_seconds(process.pid) - before
-                        if unit == "datagram":
-                            results["lost", "datagrams"] = results.get(("lost", "datagrams"), 0) + count - done
-                            count = done
-                        results[name, unit] = used * 1e6 / count
+                for unit, (count, run) in work.items():
+                    before = cpu_seconds(process.pid)
+                    done = run()
+                    used = cpu_seconds(process.pid) - before
+                    results[name, unit] = used * 1e6 / done, count - done
+            log.seek(0)
+            reasons = [line for line in log if "proxy connection ended" in line]
+            if any(lost for _, lost in results.values()):
+                sys.stderr.write("".join(reasons[:20]))
         except Exception:
             log.seek(0)
             sys.stderr.write(log.read()[-4000:])
@@ -214,7 +233,7 @@ def main():
     parser.add_argument("--scale", type=int, default=1, help="divide the work by this")
     args = parser.parse_args()
     cores = [(name, os.path.abspath(path)) for name, path in (c.split("=", 1) for c in args.cores)]
-    samples = defaultdict(list)
+    samples, lost = defaultdict(list), defaultdict(int)
     with tempfile.TemporaryDirectory() as folder, socket.socket() as tcp, socket.socket(
         type=socket.SOCK_DGRAM
     ) as udp:
@@ -229,8 +248,10 @@ def main():
                 for name, core in cores if index % 2 == 0 else reversed(cores):
                     path, clients = config(folder)
                     found = measure(core, path, clients, tcp.getsockname(), udp.getsockname(), args.scale)
-                    for key, value in found.items():
+                    for key, (value, count) in found.items():
                         samples[(*key, name)].append(value)
+                        if count:
+                            lost[(*key, name)] += count
         finally:
             os.kill(child, signal.SIGKILL)
             os.waitpid(child, 0)
@@ -238,8 +259,6 @@ def main():
     print("| Path | CPU µs per | " + " | ".join(name for name, _ in cores) + " | Change |")
     print("|---" * (len(cores) + 3) + "|")
     for node, unit in dict.fromkeys(key[:2] for key in samples):
-        if node == "lost":
-            continue
         medians = [statistics.median(samples[node, unit, name]) for name, _ in cores]
         spread = max(
             (max(v) - min(v)) / max(statistics.median(v), 1e-9)
@@ -248,8 +267,11 @@ def main():
         change = (medians[-1] / medians[0] - 1) * 100 if medians[0] else 0
         cells = " | ".join(f"{m:.1f}" for m in medians)
         print(f"| {node} | {unit} | {cells} | {change:+.1f}% (spread {spread * 100:.0f}%) |")
-    lost = ", ".join(f"{sum(samples['lost', 'datagrams', name]):.0f} by `{name}`" for name, _ in cores)
-    print(f"\nDatagrams lost in all rounds: {lost}.")
+    print()
+    for (node, unit, name), count in lost.items():
+        print(f"- `{name}` lost {count} of kind {unit} over {node}")
+    if not lost:
+        print("Nothing was lost.")
     print(f"\nMedian of {args.rounds} alternating rounds. The change is relative to `{base}`.")
 
 
