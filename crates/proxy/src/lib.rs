@@ -6,7 +6,7 @@ mod tls;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use calibox_dirtls::ServerTls;
-use calibox_transport::{Flow, Handler, Origin, Stream, Target};
+use calibox_transport::{ConnectOptions, Flow, Handler, Origin, Stream, Target, Upstream};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -211,9 +211,7 @@ async fn serve_mixed(socket: TcpStream, session: Session) -> Result<()> {
 pub struct Outbound {
     config: Proxy,
     tls: Option<tls::Client>,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    bind: calibox_transport::net::BindOptions,
+    upstream: Upstream,
 }
 
 impl Outbound {
@@ -235,41 +233,13 @@ impl Outbound {
         Ok(Self {
             config,
             tls,
-            dialer: None,
-            resolver: None,
-            bind: calibox_transport::net::BindOptions::default(),
+            upstream: Upstream::default(),
         })
     }
 
-    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Self {
-        self.dialer = dialer;
+    pub fn with_upstream(mut self, upstream: Upstream) -> Self {
+        self.upstream = upstream;
         self
-    }
-
-    pub fn with_resolver(
-        mut self,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    ) -> Self {
-        self.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Self {
-        self.bind = bind;
-        self
-    }
-
-    async fn dial_direct(&self) -> Result<TcpStream> {
-        let addresses = calibox_transport::net::resolve_host(
-            &self.config.server,
-            self.config.port,
-            self.resolver.as_deref(),
-        )
-        .await
-        .context("resolving upstream proxy")?;
-        calibox_transport::net::connect_addresses_with_bind(&addresses, false, None, &self.bind)
-            .await
-            .context("connecting to upstream proxy")
     }
 }
 
@@ -278,10 +248,9 @@ impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         ensure!(flow.target.port != 0, "invalid destination port");
         timeout(HANDSHAKE, async {
-            let socket: Stream = match &self.dialer {
-                Some(dialer) => dialer.tcp(&self.config.server, self.config.port).await?,
-                None => Box::new(self.dial_direct().await?),
-            };
+            let (server, port) = (&self.config.server, self.config.port);
+            let options = ConnectOptions::default();
+            let socket = self.upstream.tcp(server, port, &options).await?;
             let auth = self.config.auth.as_ref();
             match self.config.protocol {
                 Protocol::Socks5 => socks::connect(socket, auth, flow).await,

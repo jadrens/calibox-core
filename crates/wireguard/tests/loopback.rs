@@ -388,9 +388,13 @@ async fn supports_encrypted_dns_and_server_names() {
         ("http://10.7.0.1:8053/dns-query", 8053),
     ] {
         setup.internet.flows.lock().unwrap().clear();
-        let outbound = setup
-            .outbound(json!({ "dns": [server] }))
-            .with_resolver(Some(resolver.clone()));
+        let outbound =
+            setup
+                .outbound(json!({ "dns": [server] }))
+                .with_upstream(calibox_transport::Upstream {
+                    resolver: Some(resolver.clone()),
+                    ..Default::default()
+                });
         echo(
             outbound.connect(flow("example.test", 80)).await.unwrap(),
             1000,

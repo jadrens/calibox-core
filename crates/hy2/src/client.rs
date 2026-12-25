@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream, Upstream};
 use http::HeaderValue;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Runtime};
 use tokio::{
@@ -54,10 +54,10 @@ struct SlotState {
     slot: SessionSlot,
 }
 
+const UDP_BUFFER: usize = 7 * 1024 * 1024;
+
 struct DialConfig {
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    dialer: Option<calibox_transport::Dialer>,
-    bind: calibox_transport::net::BindOptions,
+    upstream: Upstream,
     server: String,
     port: u16,
     sni: String,
@@ -239,9 +239,7 @@ impl Outbound {
                 chrome,
                 obfs,
                 hop,
-                dialer: None,
-                resolver: None,
-                bind: calibox_transport::net::BindOptions::default(),
+                upstream: Upstream::default(),
             }),
             slot: Arc::new(std::sync::Mutex::new(SlotState {
                 next_id: 0,
@@ -250,31 +248,14 @@ impl Outbound {
         })
     }
 
-    pub fn with_resolver(
-        mut self,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    ) -> Self {
-        Arc::get_mut(&mut self.config)
-            .expect("HY2 outbound config exclusively owned")
-            .resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Self {
-        Arc::get_mut(&mut self.config)
-            .expect("HY2 outbound config exclusively owned")
-            .bind = bind;
-        self
-    }
-
-    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Result<Self> {
+    pub fn with_upstream(mut self, upstream: Upstream) -> Result<Self> {
         ensure!(
-            dialer.is_none() || self.config.hop.is_none(),
+            upstream.dialer.is_none() || self.config.hop.is_none(),
             "HY2 port hopping needs a direct UDP socket"
         );
         Arc::get_mut(&mut self.config)
             .expect("HY2 outbound config exclusively owned")
-            .dialer = dialer;
+            .upstream = upstream;
         Ok(self)
     }
 
@@ -392,7 +373,7 @@ impl DialConfig {
     async fn dial(&self) -> Result<(Connection, Option<quinn::ZeroRttAccepted>)> {
         // The abstract socket uses a stable peer label. The dialer receives the
         // original domain, so it can resolve it on the far side of the tunnel.
-        let peers = if let Some(dialer) = &self.dialer {
+        let peers = if let Some(dialer) = &self.upstream.dialer {
             let ip = self
                 .server
                 .parse()
@@ -404,17 +385,8 @@ impl DialConfig {
                 Some(crate::tunnel::Tunnel::new(remote, association)),
             )]
         } else {
-            let addresses = calibox_transport::net::resolve_host(
-                &self.server,
-                self.port,
-                self.resolver.as_deref(),
-            )
-            .await?;
-            self.bind
-                .filter_addresses(&addresses)?
-                .into_iter()
-                .map(|remote| (remote, None))
-                .collect()
+            let addresses = self.upstream.addresses(&self.server, self.port).await?;
+            addresses.into_iter().map(|remote| (remote, None)).collect()
         };
         let mut attempts = JoinSet::new();
         for (i, (remote, tunnel)) in peers.into_iter().enumerate() {
@@ -424,7 +396,7 @@ impl DialConfig {
             let sni = self.sni.clone();
             let obfs = self.obfs.clone();
             let hop = self.hop.clone();
-            let bind_opts = self.bind.clone();
+            let upstream = self.upstream.clone();
             attempts.spawn(async move {
                 if i > 0 {
                     sleep(Duration::from_millis(250 * i as u64)).await;
@@ -433,21 +405,14 @@ impl DialConfig {
                 let runtime = Arc::new(quinn::TokioRuntime);
                 let mut socket: Arc<dyn AsyncUdpSocket> = match tunnel {
                     Some(tunnel) => Arc::new(tunnel),
-                    None => {
-                        let raw = calibox_transport::net::udp_socket_with_bind(is_v4, &bind_opts)?;
-                        calibox_transport::net::tune_udp_socket(&raw, 7 * 1024 * 1024);
-                        runtime.wrap_udp_socket(raw)?
-                    }
+                    None => runtime.wrap_udp_socket(upstream.open_udp(is_v4, UDP_BUFFER)?)?,
                 };
                 if let Some((ports, interval)) = hop {
                     let factory_runtime = runtime.clone();
-                    let hop_bind = bind_opts.clone();
                     let make_socket =
                         Arc::new(move || -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
-                            let raw =
-                                calibox_transport::net::udp_socket_with_bind(is_v4, &hop_bind)?;
-                            calibox_transport::net::tune_udp_socket(&raw, 7 * 1024 * 1024);
-                            factory_runtime.wrap_udp_socket(raw)
+                            let socket = upstream.open_udp(is_v4, UDP_BUFFER)?;
+                            factory_runtime.wrap_udp_socket(socket)
                         });
                     socket = Arc::new(hop::Client::new(
                         socket,

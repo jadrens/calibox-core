@@ -35,7 +35,7 @@ use crate::{Endpoint, SETUP_TIMEOUT, from_address, inbound_flow};
 
 const MAX_SESSIONS: usize = 512;
 const QUEUE_DEPTH: usize = 256;
-const UDP_BUF_SIZE: usize = 2 * 1024 * 1024;
+pub(super) const UDP_BUF_SIZE: usize = 2 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 const MAX_WIRE: usize = 65507;
 
@@ -542,18 +542,10 @@ async fn open_client_socket(endpoint: &Endpoint) -> Result<Association> {
     }
     let addr = endpoint.config.addr();
     let host = addr.host();
-    match &endpoint.dialer {
-        Some(dialer) => dialer.udp(&host, addr.port()).await,
-        None => {
-            direct_socket(
-                &host,
-                addr.port(),
-                endpoint.resolver.as_deref(),
-                &endpoint.bind,
-            )
-            .await
-        }
-    }
+    endpoint
+        .upstream
+        .udp(&host, addr.port(), &endpoint.options)
+        .await
 }
 
 fn is_transient_udp_io_error(err: &std::io::Error) -> bool {
@@ -670,37 +662,6 @@ impl Drop for ClientAssoc {
             peers.remove(&self.key, self.id);
         }
     }
-}
-
-async fn direct_socket(
-    host: &str,
-    port: u16,
-    resolver: Option<&calibox_transport::net::HostResolver>,
-    bind: &calibox_transport::net::BindOptions,
-) -> Result<Association> {
-    let resolved = calibox_transport::net::resolve_host(host, port, resolver).await?;
-    let peers = bind.filter_addresses(&resolved)?;
-    let mut last_error = None;
-    for peer in peers {
-        let socket = match calibox_transport::net::udp_socket_with_bind(peer.is_ipv4(), bind) {
-            Ok(socket) => socket,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        tune_udp_buffers(&socket);
-
-        let socket = UdpSocket::from_std(socket)?;
-        if let Err(error) = socket.connect(peer).await {
-            last_error = Some(error);
-            continue;
-        }
-        return Ok(Box::new(calibox_transport::udp::Connected(socket)));
-    }
-    Err(last_error
-        .map(Into::into)
-        .unwrap_or_else(|| anyhow!("no Shadowsocks UDP server address")))
 }
 
 #[async_trait]
@@ -1235,16 +1196,11 @@ mod tests {
             true,
         )
         .unwrap();
-        let endpoint = Endpoint::new(
+        let endpoint = Arc::new(Endpoint::new(
             shadowsocks::config::ServerType::Local,
             cfg,
             custom_cipher,
-            false,
-            crate::plugin::ClientPlugin::None,
-            None,
-            None,
-            None,
-        );
+        ));
         let pool = Arc::new(Pool::default());
         let src_a =
             calibox_transport::Origin::new("socks", SocketAddr::from(([127, 0, 0, 1], 40001)))
@@ -1351,16 +1307,11 @@ mod tests {
             true,
         )
         .unwrap();
-        let endpoint = Endpoint::new(
+        let endpoint = Arc::new(Endpoint::new(
             shadowsocks::config::ServerType::Local,
             cfg,
             custom_cipher,
-            false,
-            crate::plugin::ClientPlugin::None,
-            None,
-            None,
-            None,
-        );
+        ));
         let pool = Arc::new(Pool::default());
         let src_a =
             calibox_transport::Origin::new("socks", SocketAddr::from(([127, 0, 0, 1], 40001)))
@@ -1435,16 +1386,11 @@ mod tests {
             true,
         )
         .unwrap();
-        let endpoint = Endpoint::new(
+        let endpoint = Arc::new(Endpoint::new(
             shadowsocks::config::ServerType::Local,
             cfg,
             custom_cipher,
-            false,
-            crate::plugin::ClientPlugin::None,
-            None,
-            None,
-            None,
-        );
+        ));
 
         let client_session_id = 0x1234_5678_9abc_def0u64;
         let target_addr = SocketAddr::from(([1, 1, 1, 1], 53));

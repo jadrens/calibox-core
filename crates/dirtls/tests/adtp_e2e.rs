@@ -199,7 +199,10 @@ async fn vless_over_adtp_resolves_hostname_server() -> Result<()> {
         })
     });
     let outbound = Outbound::new_with_perf(proxy, Some(calibox_adtp::AdtpPerf::default()))?
-        .with_resolver(Some(resolver));
+        .with_upstream(calibox_transport::Upstream {
+            resolver: Some(resolver),
+            ..Default::default()
+        })?;
 
     let mut stream = timeout(
         Duration::from_secs(5),

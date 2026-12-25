@@ -13,7 +13,6 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 calibox-transport = { path = "../core" }
 async-trait = "0.1"
-rand = "0.8"
 calibox-dns = { path = "../dns" }
 calibox-config = { path = "../config" }
 calibox-direct-lab = { path = "../direct-lab" }

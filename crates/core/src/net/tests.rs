@@ -361,7 +361,7 @@ async fn tcp_congestion_falls_back_and_stays_socket_local() {
                 warm_start: true,
                 prefer,
             };
-            let got = apply_tcp_congestion(&client, &bbr, 7);
+            let got = tcp_cc::apply_tcp_congestion(&client, &bbr, 7);
             let expect = match prefer {
                 CcImpl::Ebpf if has(ebpf_name) => Some(ebpf_name),
                 _ if has("bbr") => Some("bbr"),
@@ -383,7 +383,7 @@ async fn tcp_congestion_falls_back_and_stays_socket_local() {
             cwnd_gain: 20,
             prefer,
         };
-        let got = apply_tcp_congestion(&client, &brutal, 7);
+        let got = tcp_cc::apply_tcp_congestion(&client, &brutal, 7);
         let ebpf = (has("cb_brutal") && hook).then_some("cb_brutal");
         let kernel = has("brutal").then_some("brutal");
         let expect = match prefer {

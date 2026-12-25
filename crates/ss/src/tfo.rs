@@ -1,18 +1,6 @@
 use std::{io, net::SocketAddr};
 
-use tokio::net::{TcpListener, TcpStream};
-
-/// Connect to a TCP address, optionally enabling TCP Fast Open (`TCP_FASTOPEN_CONNECT` on Linux/Android).
-pub(crate) async fn connect(
-    host: &str,
-    port: u16,
-    tfo: bool,
-    resolver: Option<&calibox_transport::net::HostResolver>,
-    bind: &calibox_transport::net::BindOptions,
-) -> io::Result<TcpStream> {
-    let addresses = calibox_transport::net::resolve_host(host, port, resolver).await?;
-    calibox_transport::net::connect_addresses_with_bind(&addresses, tfo, None, bind).await
-}
+use tokio::net::TcpListener;
 
 fn is_tfo_unsupported(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::Unsupported {

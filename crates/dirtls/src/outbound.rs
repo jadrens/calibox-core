@@ -25,7 +25,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use calibox_reality::{RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint};
-use calibox_transport::{Flow, Handler, Stream, Target};
+use calibox_transport::{ConnectOptions, Flow, Handler, Stream, Target, Upstream};
 use std::{
     net::SocketAddr,
     sync::{
@@ -47,14 +47,12 @@ const ADTP_DNS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Outbound {
-    pub(crate) resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    pub(crate) dialer: Option<calibox_transport::Dialer>,
-    pub(crate) bind: calibox_transport::net::BindOptions,
+    pub(crate) upstream: Upstream,
     pub(crate) server: String,
     pub(crate) port: u16,
     pub(crate) id: Id,
     pub(crate) udp: bool,
-    pub(crate) tfo: bool,
+    pub(crate) options: ConnectOptions,
     pub(crate) udp443: bool,
     pub(crate) encryption: Option<Arc<encryption::ClientInstance>>,
     pub(crate) tunnels: Arc<xudp::Pool>,
@@ -70,8 +68,6 @@ pub(crate) enum OutboundMode {
 
 #[derive(Clone)]
 pub(crate) struct RealityOutbound {
-    pub(crate) tcp_cc: Option<calibox_transport::net::TcpCongestion>,
-    pub(crate) cc_scope: u64,
     pub(crate) public: PublicKey,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) reality: RealityClientConfig,
@@ -165,35 +161,14 @@ pub(crate) struct StandardOutbound {
 
 /// Raw connection opener for XHTTP; `download-settings` may name another server.
 struct XhttpDial {
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    dialer: Option<calibox_transport::Dialer>,
-    bind: calibox_transport::net::BindOptions,
-    tfo: bool,
+    upstream: Upstream,
+    options: ConnectOptions,
 }
 
 impl xhttp::Dial for XhttpDial {
     fn dial(&self, server: String, port: u16) -> xhttp::BoxFuture<Result<Stream>> {
-        let (resolver, dialer, bind, tfo) = (
-            self.resolver.clone(),
-            self.dialer.clone(),
-            self.bind.clone(),
-            self.tfo,
-        );
-        Box::pin(async move {
-            if let Some(dialer) = dialer {
-                return dialer.tcp(&server, port).await;
-            }
-            let addresses =
-                calibox_transport::net::resolve_host(&server, port, resolver.as_deref()).await?;
-            let socket = calibox_transport::net::connect_addresses_with_bind(
-                addresses.as_slice(),
-                tfo,
-                None,
-                &bind,
-            )
-            .await?;
-            Ok(Box::new(socket) as Stream)
-        })
+        let (upstream, options) = (self.upstream.clone(), self.options.clone());
+        Box::pin(async move { upstream.tcp(&server, port, &options).await })
     }
 }
 
@@ -342,29 +317,17 @@ impl Outbound {
         Ok(())
     }
 
-    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Self {
-        self.dialer = dialer;
-        self
-    }
-
-    pub fn with_resolver(
-        mut self,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    ) -> Self {
-        self.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Result<Self> {
+    pub fn with_upstream(mut self, upstream: Upstream) -> Result<Self> {
+        let bind = &upstream.bind;
+        let changed = !bind.is_empty() || !self.upstream.bind.is_empty();
         if let OutboundMode::Standard(std) = &mut self.mode
             && let Some(adtp) = &mut std.adtp
         {
             match adtp {
                 VlessAdtpOutbound::Static { pool, cfg } => {
-                    if !bind.is_empty() || !self.bind.is_empty() {
+                    if changed {
                         let target = cfg.server_addr;
-                        let prepared =
-                            prepare_vless_adtp_client_config(cfg.clone(), target, &bind)?;
+                        let prepared = prepare_vless_adtp_client_config(cfg.clone(), target, bind)?;
                         *pool = Arc::new(calibox_adtp::ClientPool::new(prepared.clone())?);
                         *cfg = prepared;
                     } else {
@@ -379,13 +342,13 @@ impl Outbound {
                         );
                     }
                     base_cfg.bind = bind.clone();
-                    if !bind.is_empty() || !self.bind.is_empty() {
+                    if changed {
                         *cached = Arc::new(tokio::sync::Mutex::new(None));
                     }
                 }
             }
         }
-        self.bind = bind;
+        self.upstream = upstream;
         Ok(self)
     }
 
@@ -403,15 +366,8 @@ impl Outbound {
                 return Ok(entry.pool.clone());
             }
         }
-        let addresses =
-            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
-                .await?;
-        let filtered = if self.bind.is_empty() {
-            addresses
-        } else {
-            self.bind.filter_addresses(&addresses)?
-        };
-        let target = *filtered.first().ok_or_else(|| {
+        let addresses = self.upstream.addresses(&self.server, self.port).await?;
+        let target = *addresses.first().ok_or_else(|| {
             anyhow::anyhow!(
                 "failed to resolve VLESS ADTP host {}:{}",
                 self.server,
@@ -425,7 +381,7 @@ impl Outbound {
             entry.resolved_at = Instant::now();
             return Ok(entry.pool.clone());
         }
-        let pool = build_vless_adtp_pool_for_addr(base_cfg.clone(), target, &self.bind)?;
+        let pool = build_vless_adtp_pool_for_addr(base_cfg.clone(), target, &self.upstream.bind)?;
         *guard = Some(CachedVlessAdtpPool {
             addr: target,
             resolved_at: Instant::now(),
@@ -487,22 +443,8 @@ impl Outbound {
     }
 
     pub(crate) async fn dial_tcp(&self) -> Result<TcpStream> {
-        let addresses =
-            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
-                .await?;
-        let socket = calibox_transport::net::connect_addresses_with_bind(
-            addresses.as_slice(),
-            self.tfo,
-            None,
-            &self.bind,
-        )
-        .await?;
-        if let OutboundMode::Reality(r) = &self.mode
-            && let Some(cc) = &r.tcp_cc
-        {
-            calibox_transport::net::apply_tcp_congestion(&socket, cc, r.cc_scope);
-        }
-        Ok(socket)
+        let (host, port) = (&self.server, self.port);
+        Ok(self.upstream.connect_tcp(host, port, &self.options).await?)
     }
 
     /// Two-phase Linux zero-copy relay after a spliced TLS 1.3 ServerHello:
@@ -969,10 +911,8 @@ impl Outbound {
     }
 
     pub(crate) async fn dial(&self) -> Result<Stream> {
-        if let Some(dialer) = &self.dialer {
-            return dialer.tcp(&self.server, self.port).await;
-        }
-        Ok(Box::new(self.dial_tcp().await?))
+        let (host, port) = (&self.server, self.port);
+        self.upstream.tcp(host, port, &self.options).await
     }
 
     async fn open_standard_raw(
@@ -985,15 +925,13 @@ impl Outbound {
         let mut stream: Stream = if let Some(xhttp) = &std.xhttp {
             xhttp
                 .open(Arc::new(XhttpDial {
-                    resolver: self.resolver.clone(),
-                    dialer: self.dialer.clone(),
-                    bind: self.bind.clone(),
-                    tfo: self.tfo,
+                    upstream: self.upstream.clone(),
+                    options: self.options.clone(),
                 }))
                 .await?
         } else if let Some(adtp) = &std.adtp {
             ensure!(
-                self.dialer.is_none(),
+                self.upstream.dialer.is_none(),
                 "ADTP outbound does not support dialer-proxy"
             );
             let stream = self.open_vless_adtp_stream(adtp).await?;
@@ -1413,7 +1351,7 @@ impl Handler for Outbound {
         let OutboundMode::Reality(r) = &self.mode else {
             return Ok(Some(client));
         };
-        if self.dialer.is_some() {
+        if self.upstream.dialer.is_some() {
             return Ok(Some(client));
         }
         calibox_transport::net::apply_tcp_stream_options(&client);

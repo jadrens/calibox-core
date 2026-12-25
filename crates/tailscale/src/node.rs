@@ -596,22 +596,21 @@ impl Driver {
         self.addresses.clear();
         let net = self.shared.net.read().clone();
         // Another outbound cannot receive packets from any address, so there are only relays.
-        if net.dialer.is_none() {
+        if net.upstream.dialer.is_none() {
             let open = |v4: bool| -> io::Result<(Arc<UdpSocket>, Option<SocketAddr>)> {
                 let allowed = if v4 {
-                    net.bind.allows_ipv4()
+                    net.upstream.bind.allows_ipv4()
                 } else {
-                    net.bind.allows_ipv6()
+                    net.upstream.bind.allows_ipv6()
                 };
                 if !allowed {
                     return Err(io::ErrorKind::Unsupported.into());
                 }
-                let socket = calibox_transport::net::udp_socket_with_bind(v4, &net.bind)?;
-                calibox_transport::net::tune_udp_socket(&socket, 4 * 1024 * 1024);
+                let socket = net.upstream.open_udp(v4, 4 * 1024 * 1024)?;
                 let port = socket.local_addr()?.port();
                 // This sends nothing, but tells which address the system would use.
                 let probe = || -> io::Result<IpAddr> {
-                    let probe = calibox_transport::net::udp_socket_with_bind(v4, &net.bind)?;
+                    let probe = net.upstream.open_udp(v4, 0)?;
                     probe.connect(if v4 {
                         "8.8.8.8:53"
                     } else {

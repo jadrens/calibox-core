@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityClientConfig, fingerprint::Fingerprint};
+use calibox_transport::ConnectOptions;
 use calibox_transport::net::{TcpCongestionConfig, WithTfo};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -199,9 +200,8 @@ impl Outbound {
 
     /// Keeps the path history of the node `name` across reloads and restarts.
     pub fn with_name(mut self, name: &str) -> Self {
-        if let OutboundMode::Reality(r) = &mut self.mode {
-            r.cc_scope = calibox_transport::net::congestion_scope("outbound", name);
-        }
+        let congestion = self.options.congestion.take();
+        self.options.congestion = congestion.map(|c| c.with_name("outbound", name));
         self
     }
 
@@ -210,6 +210,10 @@ impl Outbound {
             !c.transport.tfo || cfg!(any(target_os = "linux", target_os = "android")),
             "transport.config.enable-tfo requires Linux or Android"
         );
+        let mut options = ConnectOptions {
+            tfo: c.transport.tfo,
+            ..Default::default()
+        };
         ensure!(
             !c.server.is_empty() && c.port > 0,
             "invalid dirtls endpoint"
@@ -295,9 +299,8 @@ impl Outbound {
                     mldsa65_verify,
                     client_version,
                 };
+                options.congestion = tcp_congestion(sec.tcp_congestion, with_splice)?;
                 let mode = OutboundMode::Reality(Box::new(RealityOutbound {
-                    tcp_cc: tcp_congestion(sec.tcp_congestion, with_splice)?,
-                    cc_scope: rand::random(),
                     public,
                     identity,
                     reality,
@@ -442,13 +445,11 @@ impl Outbound {
 
         Ok(Self {
             server: c.server,
-            resolver: None,
-            dialer: None,
-            bind: calibox_transport::net::BindOptions::default(),
+            upstream: Default::default(),
             port: c.port,
             id,
             udp: c.udp,
-            tfo: c.transport.tfo,
+            options,
             udp443,
             encryption,
             tunnels: Arc::new(XudpPool::new(c.xudp_reuse_mode, max_sessions)),

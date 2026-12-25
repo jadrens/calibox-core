@@ -16,7 +16,9 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use calibox_transport::net::WithTfo;
-use calibox_transport::{Flow, Handler, Host, Origin, Stream, Target, udp::Association};
+use calibox_transport::{
+    ConnectOptions, Flow, Handler, Host, Origin, Stream, Target, Upstream, udp::Association,
+};
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -431,64 +433,29 @@ struct Endpoint {
     context: SharedContext,
     config: ServerConfig,
     custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
-    tfo: bool,
+    options: ConnectOptions,
     client_plugin: plugin::ClientPlugin,
     adtp: Option<AdtpOutbound>,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    bind: calibox_transport::net::BindOptions,
+    upstream: Upstream,
 }
 
 impl Endpoint {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         role: ServerType,
         config: ServerConfig,
         custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
-        tfo: bool,
-        client_plugin: plugin::ClientPlugin,
-        adtp: Option<AdtpOutbound>,
-        dialer: Option<calibox_transport::Dialer>,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    ) -> Arc<Self> {
-        Self::new_with_bind(
-            role,
-            config,
-            custom_cipher,
-            tfo,
-            client_plugin,
-            adtp,
-            dialer,
-            resolver,
-            calibox_transport::net::BindOptions::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_with_bind(
-        role: ServerType,
-        config: ServerConfig,
-        custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
-        tfo: bool,
-        client_plugin: plugin::ClientPlugin,
-        adtp: Option<AdtpOutbound>,
-        dialer: Option<calibox_transport::Dialer>,
-        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-        bind: calibox_transport::net::BindOptions,
-    ) -> Arc<Self> {
+    ) -> Self {
         let mut context = Context::new(role);
         context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
-        Arc::new(Self {
+        Self {
             context: Arc::new(context),
             config,
             custom_cipher,
-            tfo,
-            client_plugin,
-            adtp,
-            dialer,
-            resolver,
-            bind,
-        })
+            options: ConnectOptions::default(),
+            client_plugin: plugin::ClientPlugin::None,
+            adtp: None,
+            upstream: Upstream::default(),
+        }
     }
 
     async fn resolve_adtp_pool(
@@ -507,14 +474,8 @@ impl Endpoint {
                 return Ok(entry.pool.clone());
             }
         }
-        let addresses =
-            calibox_transport::net::resolve_host(host, port, self.resolver.as_deref()).await?;
-        let filtered = if self.bind.is_empty() {
-            addresses
-        } else {
-            self.bind.filter_addresses(&addresses)?
-        };
-        let target = *filtered
+        let addresses = self.upstream.addresses(host, port).await?;
+        let target = *addresses
             .first()
             .ok_or_else(|| anyhow!("failed to resolve ADTP host {host}:{port}"))?;
 
@@ -525,7 +486,7 @@ impl Endpoint {
             entry.resolved_at = std::time::Instant::now();
             return Ok(entry.pool.clone());
         }
-        let pool = build_adtp_pool_for_addr(base_cfg.clone(), target, &self.bind)?;
+        let pool = build_adtp_pool_for_addr(base_cfg.clone(), target, &self.upstream.bind)?;
         *guard = Some(CachedAdtpPool {
             addr: target,
             resolved_at: std::time::Instant::now(),
@@ -684,16 +645,7 @@ pub async fn prepare_with_options(
         !server_plugin.is_external() || interface.is_none(),
         "external SIP003 plugin does not support interface-name"
     );
-    let endpoint = Endpoint::new(
-        ServerType::Server,
-        server,
-        custom_cipher,
-        config.transport.tfo,
-        plugin::ClientPlugin::None,
-        None,
-        None,
-        None,
-    );
+    let endpoint = Arc::new(Endpoint::new(ServerType::Server, server, custom_cipher));
 
     let (listener, udp, external_guard) = match adtp_inbound_cfg {
         Some(adtp_cfg) => {
@@ -753,69 +705,30 @@ struct Client {
 }
 
 pub fn outbound(kind: &str, config: Proxy) -> Result<Arc<dyn Handler>> {
-    outbound_with_dialer(kind, config, None)
+    outbound_with(kind, config, Upstream::default(), None)
 }
 
-pub fn outbound_with_dialer(
+pub fn outbound_with(
     kind: &str,
     config: Proxy,
-    dialer: Option<calibox_transport::Dialer>,
-) -> Result<Arc<dyn Handler>> {
-    outbound_with_resolver(kind, config, dialer, None)
-}
-
-pub fn outbound_with_resolver(
-    kind: &str,
-    config: Proxy,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-) -> Result<Arc<dyn Handler>> {
-    outbound_with_perf(kind, config, dialer, resolver, None)
-}
-
-pub fn outbound_with_perf(
-    kind: &str,
-    config: Proxy,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    upstream: Upstream,
     adtp_perf: Option<calibox_adtp::AdtpPerf>,
 ) -> Result<Arc<dyn Handler>> {
-    outbound_with_options(
-        kind,
-        config,
-        dialer,
-        resolver,
-        adtp_perf,
-        calibox_transport::net::BindOptions::default(),
-    )
-}
-
-pub fn outbound_with_options(
-    kind: &str,
-    config: Proxy,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
-    adtp_perf: Option<calibox_adtp::AdtpPerf>,
-    bind: calibox_transport::net::BindOptions,
-) -> Result<Arc<dyn Handler>> {
-    Ok(Arc::new(build_client(
-        kind, config, dialer, resolver, adtp_perf, bind,
-    )?))
+    Ok(Arc::new(build_client(kind, config, upstream, adtp_perf)?))
 }
 
 fn build_client(
     kind: &str,
     config: Proxy,
-    dialer: Option<calibox_transport::Dialer>,
-    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    upstream: Upstream,
     adtp_perf: Option<calibox_adtp::AdtpPerf>,
-    bind: calibox_transport::net::BindOptions,
 ) -> Result<Client> {
+    let bind = &upstream.bind;
     check_target(&config.server, config.port)?;
     let uses_adtp = config.transport.kind.is_adtp();
     if uses_adtp {
         ensure!(
-            dialer.is_none(),
+            upstream.dialer.is_none(),
             "Shadowsocks over ADTP does not support dialer-proxy"
         );
     }
@@ -854,7 +767,7 @@ fn build_client(
                 sip.opts.as_ref(),
                 &config.server,
                 config.port,
-                dialer.is_some(),
+                upstream.dialer.is_some(),
             )?,
             None,
         ),
@@ -900,13 +813,13 @@ fn build_client(
                 Some(AdtpOutbound::Static(build_adtp_pool_for_addr(
                     *adtp_cfg,
                     explicit_addr,
-                    &bind,
+                    bind,
                 )?))
             } else if let Ok(ip) = config.server.parse::<IpAddr>() {
                 Some(AdtpOutbound::Static(build_adtp_pool_for_addr(
                     *adtp_cfg,
                     SocketAddr::new(ip, config.port),
-                    &bind,
+                    bind,
                 )?))
             } else {
                 if bind.interface.is_some() {
@@ -932,17 +845,17 @@ fn build_client(
     let (server, custom_cipher) =
         server_config(kind, addr, &config.cipher, &config.password, true)?;
     Ok(Client {
-        endpoint: Endpoint::new_with_bind(
-            ServerType::Local,
-            server,
-            custom_cipher,
-            config.transport.tfo,
+        endpoint: Arc::new(Endpoint {
+            options: ConnectOptions {
+                tfo: config.transport.tfo,
+                udp_buffer: udp::UDP_BUF_SIZE,
+                ..Default::default()
+            },
             client_plugin,
             adtp,
-            dialer,
-            resolver,
-            bind,
-        ),
+            upstream,
+            ..Endpoint::new(ServerType::Local, server, custom_cipher)
+        }),
         udp: config.udp,
         uot_version,
         udp_pool: Arc::new(udp::Pool::default()),
@@ -1063,7 +976,13 @@ mod tests {
             }))
             .unwrap();
             assert!(
-                outbound_with_perf("ss2022", out_small_conn, None, None, Some(global_max)).is_err(),
+                outbound_with(
+                    "ss2022",
+                    out_small_conn,
+                    Upstream::default(),
+                    Some(global_max)
+                )
+                .is_err(),
                 "SS outbound ({server}) must reject stream_window > conn_window after inherit_defaults_from(max-throughput)"
             );
         }
@@ -1112,8 +1031,13 @@ mod tests {
             }))
             .unwrap();
             assert!(
-                outbound_with_perf("ss2022", out_large_stream, None, None, Some(global_low))
-                    .is_err(),
+                outbound_with(
+                    "ss2022",
+                    out_large_stream,
+                    Upstream::default(),
+                    Some(global_low)
+                )
+                .is_err(),
                 "SS outbound ({server}) must reject stream_window > conn_window after inherit_defaults_from(low-memory)"
             );
         }
@@ -1167,7 +1091,15 @@ mod tests {
             }
         }))?;
         let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
-        let client_udp = build_client("ss2022", static_udp_proxy, None, None, None, mark_only)?;
+        let client_udp = build_client(
+            "ss2022",
+            static_udp_proxy,
+            Upstream {
+                bind: mark_only,
+                ..Default::default()
+            },
+            None,
+        )?;
         assert!(matches!(
             client_udp.endpoint.adtp,
             Some(AdtpOutbound::Static(_))
@@ -1190,16 +1122,17 @@ mod tests {
         let client_static = build_client(
             "ss2022",
             static_mimic_proxy,
+            Upstream {
+                bind: mimic_bind.clone(),
+                ..Default::default()
+            },
             None,
-            None,
-            None,
-            mimic_bind.clone(),
         )?;
         assert!(matches!(
             client_static.endpoint.adtp,
             Some(AdtpOutbound::Static(_))
         ));
-        assert_eq!(client_static.endpoint.bind, mimic_bind);
+        assert_eq!(client_static.endpoint.upstream.bind, mimic_bind);
 
         // 4. Dynamic async outbound (hostname + interface + routing_mark) preserves bind in base_cfg
         let dyn_udp_proxy: Proxy = serde_json::from_value(serde_json::json!({
@@ -1212,7 +1145,15 @@ mod tests {
                 "config": { "psk": psk }
             }
         }))?;
-        let client_dyn = build_client("ss2022", dyn_udp_proxy, None, None, None, udp_bind.clone())?;
+        let client_dyn = build_client(
+            "ss2022",
+            dyn_udp_proxy,
+            Upstream {
+                bind: udp_bind.clone(),
+                ..Default::default()
+            },
+            None,
+        )?;
         let Some(AdtpOutbound::Dynamic { base_cfg, .. }) = &client_dyn.endpoint.adtp else {
             panic!("expected dynamic ADTP outbound");
         };
@@ -1220,7 +1161,7 @@ mod tests {
         let prepared_dyn = prepare_adtp_client_config(
             (**base_cfg).clone(),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
-            &client_dyn.endpoint.bind,
+            &client_dyn.endpoint.upstream.bind,
         )?;
         assert_eq!(prepared_dyn.carrier_options().bind, udp_bind);
 

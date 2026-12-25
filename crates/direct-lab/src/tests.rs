@@ -1838,8 +1838,8 @@ fn syn_bait_netlink_messages_format() {
 
 #[tokio::test]
 async fn syn_bait_fail_open_connects_over_loopback() {
-    use crate::{DirectLabDialer, SynBaitOptions};
-    use calibox_transport::{Flow, Handler, Origin, Target, net::BindOptions};
+    use crate::{DirectLab, SynBaitOptions};
+    use calibox_transport::{Flow, Handler, Origin, Target, Upstream};
     use std::path::PathBuf;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1861,7 +1861,7 @@ async fn syn_bait_fail_open_connects_over_loopback() {
         },
         ..Default::default()
     };
-    let dialer = DirectLabDialer::new(None, fail_open_opts, BindOptions::default());
+    let dialer = DirectLab::new("lab", fail_open_opts, Upstream::default());
     let flow = Flow::new(
         Target::new("127.0.0.1", addr.port()),
         Origin::new("test", "127.0.0.1:0".parse().unwrap()),
@@ -1883,7 +1883,7 @@ async fn syn_bait_fail_open_connects_over_loopback() {
         },
         ..Default::default()
     };
-    let strict_dialer = DirectLabDialer::new(None, strict_opts, BindOptions::default());
+    let strict_dialer = DirectLab::new("lab", strict_opts, Upstream::default());
     assert!(strict_dialer.connect(flow).await.is_err());
 }
 

@@ -4,6 +4,7 @@ use super::{
     quic::QuicSites,
     *,
 };
+use calibox_transport::Upstream;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{
@@ -334,6 +335,22 @@ impl Resolver {
             }
         };
         self.addresses_through(host, port, node.as_ref()).await
+    }
+
+    /// What DIRECT connects with. It refuses fake IPs, which would come back through TUN.
+    pub fn direct_upstream(&self) -> Upstream {
+        let (resolver, pool) = (self.clone(), self.clone());
+        Upstream {
+            resolver: Some(Arc::new(move |host, port| {
+                let resolver = resolver.clone();
+                Box::pin(async move {
+                    let addresses = resolver.direct_addresses(&host, port).await;
+                    addresses.map_err(std::io::Error::other)
+                })
+            })),
+            usable: Some(Arc::new(move |ip| pool.usable(ip))),
+            ..Default::default()
+        }
     }
 
     async fn addresses_through(
@@ -1120,6 +1137,16 @@ mod tests {
             query(&resolver, "notcorp.test", RecordType::A)?,
             ["198.18.0.2"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_refuses_fake_ips() -> Result<()> {
+        let cfg = serde_json::from_value(json!({ "fake-ip": { "mode": "sequential" } }))?;
+        let upstream = Resolver::new(cfg, "")?.direct_upstream();
+        assert!(upstream.addresses("198.18.0.9", 80).await.is_err());
+        assert!(upstream.addresses("::ffff:198.18.0.9", 80).await.is_err());
+        assert_eq!(upstream.addresses("192.0.2.1", 80).await?.len(), 1);
         Ok(())
     }
 

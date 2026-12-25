@@ -6,7 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine as _;
 use calibox_ss::{
-    Inbound, Proxy, outbound_with_perf, prepare_with_options, prepare_with_perf, validate,
+    Inbound, Proxy, outbound_with, prepare_with_options, prepare_with_perf, validate,
 };
 use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,11 +120,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
             }
         }
     }))?;
-    let outbound = outbound_with_perf(
+    let outbound = outbound_with(
         "ss2022",
         proxy,
-        None,
-        None,
+        Default::default(),
         Some(calibox_adtp::AdtpPerf::default()),
     )?;
 
@@ -211,11 +210,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
             }
         }
     }))?;
-    let uot_outbound = outbound_with_perf(
+    let uot_outbound = outbound_with(
         "ss2022",
         uot_proxy,
-        None,
-        None,
+        Default::default(),
         Some(calibox_adtp::AdtpPerf::default()),
     )?;
     let reply = timeout(
@@ -286,7 +284,7 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         }
     }))
     .unwrap();
-    assert!(outbound_with_perf("ss2022", native_dgram_proxy, None, None, None).is_ok());
+    assert!(outbound_with("ss2022", native_dgram_proxy, Default::default(), None).is_ok());
 
     // Outbound: invalid udp-over-tcp-version is still rejected
     let bad_uot_ver: Proxy = serde_json::from_value(serde_json::json!({
@@ -302,7 +300,7 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         }
     }))
     .unwrap();
-    assert!(outbound_with_perf("ss2022", bad_uot_ver, None, None, None).is_err());
+    assert!(outbound_with("ss2022", bad_uot_ver, Default::default(), None).is_err());
 
     // ADTP mode-scoped validation via SS/SS2022 config:
     // 1. dial is FEC-only (rejected in retransmit mode)
@@ -320,7 +318,7 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         }
     }))
     .unwrap();
-    assert!(outbound_with_perf("ss", bad_dial_retx, None, None, None).is_err());
+    assert!(outbound_with("ss", bad_dial_retx, Default::default(), None).is_err());
 
     // 2. congestion is Retransmit-only (rejected in fec mode)
     let bad_cc_fec: Proxy = serde_json::from_value(serde_json::json!({
@@ -337,7 +335,7 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         }
     }))
     .unwrap();
-    assert!(outbound_with_perf("ss2022", bad_cc_fec, None, None, None).is_err());
+    assert!(outbound_with("ss2022", bad_cc_fec, Default::default(), None).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -392,7 +390,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
             "password": password,
             "enable-udp": true
         }))?;
-        let outbound = outbound_with_perf(kind, proxy, None, None, None)?;
+        let outbound = outbound_with(kind, proxy, Default::default(), None)?;
 
         // TCP multi-chunk (> 16 KiB + 64 KiB) + half-close
         let payload = vec![0x5Au8; 72 * 1024];
@@ -487,11 +485,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                 }
             }
         }))?;
-        let outbound = outbound_with_perf(
+        let outbound = outbound_with(
             kind,
             proxy,
-            None,
-            None,
+            Default::default(),
             Some(calibox_adtp::AdtpPerf::default()),
         )?;
         let mut s = timeout(
@@ -590,7 +587,7 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
             }
         }
     }))?;
-    let outbound = outbound_with_perf("ss2022", proxy, None, None, None)?;
+    let outbound = outbound_with("ss2022", proxy, Default::default(), None)?;
 
     let mut s = timeout(
         Duration::from_secs(5),
@@ -703,7 +700,7 @@ async fn ss_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
                 "enable-udp": true,
                 "transport": { "type": "adtp-udp" }
             }))?;
-            Ok(outbound_with_perf(kind, proxy, None, None, None)?)
+            Ok(outbound_with(kind, proxy, Default::default(), None)?)
         })
         .await?;
         serving.abort();
@@ -747,7 +744,7 @@ async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
             "config": { "cipher": "auto", "psk": psk, "sni": "www.example.com" }
         }
     }))?;
-    let outbound = outbound_with_perf("ss2022", proxy, None, None, None)?;
+    let outbound = outbound_with("ss2022", proxy, Default::default(), None)?;
     let connect = outbound.connect(Flow::new(
         Target::new(echo_addr.ip().to_string(), echo_addr.port()),
         Origin::new("test", "127.0.0.1:20000".parse()?).user(0),

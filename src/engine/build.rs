@@ -212,7 +212,11 @@ impl Engine {
             })
         });
         let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
-        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(dns.clone()));
+        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(
+            "DIRECT",
+            calibox_outbound::DirectOptions::default(),
+            dns.direct_upstream(),
+        ));
         let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
         let mut direct_udp_transform_nodes = HashSet::new();
@@ -231,67 +235,29 @@ impl Engine {
         });
         for node in &cfg.outbounds {
             match node.kind.as_str() {
-                "direct" => {
-                    let options: calibox_outbound::DirectOptions = node.decode()?;
-                    options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
+                "direct" | "direct-lab" => {
+                    let upstream = dns.direct_upstream();
+                    let handler = calibox_outbound::build_direct(node, upstream, Some(&dns))?;
+                    nodes.insert(node.name.clone(), handler);
                     direct_nodes.insert(node.name.clone());
+                    reject_nodes.remove(&node.name);
+                    direct_binds
+                        .insert(node.name.clone(), calibox_outbound::node_bind_options(node));
                     direct_udp_transform_nodes.remove(&node.name);
-                    direct_binds.insert(node.name.clone(), bind.clone());
-                    reject_nodes.remove(&node.name);
-                    nodes.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            calibox_outbound::Direct::with_options_and_bind(
-                                dns.clone(),
-                                options,
-                                bind,
-                            )
-                            .with_name(&node.name),
-                        ),
-                    );
+                    let mut kind = "Direct";
+                    if node.kind == "direct-lab" {
+                        kind = "DirectLab";
+                        let options: calibox_outbound::DirectLabOptions = node.decode()?;
+                        if options.prefer_quic.enable {
+                            quic_nodes.insert(node.name.clone());
+                        }
+                        if options.has_udp_transforms() {
+                            direct_udp_transform_nodes.insert(node.name.clone());
+                        }
+                    }
                     public_nodes[&node.name] = json!({
                         "name": node.name,
-                        "type": "Direct",
-                        "udp": true,
-                        "history": []
-                    });
-                }
-                "direct-lab" => {
-                    let options: calibox_outbound::DirectLabOptions = node.decode()?;
-                    options.validate()?;
-                    let bind = calibox_outbound::node_bind_options(node);
-                    if let Some(iface) = bind.interface.as_deref() {
-                        calibox_transport::net::validate_interface_name(iface)?;
-                    }
-                    direct_nodes.insert(node.name.clone());
-                    if options.prefer_quic.enable {
-                        quic_nodes.insert(node.name.clone());
-                    }
-                    if options.has_udp_transforms() {
-                        direct_udp_transform_nodes.insert(node.name.clone());
-                    } else {
-                        direct_udp_transform_nodes.remove(&node.name);
-                    }
-                    direct_binds.insert(node.name.clone(), bind.clone());
-                    reject_nodes.remove(&node.name);
-                    nodes.insert(
-                        node.name.clone(),
-                        Arc::new(
-                            calibox_outbound::DirectLab::with_options_and_bind(
-                                dns.clone(),
-                                options,
-                                bind,
-                            )
-                            .with_name(&node.name),
-                        ),
-                    );
-                    public_nodes[&node.name] = json!({
-                        "name": node.name,
-                        "type": "DirectLab",
+                        "type": kind,
                         "udp": true,
                         "history": []
                     });

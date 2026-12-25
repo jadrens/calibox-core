@@ -7,8 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use calibox_dns::QueryNode;
 use calibox_transport::{
-    Dialer, Flow, Handler, Stream,
-    net::{BindOptions, HostResolver},
+    Flow, Handler, Stream, Upstream,
     udp::{Association, Connected},
 };
 use calibox_wireguard::{Names, Target};
@@ -51,18 +50,8 @@ impl Outbound {
         })
     }
 
-    pub fn with_resolver(mut self, resolver: Option<Arc<HostResolver>>) -> Self {
-        self.net.resolver = resolver;
-        self
-    }
-
-    pub fn with_bind(mut self, bind: BindOptions) -> Self {
-        self.net.bind = bind;
-        self
-    }
-
-    pub fn with_dialer(mut self, dialer: Option<Dialer>) -> Self {
-        self.net.dialer = dialer;
+    pub fn with_upstream(mut self, upstream: Upstream) -> Self {
+        self.net.upstream = upstream;
         self
     }
 
@@ -272,16 +261,15 @@ impl Handler for Link {
             let socket = self.view.stack.bind_udp(*source, *target)?;
             return Ok(Some(Box::new(socket)));
         }
-        if let Some(dialer) = &self.net.dialer {
+        if let Some(dialer) = &self.net.upstream.dialer {
             return dialer
                 .udp(&flow.target.host.text(), flow.target.port)
                 .await
                 .map(Some);
         }
         let ip = *ips.first().context("the DNS server has no address")?;
-        let socket = calibox_transport::net::udp_socket_with_bind(ip.is_ipv4(), &self.net.bind)?;
-        let socket = tokio::net::UdpSocket::from_std(socket)?;
-        socket.connect((ip, flow.target.port)).await?;
+        let peer = (ip, flow.target.port).into();
+        let socket = self.net.upstream.connect_udp_to(peer, 0).await?;
         Ok(Some(Box::new(Connected(socket))))
     }
 }

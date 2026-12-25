@@ -20,7 +20,7 @@ use calibox_dirtls::{
     Inbound as VlessInbound, Outbound as VlessOutbound, Proxy as VlessProxy, Server as VlessServer,
 };
 use calibox_ss::{
-    Inbound as SsInbound, Proxy as SsProxy, outbound_with_perf as ss_outbound_with_perf,
+    Inbound as SsInbound, Proxy as SsProxy, outbound_with as ss_outbound_with,
     prepare_with_perf as ss_prepare_with_perf,
 };
 use calibox_transport::{Flow, Handler, Origin, Stream, Target};
@@ -800,7 +800,12 @@ async fn bench_ss2022_over_adtp(
             }
         }
     }))?;
-    let outbound = ss_outbound_with_perf("ss2022", proxy, None, None, Some(AdtpPerf::default()))?;
+    let outbound = ss_outbound_with(
+        "ss2022",
+        proxy,
+        Default::default(),
+        Some(AdtpPerf::default()),
+    )?;
 
     let mut stream = outbound
         .connect(Flow::new(
