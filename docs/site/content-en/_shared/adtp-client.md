@@ -20,11 +20,11 @@ The number of underlying ADTP connections in the pool. Default value is `1`.
 
 **`sockets`**: `integer`
 
-Concurrent local carrier sockets per ADTP connection (`1–8`, default `1`). Works with both `adtp-udp` and `adtp-ftcp-*` (`mimic`, `tun`, `raw`). Values above `1` require an ephemeral `bind-addr` port (`0` or omitted), and automatic `tun-name`/`tun-ip` on `adtp-ftcp-tun`.
+Concurrent local carrier sockets per ADTP connection (`1–8`, default `1`). Works with `adtp-udp`, `adtp-udp-obfs` and `adtp-ftcp-*` (`mimic`, `tun`, `raw`). Values above `1` require an ephemeral `bind-addr` port (`0` or omitted), and automatic `tun-name`/`tun-ip` on `adtp-ftcp-tun`.
 
 **`hop-interval-sec`**: `integer`
 
-Optional port-hopping rotation interval in seconds (`0` disables, or `5–3600`). Default value is `0`. Works with both `adtp-udp` and `adtp-ftcp-*`. Each hop binds and pre-validates a fresh path in the background (completing Fake-TCP 3-way handshake and `PathChallenge`/`PathResponse`) before emitting `PathAbandon` and draining the old path for zero-loss cutover.
+Optional port-hopping rotation interval in seconds (`0` disables, or `5–3600`). Default value is `0`. Works with `adtp-udp`, `adtp-udp-obfs` and `adtp-ftcp-*`. Each hop binds and pre-validates a fresh path in the background (completing Fake-TCP 3-way handshake and `PathChallenge`/`PathResponse`) before emitting `PathAbandon` and draining the old path for zero-loss cutover.
 
 **`hop-ports`**: `string`
 

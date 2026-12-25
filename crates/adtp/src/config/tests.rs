@@ -255,6 +255,34 @@ fn perf_profiles_match_spec() {
 }
 
 #[test]
+fn obfs_password_belongs_to_adtp_udp_obfs() {
+    for (carrier, password, ok) in [
+        (CarrierKind::UdpObfs, None, false),
+        (CarrierKind::UdpObfs, Some(3), false),
+        (CarrierKind::UdpObfs, Some(4), true),
+        (CarrierKind::UdpObfs, Some(4096), true),
+        (CarrierKind::UdpObfs, Some(4097), false),
+        (CarrierKind::Udp, Some(16), false),
+        (CarrierKind::FtcpRaw, Some(16), false),
+    ] {
+        let obfs_password = password.map(|len| "x".repeat(len));
+        let client = ClientConfig {
+            carrier,
+            obfs_password: obfs_password.clone(),
+            ..Default::default()
+        };
+        let server = ServerConfig {
+            carrier,
+            obfs_password,
+            ..Default::default()
+        };
+        assert_eq!(client.validate().is_ok(), ok, "{carrier:?} {password:?}");
+        assert_eq!(server.validate().is_ok(), ok, "{carrier:?} {password:?}");
+    }
+    assert!(CarrierKind::UdpObfs.supports_interface_name());
+}
+
+#[test]
 fn perf_rejects_zero_slab_pool_bytes() {
     let mut perf = AdtpPerf::default();
     perf.slab_pool_bytes = 0;
@@ -450,12 +478,14 @@ fn multi_socket_and_hop_ports_validation() {
     // Valid for both UDP and Fake-TCP carriers.
     for carrier in [
         CarrierKind::Udp,
+        CarrierKind::UdpObfs,
         CarrierKind::FtcpRaw,
         CarrierKind::FtcpMimic,
         CarrierKind::FtcpTun,
     ] {
         let cfg = ClientConfig {
             carrier,
+            obfs_password: (carrier == CarrierKind::UdpObfs).then(|| "test password".into()),
             sockets: 4,
             hop_interval_sec: 15,
             hop_ports: Some("8443,20000-20010".into()),

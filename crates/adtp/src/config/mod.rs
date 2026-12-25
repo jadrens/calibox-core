@@ -35,6 +35,8 @@ pub struct ClientConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
     pub ebpf_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
@@ -93,6 +95,7 @@ impl Default for ClientConfig {
             psk: None,
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
+            obfs_password: None,
             ebpf_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
@@ -129,6 +132,7 @@ impl Default for ClientConfig {
 impl ClientConfig {
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
+            obfs_password: self.obfs_password.clone(),
             ebpf_iface: self.ebpf_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
@@ -271,6 +275,8 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
     pub ebpf_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
@@ -316,6 +322,7 @@ impl Default for ServerConfig {
             psks: Vec::new(),
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
+            obfs_password: None,
             ebpf_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
@@ -350,6 +357,7 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
+            obfs_password: self.obfs_password.clone(),
             ebpf_iface: self.ebpf_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
