@@ -652,6 +652,17 @@ impl TunNftGuard {
     }
 
     pub fn install(table_name: &str, tun_ifname: &str, mode: TunNatMode) -> io::Result<Self> {
+        let fd = Self::open_socket()?;
+        // The first packet waits for these rules. The kernel loads its modules on its own
+        // and removes the table with its owner, so usually this is all it takes.
+        let batch = build_tun_nat_batch(table_name, tun_ifname, &mode, true, true);
+        if Self::send_batch(&fd, &batch).is_ok() {
+            return Ok(Self {
+                fd,
+                table_name: table_name.to_owned(),
+            });
+        }
+
         // Best-effort load kernel nftables NAT expression modules on modular kernels (e.g. Rockchip ARM64).
         let _ = std::process::Command::new("modprobe")
             .args([
@@ -664,8 +675,6 @@ impl TunNftGuard {
                 "nft_fib_ipv4",
             ])
             .output();
-
-        let fd = Self::open_socket()?;
 
         let mut last_err = None;
         for prefer_masq in [true, false] {
