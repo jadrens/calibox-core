@@ -25,6 +25,7 @@ mod redirect;
 mod resolved;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod routes;
+pub mod segments;
 mod stack;
 #[cfg(target_os = "windows")]
 mod windows;

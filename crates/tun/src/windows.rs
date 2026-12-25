@@ -276,6 +276,8 @@ fn wintun_reader_loop(
 }
 
 impl PacketDevice for &Device {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         std::future::poll_fn(|cx| {
             let mut q = self.rx.queue.lock();

@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_transport::{Flow, Handler, Stream};
-use etherparse::{IpSlice, PacketBuilder, TcpSlice};
+use etherparse::{IpSlice, PacketBuilder, TcpOptionElement, TcpSlice};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex},
     sync::{Mutex, mpsc, watch},
@@ -518,5 +518,126 @@ async fn slow_reader_completes_after_long_pause_and_abandoned_close_emits_rst() 
     tokio::select! {
         res = service => panic!("stack stopped unexpectedly: {res:?}"),
         res = timeout(Duration::from_secs(5), check) => res.unwrap(),
+    }
+}
+
+/// Writes everything before it reads anything.
+struct WriteFirstHandler(usize);
+
+#[async_trait]
+impl Handler for WriteFirstHandler {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        let len = self.0;
+        let (client, mut remote) = duplex(1024);
+        tokio::spawn(async move {
+            let _ = remote.write_all(&vec![7; len]).await;
+            let _ = tokio::io::copy(&mut remote, &mut tokio::io::sink()).await;
+        });
+        Ok(Box::new(client))
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_filled_a_larger_window_can_still_confirm_data() {
+    const TOTAL: usize = 700 * 1024;
+    let (host_tx, dev_rx) = mpsc::unbounded_channel();
+    let (dev_tx, mut host_rx) = mpsc::unbounded_channel();
+    let device = MemDevice {
+        rx: Mutex::new(dev_rx),
+        tx: dev_tx,
+    };
+    let (_clock_ctl, clock, wake_rx) = TestClock::new();
+    let config = Config {
+        tcp_buffer_size: Some(128 * 1024),
+        ..Config::default()
+    };
+    let dispatcher = Arc::new(Dispatcher::new(
+        "vpn".into(),
+        Arc::new(WriteFirstHandler(TOTAL)),
+        config.max_tcp_sessions,
+    ));
+    let service = run_with_mode(device, config, dispatcher, false, clock, Some(wake_rx));
+
+    let check = async {
+        let send = |seq: u32, ack: u32, payload: &[u8]| {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4([192, 0, 2, 50], [198, 51, 100, 60], 64)
+                .tcp(43000, 443, seq, 65535)
+                .ack(ack)
+                .write(&mut packet, payload)
+                .unwrap();
+            host_tx.send(packet).unwrap();
+        };
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 50], [198, 51, 100, 60], 64)
+            .tcp(43000, 443, 999, 65535)
+            .syn()
+            .options(&[
+                TcpOptionElement::MaximumSegmentSize(1460),
+                TcpOptionElement::WindowScale(0),
+            ])
+            .unwrap()
+            .write(&mut syn, &[])
+            .unwrap();
+        host_tx.send(syn).unwrap();
+        let reply = host_rx.recv().await.unwrap();
+        let ip = IpSlice::from_slice(&reply).unwrap();
+        let syn_ack = TcpSlice::from_slice(ip.payload().payload).unwrap();
+        assert!(syn_ack.syn() && syn_ack.ack());
+        let mut next = syn_ack.sequence_number().wrapping_add(1);
+        send(1000, next, &[]);
+
+        let (mut acked, mut window_end, mut furthest) = (1000u32, 0u32, 0u32);
+        let mut received = 0;
+        let mut single_bytes = 0;
+        loop {
+            while let Ok(Some(packet)) = timeout(Duration::from_millis(50), host_rx.recv()).await {
+                let ip = IpSlice::from_slice(&packet).unwrap();
+                let tcp = TcpSlice::from_slice(ip.payload().payload).unwrap();
+                acked = tcp.acknowledgment_number();
+                window_end = acked + (u32::from(tcp.window_size()) << 3);
+                furthest = furthest.max(window_end);
+                if tcp.sequence_number() == next {
+                    next = next.wrapping_add(tcp.payload().len() as u32);
+                    received += tcp.payload().len();
+                }
+            }
+            let left = furthest - acked;
+            if left > 1380 {
+                let mut seq = acked;
+                while furthest - seq > 1380 {
+                    send(seq, next - received as u32, &[1; 1380]);
+                    seq += 1380;
+                }
+            } else if single_bytes < 8 || left.is_multiple_of(8) {
+                single_bytes += 1;
+                send(acked, next - received as u32, &[1]);
+            } else {
+                break;
+            }
+        }
+        assert!(window_end < furthest);
+        send(
+            acked,
+            next - received as u32,
+            &vec![1; (furthest - acked) as usize],
+        );
+
+        while received < TOTAL {
+            send(furthest, next, &[]);
+            let packet = host_rx.recv().await.unwrap();
+            let ip = IpSlice::from_slice(&packet).unwrap();
+            let tcp = TcpSlice::from_slice(ip.payload().payload).unwrap();
+            assert!(!tcp.rst());
+            if tcp.sequence_number() == next {
+                next = next.wrapping_add(tcp.payload().len() as u32);
+                received += tcp.payload().len();
+            }
+        }
+    };
+
+    tokio::select! {
+        res = service => panic!("stack stopped unexpectedly: {res:?}"),
+        res = timeout(Duration::from_secs(20), check) => res.unwrap(),
     }
 }

@@ -14,6 +14,8 @@ use crate::{Config, Stack, routes::valid_interface_name};
 
 #[cfg(target_os = "linux")]
 impl PacketDevice for &AsyncDevice {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.recv(buf).await {
@@ -63,6 +65,8 @@ impl PacketDevice for &AsyncDevice {
 
 #[cfg(target_os = "linux")]
 impl PacketDevice for Arc<AsyncDevice> {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         (&**self).read_packet(buf).await
     }

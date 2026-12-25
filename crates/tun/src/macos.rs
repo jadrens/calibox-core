@@ -8,6 +8,8 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 use crate::{Config, Stack, outbound::OutboundInterfaces, stack::PacketDevice};
 
 impl PacketDevice for &AsyncDevice {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.recv(buf).await
     }

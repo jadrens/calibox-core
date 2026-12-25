@@ -33,6 +33,8 @@ impl Device {
 }
 
 impl PacketDevice for Device {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.0
             .async_io(Interest::READABLE, |mut file| {
@@ -60,6 +62,8 @@ impl PacketDevice for Device {
 }
 
 impl PacketDevice for &Device {
+    const LOCAL: bool = true;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         (*self).read_packet(buf).await
     }

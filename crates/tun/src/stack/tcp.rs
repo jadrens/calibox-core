@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -14,10 +14,7 @@ use smoltcp::{
     phy::{self, Checksum, DeviceCapabilities, Medium},
     socket::tcp,
     time::{Duration, Instant},
-    wire::{
-        HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, Ipv6Address,
-        Ipv6Packet, TcpPacket, TcpSeqNumber,
-    },
+    wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -25,7 +22,10 @@ use tokio::{
 };
 
 use super::{Dispatcher, Endpoints};
-use crate::checksum::{ChecksumFn, finalize_checksum};
+use crate::{
+    checksum::{ChecksumFn, finalize_checksum},
+    segments::Segments,
+};
 
 const MAX_OUTGOING: usize = 512;
 const KEEP_ALIVE: Duration = Duration::from_secs(28);
@@ -141,53 +141,6 @@ fn fill_outbound_checksums(packet: &mut [u8], checksum_fn: ChecksumFn) {
     }
 }
 
-/// Ensures plain ACKs after an RTO carry the highest sent sequence number (RFC 9293 §3.10.7.4).
-/// Runs before `fill_outbound_checksums`, so no extra checksum pass is needed.
-fn fix_ack_seq(packet: &mut [u8], sent: &mut HashMap<Endpoints, TcpSeqNumber>) {
-    let (srv_ip, cli_ip, start) = if let Ok(ip) = Ipv4Packet::new_checked(&*packet) {
-        if ip.next_header() != IpProtocol::Tcp {
-            return;
-        }
-        let start = usize::from(ip.header_len());
-        (
-            IpAddr::V4(ip.src_addr().into()),
-            IpAddr::V4(ip.dst_addr().into()),
-            start,
-        )
-    } else if let Ok(ip) = Ipv6Packet::new_checked(&*packet) {
-        if ip.next_header() != IpProtocol::Tcp {
-            return;
-        }
-        (
-            IpAddr::V6(ip.src_addr().into()),
-            IpAddr::V6(ip.dst_addr().into()),
-            ip.header_len(),
-        )
-    } else {
-        return;
-    };
-    let Ok(mut tcp) = TcpPacket::new_checked(&mut packet[start..]) else {
-        return;
-    };
-    let endpoints = Endpoints {
-        source: SocketAddr::new(cli_ip, tcp.dst_port()),
-        target: SocketAddr::new(srv_ip, tcp.src_port()),
-    };
-    let (seq, len) = (tcp.seq_number(), tcp.segment_len());
-    if tcp.syn() {
-        sent.insert(endpoints, seq + len);
-        return;
-    }
-    let Some(end) = sent.get_mut(&endpoints) else {
-        return;
-    };
-    if seq + len > *end {
-        *end = seq + len;
-    } else if len == 0 && !tcp.rst() && seq < *end {
-        tcp.set_seq_number(*end);
-    }
-}
-
 struct InitDevice {
     mtu: usize,
 }
@@ -228,7 +181,7 @@ impl phy::RxToken for SliceRxToken<'_> {
 
 struct OutTxToken<'a> {
     checksum_fn: ChecksumFn,
-    sent: &'a mut HashMap<Endpoints, TcpSeqNumber>,
+    segments: &'a mut Segments<Endpoints>,
     outgoing: &'a mut VecDeque<Vec<u8>>,
 }
 
@@ -236,7 +189,8 @@ impl phy::TxToken for OutTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut packet = vec![0u8; len];
         let result = f(&mut packet);
-        fix_ack_seq(&mut packet, self.sent);
+        self.segments
+            .outgoing(&mut packet, |target, source| Endpoints { source, target });
         fill_outbound_checksums(&mut packet, self.checksum_fn);
         self.outgoing.push_back(packet);
         result
@@ -247,7 +201,7 @@ struct SinglePacketDevice<'p, 's> {
     mtu: usize,
     checksum_fn: ChecksumFn,
     incoming: Option<&'p [u8]>,
-    sent: &'s mut HashMap<Endpoints, TcpSeqNumber>,
+    segments: &'s mut Segments<Endpoints>,
     outgoing: &'s mut VecDeque<Vec<u8>>,
 }
 
@@ -270,7 +224,7 @@ impl<'p> phy::Device for SinglePacketDevice<'p, '_> {
             SliceRxToken(pkt),
             OutTxToken {
                 checksum_fn: self.checksum_fn,
-                sent: self.sent,
+                segments: self.segments,
                 outgoing: self.outgoing,
             },
         ))
@@ -279,7 +233,7 @@ impl<'p> phy::Device for SinglePacketDevice<'p, '_> {
     fn transmit(&mut self, _: Instant) -> Option<Self::TxToken<'_>> {
         (self.outgoing.len() < MAX_OUTGOING).then_some(OutTxToken {
             checksum_fn: self.checksum_fn,
-            sent: self.sent,
+            segments: self.segments,
             outgoing: self.outgoing,
         })
     }
@@ -326,17 +280,29 @@ struct State {
     iface: Interface,
     sockets: SocketSet<'static>,
     active: HashMap<Endpoints, ActiveConn>,
-    sent: HashMap<Endpoints, TcpSeqNumber>,
+    segments: Segments<Endpoints>,
     closing: Vec<Closing>,
     outgoing: VecDeque<Vec<u8>>,
 }
 
 impl State {
     fn poll_single(&mut self, now: Instant, pkt: &[u8], mtu: usize, checksum_fn: ChecksumFn) {
+        let early = self
+            .segments
+            .incoming(pkt, |target, source| Endpoints { source, target });
+        if let Some(confirmation) = &early {
+            self.feed(now, &confirmation.packet, mtu, checksum_fn);
+        }
+        if early.is_none_or(|confirmation| confirmation.keep_segment) {
+            self.feed(now, pkt, mtu, checksum_fn);
+        }
+    }
+
+    fn feed(&mut self, now: Instant, pkt: &[u8], mtu: usize, checksum_fn: ChecksumFn) {
         let Self {
             iface,
             sockets,
-            sent,
+            segments,
             outgoing,
             ..
         } = self;
@@ -344,7 +310,7 @@ impl State {
             mtu,
             checksum_fn,
             incoming: Some(pkt),
-            sent,
+            segments,
             outgoing,
         };
         let _ = iface.poll_ingress_single(now, &mut dev, sockets);
@@ -354,7 +320,7 @@ impl State {
         let Self {
             iface,
             sockets,
-            sent,
+            segments,
             outgoing,
             ..
         } = self;
@@ -363,7 +329,7 @@ impl State {
             mtu,
             checksum_fn,
             incoming: None,
-            sent,
+            segments,
             outgoing,
         };
         while iface.poll_egress(now, &mut dev, sockets) == PollResult::SocketStateChanged
@@ -386,6 +352,7 @@ pub(super) struct TcpStack {
     mtu: usize,
     tcp_buffer: usize,
     checksum_fn: ChecksumFn,
+    congestion: tcp::CongestionControl,
     clock: Clock,
 }
 
@@ -394,6 +361,7 @@ impl TcpStack {
         mtu: u16,
         tcp_buffer: u32,
         checksum_fn: ChecksumFn,
+        congestion: tcp::CongestionControl,
         clock: Clock,
     ) -> Self {
         let mtu = usize::from(mtu);
@@ -422,7 +390,7 @@ impl TcpStack {
                 iface,
                 sockets: SocketSet::new(Vec::new()),
                 active: HashMap::new(),
-                sent: HashMap::new(),
+                segments: Segments::default(),
                 closing: Vec::new(),
                 outgoing: VecDeque::new(),
             }),
@@ -433,6 +401,7 @@ impl TcpStack {
             // avoiding zero-window stalls under 64 KiB relay chunks.
             tcp_buffer: (tcp_buffer as usize).max(8 * 1024).saturating_mul(2),
             checksum_fn,
+            congestion,
             clock,
         }
     }
@@ -471,13 +440,13 @@ impl TcpStack {
             if let Some(pos) = state.closing.iter().position(|c| c.endpoints == endpoints) {
                 let old = state.closing.swap_remove(pos);
                 state.sockets.remove(old.handle);
-                state.sent.remove(&endpoints);
+                state.segments.remove(&endpoints);
             }
             let permit = dispatcher.reserve_tcp()?;
             let rx = tcp::SocketBuffer::new(vec![0u8; self.tcp_buffer]);
             let tx = tcp::SocketBuffer::new(vec![0u8; self.tcp_buffer]);
             let mut socket = tcp::Socket::new(rx, tx);
-            socket.set_congestion_control(tcp::CongestionControl::None);
+            socket.set_congestion_control(self.congestion);
             socket.set_nagle_enabled(false);
             socket.set_ack_delay(None);
             socket.set_keep_alive(Some(KEEP_ALIVE));
@@ -602,7 +571,7 @@ impl TcpStack {
         {
             let State {
                 sockets,
-                sent,
+                segments,
                 closing,
                 ..
             } = &mut *state;
@@ -615,7 +584,7 @@ impl TcpStack {
                     return true;
                 }
                 sockets.remove(old.handle);
-                sent.remove(&old.endpoints);
+                segments.remove(&old.endpoints);
                 false
             });
         }

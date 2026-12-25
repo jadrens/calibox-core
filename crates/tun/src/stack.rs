@@ -25,6 +25,7 @@ struct Endpoints {
     pub target: SocketAddr,
 }
 
+use smoltcp::socket::tcp::CongestionControl;
 use tokio::{
     io::copy_bidirectional_with_sizes,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -50,6 +51,9 @@ const MAX_PACKET_BATCH: usize = 64;
 /// Each operation transfers exactly one raw IP packet, without a TUN PI header.
 #[allow(async_fn_in_trait)]
 pub trait PacketDevice {
+    /// The packets stay on this computer, so TCP needs no congestion control.
+    const LOCAL: bool = false;
+
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize>;
 
@@ -510,8 +514,8 @@ pub(crate) async fn run_inherited(
     .await
 }
 
-async fn run_with_mode(
-    device: impl PacketDevice,
+async fn run_with_mode<D: PacketDevice>(
+    device: D,
     config: Config,
     dispatcher: Arc<Dispatcher>,
     inherited_fd: bool,
@@ -537,10 +541,15 @@ async fn run_with_mode(
     let checksum_fn = config
         .checksum_fn
         .unwrap_or_else(|| crate::checksum::select_checksum_fn(true));
+    let congestion = match D::LOCAL {
+        true => CongestionControl::None,
+        false => CongestionControl::Cubic,
+    };
     let tcp_stack = Arc::new(tcp::TcpStack::new_with_clock(
         mtu,
         tcp_buf,
         checksum_fn,
+        congestion,
         clock,
     ));
     let mut tcp = JoinSet::new();
