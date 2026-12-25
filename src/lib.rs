@@ -95,6 +95,39 @@ pub struct ExecContext {
     pub ext_ctl: Option<String>,
 }
 
+/// Build CLI arguments passed when restarting the core executable.
+pub fn build_restart_args(ctx: &ExecContext) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(6);
+    if let Some(dir) = &ctx.data_dir {
+        args.push(std::ffi::OsString::from("-d"));
+        args.push(dir.as_os_str().to_owned());
+    }
+    args.push(std::ffi::OsString::from("-c"));
+    args.push(ctx.config_path.as_os_str().to_owned());
+    if let Some(ctl) = &ctx.ext_ctl {
+        args.push(std::ffi::OsString::from("-ext-ctl"));
+        args.push(std::ffi::OsString::from(ctl));
+    }
+    args
+}
+
+/// Remove leftover `.core-backup-*` sibling files from a prior Windows self-upgrade.
+pub fn cleanup_stale_core_backups(exe_path: &std::path::Path) {
+    let Some(parent) = exe_path.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".core-backup-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
     use std::ffi::CString;
@@ -131,7 +164,37 @@ pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
         .with_context(|| format!("execv({}) failed", ctx.exe_path.display()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let mut cmd = std::process::Command::new(&ctx.exe_path);
+    if let Some(svc_name) = calibox_windows::service::active_service_name() {
+        cmd.args([
+            "--service-restart",
+            &svc_name,
+            &std::process::id().to_string(),
+        ])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    } else {
+        cmd.args(build_restart_args(ctx))
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn replacement core {}",
+            ctx.exe_path.display()
+        )
+    })?;
+    std::process::exit(0);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn exec_replace(ctx: &ExecContext) -> Result<std::convert::Infallible> {
     anyhow::bail!(
         "in-place exec restart is unsupported on this platform ({})",
@@ -1122,7 +1185,7 @@ impl Runtime {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn reload_from_sighup(self: &Arc<Self>) {
         let _guard = self.operation.lock().await;
         if let Some(active) = self.current.read().upgrade() {
@@ -1560,6 +1623,17 @@ async fn run_with_cli_overrides(
     } else {
         None
     };
+    #[cfg(windows)]
+    let paramchange_task = {
+        let notify = platform::windows_reload_notify();
+        let rt = runtime.clone();
+        tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                rt.reload_from_sighup().await;
+            }
+        })
+    };
     let rt_shutdown = runtime.clone();
     let shutdown = async move {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1591,6 +1665,8 @@ async fn run_with_cli_overrides(
     if let Some(task) = sighup_task {
         task.abort();
     }
+    #[cfg(windows)]
+    paramchange_task.abort();
     runtime.tun_cache.clear();
     res?;
     if runtime
@@ -1723,5 +1799,42 @@ route: ['MATCH,DIRECT']
 
         drop(occupied);
         Ok(())
+    }
+
+    #[test]
+    fn restart_args_and_stale_backup_cleanup() {
+        let ctx = ExecContext {
+            exe_path: PathBuf::from("/opt/calibox/calibox-core"),
+            config_path: PathBuf::from("/etc/calibox/config.yaml"),
+            data_dir: Some(PathBuf::from("/var/lib/calibox")),
+            ext_ctl: Some("127.0.0.1:9090".to_owned()),
+        };
+        let args: Vec<String> = build_restart_args(&ctx)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-d",
+                "/var/lib/calibox",
+                "-c",
+                "/etc/calibox/config.yaml",
+                "-ext-ctl",
+                "127.0.0.1:9090"
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("calibox-core.exe");
+        let stale = dir.path().join(".core-backup-1234");
+        let keep = dir.path().join("config.yaml");
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&keep, b"cfg").unwrap();
+        cleanup_stale_core_backups(&exe);
+        assert!(exe.exists());
+        assert!(keep.exists());
+        assert!(!stale.exists());
     }
 }
