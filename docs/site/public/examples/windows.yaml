@@ -8,12 +8,13 @@
 #   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/QUIC evasion),
 #   proxy groups, Fake-IP DNS, LuaJIT rules, WinINET system-proxy, PROCESS-NAME/PATH
 #   lookups, and unprivileged ICMP echo work natively on Windows.
-# - Linux-only kernel features (tcp-congestion of inbounds,
-#   direct-lab syn-bait, tproxy, TUN mixed/system stacks, enable-auto-redirect, SO_MARK,
-#   UID/GID rules) are unavailable on Windows; see `config.on-unprivileged` if sharing a
-#   configuration file across Linux and Windows.
+# - Linux-only kernel features (tcp-congestion of inbounds, tproxy, TUN mixed/system
+#   stacks, enable-auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
+#   `config.on-unprivileged` if sharing a configuration file across Linux and Windows.
 # - adtp-ftcp needs an administrator, and the two files of WinDivert (WinDivert.dll,
 #   WinDivert64.sys) or ftcp-win.sys next to calibox-core.exe.
+# - direct-lab syn-bait needs an administrator, and WinDivert.dll and WinDivert64.sys
+#   next to calibox-core.exe.
 # - tcp-congestion of outbounds needs an administrator, and tcp-cc-win.sys next to
 #   calibox-core.exe.
 
@@ -141,6 +142,11 @@ outbounds:
     quic-crypto-split:
       enable: true
       position: sni-mid
+    # syn-bait:
+    #   enable: true
+    #   payload: tls
+    #   length: 32
+    #   fail-open: true
 
 groups:
   - name: PROXY

@@ -1887,6 +1887,270 @@ async fn syn_bait_fail_open_connects_over_loopback() {
     assert!(strict_dialer.connect(flow).await.is_err());
 }
 
+fn fold_ones_complement(bytes: &[u8], initial: u32) -> u16 {
+    let mut acc = initial;
+    let mut chunks = bytes.chunks_exact(2);
+    for pair in &mut chunks {
+        acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let &[odd] = chunks.remainder() {
+        acc += u32::from(u16::from_be_bytes([odd, 0]));
+    }
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+fn sample_tcp_syn_header(src_port: u16, dst_port: u16, seq: u32, flags: u8) -> Vec<u8> {
+    // 20-byte TCP header + 12-byte realistic Windows/Linux SYN options (MSS 1460, NOP, WScale 8, NOP, NOP, SACK Permitted).
+    let opts: [u8; 12] = [
+        0x02, 0x04, 0x05, 0xb4, 0x01, 0x03, 0x03, 0x08, 0x01, 0x01, 0x04, 0x02,
+    ];
+    let mut tcp = vec![0u8; 32];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[12] = (8u8) << 4; // doff = 8 (32 bytes)
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&64240u16.to_be_bytes());
+    tcp[16..18].copy_from_slice(&[0xab, 0xcd]); // arbitrary partial/offload checksum
+    tcp[20..32].copy_from_slice(&opts);
+    tcp
+}
+
+fn sample_ipv4_syn(ip_opts: &[u8], ttl: u8, flags: u8) -> Vec<u8> {
+    assert!(ip_opts.len().is_multiple_of(4));
+    let ihl = 20 + ip_opts.len();
+    let tcp = sample_tcp_syn_header(54321, 443, 0x89ab_cdef, flags);
+    let total = ihl + tcp.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x40 | ((ihl / 4) as u8);
+    pkt[1] = 0x02; // ECN ECT(0)
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0x4242u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    pkt[8] = ttl;
+    pkt[9] = 6; // TCP
+    pkt[12..16].copy_from_slice(&[192, 0, 2, 10]);
+    pkt[16..20].copy_from_slice(&[198, 51, 100, 7]);
+    pkt[20..ihl].copy_from_slice(ip_opts);
+    pkt[ihl..].copy_from_slice(&tcp);
+    pkt
+}
+
+fn sample_ipv6_syn(hop_limit: u8, flags: u8) -> Vec<u8> {
+    let tcp = sample_tcp_syn_header(54321, 443, 0x1357_9bdf, flags);
+    let mut pkt = vec![0u8; 40 + tcp.len()];
+    pkt[0..4].copy_from_slice(&0x600a_bcdeu32.to_be_bytes());
+    pkt[4..6].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+    pkt[6] = 6; // Next Header = TCP
+    pkt[7] = hop_limit;
+    pkt[8..24].copy_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]);
+    pkt[24..40].copy_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    ]);
+    pkt[40..].copy_from_slice(&tcp);
+    pkt
+}
+
+#[test]
+fn syn_bait_packet_append_ipv4_and_ipv6_checksums_and_fields() {
+    use crate::{
+        SynBaitOptions, SynBaitPayload,
+        syn_bait::{append_syn_bait, build_syn_bait_value},
+    };
+
+    let payloads = [
+        build_syn_bait_value(&SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Tls,
+            length: 32,
+            ..Default::default()
+        }),
+        build_syn_bait_value(&SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Tls,
+            length: 64,
+            ..Default::default()
+        }),
+        build_syn_bait_value(&SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Random,
+            length: 1,
+            ..Default::default()
+        }),
+        build_syn_bait_value(&SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Random,
+            length: 17,
+            ..Default::default()
+        }),
+        build_syn_bait_value(&SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Hex(vec![0xde, 0xad, 0xbe, 0xef, 0xca]),
+            ..Default::default()
+        }),
+    ];
+
+    // IPv4 (20B standard header and 24B header with NOP options), SYN and SYN|ECE|CWR, TTL 128 & 64.
+    for (ip_opts, ttl, flags) in [
+        (&[][..], 128u8, 0x02u8),
+        (&[0x01, 0x01, 0x01, 0x00][..], 64u8, 0xc2u8),
+    ] {
+        let orig = sample_ipv4_syn(ip_opts, ttl, flags);
+        let ihl = 20 + ip_opts.len();
+        for val in &payloads {
+            let bait = &val.data[..usize::from(val.len)];
+            let out = append_syn_bait(&orig, bait).expect("valid IPv4 pure SYN");
+            assert_eq!(out.len(), orig.len() + bait.len());
+            assert_eq!(
+                u16::from_be_bytes([out[2], out[3]]) as usize,
+                orig.len() + bait.len()
+            );
+            // Every IPv4 field other than tot_len (2..4) and check (10..12) is preserved untouched.
+            assert_eq!(&out[0..2], &orig[0..2]);
+            assert_eq!(&out[4..10], &orig[4..10]);
+            assert_eq!(out[8], ttl);
+            assert_eq!(&out[12..ihl], &orig[12..ihl]);
+            assert_eq!(fold_ones_complement(&out[..ihl], 0), 0xffff);
+
+            // Every TCP header field and option other than check (16..18) is preserved untouched.
+            assert_eq!(&out[ihl..ihl + 16], &orig[ihl..ihl + 16]);
+            assert_eq!(&out[ihl + 18..orig.len()], &orig[ihl + 18..orig.len()]);
+            assert_eq!(&out[orig.len()..], bait);
+
+            let tcp_len = (out.len() - ihl) as u16;
+            let mut pseudo = Vec::with_capacity(12);
+            pseudo.extend_from_slice(&out[12..20]);
+            pseudo.extend_from_slice(&[0, 6]);
+            pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+            let pseudo_sum = u32::from(fold_ones_complement(&pseudo, 0));
+            assert_eq!(fold_ones_complement(&out[ihl..], pseudo_sum), 0xffff);
+        }
+    }
+
+    // IPv6 pure SYN with SYN and SYN|ECE|CWR, Hop Limit 128 & 64.
+    for (hop_limit, flags) in [(128u8, 0x02u8), (64u8, 0xc2u8)] {
+        let orig = sample_ipv6_syn(hop_limit, flags);
+        for val in &payloads {
+            let bait = &val.data[..usize::from(val.len)];
+            let out = append_syn_bait(&orig, bait).expect("valid IPv6 pure SYN");
+            assert_eq!(out.len(), orig.len() + bait.len());
+            let expected_plen = (orig.len() - 40 + bait.len()) as u16;
+            assert_eq!(u16::from_be_bytes([out[4], out[5]]), expected_plen);
+            // Flow label, NextHeader, HopLimit, and IPv6 addresses preserved untouched.
+            assert_eq!(&out[0..4], &orig[0..4]);
+            assert_eq!(&out[6..40], &orig[6..40]);
+            assert_eq!(out[7], hop_limit);
+
+            assert_eq!(&out[40..56], &orig[40..56]);
+            assert_eq!(&out[58..orig.len()], &orig[58..orig.len()]);
+            assert_eq!(&out[orig.len()..], bait);
+
+            let mut pseudo = Vec::with_capacity(40);
+            pseudo.extend_from_slice(&out[8..40]);
+            pseudo.extend_from_slice(&u32::from(expected_plen).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, 6]);
+            let pseudo_sum = u32::from(fold_ones_complement(&pseudo, 0));
+            assert_eq!(fold_ones_complement(&out[40..], pseudo_sum), 0xffff);
+        }
+    }
+}
+
+#[test]
+fn syn_bait_packet_append_rejects_non_pure_syn_and_malformed() {
+    use crate::syn_bait::append_syn_bait;
+
+    let bait = b"SynBait";
+    let base_v4 = sample_ipv4_syn(&[], 128, 0x02);
+    assert!(append_syn_bait(&base_v4, &[]).is_none());
+    assert!(append_syn_bait(&base_v4, &[0u8; 65]).is_none());
+
+    // SYN-ACK, ACK, RST, SYN-RST, SYN-FIN, FIN-ACK must never be modified.
+    for bad_flags in [0x12u8, 0x10, 0x04, 0x06, 0x03, 0x11, 0x00] {
+        assert!(append_syn_bait(&sample_ipv4_syn(&[], 128, bad_flags), bait).is_none());
+        assert!(append_syn_bait(&sample_ipv6_syn(128, bad_flags), bait).is_none());
+    }
+
+    // SYN that already carries payload (e.g. TFO) is left untouched.
+    let mut with_payload = base_v4.clone();
+    with_payload.extend_from_slice(b"tfo");
+    let new_len = with_payload.len() as u16;
+    with_payload[2..4].copy_from_slice(&new_len.to_be_bytes());
+    assert!(append_syn_bait(&with_payload, bait).is_none());
+
+    // Fragmented IPv4 (MF=1 or non-zero fragment offset) is rejected.
+    for frag in [0x2000u16, 0x0001u16] {
+        let mut fragmented = base_v4.clone();
+        fragmented[6..8].copy_from_slice(&frag.to_be_bytes());
+        assert!(append_syn_bait(&fragmented, bait).is_none());
+    }
+
+    // Non-TCP protocol is rejected.
+    let mut udp_v4 = base_v4.clone();
+    udp_v4[9] = 17;
+    assert!(append_syn_bait(&udp_v4, bait).is_none());
+    let mut udp_v6 = sample_ipv6_syn(128, 0x02);
+    udp_v6[6] = 17;
+    assert!(append_syn_bait(&udp_v6, bait).is_none());
+
+    // Truncated / mismatched lengths / invalid IHL or TCP doff are rejected.
+    assert!(append_syn_bait(&base_v4[..base_v4.len() - 1], bait).is_none());
+    let mut bad_ihl = base_v4.clone();
+    bad_ihl[0] = 0x44;
+    assert!(append_syn_bait(&bad_ihl, bait).is_none());
+    let mut bad_doff = base_v4;
+    bad_doff[20 + 12] = 4 << 4;
+    assert!(append_syn_bait(&bad_doff, bait).is_none());
+}
+
+#[test]
+fn syn_bait_windivert_filter_and_error_format() {
+    use crate::syn_bait::{build_windivert_syn_filter, format_windows_syn_bait_error};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    assert_eq!(
+        build_windivert_syn_filter(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            51234,
+            "198.51.100.7:443".parse::<SocketAddr>().unwrap()
+        ),
+        "outbound and ip and tcp and ip.DstAddr == 198.51.100.7 and tcp.SrcPort == 51234 and tcp.DstPort == 443 and tcp.Syn and !tcp.Ack and !tcp.Rst and !tcp.Fin and tcp.PayloadLength == 0"
+    );
+    assert_eq!(
+        build_windivert_syn_filter(
+            "192.0.2.10".parse().unwrap(),
+            51234,
+            "[::ffff:198.51.100.7]:8443".parse::<SocketAddr>().unwrap()
+        ),
+        "outbound and ip and tcp and ip.SrcAddr == 192.0.2.10 and ip.DstAddr == 198.51.100.7 and tcp.SrcPort == 51234 and tcp.DstPort == 8443 and tcp.Syn and !tcp.Ack and !tcp.Rst and !tcp.Fin and tcp.PayloadLength == 0"
+    );
+    assert_eq!(
+        build_windivert_syn_filter(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            60001,
+            "[2001:db8::1]:443".parse::<SocketAddr>().unwrap()
+        ),
+        "outbound and ipv6 and tcp and ipv6.DstAddr == 2001:db8::1 and tcp.SrcPort == 60001 and tcp.DstPort == 443 and tcp.Syn and !tcp.Ack and !tcp.Rst and !tcp.Fin and tcp.PayloadLength == 0"
+    );
+    assert_eq!(
+        build_windivert_syn_filter(
+            "2001:db8::10".parse().unwrap(),
+            60001,
+            "[2001:db8::1]:443".parse::<SocketAddr>().unwrap()
+        ),
+        "outbound and ipv6 and tcp and ipv6.SrcAddr == 2001:db8::10 and ipv6.DstAddr == 2001:db8::1 and tcp.SrcPort == 60001 and tcp.DstPort == 443 and tcp.Syn and !tcp.Ack and !tcp.Rst and !tcp.Fin and tcp.PayloadLength == 0"
+    );
+
+    let msg = format_windows_syn_bait_error(&"WinDivert.dll is missing");
+    assert!(msg.contains("administrator rights"), "{msg}");
+    assert!(msg.contains("WinDivert.dll"), "{msg}");
+    assert!(msg.contains("WinDivert64.sys"), "{msg}");
+}
+
 #[test]
 fn prefer_quic_options() {
     let parse = |json: &str| serde_json::from_str::<DirectLabOptions>(json);

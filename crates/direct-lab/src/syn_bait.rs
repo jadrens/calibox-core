@@ -1,8 +1,8 @@
 use crate::config::{MAX_SYN_BAIT_LEN, SynBaitOptions, SynBaitPayload};
 use anyhow::{Result, bail, ensure};
-use calibox_transport::net::{BindOptions, HappyEyeballs};
+use calibox_transport::net::{BindOptions, Congestion, HappyEyeballs};
 use rand::RngCore;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpStream;
 
 /// Built-in pure-UAPI `tc/egress` eBPF object compiled from `tools/kernel/ebpf/syn-bait/syn_bait.c`.
@@ -423,6 +423,164 @@ pub fn build_del_tfilter_msg(ifindex: u32, prio: u16, handle: u32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(32);
     push_tcmsg(&mut payload, ifindex, handle, TC_EGRESS_PARENT, tcm_info);
     finish_nlmsg(RTM_DELTFILTER, NLM_F_REQUEST | NLM_F_ACK, 3, &payload)
+}
+
+fn csum_add(mut acc: u32, bytes: &[u8]) -> u32 {
+    let mut chunks = bytes.chunks_exact(2);
+    for pair in &mut chunks {
+        acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let &[odd] = chunks.remainder() {
+        acc += u32::from(u16::from_be_bytes([odd, 0]));
+    }
+    acc
+}
+
+fn csum_finish(mut acc: u32) -> [u8; 2] {
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    (!(acc as u16)).to_be_bytes()
+}
+
+/// Append `bait` (`1..=MAX_SYN_BAIT_LEN` bytes) to a pure 0-payload IPv4 or IPv6 TCP `SYN` packet
+/// and recompute full L3/L4 checksums, matching `tools/kernel/ebpf/syn-bait/syn_bait.c`.
+pub fn append_syn_bait(pkt: &[u8], bait: &[u8]) -> Option<Vec<u8>> {
+    const IPPROTO_TCP: u8 = 6;
+    const IP_MF_OFFSET_MASK: u16 = 0x3fff;
+    const TCP_FIN: u8 = 0x01;
+    const TCP_SYN: u8 = 0x02;
+    const TCP_RST: u8 = 0x04;
+    const TCP_ACK: u8 = 0x10;
+
+    if !(1..=MAX_SYN_BAIT_LEN).contains(&bait.len()) {
+        return None;
+    }
+    let first = *pkt.first()?;
+    let (is_ipv6, l4_off) = match first >> 4 {
+        4 => {
+            if pkt.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if !(20..=60).contains(&ihl) || pkt.len() < ihl + 20 || pkt[9] != IPPROTO_TCP {
+                return None;
+            }
+            let frag_off = u16::from_be_bytes([pkt[6], pkt[7]]);
+            if (frag_off & IP_MF_OFFSET_MASK) != 0 {
+                return None;
+            }
+            let tot_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+            if tot_len != pkt.len() {
+                return None;
+            }
+            (false, ihl)
+        }
+        6 => {
+            if pkt.len() < 40 + 20 || pkt[6] != IPPROTO_TCP {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+            if 40 + payload_len != pkt.len() {
+                return None;
+            }
+            (true, 40)
+        }
+        _ => return None,
+    };
+
+    let tcph = pkt.get(l4_off..)?;
+    if tcph.len() < 20 {
+        return None;
+    }
+    let flags = tcph[13];
+    if (flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN)) != TCP_SYN {
+        return None;
+    }
+    let tcph_len = usize::from(tcph[12] >> 4) * 4;
+    if !(20..=60).contains(&tcph_len) || l4_off + tcph_len != pkt.len() {
+        return None;
+    }
+
+    let new_total = pkt.len().checked_add(bait.len())?;
+    let tcp_total_len = tcph_len + bait.len();
+    if (!is_ipv6 && new_total > usize::from(u16::MAX))
+        || (is_ipv6 && tcp_total_len > usize::from(u16::MAX))
+    {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(new_total);
+    out.extend_from_slice(pkt);
+    out.extend_from_slice(bait);
+
+    let pseudo = if !is_ipv6 {
+        out[2..4].copy_from_slice(&(new_total as u16).to_be_bytes());
+        out[10..12].fill(0);
+        let ip_csum = csum_finish(csum_add(0, &out[..l4_off]));
+        out[10..12].copy_from_slice(&ip_csum);
+
+        let mut acc = csum_add(0, &out[12..20]);
+        acc = csum_add(acc, &[0, IPPROTO_TCP]);
+        csum_add(acc, &(tcp_total_len as u16).to_be_bytes())
+    } else {
+        out[4..6].copy_from_slice(&(tcp_total_len as u16).to_be_bytes());
+
+        let mut acc = csum_add(0, &out[8..40]);
+        acc = csum_add(acc, &(tcp_total_len as u32).to_be_bytes());
+        csum_add(acc, &[0, 0, 0, IPPROTO_TCP])
+    };
+
+    out[l4_off + 16..l4_off + 18].fill(0);
+    let tcp_csum = csum_finish(csum_add(pseudo, &out[l4_off..]));
+    out[l4_off + 16..l4_off + 18].copy_from_slice(&tcp_csum);
+    Some(out)
+}
+
+/// Narrow WinDivert filter matching only pure 0-payload outbound TCP `SYN` segments of one connection.
+pub fn build_windivert_syn_filter(local_ip: IpAddr, local_port: u16, remote: SocketAddr) -> String {
+    use std::fmt::Write as _;
+
+    let local_ip = local_ip.to_canonical();
+    let remote_ip = remote.ip().to_canonical();
+    let mut filter = String::with_capacity(192);
+    match remote_ip {
+        IpAddr::V4(dst) => {
+            filter.push_str("outbound and ip and tcp");
+            if let IpAddr::V4(src) = local_ip
+                && !src.is_unspecified()
+            {
+                let _ = write!(filter, " and ip.SrcAddr == {src}");
+            }
+            let _ = write!(
+                filter,
+                " and ip.DstAddr == {dst} and tcp.SrcPort == {local_port} and tcp.DstPort == {}",
+                remote.port()
+            );
+        }
+        IpAddr::V6(dst) => {
+            filter.push_str("outbound and ipv6 and tcp");
+            if let IpAddr::V6(src) = local_ip
+                && !src.is_unspecified()
+            {
+                let _ = write!(filter, " and ipv6.SrcAddr == {src}");
+            }
+            let _ = write!(
+                filter,
+                " and ipv6.DstAddr == {dst} and tcp.SrcPort == {local_port} and tcp.DstPort == {}",
+                remote.port()
+            );
+        }
+    }
+    filter
+        .push_str(" and tcp.Syn and !tcp.Ack and !tcp.Rst and !tcp.Fin and tcp.PayloadLength == 0");
+    filter
+}
+
+pub fn format_windows_syn_bait_error(err: &impl std::fmt::Display) -> String {
+    format!(
+        "syn-bait requires administrator rights and WinDivert.dll and WinDivert64.sys next to calibox-core.exe: {err}"
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -956,8 +1114,10 @@ mod platform {
         options: &SynBaitOptions,
         happy_eyeballs: Option<&HappyEyeballs>,
         bind: &BindOptions,
+        congestion: Option<&Congestion>,
         manager: &SynBaitManager,
     ) -> Result<TcpStream> {
+        calibox_transport::net::check_capacity()?;
         let filtered = bind.filter_addresses(addresses)?;
         let ordered = match happy_eyeballs {
             Some(he) if filtered.len() > 1 => calibox_transport::net::interleave_addresses(
@@ -975,11 +1135,12 @@ mod platform {
                 Ok(idx) => idx,
                 Err(err) if options.fail_open => {
                     tracing::warn!(error = %err, %addr, "syn-bait unavailable; failing open");
-                    return Ok(calibox_transport::net::connect_addresses_with_bind(
+                    return Ok(calibox_transport::net::connect_addresses_with_congestion(
                         addresses,
                         false,
                         happy_eyeballs,
                         bind,
+                        congestion,
                     )
                     .await?);
                 }
@@ -993,11 +1154,12 @@ mod platform {
                 Ok(a) => a,
                 Err(err) if options.fail_open => {
                     tracing::warn!(error = %err, ifindex, %addr, "syn-bait eBPF attach failed; failing open");
-                    return Ok(calibox_transport::net::connect_addresses_with_bind(
+                    return Ok(calibox_transport::net::connect_addresses_with_congestion(
                         addresses,
                         false,
                         happy_eyeballs,
                         bind,
+                        congestion,
                     )
                     .await?);
                 }
@@ -1012,6 +1174,7 @@ mod platform {
             } else {
                 tokio::net::TcpSocket::new_v6()?
             };
+            calibox_transport::net::apply_tcp_socket_buffers(&socket);
             calibox_transport::net::mark_with_bind(&socket, bind)?;
             if let Some(iface) = bind.interface.as_deref() {
                 bind_device(socket.as_raw_fd(), iface)?;
@@ -1046,7 +1209,10 @@ mod platform {
             };
 
             match socket.connect(addr).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    calibox_transport::net::apply_tcp_stream_options(&stream);
+                    return Ok(stream);
+                }
                 Err(err) => {
                     last_error = Some(err.into());
                 }
@@ -1057,15 +1223,98 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 mod platform {
     use super::*;
+    use calibox_windows::windivert::Divert;
+    use std::{
+        io,
+        net::{Ipv4Addr, Ipv6Addr},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+    };
 
-    pub struct SynBaitManager;
+    pub struct SynBaitManager {
+        warned_fail_open: AtomicBool,
+        intercepted_syns: Arc<AtomicU64>,
+    }
 
     impl SynBaitManager {
         pub fn new(_options: SynBaitOptions) -> Self {
-            Self
+            Self {
+                warned_fail_open: AtomicBool::new(false),
+                intercepted_syns: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        pub fn intercepted_syns(&self) -> u64 {
+            self.intercepted_syns.load(Ordering::Relaxed)
+        }
+
+        fn warn_fail_open_once(&self, err: &str) {
+            if !self.warned_fail_open.swap(true, Ordering::Relaxed) {
+                tracing::warn!("{err}; failing open");
+            }
+        }
+    }
+
+    fn divert_loop(divert: &Divert, bait: &[u8], counter: &AtomicU64) {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, mut addr) = match divert.recv(&mut buf) {
+                Ok(Some(got)) => got,
+                Ok(None) | Err(_) => return,
+            };
+            if let Some(modified) = append_syn_bait(&buf[..n], bait) {
+                addr.set_checksums();
+                if divert.send(&modified, &addr).is_ok() {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let _ = divert.send(&buf[..n], &addr);
+            }
+        }
+    }
+
+    struct SynBaitGuard {
+        divert: Option<Arc<Divert>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SynBaitGuard {
+        fn start(filter: &str, bait: SynBaitVal, counter: Arc<AtomicU64>) -> io::Result<Self> {
+            let divert = Arc::new(Divert::open(filter)?);
+            let handle = divert.clone();
+            let worker = std::thread::Builder::new()
+                .name("syn-bait-divert".into())
+                .spawn(move || {
+                    let len = usize::from(bait.len).min(MAX_SYN_BAIT_LEN);
+                    divert_loop(&handle, &bait.data[..len], &counter);
+                })?;
+            Ok(Self {
+                divert: Some(divert),
+                worker: Some(worker),
+            })
+        }
+
+        async fn close(mut self) {
+            if let Some(divert) = self.divert.take() {
+                divert.shutdown();
+                drop(divert);
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+            }
+        }
+    }
+
+    impl Drop for SynBaitGuard {
+        fn drop(&mut self) {
+            if let Some(divert) = self.divert.take() {
+                divert.shutdown();
+            }
         }
     }
 
@@ -1074,20 +1323,304 @@ mod platform {
         options: &SynBaitOptions,
         happy_eyeballs: Option<&HappyEyeballs>,
         bind: &BindOptions,
-        _manager: &SynBaitManager,
+        congestion: Option<&Congestion>,
+        manager: &SynBaitManager,
+    ) -> Result<TcpStream> {
+        calibox_transport::net::check_capacity()?;
+        for (name, set) in [
+            ("ebpf-iface", options.ebpf_iface.is_some()),
+            ("ebpf-object", options.ebpf_object.is_some()),
+        ] {
+            if set {
+                let msg = format!("syn-bait {name} is only supported on Linux");
+                if options.fail_open {
+                    manager.warn_fail_open_once(&msg);
+                    return Ok(calibox_transport::net::connect_addresses_with_congestion(
+                        addresses,
+                        false,
+                        happy_eyeballs,
+                        bind,
+                        congestion,
+                    )
+                    .await?);
+                }
+                bail!("{msg}");
+            }
+        }
+
+        let filtered = bind.filter_addresses(addresses)?;
+        let ordered = match happy_eyeballs {
+            Some(he) if filtered.len() > 1 => calibox_transport::net::interleave_addresses(
+                filtered.as_slice(),
+                he.prioritize_ipv6,
+                he.interleave,
+            ),
+            _ => filtered,
+        };
+        ensure!(!ordered.is_empty(), "no resolved TCP address for syn-bait");
+
+        let mut last_error: Option<anyhow::Error> = None;
+        for raw_addr in ordered {
+            let addr = SocketAddr::new(raw_addr.ip().to_canonical(), raw_addr.port());
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            calibox_transport::net::apply_tcp_socket_buffers(&socket);
+            calibox_transport::net::mark_with_bind(&socket, bind)?;
+            if let Some(iface) = bind.interface.as_deref() {
+                calibox_transport::net::bind_interface(&socket, iface)?;
+            }
+
+            let bind_addr = match addr {
+                SocketAddr::V4(_) => {
+                    SocketAddr::from((bind.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED), 0))
+                }
+                SocketAddr::V6(_) => {
+                    SocketAddr::from((bind.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED), 0))
+                }
+            };
+            socket.bind(bind_addr)?;
+            let local_addr = socket.local_addr()?;
+            let filter = build_windivert_syn_filter(local_addr.ip(), local_addr.port(), addr);
+            let val = build_syn_bait_value(options);
+
+            let guard = match SynBaitGuard::start(&filter, val, manager.intercepted_syns.clone()) {
+                Ok(g) => g,
+                Err(err) => {
+                    let msg = format_windows_syn_bait_error(&err);
+                    if options.fail_open {
+                        manager.warn_fail_open_once(&msg);
+                        return Ok(calibox_transport::net::connect_addresses_with_congestion(
+                            addresses,
+                            false,
+                            happy_eyeballs,
+                            bind,
+                            congestion,
+                        )
+                        .await?);
+                    }
+                    bail!("{msg}");
+                }
+            };
+
+            if let Some(cc) = congestion {
+                cc.prepare(&socket, addr);
+            }
+            let result = socket.connect(addr).await;
+            guard.close().await;
+            match result {
+                Ok(stream) => {
+                    calibox_transport::net::apply_tcp_stream_options(&stream);
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    last_error = Some(err.into());
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("syn-bait connect failed")))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+mod platform {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub struct SynBaitManager {
+        warned_fail_open: AtomicBool,
+    }
+
+    impl SynBaitManager {
+        pub fn new(_options: SynBaitOptions) -> Self {
+            Self {
+                warned_fail_open: AtomicBool::new(false),
+            }
+        }
+    }
+
+    pub async fn connect_with_syn_bait(
+        addresses: &[SocketAddr],
+        options: &SynBaitOptions,
+        happy_eyeballs: Option<&HappyEyeballs>,
+        bind: &BindOptions,
+        congestion: Option<&Congestion>,
+        manager: &SynBaitManager,
     ) -> Result<TcpStream> {
         if options.fail_open {
-            tracing::warn!("syn-bait is only supported on Linux 5.x/6.x; failing open");
-            return Ok(calibox_transport::net::connect_addresses_with_bind(
+            if !manager.warned_fail_open.swap(true, Ordering::Relaxed) {
+                tracing::warn!("syn-bait is only supported on Linux and Windows; failing open");
+            }
+            return Ok(calibox_transport::net::connect_addresses_with_congestion(
                 addresses,
                 false,
                 happy_eyeballs,
                 bind,
+                congestion,
             )
             .await?);
         }
-        bail!("syn-bait eBPF requires Linux 5.x/6.x (enable fail-open to fall back)")
+        bail!("syn-bait requires Linux eBPF or Windows WinDivert (enable fail-open to fall back)")
     }
 }
 
 pub use platform::{SynBaitManager, connect_with_syn_bait};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Needs an administrator, and WinDivert next to the test program.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "loads a driver"]
+    async fn syn_bait_windivert_attaches_payload_and_cleans_up() {
+        for listen in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8];
+                sock.read_exact(&mut buf).await.unwrap();
+                sock.write_all(&buf).await.unwrap();
+            });
+
+            let options = SynBaitOptions {
+                enable: true,
+                length: 32,
+                fail_open: false,
+                ..Default::default()
+            };
+            let manager = SynBaitManager::new(options.clone());
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_with_syn_bait(
+                    &[addr],
+                    &options,
+                    None,
+                    &BindOptions::default(),
+                    None,
+                    &manager,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                manager.intercepted_syns() >= 1,
+                "expected WinDivert to intercept SYN for {listen}"
+            );
+            stream.write_all(b"syn-bait").await.unwrap();
+            let mut reply = [0u8; 8];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"syn-bait");
+            server.await.unwrap();
+        }
+
+        // Concurrent syn-bait connections must not interfere with each other or plain sockets.
+        const CONCURRENT: usize = 16;
+        let bait_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bait_addr = bait_listener.local_addr().unwrap();
+        let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+
+        let bait_server = tokio::spawn(async move {
+            for _ in 0..CONCURRENT {
+                let (mut sock, _) = bait_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    sock.read_exact(&mut buf).await.unwrap();
+                    sock.write_all(&buf).await.unwrap();
+                });
+            }
+        });
+        let plain_server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = plain_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 5];
+                    sock.read_exact(&mut buf).await.unwrap();
+                    sock.write_all(&buf).await.unwrap();
+                });
+            }
+        });
+
+        let options = Arc::new(SynBaitOptions {
+            enable: true,
+            payload: SynBaitPayload::Hex(vec![0x16, 0x03, 0x01, 0x00, 0x20]),
+            fail_open: false,
+            ..Default::default()
+        });
+        let manager = Arc::new(SynBaitManager::new((*options).clone()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..CONCURRENT {
+            let (opts, mgr) = (options.clone(), manager.clone());
+            tasks.spawn(async move {
+                let mut s = connect_with_syn_bait(
+                    &[bait_addr],
+                    &opts,
+                    None,
+                    &BindOptions::default(),
+                    None,
+                    &mgr,
+                )
+                .await
+                .unwrap();
+                let msg = (i as u32).to_be_bytes();
+                s.write_all(&msg).await.unwrap();
+                let mut got = [0u8; 4];
+                s.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, msg);
+            });
+        }
+        for _ in 0..4 {
+            tasks.spawn(async move {
+                let mut s = TcpStream::connect(plain_addr).await.unwrap();
+                s.write_all(b"plain").await.unwrap();
+                let mut got = [0u8; 5];
+                s.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"plain");
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        bait_server.await.unwrap();
+        plain_server.await.unwrap();
+        assert!(manager.intercepted_syns() >= CONCURRENT as u64);
+
+        // Error and timeout/cancellation paths close their WinDivert handles immediately.
+        let closed_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_probe.local_addr().unwrap();
+        drop(closed_probe);
+        assert!(
+            connect_with_syn_bait(
+                &[closed_addr],
+                &options,
+                None,
+                &BindOptions::default(),
+                None,
+                &manager,
+            )
+            .await
+            .is_err()
+        );
+        let test_net: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(30),
+            connect_with_syn_bait(
+                &[test_net],
+                &options,
+                None,
+                &BindOptions::default(),
+                None,
+                &manager,
+            ),
+        )
+        .await;
+    }
+}

@@ -950,6 +950,10 @@ impl SynBaitOptions {
         self.payload.validate()?;
         if let Some(iface) = self.ebpf_iface.as_deref() {
             calibox_transport::net::validate_interface_name(iface)?;
+            ensure!(
+                iface.len() < 16,
+                "network interface name '{iface}' exceeds 15 bytes"
+            );
         }
         Ok(())
     }

@@ -60,6 +60,11 @@ impl Address {
     pub fn tcp_checksum_verified(&self) -> bool {
         self.bits & TCP_CHECKSUM != 0
     }
+
+    /// Marks the IPv4 and TCP checksums as filled in.
+    pub fn set_checksums(&mut self) {
+        self.bits |= IP_CHECKSUM | TCP_CHECKSUM;
+    }
 }
 
 type Open = unsafe extern "C" fn(*const u8, i32, i16, u64) -> HANDLE;
@@ -269,6 +274,70 @@ impl Receiver {
     }
 }
 
+/// Takes packets matching a filter off the network so they can be changed and sent on.
+pub struct Divert(Handle);
+
+impl Divert {
+    pub fn open(filter: &str) -> io::Result<Self> {
+        Ok(Self(Handle::open(filter, 0, 0)?))
+    }
+
+    /// Waits for one packet, or returns `None` after [`Self::shutdown`].
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, Address)>> {
+        let mut bytes = 0;
+        let mut addr = Address::default();
+        let mut size = size_of::<Address>() as u32;
+        // SAFETY: `buf` and `addr` are writable for the lengths given here.
+        let done = unsafe {
+            (self.0.library.recv)(
+                self.0.raw,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut bytes,
+                0,
+                &mut addr,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        if done != 0 {
+            return Ok(Some((bytes as usize, addr)));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_DATA as i32) {
+            return Ok(None);
+        }
+        Err(error)
+    }
+
+    /// Re-injects one packet along the path recorded in `addr`.
+    pub fn send(&self, packet: &[u8], addr: &Address) -> io::Result<()> {
+        // SAFETY: `packet` and `addr` are readable for the lengths given here.
+        let done = unsafe {
+            (self.0.library.send)(
+                self.0.raw,
+                packet.as_ptr().cast(),
+                packet.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                addr,
+                size_of::<Address>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Lets matching packets pass untouched from now on, and wakes [`Self::recv`].
+    pub fn shutdown(&self) {
+        // SAFETY: the handle is open.
+        unsafe { (self.0.library.shutdown)(self.0.raw, SHUTDOWN_RECV) };
+    }
+}
+
 /// Sends packets, past the network stack.
 pub struct Sender(Handle);
 
@@ -318,6 +387,16 @@ mod tests {
     fn addresses_have_the_layout_of_windivert_h() {
         assert_eq!(size_of::<Address>(), 80);
         assert_eq!(std::mem::offset_of!(Address, layer_data), 16);
+        let mut addr = Address {
+            bits: OUTBOUND | (1 << 18),
+            layer_data: [7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(!addr.tcp_checksum_verified());
+        addr.set_checksums();
+        assert!(addr.tcp_checksum_verified());
+        assert_eq!(addr.bits, OUTBOUND | (1 << 18) | IP_CHECKSUM | TCP_CHECKSUM);
+        assert_eq!(addr.layer_data[0], 7);
     }
 
     #[test]

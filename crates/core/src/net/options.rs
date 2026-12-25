@@ -87,7 +87,7 @@ impl Congestion {
 
     /// For a socket that is about to connect to `remote`. Only Windows needs it.
     #[cfg_attr(not(windows), allow(unused_variables))]
-    pub(super) fn prepare(&self, socket: &tokio::net::TcpSocket, remote: std::net::SocketAddr) {
+    pub fn prepare(&self, socket: &tokio::net::TcpSocket, remote: std::net::SocketAddr) {
         #[cfg(windows)]
         tcp_cc::windows::prepare(socket, remote, &self.algorithm, self.scope);
     }

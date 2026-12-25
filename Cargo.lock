@@ -607,6 +607,7 @@ dependencies = [
  "async-trait",
  "calibox-dns",
  "calibox-transport",
+ "calibox-windows",
  "hkdf",
  "libc",
  "rand 0.8.8",

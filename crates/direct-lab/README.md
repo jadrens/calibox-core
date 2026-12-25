@@ -55,12 +55,11 @@ The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **
   - Sets `TCP_NODELAY` and sends 1 urgent byte via `MSG_OOB` (Unix `libc::send`) once after writing the initial prefix up to `position` (aligning with ByeDPI `-o`).
   - Gracefully skipped with a debug log on non-Unix platforms or non-`TcpStream` transports.
 
-### Linux eBPF `syn-bait` (Linux 5.x & 6.x, Privileged)
+### `syn-bait` (Linux eBPF & Windows WinDivert, Privileged)
 - `syn-bait`: `bool` or `{ enable (default true), ebpf-iface, ebpf-object, payload (tls | random | hex:<even hex>, default tls), length (1..=64, default 32), fail-open (default false) }`
-  - Attaches a pure-UAPI `tc/egress` eBPF program (`crates/direct-lab/bpf/syn_bait.o`, no CO-RE/BTF, no loops) to append decoy payload bytes to matching pure outbound TCP `SYN` packets and recompute L3/L4 checksums.
-  - Uses Linux 6.6+ `TCX` (`BPF_LINK_CREATE`) when available and automatically falls back to pure-Rust `NETLINK_ROUTE` `clsact` + `cls_bpf` (`prio = 49152 + (pid % 10000)`, `handle = 1`, avoiding `adtp_mimic` priorities `20000..45000`). On drop, removes only its own filter (never deletes `clsact`).
-  - Keyed by `(src_port, dst_port, is_ipv6)` in a BPF hash map — **zero `SO_MARK` / `crates/tun` interaction**.
-  - Requires `CAP_BPF` + `CAP_NET_ADMIN` on Linux 5.x/6.x. With `fail-open: true`, unavailable/unprivileged environments log a warning and fall back to normal TCP connect.
+  - **Linux (5.x & 6.x)**: attaches a pure-UAPI `tc/egress` eBPF program (`crates/direct-lab/bpf/syn_bait.o`, no CO-RE/BTF, no loops) to append decoy payload bytes to matching pure outbound TCP `SYN` packets and recompute L3/L4 checksums. Uses Linux 6.6+ `TCX` (`BPF_LINK_CREATE`) when available and falls back to `NETLINK_ROUTE` `clsact` + `cls_bpf` (`prio = 49152 + (pid % 10000)`, `handle = 1`). Keyed by `(src_port, dst_port, is_ipv6)` in a BPF hash map — zero `SO_MARK` / `crates/tun` interaction. Requires `CAP_BPF` + `CAP_NET_ADMIN`.
+  - **Windows**: opens a per-connection `WinDivert` handle via `calibox_windows::windivert::Divert` (SHA-256 verified `WinDivert.dll` + `WinDivert64.sys` next to `calibox-core.exe`, Administrator required) filtered narrowly to `outbound`, IP family, `tcp`, `SrcPort`, `DstAddr`, `DstPort`, `Syn && !Ack && !Rst && !Fin`, and `PayloadLength == 0`. Appends decoy bytes, recomputes full L3/L4 checksums, and closes immediately upon handshake completion, failure, timeout, or cancellation. `ebpf-iface` and `ebpf-object` are Linux-only.
+  - With `fail-open: true`, unavailable/unprivileged environments log a warning and fall back to normal TCP connect.
   - Mutually exclusive with `enable-tfo: true`.
 
 ### Split Positions (`position`)
