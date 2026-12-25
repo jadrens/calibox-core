@@ -77,7 +77,7 @@ Everything else waits for the handshake, such as a plain HTTP request. Protocols
 
 The server recognizes replays by their `client_nonce`. After a restart it does not know what it received before, so it refuses early data for `replay-window-ms`. The client then sends it again after the handshake. Nothing is lost or duplicated. Servers that share a PSK do not know each other's nonces, so a recorded first flight can be replayed once to another one. If you cannot accept that, turn off [`allow-zero-rtt`](#server-configuration) on the servers.
 
-The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again.
+The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again. Early data is only for the first connection of a pool. While another one is open, a flow that needs a new connection waits for the handshake, so that it can still use the open one if the handshake fails.
 
 ## Core Mechanisms
 
