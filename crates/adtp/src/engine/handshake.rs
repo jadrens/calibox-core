@@ -115,8 +115,12 @@ impl PoolInner {
             Some(o) => o.during(self.open_carrier(target)).await?,
             None => self.open_carrier(target).await?,
         };
+        let max_early = carrier.max_early_payload(1500, target);
+        if let (Some(o), None) = (&mut opening, max_early) {
+            o.forbid_early_data();
+        }
         let packet_size = usize::from(config.mtu.initial)
-            .min(carrier.max_inner_payload(1500, target.is_ipv6()))
+            .min(max_early.unwrap_or(0))
             .saturating_sub(BASE_HDR_LEN);
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);

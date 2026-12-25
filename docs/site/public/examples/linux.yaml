@@ -200,11 +200,12 @@ inbounds:                                       # 入站监听器列表（至少
     #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
     #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
     # transport:                                # [变体 5/6/7] 承载于 ADTP（Adaptive Datagram Transport Protocol）抗丢包多流复用传输层
-    #   type: adtp-udp                          # 传输类型五选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-ftcp-driver（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
+    #   type: adtp-udp                          # 传输类型六选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC 的 UDP，必须设置 psks 且 cipher 不为 none，无需特权）| adtp-ftcp-driver（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
     #   config:                                 # ADTP 服务端配置
     #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
     #     # obfs-password: '<口令>'             # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
+    #     # target: 'www.example.com:443'       # [仅 adtp-udp-quic，可选] 向陌生人展示的 HTTP/3 网站，host:port 或本地端口（省略时不回应）
     #     # driver-type: default                # [可选，仅 adtp-ftcp-driver] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
     #     # driver-iface: eth0                  # [可选，仅 adtp-ftcp-driver] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
@@ -285,7 +286,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   cipher: 2022-blake3-aes-128-gcm           # 算法：标准 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B)；Calibox 专有(16B/32B 均可) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
   #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
-  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 local-ss）
+  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 local-ss）
 
   # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
   #   type: hy2                                 # 入站协议类型：hy2
@@ -371,7 +372,7 @@ inbounds:                                       # 入站监听器列表（至少
 
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
-  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp / adtp-udp-obfs 为 UDP，adtp-ftcp-driver / adtp-ftcp-tun / adtp-ftcp-raw 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp / adtp-udp-obfs / adtp-udp-quic 为 UDP，adtp-ftcp-driver / adtp-ftcp-tun / adtp-ftcp-raw 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
   #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
   #   enable-udp: true                          # 是否允许 XUDP / VLESS Mux 转发 UDP（默认 true）
@@ -532,7 +533,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #       certs:                            # 服务端证书列表
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
@@ -628,10 +629,11 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型五选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-ftcp-driver（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
+  #   #   type: adtp-udp                        # 传输类型六选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC，必须设置 sni、psk 且 cipher 不为 none）| adtp-ftcp-driver（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
   #   #   config:                               # ADTP 客户端配置
   #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64位hex或Base64>'          # [可选] 32 字节预共享密钥（cipher != none 时必填）
+  #   #     # sni: www.example.com              # [仅 adtp-udp-quic，必填] 伪装的 ClientHello 中的服务器名
   #   #     # obfs-password: '<口令>'         # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
   #   #     # bind-addr: '0.0.0.0:0'            # [可选] 本地绑定地址与源端口
   #   #     # driver-type: default              # [可选，仅 adtp-ftcp-driver] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
@@ -640,7 +642,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # tun-name: adtp0                   # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
   #   #     # enable-tfo: false                   # [可选，仅 adtp-ftcp-*] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
-  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
+  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
@@ -706,7 +708,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: 2022-blake3-aes-256-gcm           # 算法：标准 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305；Calibox 专有 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 upstream-ss）
+  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw，字段同 upstream-ss）
 
   # - name: upstream-hy2                        # [可选] Hysteria 2 出站
   #   type: hy2                                 # 出站类型：hy2
@@ -887,7 +889,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名
   #   # transport:                              # [变体] VLESS over ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config，含 startup/startup-overrides/congestion）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit

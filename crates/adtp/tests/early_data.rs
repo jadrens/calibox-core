@@ -77,7 +77,7 @@ async fn a_cold_client_hello_takes_one_round_trip() {
             (true, b"GET / HTTP/1.1\r\n\r\n".to_vec(), 2.0),
         ] {
             let client = ClientConfig {
-                enable_zero_rtt: early,
+                enable_zero_rtt: Some(early),
                 ..client.clone()
             };
             let pool = pool(&net, client);

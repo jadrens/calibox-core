@@ -220,7 +220,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UDP 限速的线路，例如中转服务器之间。
 
 - **两种抗丢包模式**：前向纠错（FEC，冗余量随丢包自动调整）和重传
-- **五种承载方式**：普通 UDP（`adtp-udp`，无需特权）；加扰整个报文的 UDP（`adtp-udp-obfs`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）、基于原始套接字的 `adtp-ftcp-raw`（另需 `CAP_NET_RAW`）和基于 eBPF 的 `adtp-ftcp-driver`（另需 `CAP_BPF`）
+- **六种承载方式**：普通 UDP（`adtp-udp`，无需特权）；加扰整个报文的 UDP（`adtp-udp-obfs`，无需特权）；伪装成 QUIC 的 `adtp-udp-quic`（无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）、基于原始套接字的 `adtp-ftcp-raw`（另需 `CAP_NET_RAW`）和基于 eBPF 的 `adtp-ftcp-driver`（另需 `CAP_BPF`）
 - **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
 协议细节见 [ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。
@@ -265,6 +265,7 @@ Copyright 2026 Jadren
 | `crates/reality/`，其中改编自 [shoes](https://github.com/cfal/shoes) 的文件见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) | [MIT](crates/reality/LICENSE) |
 | `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
 | `crates/hy2/` 中的拥塞控制和 `chrome.rs`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust)，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
+| `crates/chrome-quic/`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust) 和 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto)，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) | [MPL-2.0](crates/chrome-quic/LICENSE-MPL-2.0) 和 [MIT](crates/chrome-quic/LICENSE-MIT-quinn) |
 | `crates/hy2/src/dispatch.rs`，改编自 [h3-quinn](https://github.com/hyperium/h3) | [MIT](crates/hy2/LICENSE-MIT-h3) |
 | `crates/adtp/bpf/` | GPL-2.0 或 MIT |
 | `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |

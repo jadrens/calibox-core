@@ -343,8 +343,7 @@ impl PoolInner {
         };
         // If the server cannot be reached, a flow must not depend on a handshake alone while
         // there is a connection that can survive the outage.
-        let early =
-            self.config.enable_zero_rtt && !st.failed && !st.conns.iter().any(Pooled::is_open);
+        let early = self.config.zero_rtt() && !st.failed && !st.conns.iter().any(Pooled::is_open);
         let good: Vec<&Pooled> = st
             .conns
             .iter()
@@ -451,7 +450,7 @@ impl PoolInner {
             accept_stream_tx.clone(),
         );
         mux.set_stream_limits(config.max_streams, config.max_streams);
-        let mut opening = Opening::new(cid, config.enable_zero_rtt, cmd_rx, mux, tx_notify);
+        let mut opening = Opening::new(cid, config.zero_rtt(), cmd_rx, mux, tx_notify);
 
         let pool = Arc::clone(self);
         let client = ClientEnds {

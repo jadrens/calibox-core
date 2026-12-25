@@ -3,14 +3,17 @@ use std::path::PathBuf;
 use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
+use super::protocol::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, or
+/// `adtp-ftcp-raw`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
+    UdpQuic,
     UdpObfs,
     FtcpDriver,
     FtcpTun,
@@ -25,7 +28,10 @@ impl CarrierKind {
     /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
     /// `driver-iface` and `tun-name` instead.
     pub fn supports_interface_name(self) -> bool {
-        matches!(self, Self::Udp | Self::UdpObfs | Self::FtcpRaw)
+        matches!(
+            self,
+            Self::Udp | Self::UdpObfs | Self::UdpQuic | Self::FtcpRaw
+        )
     }
 }
 
@@ -193,10 +199,21 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-udp-obfs`, `adtp-ftcp-driver` and `adtp-ftcp-tun`.
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver` and
+/// `adtp-ftcp-tun`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
+    /// Server name in the ClientHello of `adtp-udp-quic`. Clients only.
+    pub sni: Option<String>,
+    /// HTTP/3 site that `adtp-udp-quic` shows to strangers. Servers only.
+    pub target: Option<String>,
+    /// Whether `adtp-udp-quic` clients resume sessions with 0-RTT packets.
+    #[serde(skip)]
+    pub zero_rtt: bool,
+    /// Keys of `adtp-udp-quic`: one for a client, all of them for a server.
+    #[serde(skip)]
+    pub psks: Vec<[u8; 32]>,
     /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     /// Kernel driver of `adtp-ftcp-driver`.
@@ -220,6 +237,35 @@ pub struct CarrierOptions {
 
 impl CarrierOptions {
     pub fn validate_for_carrier(&self, carrier: CarrierKind) -> Result<()> {
+        if let Some(sni) = &self.sni {
+            if carrier != CarrierKind::UdpQuic {
+                return Err(AdtpError::InvalidConfig(
+                    "sni is only valid on adtp-udp-quic transport".into(),
+                ));
+            }
+            if !is_host_name(sni) {
+                return Err(AdtpError::InvalidConfig(
+                    "sni must be a host name such as 'www.example.com'".into(),
+                ));
+            }
+        }
+        if let Some(target) = &self.target {
+            if carrier != CarrierKind::UdpQuic {
+                return Err(AdtpError::InvalidConfig(
+                    "target is only valid on adtp-udp-quic transport".into(),
+                ));
+            }
+            if crate::carrier::quic::Target::parse(target).is_none() {
+                return Err(AdtpError::InvalidConfig(
+                    "target must be host:port or a local port".into(),
+                ));
+            }
+        }
+        if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-udp-quic transport requires a psk".into(),
+            ));
+        }
         match &self.obfs_password {
             Some(_) if carrier != CarrierKind::UdpObfs => {
                 return Err(AdtpError::InvalidConfig(
@@ -291,6 +337,30 @@ impl CarrierOptions {
         }
         Ok(())
     }
+}
+
+/// `adtp-udp-quic` hides packets that ADTP has encrypted, it does not encrypt them itself.
+pub(super) fn validate_quic_cipher(carrier: CarrierKind, cipher: CipherSuite) -> Result<()> {
+    if carrier == CarrierKind::UdpQuic && cipher.is_none() {
+        return Err(AdtpError::InvalidConfig(
+            "adtp-udp-quic transport requires an encrypted cipher (for example 'cipher: auto')"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Destination port set for ADTP port-hopping (comma-separated ports or `start-end` ranges,

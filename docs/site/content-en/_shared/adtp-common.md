@@ -1,6 +1,6 @@
 **`cipher`**: `string`
 
-The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
+The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. `adtp-udp-quic` does not accept `none`. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
 
 **`obfs-password`**: `string`
 

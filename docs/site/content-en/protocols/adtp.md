@@ -34,6 +34,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
+| `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp-driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
 | `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
 | `adtp-ftcp-raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
@@ -66,6 +67,7 @@ When a new connection is needed, a flow joins it before the handshake is complet
 | First visit, until the first answer of the target | Without early data | With early data |
 | --- | :---: | :---: |
 | `adtp-udp`, `adtp-udp-obfs` | 2 RTT | 1 RTT |
+| `adtp-udp-quic` (early data is off by default, and the first connection never sends it) | 2 RTT | 1 RTT |
 | `adtp-ftcp-*` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
 
 [TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp-*`.
@@ -149,6 +151,61 @@ All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested i
 - With `transport.config.allow-udp-fallback: true`, an `adtp-ftcp-driver` server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
 - Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged). A port formula is optional.
 
+### The disguise of `adtp-udp-quic`
+
+This carrier puts ADTP packets into UDP datagrams that look like Chrome visiting a website over QUIC v1. ADTP and the proxy protocol inside are unchanged. A connection can open in two ways:
+
+- **Full handshake** (default): every connection looks like the first visit to the website.
+- **Resumed session**: used when [`enable-zero-rtt`](#client-configuration) is `true`. The first connection to a server is still a full handshake. Connections in the next 12 hours resume the session with 0-RTT data, as a browser does.
+
+| Order | Direction | Full handshake | Resumed session |
+| :---: | --- | --- | --- |
+| 1 | Client → server | Initial: ClientHello, with the ADTP `CLIENT_HELLO` hidden in it | Initial: ClientHello. 0-RTT: ADTP `CLIENT_HELLO` and early data |
+| 2 | Server → client | Initial: ServerHello. Handshake: as much data as a certificate takes. 1-RTT: ADTP `SERVER_HELLO` | Initial: ServerHello. Handshake. 1-RTT: ADTP `SERVER_HELLO` |
+| 3 | Client → server | Initial: ACK. Handshake | The same |
+| Then | Both | 1-RTT: ADTP packets | The same |
+
+| Cost | Full handshake | Resumed session |
+| --- | :---: | :---: |
+| Opening an ADTP connection | 1 RTT | 1 RTT |
+| First visit, until the first answer of the target | 2 RTT | 1 RTT ([early data](#data-in-the-first-flight-0-rtt)) |
+| Opening of each path | about 8.5 KB | about 5.6 KB |
+
+The number of round trips is the same as with `adtp-udp`. The ClientHello of a full handshake takes two datagrams, and the server can answer only when both have arrived. If one is lost, the client sends them again after about 200 milliseconds.
+
+- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The content of the ClientHello, the transport parameters, the 1250-byte datagrams and the split and shuffled CRYPTO frames are those of Chrome. The code is shared with the Hysteria 2 client.
+- A full handshake encrypts the `CLIENT_HELLO` and hides it in the `X25519MLKEM768` key. That key is random anyway. Its length and distribution stay the same.
+- The Handshake packets are random bytes. Real ones look the same to an observer.
+- A data packet gets a short header only: 9 bytes up and 1 byte down. The plaintext header of ADTP is covered with an AES mask, as in QUIC header protection. ADTP encrypts the payload, and it is not encrypted again. This is why `cipher` must not be `none`.
+- `sockets`, port hopping and address changes all work. Every new socket goes through its own opening. After an address change, the connection ID is enough to continue.
+
+#### Active probing
+
+The client makes the connection ID in its first datagram from the PSK. To others it looks random. The server uses it to recognize its own clients at once. Everyone else is a stranger, including clients with a wrong PSK and replayed openings.
+
+- With [`target`](#server-configuration), the datagrams of strangers go to that website unchanged, and its answers come back unchanged. A prober completes a handshake with the real website and sees its certificate.
+- Without `target`, strangers get no answer.
+
+With `target`, the server also starts a handshake with that website once an hour, with the `sni` of its clients. It notes the form of the ServerHello and the number and sizes of the datagrams, and copies them in its own full handshakes. Without `target` it uses a fixed, common shape.
+
+Relaying has limits. There are at most 512 strangers at a time, and at most 256 new ones per second. A stranger is dropped after 60 idle seconds, or after 10 while the address is not verified. An unverified address gets at most 3 times the bytes that it sent. `target` must not be the listener itself. The sockets towards the website use the `routing-mark` and `interface-name` of the inbound. If the website runs on the same machine, `interface-name` does not apply, because that interface does not lead there. The server's own clients never go through the website.
+
+Replay protection has these requirements:
+
+- The clocks of client and server must not differ by more than 5 minutes. Otherwise the client counts as a stranger, and the server logs a warning.
+- After a restart, the server refuses openings that were made before it. A client whose clock is slow has to wait that much longer until it can connect. If its clock is fast, its openings from just before the restart still pass. With a clock that is 20 seconds fast, an opening recorded in the last 20 seconds before the restart can be replayed once more. Whoever replays it gets an answer in the right form, but no certificate and no usable connection. Keep the clocks of clients right.
+- If several servers share a PSK, an opening recorded at one can be replayed once at another. Use a different PSK for every server.
+
+#### What still differs
+
+- If the website in `sni` is not hosted on the IP address of the server, a DNS lookup shows it. `target` should be the same website as `sni`.
+- The server's connection IDs always have 8 bytes. Those of `target` may be longer, for example 20 bytes.
+- The server does not answer replayed datagrams from after the handshake. A real website may answer them with a stateless reset.
+- Someone who keeps an opening from reaching the server can be the first to use it, from another address. They get an answer in the right form, but no certificate and no connection.
+- The website is measured once an hour, so the size of the handshake stays the same for that time. With a real website, an ECDSA signature varies by 1 or 2 bytes. If a certificate chain makes the answer larger than about 7 KB, the rest is not sent.
+- The timing of retransmissions, the acknowledgements, and the packet sizes and traffic pattern after the handshake differ from a browser. A browser uses a new port for every connection. This client starts a new connection on the same port after 2 seconds without an answer.
+- A network that throttles or blocks QUIC does the same to this carrier.
+
 ### Startup Presets, Warm Start & Per-Sender Overrides
 
 The startup policy applies only to the local sender and is not negotiated on the wire. The client controls upload and the server controls download.
@@ -173,7 +230,7 @@ Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedb
 
 ### Optional Multi-Socket & Port Hopping
 
-Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs` and all `adtp-ftcp-*` (`driver`, `tun`, `raw`) carriers are supported:
+Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic` and all `adtp-ftcp-*` (`driver`, `tun`, `raw`) carriers are supported:
 
 - **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
 - **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), and only then carry data. A replaced 5-tuple is still accepted for 6 seconds, so packets in flight are not lost.
@@ -198,7 +255,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
+      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
         # <!-- quote: yaml-adtp-common -->
@@ -211,6 +268,7 @@ The carrier used by ADTP. Available values:
 
 - `adtp-udp`: plain UDP. No privileges are required.
 - `adtp-udp-obfs`: UDP with every datagram scrambled by `obfs-password`. No privileges are required.
+- `adtp-udp-quic`: UDP that looks like QUIC. No privileges are required. See [The disguise of `adtp-udp-quic`](#the-disguise-of-adtp-udp-quic).
 - `adtp-ftcp-driver`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 - `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
