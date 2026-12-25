@@ -131,7 +131,8 @@ export function linkYamlKeys(
       if (section && section !== root) return section.id;
     }
     if (scope) {
-      const field = fieldIn(scope, node.key);
+      const typed = node.parent && typeSection(node.parent, node.item);
+      const field = (typed && findField(typed, node.key)) ?? fieldIn(scope, node.key);
       if (field) return field.id;
       // "Takes the same fields as ..." sections do not repeat them.
       if (scope.text.startsWith("type:") && node.key !== "type") {
