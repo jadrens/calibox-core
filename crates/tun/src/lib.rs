@@ -28,6 +28,8 @@ mod routes;
 mod stack;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_wfp;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use inherited::{prepare_fd, serve_fd};

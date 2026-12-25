@@ -25,6 +25,19 @@ socket2 = { version = "0.6", features = ["all"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Rpc",
+] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 async-trait = "0.1"
