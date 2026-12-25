@@ -92,8 +92,9 @@ class Daemon:
 
 
 def plain_tcp(stack, origin, client):
-    for site in (origin, client):
-        site.call("sysctl", "-qw", f"net.ipv4.tcp_congestion_control={stack['cc']}")
+    if stack.get("cc"):
+        for site in (origin, client):
+            site.call("sysctl", "-qw", f"net.ipv4.tcp_congestion_control={stack['cc']}")
     return [], None, ORIGIN
 
 

@@ -199,7 +199,7 @@ jobs:
           python3 tools/adtp_pathbench/run.py --suite download \
             --pathbench /tmp/pathbench \
             --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
-            --paths loss0,loss5,loss10,loss20,loss30,burst5,burst10,shallow \
+            --paths loss0,loss5,loss10,loss20,loss30,burst5,burst10,shallow,policer,jitter5 \
             --stacks adtp-fec --seeds 2 --secs 15 --jobs 2 \
             --out out/pathbench.jsonl.gz
           python3 tools/adtp_pathbench/run.py --suite fetch \

@@ -35,6 +35,8 @@ PATHS = {
     "burst10": path(10, 8),
     "short1": path(1, delay=10, queue=40),
     "shallow": path(queue=15),
+    "policer": path(queue=2, policer="6ms"),
+    "jitter5": path(5, jitter="12ms"),
 }
 
 
