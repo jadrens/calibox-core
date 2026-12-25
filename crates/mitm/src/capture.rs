@@ -601,7 +601,10 @@ impl CaptureStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let limit = query.limit.unwrap_or(self.max_entries).min(self.max_entries);
+        let limit = query
+            .limit
+            .unwrap_or(self.max_entries)
+            .min(self.max_entries);
 
         let state = self.state.read();
         state
@@ -645,16 +648,20 @@ impl CaptureStore {
                     return false;
                 }
                 if let Some(q) = &q_lower {
-                    let meta_hit = e.metadata.as_ref().and_then(Value::as_object).is_some_and(|m| {
-                        ["process", "outbound", "inbound", "rule"].iter().any(|k| {
-                            m.get(*k)
-                                .and_then(Value::as_str)
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(q.as_str()))
-                        }) || m
-                            .get("uid")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|u| u.to_string().contains(q.as_str()))
-                    });
+                    let meta_hit =
+                        e.metadata
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .is_some_and(|m| {
+                                ["process", "outbound", "inbound", "rule"].iter().any(|k| {
+                                    m.get(*k).and_then(Value::as_str).is_some_and(|v| {
+                                        v.to_ascii_lowercase().contains(q.as_str())
+                                    })
+                                }) || m
+                                    .get("uid")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|u| u.to_string().contains(q.as_str()))
+                            });
                     let hit = e.url.to_ascii_lowercase().contains(q.as_str())
                         || e.host.to_ascii_lowercase().contains(q.as_str())
                         || e.method.to_ascii_lowercase().contains(q.as_str())
@@ -816,9 +823,8 @@ fn open_capture_db(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create capture.db dir {}", parent.display())
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create capture.db dir {}", parent.display()))?;
     }
     calibox_transport::protect_database(db_path);
     let conn = Connection::open(db_path)
@@ -1079,10 +1085,10 @@ fn apply_write(conn: &Connection, op: WriteOp, max_entries: usize, failures: &mu
         } => {
             let matched_json =
                 serde_json::to_string(&exchange.matched_rules).unwrap_or_else(|_| "[]".into());
-            let req_hdr_json = serde_json::to_string(&exchange.request_headers)
-                .unwrap_or_else(|_| "[]".into());
-            let resp_hdr_json = serde_json::to_string(&exchange.response_headers)
-                .unwrap_or_else(|_| "[]".into());
+            let req_hdr_json =
+                serde_json::to_string(&exchange.request_headers).unwrap_or_else(|_| "[]".into());
+            let resp_hdr_json =
+                serde_json::to_string(&exchange.response_headers).unwrap_or_else(|_| "[]".into());
             let diff_json = exchange
                 .rewrite_diff
                 .as_ref()
@@ -1156,7 +1162,9 @@ fn apply_write(conn: &Connection, op: WriteOp, max_entries: usize, failures: &mu
             metadata,
             error,
         } => {
-            let meta_json = metadata.as_ref().and_then(|m| serde_json::to_string(m).ok());
+            let meta_json = metadata
+                .as_ref()
+                .and_then(|m| serde_json::to_string(m).ok());
             failures.check(conn.execute(
                 "UPDATE capture_exchanges
                  SET duration_ms = ?1,
@@ -1290,7 +1298,10 @@ mod tests {
             limit: Some(10),
             ..Default::default()
         });
-        assert_eq!(before.iter().map(|s| s.id).collect::<Vec<_>>(), vec![id3, id2]);
+        assert_eq!(
+            before.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![id3, id2]
+        );
 
         let filtered = store.list(&CaptureQuery {
             host: Some("a.test".into()),
@@ -1356,7 +1367,11 @@ mod tests {
         assert_eq!(item.protocol, "wss");
         assert_eq!(item.frame_count, 1);
         assert_eq!(
-            item.rewrite_diff.as_ref().unwrap().rewritten_response_body.as_deref(),
+            item.rewrite_diff
+                .as_ref()
+                .unwrap()
+                .rewritten_response_body
+                .as_deref(),
             Some("new")
         );
         let page = store2.list_frames(1, 0, 10).unwrap();
@@ -1364,7 +1379,12 @@ mod tests {
         assert_eq!(page.frames[0].protocol_tag, "ws.text");
         assert_eq!(page.frames[0].text_preview.as_deref(), Some("hello ws"));
 
-        let next_id = store2.record(sample_exchange("next.test", "http://next.test/", false, false));
+        let next_id = store2.record(sample_exchange(
+            "next.test",
+            "http://next.test/",
+            false,
+            false,
+        ));
         assert_eq!(next_id, 2);
         store2.flush();
     }
@@ -1429,7 +1449,11 @@ mod tests {
         assert_eq!(rows as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
         assert_eq!(max_seq as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
         let frame_count: i64 = conn
-            .query_row("SELECT frame_count FROM capture_exchanges WHERE id = ?1", params![id as i64], |r| r.get(0))
+            .query_row(
+                "SELECT frame_count FROM capture_exchanges WHERE id = ?1",
+                params![id as i64],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(frame_count as usize, MAX_INMEM_FRAMES_PER_EXCHANGE + extra);
     }
@@ -1440,14 +1464,24 @@ mod tests {
         let db_path = dir.path().join("capture.db");
         {
             let store = CaptureStore::open(true, 50, 64, &db_path).unwrap();
-            store.record(sample_exchange("secret.test", "https://secret.test/token", true, false));
+            store.record(sample_exchange(
+                "secret.test",
+                "https://secret.test/token",
+                true,
+                false,
+            ));
             store.flush();
 
             // Stall the writer thread behind an exclusive lock, then overflow its queue.
             let blocker = Connection::open(&db_path).unwrap();
             blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
             for i in 0..WRITER_QUEUE_CAPACITY + WRITER_BATCH + 64 {
-                store.record(sample_exchange("busy.test", &format!("https://busy.test/{i}"), true, false));
+                store.record(sample_exchange(
+                    "busy.test",
+                    &format!("https://busy.test/{i}"),
+                    true,
+                    false,
+                ));
             }
             assert!(store.persist_stats().dropped_writes > 0);
 
@@ -1456,7 +1490,12 @@ mod tests {
             blocker.execute_batch("COMMIT").unwrap();
             drop(blocker);
             store.flush();
-            let kept = store.record(sample_exchange("after.test", "https://after.test/", true, false));
+            let kept = store.record(sample_exchange(
+                "after.test",
+                "https://after.test/",
+                true,
+                false,
+            ));
             store.flush();
             assert_eq!(store.list(&CaptureQuery::default()).len(), 1);
             assert_eq!(store.get(kept).unwrap().host, "after.test");

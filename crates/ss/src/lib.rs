@@ -15,8 +15,8 @@ use std::{
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use calibox_transport::net::WithTfo;
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -189,7 +189,10 @@ pub struct Proxy {
     pub udp_over_tcp_version: Option<u8>,
 }
 
-type ResolvedServerConfig = (ServerConfig, Option<(custom_cipher::CustomCipherKind, [u8; 32])>);
+type ResolvedServerConfig = (
+    ServerConfig,
+    Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
+);
 
 fn server_config(
     kind: &str,
@@ -240,7 +243,13 @@ fn server_config(
 
 pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
     let placeholder = SocketAddr::from(([127, 0, 0, 1], 0));
-    server_config(kind, placeholder.into(), &config.cipher, &config.password, false)?;
+    server_config(
+        kind,
+        placeholder.into(),
+        &config.cipher,
+        &config.password,
+        false,
+    )?;
     match &config.transport.kind {
         SsTransport::Tcp {
             config: EmptyTransportConfig {},
@@ -387,7 +396,8 @@ fn build_adtp_pool_for_addr(
 ) -> Result<Arc<calibox_adtp::ClientPool>> {
     let adtp_cfg = prepare_adtp_client_config(adtp_cfg, server_addr, bind)?;
     let pool = if !bind.is_empty() && adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp {
-        let raw = calibox_transport::net::udp_socket_with_bind(adtp_cfg.server_addr.is_ipv4(), bind)?;
+        let raw =
+            calibox_transport::net::udp_socket_with_bind(adtp_cfg.server_addr.is_ipv4(), bind)?;
         if adtp_cfg.sockets <= 1
             && adtp_cfg.hop_interval_sec == 0
             && adtp_cfg.max_pool_connections <= 1
@@ -688,7 +698,8 @@ pub async fn prepare_with_options(
         None => {
             let (listener, udp_bind_addr, external_guard) = if server_plugin.is_external() {
                 let internal_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-                let listener = tfo::bind_listener(internal_listen, config.transport.tfo, None).await?;
+                let listener =
+                    tfo::bind_listener(internal_listen, config.transport.tfo, None).await?;
                 let internal_addr = listener.local_addr()?;
                 let guard = server_plugin.spawn_external(listen, internal_addr)?;
                 (listener, listen, guard)
@@ -903,7 +914,8 @@ fn build_client(
         None => None,
     };
     let addr = ServerAddr::from((config.server, config.port));
-    let (server, custom_cipher) = server_config(kind, addr, &config.cipher, &config.password, true)?;
+    let (server, custom_cipher) =
+        server_config(kind, addr, &config.cipher, &config.password, true)?;
     Ok(Client {
         endpoint: Endpoint::new_with_bind(
             ServerType::Local,
@@ -950,8 +962,7 @@ impl Handler for Client {
         } else {
             timeout(
                 SETUP_TIMEOUT,
-                self.udp_pool
-                    .associate(self.endpoint.clone(), source, addr),
+                self.udp_pool.associate(self.endpoint.clone(), source, addr),
             )
             .await??
         };
@@ -1176,7 +1187,10 @@ mod tests {
             None,
             mimic_bind.clone(),
         )?;
-        assert!(matches!(client_static.endpoint.adtp, Some(AdtpOutbound::Static(_))));
+        assert!(matches!(
+            client_static.endpoint.adtp,
+            Some(AdtpOutbound::Static(_))
+        ));
         assert_eq!(client_static.endpoint.bind, mimic_bind);
 
         // 4. Dynamic async outbound (hostname + interface + routing_mark) preserves bind in base_cfg
@@ -1190,14 +1204,7 @@ mod tests {
                 "config": { "psk": psk }
             }
         }))?;
-        let client_dyn = build_client(
-            "ss2022",
-            dyn_udp_proxy,
-            None,
-            None,
-            None,
-            udp_bind.clone(),
-        )?;
+        let client_dyn = build_client("ss2022", dyn_udp_proxy, None, None, None, udp_bind.clone())?;
         let Some(AdtpOutbound::Dynamic { base_cfg, .. }) = &client_dyn.endpoint.adtp else {
             panic!("expected dynamic ADTP outbound");
         };
@@ -1225,7 +1232,10 @@ mod tests {
             prepared_srv.carrier_options().bind.interface.as_deref(),
             Some("eth0")
         );
-        assert_eq!(prepared_srv.carrier_options().bind.routing_mark, Some(0x4242));
+        assert_eq!(
+            prepared_srv.carrier_options().bind.routing_mark,
+            Some(0x4242)
+        );
 
         let prepared_srv_zero =
             prepare_adtp_server_config_with_mark(srv_base, listen, None, None, 0)?;

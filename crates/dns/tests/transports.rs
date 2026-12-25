@@ -120,11 +120,7 @@ fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
     Ok(msg.to_vec()?)
 }
 
-fn resolver_with(
-    ns: Vec<String>,
-    base_ns: Vec<String>,
-    ipv6: bool,
-) -> Result<Resolver> {
+fn resolver_with(ns: Vec<String>, base_ns: Vec<String>, ipv6: bool) -> Result<Resolver> {
     let cfg: Config = serde_json::from_value(json!({
         "enable-ipv6": ipv6,
         "fake-ip-filter": ["+.example.test"],
@@ -143,7 +139,10 @@ struct Outbound {
 #[async_trait::async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        self.targets.lock().unwrap().push(format!("tcp {}", flow.host));
+        self.targets
+            .lock()
+            .unwrap()
+            .push(format!("tcp {}", flow.host));
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", flow.port)).await?;
         Ok(Box::new(stream))
     }
@@ -152,7 +151,10 @@ impl Handler for Outbound {
         if !self.udp {
             return Ok(None);
         }
-        self.targets.lock().unwrap().push(format!("udp {}", flow.host));
+        self.targets
+            .lock()
+            .unwrap()
+            .push(format!("udp {}", flow.host));
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(("127.0.0.1", flow.port)).await?;
         Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
@@ -181,7 +183,10 @@ async fn through_outbound(ns: String, udp: bool) -> Result<Vec<String>> {
             .await?;
         let answer = Message::from_vec(&raw)?;
         assert_eq!(answer.id(), id);
-        assert_eq!(answer.answers()[0].data().unwrap().to_string(), "203.0.113.10");
+        assert_eq!(
+            answer.answers()[0].data().unwrap().to_string(),
+            "203.0.113.10"
+        );
     }
     let addrs = resolver.direct_addresses("three.example.test", 80).await?;
     assert_eq!(addrs, ["203.0.113.10:80".parse()?]);
@@ -194,7 +199,12 @@ async fn a_closed_udp_port_fails_at_once() -> Result<()> {
     let closed = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
     let resolver = resolver_with(vec![closed.to_string()], vec![], false)?;
     let started = std::time::Instant::now();
-    assert!(resolver.direct_addresses("app.example.test", 80).await.is_err());
+    assert!(
+        resolver
+            .direct_addresses("app.example.test", 80)
+            .await
+            .is_err()
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     Ok(())
 }
@@ -221,7 +231,10 @@ async fn udp_through_an_outbound_uses_tcp_if_udp_is_unavailable() -> Result<()> 
         }
     });
     let ns = format!("udp://dns.invalid:{port}");
-    assert_eq!(through_outbound(ns.clone(), true).await?, ["udp dns.invalid"; 3]);
+    assert_eq!(
+        through_outbound(ns.clone(), true).await?,
+        ["udp dns.invalid"; 3]
+    );
     assert_eq!(through_outbound(ns, false).await?, ["tcp dns.invalid"; 3]);
     udp_server.abort();
     tcp_server.abort();
@@ -361,7 +374,11 @@ async fn counting_server(ip: &str) -> Result<(SocketAddr, Arc<std::sync::atomic:
             let query = req.queries()[0].clone();
             resp.set_id(req.id())
                 .set_message_type(MessageType::Response)
-                .add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A(ip))))
+                .add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    RData::A(A(ip)),
+                ))
                 .add_query(query);
             socket.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
         }
@@ -381,7 +398,8 @@ async fn other_nameservers_default_to_ns() -> Result<()> {
     };
 
     // base-ns: the hostname in proxy-ns is looked up with ns.
-    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
+    let r =
+        resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
     let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
     assert_eq!(addrs, ["203.0.113.7:443".parse::<SocketAddr>()?]);
     assert_eq!((count(&ns_hits), count(&named_hits)), (1, 1));
@@ -941,7 +959,10 @@ async fn bootstrap_default_nameserver_and_failover() -> Result<()> {
     let resolver = resolver_with(
         vec![
             format!("tcp://{bad_addr}"),
-            format!("tls://dot.example.test:{dot_port}?ca-file={}", ca_path.display()),
+            format!(
+                "tls://dot.example.test:{dot_port}?ca-file={}",
+                ca_path.display()
+            ),
         ],
         vec![format!("udp://{boot_addr}")],
         true,
@@ -1012,7 +1033,11 @@ async fn fake_ip_suppresses_non_address_queries_without_upstream_leak() -> Resul
     );
 
     let txt_raw = resolver
-        .exchange(make_wire_query("large.example.test.", RecordType::TXT, 0x1002)?)
+        .exchange(make_wire_query(
+            "large.example.test.",
+            RecordType::TXT,
+            0x1002,
+        )?)
         .await?;
     let txt_resp = Message::from_vec(&txt_raw)?;
     assert_eq!(txt_resp.answers().len(), 1);
@@ -1072,7 +1097,9 @@ async fn update_addresses_uses_update_ns_independently() -> Result<()> {
         ["203.0.113.1:443".parse::<SocketAddr>()?]
     );
     assert_eq!(
-        resolver.proxy_server_addresses("check.example.test", 443).await?,
+        resolver
+            .proxy_server_addresses("check.example.test", 443)
+            .await?,
         ["203.0.113.2:443".parse::<SocketAddr>()?]
     );
     assert_eq!(
@@ -1099,7 +1126,8 @@ async fn answering(delay_ms: u64, records: Vec<RData>) -> Result<(String, Arc<At
             let req = Message::from_vec(&buf[..n]).unwrap();
             let query = req.queries()[0].clone();
             let mut resp = Message::new();
-            resp.set_id(req.id()).set_message_type(MessageType::Response);
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response);
             for data in &records {
                 resp.add_answer(Record::from_rdata(query.name().clone(), 60, data.clone()));
             }
@@ -1135,17 +1163,13 @@ async fn refusing() -> Result<String> {
 }
 
 /// Stands in for the route rules of the engine: `<name>,<start of the address>`.
-fn stub_filter(
-    _: calibox_dns::RuleScope,
-    rules: &[String],
-) -> Result<calibox_dns::RuleMatcher> {
+fn stub_filter(_: calibox_dns::RuleScope, rules: &[String]) -> Result<calibox_dns::RuleMatcher> {
     let rules = rules.to_vec();
     Ok(Arc::new(move |host, ip| {
         rules.iter().position(|rule| {
-            rule.split_once(',')
-                .is_some_and(|(name, start)| {
-                    name == host && ip.is_some_and(|ip| ip.to_string().starts_with(start))
-                })
+            rule.split_once(',').is_some_and(|(name, start)| {
+                name == host && ip.is_some_and(|ip| ip.to_string().starts_with(start))
+            })
         })
     }))
 }
@@ -1161,7 +1185,11 @@ async fn lookup(config: serde_json::Value) -> Result<String> {
         &stub_filter,
     )?;
     let addrs = resolver.direct_addresses("app.example.test", 443).await?;
-    Ok(addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(","))
+    Ok(addrs
+        .iter()
+        .map(|a| a.ip().to_string())
+        .collect::<Vec<_>>()
+        .join(","))
 }
 
 #[tokio::test]
@@ -1205,8 +1233,13 @@ async fn fallback_reaches_the_last_server_for_clients() -> Result<()> {
             "ns-fallback-timeout": 4000 }))?,
         "",
     )?;
-    let raw = resolver.exchange(make_wire_query("app.example.test.", RecordType::A, 7)?).await?;
-    assert_eq!(Message::from_vec(&raw)?.response_code(), ResponseCode::NoError);
+    let raw = resolver
+        .exchange(make_wire_query("app.example.test.", RecordType::A, 7)?)
+        .await?;
+    assert_eq!(
+        Message::from_vec(&raw)?.response_code(),
+        ResponseCode::NoError
+    );
     Ok(())
 }
 
@@ -1226,7 +1259,10 @@ async fn a_dead_base_server_does_not_use_up_the_fallback_timeout() -> Result<()>
 #[tokio::test]
 async fn dns_filter_rejects_answers() -> Result<()> {
     let filter = "app.example.test.,203.";
-    for bad in [vec![a("203.0.113.7")], vec![a("192.0.2.9"), a("203.0.113.7")]] {
+    for bad in [
+        vec![a("203.0.113.7")],
+        vec![a("192.0.2.9"), a("203.0.113.7")],
+    ] {
         let (bad, _) = answering(0, bad).await?;
         let (good, _) = answering(100, vec![a("192.0.2.1")]).await?;
         for policy in ["race", "fallback"] {
@@ -1234,9 +1270,17 @@ async fn dns_filter_rejects_answers() -> Result<()> {
                 "dns-filter": [filter] });
             assert_eq!(lookup(config).await?, "192.0.2.1", "{policy}");
         }
-        assert!(lookup(json!({ "ns": [bad], "dns-filter": [filter] })).await.is_err());
+        assert!(
+            lookup(json!({ "ns": [bad], "dns-filter": [filter] }))
+                .await
+                .is_err()
+        );
         let other = "other.example.test.,203.";
-        assert!(lookup(json!({ "ns": [bad], "dns-filter": [other] })).await.is_ok());
+        assert!(
+            lookup(json!({ "ns": [bad], "dns-filter": [other] }))
+                .await
+                .is_ok()
+        );
     }
     Ok(())
 }
@@ -1253,7 +1297,9 @@ async fn dns_filter_covers_the_system_resolver() -> Result<()> {
             &stub_filter,
         )?;
         assert!(r.direct_addresses("localhost", 80).await.is_err());
-        let raw = r.exchange(make_wire_query("localhost.", RecordType::A, 7)?).await?;
+        let raw = r
+            .exchange(make_wire_query("localhost.", RecordType::A, 7)?)
+            .await?;
         let resp = Message::from_vec(&raw)?;
         assert_eq!(resp.response_code(), ResponseCode::Refused);
         assert!(resp.answers().is_empty());
@@ -1302,22 +1348,53 @@ async fn dns_filter_sets_the_response_code_if_no_answer_is_valid() -> Result<()>
     ] {
         let rule = format!("app.example.test.,203.{suffix}");
         hits.store(0, Ordering::SeqCst);
-        assert_eq!(code(&[&a203], "race", &[&rule]).await?, expected, "{suffix}");
+        assert_eq!(
+            code(&[&a203], "race", &[&rule]).await?,
+            expected,
+            "{suffix}"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
-    let rules = ["app.example.test.,198.,REFUSED", "app.example.test.,203.,NOTIMP"];
+    let rules = [
+        "app.example.test.,198.,REFUSED",
+        "app.example.test.,203.,NOTIMP",
+    ];
     for policy in ["race", "fallback"] {
         // The first matching rule of the list counts, whichever server answers first.
-        assert_eq!(code(&[&a203, &a198], policy, &rules).await?, ResponseCode::Refused);
-        assert_eq!(code(&[&a198, &a203], policy, &rules).await?, ResponseCode::Refused);
+        assert_eq!(
+            code(&[&a203, &a198], policy, &rules).await?,
+            ResponseCode::Refused
+        );
+        assert_eq!(
+            code(&[&a198, &a203], policy, &rules).await?,
+            ResponseCode::Refused
+        );
         assert_eq!(code(&[&both], policy, &rules).await?, ResponseCode::Refused);
-        assert_eq!(code(&[&a203, &good], policy, &rules).await?, ResponseCode::NoError);
+        assert_eq!(
+            code(&[&a203, &good], policy, &rules).await?,
+            ResponseCode::NoError
+        );
         // A server that failed might have had a valid answer.
-        assert_eq!(code(&[&a203, &dead], policy, &rules).await?, ResponseCode::ServFail);
-        assert_eq!(code(&[&dead, &a203], policy, &rules).await?, ResponseCode::ServFail);
-        assert_eq!(code(&[&a203, &refused], policy, &rules).await?, ResponseCode::ServFail);
-        assert_eq!(code(&[&refused, &a203], policy, &rules).await?, ResponseCode::ServFail);
-        assert_eq!(code(&[&refused], policy, &rules).await?, ResponseCode::Refused);
+        assert_eq!(
+            code(&[&a203, &dead], policy, &rules).await?,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            code(&[&dead, &a203], policy, &rules).await?,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            code(&[&a203, &refused], policy, &rules).await?,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            code(&[&refused, &a203], policy, &rules).await?,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            code(&[&refused], policy, &rules).await?,
+            ResponseCode::Refused
+        );
     }
     Ok(())
 }

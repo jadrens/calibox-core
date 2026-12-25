@@ -38,12 +38,7 @@ impl Names {
         self.servers.exchange(query, node).await
     }
 
-    pub async fn lookup(
-        &self,
-        host: &str,
-        node: &QueryNode,
-        ipv6: bool,
-    ) -> Result<Vec<IpAddr>> {
+    pub async fn lookup(&self, host: &str, node: &QueryNode, ipv6: bool) -> Result<Vec<IpAddr>> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some((ips, expires)) = self.cache.lock().get(&host)
             && *expires > Instant::now()

@@ -56,8 +56,8 @@ pub async fn send_icmp_echo(
     bind: &BindOptions,
     timeout_dur: Duration,
 ) -> Result<IcmpEchoReply> {
-    use std::os::fd::{AsRawFd, OwnedFd};
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
     let target_ip = target_ip.to_canonical();
@@ -66,7 +66,10 @@ pub async fn send_icmp_echo(
         "invalid non-unicast ICMP destination {target_ip}"
     );
     if let IpAddr::V4(v4) = target_ip {
-        ensure!(v4 != Ipv4Addr::BROADCAST, "refusing broadcast ICMP destination");
+        ensure!(
+            v4 != Ipv4Addr::BROADCAST,
+            "refusing broadcast ICMP destination"
+        );
     }
     ensure!(
         payload.len() <= MAX_ICMP_PAYLOAD,
@@ -76,9 +79,15 @@ pub async fn send_icmp_echo(
 
     let is_v4 = target_ip.is_ipv4();
     if is_v4 {
-        ensure!(bind.allows_ipv4(), "IPv4 ICMP disallowed by IPv6-only bind-address");
+        ensure!(
+            bind.allows_ipv4(),
+            "IPv4 ICMP disallowed by IPv6-only bind-address"
+        );
     } else {
-        ensure!(bind.allows_ipv6(), "IPv6 ICMP disallowed by IPv4-only bind-address");
+        ensure!(
+            bind.allows_ipv6(),
+            "IPv6 ICMP disallowed by IPv4-only bind-address"
+        );
     }
 
     let (domain, proto) = if is_v4 {
@@ -87,19 +96,18 @@ pub async fn send_icmp_echo(
         (Domain::IPV6, Protocol::ICMPV6)
     };
 
-    let (socket, is_raw) = match Socket::new(domain, Type::DGRAM.nonblocking().cloexec(), Some(proto))
-    {
-        Ok(sock) => (sock, false),
-        Err(dgram_err) => match Socket::new(domain, Type::RAW.nonblocking().cloexec(), Some(proto))
-        {
-            Ok(sock) => (sock, true),
-            Err(raw_err) => {
-                bail!(
-                    "open ICMP socket failed (dgram: {dgram_err}; raw: {raw_err})"
-                );
+    let (socket, is_raw) =
+        match Socket::new(domain, Type::DGRAM.nonblocking().cloexec(), Some(proto)) {
+            Ok(sock) => (sock, false),
+            Err(dgram_err) => {
+                match Socket::new(domain, Type::RAW.nonblocking().cloexec(), Some(proto)) {
+                    Ok(sock) => (sock, true),
+                    Err(raw_err) => {
+                        bail!("open ICMP socket failed (dgram: {dgram_err}; raw: {raw_err})");
+                    }
+                }
             }
-        },
-    };
+        };
 
     crate::net::mark_with_bind(&socket, bind).context("mark ICMP socket")?;
     if let Some(iface) = bind.interface.as_deref() {

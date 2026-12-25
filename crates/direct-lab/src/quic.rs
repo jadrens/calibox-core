@@ -204,8 +204,8 @@ fn parse_long_header(slice: &[u8]) -> Option<ParsedLong> {
     pos += scid_len;
 
     let Some(params) = initial_params(version, pkt_type) else {
-        let is_retry = (version == QUIC_V1 && pkt_type == 0x03)
-            || (version == QUIC_V2 && pkt_type == 0x00);
+        let is_retry =
+            (version == QUIC_V1 && pkt_type == 0x03) || (version == QUIC_V2 && pkt_type == 0x00);
         if is_retry {
             return None;
         }
@@ -403,7 +403,10 @@ struct Opened {
 /// `None` if the packet is not a valid client Initial.
 fn open_initial(packet: &[u8], pn_offset: usize, keys: &InitialKeys) -> Option<Opened> {
     let sample_start = pn_offset.checked_add(4)?;
-    let mask = hp_mask(&keys.hp_key, packet.get(sample_start..sample_start.checked_add(16)?)?)?;
+    let mask = hp_mask(
+        &keys.hp_key,
+        packet.get(sample_start..sample_start.checked_add(16)?)?,
+    )?;
     let first = packet[0] ^ (mask[0] & 0x0f);
     let pn_len = usize::from(first & 0x03) + 1;
     let ciphertext_start = pn_offset + pn_len;
@@ -423,7 +426,8 @@ fn open_initial(packet: &[u8], pn_offset: usize, keys: &InitialKeys) -> Option<O
     }
 
     let nonce = build_nonce(&keys.iv, pn);
-    let (ciphertext, tag) = packet[ciphertext_start..].split_at(packet.len() - ciphertext_start - AEAD_TAG_LEN);
+    let (ciphertext, tag) =
+        packet[ciphertext_start..].split_at(packet.len() - ciphertext_start - AEAD_TAG_LEN);
     let mut plaintext = ciphertext.to_vec();
     let aead = Aes128Gcm::new_from_slice(&keys.key).ok()?;
     aead.decrypt_in_place_detached(
@@ -433,7 +437,14 @@ fn open_initial(packet: &[u8], pn_offset: usize, keys: &InitialKeys) -> Option<O
         Tag::from_slice(tag),
     )
     .ok()?;
-    Some(Opened { first, pn_bytes, pn_len, nonce, aead, plaintext })
+    Some(Opened {
+        first,
+        pn_bytes,
+        pn_len,
+        nonce,
+        aead,
+        plaintext,
+    })
 }
 
 fn transform_single_initial(
@@ -443,8 +454,14 @@ fn transform_single_initial(
     keys: &InitialKeys,
     cfg: &QuicTransformConfig,
 ) -> Option<Vec<u8>> {
-    let Opened { first, pn_bytes, pn_len, nonce, aead, plaintext } =
-        open_initial(packet, pn_offset, keys)?;
+    let Opened {
+        first,
+        pn_bytes,
+        pn_len,
+        nonce,
+        aead,
+        plaintext,
+    } = open_initial(packet, pn_offset, keys)?;
     let mut new_payload = rebuild_initial_payload(&plaintext, cfg)?;
 
     // Pad trailing zeroes when shorter than the original packet (e.g. preserving 1200B minimum).
@@ -455,8 +472,7 @@ fn transform_single_initial(
         new_payload.resize(new_payload.len() + needed, 0x00);
         // Re-check once in case varint length grew (e.g. 1 -> 2 bytes).
         let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
-        let new_total =
-            len_varint_offset + varint_len(new_field_len) + new_field_len as usize;
+        let new_total = len_varint_offset + varint_len(new_field_len) + new_field_len as usize;
         if new_total > packet.len() {
             let trim = new_total - packet.len();
             let keep = new_payload.len().saturating_sub(trim);
@@ -465,8 +481,7 @@ fn transform_single_initial(
     }
 
     let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
-    let mut new_header =
-        Vec::with_capacity(len_varint_offset + varint_len(new_field_len) + pn_len);
+    let mut new_header = Vec::with_capacity(len_varint_offset + varint_len(new_field_len) + pn_len);
     new_header.extend_from_slice(&packet[..len_varint_offset]);
     new_header[0] = first;
     encode_varint(new_field_len, &mut new_header);
@@ -558,7 +573,13 @@ pub fn transform_quic_initial_datagram(datagram: &[u8], cfg: &QuicTransformConfi
 
 /// The frames of a client QUIC v1/v2 Initial packet, if its AEAD tag is valid.
 pub fn decrypt_quic_initial(packet: &[u8]) -> Option<Vec<u8>> {
-    let ParsedLong::Initial { packet_end, pn_offset, keys, .. } = parse_long_header(packet)? else {
+    let ParsedLong::Initial {
+        packet_end,
+        pn_offset,
+        keys,
+        ..
+    } = parse_long_header(packet)?
+    else {
         return None;
     };
     Some(open_initial(&packet[..packet_end], pn_offset, &keys)?.plaintext)

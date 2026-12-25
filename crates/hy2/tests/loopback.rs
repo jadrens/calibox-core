@@ -245,7 +245,16 @@ async fn transfer(inbound: Inbound, proxy: Proxy) -> Result<()> {
 
 #[test]
 fn rejects_field_aliases() {
-    for key in ["cert", "key", "version", "password", "auth", "clients", "certificate", "private-key"] {
+    for key in [
+        "cert",
+        "key",
+        "version",
+        "password",
+        "auth",
+        "clients",
+        "certificate",
+        "private-key",
+    ] {
         assert!(
             serde_json::from_value::<Inbound>(json!({
                 "users": [{"auth": "pw"}],
@@ -279,11 +288,13 @@ fn rejects_field_aliases() {
             "{key}"
         );
     }
-    assert!(serde_json::from_value::<Inbound>(json!({
-        "tls": {"certs": []},
-        "users": [{"password": ""}]
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<Inbound>(json!({
+            "tls": {"certs": []},
+            "users": [{"password": ""}]
+        }))
+        .is_err()
+    );
     let empty_users: Inbound = serde_json::from_value(json!({
         "users": [],
         "tls": {"certs": []}
@@ -312,7 +323,11 @@ fn rejects_inconsistent_brutal_options() -> Result<()> {
         let (_dir, _, proxy) = configured(options, false)?;
         assert!(Outbound::new(proxy).is_err());
     }
-    for flat_key in ["brutal-up", "brutal-down", "brutal-disable-loss-compensation"] {
+    for flat_key in [
+        "brutal-up",
+        "brutal-down",
+        "brutal-disable-loss-compensation",
+    ] {
         assert!(
             serde_json::from_value::<Proxy>(json!({
                 "server": "localhost",

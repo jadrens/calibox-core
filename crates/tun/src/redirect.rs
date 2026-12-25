@@ -131,10 +131,9 @@ fn push_if_not_covered(excluded: &mut Vec<IpNet>, net: IpNet) {
     if is_covered_by_reserved(net) {
         return;
     }
-    if excluded
-        .iter()
-        .any(|existing| existing.addr().is_ipv6() == net.addr().is_ipv6() && existing.contains(&net))
-    {
+    if excluded.iter().any(|existing| {
+        existing.addr().is_ipv6() == net.addr().is_ipv6() && existing.contains(&net)
+    }) {
         return;
     }
     excluded.push(net);
@@ -320,8 +319,13 @@ impl Redirect {
             .transpose()?
             .map(|a| a.port());
 
-        let (excluded_with_fib, excluded_without_fib) =
-            compute_exclusion_sets(config, &addresses, need_v4, need_v6, RouteLookup::BestEffort)?;
+        let (excluded_with_fib, excluded_without_fib) = compute_exclusion_sets(
+            config,
+            &addresses,
+            need_v4,
+            need_v6,
+            RouteLookup::BestEffort,
+        )?;
         let uid_ranges = parse_uid_ranges(config)?;
 
         let nft = match NftSession::install(
@@ -344,7 +348,8 @@ impl Redirect {
                 return Ok(None);
             }
             Err(err) => {
-                return Err(err).context("install kernel nf_tables auto-redirect rules via netlink");
+                return Err(err)
+                    .context("install kernel nf_tables auto-redirect rules via netlink");
             }
         };
 
@@ -354,7 +359,11 @@ impl Redirect {
             excluded_without_fib
         };
 
-        tracing::info!(?port_v4, ?port_v6, "TUN auto-redirect installed natively via netlink");
+        tracing::info!(
+            ?port_v4,
+            ?port_v6,
+            "TUN auto-redirect installed natively via netlink"
+        );
         Ok(Some(Self {
             v4,
             v6,
@@ -515,7 +524,11 @@ impl Redirect {
                 continue;
             }
             let dispatcher = dispatcher.clone();
-            tasks.spawn(async move { dispatcher.tcp_direct(slot, stream, source, target, None).await });
+            tasks.spawn(async move {
+                dispatcher
+                    .tcp_direct(slot, stream, source, target, None)
+                    .await
+            });
         }
     }
 }
@@ -544,7 +557,13 @@ mod tests {
     #[test]
     fn overflowed_route_monitor_counts_as_a_change() {
         // SAFETY: plain socket creation; the fd is owned and closed below.
-        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
         assert!(fd >= 0);
         let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
@@ -554,7 +573,13 @@ mod tests {
         let size: libc::c_int = 1;
         // SAFETY: valid fd and option storage.
         unsafe {
-            libc::setsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF, (&size as *const libc::c_int).cast(), 4);
+            libc::setsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&size as *const libc::c_int).cast(),
+                4,
+            );
         }
         let mut req = [0u8; 28];
         req[0..4].copy_from_slice(&28u32.to_ne_bytes());
@@ -568,7 +593,14 @@ mod tests {
             unsafe { libc::send(raw, req.as_ptr().cast(), req.len(), 0) };
             let mut probe = [0u8; 1];
             // SAFETY: valid fd and buffer; MSG_PEEK leaves the queue intact.
-            let n = unsafe { libc::recv(raw, probe.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT | libc::MSG_PEEK) };
+            let n = unsafe {
+                libc::recv(
+                    raw,
+                    probe.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_DONTWAIT | libc::MSG_PEEK,
+                )
+            };
             if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS) {
                 overflowed = true;
                 break;

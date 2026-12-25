@@ -6,9 +6,9 @@ mod monitor;
 mod socket;
 mod tcp_cc;
 mod tcp_cc_config;
-mod tfo_config;
 #[cfg(test)]
 mod tests;
+mod tfo_config;
 
 pub use bind::{
     BindOptions, HappyEyeballs, HostResolver, LookupFuture, interleave_addresses, resolve_host,

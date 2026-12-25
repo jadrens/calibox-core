@@ -9,8 +9,8 @@ use calibox_sniffer::{Protocol, ProtocolSet};
 use regex::RegexBuilder;
 
 use crate::geo::{Asn, GeoData, asn_numbers};
-use crate::ruleset::RuleSet;
 use crate::predicate::{IpTest, OriginTest, ip_bits};
+use crate::ruleset::RuleSet;
 use crate::{Ignored, LoadTime, OwnerLookup, Pattern, Predicate, RoutePerf};
 
 pub(super) struct Parser<'a> {
@@ -67,7 +67,10 @@ impl<'a> Parser<'a> {
     /// condition, the rest of it would match something else.
     pub(super) fn take_ignored(&mut self, line: &str) -> bool {
         let setting = self.switched_off.take();
-        self.ignored.extend(setting.map(|setting| Ignored { rule: line.to_owned(), setting }));
+        self.ignored.extend(setting.map(|setting| Ignored {
+            rule: line.to_owned(),
+            setting,
+        }));
         setting.is_some()
     }
 
@@ -122,7 +125,9 @@ impl<'a> Parser<'a> {
             "DOMAIN-REGEX" => Predicate::DomainRegex(regex()?),
             "DOMAIN-WILDCARD" => {
                 let name = value.trim_end_matches('.').to_ascii_lowercase();
-                let pattern = regex::escape(&name).replace(r"\*", ".*").replace(r"\?", ".");
+                let pattern = regex::escape(&name)
+                    .replace(r"\*", ".*")
+                    .replace(r"\?", ".");
                 Predicate::DomainRegex(regex::Regex::new(&format!("^{pattern}$"))?)
             }
             "DST-IP-CIDR" | "DST-IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => Predicate::Cidr {
@@ -136,7 +141,10 @@ impl<'a> Parser<'a> {
                 let ip: std::net::IpAddr = ip.trim().parse()?;
                 let len: u32 = len.trim().parse()?;
                 let max = if ip.is_ipv6() { 128 } else { 32 };
-                ensure!((1..=max).contains(&len), "suffix length must be within 1..={max}");
+                ensure!(
+                    (1..=max).contains(&len),
+                    "suffix length must be within 1..={max}"
+                );
                 let mask = u128::MAX >> (128 - len);
                 Predicate::Ip {
                     test: IpTest::Suffix {
@@ -178,7 +186,10 @@ impl<'a> Parser<'a> {
             "DSCP" => {
                 self.ingress = true;
                 let ranges = ranges::<u8>(value)?;
-                ensure!(ranges.iter().all(|r| *r.end() < 64), "DSCP must be within 0..=63");
+                ensure!(
+                    ranges.iter().all(|r| *r.end() < 64),
+                    "DSCP must be within 0..=63"
+                );
                 Predicate::Origin(OriginTest::Dscp(ranges))
             }
             "FWMARK" => {

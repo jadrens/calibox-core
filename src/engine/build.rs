@@ -128,9 +128,16 @@ impl Engine {
             &groups,
         )?;
         for setting in ["load-asndata", "load-geoip", "load-geosite"] {
-            let rules = router.ignored().iter().filter(|ignored| ignored.setting == setting).count();
+            let rules = router
+                .ignored()
+                .iter()
+                .filter(|ignored| ignored.setting == setting)
+                .count();
             if rules > 0 {
-                tracing::warn!(rules, "rules are left out because perf.route.{setting} is off");
+                tracing::warn!(
+                    rules,
+                    "rules are left out because perf.route.{setting} is off"
+                );
             }
         }
         // Unchanged settings keep the learned bandwidth and the filled buckets.
@@ -423,13 +430,11 @@ impl Engine {
             .iter()
             .filter_map(|i| {
                 let node = &i.node;
-                let inline_users = matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
-                    .then(|| node.option("users").and_then(Value::as_array))
-                    .flatten();
-                let len = node
-                    .accounts
-                    .len()
-                    .max(inline_users.map_or(0, Vec::len));
+                let inline_users =
+                    matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
+                        .then(|| node.option("users").and_then(Value::as_array))
+                        .flatten();
+                let len = node.accounts.len().max(inline_users.map_or(0, Vec::len));
                 let list: Vec<_> = (0..len)
                     .map(|index| {
                         if let Some(acc_name) =
@@ -489,7 +494,9 @@ impl Engine {
             (None, crate::state::SavedRuntimeConfig::default())
         };
         let has_any_users = !cfg.users.is_empty() || !inbound_users.is_empty();
-        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users, cfg.perf.route);
+        let mut resolved_stats = cfg
+            .stats
+            .resolve(cfg.api.enable, has_any_users, cfg.perf.route);
         if let Some(p) = saved_runtime.stats_persist {
             resolved_stats.persist = p;
         }
@@ -565,10 +572,14 @@ impl Engine {
             if !initial_sniffing {
                 tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
             } else if perf.route.find_protocol == FindMode::Off {
-                tracing::warn!("PROTOCOL rules match nothing while perf.route.find-protocol is off");
+                tracing::warn!(
+                    "PROTOCOL rules match nothing while perf.route.find-protocol is off"
+                );
             }
         }
-        let process = saved_runtime.find_process.unwrap_or(perf.route.find_process);
+        let process = saved_runtime
+            .find_process
+            .unwrap_or(perf.route.find_process);
         if resolved_stats.apps
             && (process == FindMode::Off || perf.route.find_socket == FindMode::Off)
         {
@@ -592,7 +603,9 @@ impl Engine {
             log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
             process,
             sniffing: initial_sniffing,
-            unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
+            unified_delay: saved_runtime
+                .unified_delay
+                .unwrap_or(cfg.config.unified_delay),
         }));
         let router = Arc::new(parking_lot::RwLock::new(Arc::new(router)));
         let groups = Arc::new(groups);
@@ -619,15 +632,24 @@ impl Engine {
         // The nodes hold the resolver, so it must not keep them alive.
         let weak = Arc::downgrade(&dns_route);
         dns.set_route(Box::new(move |domain, origin| {
-            weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
+            weak.upgrade()
+                .ok_or(calibox_dns::Retired)?
+                .route(domain, origin)
         }));
         if !dns_route.quic_nodes.is_empty() {
             let weak = Arc::downgrade(&dns_route);
             dns.set_prefer_quic(Box::new(move |domain| weak.upgrade()?.prefer_quic(domain)));
         }
-        for name in cfg.dns.ns.iter().filter_map(|raw| calibox_dns::outbound_server(raw)) {
+        for name in cfg
+            .dns
+            .ns
+            .iter()
+            .filter_map(|raw| calibox_dns::outbound_server(raw))
+        {
             anyhow::ensure!(
-                cfg.outbounds.iter().any(|node| node.name == name && node.kind == "tailscale"),
+                cfg.outbounds
+                    .iter()
+                    .any(|node| node.name == name && node.kind == "tailscale"),
                 "dns.ns: ts://{name} is not the name of a Tailscale outbound"
             );
         }
@@ -800,7 +822,10 @@ fn add_ignored(
     inactive: &mut Vec<calibox_route::InactiveRouteRule>,
 ) {
     for rule in dynamic.iter().filter(|rule| rule.enabled) {
-        let ignored = router.ignored().iter().find(|ignored| ignored.rule == rule.rule.trim());
+        let ignored = router
+            .ignored()
+            .iter()
+            .find(|ignored| ignored.rule == rule.rule.trim());
         if let Some(ignored) = ignored
             && !inactive.iter().any(|item| item.id == rule.id)
         {

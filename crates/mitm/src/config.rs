@@ -248,7 +248,8 @@ mod tests {
             ..Default::default()
         };
         cfg.validate().unwrap();
-        let rt = crate::MitmRuntime::new(&cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap();
+        let rt = crate::MitmRuntime::new(&cfg, &CaptureConfig::default(), dir.path(), true, None)
+            .unwrap();
         assert!(rt.should_intercept("api.module.test"));
         assert!(!rt.should_intercept("blocked.module.test"));
 

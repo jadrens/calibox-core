@@ -225,7 +225,10 @@ impl Outbound {
         Ok(Self {
             config: Arc::new(DialConfig {
                 tls,
-                sni: config.tls.server_name.unwrap_or_else(|| config.server.clone()),
+                sni: config
+                    .tls
+                    .server_name
+                    .unwrap_or_else(|| config.server.clone()),
                 server: config.server,
                 port: config.port,
                 password: auth::credential(&config.password)?,
@@ -310,10 +313,7 @@ impl Outbound {
             return;
         }
         let failures = session.record_failure();
-        if failures >= ZOMBIE_FAILURE_THRESHOLD
-            || is_connection_error(err)
-            || !session.usable()
-        {
+        if failures >= ZOMBIE_FAILURE_THRESHOLD || is_connection_error(err) || !session.usable() {
             tracing::debug!(failures, %err, "evicting unresponsive HY2 session");
             self.evict_session(session);
         }

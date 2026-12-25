@@ -187,18 +187,16 @@ pub async fn associate(
         let mut connected = None;
         for addr in addresses {
             let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-            let socket = match calibox_transport::net::udp_socket_with_bind(
-                addr.is_ipv4(),
-                &outbound.bind,
-            )
-            .and_then(UdpSocket::from_std)
-            {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
-                }
-            };
+            let socket =
+                match calibox_transport::net::udp_socket_with_bind(addr.is_ipv4(), &outbound.bind)
+                    .and_then(UdpSocket::from_std)
+                {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
             if let Err(error) = socket.connect(addr).await {
                 last_error = Some(error);
                 continue;
@@ -254,14 +252,26 @@ mod tests {
     #[test]
     fn unspecified_port_allows_multiple_client_ports_from_same_ip() {
         let client_ip: IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(source_allowed("127.0.0.1:40001".parse().unwrap(), client_ip, 0));
-        assert!(source_allowed("127.0.0.1:40002".parse().unwrap(), client_ip, 0));
+        assert!(source_allowed(
+            "127.0.0.1:40001".parse().unwrap(),
+            client_ip,
+            0
+        ));
+        assert!(source_allowed(
+            "127.0.0.1:40002".parse().unwrap(),
+            client_ip,
+            0
+        ));
         assert!(source_allowed(
             "[::ffff:127.0.0.1]:40003".parse().unwrap(),
             client_ip,
             0
         ));
-        assert!(!source_allowed("127.0.0.2:40001".parse().unwrap(), client_ip, 0));
+        assert!(!source_allowed(
+            "127.0.0.2:40001".parse().unwrap(),
+            client_ip,
+            0
+        ));
 
         // Explicit non-zero port remains enforced.
         assert!(source_allowed(

@@ -180,7 +180,8 @@ impl ClientConfig {
         self.congestion.validate()?;
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -209,9 +210,7 @@ impl ClientConfig {
             ));
         }
         if !(1..=8).contains(&self.sockets) {
-            return Err(AdtpError::InvalidConfig(
-                "sockets must be in 1..=8".into(),
-            ));
+            return Err(AdtpError::InvalidConfig("sockets must be in 1..=8".into()));
         }
         if self.hop_interval_sec != 0 && !(5..=3600).contains(&self.hop_interval_sec) {
             return Err(AdtpError::InvalidConfig(
@@ -409,7 +408,8 @@ impl ServerConfig {
         self.congestion.validate()?;
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {

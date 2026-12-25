@@ -27,7 +27,10 @@ impl Datagram for EchoDatagram {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        self.1.recv().await.ok_or_else(|| anyhow!("echo datagram closed"))
+        self.1
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("echo datagram closed"))
     }
 }
 
@@ -127,7 +130,11 @@ fn test_flow(host: &str, port: u16) -> Flow {
 }
 
 async fn roundtrip_tcp(outbound: &Outbound, msg: &[u8]) -> Result<()> {
-    let mut stream = timeout(Duration::from_secs(5), outbound.connect(test_flow("echo.example", 80))).await??;
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        outbound.connect(test_flow("echo.example", 80)),
+    )
+    .await??;
     stream.write_all(msg).await?;
     stream.flush().await?;
     let mut got = vec![0u8; msg.len()];
@@ -561,8 +568,9 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
     let (cert_b, key_b) = ca.sign_leaf(vec!["dup.example".into()])?;
     let uuid = uuid::Uuid::from_bytes([7u8; 16]).to_string();
     let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 32]);
-    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([5u8; 32])).to_bytes());
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([5u8; 32])).to_bytes(),
+    );
 
     // Outbound semantic rejections.
     let bad_proxies = [
@@ -819,7 +827,9 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
     let no_udp_ln = no_udp_srv.bind("127.0.0.1:0".parse()?).await?;
     let no_udp_addr = no_udp_ln.local_addr()?;
     let srv2 = tokio::spawn(async move {
-        no_udp_srv.serve(no_udp_ln, "vless-no-udp".into(), handler).await
+        no_udp_srv
+            .serve(no_udp_ln, "vless-no-udp".into(), handler)
+            .await
     });
     let mut conn2 = tokio::net::TcpStream::connect(no_udp_addr).await?;
     conn2.write_all(&req).await?;

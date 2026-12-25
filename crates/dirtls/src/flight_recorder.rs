@@ -384,7 +384,8 @@ mod imp {
         pub(crate) fn event(&mut self, name: &'static str, detail: impl FnOnce() -> String) {
             if self.events.len() < MAX_EVENTS {
                 let d: String = detail().chars().take(160).collect();
-                self.events.push((self.started.elapsed().as_millis() as u64, name, d));
+                self.events
+                    .push((self.started.elapsed().as_millis() as u64, name, d));
             }
         }
 
@@ -521,8 +522,14 @@ mod imp {
 
         #[test]
         fn extracts_key_share_groups_safely() {
-            assert_eq!(extract_key_share_groups(&sample_hello(0x0018, 97)), vec!["0x0018"]);
-            assert_eq!(extract_key_share_groups(&sample_hello(0x11ec, 1216)), vec!["0x11ec"]);
+            assert_eq!(
+                extract_key_share_groups(&sample_hello(0x0018, 97)),
+                vec!["0x0018"]
+            );
+            assert_eq!(
+                extract_key_share_groups(&sample_hello(0x11ec, 1216)),
+                vec!["0x11ec"]
+            );
             assert!(extract_key_share_groups(&[]).is_empty());
             assert!(extract_key_share_groups(&[22, 3, 1, 0, 5, 1]).is_empty());
         }

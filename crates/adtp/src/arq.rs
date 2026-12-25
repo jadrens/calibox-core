@@ -560,7 +560,8 @@ impl ArqSender {
                     newly_acked = true;
                     let pkt = entry.pkt;
                     if !pkt.is_pmtud_probe {
-                        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes as u64);
+                        self.bytes_in_flight =
+                            self.bytes_in_flight.saturating_sub(pkt.bytes as u64);
                         outcome.physical_acked_wire_bytes += pkt.bytes as u64;
                         if !pkt.is_fec_repair {
                             outcome.physical_acked_bytes += pkt.bytes as u64;
@@ -584,7 +585,8 @@ impl ArqSender {
                             None => true,
                             Some((prev_del, prev_sent, _, _, _)) => {
                                 entry.delivered_at_send > prev_del
-                                    || (entry.delivered_at_send == prev_del && pkt.sent_at > prev_sent)
+                                    || (entry.delivered_at_send == prev_del
+                                        && pkt.sent_at > prev_sent)
                             }
                         };
                         if replace {
@@ -608,7 +610,8 @@ impl ArqSender {
                     // cross-socket RTT skew never inflates `reo_extra_grace`.
                     let multi_path = self.paths.len() > 1;
                     let path_prev_max = if multi_path {
-                        self.path_get(pkt.path_id).and_then(|p| p.largest_phys_acked)
+                        self.path_get(pkt.path_id)
+                            .and_then(|p| p.largest_phys_acked)
                     } else {
                         prev_largest_phys
                     };
@@ -619,7 +622,8 @@ impl ArqSender {
                         && !pkt.is_fec_repair
                     {
                         let excess_us = rtt_sample_us.saturating_sub(self.rtt.min_rtt_us);
-                        let reo_cap = if self.total_spurious_losses.saturating_mul(2) >= self.total_lost.max(1)
+                        let reo_cap = if self.total_spurious_losses.saturating_mul(2)
+                            >= self.total_lost.max(1)
                             || self.total_lost == 0
                         {
                             Duration::from_millis(450)
@@ -684,7 +688,8 @@ impl ArqSender {
                 && now > first_ack_at
                 && delivered.saturating_sub(first_ack_bytes) >= 4_000
             {
-                let post_idle_ack_us = now.saturating_duration_since(first_ack_at).as_micros() as u64;
+                let post_idle_ack_us =
+                    now.saturating_duration_since(first_ack_at).as_micros() as u64;
                 let post_idle_bytes = delivered.saturating_sub(first_ack_bytes);
                 let send_us = send_elapsed.as_micros() as u64;
                 let post_idle_min_us = 2_000u64;
@@ -709,7 +714,8 @@ impl ArqSender {
                     };
                 }
             } else if delivered >= 4_000 && interval_us >= min_interval_us {
-                let rate_bps = ((u128::from(delivered) * 1_000_000) / u128::from(interval_us)) as u64;
+                let rate_bps =
+                    ((u128::from(delivered) * 1_000_000) / u128::from(interval_us)) as u64;
                 outcome.rate_sample = DeliveryRateSample {
                     delivery_rate_bps: rate_bps,
                     is_app_limited,
@@ -777,7 +783,10 @@ impl ArqSender {
         if self.in_flight.is_empty() {
             self.last_ack_eliciting_sent = None;
         }
-        self.largest_acked = Some(self.largest_acked.map_or(largest_acked, |c| c.max(largest_acked)));
+        self.largest_acked = Some(
+            self.largest_acked
+                .map_or(largest_acked, |c| c.max(largest_acked)),
+        );
         self.scratch_pns = keys;
 
         // 3) Detect losses via RACK-TLP (+ T_fec_grace in FEC mode, 0 in Retransmit mode).
@@ -842,9 +851,19 @@ impl ArqSender {
                         + effective_reo
                         + (jitter_margin / 2);
                     let stalled_d = d.max(Duration::from_micros(base_rtt_us * 2 + 25_000));
-                    (ps.largest_acked, if ps.largest_acked.is_some_and(|l| l > pn) { d } else { stalled_d })
+                    (
+                        ps.largest_acked,
+                        if ps.largest_acked.is_some_and(|l| l > pn) {
+                            d
+                        } else {
+                            stalled_d
+                        },
+                    )
                 } else {
-                    (None, loss_delay.max(Duration::from_micros(base_rtt_us * 2 + 25_000)))
+                    (
+                        None,
+                        loss_delay.max(Duration::from_micros(base_rtt_us * 2 + 25_000)),
+                    )
                 }
             } else {
                 (Some(largest), loss_delay)
@@ -996,7 +1015,11 @@ impl ArqSender {
         while self.recently_lost.len() > 4096 {
             self.recently_lost.pop_first();
         }
-        if probes.is_empty() { None } else { Some(probes) }
+        if probes.is_empty() {
+            None
+        } else {
+            Some(probes)
+        }
     }
 }
 
@@ -1053,7 +1076,13 @@ impl AckReceiver {
 
     /// Record a physically received packet (`is_fec_repair`: true for `FLAG_FEC_REPAIR` packets,
     /// which are tracked in wire PN order so interleaved repairs never look like data gaps).
-    pub fn on_physical_recv(&mut self, pn: u64, ack_eliciting: bool, is_fec_repair: bool, now: Instant) {
+    pub fn on_physical_recv(
+        &mut self,
+        pn: u64,
+        ack_eliciting: bool,
+        is_fec_repair: bool,
+        now: Instant,
+    ) {
         self.fec_recovered.remove(&pn);
         let inserted = self.phys_received.insert(pn);
         if inserted {
@@ -1292,13 +1321,7 @@ mod tests {
 
         // Peer received 1, 2, 4, 5 physically and recovered 3 via FEC.
         let ack_time = now + Duration::from_millis(40);
-        let outcome = sender.on_ack_received(
-            5,
-            1_000,
-            &[(4, 2), (1, 2)],
-            &[(3, 1)],
-            ack_time,
-        );
+        let outcome = sender.on_ack_received(5, 1_000, &[(4, 2), (1, 2)], &[(3, 1)], ack_time);
 
         assert_eq!(outcome.physical_acked_packets, 4);
         assert_eq!(outcome.fec_recovered_packets, 1);
@@ -1331,7 +1354,8 @@ mod tests {
         }
 
         // At t+10ms (< fec_grace 30ms), ACK 2..=5 arrives: PN 1 must NOT be declared lost yet!
-        let out_early = sender.on_ack_received(5, 0, &[(2, 4)], &[], now + Duration::from_millis(10));
+        let out_early =
+            sender.on_ack_received(5, 0, &[(2, 4)], &[], now + Duration::from_millis(10));
         assert!(out_early.lost_packets.is_empty());
 
         // At t+40ms (>= fec_grace 30ms), detect_losses declares PN 1 lost.
@@ -1519,7 +1543,8 @@ mod tests {
         // First ACK arrives 1 RTT (120 ms) later with the first 2 packets.
         let _ = sender.on_ack_received(2, 0, &[(1, 2)], &[], t0 + Duration::from_millis(120));
         // Remaining 52 packets arrive over the next 5.2 ms.
-        let out = sender.on_ack_received(54, 0, &[(3, 52)], &[], t0 + Duration::from_micros(125_200));
+        let out =
+            sender.on_ack_received(54, 0, &[(3, 52)], &[], t0 + Duration::from_micros(125_200));
         assert!(
             out.rate_sample.delivery_rate_bps >= 8_000_000,
             "post-idle rate sample must exclude propagation RTT, got {} B/s",
@@ -1535,7 +1560,10 @@ mod tests {
         // PN 2 is a repair packet, PN 3 is the next data packet.
         rx.on_physical_recv(2, false, true, t0);
         rx.on_physical_recv(3, true, false, t0);
-        assert!(!rx.ack_immediate, "interleaved FEC repair PN must not look like a data gap");
+        assert!(
+            !rx.ack_immediate,
+            "interleaved FEC repair PN must not look like a data gap"
+        );
     }
 
     #[test]

@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::time::timeout;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
@@ -22,8 +24,7 @@ use crate::capture::{
 use crate::matcher::normalize_host;
 use crate::rewrite::{
     ContentEncodingKind, decompress_deflate, decompress_gzip, header_value, is_valid_header_name,
-    restrict_accept_encoding,
-    is_valid_header_value, parse_content_encoding,
+    is_valid_header_value, parse_content_encoding, restrict_accept_encoding,
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -216,7 +217,10 @@ fn parse_tls_client_hello(data: &[u8]) -> (Option<String>, Vec<String>, Option<S
     let Some(&sid_len_u8) = record.get(pos) else {
         return (sni, alpn, version);
     };
-    let Some(next) = pos.checked_add(1).and_then(|p| p.checked_add(usize::from(sid_len_u8))) else {
+    let Some(next) = pos
+        .checked_add(1)
+        .and_then(|p| p.checked_add(usize::from(sid_len_u8)))
+    else {
         return (sni, alpn, version);
     };
     pos = next;
@@ -231,7 +235,10 @@ fn parse_tls_client_hello(data: &[u8]) -> (Option<String>, Vec<String>, Option<S
     let Some(&comp_len_u8) = record.get(pos) else {
         return (sni, alpn, version);
     };
-    let Some(next) = pos.checked_add(1).and_then(|p| p.checked_add(usize::from(comp_len_u8))) else {
+    let Some(next) = pos
+        .checked_add(1)
+        .and_then(|p| p.checked_add(usize::from(comp_len_u8)))
+    else {
         return (sni, alpn, version);
     };
     pos = next;
@@ -484,9 +491,10 @@ where
     // `initial_bytes` was a partial/fragmented ClientHello (e.g. Fake-IP fallback in `host`),
     // we still recover the real ClientHello SNI for both leaf cert generation and upstream SNI.
     let (client_tls, effective_host) = timeout(TLS_HANDSHAKE_TIMEOUT, async {
-        let start_handshake = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), prefixed)
-            .await
-            .context("MITM client TLS ClientHello read failed")?;
+        let start_handshake =
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), prefixed)
+                .await
+                .context("MITM client TLS ClientHello read failed")?;
         let effective_host = start_handshake
             .client_hello()
             .server_name()
@@ -682,29 +690,32 @@ where
                 RequestBodyMode::Buffered(buf)
             }
             BodyFraming::ContentLength(n) => RequestBodyMode::StreamContentLength(n),
-            BodyFraming::Chunked => match read_chunked_bounded(&mut client, max_body_size, io_timeout).await {
-                Ok(ChunkedRead::Complete(decoded)) => {
-                    req.headers
-                        .retain(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding"));
-                    crate::rewrite::set_header(
-                        &mut req.headers,
-                        "Content-Length",
-                        decoded.len().to_string(),
-                    );
-                    RequestBodyMode::Buffered(decoded)
+            BodyFraming::Chunked => {
+                match read_chunked_bounded(&mut client, max_body_size, io_timeout).await {
+                    Ok(ChunkedRead::Complete(decoded)) => {
+                        req.headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding"));
+                        crate::rewrite::set_header(
+                            &mut req.headers,
+                            "Content-Length",
+                            decoded.len().to_string(),
+                        );
+                        RequestBodyMode::Buffered(decoded)
+                    }
+                    Ok(ChunkedRead::Exceeded {
+                        buffered,
+                        remaining_in_chunk,
+                    }) => RequestBodyMode::StreamChunked {
+                        buffered,
+                        remaining_in_chunk,
+                    },
+                    Err(err) => {
+                        let _ = send_bad_request(client.get_mut(), &format!("{err:#}"), io_timeout)
+                            .await;
+                        return Err(err);
+                    }
                 }
-                Ok(ChunkedRead::Exceeded {
-                    buffered,
-                    remaining_in_chunk,
-                }) => RequestBodyMode::StreamChunked {
-                    buffered,
-                    remaining_in_chunk,
-                },
-                Err(err) => {
-                    let _ = send_bad_request(client.get_mut(), &format!("{err:#}"), io_timeout).await;
-                    return Err(err);
-                }
-            },
+            }
             BodyFraming::UntilEof => RequestBodyMode::Buffered(Vec::new()),
         };
 
@@ -1022,9 +1033,11 @@ where
         if resp.status == 101 {
             let orig_resp_headers = track_diff.then(|| resp.headers.clone());
             if runtime.is_mitm_enabled()
-                && runtime
-                    .rewrite()
-                    .apply_response_headers(&url, &mut resp.headers, &mut matched_rules)
+                && runtime.rewrite().apply_response_headers(
+                    &url,
+                    &mut resp.headers,
+                    &mut matched_rules,
+                )
             {
                 rewritten = true;
                 if let Some(orig) = orig_resp_headers {
@@ -1104,12 +1117,20 @@ where
                 write_all_timeout(&mut client_inner, &up_buf, io_timeout).await?;
                 flush_timeout(&mut client_inner, io_timeout).await?;
             }
-            relay_upgraded(client_inner, up_inner, |_| {}, |_| {}, UPGRADED_HALF_CLOSE_GRACE).await;
+            relay_upgraded(
+                client_inner,
+                up_inner,
+                |_| {},
+                |_| {},
+                UPGRADED_HALF_CLOSE_GRACE,
+            )
+            .await;
             return Ok(());
         }
 
         let resp_close = wants_close(&resp.version, &resp.headers);
-        let resp_framing = parse_response_body_framing(&req.method, resp.status, &mut resp.headers)?;
+        let resp_framing =
+            parse_response_body_framing(&req.method, resp.status, &mut resp.headers)?;
 
         // Apply response header rewrites before deciding streaming/buffering.
         let orig_resp_headers = track_diff.then(|| resp.headers.clone());
@@ -1216,14 +1237,9 @@ where
                 } else {
                     0
                 };
-                let preview = copy_exact_with_preview(
-                    up,
-                    client.get_mut(),
-                    cl,
-                    preview_cap,
-                    io_timeout,
-                )
-                .await?;
+                let preview =
+                    copy_exact_with_preview(up, client.get_mut(), cl, preview_cap, io_timeout)
+                        .await?;
                 flush_timeout(client.get_mut(), io_timeout).await?;
                 (preview, cl, false)
             }
@@ -1678,8 +1694,13 @@ impl WsFrameParser {
         while !data.is_empty() || self.pending.as_ref().is_some_and(|f| f.payload_len == 0) {
             if let Some(frame) = &mut self.pending {
                 let remaining = frame.payload_len - frame.received;
-                let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(data.len());
-                let keep = self.max_payload.saturating_sub(frame.stored.len()).min(take);
+                let take = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let keep = self
+                    .max_payload
+                    .saturating_sub(frame.stored.len())
+                    .min(take);
                 frame.stored.extend_from_slice(&data[..keep]);
                 frame.received += take as u64;
                 data = &data[take..];
@@ -1808,8 +1829,12 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    async fn pump<R, W>(mut reader: R, mut writer: W, total: &AtomicUsize, on_data: &mut impl FnMut(&[u8]))
-    where
+    async fn pump<R, W>(
+        mut reader: R,
+        mut writer: W,
+        total: &AtomicUsize,
+        on_data: &mut impl FnMut(&[u8]),
+    ) where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
@@ -2106,7 +2131,8 @@ where
                 };
                 let summary = if frames == 0 && server_ssh_banner.is_some() {
                     "SSH Server Banner".to_owned()
-                } else if frames == 0 && tag == "tls" && n >= 2 && buf[0] == 0x16 && buf[1] == 0x03 {
+                } else if frames == 0 && tag == "tls" && n >= 2 && buf[0] == 0x16 && buf[1] == 0x03
+                {
                     "TLS ServerHello".to_owned()
                 } else {
                     format!("{} s2c ({n} B)", tag.to_ascii_uppercase())
@@ -2253,7 +2279,9 @@ fn collect_transfer_codings(headers: &[(String, String)]) -> Option<Vec<String>>
     if present { Some(codings) } else { None }
 }
 
-fn parse_and_normalize_content_length(headers: &mut Vec<(String, String)>) -> Result<Option<usize>> {
+fn parse_and_normalize_content_length(
+    headers: &mut Vec<(String, String)>,
+) -> Result<Option<usize>> {
     let mut parsed: Option<usize> = None;
     let mut count = 0usize;
     for (k, v) in headers.iter() {
@@ -3065,7 +3093,10 @@ mod tests {
         );
 
         // HTTP and short non-HTTP reads.
-        assert_eq!(detect_protocol(b"GET / HTTP/1.1\r\n"), DetectedProtocol::Http);
+        assert_eq!(
+            detect_protocol(b"GET / HTTP/1.1\r\n"),
+            DetectedProtocol::Http
+        );
         assert_eq!(detect_protocol(b"GET"), DetectedProtocol::Other);
         assert_eq!(detect_protocol(b""), DetectedProtocol::Other);
     }
@@ -3111,7 +3142,14 @@ mod tests {
             ..Default::default()
         };
         let runtime = Arc::new(
-            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), false, None).unwrap(),
+            MitmRuntime::new(
+                &mitm_cfg,
+                &CaptureConfig::default(),
+                dir.path(),
+                false,
+                None,
+            )
+            .unwrap(),
         );
         let ca_pem = runtime.ca().unwrap().ca_cert_pem().to_owned();
         let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap();
@@ -3189,7 +3227,9 @@ mod tests {
 
     fn test_runtime(mitm_cfg: MitmConfig) -> Arc<MitmRuntime> {
         let dir = tempfile::tempdir().unwrap();
-        Arc::new(MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap())
+        Arc::new(
+            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap(),
+        )
     }
 
     async fn run_single_bad_request(raw_req: &[u8]) -> String {
@@ -3299,10 +3339,7 @@ mod tests {
                     "HEAD /meta HTTP/1.1",
                     "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n",
                 ),
-                (
-                    "GET /empty HTTP/1.1",
-                    "HTTP/1.1 204 No Content\r\n\r\n",
-                ),
+                ("GET /empty HTTP/1.1", "HTTP/1.1 204 No Content\r\n\r\n"),
                 (
                     "GET /cached HTTP/1.1",
                     "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\n\r\n",
@@ -3325,7 +3362,11 @@ mod tests {
                         break;
                     }
                 }
-                up_reader.get_mut().write_all(raw_resp.as_bytes()).await.unwrap();
+                up_reader
+                    .get_mut()
+                    .write_all(raw_resp.as_bytes())
+                    .await
+                    .unwrap();
                 up_reader.get_mut().flush().await.unwrap();
             }
         });
@@ -3359,8 +3400,16 @@ mod tests {
         assert!(resp_str.contains("HTTP/1.1 103 Early Hints\r\n"));
         assert!(resp_str.contains("HTTP/1.1 100 Continue\r\n"));
         assert!(resp_str.contains("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
-        assert!(resp_str.contains("HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\nHTTP/1.1 204 No Content"));
-        assert!(resp_str.contains("HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\n\r\nHTTP/1.1 200 OK"));
+        assert!(
+            resp_str.contains(
+                "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\nHTTP/1.1 204 No Content"
+            )
+        );
+        assert!(
+            resp_str.contains(
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\n\r\nHTTP/1.1 200 OK"
+            )
+        );
         assert!(resp_str.ends_with("done"));
 
         proxy_task.await.unwrap().unwrap();
@@ -3436,11 +3485,7 @@ mod tests {
             up_io.flush().await.unwrap();
 
             // Read client's early pipelined frame (may arrive after headers) + second frame.
-            let header_end = collected
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .unwrap()
-                + 4;
+            let header_end = collected.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let mut client_frames = collected[header_end..].to_vec();
             while !client_frames.ends_with(b"CLIENT_SECOND") {
                 let n = up_io.read(&mut buf).await.unwrap();
@@ -3477,7 +3522,10 @@ mod tests {
 
         let mut received = Vec::new();
         let mut tmp = [0u8; 1024];
-        while !received.windows(b"SERVER_EARLY_FRAME".len()).any(|w| w == b"SERVER_EARLY_FRAME") {
+        while !received
+            .windows(b"SERVER_EARLY_FRAME".len())
+            .any(|w| w == b"SERVER_EARLY_FRAME")
+        {
             let n = client_io.read(&mut tmp).await.unwrap();
             assert!(n > 0);
             received.extend_from_slice(&tmp[..n]);
@@ -3496,7 +3544,8 @@ mod tests {
     #[tokio::test]
     async fn chunked_extensions_trailers_overflow_malformed_and_streaming_passthrough() {
         // 1. Valid chunk extensions + trailers
-        let wire = b"5;ext=foo\r\nhello\r\n6 ; bar=baz\r\n world\r\n0;last=1\r\nX-Trailer: ok\r\n\r\n";
+        let wire =
+            b"5;ext=foo\r\nhello\r\n6 ; bar=baz\r\n world\r\n0;last=1\r\nX-Trailer: ok\r\n\r\n";
         let mut reader = BufReader::new(&wire[..]);
         let res = read_chunked_bounded(&mut reader, 1024, Duration::from_secs(1))
             .await
@@ -3516,7 +3565,10 @@ mod tests {
         );
 
         // 3. Hex size overflow / signed chunk size must error
-        for bad_size in [&b"ffffffffffffffffffffffff\r\n"[..], &b"+5\r\nhello\r\n0\r\n\r\n"[..]] {
+        for bad_size in [
+            &b"ffffffffffffffffffffffff\r\n"[..],
+            &b"+5\r\nhello\r\n0\r\n\r\n"[..],
+        ] {
             let mut reader = BufReader::new(bad_size);
             assert!(
                 read_chunked_bounded(&mut reader, 1024, Duration::from_secs(1))
@@ -3711,7 +3763,10 @@ mod tests {
             seen.extend_from_slice(&buf[..n]);
         }
         let head = String::from_utf8(seen).unwrap();
-        assert!(head.contains("Accept-Encoding: gzip, deflate\r\n"), "{head}");
+        assert!(
+            head.contains("Accept-Encoding: gzip, deflate\r\n"),
+            "{head}"
+        );
 
         up_io
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"vip\":false}")
@@ -3757,7 +3812,12 @@ mod tests {
         stream.extend(ws_frame(0x1, b"after", true));
 
         // Odd-sized pieces so headers and payloads straddle reads.
-        let mut parser = WsFrameParser::new("c2s", id, store.max_capture_body(), Arc::new(AtomicU64::new(0)));
+        let mut parser = WsFrameParser::new(
+            "c2s",
+            id,
+            store.max_capture_body(),
+            Arc::new(AtomicU64::new(0)),
+        );
         for piece in stream.chunks(7919) {
             parser.feed(piece, &store);
         }
@@ -3844,19 +3904,29 @@ mod tests {
                 .unwrap();
             // A quiet SSE stream between two events.
             tokio::time::sleep(HTTP_IDLE_TIMEOUT * 3).await;
-            up_io.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n").await.unwrap();
+            up_io
+                .write_all(b"7\r\nsecond\n\r\n0\r\n\r\n")
+                .await
+                .unwrap();
             up_io
         });
         let mut got = Vec::new();
         let mut buf = [0u8; 1024];
         while !got.ends_with(b"0\r\n\r\n") {
             let n = client_io.read(&mut buf).await.unwrap();
-            assert!(n > 0, "proxy closed early: {}", String::from_utf8_lossy(&got));
+            assert!(
+                n > 0,
+                "proxy closed early: {}",
+                String::from_utf8_lossy(&got)
+            );
             got.extend_from_slice(&buf[..n]);
         }
         let text = String::from_utf8(got).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
-        assert!(text.contains("first\n") && text.contains("second\n"), "{text}");
+        assert!(
+            text.contains("first\n") && text.contains("second\n"),
+            "{text}"
+        );
         drop(client_io);
         drop(upstream.await.unwrap());
         proxy_task.await.unwrap().unwrap();
@@ -3927,9 +3997,13 @@ mod tests {
         // Partial TLS ClientHello records require more bytes until complete or SNI parsed.
         assert!(needs_more_protocol_bytes(&[0x16]));
         assert!(needs_more_protocol_bytes(&[0x16, 0x03, 0x01]));
-        assert!(needs_more_protocol_bytes(&[0x16, 0x03, 0x01, 0x00, 0xc8, 0x01, 0x00]));
+        assert!(needs_more_protocol_bytes(&[
+            0x16, 0x03, 0x01, 0x00, 0xc8, 0x01, 0x00
+        ]));
         // Non-ClientHello TLS handshake record (ServerHello = 0x02) does not need more bytes.
-        assert!(!needs_more_protocol_bytes(&[0x16, 0x03, 0x03, 0x00, 0x20, 0x02]));
+        assert!(!needs_more_protocol_bytes(&[
+            0x16, 0x03, 0x03, 0x00, 0x20, 0x02
+        ]));
         // Complete record without SNI stops requesting more bytes once record length is reached.
         let complete_no_sni = [0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00];
         assert!(!needs_more_protocol_bytes(&complete_no_sni));
@@ -3943,7 +4017,10 @@ mod tests {
         let mut out = Vec::new();
         prefixed.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"hello-prefix");
-        assert!(prefixed.prefix.is_empty(), "prefix buffer should be freed after drain");
+        assert!(
+            prefixed.prefix.is_empty(),
+            "prefix buffer should be freed after drain"
+        );
 
         // Also verify exact ordering when inner stream has trailing bytes.
         let (mut writer2, reader2) = duplex(64);

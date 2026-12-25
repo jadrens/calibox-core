@@ -65,7 +65,10 @@ impl Expr {
     pub fn rules(&self, target: &str, resolve: bool) -> Vec<String> {
         match self {
             Self::Any => vec![format!("MATCH,{target}")],
-            Self::Or(items) => items.iter().flat_map(|e| e.rules(target, resolve)).collect(),
+            Self::Or(items) => items
+                .iter()
+                .flat_map(|e| e.rules(target, resolve))
+                .collect(),
             Self::Ip { kind, value } if !resolve => {
                 vec![format!("{kind},{value},{target},no-resolve")]
             }
@@ -164,7 +167,11 @@ pub fn network(items: &[String]) -> Option<Expr> {
         .collect();
     names.sort();
     names.dedup();
-    if names.iter().any(|n| !matches!(n.as_str(), "TCP" | "UDP" | "ICMP")) || names.is_empty() {
+    if names
+        .iter()
+        .any(|n| !matches!(n.as_str(), "TCP" | "UDP" | "ICMP"))
+        || names.is_empty()
+    {
         return None;
     }
     if names.len() >= 2 && names[names.len() - 2..] == ["TCP", "UDP"] {

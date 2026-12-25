@@ -12,8 +12,8 @@ use allocation::AddressSpace;
 pub use allocation::{AllocationMode, FakeIp};
 pub use cache::{Algorithm, Cache};
 pub use hosts::{Addresses, Hosts};
-pub use quic::PreferQuic;
 pub use lab::{DnsLabConfig, DnsLabQ2Type, DnsLabStrategy, build_lab_dns_query};
+pub use quic::PreferQuic;
 mod server;
 mod tunnel;
 mod upstream;
@@ -129,7 +129,9 @@ impl Default for Config {
     }
 }
 
-fn dns_route<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
+fn dns_route<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Value {
@@ -190,10 +192,10 @@ impl Config {
 
 pub use debug::DnsPerf;
 pub use dial::{FindOutbound, QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
+pub use filter::{CompileRules, RuleMatcher, RuleScope};
 pub use server::{Resolver, prepare, serve};
 pub use tunnel::TunnelResolver;
 pub use upstream::{outbound_server, resolve_ca_in_spec};
-pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
 /// Whether `pattern` is a valid name pattern. Rules are not checked here.
 pub fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {
@@ -408,11 +410,10 @@ impl Pool {
             }
         }
         let mut pool_cache = PoolCache::default();
-        let initial_seq: u64 = tx.query_row(
-            "SELECT coalesce(max(last_used),0) FROM leases",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? as u64;
+        let initial_seq: u64 =
+            tx.query_row("SELECT coalesce(max(last_used),0) FROM leases", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64;
         {
             let mut stmt = tx.prepare(
                 "SELECT slot,domain,expires,ipv4,ipv6 FROM leases WHERE domain IS NOT NULL",
@@ -564,10 +565,7 @@ impl Pool {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let staged_path = parent.join(format!(
-            ".fakeip-snap-{}-{nanos}.db",
-            std::process::id()
-        ));
+        let staged_path = parent.join(format!(".fakeip-snap-{}-{nanos}.db", std::process::id()));
         calibox_transport::protect_database(&staged_path);
         let mut cleanup = TempPathCleanup(Some(staged_path.clone()));
         {
@@ -632,10 +630,8 @@ impl Pool {
         if cfg.cache.restart_ttl == 0 {
             return Ok(());
         }
-        let snap = Connection::open_with_flags(
-            snap_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let snap =
+            Connection::open_with_flags(snap_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         snap.execute_batch("PRAGMA busy_timeout = 2000;")?;
         let saved_at: i64 = snap.query_row(
             "SELECT value FROM restart_meta WHERE key = 'saved_at'",
@@ -938,11 +934,9 @@ impl PoolInner {
         self.cfg.cache.touch(conn, slot, time, true)?;
         let new_expires = time + i64::from(self.cfg.cache.retention);
         let seq = if matches!(self.cfg.cache.algorithm, Algorithm::Lru | Algorithm::Lfu) {
-            conn.query_row(
-                "SELECT last_used FROM leases WHERE slot=?1",
-                [slot],
-                |r| r.get::<_, i64>(0),
-            )? as u64
+            conn.query_row("SELECT last_used FROM leases WHERE slot=?1", [slot], |r| {
+                r.get::<_, i64>(0)
+            })? as u64
         } else {
             0
         };
@@ -965,11 +959,8 @@ impl PoolInner {
                         return Err(first_err);
                     }
                     removed_slots.extend(evicted);
-                    let occupied = conn.query_row(
-                        "SELECT occupied FROM usage WHERE id=1",
-                        [],
-                        |r| r.get(0),
-                    )?;
+                    let occupied =
+                        conn.query_row("SELECT occupied FROM usage WHERE id=1", [], |r| r.get(0))?;
                     space.allocate(conn, self.cfg.fake_ip.mode, occupied)?
                 }
             };
@@ -1293,7 +1284,8 @@ mod tests {
 
     #[test]
     fn reopen_and_switch_modes() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("calibox-reopen-{}.sqlite", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("calibox-reopen-{}.sqlite", std::process::id()));
         let mut cfg = config(
             &["198.18.0.0/29", "2001:2::/64"],
             AllocationMode::Sequential,
@@ -1451,10 +1443,8 @@ mod tests {
 
     #[test]
     fn restart_snapshot_restores_within_ttl_and_discards_after_expiry() -> Result<()> {
-        let snap_path = std::env::temp_dir().join(format!(
-            "calibox-fakeip-restart-{}.db",
-            std::process::id()
-        ));
+        let snap_path =
+            std::env::temp_dir().join(format!("calibox-fakeip-restart-{}.db", std::process::id()));
         remove_snapshot_files(&snap_path);
 
         let mut cfg = Config {
@@ -1470,7 +1460,10 @@ mod tests {
         let pool1 = Pool::open_at(cfg.clone(), t0)?;
         let ip_a = pool1.lease("alpha.example.test", t0, false)?;
         let ip6_a = pool1.lease("alpha.example.test", t0, true)?;
-        assert!(!snap_path.exists(), "must remain purely in-memory during runtime");
+        assert!(
+            !snap_path.exists(),
+            "must remain purely in-memory during runtime"
+        );
 
         pool1.save_restart_snapshot_at(t0)?;
         assert!(snap_path.is_file(), "restart snapshot written on shutdown");

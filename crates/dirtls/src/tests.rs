@@ -63,8 +63,7 @@ fn dirtls_restores_hello_and_rejects_modification() -> Result<()> {
         uuid::Uuid::from_bytes(rand::random()).to_string(),
     )?;
     let tags = HashMap::from([(identity.user, 0)]);
-    let mut sealed =
-        identity.seal(&original, "test.example", 8443, &PublicKey::from(&private))?;
+    let mut sealed = identity.seal(&original, "test.example", 8443, &PublicKey::from(&private))?;
     let opened = identity.open(&sealed, &private, &tags)?;
     assert!(opened.original == original);
     assert_eq!((opened.host.as_str(), opened.port), ("test.example", 8443));
@@ -467,7 +466,8 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
     let static_bind = BindOptions::default()
         .with_ips(Some(Ipv4Addr::LOCALHOST), None)
         .with_routing_mark(Some(0x1357));
-    let outbound_static = crate::Outbound::new(static_mimic_proxy)?.with_bind(static_bind.clone())?;
+    let outbound_static =
+        crate::Outbound::new(static_mimic_proxy)?.with_bind(static_bind.clone())?;
     let crate::OutboundMode::Standard(std_out) = &outbound_static.mode else {
         panic!("expected standard outbound");
     };
@@ -551,14 +551,21 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
     let mut srv_base = calibox_adtp::ServerConfig::default();
     srv_base.carrier = calibox_adtp::CarrierKind::Udp;
     let listen: SocketAddr = "127.0.0.1:8443".parse()?;
-    let prepared_srv =
-        crate::server::prepare_adtp_server_config_with_mark(&srv_base, listen, Some("eth0"), 0x4242)?;
+    let prepared_srv = crate::server::prepare_adtp_server_config_with_mark(
+        &srv_base,
+        listen,
+        Some("eth0"),
+        0x4242,
+    )?;
     assert_eq!(prepared_srv.listen_addr, listen);
     assert_eq!(
         prepared_srv.carrier_options().bind.interface.as_deref(),
         Some("eth0")
     );
-    assert_eq!(prepared_srv.carrier_options().bind.routing_mark, Some(0x4242));
+    assert_eq!(
+        prepared_srv.carrier_options().bind.routing_mark,
+        Some(0x4242)
+    );
 
     let prepared_srv_zero =
         crate::server::prepare_adtp_server_config_with_mark(&srv_base, listen, None, 0)?;

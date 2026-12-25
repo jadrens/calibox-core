@@ -107,7 +107,8 @@ pub(super) struct PathTable {
     rr_batch_left: u8,
     last_selected_id: u16,
     pub(super) path_switches: u64,
-    pub(super) pending_ctrl: VecDeque<(u16, SocketAddr, Arc<dyn PacketCarrier>, crate::wire::Frame)>,
+    pub(super) pending_ctrl:
+        VecDeque<(u16, SocketAddr, Arc<dyn PacketCarrier>, crate::wire::Frame)>,
 }
 
 impl PathTable {
@@ -177,9 +178,15 @@ impl PathTable {
     }
 
     pub(super) fn has_validating_hop(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| matches!(e.state, PathState::Validating { retire_oldest: true, .. }))
+        self.entries.iter().any(|e| {
+            matches!(
+                e.state,
+                PathState::Validating {
+                    retire_oldest: true,
+                    ..
+                }
+            )
+        })
     }
 
     pub(super) fn get_by_id(&self, path_id: u16) -> Option<&PathEntry> {
@@ -394,14 +401,11 @@ impl PathTable {
             tx_packets_since_rx: 0,
         };
         self.path_switches = self.path_switches.saturating_add(1);
-        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3)).clamp(
-            Duration::from_secs(2),
-            Duration::from_secs(6),
-        );
+        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3))
+            .clamp(Duration::from_secs(2), Duration::from_secs(6));
         let promoted_id = path_id;
-        let should_retire = |table: &PathTable| {
-            retire_oldest || table.active_count() > table.desired_active
-        };
+        let should_retire =
+            |table: &PathTable| retire_oldest || table.active_count() > table.desired_active;
         while should_retire(self) && self.active_count() > 1 {
             let Some(old_idx) = self
                 .entries
@@ -442,10 +446,8 @@ impl PathTable {
         if self.active_count() <= 1 {
             return;
         }
-        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3)).clamp(
-            Duration::from_secs(2),
-            Duration::from_secs(6),
-        );
+        let drain_dur = Duration::from_micros(srtt_us.saturating_mul(3))
+            .clamp(Duration::from_secs(2), Duration::from_secs(6));
         if let Some(entry) = self.entries.iter_mut().find(|e| e.path_id == path_id)
             && entry.is_active()
         {
@@ -480,7 +482,10 @@ impl PathTable {
             return self.primary_route();
         }
         if self.rr_batch_left > 0
-            && let Some(e) = self.entries.iter().find(|e| e.path_id == self.last_selected_id && e.is_active())
+            && let Some(e) = self
+                .entries
+                .iter()
+                .find(|e| e.path_id == self.last_selected_id && e.is_active())
         {
             self.rr_batch_left -= 1;
             return TxRoute {
@@ -567,7 +572,8 @@ impl PathTable {
     ) -> (Vec<PathAction>, Vec<u16>) {
         let mut actions = Vec::new();
         let mut retired = Vec::new();
-        let retry_interval = Duration::from_micros(srtt_us.saturating_mul(2)).max(Duration::from_millis(250));
+        let retry_interval =
+            Duration::from_micros(srtt_us.saturating_mul(2)).max(Duration::from_millis(250));
         let dead_idle = (pto * 2).max(Duration::from_millis(1_500));
 
         // 1) Retry or expire validating paths.

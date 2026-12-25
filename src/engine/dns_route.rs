@@ -57,7 +57,11 @@ impl DnsRoute {
             return None;
         }
         let handler = self.nodes.get(&node)?.clone();
-        Some(QueryNode { name: node.into(), handler, remote_dns: false })
+        Some(QueryNode {
+            name: node.into(),
+            handler,
+            remote_dns: false,
+        })
     }
 
     pub(super) fn route(&self, domain: &str, origin: QueryOrigin) -> Result<QueryRoute> {

@@ -89,7 +89,11 @@ mod accepted {
         };
         let fd = stream.as_raw_fd();
         let (level, options, wanted) = if local.ip().to_canonical().is_ipv4() {
-            (libc::IPPROTO_IP, IP_PKTOPTIONS, [libc::IP_PKTINFO, libc::IP_RECVTOS])
+            (
+                libc::IPPROTO_IP,
+                IP_PKTOPTIONS,
+                [libc::IP_PKTINFO, libc::IP_RECVTOS],
+            )
         } else {
             (
                 libc::IPPROTO_IPV6,
@@ -259,7 +263,13 @@ mod tests {
             let tos: libc::c_int = 46 << 2;
             // SAFETY: the value is a valid c_int, and the socket is open.
             let result = unsafe {
-                libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const tos).cast(), 4)
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    level,
+                    option,
+                    (&raw const tos).cast(),
+                    4,
+                )
             };
             assert_eq!(result, 0);
             let (_client, server) = tokio::join!(socket.connect(target), listener.accept());

@@ -1,4 +1,6 @@
-use super::{Choices, DIRECT, Dialers, Entry, Graph, MAX_DEPTH, NEXT_ENTRY_ID, handler::DisabledHandler};
+use super::{
+    Choices, DIRECT, Dialers, Entry, Graph, MAX_DEPTH, NEXT_ENTRY_ID, handler::DisabledHandler,
+};
 use anyhow::{Context, Result, ensure};
 use calibox_config::Node;
 use calibox_group::Groups;
@@ -125,9 +127,7 @@ impl Dialers {
             while let Some(current) = path.pop() {
                 let node = &self.nodes[current];
                 let via = self.via_proxy(&choices, node);
-                let direct_via = choices
-                    .via(node)
-                    .filter(|v| self.has_direct_handler(v));
+                let direct_via = choices.via(node).filter(|v| self.has_direct_handler(v));
                 let effective_via = via.or(direct_via);
                 let parent = via.and_then(|v| entries.get(v));
                 let depth = parent.map_or(1, |p| p.depth + 1);
@@ -277,5 +277,4 @@ impl Dialers {
             }
         }
     }
-
 }

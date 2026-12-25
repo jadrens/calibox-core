@@ -941,17 +941,20 @@ mod tests {
         // retry poll presents topped-up L2 = 65535.
         let mut pos = 0usize;
         let l1 = 24575usize;
-        let first = std::future::poll_fn(|cx| match Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]) {
-            Poll::Pending => Poll::Ready(None),
-            Poll::Ready(res) => Poll::Ready(Some(res)),
+        let first = std::future::poll_fn(|cx| {
+            match Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]) {
+                Poll::Pending => Poll::Ready(None),
+                Poll::Ready(res) => Poll::Ready(Some(res)),
+            }
         })
         .await;
         assert!(first.is_none());
 
         while pos < payload.len() {
-            let written = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
-                .await
-                .unwrap();
+            let written =
+                std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
+                    .await
+                    .unwrap();
             assert!(written > 0);
             pos += written;
         }
@@ -1056,15 +1059,18 @@ mod tests {
 
         let mut pos = 0usize;
         let l1 = 24575usize;
-        let first = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1]))
-            .await
-            .unwrap_err();
+        let first = std::future::poll_fn(|cx| {
+            Pin::new(&mut client).poll_write(cx, &payload[pos..pos + l1])
+        })
+        .await
+        .unwrap_err();
         assert_eq!(first.kind(), io::ErrorKind::Interrupted);
 
         while pos < payload.len() {
-            let written = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
-                .await
-                .unwrap();
+            let written =
+                std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &payload[pos..]))
+                    .await
+                    .unwrap();
             assert!(written > 0);
             pos += written;
         }

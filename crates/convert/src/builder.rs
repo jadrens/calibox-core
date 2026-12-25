@@ -32,7 +32,14 @@ pub struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub fn new(warnings: &'a Warnings) -> Self {
-        let reserved = ["DIRECT", "REJECT", "REJECT-DROP", "GLOBAL", "PASS", "COMPATIBLE"];
+        let reserved = [
+            "DIRECT",
+            "REJECT",
+            "REJECT-DROP",
+            "GLOBAL",
+            "PASS",
+            "COMPATIBLE",
+        ];
         Self {
             warnings,
             clash: Map::new(),
@@ -82,7 +89,9 @@ impl<'a> Builder<'a> {
         // Port hopping does not work through an upstream hop; keep the chain, not the hopping.
         if proxy.contains_key(DETOUR) && proxy.remove("ports").is_some() {
             proxy.remove("hop-interval");
-            self.warn(format!("proxy {display:?}: port hopping is off behind an upstream hop"));
+            self.warn(format!(
+                "proxy {display:?}: port hopping is off behind an upstream hop"
+            ));
         }
         let name = self.unique(display);
         proxy.insert("name".to_owned(), json!(name));
@@ -215,7 +224,9 @@ impl<'a> Builder<'a> {
                 dialers.insert(detour, name.clone());
                 name
             };
-            self.proxies[index].1.insert(DETOUR.to_owned(), json!(target));
+            self.proxies[index]
+                .1
+                .insert(DETOUR.to_owned(), json!(target));
         }
 
         let mut groups: Vec<Value> = self

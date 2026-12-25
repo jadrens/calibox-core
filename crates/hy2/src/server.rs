@@ -19,9 +19,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    Inbound, TIMEOUT, auth, hop, masquerade::Site, options::Tuning, tls, udp, wire,
-};
+use crate::{Inbound, TIMEOUT, auth, hop, masquerade::Site, options::Tuning, tls, udp, wire};
 
 // Keep room for new streams when UDP exchanges are waiting for replies.
 const MAX_REQUESTS: usize = 384;
@@ -375,7 +373,12 @@ async fn relay(
     wire::respond(&mut io, matches!(upstream, Ok(Ok(_)))).await?;
     let (mut upstream, close) = upstream??;
     close
-        .run_until_cancelled(copy_bidirectional_with_sizes(&mut io, &mut upstream, 131072, 131072))
+        .run_until_cancelled(copy_bidirectional_with_sizes(
+            &mut io,
+            &mut upstream,
+            131072,
+            131072,
+        ))
         .await
         .transpose()?;
     Ok(())

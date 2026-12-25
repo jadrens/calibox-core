@@ -159,7 +159,11 @@ impl RecoveredPacket {
             return None;
         }
         let pn = plaintext.split_off(plaintext.len() - 4);
-        Some(Self { sn, pn: u32::from_be_bytes(pn.try_into().ok()?), plaintext })
+        Some(Self {
+            sn,
+            pn: u32::from_be_bytes(pn.try_into().ok()?),
+            plaintext,
+        })
     }
 
     /// The full packet number, given one that is less than 2^31 away.
@@ -286,7 +290,8 @@ impl FecEncoder {
         if self.sym_slab.capacity() - self.sym_slab.len() < needed {
             self.sym_slab.reserve(65_536.max(needed));
         }
-        self.sym_slab.extend_from_slice(&(plain.len() as u16 + 4).to_be_bytes());
+        self.sym_slab
+            .extend_from_slice(&(plain.len() as u16 + 4).to_be_bytes());
         self.sym_slab.extend_from_slice(plain);
         self.sym_slab.extend_from_slice(&(pn as u32).to_be_bytes());
         let symbol = self.sym_slab.split().freeze();
@@ -375,7 +380,11 @@ impl FecEncoder {
         self.repair_slab.clear();
         self.repair_slab.resize(size, 0);
         for (source, &coeff) in self.window.iter().zip(&coeffs) {
-            (self.mul_add)(&mut self.repair_slab[..source.symbol.len()], &source.symbol, coeff);
+            (self.mul_add)(
+                &mut self.repair_slab[..source.symbol.len()],
+                &source.symbol,
+                coeff,
+            );
         }
         Some(FecRepair {
             first_sn: self.next_sn - len as u64,
@@ -425,7 +434,9 @@ impl FecEncoder {
             .map(|&(_, _, c, _)| u16::from(c))
             .sum();
         const MAX_FB_REPAIRS: usize = 24;
-        let owed = u16::from(needed).saturating_sub(already).min(u16::from(len)) as u8;
+        let owed = u16::from(needed)
+            .saturating_sub(already)
+            .min(u16::from(len)) as u8;
         if owed == 0 {
             return Vec::new();
         }
@@ -435,11 +446,15 @@ impl FecEncoder {
             0.0
         };
         let min_send = usize::from(owed).min(MAX_FB_REPAIRS);
-        let to_send = ((f64::from(owed) / (1.0 - p) + 0.35).floor() as usize)
-            .clamp(min_send, MAX_FB_REPAIRS);
+        let to_send =
+            ((f64::from(owed) / (1.0 - p) + 0.35).floor() as usize).clamp(min_send, MAX_FB_REPAIRS);
         let win_len = (end_sn - start) as usize;
         let Some(size) = (start..end_sn)
-            .map(|sn| self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].symbol.len())
+            .map(|sn| {
+                self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)]
+                    .symbol
+                    .len()
+            })
             .max()
         else {
             return Vec::new();
@@ -470,7 +485,8 @@ impl FecEncoder {
             self.feedback_inflight.pop_front();
         }
         let credited = owed.min(MAX_FB_REPAIRS as u8);
-        self.feedback_inflight.push_back((start, end_sn, credited, now + hold));
+        self.feedback_inflight
+            .push_back((start, end_sn, credited, now + hold));
         out
     }
 }
@@ -657,7 +673,11 @@ impl FecDecoder {
             .highest_sn
             .saturating_sub(MAX_FEC_WINDOW as u64 - 1)
             .max(self.cutoff_sn());
-        let in_pivots = |sn: u64| self.pivots.range(..=sn).any(|(_, eq)| eq.coeffs.contains_key(&sn));
+        let in_pivots = |sn: u64| {
+            self.pivots
+                .range(..=sn)
+                .any(|(_, eq)| eq.coeffs.contains_key(&sn))
+        };
         let Some(first_sn) = (low..=self.highest_sn)
             .find(|&sn| !self.has_known(sn) && (sn + 2 <= self.highest_sn || in_pivots(sn)))
         else {
@@ -671,7 +691,12 @@ impl FecDecoder {
         let pivots_in_win = self
             .pivots
             .range(first_sn..=end_sn)
-            .filter(|(_, eq)| eq.coeffs.keys().next_back().is_some_and(|&last| last <= end_sn))
+            .filter(|(_, eq)| {
+                eq.coeffs
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&last| last <= end_sn)
+            })
             .count();
         let deficit = missing.saturating_sub(pivots_in_win);
         if deficit == 0 {
@@ -841,7 +866,9 @@ mod tests {
     use super::*;
 
     fn packet(sn: u64) -> Vec<u8> {
-        (0..20 + sn * 7 % 90).map(|i| (i * 31 + sn * 17) as u8).collect()
+        (0..20 + sn * 7 % 90)
+            .map(|i| (i * 31 + sn * 17) as u8)
+            .collect()
     }
 
     /// Packet numbers have gaps where repairs and other packets went out.
@@ -879,7 +906,11 @@ mod tests {
             assert_eq!(r.first_sn + u64::from(r.len) - 1, *sn);
         }
         // 60 ms at 5 ms a packet, both ends included.
-        assert!(repairs[5..].iter().all(|(_, r)| r.len == 13), "{:?}", repairs[9].1.len);
+        assert!(
+            repairs[5..].iter().all(|(_, r)| r.len == 13),
+            "{:?}",
+            repairs[9].1.len
+        );
 
         // A slow flow keeps eight packets while they are younger than two spans, a fast one 64.
         let mut slow = FecEncoder::new(64, 10_000, SimdMode::Auto);
@@ -922,7 +953,9 @@ mod tests {
     fn overlapping_repairs_recover_two_losses_together() {
         let mut enc = FecEncoder::new(32, 2_000, SimdMode::Auto);
         let repairs = send(&mut enc, 10, Instant::now());
-        let [(_, a), (_, b)] = &repairs[..] else { panic!("{}", repairs.len()) };
+        let [(_, a), (_, b)] = &repairs[..] else {
+            panic!("{}", repairs.len())
+        };
         let mut dec = FecDecoder::new(SimdMode::Auto);
         for sn in [0, 1, 4] {
             assert!(dec.on_source(sn, pn(sn), &packet(sn)).is_empty());
@@ -976,7 +1009,10 @@ mod tests {
             repair(u64::MAX - 1, 2),
             repair(5_000, 4),
             repair(10, 4),
-            FecRepair { payload: Bytes::new(), ..repair(1_010, 2) },
+            FecRepair {
+                payload: Bytes::new(),
+                ..repair(1_010, 2)
+            },
         ] {
             assert!(dec.on_repair(&r).is_empty());
             assert!(dec.pivots.is_empty());
@@ -1003,9 +1039,26 @@ mod tests {
         let (first, len, needed) = dec.take_feedback().expect("burst deficit expected");
         assert_eq!((first, needed), (10, 12));
         // Duplicate request inside `hold` produces no duplicate repairs.
-        let repairs = enc.on_feedback(first, len, needed, 0.0, hold, start + Duration::from_millis(200));
+        let repairs = enc.on_feedback(
+            first,
+            len,
+            needed,
+            0.0,
+            hold,
+            start + Duration::from_millis(200),
+        );
         assert_eq!(repairs.len(), 12);
-        assert!(enc.on_feedback(first, len, needed, 0.0, hold, start + Duration::from_millis(210)).is_empty());
+        assert!(
+            enc.on_feedback(
+                first,
+                len,
+                needed,
+                0.0,
+                hold,
+                start + Duration::from_millis(210)
+            )
+            .is_empty()
+        );
         let mut got = Vec::new();
         for r in &repairs {
             got.extend(check(&dec.on_repair(r)));
@@ -1027,7 +1080,14 @@ mod tests {
         assert!(dec2.on_repair(&tail).is_empty());
         let (first2, len2, needed2) = dec2.take_feedback().expect("tail deficit expected");
         assert_eq!((first2, needed2), (10, 1));
-        let extra = enc2.on_feedback(first2, len2, needed2, 0.0, hold, start + Duration::from_millis(100));
+        let extra = enc2.on_feedback(
+            first2,
+            len2,
+            needed2,
+            0.0,
+            hold,
+            start + Duration::from_millis(100),
+        );
         assert_eq!(extra.len(), 1);
         let mut tail_got = check(&dec2.on_repair(&extra[0]));
         tail_got.sort_unstable();

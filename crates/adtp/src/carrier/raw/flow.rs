@@ -214,7 +214,9 @@ impl Flow {
 
     /// When the unanswered SYN is due again, for a caller that has gone quiet.
     fn syn_deadline(&self) -> Option<Instant> {
-        if self.established || self.pending.is_empty() || self.syn_timer_retries >= SYN_TIMER_RETRIES
+        if self.established
+            || self.pending.is_empty()
+            || self.syn_timer_retries >= SYN_TIMER_RETRIES
         {
             return None;
         }
@@ -287,7 +289,9 @@ impl Segment {
 pub(super) enum Verdict {
     Drop,
     /// Hand the payload up, and acknowledge it on its own if `ack`.
-    Deliver { ack: bool },
+    Deliver {
+        ack: bool,
+    },
     /// Send this SYN-ACK.
     SynAck(Header),
     /// Send a bare ACK for this flow (RFC 5961 challenge).
@@ -573,12 +577,14 @@ mod tests {
             let Outgoing::Syn(syn) = flow.send(&CLIENT, server_addr(), &[7; 100], self.now) else {
                 panic!("expected a SYN");
             };
-            let Verdict::SynAck(syn_ack) = self.server.on_segment(&SERVER, &wire(&syn, 0), self.now)
+            let Verdict::SynAck(syn_ack) =
+                self.server.on_segment(&SERVER, &wire(&syn, 0), self.now)
             else {
                 panic!("expected a SYN-ACK");
             };
             assert!(matches!(
-                self.client.on_segment(&CLIENT, &wire(&syn_ack, 0), self.now),
+                self.client
+                    .on_segment(&CLIENT, &wire(&syn_ack, 0), self.now),
                 Verdict::Connected
             ));
             let flow = self.client.get(&server_addr()).unwrap();
@@ -672,7 +678,10 @@ mod tests {
         seg.flags = RST;
         seg.seq = rcv;
         seg.len = 0;
-        assert!(matches!(p.server.on_segment(&SERVER, &seg, p.now), Verdict::Drop));
+        assert!(matches!(
+            p.server.on_segment(&SERVER, &seg, p.now),
+            Verdict::Drop
+        ));
         assert!(p.server.get(&client_addr()).is_none());
         p.server.on_segment(&SERVER, &data, p.now);
         assert_eq!(p.server.get(&client_addr()).unwrap().snd_nxt, snd);
@@ -718,7 +727,10 @@ mod tests {
             len: 0,
             framed: false,
         };
-        assert!(matches!(peers.on_segment(&CLIENT, &seg, now), Verdict::Drop));
+        assert!(matches!(
+            peers.on_segment(&CLIENT, &seg, now),
+            Verdict::Drop
+        ));
         assert!(!peers.get(&server_addr()).unwrap().established);
     }
 
@@ -790,16 +802,21 @@ mod tests {
         let mut p = Pair::connected();
         let mut acks = 0;
         for _ in 0..100 {
-            let h = p
-                .client
-                .get(&server_addr())
-                .unwrap()
-                .data(&CLIENT, server_addr(), 1398, true, p.now);
+            let h = p.client.get(&server_addr()).unwrap().data(
+                &CLIENT,
+                server_addr(),
+                1398,
+                true,
+                p.now,
+            );
             if let Verdict::Deliver { ack: true } =
                 p.server.on_segment(&SERVER, &wire(&h, 1398), p.now)
             {
                 acks += 1;
-                p.server.get(&client_addr()).unwrap().bare_ack(&SERVER, client_addr());
+                p.server
+                    .get(&client_addr())
+                    .unwrap()
+                    .bare_ack(&SERVER, client_addr());
             }
         }
         assert_eq!(acks, 100 * 1400 / BARE_ACK_BYTES);
@@ -813,9 +830,13 @@ mod tests {
         assert_eq!(peers.syn_deadline(), None);
         let flow = peers.insert_trusted(server_addr(), Flow::client(client_addr().ip(), t0));
         let mut send = |at| flow.send(&CLIENT, server_addr(), b"hello", t0 + at);
-        let Outgoing::Syn(first) = send(ms(0)) else { panic!() };
+        let Outgoing::Syn(first) = send(ms(0)) else {
+            panic!()
+        };
         assert!(matches!(send(ms(50)), Outgoing::Queued));
-        let Outgoing::Syn(second) = send(ms(120)) else { panic!() };
+        let Outgoing::Syn(second) = send(ms(120)) else {
+            panic!()
+        };
         assert_eq!(first.seq, second.seq);
         // No more sends: the timer takes over, backs off and gives up.
         let mut at = t0 + ms(120);
@@ -856,7 +877,8 @@ mod tests {
         // The authenticated table itself is bounded too.
         for i in 0..2_000u32 {
             let peer = SocketAddr::new(IpAddr::from((0x0c00_0000 + i).to_be_bytes()), 1);
-            p.server.insert_trusted(peer, Flow::client(server_addr().ip(), p.now));
+            p.server
+                .insert_trusted(peer, Flow::client(server_addr().ip(), p.now));
         }
         assert_eq!(p.server.trusted.len(), MAX_TRUSTED);
         // Garbage without a frame never creates state.

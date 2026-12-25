@@ -219,7 +219,11 @@ fn open_raw_tun_fd(name: &str) -> std::os::fd::OwnedFd {
             libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
-    assert!(raw >= 0, "open /dev/net/tun failed: {}", std::io::Error::last_os_error());
+    assert!(
+        raw >= 0,
+        "open /dev/net/tun failed: {}",
+        std::io::Error::last_os_error()
+    );
     // SAFETY: raw is a newly opened descriptor owned solely by fd.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
@@ -233,7 +237,11 @@ fn open_raw_tun_fd(name: &str) -> std::os::fd::OwnedFd {
     ifr.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
     // SAFETY: fd is live and ifr contains valid device name + flags.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut ifr) };
-    assert!(rc >= 0, "TUNSETIFF {name} failed: {}", std::io::Error::last_os_error());
+    assert!(
+        rc >= 0,
+        "TUNSETIFF {name} failed: {}",
+        std::io::Error::last_os_error()
+    );
     fd
 }
 
@@ -262,8 +270,14 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
                 "nodad",
             ],
         );
-        cmd_out("ip", &["-4", "route", "add", "198.51.100.7/32", "dev", &dev]);
-        cmd_out("ip", &["-6", "route", "add", "2001:db8::7/128", "dev", &dev]);
+        cmd_out(
+            "ip",
+            &["-4", "route", "add", "198.51.100.7/32", "dev", &dev],
+        );
+        cmd_out(
+            "ip",
+            &["-6", "route", "add", "2001:db8::7/128", "dev", &dev],
+        );
 
         let handler = Arc::new(EchoHandler::default());
         let config = Config {
@@ -389,7 +403,15 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
     );
     cmd_out(
         "ip",
-        &["route", "add", "default", "via", "172.31.0.1", "dev", "lan_dns0"],
+        &[
+            "route",
+            "add",
+            "default",
+            "via",
+            "172.31.0.1",
+            "dev",
+            "lan_dns0",
+        ],
     );
     cmd_out(
         "ip",
@@ -438,13 +460,29 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
 
     let v4_udp53 = cmd_out(
         "ip",
-        &["route", "get", "172.31.0.1", "ipproto", "udp", "dport", "53"],
+        &[
+            "route",
+            "get",
+            "172.31.0.1",
+            "ipproto",
+            "udp",
+            "dport",
+            "53",
+        ],
     );
     assert!(v4_udp53.contains("dev calibox0"), "got: {v4_udp53}");
 
     let v4_tcp53 = cmd_out(
         "ip",
-        &["route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "53"],
+        &[
+            "route",
+            "get",
+            "172.31.0.1",
+            "ipproto",
+            "tcp",
+            "dport",
+            "53",
+        ],
     );
     assert!(v4_tcp53.contains("dev calibox0"), "got: {v4_tcp53}");
 
@@ -465,21 +503,45 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
 
     let v4_lan443 = cmd_out(
         "ip",
-        &["route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "443"],
+        &[
+            "route",
+            "get",
+            "172.31.0.1",
+            "ipproto",
+            "tcp",
+            "dport",
+            "443",
+        ],
     );
     assert!(v4_lan443.contains("dev lan_dns0"), "got: {v4_lan443}");
 
     let v4_marked53 = cmd_out(
         "ip",
         &[
-            "route", "get", "172.31.0.1", "ipproto", "udp", "dport", "53", "mark", "7001",
+            "route",
+            "get",
+            "172.31.0.1",
+            "ipproto",
+            "udp",
+            "dport",
+            "53",
+            "mark",
+            "7001",
         ],
     );
     assert!(v4_marked53.contains("dev lan_dns0"), "got: {v4_marked53}");
 
     let v4_lo53 = cmd_out(
         "ip",
-        &["route", "get", "127.0.0.53", "ipproto", "udp", "dport", "53"],
+        &[
+            "route",
+            "get",
+            "127.0.0.53",
+            "ipproto",
+            "udp",
+            "dport",
+            "53",
+        ],
     );
     assert!(v4_lo53.contains("dev lo"), "got: {v4_lo53}");
 
@@ -577,7 +639,13 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
     let v4_lan_host = cmd_out(
         "ip",
         &[
-            "route", "get", "172.31.1.10", "ipproto", "tcp", "dport", "443",
+            "route",
+            "get",
+            "172.31.1.10",
+            "ipproto",
+            "tcp",
+            "dport",
+            "443",
         ],
     );
     assert!(v4_lan_host.contains("dev calibox0"), "got: {v4_lan_host}");
@@ -600,7 +668,13 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
     let v4_gw = cmd_out(
         "ip",
         &[
-            "route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "443",
+            "route",
+            "get",
+            "172.31.0.1",
+            "ipproto",
+            "tcp",
+            "dport",
+            "443",
         ],
     );
     assert!(v4_gw.contains("dev lan_route0"), "got: {v4_gw}");

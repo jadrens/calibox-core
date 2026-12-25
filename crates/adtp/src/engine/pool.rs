@@ -550,8 +550,7 @@ impl AdtpClientPool {
                 ch_pkt,
             });
 
-            let attempt_deadline =
-                (Instant::now() + Duration::from_millis(retry_ms)).min(deadline);
+            let attempt_deadline = (Instant::now() + Duration::from_millis(retry_ms)).min(deadline);
             while Instant::now() < attempt_deadline {
                 let rem = attempt_deadline.saturating_duration_since(Instant::now());
                 let recv_res = tokio::time::timeout(rem, carrier.recv_inner(&mut buf)).await;
@@ -688,8 +687,9 @@ impl AdtpClientPool {
                             carrier_factory: self.carrier_factory.clone(),
                             initial_stop_tx: Some(stop_tx),
                             target_sockets: self.config.sockets,
-                            hop_interval: (self.config.hop_interval_sec > 0)
-                                .then(|| Duration::from_secs(u64::from(self.config.hop_interval_sec))),
+                            hop_interval: (self.config.hop_interval_sec > 0).then(|| {
+                                Duration::from_secs(u64::from(self.config.hop_interval_sec))
+                            }),
                             hop_ports: hop_ports.clone(),
                             local_max_paths: 8,
                         });

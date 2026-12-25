@@ -136,8 +136,8 @@ pub fn convert_clash(
             continue;
         };
         let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        let hy2_with_ports = obj.get("type").and_then(Value::as_str) == Some("hy2")
-            && obj.get("ports").is_some();
+        let hy2_with_ports =
+            obj.get("type").and_then(Value::as_str) == Some("hy2") && obj.get("ports").is_some();
         if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
             && (hy2_with_ports
                 || dialer == node_name
@@ -412,7 +412,10 @@ fn convert_listeners(
         .iter()
         .filter_map(|i| i.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for item in array(clash, "listeners").iter().filter_map(Value::as_object) {
+    for item in array(clash, "listeners")
+        .iter()
+        .filter_map(Value::as_object)
+    {
         let Some(name) = text(item, "name") else {
             continue;
         };
@@ -421,7 +424,9 @@ fn convert_listeners(
             "http" => "http",
             "mixed" => "mixed",
             other => {
-                warnings.push(format!("listener {name:?} skipped: unsupported type {other}"));
+                warnings.push(format!(
+                    "listener {name:?} skipped: unsupported type {other}"
+                ));
                 continue;
             }
         };
@@ -479,7 +484,9 @@ fn convert_listeners(
             ));
         }
         if names.contains(name) || !used_ports.insert(port) {
-            warnings.push(format!("listener {name:?} skipped: its name or port is taken"));
+            warnings.push(format!(
+                "listener {name:?} skipped: its name or port is taken"
+            ));
             continue;
         }
         names.insert(name.to_owned());
@@ -551,7 +558,12 @@ fn convert_proxies(value: Option<&Value>, warnings: &Warnings) -> Vec<Value> {
     out
 }
 
-fn copy_tfo(name: &str, src: &Map<String, Value>, dst: &mut Map<String, Value>, warnings: &Warnings) {
+fn copy_tfo(
+    name: &str,
+    src: &Map<String, Value>,
+    dst: &mut Map<String, Value>,
+    warnings: &Warnings,
+) {
     if yaml_bool(src.get("tfo")) != Some(true) {
         return;
     }
@@ -624,7 +636,9 @@ fn convert_one_proxy(
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
         _ => {
-            warnings.push(format!("proxy {name:?} skipped: unsupported type {raw_kind}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported type {raw_kind}"
+            ));
             None
         }
     }
@@ -683,7 +697,9 @@ fn convert_vless_proxy(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            warnings.push(format!("proxy {name:?} skipped: REALITY public key is missing"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: REALITY public key is missing"
+            ));
             return None;
         };
         let Some(server_name) = src
@@ -693,7 +709,9 @@ fn convert_vless_proxy(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            warnings.push(format!("proxy {name:?} skipped: REALITY server name is missing"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: REALITY server name is missing"
+            ));
             return None;
         };
         let mut sec_cfg = Map::new();
@@ -752,7 +770,9 @@ fn convert_vless_proxy(
             .unwrap_or("tcp")
             .to_ascii_lowercase();
         if !matches!(network.as_str(), "tcp" | "ws" | "xhttp") {
-            warnings.push(format!("proxy {name:?} skipped: unsupported VLESS network {network}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported VLESS network {network}"
+            ));
             return None;
         }
         let tls_on = yaml_bool(src.get("tls")).unwrap_or(false);
@@ -901,12 +921,27 @@ fn convert_xhttp_opts(
             continue;
         }
         let mapped = match key.as_str() {
-            "path" | "host" | "mode" | "no-grpc-header" | "x-padding-bytes"
-            | "x-padding-obfs-mode" | "x-padding-key" | "x-padding-header"
-            | "x-padding-placement" | "x-padding-method" | "uplink-http-method"
-            | "seq-placement" | "seq-key" | "uplink-data-placement" | "uplink-data-key"
-            | "uplink-chunk-size" | "sc-max-each-post-bytes" | "sc-min-posts-interval-ms"
-            | "session-id-placement" | "session-id-key" | "session-id-table"
+            "path"
+            | "host"
+            | "mode"
+            | "no-grpc-header"
+            | "x-padding-bytes"
+            | "x-padding-obfs-mode"
+            | "x-padding-key"
+            | "x-padding-header"
+            | "x-padding-placement"
+            | "x-padding-method"
+            | "uplink-http-method"
+            | "seq-placement"
+            | "seq-key"
+            | "uplink-data-placement"
+            | "uplink-data-key"
+            | "uplink-chunk-size"
+            | "sc-max-each-post-bytes"
+            | "sc-min-posts-interval-ms"
+            | "session-id-placement"
+            | "session-id-key"
+            | "session-id-table"
             | "session-id-length" => key.as_str(),
             "session-placement" => "session-id-placement",
             "session-key" => "session-id-key",
@@ -1013,11 +1048,7 @@ fn normalize_hy2_bandwidth(val: &Value) -> Option<String> {
 }
 
 fn normalize_hy2_pin(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .trim()
-        .chars()
-        .filter(|c| *c != ':')
-        .collect();
+    let clean: String = raw.trim().chars().filter(|c| *c != ':').collect();
     (clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())).then_some(clean)
 }
 
@@ -1051,7 +1082,11 @@ fn convert_hy2_proxy(
     };
     let mut tls = Map::new();
     let skip_cert = yaml_bool(src.get("skip-cert-verify"));
-    for (key, own) in [("sni", "server-name"), ("ca", "ca-file"), ("ech-config", "ech-config")] {
+    for (key, own) in [
+        ("sni", "server-name"),
+        ("ca", "ca-file"),
+        ("ech-config", "ech-config"),
+    ] {
         if key == "ca" && skip_cert == Some(true) {
             continue;
         }
@@ -1068,7 +1103,9 @@ fn convert_hy2_proxy(
         if let Some(pin) = normalize_hy2_pin(raw_pin) {
             tls.insert("pin-sha256".to_owned(), json!(pin));
         } else {
-            warnings.push(format!("proxy {name:?}: ignored a certificate pin that is not SHA-256"));
+            warnings.push(format!(
+                "proxy {name:?}: ignored a certificate pin that is not SHA-256"
+            ));
         }
     }
     if let Some(udp) = yaml_bool(src.get("udp")) {
@@ -1198,7 +1235,9 @@ fn convert_ss_proxy(
         | "2022-blake3-chacha8-poly1305"
         | "2022-blake3-chacha12-poly1305" => "ss2022",
         other => {
-            warnings.push(format!("proxy {name:?} skipped: unsupported cipher {other}"));
+            warnings.push(format!(
+                "proxy {name:?} skipped: unsupported cipher {other}"
+            ));
             return None;
         }
     };
@@ -1390,10 +1429,7 @@ fn convert_groups(
         let mut seen_members = HashSet::new();
         if let Some(list) = group.get("proxies").and_then(Value::as_array) {
             for member in list {
-                if let Some(m) = member
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if let Some(m) = member.as_str().map(str::trim).filter(|s| !s.is_empty())
                     && seen_members.insert(m.to_owned())
                 {
                     members.push(m.to_owned());
@@ -1520,7 +1556,8 @@ fn convert_one_rule(
     }
 
     if kind == "MATCH" {
-        let target = normalize_rule_target(rest.split(',').next()?.trim(), valid_targets, warnings)?;
+        let target =
+            normalize_rule_target(rest.split(',').next()?.trim(), valid_targets, warnings)?;
         return Some(format!("MATCH,{target}"));
     }
 
@@ -1619,10 +1656,15 @@ fn convert_logic(kind: &str, payload: &str, target: &str, options: &[&str]) -> O
         let (head, tail) = rest.split_at(start + 1);
         out.push_str(head);
         let name = tail.split(',').next().unwrap_or_default().trim();
-        if matches!(name.to_ascii_uppercase().as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "IP-CIDR" | "IP-CIDR6" | "GEOIP"
+        ) {
             let end = tail.find(')').unwrap_or(tail.len());
             let condition = tail[..end].trim();
-            let without_src = condition.split(',').filter(|part| !part.trim().eq_ignore_ascii_case("src"));
+            let without_src = condition
+                .split(',')
+                .filter(|part| !part.trim().eq_ignore_ascii_case("src"));
             let without_src: Vec<_> = without_src.collect();
             let source = without_src.len() != condition.split(',').count();
             out.push_str(if source { "SRC-" } else { "DST-" });
@@ -1654,9 +1696,7 @@ fn normalize_rule_target<'a>(
     match raw.to_ascii_uppercase().as_str() {
         "REJECT-DROP" => Some("REJECT"),
         "COMPATIBLE" => Some("DIRECT"),
-        "PASS" => {
-            None
-        }
+        "PASS" => None,
         _ => {
             warnings.push(format!("rule skipped: target {raw:?} does not exist"));
             None
@@ -1672,9 +1712,7 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         .and_then(|d| yaml_bool(d.get("enable")))
         .unwrap_or(opts.defaults);
     if opts.vpn && !opts.defaults && !enable {
-        bail!(
-            "VPN needs enabled DNS and nameservers; enable compatibility defaults or supply DNS"
-        );
+        bail!("VPN needs enabled DNS and nameservers; enable compatibility defaults or supply DNS");
     }
     let enable = if opts.vpn && opts.defaults {
         true
@@ -1695,7 +1733,10 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
     dns.insert("enable-ipv6".to_owned(), json!(ipv6));
     dns.insert("enable-dns-hijack".to_owned(), json!(opts.dns_hijack));
 
-    if let Some(raw_listen) = clash_dns.and_then(|d| d.get("listen")).and_then(Value::as_str) {
+    if let Some(raw_listen) = clash_dns
+        .and_then(|d| d.get("listen"))
+        .and_then(Value::as_str)
+    {
         let trimmed = raw_listen.trim();
         let parsed = if let Some(port) = trimmed.strip_prefix(':') {
             format!("127.0.0.1:{port}").parse::<SocketAddr>().ok()
@@ -1746,15 +1787,9 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         }
     }
 
-    let base_ns = convert_nameservers(
-        clash_dns.and_then(|d| d.get("default-nameserver")),
-        true,
-    );
+    let base_ns = convert_nameservers(clash_dns.and_then(|d| d.get("default-nameserver")), true);
 
-    let mut ns = convert_nameservers(
-        clash_dns.and_then(|d| d.get("direct-nameserver")),
-        false,
-    );
+    let mut ns = convert_nameservers(clash_dns.and_then(|d| d.get("direct-nameserver")), false);
     if ns.is_empty() {
         ns = convert_nameservers(clash_dns.and_then(|d| d.get("nameserver")), false);
     }
@@ -1765,9 +1800,7 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         ];
     }
     if opts.vpn && ns.is_empty() {
-        bail!(
-            "VPN needs enabled DNS and ns; enable compatibility defaults or supply DNS"
-        );
+        bail!("VPN needs enabled DNS and ns; enable compatibility defaults or supply DNS");
     }
     if !ns.is_empty() {
         dns.insert("ns".to_owned(), Value::Array(ns));
@@ -2060,15 +2093,24 @@ mod tests {
         let targets = HashSet::from(["DIRECT".to_owned()]);
         for (clash, own) in [
             ("GEOIP,CN,DIRECT", "DST-GEOIP,CN,DIRECT"),
-            ("IP-CIDR6,fd00::/8,DIRECT,no-resolve", "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve"),
-            ("IP-CIDR,10.0.0.0/8,DIRECT,src", "SRC-IP-CIDR,10.0.0.0/8,DIRECT"),
+            (
+                "IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+                "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+            ),
+            (
+                "IP-CIDR,10.0.0.0/8,DIRECT,src",
+                "SRC-IP-CIDR,10.0.0.0/8,DIRECT",
+            ),
             ("SRC-GEOIP,CN,DIRECT", "SRC-GEOIP,CN,DIRECT"),
             (
                 "AND,((IP-CIDR,10.0.0.0/8,src),(NOT,((GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
                 "AND,((SRC-IP-CIDR,10.0.0.0/8),(NOT,((DST-GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
             ),
         ] {
-            assert_eq!(convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(), Some(own));
+            assert_eq!(
+                convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(),
+                Some(own)
+            );
         }
     }
 }

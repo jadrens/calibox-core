@@ -237,7 +237,8 @@ async fn run_server_demux(
         let psk_id = find_ext(&tlvs, EXT_PSK_ID)
             .and_then(|b| b.try_into().ok().map(u32::from_be_bytes))
             .unwrap_or(0);
-        let nonce_opt: Option<[u8; 16]> = find_ext(&tlvs, EXT_NONCE).and_then(|b| b.try_into().ok());
+        let nonce_opt: Option<[u8; 16]> =
+            find_ext(&tlvs, EXT_NONCE).and_then(|b| b.try_into().ok());
         let Some(client_nonce) = nonce_opt else {
             continue;
         };
@@ -358,7 +359,11 @@ async fn run_server_demux(
         }
         recent_server_hellos.insert(
             cid,
-            (ch.client_nonce, Bytes::copy_from_slice(&sh_pkt), Instant::now()),
+            (
+                ch.client_nonce,
+                Bytes::copy_from_slice(&sh_pkt),
+                Instant::now(),
+            ),
         );
 
         let (tx_keys, rx_keys) = if selected_cipher.is_none() {

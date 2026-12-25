@@ -46,7 +46,10 @@ impl EbpfObject {
 }
 
 impl Serialize for EbpfObject {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::BuiltIn => serializer.serialize_str("built-in"),
             Self::Path(p) => serializer.serialize_str(&p.to_string_lossy()),
@@ -123,7 +126,9 @@ impl TunIpCidr {
                     return Err(format!("tun-ip '{raw}' cannot use unspecified ::"));
                 }
                 if !(1..=126).contains(&prefix_len) {
-                    return Err(format!("IPv6 tun-ip '{raw}' prefix length must be in 1..=126"));
+                    return Err(format!(
+                        "IPv6 tun-ip '{raw}' prefix length must be in 1..=126"
+                    ));
                 }
             }
         }
@@ -159,7 +164,10 @@ impl std::fmt::Display for TunIpCidr {
 }
 
 impl Serialize for TunIpCidr {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
     }
 }
@@ -248,7 +256,9 @@ impl HopPorts {
     pub fn parse(spec: &str) -> Result<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
-            return Err(AdtpError::InvalidConfig("hop-ports must not be empty".into()));
+            return Err(AdtpError::InvalidConfig(
+                "hop-ports must not be empty".into(),
+            ));
         }
         let mut ranges = Vec::new();
         for item in trimmed.split(',') {
@@ -320,7 +330,12 @@ impl HopPorts {
                 }
             }
             if next == current {
-                next = self.ranges.iter().flat_map(|&(a, b)| a..=b).find(|&p| p != current).unwrap_or(current);
+                next = self
+                    .ranges
+                    .iter()
+                    .flat_map(|&(a, b)| a..=b)
+                    .find(|&p| p != current)
+                    .unwrap_or(current);
             }
         }
         next

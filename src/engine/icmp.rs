@@ -31,7 +31,10 @@ impl Dispatcher {
             }
         });
         targets.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
-        ensure!(!targets.is_empty(), "DIRECT ICMP found no usable address for {host}");
+        ensure!(
+            !targets.is_empty(),
+            "DIRECT ICMP found no usable address for {host}"
+        );
         let mut last_err = None;
         for ip in targets {
             match calibox_transport::icmp::send_icmp_echo(
@@ -69,8 +72,8 @@ impl Dispatcher {
             "unmapped fake IP: {}",
             pre.restored_host
         );
-        let bind = calibox_transport::net::BindOptions::default()
-            .with_interface(req.interface.as_deref());
+        let bind =
+            calibox_transport::net::BindOptions::default().with_interface(req.interface.as_deref());
         self.ping_direct_host(
             &pre.restored_host,
             req.target.is_ipv6(),

@@ -21,9 +21,9 @@ use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
+use super::RawCarrier;
 use super::nft::{RstGuard, RstScope};
 use super::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
-use super::RawCarrier;
 use crate::config::{AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig};
 use crate::engine::{AdtpClientPool, AdtpListener};
 
@@ -57,7 +57,9 @@ fn namespaced(test: &str) -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
     if !available || !std::path::Path::new("/dev/net/tun").exists() {
-        note(&format!("{test} skipped: no unprivileged namespaces or no /dev/net/tun"));
+        note(&format!(
+            "{test} skipped: no unprivileged namespaces or no /dev/net/tun"
+        ));
         return false;
     }
     let status = Command::new("unshare")
@@ -76,7 +78,11 @@ fn namespaced(test: &str) -> bool {
 
 fn ip(args: &str) {
     let out = Command::new("ip").args(args.split(' ')).output().unwrap();
-    assert!(out.status.success(), "ip {args}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ip {args}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A TUN device with address `.host` in the calling thread's namespace.
@@ -87,7 +93,11 @@ fn tun(host: u8) -> File {
         flags: i16,
         pad: [u8; 22],
     }
-    let file = File::options().read(true).write(true).open("/dev/net/tun").unwrap();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+        .unwrap();
     let mut req = IfReq {
         name: *b"path0\0\0\0\0\0\0\0\0\0\0\0",
         flags: (libc::IFF_TUN | libc::IFF_NO_PI) as i16,
@@ -230,7 +240,9 @@ async fn echo_server(cfg: ServerConfig, ready: tokio::sync::oneshot::Sender<()>)
 
 /// Send `len` patterned bytes through one stream and compare the echo.
 async fn echo(pool: &AdtpClientPool, len: usize, seed: usize) {
-    let data: Vec<u8> = (0..len).map(|i| ((i * 31 + seed) ^ (i >> 9)) as u8).collect();
+    let data: Vec<u8> = (0..len)
+        .map(|i| ((i * 31 + seed) ^ (i >> 9)) as u8)
+        .collect();
     let (mut r, mut w) = tokio::io::split(pool.open_stream().await.unwrap());
     let mut back = Vec::with_capacity(len);
     let (sent, got) = tokio::join!(
@@ -259,7 +271,8 @@ fn adtp_transfers_over_ipv4_and_ipv6_with_several_carriers() {
             let mut alive = Vec::new();
             for server in ["10.77.0.2:4433", "[fd77::2]:4433"] {
                 for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
-                    let pool = AdtpClientPool::new(client_cfg(CarrierKind::FtcpRaw, server, mode)).unwrap();
+                    let pool = AdtpClientPool::new(client_cfg(CarrierKind::FtcpRaw, server, mode))
+                        .unwrap();
                     echo(&pool, 3 << 20, 1).await;
                     alive.push(pool);
                 }
@@ -278,7 +291,11 @@ fn adtp_transfers_over_ipv4_and_ipv6_with_several_carriers() {
                 echo(&pools[3], 1 << 20, 13),
             );
             // Counted before any carrier closes, late packets to a closed port do get an RST.
-            assert_eq!(wire.rst.load(Ordering::Relaxed), 0, "kernel RSTs reached the wire");
+            assert_eq!(
+                wire.rst.load(Ordering::Relaxed),
+                0,
+                "kernel RSTs reached the wire"
+            );
         },
     );
     assert!(wire.syn.load(Ordering::Relaxed) >= 8);
@@ -296,7 +313,10 @@ fn interoperates_with_the_tun_carrier() {
             // The raw server on its port, the TUN one on the next. The latter names its address
             // because a wildcard needs the nft_fib module.
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(echo_server(server_cfg(CarrierKind::FtcpTun, "10.77.0.2:4434"), tx));
+            tokio::spawn(echo_server(
+                server_cfg(CarrierKind::FtcpTun, "10.77.0.2:4434"),
+                tx,
+            ));
             rx.await.unwrap();
             echo_server(server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433"), ready).await;
         },
@@ -312,7 +332,11 @@ fn interoperates_with_the_tun_carrier() {
                     alive.push(pool);
                 }
             }
-            assert_eq!(wire.rst.load(Ordering::Relaxed), 0, "kernel RSTs reached the wire");
+            assert_eq!(
+                wire.rst.load(Ordering::Relaxed),
+                0,
+                "kernel RSTs reached the wire"
+            );
         },
     );
 }
@@ -349,7 +373,10 @@ async fn packet_echo(ready: tokio::sync::oneshot::Sender<()>) {
                 break;
             }
             if &buf[..n] == b"whoami" {
-                carrier.send_inner(src, src.to_string().as_bytes()).await.unwrap();
+                carrier
+                    .send_inner(src, src.to_string().as_bytes())
+                    .await
+                    .unwrap();
                 continue;
             }
             carrier.send_inner(src, &buf[..n]).await.unwrap();
@@ -390,7 +417,8 @@ fn handshake_survives_loss_and_a_restarted_server() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         client.send_inner(server, b"lost").await.unwrap();
         let mut buf = [0u8; 64];
-        let quiet = tokio::time::timeout(Duration::from_millis(400), client.recv_inner(&mut buf)).await;
+        let quiet =
+            tokio::time::timeout(Duration::from_millis(400), client.recv_inner(&mut buf)).await;
         assert!(quiet.is_err());
         assert!(seen.rst.load(Ordering::Relaxed) >= 1);
         let syns = seen.syn.load(Ordering::Relaxed);
@@ -429,19 +457,28 @@ fn honours_interface_source_address_and_mark() {
         };
         let plain = BindOptions::default();
         assert_eq!(whoami(plain.clone()).await.as_deref(), Some("10.77.0.1"));
-        let source = plain.clone().with_ips(Some("10.77.0.9".parse().unwrap()), None);
+        let source = plain
+            .clone()
+            .with_ips(Some("10.77.0.9".parse().unwrap()), None);
         assert_eq!(whoami(source).await.as_deref(), Some("10.77.0.9"));
         let path = plain.clone().with_interface(Some("path0"));
         assert_eq!(whoami(path).await.as_deref(), Some("10.77.0.1"));
         assert_eq!(whoami(plain.clone().with_interface(Some("lo"))).await, None);
         // Only mark 0x77 is routed into the black hole.
-        assert!(whoami(plain.clone().with_routing_mark(Some(0x78))).await.is_some());
+        assert!(
+            whoami(plain.clone().with_routing_mark(Some(0x78)))
+                .await
+                .is_some()
+        );
         assert_eq!(whoami(plain.with_routing_mark(Some(0x77))).await, None);
     });
 }
 
 fn connect(port: u16) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(2))
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
 }
 
 fn refused(port: u16) -> bool {
@@ -499,12 +536,17 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
         let mut src = None;
         for i in 0..FRAMES {
             let (pkt, from) = recv(&carrier).await;
-            assert!(pkt.len() > 500 && pkt.iter().all(|b| *b == i as u8), "frame {i}");
+            assert!(
+                pkt.len() > 500 && pkt.iter().all(|b| *b == i as u8),
+                "frame {i}"
+            );
             src = Some(from);
         }
         assert_eq!(carrier.bad_checksums.load(Ordering::Relaxed), 0);
         carrier.send_inner(src.unwrap(), b"pong").await.unwrap();
-        let mss = tokio::task::spawn_blocking(move || peer.join().unwrap()).await.unwrap();
+        let mss = tokio::task::spawn_blocking(move || peer.join().unwrap())
+            .await
+            .unwrap();
         let mut largest = 0;
         let mut buf = vec![0u8; 65_536];
         while let Ok(n) = (&sniffer).read(&mut buf) {
@@ -520,7 +562,11 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
 
     // SIGKILL runs no destructor, and still nothing stays behind.
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--ignored", "carrier::raw::netns_tests::hold_a_server"])
+        .args([
+            "--exact",
+            "--ignored",
+            "carrier::raw::netns_tests::hold_a_server",
+        ])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -533,7 +579,10 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
     child.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !refused(PORT) {
-        assert!(Instant::now() < deadline, "the RST rule outlived a killed process");
+        assert!(
+            Instant::now() < deadline,
+            "the RST rule outlived a killed process"
+        );
     }
 }
 
@@ -623,44 +672,50 @@ fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
     let seen = Arc::new(Wire::default());
     let seen_srv = Arc::clone(&seen);
     let server = "10.77.0.2:4433".parse::<SocketAddr>().unwrap();
-    joined(&seen, move |ready| async move {
-        let mut cfg = server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433");
-        cfg.max_paths = 8;
-        let listener = AdtpListener::bind(cfg).await.unwrap();
-        let _ = ready.send(());
-        let conn = listener.accept().await.unwrap();
-        let mut s = conn.accept_stream().await.unwrap();
-        let mut data = Vec::new();
-        s.read_to_end(&mut data).await.unwrap();
-        s.write_all(&data).await.unwrap();
-        s.shutdown().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(seen_srv.rst.load(Ordering::Relaxed), 0);
-    }, async {
-        let mut cli = client_cfg(CarrierKind::FtcpRaw, &server.to_string(), AdtpMode::Fec);
-        cli.sockets = 3;
-        let pool = AdtpClientPool::new(cli).unwrap();
-        let conn = pool.connect().await.unwrap();
-        let wait_paths = async {
-            loop {
-                if conn.stats().active_paths == 3 {
-                    break;
+    joined(
+        &seen,
+        move |ready| async move {
+            let mut cfg = server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433");
+            cfg.max_paths = 8;
+            let listener = AdtpListener::bind(cfg).await.unwrap();
+            let _ = ready.send(());
+            let conn = listener.accept().await.unwrap();
+            let mut s = conn.accept_stream().await.unwrap();
+            let mut data = Vec::new();
+            s.read_to_end(&mut data).await.unwrap();
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(seen_srv.rst.load(Ordering::Relaxed), 0);
+        },
+        async {
+            let mut cli = client_cfg(CarrierKind::FtcpRaw, &server.to_string(), AdtpMode::Fec);
+            cli.sockets = 3;
+            let pool = AdtpClientPool::new(cli).unwrap();
+            let conn = pool.connect().await.unwrap();
+            let wait_paths = async {
+                loop {
+                    if conn.stats().active_paths == 3 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(5), wait_paths)
-            .await
-            .expect("raw multi-socket must validate all 3 Fake-TCP flows");
-        let payload: Vec<u8> = (0..(128 * 1024 + 5)).map(|i| (i * 17 % 251) as u8).collect();
-        let mut s = conn.open_stream().await.unwrap();
-        s.write_all(&payload).await.unwrap();
-        s.shutdown().await.unwrap();
-        let mut got = Vec::new();
-        s.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, payload);
-        assert_eq!(conn.stats().active_paths, 3);
-        assert!(conn.stats().path_switches >= 2);
-        conn.close(0, "done");
-    });
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait_paths)
+                .await
+                .expect("raw multi-socket must validate all 3 Fake-TCP flows");
+            let payload: Vec<u8> = (0..(128 * 1024 + 5))
+                .map(|i| (i * 17 % 251) as u8)
+                .collect();
+            let mut s = conn.open_stream().await.unwrap();
+            s.write_all(&payload).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, payload);
+            assert_eq!(conn.stats().active_paths, 3);
+            assert!(conn.stats().path_switches >= 2);
+            conn.close(0, "done");
+        },
+    );
 }

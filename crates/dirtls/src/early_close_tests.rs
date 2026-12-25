@@ -468,12 +468,11 @@ async fn client_that_leaves_ends_the_splice_attempt() -> Result<()> {
     let OutboundMode::Reality(r) = &outbound.mode else {
         bail!("not REALITY")
     };
-    let sealed = r.identity.as_ref().unwrap().mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &r.public,
-    )?;
+    let sealed =
+        r.identity
+            .as_ref()
+            .unwrap()
+            .mask(&client_hello()?, "origin.example", 443, &r.public)?;
     let mut client = TcpStream::connect(server).await?;
     client.write_all(&sealed.record).await?;
     sleep(Duration::from_millis(300)).await;

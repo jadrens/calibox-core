@@ -163,7 +163,9 @@ impl CappedPacer {
         pacing_rate_bps: u64,
         now: Instant,
     ) -> usize {
-        let own = self.own.ready_batch_packets(wire_pkt_bytes, pacing_rate_bps, now);
+        let own = self
+            .own
+            .ready_batch_packets(wire_pkt_bytes, pacing_rate_bps, now);
         match &self.cap {
             Some(c) => own.min(c.clock.lock().unwrap().ready_batch_packets(
                 wire_pkt_bytes,

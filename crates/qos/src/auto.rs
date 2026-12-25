@@ -31,7 +31,11 @@ pub(crate) struct Sample {
 enum Phase {
     /// Unshaped, collecting rates until they level off.
     Search { recent: [f64; PLATEAU], seen: usize },
-    Shape { estimate: f64, probe_at: Instant, idle: usize },
+    Shape {
+        estimate: f64,
+        probe_at: Instant,
+        idle: usize,
+    },
     /// Shaped above the estimate. The first window only lets senders ramp up.
     Probe { estimate: f64, warm: bool },
 }
@@ -73,7 +77,11 @@ impl Auto {
     }
 
     pub fn sample(&mut self, now: Instant, sample: Sample) {
-        let Sample { rate, blocked, contended } = sample;
+        let Sample {
+            rate,
+            blocked,
+            contended,
+        } = sample;
         self.peak = rate.max(self.peak * 0.98);
         let shape = |estimate, wait| Phase::Shape {
             estimate,
@@ -90,11 +98,19 @@ impl Auto {
                 *seen += 1;
                 let high = recent.iter().copied().fold(0.0, f64::max);
                 let low = recent.iter().copied().fold(f64::INFINITY, f64::min);
-                if *seen >= PLATEAU && low >= high * 0.85 && high >= self.peak * 0.5 && low > FLOOR {
-                    self.phase = shape(recent.iter().sum::<f64>() / PLATEAU as f64, self.probe_every);
+                if *seen >= PLATEAU && low >= high * 0.85 && high >= self.peak * 0.5 && low > FLOOR
+                {
+                    self.phase = shape(
+                        recent.iter().sum::<f64>() / PLATEAU as f64,
+                        self.probe_every,
+                    );
                 }
             }
-            Phase::Shape { estimate, probe_at, idle } => {
+            Phase::Shape {
+                estimate,
+                probe_at,
+                idle,
+            } => {
                 if !blocked || !contended {
                     *idle += 1;
                     if *idle >= PLATEAU {

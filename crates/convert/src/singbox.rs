@@ -59,7 +59,10 @@ pub fn to_clash(config: &Object, warnings: &Warnings) -> Result<Object> {
             },
         }
     }
-    for endpoint in array(config, "endpoints").iter().filter_map(Value::as_object) {
+    for endpoint in array(config, "endpoints")
+        .iter()
+        .filter_map(Value::as_object)
+    {
         let kind = text(endpoint, "type").unwrap_or_default();
         let tag = text(endpoint, "tag").unwrap_or(kind);
         b.warn(format!("endpoint {tag:?} skipped: unsupported type {kind}"));
@@ -95,7 +98,10 @@ pub fn to_clash(config: &Object, warnings: &Warnings) -> Result<Object> {
     }
     if !complete {
         let last = text(route, "final").map(str::to_owned).or(first);
-        let target = last.as_deref().and_then(|tag| b.name(tag)).map(str::to_owned);
+        let target = last
+            .as_deref()
+            .and_then(|tag| b.name(tag))
+            .map(str::to_owned);
         let target = match target {
             Some(name) => name,
             None => {
@@ -145,11 +151,16 @@ fn convert_outbound(
 
     let hop_ports = list(src.get("server_ports"));
     let hop_ports = rule::ports(&hop_ports).map(|ports| ports.replace('/', ","));
-    let port = yaml_u16(src.get("server_port")).filter(|p| *p > 0).or_else(|| {
-        // Hysteria 2 may only have a hopping range; start with its first port.
-        hop_ports.as_ref()?.split([',', '-']).next()?.parse().ok()
-    });
-    p.insert("port".to_owned(), json!(port.ok_or("server port is missing")?));
+    let port = yaml_u16(src.get("server_port"))
+        .filter(|p| *p > 0)
+        .or_else(|| {
+            // Hysteria 2 may only have a hopping range; start with its first port.
+            hop_ports.as_ref()?.split([',', '-']).next()?.parse().ok()
+        });
+    p.insert(
+        "port".to_owned(),
+        json!(port.ok_or("server port is missing")?),
+    );
 
     let networks = list(src.get("network"));
     if networks.iter().any(|n| n == "udp") && !networks.iter().any(|n| n == "tcp") {
@@ -178,8 +189,8 @@ fn convert_outbound(
             if let Some(tls) = tls {
                 p.insert("tls".to_owned(), json!(true));
                 tls_options(tls, "ca-file", &mut p, tag, b);
-                let reality = object(tls, "reality")
-                    .filter(|r| yaml_bool(r.get("enabled")) == Some(true));
+                let reality =
+                    object(tls, "reality").filter(|r| yaml_bool(r.get("enabled")) == Some(true));
                 if let Some(reality) = reality {
                     // The core always speaks Vision over REALITY, which such a server refuses.
                     if !text(&p, "flow").is_some_and(|f| f.starts_with("xtls-rprx-vision")) {
@@ -275,7 +286,9 @@ fn tls_options(tls: &Object, ca_key: &str, p: &mut Object, tag: &str, b: &Builde
             .filter(|line| !line.starts_with("-----"))
             .collect();
         if config.is_empty() {
-            b.warn(format!("proxy {tag:?}: ignored ECH, which has no inline configuration"));
+            b.warn(format!(
+                "proxy {tag:?}: ignored ECH, which has no inline configuration"
+            ));
         } else {
             p.insert("ech-config".to_owned(), json!(config));
         }
@@ -304,7 +317,12 @@ fn vless_transport(src: &Object, p: &mut Object) -> Result<(), String> {
             let mut opts = Object::new();
             copy(transport, "path", &mut opts, "path");
             copy(transport, "max_early_data", &mut opts, "max-early-data");
-            copy(transport, "early_data_header_name", &mut opts, "early-data-header-name");
+            copy(
+                transport,
+                "early_data_header_name",
+                &mut opts,
+                "early-data-header-name",
+            );
             // sing-box puts early data in the path unless a header is named.
             if opts.contains_key("max-early-data") && !opts.contains_key("early-data-header-name") {
                 opts.remove("max-early-data");
@@ -333,7 +351,9 @@ fn seconds(raw: &str) -> Option<u64> {
         let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
         let value: f64 = rest[..digits].parse().ok()?;
         rest = &rest[digits..];
-        let unit = rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len());
+        let unit = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
         total += value
             * match &rest[..unit] {
                 "ms" => 0.001,
@@ -379,7 +399,9 @@ fn convert_inbounds(config: &Object, b: &mut Builder<'_>, state: &mut Routing<'_
             }
         }
         if object(inbound, "tls").is_some_and(|t| yaml_bool(t.get("enabled")) == Some(true)) {
-            b.warn(format!("inbound {tag:?} skipped: TLS inbounds are not converted"));
+            b.warn(format!(
+                "inbound {tag:?} skipped: TLS inbounds are not converted"
+            ));
             continue;
         }
         let mut listener = Object::new();
@@ -421,18 +443,22 @@ fn convert_route_rule(
         }
         "hijack-dns" | "route-options" => return false,
         other => {
-            b.warn(format!("route rule {position} skipped: unsupported action {other}"));
+            b.warn(format!(
+                "route rule {position} skipped: unsupported action {other}"
+            ));
             return false;
         }
     };
     // `mode: global` and `mode: direct` are built into the core.
-    if text(rule, "clash_mode").is_some_and(|m| {
-        m.eq_ignore_ascii_case("global") || m.eq_ignore_ascii_case("direct")
-    }) {
+    if text(rule, "clash_mode")
+        .is_some_and(|m| m.eq_ignore_ascii_case("global") || m.eq_ignore_ascii_case("direct"))
+    {
         return false;
     }
     let Some(target) = target else {
-        b.warn(format!("route rule {position} skipped: its outbound is not available"));
+        b.warn(format!(
+            "route rule {position} skipped: its outbound is not available"
+        ));
         return false;
     };
     match condition(rule, state, b, 0) {
@@ -511,11 +537,24 @@ fn default_condition(
         };
         match key.as_str() {
             // Not conditions.
-            "type" | "action" | "outbound" | "invert" | "method" | "no_drop"
-            | "override_address" | "override_port" | "network_strategy" | "fallback_delay"
-            | "udp_disable_domain_unmapping" | "udp_connect" | "udp_timeout" | "tls_fragment"
-            | "tls_fragment_fallback_delay" | "tls_record_fragment"
-            | "rule_set_ip_cidr_match_source" | "rule_set_ipcidr_match_source" => {}
+            "type"
+            | "action"
+            | "outbound"
+            | "invert"
+            | "method"
+            | "no_drop"
+            | "override_address"
+            | "override_port"
+            | "network_strategy"
+            | "fallback_delay"
+            | "udp_disable_domain_unmapping"
+            | "udp_connect"
+            | "udp_timeout"
+            | "tls_fragment"
+            | "tls_fragment_fallback_delay"
+            | "tls_record_fragment"
+            | "rule_set_ip_cidr_match_source"
+            | "rule_set_ipcidr_match_source" => {}
             "domain" => destination.extend(each(&|v| Expr::atom("DOMAIN", v))?),
             "domain_suffix" => destination.extend(each(&|v| match v.strip_prefix('.') {
                 // A leading dot excludes the domain itself.
@@ -532,9 +571,12 @@ fn default_condition(
             "ip_cidr" => destination.extend(each(&|v| Expr::ip("IP-CIDR", rule::cidr(v)?))?),
             "ip_is_private" => destination.extend(Expr::ip("GEOIP", "LAN")),
             "rule_set" => {
-                if ["rule_set_ip_cidr_match_source", "rule_set_ipcidr_match_source"]
-                    .iter()
-                    .any(|key| yaml_bool(rule.get(*key)) == Some(true))
+                if [
+                    "rule_set_ip_cidr_match_source",
+                    "rule_set_ipcidr_match_source",
+                ]
+                .iter()
+                .any(|key| yaml_bool(rule.get(*key)) == Some(true))
                 {
                     return Err("rule sets matching the source IP are not supported".to_owned());
                 }
@@ -564,13 +606,17 @@ fn default_condition(
                 parts.push(Expr::any_of(each(&|v| Expr::atom("PROCESS-NAME", v))?));
             }
             "package_name_regex" => {
-                parts.push(Expr::any_of(each(&|v| Expr::atom("PROCESS-NAME-REGEX", v))?));
+                parts.push(Expr::any_of(each(&|v| {
+                    Expr::atom("PROCESS-NAME-REGEX", v)
+                })?));
             }
             "process_path" => {
                 parts.push(Expr::any_of(each(&|v| Expr::atom("PROCESS-PATH", v))?));
             }
             "process_path_regex" => {
-                parts.push(Expr::any_of(each(&|v| Expr::atom("PROCESS-PATH-REGEX", v))?));
+                parts.push(Expr::any_of(each(&|v| {
+                    Expr::atom("PROCESS-PATH-REGEX", v)
+                })?));
             }
             other => return Err(format!("unsupported condition {other}")),
         }
@@ -589,12 +635,7 @@ fn default_condition(
     Ok(Expr::all(parts))
 }
 
-fn rule_set(
-    tag: &str,
-    state: &Routing<'_>,
-    b: &Builder<'_>,
-    depth: usize,
-) -> Result<Expr, String> {
+fn rule_set(tag: &str, state: &Routing<'_>, b: &Builder<'_>, depth: usize) -> Result<Expr, String> {
     let set = state
         .sets
         .get(tag)
@@ -611,7 +652,9 @@ fn rule_set(
     }
     // The core cannot read sing-box rule sets. The common ones are built from the same GeoIP and
     // GeoSite data that the core has, so use that instead.
-    let file = text(set, "url").or_else(|| text(set, "path")).unwrap_or(tag);
+    let file = text(set, "url")
+        .or_else(|| text(set, "path"))
+        .unwrap_or(tag);
     let file = file.split(['?', '#']).next().unwrap_or(file);
     let stem = file.rsplit(['/', '\\']).next().unwrap_or(file);
     let stem = stem.trim_end_matches(".srs").trim_end_matches(".json");
@@ -656,7 +699,11 @@ fn convert_dns(config: &Object, b: &mut Builder<'_>) {
         };
         let through_proxy = text(server, "detour")
             .is_some_and(|tag| b.name(tag).is_none_or(|name| name != "DIRECT"));
-        let list = if through_proxy { &mut proxied } else { &mut direct };
+        let list = if through_proxy {
+            &mut proxied
+        } else {
+            &mut direct
+        };
         if !list.contains(&address) {
             list.push(address);
         }
@@ -703,9 +750,12 @@ fn dns_address(server: &Object) -> Option<String> {
             _ if address.starts_with("dhcp://") => Some("system".to_owned()),
             _ => {
                 let scheme = address.split_once("://").map(|(scheme, _)| scheme);
-                matches!(scheme, None | Some("udp" | "tcp" | "tls" | "https" | "quic"))
-                    .then(|| address.to_owned())
-                    .filter(|a| a != "fakeip")
+                matches!(
+                    scheme,
+                    None | Some("udp" | "tcp" | "tls" | "https" | "quic")
+                )
+                .then(|| address.to_owned())
+                .filter(|a| a != "fakeip")
             }
         };
     }
@@ -728,7 +778,11 @@ fn dns_address(server: &Object) -> Option<String> {
     }
     if kind == "udp" {
         // Plain `IP[:port]` also works as a bootstrap server.
-        return Some(if port.is_none() { host.to_owned() } else { address });
+        return Some(if port.is_none() {
+            host.to_owned()
+        } else {
+            address
+        });
     }
     let path = match kind {
         "https" => text(server, "path").unwrap_or("/dns-query"),
@@ -751,7 +805,12 @@ fn convert_misc(config: &Object, b: &mut Builder<'_>) {
     }
     let api = object(config, "experimental").and_then(|e| object(e, "clash_api"));
     if let Some(api) = api {
-        copy(api, "external_controller", &mut b.clash, "external-controller");
+        copy(
+            api,
+            "external_controller",
+            &mut b.clash,
+            "external-controller",
+        );
         if let Some(secret) = api.get("secret").and_then(scalar_as_string) {
             b.clash.insert("secret".to_owned(), json!(secret));
         }
@@ -761,6 +820,7 @@ fn convert_misc(config: &Object, b: &mut Builder<'_>) {
     }
     let find_process = object(config, "route").and_then(|r| yaml_bool(r.get("find_process")));
     if find_process == Some(true) {
-        b.clash.insert("find-process-mode".to_owned(), json!("always"));
+        b.clash
+            .insert("find-process-mode".to_owned(), json!("always"));
     }
 }

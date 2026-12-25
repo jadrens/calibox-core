@@ -228,7 +228,10 @@ mod linux {
         Ok(UdpSocket::from_std(socket.into())?)
     }
 
-    fn bind_transparent_reply(orig_dst: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
+    fn bind_transparent_reply(
+        orig_dst: SocketAddr,
+        interface: Option<&str>,
+    ) -> io::Result<UdpSocket> {
         let orig_dst = canonical_addr(orig_dst);
         let domain = if orig_dst.is_ipv4() {
             Domain::IPV4

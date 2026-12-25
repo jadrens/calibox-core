@@ -24,9 +24,7 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
-use calibox_reality::{
-    RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint,
-};
+use calibox_reality::{RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{
     net::SocketAddr,
@@ -444,9 +442,8 @@ impl Outbound {
                 match pool.get_connection().await {
                     Ok(c) => Ok(c),
                     Err(first_err) => {
-                        let refreshed = self
-                            .resolve_vless_adtp_pool(base_cfg, cached, true)
-                            .await?;
+                        let refreshed =
+                            self.resolve_vless_adtp_pool(base_cfg, cached, true).await?;
                         if Arc::ptr_eq(&pool, &refreshed) {
                             Err(first_err.into())
                         } else {
@@ -471,9 +468,8 @@ impl Outbound {
                 match pool.open_stream().await {
                     Ok(s) => Ok(s),
                     Err(first_err) => {
-                        let refreshed = self
-                            .resolve_vless_adtp_pool(base_cfg, cached, true)
-                            .await?;
+                        let refreshed =
+                            self.resolve_vless_adtp_pool(base_cfg, cached, true).await?;
                         if Arc::ptr_eq(&pool, &refreshed) {
                             Err(first_err.into())
                         } else {
@@ -695,10 +691,7 @@ impl Outbound {
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
             || guard::PLAINTEXT.contains(&flow.port)
-            || r.guards
-                .skip
-                .lookup(&flow.host, flow.port, Instant::now())
-                == Some(true)
+            || r.guards.skip.lookup(&flow.host, flow.port, Instant::now()) == Some(true)
         {
             Duration::ZERO
         } else {
@@ -741,7 +734,9 @@ impl Outbound {
             upstream.write_all(&sealed.record).await?;
             let (response, kind) = read_probe_server_hello(&mut upstream, PROBE).await;
             let probe_ms = probe_started.elapsed().as_millis() as u64;
-            rec.event("probe", || format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len()));
+            rec.event("probe", || {
+                format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len())
+            });
             if probe_ms >= 3000 {
                 rec.flag("slow_probe");
             }
@@ -796,11 +791,9 @@ impl Outbound {
                         rec.event("in_place_upgrade", || "failed".into());
                         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
                         let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream = timeout(
-                            HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow)),
-                        )
-                        .await??;
+                        let stream =
+                            timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
+                                .await??;
                         if let Some(m) = meter
                             && !original.is_empty()
                         {
@@ -878,9 +871,7 @@ impl Outbound {
         {
             m.upload(original.len());
         }
-        if direct
-            && let Ok(raw_up) = stream.duplicate_socket()
-        {
+        if direct && let Ok(raw_up) = stream.duplicate_socket() {
             let res = vless::relay_direct_with(
                 stream,
                 raw_up,
@@ -1075,10 +1066,7 @@ impl Outbound {
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
             || guard::PLAINTEXT.contains(&flow.port)
-            || r.guards
-                .skip
-                .lookup(&flow.host, flow.port, Instant::now())
-                == Some(true)
+            || r.guards.skip.lookup(&flow.host, flow.port, Instant::now()) == Some(true)
         {
             Duration::ZERO
         } else {
@@ -1171,11 +1159,9 @@ impl Outbound {
                         rec.event("in_place_upgrade", || "failed".into());
                         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
                         let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream = timeout(
-                            HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow)),
-                        )
-                        .await??;
+                        let stream =
+                            timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
+                                .await??;
                         let res = vless::relay(
                             stream,
                             app,
@@ -1197,7 +1183,9 @@ impl Outbound {
                 tracing::debug!("dirtls splice negotiated");
                 rec.set_path("splice");
                 app.write_all(&response).await?;
-                return self.spliced(r, app, upstream, host, port, trailing, &mut rec).await;
+                return self
+                    .spliced(r, app, upstream, host, port, trailing, &mut rec)
+                    .await;
             }
             match kind {
                 guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
@@ -1217,7 +1205,8 @@ impl Outbound {
         }
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-        let stream = match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow))).await {
+        let stream = match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow))).await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
                 rec.set_error(&err);
@@ -1256,16 +1245,9 @@ impl Outbound {
                     let stream =
                         timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
                             .await??;
-                    let res = vless::relay(
-                        stream,
-                        app,
-                        self.id,
-                        r.seed.clone(),
-                        true,
-                        direct,
-                        &replay,
-                    )
-                    .await;
+                    let res =
+                        vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
+                            .await;
                     if let Err(ref err) = res {
                         rec.set_error(err);
                     }
@@ -1311,11 +1293,8 @@ impl Handler for Outbound {
             }
             OutboundMode::Standard(std) => {
                 let defer = std.ws.as_ref().is_some_and(|w| w.max_early_data > 0);
-                let (stream, pending_write, is_0rtt) = timeout(
-                    HANDSHAKE,
-                    self.open_standard_raw(std, Some(&flow), defer),
-                )
-                .await??;
+                let (stream, pending_write, is_0rtt) =
+                    timeout(HANDSHAKE, self.open_standard_raw(std, Some(&flow), defer)).await??;
                 let retry: Option<vless::StandardRetryFn> = if is_0rtt {
                     let node = self.clone();
                     let std_cloned = std.clone();

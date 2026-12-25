@@ -431,7 +431,11 @@ pub(crate) struct Rejected {
 
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the answer is rejected by rule {} of dns-filter", self.rule + 1)
+        write!(
+            f,
+            "the answer is rejected by rule {} of dns-filter",
+            self.rule + 1
+        )
     }
 }
 
@@ -475,7 +479,11 @@ impl AnswerFilter {
             .filter_map(|ip| self.rules.first_match(host, Some(ip.to_canonical())))
             .min();
         match rule {
-            Some(rule) => Err(Rejected { rule, code: self.codes[rule] }.into()),
+            Some(rule) => Err(Rejected {
+                rule,
+                code: self.codes[rule],
+            }
+            .into()),
             None => Ok(()),
         }
     }
@@ -490,11 +498,14 @@ impl AnswerFilter {
         let Some(query) = request.queries().first() else {
             return Ok(());
         };
-        let ips = answer.answers().iter().filter_map(|record| match record.data() {
-            Some(RData::A(A(ip))) => Some(IpAddr::V4(*ip)),
-            Some(RData::AAAA(AAAA(ip))) => Some(IpAddr::V6(*ip)),
-            _ => None,
-        });
+        let ips = answer
+            .answers()
+            .iter()
+            .filter_map(|record| match record.data() {
+                Some(RData::A(A(ip))) => Some(IpAddr::V4(*ip)),
+                Some(RData::AAAA(AAAA(ip))) => Some(IpAddr::V6(*ip)),
+                _ => None,
+            });
         self.check(&query.name().to_ascii(), ips)
     }
 
@@ -553,8 +564,8 @@ impl UpstreamPool {
         let bind = calibox_transport::net::BindOptions::default().with_interface(interface);
         let mut bootstrap = Vec::with_capacity(default_nameservers.len());
         for (i, raw) in default_nameservers.iter().enumerate() {
-            let parsed = parse_upstream(raw, true)
-                .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
+            let parsed =
+                parse_upstream(raw, true).with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
             if let Transport::Lab { ref overrides, .. } = parsed.transport {
                 lab.apply_lab_overrides(overrides)
                     .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
@@ -626,10 +637,12 @@ impl UpstreamPool {
 
     /// The servers that are given by address.
     pub(crate) fn server_ips(&self) -> impl Iterator<Item = IpAddr> {
-        self.servers.iter().filter_map(|server| match server.host_port() {
-            Some((HostTarget::Ip(ip), _)) => Some(*ip),
-            _ => None,
-        })
+        self.servers
+            .iter()
+            .filter_map(|server| match server.host_port() {
+                Some((HostTarget::Ip(ip), _)) => Some(*ip),
+                _ => None,
+            })
     }
 
     pub(crate) fn is_configured(&self) -> bool {
@@ -675,7 +688,10 @@ impl UpstreamPool {
         );
         let (own, others): (Vec<_>, Vec<_>) = (self.servers.iter().cloned())
             .partition(|server| matches!(server.transport, Transport::Outbound(_)));
-        if let Some(answer) = self.ask_outbounds(&own, request, others.is_empty(), node).await? {
+        if let Some(answer) = self
+            .ask_outbounds(&own, request, others.is_empty(), node)
+            .await?
+        {
             return Ok(answer);
         }
         self.exchange_group(&others, request, ipv6, usable, node)
@@ -703,11 +719,16 @@ impl UpstreamPool {
                 continue;
             };
             let ask = async {
-                let find = self.outbounds.get().context("outbounds are not available here")?;
+                let find = self
+                    .outbounds
+                    .get()
+                    .context("outbounds are not available here")?;
                 // A name whose connections go there is worth waiting for.
                 let wait = any || node.is_some_and(|node| *node.name == **name);
                 let answer = find(name)?.query_dns(request.to_vec()?, any, wait).await?;
-                let answer = answer.map(|answer| Message::from_vec(&answer)).transpose()?;
+                let answer = answer
+                    .map(|answer| Message::from_vec(&answer))
+                    .transpose()?;
                 if let Some(answer) = &answer {
                     self.policy.filter.check_message(request, answer)?;
                 }
@@ -820,7 +841,9 @@ impl UpstreamPool {
             let dial = dial.clone();
             async move {
                 // Looking up the server itself does not count towards its time limit.
-                let addrs = pool.resolve_upstream(&upstream, ipv6, &usable, &dial).await?;
+                let addrs = pool
+                    .resolve_upstream(&upstream, ipv6, &usable, &dial)
+                    .await?;
                 let msg = exchange_with_addrs(
                     &upstream,
                     &addrs,
@@ -1176,12 +1199,18 @@ where
             Transport::Outbound(_) => bail!("{} was already asked", upstream.label),
             Transport::Udp { .. } => {
                 let wire = request.to_vec()?;
-                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
+                try_addrs(addrs, limit, |addr| {
+                    exchange_udp(addr, &wire, request.id(), dial)
+                })
+                .await
             }
             Transport::Lab { overrides, .. } => {
                 let effective = lab.apply_lab_overrides(overrides)?;
                 let wire = build_lab_dns_query(request, &effective)?;
-                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
+                try_addrs(addrs, limit, |addr| {
+                    exchange_udp(addr, &wire, request.id(), dial)
+                })
+                .await
             }
             Transport::Tcp { pool, .. } => {
                 let wire = request.to_vec()?;
@@ -1289,7 +1318,11 @@ pub(crate) fn without_outbounds(own: &[String], ns: &[String]) -> Vec<String> {
     }
     let others = ns.iter().filter(|raw| outbound_server(raw).is_none());
     let others: Vec<_> = others.cloned().collect();
-    if others.is_empty() { vec!["system".into()] } else { others }
+    if others.is_empty() {
+        vec!["system".into()]
+    } else {
+        others
+    }
 }
 
 /// The servers that can resolve the hostnames of other upstreams: `base-ns`, or by default the
@@ -1314,7 +1347,10 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
         });
     }
     if let Some(name) = outbound_server(trimmed) {
-        ensure!(!name.is_empty(), "ts:// needs the name of a Tailscale outbound");
+        ensure!(
+            !name.is_empty(),
+            "ts:// needs the name of a Tailscale outbound"
+        );
         ensure!(!require_ip, "ts:// is only possible in dns.ns");
         return Ok(Upstream {
             label: trimmed.to_owned(),
@@ -1421,8 +1457,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
                 lab_overrides.pointer_chain_depth = Some(depth);
             }
             "decoy" if is_lab => {
-                parse_decoy_domain(&v)
-                    .with_context(|| format!("invalid decoy value {v:?}"))?;
+                parse_decoy_domain(&v).with_context(|| format!("invalid decoy value {v:?}"))?;
                 lab_overrides.decoy_domain = Some(v.trim().to_owned());
             }
             "q2-type" if is_lab => {
@@ -1805,12 +1840,7 @@ where
     Ok(response)
 }
 
-async fn exchange_udp(
-    addr: &Peer,
-    wire: &[u8],
-    expected_id: u16,
-    dial: &Dial,
-) -> Result<Message> {
+async fn exchange_udp(addr: &Peer, wire: &[u8], expected_id: u16, dial: &Dial) -> Result<Message> {
     let mut socket = match dial.udp(addr).await {
         Ok(socket) => socket,
         // Not every outbound supports UDP.
@@ -2050,11 +2080,7 @@ async fn exchange_doq(
     }
 }
 
-async fn doq_query(
-    conn: &quinn::Connection,
-    zero_id_wire: &[u8],
-    orig_id: u16,
-) -> Result<Message> {
+async fn doq_query(conn: &quinn::Connection, zero_id_wire: &[u8], orig_id: u16) -> Result<Message> {
     let (mut send, mut recv) = conn.open_bi().await?;
     let len = u16::try_from(zero_id_wire.len()).context("DNS message too large for DoQ")?;
     send.write_all(&len.to_be_bytes()).await?;
@@ -2099,7 +2125,6 @@ mod tests {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
     }
 
-
     fn resp_with_code(code: ResponseCode) -> Message {
         let mut msg = Message::new();
         msg.set_message_type(MessageType::Response)
@@ -2109,9 +2134,20 @@ mod tests {
 
     #[test]
     fn base_nameservers_default_to_ns_entries_without_hostnames() {
-        let ns = list(&["https://dns.google/dns-query", "tls://1.1.1.1", "local", "8.8.8.8"]);
-        assert_eq!(base_nameservers(&[], &ns), list(&["tls://1.1.1.1", "local", "8.8.8.8"]));
-        assert_eq!(base_nameservers(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        let ns = list(&[
+            "https://dns.google/dns-query",
+            "tls://1.1.1.1",
+            "local",
+            "8.8.8.8",
+        ]);
+        assert_eq!(
+            base_nameservers(&[], &ns),
+            list(&["tls://1.1.1.1", "local", "8.8.8.8"])
+        );
+        assert_eq!(
+            base_nameservers(&list(&["9.9.9.9"]), &ns),
+            list(&["9.9.9.9"])
+        );
         assert!(base_nameservers(&[], &ns[..1]).is_empty());
     }
 
@@ -2122,7 +2158,10 @@ mod tests {
         assert_eq!(base_nameservers(&[], &ns), list(&["8.8.8.8"]));
         assert_eq!(without_outbounds(&[], &ns), list(&["8.8.8.8"]));
         assert_eq!(without_outbounds(&[], &ns[..1]), list(&["system"]));
-        assert_eq!(without_outbounds(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        assert_eq!(
+            without_outbounds(&list(&["9.9.9.9"]), &ns),
+            list(&["9.9.9.9"])
+        );
         // As before, these lists stay empty and `ns` is used.
         assert!(without_outbounds(&[], &ns[1..]).is_empty());
         assert!(UpstreamPool::new(&list(&["ts://"]), &[]).is_err());
@@ -2137,12 +2176,7 @@ mod tests {
         async fn connect(&self, _: calibox_transport::Flow) -> Result<Stream> {
             bail!("not used")
         }
-        async fn query_dns(
-            &self,
-            query: Vec<u8>,
-            any: bool,
-            _: bool,
-        ) -> Result<Option<Vec<u8>>> {
+        async fn query_dns(&self, query: Vec<u8>, any: bool, _: bool) -> Result<Option<Vec<u8>>> {
             let request = Message::from_vec(&query)?;
             let name = request.queries()[0].name().to_ascii();
             ensure!(name != "broken.net.", "not connected");
@@ -2164,8 +2198,13 @@ mod tests {
                 let request = Message::from_vec(&buf[..len]).unwrap();
                 seen.lock().push(request.queries()[0].name().to_ascii());
                 let mut answer = resp_with_code(ResponseCode::NoError);
-                answer.set_id(request.id()).add_queries(request.queries().to_vec());
-                public.send_to(&answer.to_vec().unwrap(), from).await.unwrap();
+                answer
+                    .set_id(request.id())
+                    .add_queries(request.queries().to_vec());
+                public
+                    .send_to(&answer.to_vec().unwrap(), from)
+                    .await
+                    .unwrap();
             }
         });
         let ask = async |ns: &[&str], name: &str| {
@@ -2176,10 +2215,19 @@ mod tests {
             answer.map(|answer| answer.response_code())
         };
         let both = [address.as_str(), "ts://net"];
-        assert_eq!(ask(&both, "own.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert_eq!(
+            ask(&both, "own.net.").await.unwrap(),
+            ResponseCode::NXDomain
+        );
         assert!(ask(&both, "broken.net.").await.is_err());
-        assert_eq!(ask(&both, "other.net.").await.unwrap(), ResponseCode::NoError);
-        assert_eq!(ask(&both[1..], "other.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert_eq!(
+            ask(&both, "other.net.").await.unwrap(),
+            ResponseCode::NoError
+        );
+        assert_eq!(
+            ask(&both[1..], "other.net.").await.unwrap(),
+            ResponseCode::NXDomain
+        );
         assert_eq!(*asked.lock(), ["other.net."]);
     }
 

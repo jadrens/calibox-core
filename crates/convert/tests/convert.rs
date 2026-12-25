@@ -19,7 +19,10 @@ fn node<'a>(c: &'a Conversion, section: &str, name: &str) -> &'a Value {
 
 fn names(c: &Conversion, section: &str) -> Vec<String> {
     let items = c.config[section].as_array().unwrap();
-    items.iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect()
+    items
+        .iter()
+        .map(|n| n["name"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 fn warned(c: &Conversion, needle: &str) -> bool {
@@ -40,7 +43,8 @@ fn detects_formats() {
     assert_eq!(detect(&format!("[{XRAY}]")), Format::Xray);
     assert_eq!(detect(SING_BOX), Format::SingBox);
     assert_eq!(detect("proxies: []\nrules: []"), Format::Clash);
-    let native = "inbounds:\n- {name: a, type: mixed, listen: '127.0.0.1:1'}\nroute: ['MATCH,DIRECT']";
+    let native =
+        "inbounds:\n- {name: a, type: mixed, listen: '127.0.0.1:1'}\nroute: ['MATCH,DIRECT']";
     assert_eq!(detect(native), Format::Calibox);
     // A native file with outbounds has `type` like sing-box, but also `name`.
     let native = "inbounds: []\noutbounds: [{name: a, type: direct}]\nroute: []";
@@ -50,11 +54,17 @@ fn detects_formats() {
 #[test]
 fn xray_outbounds() {
     let c = run(XRAY);
-    assert_eq!(names(&c, "outbounds"), ["proxy", "ws", "xhttp", "ss", "hy2"]);
+    assert_eq!(
+        names(&c, "outbounds"),
+        ["proxy", "ws", "xhttp", "ss", "hy2"]
+    );
     let reality = node(&c, "outbounds", "proxy");
     assert_eq!(reality["transport"]["type"], "dirtls-reality-vision");
     let cfg = &reality["transport"]["config"];
-    assert_eq!(cfg["public-key"], "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    assert_eq!(
+        cfg["public-key"],
+        "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
     assert_eq!(cfg["flow"], "xtls-rprx-vision");
     assert_eq!(cfg["short-id"], "a1b2");
 
@@ -76,7 +86,10 @@ fn xray_outbounds() {
     assert_eq!(node(&c, "outbounds", "ss")["dialer-proxy"], "proxy");
     let hy2 = node(&c, "outbounds", "hy2");
     assert_eq!(hy2["security"]["config"]["password"], "mask-secret");
-    assert_eq!(hy2["quic"]["brutal"], json!({ "up": "50 mbps", "down": "200 mbps" }));
+    assert_eq!(
+        hy2["quic"]["brutal"],
+        json!({ "up": "50 mbps", "down": "200 mbps" })
+    );
     assert!(warned(&c, "\"old\" skipped: unsupported protocol vmess"));
     assert!(warned(&c, "\"behind-old\" skipped: its upstream"));
 }
@@ -85,7 +98,10 @@ fn xray_outbounds() {
 fn xray_routing_dns_and_inbounds() {
     let c = run(XRAY);
     assert_eq!(names(&c, "groups"), ["auto", "Proxy"]);
-    assert_eq!(node(&c, "groups", "auto")["proxies"], json!(["ws", "xhttp", "ss"]));
+    assert_eq!(
+        node(&c, "groups", "auto")["proxies"],
+        json!(["ws", "xhttp", "ss"])
+    );
     assert_eq!(node(&c, "groups", "Proxy")["proxies"][0], "proxy");
     assert_eq!(
         c.config["route"],
@@ -109,10 +125,16 @@ fn xray_routing_dns_and_inbounds() {
     assert_eq!(socks["type"], "mixed");
     assert_eq!(socks["users"][0]["username"], "alice");
     let dns = &c.config["dns"];
-    assert_eq!(dns["ns"], json!(["https://1.1.1.1/dns-query", "192.0.2.53:5353", "system"]));
+    assert_eq!(
+        dns["ns"],
+        json!(["https://1.1.1.1/dns-query", "192.0.2.53:5353", "system"])
+    );
     assert_eq!(dns["base-ns"], json!(["192.0.2.53:5353", "system"]));
     assert_eq!(dns["enable-ipv6"], false);
-    assert_eq!(dns["hosts"]["entries"], json!({ "router.example": ["192.0.2.1"] }));
+    assert_eq!(
+        dns["hosts"]["entries"],
+        json!({ "router.example": ["192.0.2.1"] })
+    );
     assert_eq!(c.config["sniffer"]["enable-override-destination"], false);
     assert_eq!(c.config["config"]["log-level"], "warning");
 }
@@ -128,20 +150,37 @@ fn xray_subscription_list_offers_each_server() {
     };
     let c = run(&json!([server("HK, 1", "192.0.2.1"), server("JP", "192.0.2.2")]).to_string());
     assert_eq!(names(&c, "outbounds"), ["HK  1", "JP"]);
-    assert_eq!(node(&c, "groups", "Proxy")["proxies"], json!(["HK  1", "JP"]));
-    assert_eq!(c.config["route"], json!(["DOMAIN,a.example,Proxy", "MATCH,Proxy"]));
+    assert_eq!(
+        node(&c, "groups", "Proxy")["proxies"],
+        json!(["HK  1", "JP"])
+    );
+    assert_eq!(
+        c.config["route"],
+        json!(["DOMAIN,a.example,Proxy", "MATCH,Proxy"])
+    );
 }
 
 #[test]
 fn xray_nodes_that_would_not_connect_are_skipped() {
     let vless = |stream: Value| {
-        xray_with(json!({ "tag": "bad", "protocol": "vless", "settings": { "address": "a.example",
-            "port": 443, "id": "00000000-0000-4000-8000-000000000001" }, "streamSettings": stream }))
+        xray_with(
+            json!({ "tag": "bad", "protocol": "vless", "settings": { "address": "a.example",
+            "port": 443, "id": "00000000-0000-4000-8000-000000000001" }, "streamSettings": stream }),
+        )
     };
     for (stream, reason) in [
-        (json!({ "network": "grpc", "security": "tls" }), "unsupported transport grpc"),
-        (json!({ "security": "reality", "realitySettings": { "publicKey": "x" } }), "without the xtls-rprx-vision"),
-        (json!({ "network": "tcp", "tcpSettings": { "header": { "type": "http" } } }), "fake headers"),
+        (
+            json!({ "network": "grpc", "security": "tls" }),
+            "unsupported transport grpc",
+        ),
+        (
+            json!({ "security": "reality", "realitySettings": { "publicKey": "x" } }),
+            "without the xtls-rprx-vision",
+        ),
+        (
+            json!({ "network": "tcp", "tcpSettings": { "header": { "type": "http" } } }),
+            "fake headers",
+        ),
     ] {
         let c = run(&vless(stream));
         assert_eq!(names(&c, "outbounds"), ["ok"]);
@@ -152,20 +191,35 @@ fn xray_nodes_that_would_not_connect_are_skipped() {
 #[test]
 fn sing_box_outbounds_and_groups() {
     let c = run(SING_BOX);
-    assert_eq!(names(&c, "outbounds"), ["reality", "ss", "hop", "chained  node"]);
-    assert_eq!(node(&c, "groups", "select")["proxies"], json!(["reality", "auto", "hop", "DIRECT"]));
+    assert_eq!(
+        names(&c, "outbounds"),
+        ["reality", "ss", "hop", "chained  node"]
+    );
+    assert_eq!(
+        node(&c, "groups", "select")["proxies"],
+        json!(["reality", "auto", "hop", "DIRECT"])
+    );
     assert_eq!(node(&c, "groups", "auto")["proxies"], json!(["ss", "hop"]));
     // Chaining through a selector needs a dialer group with the nodes themselves.
-    assert_eq!(node(&c, "outbounds", "chained  node")["dialer-proxy"], "select (dialer)");
+    assert_eq!(
+        node(&c, "outbounds", "chained  node")["dialer-proxy"],
+        "select (dialer)"
+    );
     let dialer = node(&c, "groups", "select (dialer)");
     assert_eq!(dialer["type"], "dialer");
     assert_eq!(dialer["proxies"], json!(["reality", "ss", "hop", "DIRECT"]));
 
     let hop = node(&c, "outbounds", "hop");
-    assert_eq!((&hop["port"], &hop["quic"]["hop-ports"]), (&json!(2080), &json!("2080-3000")));
+    assert_eq!(
+        (&hop["port"], &hop["quic"]["hop-ports"]),
+        (&json!(2080), &json!("2080-3000"))
+    );
     assert_eq!(hop["quic"]["hop-interval"], 30);
     let ss = node(&c, "outbounds", "ss");
-    assert_eq!((&ss["type"], &ss["enable-udp"]), (&json!("ss2022"), &json!(false)));
+    assert_eq!(
+        (&ss["type"], &ss["enable-udp"]),
+        (&json!("ss2022"), &json!(false))
+    );
     assert!(warned(&c, "\"behind-tuic\" skipped: its upstream"));
 }
 
@@ -190,7 +244,10 @@ fn sing_box_routing_dns_and_api() {
     assert!(warned(&c, "\"custom\" is not a geosite or geoip set"));
     assert!(warned(&c, "unsupported condition wifi_ssid"));
     let dns = &c.config["dns"];
-    assert_eq!(dns["ns"], json!(["192.0.2.53", "https://dns.example:8443/dns-query"]));
+    assert_eq!(
+        dns["ns"],
+        json!(["192.0.2.53", "https://dns.example:8443/dns-query"])
+    );
     assert_eq!(dns["base-ns"], json!(["192.0.2.53"]));
     assert_eq!(c.config["api"]["secret"], "api-secret");
     assert_eq!(c.config["sniffer"]["enable"], true);
@@ -215,7 +272,10 @@ fn sing_box_rule_sets_resolve_and_unavailable_default() {
     })));
     assert_eq!(
         c.config["route"],
-        json!(["AND,((DST-PORT,443),(OR,((GEOSITE,cn),(DST-GEOIP,us)))),ss", "MATCH,REJECT"])
+        json!([
+            "AND,((DST-PORT,443),(OR,((GEOSITE,cn),(DST-GEOIP,us)))),ss",
+            "MATCH,REJECT"
+        ])
     );
     assert!(warned(&c, "unmatched traffic is rejected"));
 }
@@ -232,7 +292,10 @@ listeners:
     let c = run(text);
     assert_eq!(names(&c, "inbounds"), ["open", "low"]);
     assert_eq!(c.config["inbounds"][0]["listen"], "0.0.0.0:7001");
-    let vpn = Options { vpn: true, ..Options::default() };
+    let vpn = Options {
+        vpn: true,
+        ..Options::default()
+    };
     let c = convert(text, None, &vpn).unwrap();
     assert_eq!(names(&c, "inbounds"), ["open"]);
     assert_eq!(c.config["inbounds"][0]["listen"], "127.0.0.1:7001");
@@ -247,16 +310,28 @@ fn clash_tfo_goes_into_the_transport() {
          - {{name: vless, type: vless, server: 192.0.2.1, port: 1, tls: true, tfo: true, \
          uuid: 11111111-1111-4111-8111-111111111111}}\nrules: ['MATCH,DIRECT']"
     ));
-    for (name, kind) in [("plain", "tcp"), ("obfs", "tcp-plug-obfs"), ("vless", "tls")] {
+    for (name, kind) in [
+        ("plain", "tcp"),
+        ("obfs", "tcp-plug-obfs"),
+        ("vless", "tls"),
+    ] {
         let outbound = node(&c, "outbounds", name);
         assert_eq!(outbound["transport"]["type"], kind);
-        assert_eq!(outbound["transport"]["config"]["enable-tfo"], true, "{name}");
+        assert_eq!(
+            outbound["transport"]["config"]["enable-tfo"], true,
+            "{name}"
+        );
         assert!(outbound.get("enable-tfo").is_none());
     }
     let v2ray = "plugin: v2ray-plugin, plugin-opts: {tls: true, skip-cert-verify: true}";
-    let v2ray = run(&format!("proxies: [{{name: a, {ss}, {v2ray}}}]\nrules: ['MATCH,DIRECT']"));
+    let v2ray = run(&format!(
+        "proxies: [{{name: a, {ss}, {v2ray}}}]\nrules: ['MATCH,DIRECT']"
+    ));
     let config = &node(&v2ray, "outbounds", "a")["transport"]["config"];
-    assert_eq!(*config, json!({ "tls": true, "disable-cert-verify": true, "enable-tfo": true }));
+    assert_eq!(
+        *config,
+        json!({ "tls": true, "disable-cert-verify": true, "enable-tfo": true })
+    );
 
     let other = &node(&c, "outbounds", "other")["transport"]["config"];
     assert!(other.get("enable-tfo").is_none());
@@ -267,15 +342,30 @@ fn clash_tfo_goes_into_the_transport() {
 fn output_is_yaml_and_warnings_hold_no_credentials() {
     for text in [XRAY, SING_BOX] {
         let c = run(text);
-        assert_eq!(parse_document(&c.to_yaml()).unwrap(), Value::Object(c.config.clone()));
+        assert_eq!(
+            parse_document(&c.to_yaml()).unwrap(),
+            Value::Object(c.config.clone())
+        );
         let log = c.warnings.join("\n");
-        assert!(!log.contains("secret") && !log.contains("00000000-0000"), "{log}");
+        assert!(
+            !log.contains("secret") && !log.contains("00000000-0000"),
+            "{log}"
+        );
     }
 }
 
 #[test]
 fn bad_input_is_an_error() {
-    for text in ["", "{", "[]", "just text", r#"{"outbounds":[{"protocol":"vmess"}]}"#] {
-        assert!(convert(text, None, &Options::default()).is_err(), "{text:?}");
+    for text in [
+        "",
+        "{",
+        "[]",
+        "just text",
+        r#"{"outbounds":[{"protocol":"vmess"}]}"#,
+    ] {
+        assert!(
+            convert(text, None, &Options::default()).is_err(),
+            "{text:?}"
+        );
     }
 }

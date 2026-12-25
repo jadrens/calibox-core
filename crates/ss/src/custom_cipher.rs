@@ -1809,7 +1809,10 @@ pub(crate) fn decrypt_udp_packet(
                 let offset = min_hdr - 2;
                 let pad_len = usize::from(u16::from_be_bytes([plain[offset], plain[offset + 1]]));
                 let addr_start = offset + 2 + pad_len;
-                ensure!(plain.len() >= addr_start + 2, "truncated SS2022 UDP address");
+                ensure!(
+                    plain.len() >= addr_start + 2,
+                    "truncated SS2022 UDP address"
+                );
                 cipher.apply_keystream(&mut plain[min_hdr..addr_start + 2]);
                 let addr_total = match plain[addr_start] {
                     0x01 => 7,

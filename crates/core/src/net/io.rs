@@ -8,6 +8,8 @@ use tokio::{
     task::JoinSet,
 };
 
+#[cfg(unix)]
+use super::socket::{udp_recv_buffer_bytes, udp_send_buffer_bytes};
 use super::{
     bind::{BindOptions, HappyEyeballs, interleave_addresses},
     socket::{
@@ -15,8 +17,6 @@ use super::{
         set_bind_address_no_port, tcp_listen_backlog,
     },
 };
-#[cfg(unix)]
-use super::socket::{udp_recv_buffer_bytes, udp_send_buffer_bytes};
 
 // Keep the retry deadline outside the future. A busy UDP branch may repeatedly
 // cancel a concurrent TCP accept in select!, even while the process is out of FDs.
@@ -315,8 +315,9 @@ async fn dial_happy_eyeballs(
         let bind = bind.clone();
         in_flight.spawn(async move { dial_one(first, false, &bind).await });
     }
-    let mut next_timer = (!in_flight.is_empty() && queue.len() > 0 && in_flight.len() < max_concurrent)
-        .then(|| Box::pin(tokio::time::sleep(try_delay)));
+    let mut next_timer =
+        (!in_flight.is_empty() && queue.len() > 0 && in_flight.len() < max_concurrent)
+            .then(|| Box::pin(tokio::time::sleep(try_delay)));
 
     while !in_flight.is_empty() {
         tokio::select! {

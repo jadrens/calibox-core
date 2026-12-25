@@ -45,7 +45,9 @@ async fn chain(api: SocketAddr) -> Result<String> {
     stream.read_to_string(&mut text).await?;
     let (_, body) = text.split_once("\r\n\r\n").context("no body")?;
     let body: serde_json::Value = serde_json::from_str(body)?;
-    let open = body["connections"].as_array().with_context(|| text.clone())?;
+    let open = body["connections"]
+        .as_array()
+        .with_context(|| text.clone())?;
     ensure!(open.len() == 1, "{} connections", open.len());
     Ok(open[0]["chains"][0].as_str().unwrap().to_owned())
 }
@@ -124,7 +126,11 @@ async fn exercise() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let gid_target = if cfg!(target_os = "linux") { "gid" } else { "other" };
+    let gid_target = if cfg!(target_os = "linux") {
+        "gid"
+    } else {
+        "other"
+    };
     for (port, user, data, expected) in [
         (first, None, &b"SSH-2.0-test\r\n"[..], "ssh"),
         (first, None, b"plain text", gid_target),

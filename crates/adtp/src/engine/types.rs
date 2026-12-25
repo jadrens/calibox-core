@@ -3,9 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::config::{
-    AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig,
-};
+use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig};
 use crate::crypto::ADTP_VERSION;
 use crate::error::Result;
 use crate::mux::AdtpStream;
@@ -258,7 +256,10 @@ pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) 
     }
 }
 
-pub(super) fn negotiate_cipher(server_pref: CipherSuite, client_list: &[u8]) -> Option<CipherSuite> {
+pub(super) fn negotiate_cipher(
+    server_pref: CipherSuite,
+    client_list: &[u8],
+) -> Option<CipherSuite> {
     if server_pref.is_none() {
         return if client_list.contains(&0x00) {
             Some(CipherSuite::None)

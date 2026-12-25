@@ -156,8 +156,7 @@ async fn socks5_https_get(
         .map(|c| c.as_ref().to_vec())
         .context("missing peer certificate")?;
 
-    let http_req =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let http_req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     tls.write_all(http_req.as_bytes()).await?;
     tls.flush().await?;
 
@@ -354,7 +353,11 @@ route:
 
     // 0. Verify /mitm/ca.crt and /capture/status
     let ca_resp = api_request(controller, "GET", "/mitm/ca.crt", None).await?;
-    ensure!(ca_resp.status == 200, "GET /mitm/ca.crt failed: {}", ca_resp.status);
+    ensure!(
+        ca_resp.status == 200,
+        "GET /mitm/ca.crt failed: {}",
+        ca_resp.status
+    );
     ensure!(
         ca_resp
             .header("content-type")
@@ -372,7 +375,11 @@ route:
     ensure!(status_json["capture_enabled"] == true);
     ensure!(status_json["mitm_enabled"] == true);
     ensure!(status_json["ca_ready"] == true);
-    ensure!(status_json["ca_fingerprint"].as_str().is_some_and(|s| s.len() == 64));
+    ensure!(
+        status_json["ca_fingerprint"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
     ensure!(status_json["hosts_count"] == 2);
     ensure!(status_json["rules_count"] == 5);
     ensure!(status_json["captured_count"] == 0);
@@ -421,9 +428,14 @@ route:
     ensure!(pt_reqs[0]["host"] == "passthrough.test");
     let pt_id = pt_reqs[0]["id"].as_u64().unwrap();
     let pt_detail: Value = serde_json::from_slice(
-        &api_request(controller, "GET", &format!("/capture/requests/{pt_id}"), None)
-            .await?
-            .body,
+        &api_request(
+            controller,
+            "GET",
+            &format!("/capture/requests/{pt_id}"),
+            None,
+        )
+        .await?
+        .body,
     )?;
     ensure!(
         pt_detail["metadata"]["sni"] == "passthrough.test",
@@ -473,7 +485,11 @@ route:
             .body,
     )?;
     let reqs = list_json["requests"].as_array().unwrap();
-    ensure!(reqs.len() == 1, "expected 1 captured request, got {}", reqs.len());
+    ensure!(
+        reqs.len() == 1,
+        "expected 1 captured request, got {}",
+        reqs.len()
+    );
     ensure!(reqs[0]["mitm"] == true);
     ensure!(reqs[0]["rewritten"] == true);
     ensure!(reqs[0]["status"] == 200);
@@ -797,7 +813,10 @@ route:
     .await
     .context("HTTP CONNECT MITM via open_tcp")?;
     ensure!(resp.status == 200);
-    ensure!(leaf != upstream_cert_der, "HTTP CONNECT must present MITM leaf cert");
+    ensure!(
+        leaf != upstream_cert_der,
+        "HTTP CONNECT must present MITM leaf cert"
+    );
     let body = std::str::from_utf8(&resp.body)?;
     ensure!(
         body.contains(r#""x_debug":"ViaOpenTcp""#),
@@ -870,7 +889,10 @@ route:
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    ensure!(reloaded, "hot-reloaded MITM hosts_count did not update to 2");
+    ensure!(
+        reloaded,
+        "hot-reloaded MITM hosts_count did not update to 2"
+    );
 
     // Now passthrough.test is MITM-intercepted after hot-reload!
     let (pt_after_reload, pt_leaf) = socks5_https_get(
@@ -995,27 +1017,35 @@ route:
     ensure!(ready, "calibox-core API did not become ready in time");
 
     // 1. Verify cert.db CA metadata and runtime rotation (POST /mitm/ca/regenerate)
-    let ca_info_before: Value = serde_json::from_slice(
-        &api_request(controller, "GET", "/mitm/ca", None).await?.body,
-    )?;
+    let ca_info_before: Value =
+        serde_json::from_slice(&api_request(controller, "GET", "/mitm/ca", None).await?.body)?;
     ensure!(ca_info_before["source"] == "cert.db");
     ensure!(ca_info_before["ready"] == true);
     let fp_before = ca_info_before["fingerprint"].as_str().unwrap().to_string();
     ensure!(fp_before.len() == 64);
 
     let regen_resp = api_request(controller, "POST", "/mitm/ca/regenerate", None).await?;
-    ensure!(regen_resp.status == 200, "CA regenerate failed: {}", regen_resp.status);
+    ensure!(
+        regen_resp.status == 200,
+        "CA regenerate failed: {}",
+        regen_resp.status
+    );
     let ca_info_after: Value = serde_json::from_slice(&regen_resp.body)?;
     ensure!(ca_info_after["source"] == "cert.db");
     let fp_after = ca_info_after["fingerprint"].as_str().unwrap().to_string();
-    ensure!(fp_after != fp_before, "CA fingerprint must rotate on regenerate");
+    ensure!(
+        fp_after != fp_before,
+        "CA fingerprint must rotate on regenerate"
+    );
 
     let ca_pem_resp = api_request(controller, "GET", "/mitm/ca.crt", None).await?;
     let mitm_ca_der = CertificateDer::from_pem_slice(&ca_pem_resp.body)?.to_vec();
 
     // 2. Dynamic MITM hosts (GET/PUT /mitm/hosts) & rules (POST /mitm/rules) hot-apply + rewrite_diff
     let hosts_resp: Value = serde_json::from_slice(
-        &api_request(controller, "GET", "/mitm/hosts", None).await?.body,
+        &api_request(controller, "GET", "/mitm/hosts", None)
+            .await?
+            .body,
     )?;
     ensure!(hosts_resp["static_hosts"] == serde_json::json!(["mitm.test"]));
 
@@ -1037,7 +1067,11 @@ route:
         ),
     )
     .await?;
-    ensure!(add_rule.status == 201, "POST /mitm/rules failed: {}", add_rule.status);
+    ensure!(
+        add_rule.status == 201,
+        "POST /mitm/rules failed: {}",
+        add_rule.status
+    );
     let created_rule: Value = serde_json::from_slice(&add_rule.body)?;
     let rule_id = created_rule["id"].as_i64().unwrap();
 
@@ -1064,9 +1098,14 @@ route:
     )?;
     let req_id = mitm_reqs["requests"][0]["id"].as_u64().unwrap();
     let detail: Value = serde_json::from_slice(
-        &api_request(controller, "GET", &format!("/capture/requests/{req_id}"), None)
-            .await?
-            .body,
+        &api_request(
+            controller,
+            "GET",
+            &format!("/capture/requests/{req_id}"),
+            None,
+        )
+        .await?
+        .body,
     )?;
     ensure!(
         detail["rewrite_diff"].is_object(),
@@ -1094,7 +1133,9 @@ route:
 
     // 3. Dynamic Route Rules + Named SLOT,mid injection
     let slots_resp: Value = serde_json::from_slice(
-        &api_request(controller, "GET", "/route/slots", None).await?.body,
+        &api_request(controller, "GET", "/route/slots", None)
+            .await?
+            .body,
     )?;
     ensure!(
         slots_resp["slots"] == serde_json::json!(["default", "mid", "bottom"]),
@@ -1111,7 +1152,10 @@ route:
         &mitm_ca_der,
     )
     .await;
-    ensure!(rejected.is_err(), "passthrough.test should initially be REJECTed");
+    ensure!(
+        rejected.is_err(),
+        "passthrough.test should initially be REJECTed"
+    );
 
     // Reject unknown slot with 400.
     let bad_slot = api_request(
@@ -1121,7 +1165,11 @@ route:
         Some(r#"{"rule":"DOMAIN,passthrough.test,DIRECT","slot":"nonexistent"}"#),
     )
     .await?;
-    ensure!(bad_slot.status == 400, "unknown slot must return 400, got {}", bad_slot.status);
+    ensure!(
+        bad_slot.status == 400,
+        "unknown slot must return 400, got {}",
+        bad_slot.status
+    );
 
     // Insert dynamic rule in SLOT,mid (which runs before static `DOMAIN,passthrough.test,REJECT`).
     let add_route = api_request(
@@ -1131,7 +1179,11 @@ route:
         Some(r#"{"rule":"DOMAIN,passthrough.test,DIRECT","slot":"mid","priority":5,"note":"allow temp"}"#),
     )
     .await?;
-    ensure!(add_route.status == 201, "POST /route/rules failed: {}", add_route.status);
+    ensure!(
+        add_route.status == 201,
+        "POST /route/rules failed: {}",
+        add_route.status
+    );
     let route_rule_id = serde_json::from_slice::<Value>(&add_route.body)?["id"]
         .as_i64()
         .unwrap();
@@ -1166,7 +1218,10 @@ route:
         &_upstream_cert_der,
     )
     .await;
-    ensure!(rejected_again.is_err(), "passthrough.test should be REJECTed after rule removal");
+    ensure!(
+        rejected_again.is_err(),
+        "passthrough.test should be REJECTed after rule removal"
+    );
 
     // 4. SSH server-speaks-first protocol capture & frame pagination
     let mut s = TcpStream::connect(socks_addr).await?;
@@ -1199,12 +1254,21 @@ route:
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    ensure!(ssh_reqs.len() == 1, "expected 1 captured SSH exchange, got {}", ssh_reqs.len());
+    ensure!(
+        ssh_reqs.len() == 1,
+        "expected 1 captured SSH exchange, got {}",
+        ssh_reqs.len()
+    );
     let ssh_id = ssh_reqs[0]["id"].as_u64().unwrap();
     let ssh_detail: Value = serde_json::from_slice(
-        &api_request(controller, "GET", &format!("/capture/requests/{ssh_id}"), None)
-            .await?
-            .body,
+        &api_request(
+            controller,
+            "GET",
+            &format!("/capture/requests/{ssh_id}"),
+            None,
+        )
+        .await?
+        .body,
     )?;
     ensure!(
         ssh_detail["metadata"]["server_banner"]

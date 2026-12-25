@@ -122,9 +122,7 @@ pub fn merge_route_rules(
 
     let mut merged = Vec::with_capacity(static_rules.len() + dynamic_rules.len());
 
-    if !has_explicit_default
-        && let Some(rules) = by_slot.get(DEFAULT_SLOT)
-    {
+    if !has_explicit_default && let Some(rules) = by_slot.get(DEFAULT_SLOT) {
         merged.extend(rules.iter().map(|s| (*s).to_owned()));
     }
 
@@ -568,7 +566,10 @@ mod tests {
             Some("BOTTOM_TARGET")
         );
         // unmatched hits MATCH.
-        assert_eq!(router.select(&ctx("unmatched.net")).as_deref(), Some("FINAL"));
+        assert_eq!(
+            router.select(&ctx("unmatched.net")).as_deref(),
+            Some("FINAL")
+        );
 
         // Explicit SLOT,default moves default-slot rules to that marker position.
         let explicit_default_static = vec![

@@ -711,7 +711,13 @@ impl NetlinkRoute {
             for (attr_type, val) in AttrIter::new(&payload[12..]) {
                 if matches!(
                     attr_type,
-                    RTA_DST | RTA_OIF | RTA_IIF | RTA_GATEWAY | RTA_PRIORITY | RTA_PREFSRC | RTA_TABLE
+                    RTA_DST
+                        | RTA_OIF
+                        | RTA_IIF
+                        | RTA_GATEWAY
+                        | RTA_PRIORITY
+                        | RTA_PREFSRC
+                        | RTA_TABLE
                 ) {
                     put_attr(&mut del, attr_type, val);
                 }
@@ -961,8 +967,11 @@ pub(crate) fn open_route_monitor() -> io::Result<tokio::io::unix::AsyncFd<OwnedF
     // SAFETY: sockaddr_nl is plain C struct.
     let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    local.nl_groups =
-        RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+    local.nl_groups = RTMGRP_LINK
+        | RTMGRP_IPV4_IFADDR
+        | RTMGRP_IPV4_ROUTE
+        | RTMGRP_IPV6_IFADDR
+        | RTMGRP_IPV6_ROUTE;
     // SAFETY: bind multicast groups on live socket.
     if unsafe {
         libc::bind(

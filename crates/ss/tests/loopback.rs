@@ -624,7 +624,11 @@ async fn shadow_tls_plugin_is_rejected() -> Result<()> {
 async fn ss2022_concurrent_targets_share_monotonic_server_packet_ids() -> Result<()> {
     let (inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
     let (addr, server) = bind_server("ss2022", inbound.clone(), &mut proxy).await?;
-    let config = ServerConfig::new(addr, &inbound.password, "2022-blake3-aes-256-gcm".parse().unwrap())?;
+    let config = ServerConfig::new(
+        addr,
+        &inbound.password,
+        "2022-blake3-aes-256-gcm".parse().unwrap(),
+    )?;
     let check = async {
         let context = Context::new_shared(ServerType::Local);
         let socket = UdpSocket::bind(LOCAL).await?;
@@ -652,13 +656,25 @@ async fn ss2022_concurrent_targets_share_monotonic_server_packet_ids() -> Result
             let (n, from, _, reply) = udp.recv_with_ctrl(&mut buf).await?;
             let reply = reply.expect("ss2022 reply control header");
             assert_eq!(reply.client_session_id, client_session_id);
-            replies.push((from, buf[..n].to_vec(), reply.server_session_id, reply.packet_id));
+            replies.push((
+                from,
+                buf[..n].to_vec(),
+                reply.server_session_id,
+                reply.packet_id,
+            ));
         }
 
-        assert_eq!(replies[0].2, replies[1].2, "shared server_session_id expected");
+        assert_eq!(
+            replies[0].2, replies[1].2,
+            "shared server_session_id expected"
+        );
         let mut packet_ids = [replies[0].3, replies[1].3];
         packet_ids.sort_unstable();
-        assert_eq!(packet_ids, [1, 2], "distinct monotonic server packet IDs expected");
+        assert_eq!(
+            packet_ids,
+            [1, 2],
+            "distinct monotonic server packet IDs expected"
+        );
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {

@@ -81,9 +81,8 @@ pub fn send_fragmented(
         return conn.send_datagram(frame.freeze());
     }
     let count = payload.len().div_ceil(chunk);
-    let frag_cnt = u8::try_from(count).map_err(|_| {
-        AdtpError::InvalidConfig(format!("too many datagram fragments: {count}"))
-    })?;
+    let frag_cnt = u8::try_from(count)
+        .map_err(|_| AdtpError::InvalidConfig(format!("too many datagram fragments: {count}")))?;
     let pkt_id = next_pkt_id();
     for idx in 0..count {
         let start = idx * chunk;
@@ -161,7 +160,11 @@ impl FragmentAssembler {
         if partial.fragments[frag_idx].is_some() {
             return None;
         }
-        if partial.size.checked_add(body.len()).is_none_or(|s| s > MAX_PAYLOAD) {
+        if partial
+            .size
+            .checked_add(body.len())
+            .is_none_or(|s| s > MAX_PAYLOAD)
+        {
             self.partial.remove(&key);
             return None;
         }

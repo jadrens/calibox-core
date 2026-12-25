@@ -134,9 +134,18 @@ impl Node {
         }
         // Names may have characters that a path cannot have.
         let name: String = (self.name.chars())
-            .map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || "-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
-        let dir = data_dir.unwrap_or(Path::new(".")).join("tailscale").join(name);
+        let dir = data_dir
+            .unwrap_or(Path::new("."))
+            .join("tailscale")
+            .join(name);
         let text = dir.to_str().context("invalid data-dir")?;
         self.options.insert("state-dir".into(), text.into());
         Ok(dir)
@@ -177,7 +186,9 @@ impl Node {
             return None;
         }
         match self.transport_type() {
-            Some(t @ ("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")) => Some(t),
+            Some(t @ ("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")) => {
+                Some(t)
+            }
             _ => None,
         }
     }
@@ -324,7 +335,8 @@ impl Node {
                 .and_then(Value::as_str)
                 .is_some_and(|c| {
                     let norm = c.trim().to_ascii_lowercase();
-                    !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
+                    !norm.is_empty()
+                        && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
                 }),
             "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" | "tailscale" => true,
             "vmess" => match self
@@ -393,7 +405,9 @@ impl Node {
     pub fn uses_ebpf_congestion(&self) -> bool {
         let transport = self.options.get("transport");
         self.tcp_congestion_requires_ebpf()
-            || transport.and_then(|t| t.get("type")).and_then(Value::as_str)
+            || transport
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
                 == Some("dirtls-reality-vision")
                 && transport
                     .and_then(|t| t.get("config"))

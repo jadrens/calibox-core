@@ -191,7 +191,10 @@ impl Server {
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
-        let with_splice = matches!(c.transport.kind, InboundTransport::DirtlsRealityVision { .. });
+        let with_splice = matches!(
+            c.transport.kind,
+            InboundTransport::DirtlsRealityVision { .. }
+        );
         match c.transport.kind {
             InboundTransport::DirtlsRealityVision { config: sec }
             | InboundTransport::RealityVision { config: sec } => {
@@ -302,10 +305,7 @@ impl Server {
                     .map(|seed| mldsa65_seed(seed, &private_key))
                     .transpose()?;
                 let accounts = c.users;
-                let default_seed = sec
-                    .vision_seed
-                    .unwrap_or_else(Seed::standard)
-                    .checked()?;
+                let default_seed = sec.vision_seed.unwrap_or_else(Seed::standard).checked()?;
                 let mut users = HashMap::new();
                 let mut tags = HashMap::new();
                 let mut identity = None;
@@ -326,11 +326,8 @@ impl Server {
                         "duplicate VLESS identity"
                     );
                     if let Some(secret) = &splice_secret {
-                        let account = Identity::with_covers(
-                            server_names.clone(),
-                            secret.clone(),
-                            user.uuid,
-                        )?;
+                        let account =
+                            Identity::with_covers(server_names.clone(), secret.clone(), user.uuid)?;
                         ensure!(
                             tags.insert(account.user, index).is_none(),
                             "ambiguous dirtls user tag"
@@ -413,14 +410,14 @@ impl Server {
                         (tls, None, None)
                     }
                     InboundTransport::Tls { config } => {
-                        let server_tls = config
-                            .context("transport.type: tls requires transport.config")?;
+                        let server_tls =
+                            config.context("transport.type: tls requires transport.config")?;
                         (Some(tls::build_acceptor(&server_tls)?), None, None)
                     }
                     InboundTransport::Ws { config } => (None, Some(config.validate(true)?), None),
                     InboundTransport::Wss { config } => {
-                        let wss = config
-                            .context("transport.type: wss requires transport.config")?;
+                        let wss =
+                            config.context("transport.type: wss requires transport.config")?;
                         let ws = Some(wss.ws_config().validate(true)?);
                         let tls = Some(tls::build_acceptor(&wss.tls)?);
                         (tls, ws, None)

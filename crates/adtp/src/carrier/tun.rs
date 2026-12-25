@@ -123,7 +123,11 @@ impl FakeTcpPeerState {
     }
 
     /// Prepare client-side TX state, returning `(data_seq, ack, optional_syn_isn_to_send)`.
-    pub fn prepare_client_tx(&mut self, payload_len: usize, now: Instant) -> (u32, u32, Option<u32>) {
+    pub fn prepare_client_tx(
+        &mut self,
+        payload_len: usize,
+        now: Instant,
+    ) -> (u32, u32, Option<u32>) {
         let syn_to_send = match self.phase {
             FakeTcpPhase::Init => {
                 self.phase = FakeTcpPhase::SynSent;
@@ -223,10 +227,18 @@ impl TunPeerEntry {
 pub fn build_handshake_tcp_options(mss: u16, wscale: u8) -> [u8; 12] {
     let mss_be = mss.to_be_bytes();
     [
-        2, 4, mss_be[0], mss_be[1], // MSS (4B)
-        4, 2,                       // SACK Permitted (2B)
-        1, 1, 1,                    // NOP × 3 (3B)
-        3, 3, wscale.clamp(8, 10),  // Window Scale (3B)
+        2,
+        4,
+        mss_be[0],
+        mss_be[1], // MSS (4B)
+        4,
+        2, // SACK Permitted (2B)
+        1,
+        1,
+        1, // NOP × 3 (3B)
+        3,
+        3,
+        wscale.clamp(8, 10), // Window Scale (3B)
     ]
 }
 
@@ -426,7 +438,8 @@ impl TunCarrier {
                 && cidr.addr.is_ipv6()
             {
                 return Err(AdtpError::Unsupported(
-                    "adtp-ftcp-tun tun-ip on Linux requires an IPv4 CIDR (e.g. '100.127.250.1/30')".into(),
+                    "adtp-ftcp-tun tun-ip on Linux requires an IPv4 CIDR (e.g. '100.127.250.1/30')"
+                        .into(),
                 ));
             }
             let snat_fallback_ip = if !is_server {
@@ -513,8 +526,8 @@ impl TunCarrier {
                 }
             };
 
-            let nft_guard = TunNftGuard::install(&table_name, &tun_name, nat_mode)
-                .map_err(AdtpError::Io)?;
+            let nft_guard =
+                TunNftGuard::install(&table_name, &tun_name, nat_mode).map_err(AdtpError::Io)?;
 
             // Once nf_nat/nf_conntrack is loaded by the NAT rule, enable liberal out-of-window acceptance
             // so cross-border paths with 180..300 packet reordering never suffer conntrack INVALID drops.
@@ -567,7 +580,11 @@ impl TunCarrier {
                 }
             }
             let dev = builder.build_async().map_err(AdtpError::Io)?;
-            let port = if bind_addr.port() == 0 { 45_000 } else { bind_addr.port() };
+            let port = if bind_addr.port() == 0 {
+                45_000
+            } else {
+                bind_addr.port()
+            };
             let stack_addr = SocketAddr::new(local_ip, port);
             Ok(Self {
                 reported_addr: stack_addr,
@@ -583,7 +600,8 @@ impl TunCarrier {
         {
             let _ = (bind_addr, is_server, opts);
             Err(AdtpError::Unsupported(
-                "tun-rs carrier is not enabled on this target; use VpnService fd or UDP backend".into(),
+                "tun-rs carrier is not enabled on this target; use VpnService fd or UDP backend"
+                    .into(),
             ))
         }
     }
@@ -646,10 +664,9 @@ impl PacketCarrier for TunCarrier {
                                 entry.pending_tx.pop_front();
                             }
                             entry.pending_tx.push_back(Bytes::copy_from_slice(packet));
-                            let should_retx = entry
-                                .state
-                                .last_syn_sent
-                                .is_none_or(|t| now.saturating_duration_since(t) >= SYN_RETRANSMIT_INTERVAL);
+                            let should_retx = entry.state.last_syn_sent.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= SYN_RETRANSMIT_INTERVAL
+                            });
                             if should_retx {
                                 entry.state.last_syn_sent = Some(now);
                                 Some(encode_faketcp_ip_packet(
@@ -738,7 +755,9 @@ impl PacketCarrier for TunCarrier {
                         // Ignore spoofed/middlebox RST per ADTP v1 §3.3.
                         continue;
                     }
-                    let mss = self.mtu.saturating_sub(if dec.src.is_ipv6() { 60 } else { 40 });
+                    let mss = self
+                        .mtu
+                        .saturating_sub(if dec.src.is_ipv6() { 60 } else { 40 });
 
                     if dec.syn && !dec.ack_flag {
                         // Server-side 3-way handshake response: SYN -> SYN+ACK.
@@ -939,7 +958,11 @@ mod tests {
             if admit_faketcp_peer(&mut peers, &src, MAX_FAKETCP_PEERS, now, |p| &p.state) {
                 peers.insert(src, TunPeerEntry::new_server_from_syn(i));
             }
-            assert!(peers.len() <= MAX_FAKETCP_PEERS, "table grew to {}", peers.len());
+            assert!(
+                peers.len() <= MAX_FAKETCP_PEERS,
+                "table grew to {}",
+                peers.len()
+            );
         }
         assert_eq!(peers.len(), MAX_FAKETCP_PEERS);
         // Half-open entries were recycled, so the newest peer still got in.
@@ -955,13 +978,27 @@ mod tests {
             e.state.phase = FakeTcpPhase::Established;
             peers.insert(peer_addr(i), e);
         }
-        assert!(!admit_faketcp_peer(&mut peers, &peer_addr(100), 8, now, |p| &p.state));
+        assert!(!admit_faketcp_peer(
+            &mut peers,
+            &peer_addr(100),
+            8,
+            now,
+            |p| &p.state
+        ));
         assert_eq!(peers.len(), 8);
         // Known peers are always admitted.
-        assert!(admit_faketcp_peer(&mut peers, &peer_addr(3), 8, now, |p| &p.state));
+        assert!(admit_faketcp_peer(&mut peers, &peer_addr(3), 8, now, |p| {
+            &p.state
+        }));
         // Once established peers idle out, room is made again.
         let later = now + Duration::from_secs(601);
-        assert!(admit_faketcp_peer(&mut peers, &peer_addr(100), 8, later, |p| &p.state));
+        assert!(admit_faketcp_peer(
+            &mut peers,
+            &peer_addr(100),
+            8,
+            later,
+            |p| &p.state
+        ));
         assert!(peers.is_empty());
     }
 
@@ -972,7 +1009,18 @@ mod tests {
         let payload = b"adtp-inner-packet";
 
         let syn4 = encode_faketcp_ip_packet(
-            s4, d4, 1000, 0, true, false, false, false, 65535, 1460, 9, &[],
+            s4,
+            d4,
+            1000,
+            0,
+            true,
+            false,
+            false,
+            false,
+            65535,
+            1460,
+            9,
+            &[],
         )
         .unwrap();
         let dec_syn = decode_faketcp_ip_packet(&syn4).unwrap();

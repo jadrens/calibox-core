@@ -228,7 +228,10 @@ fn order_udp_addresses(
 #[async_trait::async_trait]
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
+        let addresses = self
+            .resolver
+            .direct_addresses(&flow.host, flow.port)
+            .await?;
         let socket = calibox_transport::net::connect_addresses_with_bind(
             addresses.as_slice(),
             self.options.tfo,
@@ -242,23 +245,24 @@ impl Handler for Direct {
         Ok(Box::new(socket))
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
+        let addresses = self
+            .resolver
+            .direct_addresses(&flow.host, flow.port)
+            .await?;
         let addresses = self.bind.filter_addresses(addresses.as_slice())?;
         let addresses = order_udp_addresses(addresses.as_slice(), self.happy_eyeballs.as_ref());
         let mut last_error = None;
         for addr in addresses {
-            let socket = match calibox_transport::net::udp_socket_with_bind(
-                addr.is_ipv4(),
-                &self.bind,
-            )
-            .and_then(UdpSocket::from_std)
-            {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
-                }
-            };
+            let socket =
+                match calibox_transport::net::udp_socket_with_bind(addr.is_ipv4(), &self.bind)
+                    .and_then(UdpSocket::from_std)
+                {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
             if let Err(error) = socket.connect(addr).await {
                 last_error = Some(error);
                 continue;
@@ -507,13 +511,19 @@ mod tests {
             prioritize_ipv6: Some(false),
             ..Default::default()
         };
-        assert_eq!(order_udp_addresses(&[v6, v4], Some(&prefer_v4)), vec![v4, v6]);
+        assert_eq!(
+            order_udp_addresses(&[v6, v4], Some(&prefer_v4)),
+            vec![v4, v6]
+        );
 
         let prefer_v6 = HappyEyeballs {
             prioritize_ipv6: Some(true),
             ..Default::default()
         };
-        assert_eq!(order_udp_addresses(&[v4, v6], Some(&prefer_v6)), vec![v6, v4]);
+        assert_eq!(
+            order_udp_addresses(&[v4, v6], Some(&prefer_v6)),
+            vec![v6, v4]
+        );
 
         assert_eq!(order_udp_addresses(&[v6, v4], None), vec![v6, v4]);
     }

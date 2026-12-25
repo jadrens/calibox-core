@@ -55,7 +55,10 @@ fn main() {
         full += u32::from(out != (0.0, 0.0));
         black_box(out);
     });
-    assert!(full > iters, "MLP benchmark inputs fell out of distribution");
+    assert!(
+        full > iters,
+        "MLP benchmark inputs fell out of distribution"
+    );
     // 20 Mbit/s of 1200-byte packets over a 40 ms RTT: packets per decision.
     let pkts = 20e6 / 8.0 / 1200.0 * 0.040;
     println!("| policy step | ns / decision | ns / packet at 20 Mbit/s, 40 ms RTT |");

@@ -275,9 +275,9 @@ impl SimLink {
                         pkt_delays_us.push(arq_delay_us);
                     }
                     // Residual ARQ recovers them eventually, consuming extra airtime -> reduce effective rate
-                    let recovered_after_arq =
-                        ((src_lost as f64) * (1.0 - self.scenario.random_loss - self.scenario.ge_p)).round()
-                            as u64;
+                    let recovered_after_arq = ((src_lost as f64)
+                        * (1.0 - self.scenario.random_loss - self.scenario.ge_p))
+                        .round() as u64;
                     unique_src_delivered += recovered_after_arq.min(src_lost as u64);
                 }
             }
@@ -671,9 +671,15 @@ fn run_zero_loss_suppression_check() {
 }
 
 fn main() {
-    println!("==========================================================================================");
-    println!(" ADTP 42-Point Grid Offline Discrete-Event Simulator (C = 50 Mbps, D0 = 40 ms, K = 16)");
-    println!("==========================================================================================\n");
+    println!(
+        "=========================================================================================="
+    );
+    println!(
+        " ADTP 42-Point Grid Offline Discrete-Event Simulator (C = 50 Mbps, D0 = 40 ms, K = 16)"
+    );
+    println!(
+        "==========================================================================================\n"
+    );
 
     let scenarios = [
         ChannelScenario::CLEAN,
@@ -684,7 +690,16 @@ fn main() {
 
     println!(
         "{:<12} | {:>5} | {:>7} | {:>7} | {:>7} | {:>11} | {:>11} | {:>8} | {:>8} | {:>8}",
-        "Scenario", "Dial", "U_grid", "U_algo", "Eff(%)", "Grid(x*,y*)", "Algo(x,y)", "GP(Mbps)", "Davg(ms)", "Dp95(ms)"
+        "Scenario",
+        "Dial",
+        "U_grid",
+        "U_algo",
+        "Eff(%)",
+        "Grid(x*,y*)",
+        "Algo(x,y)",
+        "GP(Mbps)",
+        "Davg(ms)",
+        "Dp95(ms)"
     );
     println!("{}", "-".repeat(106));
 
@@ -725,7 +740,9 @@ fn main() {
 
     run_zero_loss_suppression_check();
 
-    println!("=== Mode Comparison: FEC Mode (UtilityOptimizer, dial=0) vs Retransmit Mode (BBRv3, 0 FEC) ===");
+    println!(
+        "=== Mode Comparison: FEC Mode (UtilityOptimizer, dial=0) vs Retransmit Mode (BBRv3, 0 FEC) ==="
+    );
     println!(
         "{:<12} | {:>12} | {:>12} | {:>12} | {:>12} | {:>12} | {:>12}",
         "Scenario",
@@ -743,13 +760,7 @@ fn main() {
         let bbr = run_retransmit_bbr3(sc);
         println!(
             "{:<12} | {:>12.2} | {:>12.2} | {:>12.1} | {:>12.1} | {:>12.1} | {:>12.1}",
-            sc.name,
-            fec.gp_mbps,
-            bbr.gp_mbps,
-            fec.davg_ms,
-            bbr.davg_ms,
-            fec.dp95_ms,
-            bbr.dp95_ms
+            sc.name, fec.gp_mbps, bbr.gp_mbps, fec.davg_ms, bbr.davg_ms, fec.dp95_ms, bbr.dp95_ms
         );
     }
 }

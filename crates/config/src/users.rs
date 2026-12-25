@@ -99,9 +99,7 @@ fn parse_traffic_limit(input: &str) -> std::result::Result<u64, &'static str> {
         return Err("unknown traffic-limit unit");
     };
 
-    let int_val: u128 = int_str
-        .parse()
-        .map_err(|_| "traffic-limit overflows u64")?;
+    let int_val: u128 = int_str.parse().map_err(|_| "traffic-limit overflows u64")?;
     let whole = int_val
         .checked_mul(mul)
         .ok_or("traffic-limit overflows u64")?;
@@ -307,7 +305,9 @@ impl<'a> Directory<'a> {
                     continue;
                 };
                 ensure!(
-                    fields.keys().all(|key| protocol == Protocol::Vless && key == "transconf-override"),
+                    fields
+                        .keys()
+                        .all(|key| protocol == Protocol::Vless && key == "transconf-override"),
                     "unexpected field or credential override at users[{index}]"
                 );
                 let user = self
@@ -814,7 +814,10 @@ mod tests {
             "transport":{"type":"dirtls-reality-vision","config":{"short-id":"AB"}}
         });
         dir.expand("vless", singular_inbound.as_object_mut().unwrap(), true)?;
-        assert_eq!(singular_inbound["transport"]["config"]["short-id"], json!("AB"));
+        assert_eq!(
+            singular_inbound["transport"]["config"]["short-id"],
+            json!("AB")
+        );
         let mut no_id = json!({"users":[{"user":"e"}]});
         dir.expand("vless", no_id.as_object_mut().unwrap(), true)?;
         assert!(no_id == json!({"users":[{"uuid":uuid(13)}]}));
@@ -822,7 +825,10 @@ mod tests {
         let mut out_node = json!({"user":"a","transport":{"type":"dirtls-reality-vision","config":{"server-name":"cover.example"}}});
         dir.expand("vless", out_node.as_object_mut().unwrap(), false)?;
         assert_eq!(out_node["transport"]["config"]["short-id"], json!("aB"));
-        assert_eq!(out_node["transport"]["config"]["server-name"], json!("cover.example"));
+        assert_eq!(
+            out_node["transport"]["config"]["server-name"],
+            json!("cover.example")
+        );
         Ok(())
     }
 
@@ -845,7 +851,12 @@ mod tests {
             );
         }
         rejected(&dir, "vless", false, json!({"user":"a","short-id":"ff"}));
-        rejected(&dir, "vless", false, json!({"user":"a","transport":{"config":{"short-id":"ff"}}}));
+        rejected(
+            &dir,
+            "vless",
+            false,
+            json!({"user":"a","transport":{"config":{"short-id":"ff"}}}),
+        );
         rejected(&dir, "vless", true, json!({"user":"a","short-id":"ff"}));
         rejected(
             &dir,
@@ -939,7 +950,12 @@ mod tests {
         );
         rejected(&dir, "vless", false, json!({"user":"a","uuid":uuid(11)}));
         rejected(&dir, "http", false, json!({"user":"a","auth":{}}));
-        rejected(&dir, "http", true, json!({"users":[{"user":"a"}],"auth":{}}));
+        rejected(
+            &dir,
+            "http",
+            true,
+            json!({"users":[{"user":"a"}],"auth":{}}),
+        );
         rejected(&dir, "http", false, json!({"user":"d"}));
         rejected(&dir, "http", true, json!({"users":[{"user":"d"}]}));
         rejected(&dir, "vless", false, json!({"user":"c"}));

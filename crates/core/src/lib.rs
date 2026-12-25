@@ -2,9 +2,9 @@ mod dialer;
 pub use dialer::Dialer;
 pub mod icmp;
 mod ingress;
+pub use ingress::{Ingress, Tagged};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use ingress::{interface_name, packet_info};
-pub use ingress::{Ingress, Tagged};
 pub mod net;
 mod private_file;
 pub mod privilege;

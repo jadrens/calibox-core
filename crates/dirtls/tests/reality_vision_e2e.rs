@@ -28,9 +28,7 @@ impl Handler for DirectLoopback {
     }
 }
 
-fn self_signed_tls(
-    host: &str,
-) -> Result<(TlsAcceptor, TlsConnector)> {
+fn self_signed_tls(host: &str) -> Result<(TlsAcceptor, TlsConnector)> {
     let certified = rcgen::generate_simple_self_signed(vec![host.to_string()])?;
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let key_der = PrivateKeyDer::try_from(certified.key_pair.serialize_der())

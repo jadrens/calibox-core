@@ -186,7 +186,11 @@ impl UtilityOptimizer {
 
     #[inline]
     pub(super) fn output_y(&self) -> f64 {
-        if self.model_active() { self.plan.y } else { self.y }
+        if self.model_active() {
+            self.plan.y
+        } else {
+            self.y
+        }
     }
 
     /// Current recovery plan (diagnostics).

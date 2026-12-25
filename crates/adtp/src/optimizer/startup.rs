@@ -76,11 +76,14 @@ impl UtilityOptimizer {
         }
 
         // Keep the historical estimate separate from the size of the trial.
-        let warm = self.overrides.fec_warm_percent.unwrap_or(match self.startup {
-            Startup::Conservative => 50,
-            Startup::Normal => 85,
-            Startup::Aggressive | Startup::Insane => 100,
-        });
+        let warm = self
+            .overrides
+            .fec_warm_percent
+            .unwrap_or(match self.startup {
+                Startup::Conservative => 50,
+                Startup::Normal => 85,
+                Startup::Aggressive | Startup::Insane => 100,
+            });
         // Never lift the shallow-policer guard with a preset override.
         let resume_frac = f64::from(if profile.w_max_ratio.is_some() {
             warm.min(80)
@@ -220,12 +223,15 @@ impl UtilityOptimizer {
         let delivered = train.delivered as f64 / elapsed;
         // Allow the same bounded queue delay as BBR3 while the train drains.
         let queue_budget = (base / 8.0).clamp(4_000.0, 15_000.0);
-        let reopen = self.overrides.fec_reopen_percent.unwrap_or(match self.startup {
-            Startup::Conservative => 150,
-            Startup::Normal => 115,
-            Startup::Aggressive => 108,
-            Startup::Insane => 100,
-        });
+        let reopen = self
+            .overrides
+            .fec_reopen_percent
+            .unwrap_or(match self.startup {
+                Startup::Conservative => 150,
+                Startup::Normal => 115,
+                Startup::Aggressive => 108,
+                Startup::Insane => 100,
+            });
         let normal = self.startup == Startup::Normal;
         let cut = self
             .overrides
@@ -252,9 +258,7 @@ impl UtilityOptimizer {
                 Some(delivered.min(self.overrides.initial_pacing(self.startup) as f64));
             self.resuming_from_cache = false;
             self.resume_validate_rtts = 0;
-        } else if train.full_trial
-            && delivered >= train.cached_rate * 0.95
-            && drift <= queue_budget
+        } else if train.full_trial && delivered >= train.cached_rate * 0.95 && drift <= queue_budget
         {
             // A fresh clean session and a matching physical ACK train allow
             // restoring the measured peak one RTT earlier. Never seed from
@@ -425,8 +429,8 @@ impl UtilityOptimizer {
                 .max(self.startup_cwnd_bytes)
                 .max(LOOPBACK_MIN_CWND_BYTES)
                 .clamp(min_cwnd, MAX_CWND_BYTES) as usize;
-            let pacing = (self.x * self.bw_est_bps * 2.0)
-                .clamp(LOOPBACK_PACING_BPS, 10_000_000_000.0);
+            let pacing =
+                (self.x * self.bw_est_bps * 2.0).clamp(LOOPBACK_PACING_BPS, 10_000_000_000.0);
             (cwnd, pacing)
         } else if !self.has_bw_sample {
             // Use the same initial flight and pacer as retransmit BBR3.

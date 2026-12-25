@@ -288,7 +288,8 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
     while UdpSocket::bind(("127.0.0.1", fixture.port)).is_err() {
         sleep(Duration::from_millis(50)).await;
     }
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) =
+        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
     sleep(Duration::from_millis(4600)).await;
 
     let start = Instant::now();
@@ -475,12 +476,30 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
     ] {
         assert!(fixture.proxy(bad_proxy.clone()).is_err(), "{bad_proxy}");
     }
-    assert!(fixture.inbound(json!({"security": {"type": "none"}}))?.check().is_ok());
-    assert!(fixture.inbound(json!({"security": {"type": "masque"}}))?.check().is_ok());
+    assert!(
+        fixture
+            .inbound(json!({"security": {"type": "none"}}))?
+            .check()
+            .is_ok()
+    );
+    assert!(
+        fixture
+            .inbound(json!({"security": {"type": "masque"}}))?
+            .check()
+            .is_ok()
+    );
     assert!(Outbound::new(fixture.proxy(json!({"security": {"type": "none"}}))?).is_ok());
-    assert!(fixture.proxy(json!({"tls": {"skip-cert-verify": true}})).is_err());
+    assert!(
+        fixture
+            .proxy(json!({"tls": {"skip-cert-verify": true}}))
+            .is_err()
+    );
     assert!(fixture.proxy(json!({"insecure": true})).is_err());
-    assert!(fixture.proxy(json!({"tls": {"disable-cert-verify": "true"}})).is_err());
+    assert!(
+        fixture
+            .proxy(json!({"tls": {"disable-cert-verify": "true"}}))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -505,12 +524,18 @@ async fn certificate_is_verified_unless_told_otherwise() -> Result<()> {
         // Verification is the default, and an explicit false is the same.
         (json!({"tls": {"ca-file": null}}), false),
         (json!({"tls": {"ca-file": null, "ca": [inline]}}), true),
-        (json!({"tls": {"ca-file": null, "disable-cert-verify": false}}), false),
+        (
+            json!({"tls": {"ca-file": null, "disable-cert-verify": false}}),
+            false,
+        ),
         (
             json!({"tls": {"server-name": "wrong.invalid", "disable-cert-verify": false}}),
             false,
         ),
-        (json!({"tls": {"ca-file": null, "disable-cert-verify": skip}}), true),
+        (
+            json!({"tls": {"ca-file": null, "disable-cert-verify": skip}}),
+            true,
+        ),
         (
             json!({"tls": {"ca-file": null, "server-name": "wrong.invalid", "disable-cert-verify": skip}}),
             true,
@@ -611,8 +636,9 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
         .iter()
         .map(|s| s.local_addr().unwrap().port())
         .collect();
-    let outbound =
-        Outbound::new(fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?)?;
+    let outbound = Outbound::new(
+        fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
+    )?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for socket in sockets.into_iter().chain([canonical]) {
         let tx = tx.clone();
@@ -660,13 +686,16 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
 async fn hopping_loopback_with_salamander() -> Result<()> {
     let fixture = Fixture::new()?;
     let ports: Vec<u16> = (0..5).map(|_| free_port()).collect();
-    let obfs = json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
+    let obfs =
+        json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
     let (seen, _server) = fixture
-        .serve(fixture.inbound(json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}))?);
+        .serve(fixture.inbound(
+            json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}),
+        )?);
     // The listen port is not in the set: only the hop ports carry traffic.
-    let outbound = Outbound::new(
-        fixture.proxy(json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
-    )?;
+    let outbound = Outbound::new(fixture.proxy(
+        json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}),
+    )?)?;
     let mut stream = outbound.connect(flow("echo.invalid")).await?;
     let mut udp = outbound.associate(flow("192.0.2.1")).await?.unwrap();
     let start = Instant::now();
@@ -1349,7 +1378,8 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
 #[tokio::test]
 async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) =
+        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
 
     // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
     let (endpoint, conn) = Browser::connect_raw(&fixture).await?;
@@ -1425,7 +1455,15 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
     use sha2::{Digest, Sha256};
 
     let dir = tempfile::tempdir()?;
-    let make_cert = |name: &str, sans: &[&str]| -> Result<(std::path::PathBuf, std::path::PathBuf, String, String, String)> {
+    let make_cert = |name: &str,
+                     sans: &[&str]|
+     -> Result<(
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        String,
+        String,
+    )> {
         let cert = rcgen::generate_simple_self_signed(
             sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
         )?;
@@ -1506,11 +1544,19 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
 
     // Exact match: alpha -> Cert A (passes with CA A, fails with CA B)
     dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_a}})).await?;
-    assert!(dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_b}})).await.is_err());
+    assert!(
+        dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_b}}))
+            .await
+            .is_err()
+    );
 
     // Case-insensitive exact match (inline PEM): BETA -> Cert B
     dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_b}})).await?;
-    assert!(dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_a}})).await.is_err());
+    assert!(
+        dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_a}}))
+            .await
+            .is_err()
+    );
 
     // Single-label wildcard match: sub.wild.example.test -> Cert C
     dial(json!({"tls": {"server-name": "sub.wild.example.test", "ca-file": &ca_c}})).await?;
@@ -1581,7 +1627,10 @@ async fn cwnd_validation_and_congestion_controllers() -> Result<()> {
             "{bad}"
         );
         assert!(
-            fixture.inbound(json!({"quic": bad.clone()}))?.check().is_err(),
+            fixture
+                .inbound(json!({"quic": bad.clone()}))?
+                .check()
+                .is_err(),
             "{bad}"
         );
     }

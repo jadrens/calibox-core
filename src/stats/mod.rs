@@ -1,8 +1,8 @@
 mod ops;
-mod totals;
-mod wrappers;
 #[cfg(test)]
 mod tests;
+mod totals;
+mod wrappers;
 
 pub use ops::{MeterOps, StatsOps};
 pub use wrappers::attach_tcp_guard;
@@ -72,7 +72,6 @@ impl Default for StatsTuning {
     }
 }
 
-
 pub struct Stats {
     pub retired: CancellationToken,
     ops: AtomicPtr<StatsOps>,
@@ -100,7 +99,6 @@ struct Registry {
     closed: Totals,
     reset_at: i64,
 }
-
 
 pub struct Decision {
     pub chains: Vec<String>,
@@ -230,7 +228,6 @@ pub enum MeterInner {
     UserOnly(Box<UserOnlySession>),
     Conn(ConnSession),
 }
-
 
 impl Stats {
     pub fn with_config(flags: ResolvedStatsConfig) -> Self {
@@ -724,7 +721,6 @@ impl Stats {
     }
 }
 
-
 pub struct Meter {
     ops: &'static MeterOps,
     inner: MeterInner,
@@ -796,7 +792,10 @@ impl Meter {
                     if rule.payload.is_empty() {
                         obj.insert("rule".into(), json!(rule.kind));
                     } else {
-                        obj.insert("rule".into(), json!(format!("{}:{}", rule.kind, rule.payload)));
+                        obj.insert(
+                            "rule".into(),
+                            json!(format!("{}:{}", rule.kind, rule.payload)),
+                        );
                     }
                 }
                 obj.insert("source".into(), json!(c.flow.source.to_string()));

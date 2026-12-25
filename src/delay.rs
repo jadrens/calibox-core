@@ -366,8 +366,13 @@ where
                 .context("TLS handshake failed")?;
             if unified {
                 let after_tls = Instant::now();
-                run_unified_http(&mut tls_stream, &parsed.target, &parsed.host_header, after_tls)
-                    .await
+                run_unified_http(
+                    &mut tls_stream,
+                    &parsed.target,
+                    &parsed.host_header,
+                    after_tls,
+                )
+                .await
             } else {
                 let (status, _) = send_http_and_read_status(
                     &mut tls_stream,
@@ -616,7 +621,8 @@ mod tests {
             (StatusCode::NO_CONTENT, false)
         );
         assert_eq!(
-            parse_response_headers(b"HTTP/1.1 204 No Content\r\nConnection: Upgrade, close").unwrap(),
+            parse_response_headers(b"HTTP/1.1 204 No Content\r\nConnection: Upgrade, close")
+                .unwrap(),
             (StatusCode::NO_CONTENT, true)
         );
         assert_eq!(
@@ -959,7 +965,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(https_delay < 80, "expected HTTPS unified delay < 80ms, got {https_delay}ms");
+        assert!(
+            https_delay < 80,
+            "expected HTTPS unified delay < 80ms, got {https_delay}ms"
+        );
 
         // 3. Fallback when server replies Connection: close on first HEAD:
         //    connect sleeps 120ms, HTTPS measures from after_tls -> still < 80ms & succeeds.
@@ -987,6 +996,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(close_delay < 80, "expected HTTPS fallback delay < 80ms, got {close_delay}ms");
+        assert!(
+            close_delay < 80,
+            "expected HTTPS fallback delay < 80ms, got {close_delay}ms"
+        );
     }
 }

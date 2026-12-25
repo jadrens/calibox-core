@@ -339,8 +339,14 @@ mod tests {
 
     #[test]
     fn parse_cap_eff_handles_zero_full_partial_and_malformed() {
-        assert_eq!(parse_cap_eff("Name:\tcalibox\nCapEff:\t0000000000000000\n"), Some(0));
-        assert_eq!(parse_cap_eff("CapEff:\t000001ffffffffff\n"), Some(0x0000_01ff_ffff_ffff));
+        assert_eq!(
+            parse_cap_eff("Name:\tcalibox\nCapEff:\t0000000000000000\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_cap_eff("CapEff:\t000001ffffffffff\n"),
+            Some(0x0000_01ff_ffff_ffff)
+        );
         let net_admin_and_bpf = (1u64 << CAP_NET_ADMIN) | (1u64 << CAP_BPF);
         let text = format!("State:\tS (sleeping)\nCapEff:\t{net_admin_and_bpf:016x}\n");
         assert_eq!(parse_cap_eff(&text), Some(net_admin_and_bpf));

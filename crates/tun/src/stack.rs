@@ -10,10 +10,7 @@ use std::{
 
 use crate::{Config, ForwardIcmp, Stack};
 use anyhow::{Context, Result, bail, ensure};
-use calibox_transport::{
-    Flow, Handler,
-    icmp::IcmpEchoRequest,
-};
+use calibox_transport::{Flow, Handler, icmp::IcmpEchoRequest};
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 use futures_util::{Sink, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
@@ -297,8 +294,8 @@ impl Dispatcher {
     ) -> Result<()> {
         let flow = self.flow(source, target, Some(dscp));
         let (mut upstream, close) = timeout(TIMEOUT, self.handler.open_tcp(flow))
-                .await
-                .context("TCP connect timeout")??;
+            .await
+            .context("TCP connect timeout")??;
         let buf_size = self.relay_buffer_size;
         close
             .run_until_cancelled(copy_bidirectional_with_sizes(

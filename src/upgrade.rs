@@ -1088,11 +1088,7 @@ mod tests {
             url: format!("{base}/real"),
             ..Default::default()
         };
-        assert!(
-            download(&client, &too_big, 4, dir.path())
-                .await
-                .is_err()
-        );
+        assert!(download(&client, &too_big, 4, dir.path()).await.is_err());
     }
 
     #[test]
@@ -1363,7 +1359,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(bad_geo.apply("geo", data_dir.path(), None, None).await.is_err());
+        assert!(
+            bad_geo
+                .apply("geo", data_dir.path(), None, None)
+                .await
+                .is_err()
+        );
         assert_eq!(
             fs::read(data_dir.path().join("geoip.dat")).unwrap(),
             b"old-ip"
@@ -1384,7 +1385,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(ok_geo.apply("geo", data_dir.path(), None, None).await.unwrap());
+        assert!(
+            ok_geo
+                .apply("geo", data_dir.path(), None, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             fs::read(data_dir.path().join("geoip.dat")).unwrap(),
             ip_data
@@ -1393,14 +1399,24 @@ mod tests {
             fs::read(data_dir.path().join("geosite.dat")).unwrap(),
             site_data
         );
-        assert!(!ok_geo.apply("geo", data_dir.path(), None, None).await.unwrap());
+        assert!(
+            !ok_geo
+                .apply("geo", data_dir.path(), None, None)
+                .await
+                .unwrap()
+        );
 
         // Rollback when second replace fails (geosite.dat is a directory)
         let rb_dir = tempfile::tempdir().unwrap();
         fs::write(rb_dir.path().join("geoip.dat"), b"orig-ip").unwrap();
         fs::create_dir(rb_dir.path().join("geosite.dat")).unwrap();
         fs::write(rb_dir.path().join("geosite.dat/keep"), b"x").unwrap();
-        assert!(ok_geo.apply("geo", rb_dir.path(), None, None).await.is_err());
+        assert!(
+            ok_geo
+                .apply("geo", rb_dir.path(), None, None)
+                .await
+                .is_err()
+        );
         assert_eq!(
             fs::read(rb_dir.path().join("geoip.dat")).unwrap(),
             b"orig-ip"
@@ -1428,12 +1444,19 @@ mod tests {
             ("/asn", asn.clone()),
             ("/country", mmdb("country", "CN")),
         ] {
-            let resp = MockResp { status: "200 OK", headers: vec![], body };
+            let resp = MockResp {
+                status: "200 OK",
+                headers: vec![],
+                body,
+            };
             routes.insert(path.into(), resp);
         }
         let base = spawn_server(routes).await;
         let source = |path: &str| {
-            Some(Artifact { url: format!("{base}{path}"), ..Default::default() })
+            Some(Artifact {
+                url: format!("{base}{path}"),
+                ..Default::default()
+            })
         };
         let dir = tempfile::tempdir().unwrap();
         let updates = Updates {
@@ -1445,12 +1468,20 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("ASN.mmdb")).unwrap(), asn);
         assert!(!dir.path().join("geoip.dat").exists());
         assert!(!updates.apply("asn", dir.path(), None, None).await.unwrap());
-        assert!(updates.apply("geosite", dir.path(), None, None).await.is_err());
+        assert!(
+            updates
+                .apply("geosite", dir.path(), None, None)
+                .await
+                .is_err()
+        );
         assert!(updates.apply("geo", dir.path(), None, None).await.unwrap());
         assert!(dir.path().join("geoip.dat").exists());
 
         for wrong in ["/country", "/geoip.dat"] {
-            let updates = Updates { asn: source(wrong), ..Default::default() };
+            let updates = Updates {
+                asn: source(wrong),
+                ..Default::default()
+            };
             assert!(updates.apply("asn", dir.path(), None, None).await.is_err());
         }
         assert_eq!(fs::read(dir.path().join("ASN.mmdb")).unwrap(), asn);
@@ -1532,7 +1563,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(ok_ui.apply("ui", &data_dir, Some(&data_dir), None).await.is_err());
+        assert!(
+            ok_ui
+                .apply("ui", &data_dir, Some(&data_dir), None)
+                .await
+                .is_err()
+        );
         assert!(
             ok_ui
                 .apply("ui", &data_dir, Some(root.path()), None)
@@ -1541,14 +1577,24 @@ mod tests {
         );
 
         // Valid UI upgrade replaces ui_dir and leaves unrelated dirs untouched
-        assert!(ok_ui.apply("ui", &data_dir, Some(&ui_dir), None).await.unwrap());
+        assert!(
+            ok_ui
+                .apply("ui", &data_dir, Some(&ui_dir), None)
+                .await
+                .unwrap()
+        );
         assert_eq!(fs::read(ui_dir.join("index.html")).unwrap(), b"<h1>v2</h1>");
         assert_eq!(
             fs::read(ui_dir.join("assets/app.js")).unwrap(),
             b"console.log(2);"
         );
         assert_eq!(fs::read(unrelated.join("note.txt")).unwrap(), b"safe");
-        assert!(!ok_ui.apply("ui", &data_dir, Some(&ui_dir), None).await.unwrap());
+        assert!(
+            !ok_ui
+                .apply("ui", &data_dir, Some(&ui_dir), None)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1611,7 +1657,12 @@ mod tests {
     async fn rejects_unknown_kind_and_missing_config() {
         let dir = tempfile::tempdir().unwrap();
         let empty = Updates::default();
-        assert!(empty.apply("unknown", dir.path(), None, None).await.is_err());
+        assert!(
+            empty
+                .apply("unknown", dir.path(), None, None)
+                .await
+                .is_err()
+        );
         assert!(empty.apply("core", dir.path(), None, None).await.is_err());
         for kind in ["geo", "geoip", "geosite", "asn"] {
             assert!(empty.apply(kind, dir.path(), None, None).await.is_err());
@@ -1680,13 +1731,11 @@ mod tests {
         // so test UpdateDnsResolver directly through reqwest::dns::Resolve on `update.invalid`.
         let client = build_client(Some(&resolver)).unwrap();
         let resolve = UpdateDnsResolver(resolver.clone());
-        let resolved: Vec<std::net::SocketAddr> = reqwest::dns::Resolve::resolve(
-            &resolve,
-            "update.invalid".parse().unwrap(),
-        )
-        .await
-        .unwrap()
-        .collect();
+        let resolved: Vec<std::net::SocketAddr> =
+            reqwest::dns::Resolve::resolve(&resolve, "update.invalid".parse().unwrap())
+                .await
+                .unwrap()
+                .collect();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         let body = client

@@ -476,7 +476,10 @@ fn open_cert_db(db_path: &Path) -> Result<Connection> {
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create MITM cert.db directory {}", parent.display())
+            format!(
+                "failed to create MITM cert.db directory {}",
+                parent.display()
+            )
         })?;
     }
     calibox_transport::protect_database(db_path);
@@ -499,7 +502,12 @@ fn open_cert_db(db_path: &Path) -> Result<Connection> {
          );
          CREATE INDEX IF NOT EXISTS idx_ca_certs_active ON ca_certs(active);",
     )
-    .with_context(|| format!("failed to initialize MITM cert.db schema at {}", db_path.display()))?;
+    .with_context(|| {
+        format!(
+            "failed to initialize MITM cert.db schema at {}",
+            db_path.display()
+        )
+    })?;
     enforce_db_permissions(db_path)?;
     Ok(conn)
 }
@@ -591,9 +599,7 @@ fn read_tlv_with_raw(input: &[u8]) -> Result<DerTlv<'_>> {
         }
         (len, 2 + count)
     };
-    let end = header_len
-        .checked_add(len)
-        .context("DER length overflow")?;
+    let end = header_len.checked_add(len).context("DER length overflow")?;
     if end > input.len() {
         bail!("DER value exceeds buffer");
     }
@@ -841,7 +847,10 @@ mod tests {
             .collect();
         let fingerprints: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         for fp in &fingerprints {
-            assert_eq!(fp, &fingerprints[0], "all concurrent inits must agree on CA");
+            assert_eq!(
+                fp, &fingerprints[0],
+                "all concurrent inits must agree on CA"
+            );
         }
         #[cfg(unix)]
         {
@@ -875,8 +884,14 @@ mod tests {
         assert!(lru.get("a.test", now).is_some());
         lru.insert("c.test".into(), cfg3.clone(), future);
         assert_eq!(lru.len(), 2);
-        assert!(lru.get("a.test", now).is_some(), "LRU must retain recently accessed entry");
-        assert!(lru.get("b.test", now).is_none(), "LRU must evict least-recently-used entry");
+        assert!(
+            lru.get("a.test", now).is_some(),
+            "LRU must retain recently accessed entry"
+        );
+        assert!(
+            lru.get("b.test", now).is_none(),
+            "LRU must evict least-recently-used entry"
+        );
         assert!(lru.get("c.test", now).is_some());
 
         // Expired entry is evicted on get.

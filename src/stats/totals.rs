@@ -165,9 +165,7 @@ impl Totals {
             );
         }
 
-        if USERS
-            && let Some(user) = c.user_name.as_deref().filter(|s| !s.is_empty())
-        {
+        if USERS && let Some(user) = c.user_name.as_deref().filter(|s| !s.is_empty()) {
             Self::record_bucket(
                 &mut self.users,
                 user,
@@ -295,7 +293,10 @@ pub(super) fn grouped(map: BTreeMap<Arc<str>, BucketStat>) -> Value {
     )
 }
 
-pub(super) fn sorted_bucket_list(map: BTreeMap<Arc<str>, BucketStat>, include_app_meta: bool) -> Vec<Value> {
+pub(super) fn sorted_bucket_list(
+    map: BTreeMap<Arc<str>, BucketStat>,
+    include_app_meta: bool,
+) -> Vec<Value> {
     let mut entries: Vec<(Arc<str>, BucketStat)> = map.into_iter().collect();
     entries.sort_by(|(ka, a), (kb, b)| {
         let ta = a.upload.saturating_add(a.download);

@@ -599,7 +599,9 @@ impl RealityClientConnection {
         if record_len > MAX_TLS_CIPHERTEXT_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("TLS handshake record length {record_len} exceeds maximum (record_overflow)"),
+                format!(
+                    "TLS handshake record length {record_len} exceeds maximum (record_overflow)"
+                ),
             ));
         }
 

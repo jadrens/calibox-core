@@ -228,11 +228,7 @@ pub fn split_client_hello_record(
     {
         let chunk = &payload[start..end];
         let ver = if opts.heterogeneous_version {
-            if idx == 0 {
-                [0x03, 0x03]
-            } else {
-                [0x03, 0x01]
-            }
+            if idx == 0 { [0x03, 0x03] } else { [0x03, 0x01] }
         } else {
             orig_ver
         };

@@ -6,13 +6,13 @@
 
 use bytes::Bytes;
 
-use crate::fec::{FecRepair, MAX_FEC_WINDOW};
-use crate::config::{CcAlgo, CipherSuite, FecPolicy, AdtpMode};
+use crate::config::{AdtpMode, CcAlgo, CipherSuite, FecPolicy};
 use crate::crypto::{
-    AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, ADTP_SHORT_VER, blake3_mac16,
+    ADTP_SHORT_VER, AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, blake3_mac16,
     decode_pn_u32,
 };
 use crate::error::{AdtpError, Result};
+use crate::fec::{FecRepair, MAX_FEC_WINDOW};
 
 // ---------------------------------------------------------------------------
 // QUIC-style VarInt (RFC 9000 §16): 1 / 2 / 4 / 8 bytes
@@ -173,14 +173,7 @@ pub const FLAG_ENCRYPTED: u8 = 1 << 0;
 #[inline]
 pub const fn compute_chk2(byte0: u8, flags6: u8) -> u8 {
     let f = flags6 & 0x3F;
-    let fold = (byte0 >> 6)
-        ^ (byte0 >> 4)
-        ^ (byte0 >> 2)
-        ^ byte0
-        ^ (f >> 4)
-        ^ (f >> 2)
-        ^ f
-        ^ 0x01;
+    let fold = (byte0 >> 6) ^ (byte0 >> 4) ^ (byte0 >> 2) ^ byte0 ^ (f >> 4) ^ (f >> 2) ^ f ^ 0x01;
     fold & 0x03
 }
 
@@ -229,9 +222,8 @@ impl PacketHeader {
 
     #[inline]
     pub fn encode(&self) -> [u8; BASE_HDR_LEN] {
-        let b0 = ((self.ver & 0x0F) << 4)
-            | ((self.pkt_type.as_u8() & 0x07) << 1)
-            | u8::from(self.ext);
+        let b0 =
+            ((self.ver & 0x0F) << 4) | ((self.pkt_type.as_u8() & 0x07) << 1) | u8::from(self.ext);
         let flags6 = self.flags & 0x3F;
         let chk2 = compute_chk2(b0, flags6);
         let b1 = (flags6 << 2) | chk2;
@@ -248,7 +240,9 @@ impl PacketHeader {
     #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self> {
         if buf.len() < BASE_HDR_LEN {
-            return Err(AdtpError::Wire("packet shorter than 10B base header".into()));
+            return Err(AdtpError::Wire(
+                "packet shorter than 10B base header".into(),
+            ));
         }
         let b0 = buf[0];
         let b1 = buf[1];
@@ -328,7 +322,9 @@ pub fn encode_extensions(tlvs: &[ExtTlv], out: &mut Vec<u8>) -> Result<()> {
     let mut total_len = 0usize;
     for tlv in tlvs {
         if tlv.data.len() > u16::MAX as usize {
-            return Err(AdtpError::Wire("extension TLV value exceeds u16::MAX".into()));
+            return Err(AdtpError::Wire(
+                "extension TLV value exceeds u16::MAX".into(),
+            ));
         }
         total_len = total_len
             .checked_add(4 + tlv.data.len())
@@ -547,8 +543,14 @@ fn build_client_hello_tlvs(ch: &ClientHello) -> Vec<ExtTlv> {
     }
     tlvs.push(ExtTlv::new(EXT_MODE, vec![ch.mode.as_u8()]));
     tlvs.push(ExtTlv::new(EXT_NONCE, ch.client_nonce.to_vec()));
-    tlvs.push(ExtTlv::new(EXT_TS_MS, ch.timestamp_ms.to_be_bytes().to_vec()));
-    tlvs.push(ExtTlv::new(EXT_EPHEMERAL_PK, ch.client_ephemeral_pk.to_vec()));
+    tlvs.push(ExtTlv::new(
+        EXT_TS_MS,
+        ch.timestamp_ms.to_be_bytes().to_vec(),
+    ));
+    tlvs.push(ExtTlv::new(
+        EXT_EPHEMERAL_PK,
+        ch.client_ephemeral_pk.to_vec(),
+    ));
     tlvs.push(ExtTlv::new(
         EXT_CLIENT_VERSION,
         ch.client_version.to_be_bytes().to_vec(),
@@ -672,13 +674,13 @@ pub fn open_client_hello(
     let psk_id = find_ext(&tlvs, EXT_PSK_ID)
         .and_then(|b| b.try_into().ok().map(u32::from_be_bytes))
         .unwrap_or(0);
-    let nonce_slice = find_ext(&tlvs, EXT_NONCE)
-        .ok_or_else(|| AdtpError::Wire("missing EXT_NONCE".into()))?;
+    let nonce_slice =
+        find_ext(&tlvs, EXT_NONCE).ok_or_else(|| AdtpError::Wire("missing EXT_NONCE".into()))?;
     let client_nonce: [u8; 16] = nonce_slice
         .try_into()
         .map_err(|_| AdtpError::Wire("invalid EXT_NONCE length".into()))?;
-    let ts_slice = find_ext(&tlvs, EXT_TS_MS)
-        .ok_or_else(|| AdtpError::Wire("missing EXT_TS_MS".into()))?;
+    let ts_slice =
+        find_ext(&tlvs, EXT_TS_MS).ok_or_else(|| AdtpError::Wire("missing EXT_TS_MS".into()))?;
     let timestamp_ms = u64::from_be_bytes(
         ts_slice
             .try_into()
@@ -763,7 +765,10 @@ pub fn seal_server_hello(
         tlvs.push(ExtTlv::new(EXT_PSK_ID, sh.psk_id.to_be_bytes().to_vec()));
     }
     tlvs.push(ExtTlv::new(EXT_MODE, vec![sh.selected_mode.as_u8()]));
-    tlvs.push(ExtTlv::new(EXT_EPHEMERAL_PK, sh.server_ephemeral_pk.to_vec()));
+    tlvs.push(ExtTlv::new(
+        EXT_EPHEMERAL_PK,
+        sh.server_ephemeral_pk.to_vec(),
+    ));
     let mut params = Vec::with_capacity(6);
     params.extend_from_slice(&sh.selected_version.to_be_bytes());
     params.push(u8::from(sh.zero_rtt_accepted));
@@ -1075,7 +1080,9 @@ pub fn open_short_packet_into<'a>(
         return Err(AdtpError::Wire("expected Short packet".into()));
     }
     if pre_hdr.ext {
-        return Err(AdtpError::Wire("unexpected extension area on Short packet".into()));
+        return Err(AdtpError::Wire(
+            "unexpected extension area on Short packet".into(),
+        ));
     }
 
     if keys.suite.is_none() {
@@ -1084,7 +1091,9 @@ pub fn open_short_packet_into<'a>(
     }
 
     if pkt.len() < BASE_HDR_LEN + AEAD_TAG_LEN {
-        return Err(AdtpError::Wire("encrypted short packet missing 16B tag".into()));
+        return Err(AdtpError::Wire(
+            "encrypted short packet missing 16B tag".into(),
+        ));
     }
     let tag_start = pkt.len() - AEAD_TAG_LEN;
     let mut tag = [0u8; AEAD_TAG_LEN];
@@ -1123,7 +1132,9 @@ pub fn open_short_packet_bytes(
         return Err(AdtpError::Wire("expected Short packet".into()));
     }
     if pre_hdr.ext {
-        return Err(AdtpError::Wire("unexpected extension area on Short packet".into()));
+        return Err(AdtpError::Wire(
+            "unexpected extension area on Short packet".into(),
+        ));
     }
 
     if keys.suite.is_none() {
@@ -1132,7 +1143,9 @@ pub fn open_short_packet_bytes(
     }
 
     if pkt.len() < BASE_HDR_LEN + AEAD_TAG_LEN {
-        return Err(AdtpError::Wire("encrypted short packet missing 16B tag".into()));
+        return Err(AdtpError::Wire(
+            "encrypted short packet missing 16B tag".into(),
+        ));
     }
     let tag_start = pkt.len() - AEAD_TAG_LEN;
     let mut tag = [0u8; AEAD_TAG_LEN];
@@ -1538,7 +1551,12 @@ impl Frame {
                 }
                 let size = read_varint_at(buf, pos)? as usize;
                 let payload = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
-                Ok(Frame::FecRepair(FecRepair { first_sn, len, seed, payload }))
+                Ok(Frame::FecRepair(FecRepair {
+                    first_sn,
+                    len,
+                    seed,
+                    payload,
+                }))
             }
             0x11 => Ok(Frame::FecSource {
                 sn: read_varint_at(buf, pos)?,
@@ -1641,7 +1659,9 @@ pub fn encode_pmtud_ping_padding(target_payload_len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{EarlyKeys, ADTP_VERSION, derive_handshake_mac_keys, generate_x25519_keypair};
+    use crate::crypto::{
+        ADTP_VERSION, EarlyKeys, derive_handshake_mac_keys, generate_x25519_keypair,
+    };
 
     #[test]
     fn unified_10b_header_chk2_and_mode_bit() {
@@ -1706,7 +1726,8 @@ mod tests {
         assert_eq!(pn, 99);
         assert_eq!(plain, payload);
 
-        let aead_keys = DirectionKeys::from_secret(CipherSuite::ChaCha20Poly1305, &[0x55; 32], "c2s");
+        let aead_keys =
+            DirectionKeys::from_secret(CipherSuite::ChaCha20Poly1305, &[0x55; 32], "c2s");
         let epkt = seal_short_packet(&aead_keys, 0x1001, 123, FLAG_SPIN, payload).unwrap();
         assert_eq!(epkt.len(), 10 + payload.len() + AEAD_TAG_LEN);
         let (ehdr, epn, eplain) = open_short_packet(&aead_keys, 100, &epkt).unwrap();
@@ -1839,7 +1860,10 @@ mod tests {
     fn malformed_fec_feedback_is_rejected() {
         for (len, needed) in [(0u8, 1u8), (65, 1), (8, 0), (8, 9)] {
             let wire = [0x0E, 10, len, needed];
-            assert!(Frame::decode_one(&wire, &mut 0).is_err(), "len={len} needed={needed}");
+            assert!(
+                Frame::decode_one(&wire, &mut 0).is_err(),
+                "len={len} needed={needed}"
+            );
         }
     }
 }

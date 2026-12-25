@@ -58,7 +58,10 @@ const SERVER_FIRST_WAIT: Duration = Duration::from_millis(10);
 /// FTP, Telnet, SMTP, POP3, NNTP, IMAP, MySQL and VNC. SSH is not listed because its clients
 /// send their banner without waiting for the server.
 pub fn server_speaks_first(port: u16) -> bool {
-    matches!(port, 21 | 23 | 25 | 110 | 119 | 143 | 587 | 2525 | 3306 | 5900..=5909)
+    matches!(
+        port,
+        21 | 23 | 25 | 110 | 119 | 143 | 587 | 2525 | 3306 | 5900..=5909
+    )
 }
 
 /// Compiled protocol sniffer shared across engine sessions.
@@ -350,7 +353,10 @@ pub struct TcpPlan {
 impl TcpPlan {
     /// `None` if no domain is read, otherwise whether it can replace the destination.
     pub fn domain(&self) -> Option<bool> {
-        self.tls_override.into_iter().chain(self.http_override).reduce(|a, b| a || b)
+        self.tls_override
+            .into_iter()
+            .chain(self.http_override)
+            .reduce(|a, b| a || b)
     }
 }
 
@@ -393,9 +399,12 @@ impl QuicSniffer {
         }
         let status = match self.plan.quic_override {
             Some(override_destination) => match self.reassembler.feed(packet) {
-                tls::TlsParse::Domain(domain) => {
-                    sniffer.found(Protocol::Quic, domain, override_destination, self.plan.wanted)
-                }
+                tls::TlsParse::Domain(domain) => sniffer.found(
+                    Protocol::Quic,
+                    domain,
+                    override_destination,
+                    self.plan.wanted,
+                ),
                 tls::TlsParse::NeedMore => SniffStatus::NeedMore,
                 tls::TlsParse::NotMatched => SniffStatus::NotMatched,
             },
@@ -1040,8 +1049,14 @@ mod tests {
         assert_eq!(sniffer.sniff_tcp(ssh, request), only(Protocol::Http));
         // On a sniffed port, the domain is still found.
         let http = plan("10.0.0.1:1", 80).unwrap();
-        assert_eq!(sniffer.sniff_tcp(http, &request[..20]), SniffStatus::NeedMore);
-        assert_eq!(sniffer.finish_tcp(http, &request[..20]).unwrap().protocol, Protocol::Http);
+        assert_eq!(
+            sniffer.sniff_tcp(http, &request[..20]),
+            SniffStatus::NeedMore
+        );
+        assert_eq!(
+            sniffer.finish_tcp(http, &request[..20]).unwrap().protocol,
+            Protocol::Http
+        );
         let SniffStatus::Matched(result) = sniffer.sniff_tcp(http, request) else {
             panic!("no result");
         };

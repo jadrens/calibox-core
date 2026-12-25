@@ -50,14 +50,12 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
 
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-
 struct Entry {
     id: u64,
     handler: Arc<dyn Handler>,
     via: Option<String>,
     depth: usize,
 }
-
 
 #[derive(Default, Clone)]
 struct Choices {
@@ -266,7 +264,9 @@ impl Dialers {
                 if !allowed.is_empty() {
                     let mut with_overrides = choices.clone();
                     for (name, choice) in &allowed {
-                        with_overrides.overrides.insert(name.clone(), choice.clone());
+                        with_overrides
+                            .overrides
+                            .insert(name.clone(), choice.clone());
                     }
                     match this.build(with_overrides) {
                         Ok(built) => graph = Some(built),
@@ -340,7 +340,11 @@ impl Dialers {
     fn diff_changed_entries(old: &Graph, next: &Graph) -> HashSet<String> {
         let mut changed = HashSet::new();
         for (name, new_entry) in &next.entries {
-            if old.entries.get(name).is_none_or(|prev| prev.id != new_entry.id) {
+            if old
+                .entries
+                .get(name)
+                .is_none_or(|prev| prev.id != new_entry.id)
+            {
                 changed.insert(name.clone());
             }
         }

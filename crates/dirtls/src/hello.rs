@@ -97,11 +97,15 @@ pub fn extract_alpns(raw: &[u8]) -> Vec<String> {
         return alpns;
     }
     let mut input = &body[34..];
-    let Ok(sid) = byte(&mut input) else { return alpns };
+    let Ok(sid) = byte(&mut input) else {
+        return alpns;
+    };
     if take(&mut input, sid as usize).is_err() || block(&mut input).is_err() {
         return alpns;
     }
-    let Ok(comp) = byte(&mut input) else { return alpns };
+    let Ok(comp) = byte(&mut input) else {
+        return alpns;
+    };
     if take(&mut input, comp as usize).is_err() {
         return alpns;
     }

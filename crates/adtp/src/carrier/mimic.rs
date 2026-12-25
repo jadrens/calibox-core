@@ -38,7 +38,9 @@ use tokio::net::UdpSocket;
 use crate::config::{CarrierOptions, EbpfObject};
 use crate::error::{AdtpError, Result};
 
-use super::tun::{DEFAULT_WSCALE_SHIFT, FakeTcpPeerState, FakeTcpPhase, build_handshake_tcp_options};
+use super::tun::{
+    DEFAULT_WSCALE_SHIFT, FakeTcpPeerState, FakeTcpPhase, build_handshake_tcp_options,
+};
 #[cfg(target_os = "linux")]
 use super::tun::{MAX_FAKETCP_PEERS, admit_faketcp_peer};
 use super::{CarrierFuture, PacketCarrier};
@@ -114,9 +116,7 @@ impl MimicPeerEntry {
 enum BpfAttachment {
     /// Linux 6.6+ `OwnedFd` BPF links (TCX egress + TCX ingress + optional pre-GRO XDP).
     /// Kernel automatically detaches on FD close / process exit (`SIGKILL`-proof).
-    TcxLinks {
-        _fds: Vec<OwnedFd>,
-    },
+    TcxLinks { _fds: Vec<OwnedFd> },
     /// Legacy Linux 5.10..6.5 `tc filter` fallback.
     LegacyTc {
         iface: String,
@@ -295,8 +295,8 @@ impl MimicCarrier {
             } else {
                 Domain::IPV4
             };
-            let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
-                .map_err(AdtpError::Io)?;
+            let sock =
+                Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).map_err(AdtpError::Io)?;
             sock.set_nonblocking(true).map_err(AdtpError::Io)?;
             let _ = sock.set_recv_buffer_size(SOCKET_BUF_BYTES);
             let _ = sock.set_send_buffer_size(SOCKET_BUF_BYTES);
@@ -446,7 +446,11 @@ fn resolve_mimic_interface(
     }
     // 1. If we know the target server address, ask the kernel routing table via a connected UDP socket.
     if let Some(peer) = peer_hint {
-        let probe_bind = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let probe_bind = if peer.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
         if let Ok(s) = std::net::UdpSocket::bind(probe_bind) {
             let mark = calibox_transport::net::routing_mark();
             if mark != 0 {
@@ -481,8 +485,14 @@ fn resolve_mimic_interface(
         for line in routes.lines().skip(1) {
             let mut cols = line.split_whitespace();
             let Some(iface) = cols.next() else { continue };
-            let Some(dest_hex) = cols.next() else { continue };
-            if iface == "lo" || iface.starts_with("utun") || iface.starts_with("tun") || iface.starts_with("adtp") {
+            let Some(dest_hex) = cols.next() else {
+                continue;
+            };
+            if iface == "lo"
+                || iface.starts_with("utun")
+                || iface.starts_with("tun")
+                || iface.starts_with("adtp")
+            {
                 continue;
             }
             if dest_hex == "00000000" {
@@ -610,7 +620,9 @@ fn extract_elf_section<'a>(elf: &'a [u8], target_sec: &str) -> Result<&'a [u8]> 
                 .ok_or_else(|| bad("invalid BPF section bounds"));
         }
     }
-    Err(AdtpError::Unsupported(format!("BPF section {target_sec} not found")))
+    Err(AdtpError::Unsupported(format!(
+        "BPF section {target_sec} not found"
+    )))
 }
 
 #[cfg(target_os = "linux")]
@@ -927,7 +939,10 @@ fn unpack_length_framed_packets(
         if frame_len == 0 || off + frame_len > tcp_payload.len() {
             break;
         }
-        out.push_back((Bytes::copy_from_slice(&tcp_payload[off..off + frame_len]), src));
+        out.push_back((
+            Bytes::copy_from_slice(&tcp_payload[off..off + frame_len]),
+            src,
+        ));
         off += frame_len;
     }
 }
@@ -958,7 +973,10 @@ impl PacketCarrier for MimicCarrier {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "mimic unsupported"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mimic unsupported",
+            ))
         }
     }
 
@@ -1014,7 +1032,8 @@ impl PacketCarrier for MimicCarrier {
                             }
                             entry.pending_tx.push_back(Bytes::copy_from_slice(packet));
                             Ok(Some(
-                                build_mimic_syn_packet(TCP_FLAG_SYN, isn, 0, dst.is_ipv6()).to_vec(),
+                                build_mimic_syn_packet(TCP_FLAG_SYN, isn, 0, dst.is_ipv6())
+                                    .to_vec(),
                             ))
                         }
                         FakeTcpPhase::SynSent => {
@@ -1022,10 +1041,9 @@ impl PacketCarrier for MimicCarrier {
                                 entry.pending_tx.pop_front();
                             }
                             entry.pending_tx.push_back(Bytes::copy_from_slice(packet));
-                            let should_retx = entry
-                                .state
-                                .last_syn_sent
-                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(120));
+                            let should_retx = entry.state.last_syn_sent.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_millis(120)
+                            });
                             if should_retx {
                                 entry.state.last_syn_sent = Some(now);
                                 Ok(Some(
@@ -1064,7 +1082,10 @@ impl PacketCarrier for MimicCarrier {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (dst, packet);
-                Err(io::Error::new(io::ErrorKind::Unsupported, "mimic unsupported"))
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "mimic unsupported",
+                ))
             }
         })
     }
@@ -1272,7 +1293,10 @@ impl PacketCarrier for MimicCarrier {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = buf;
-                Err(io::Error::new(io::ErrorKind::Unsupported, "mimic unsupported"))
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "mimic unsupported",
+                ))
             }
         })
     }
@@ -1422,11 +1446,15 @@ mod tests {
 
         // Drain the SYN+ACK sent back to client_sock.
         let mut tmp = [0u8; 256];
-        let _ = tokio::time::timeout(Duration::from_millis(200), client_sock.recv_from(&mut tmp)).await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(200), client_sock.recv_from(&mut tmp)).await;
 
         // 2) Forged non-"MM" packet from client_addr arrives, followed by a valid Mimic DATA packet.
         //    recv_inner MUST drop the stray non-"MM" packet and deliver only the valid Mimic packet.
-        client_sock.send_to(b"FORGED_RAW_UDP", server_addr).await.unwrap();
+        client_sock
+            .send_to(b"FORGED_RAW_UDP", server_addr)
+            .await
+            .unwrap();
         let mut data2 =
             build_mimic_data_packet(TCP_FLAG_PSH | TCP_FLAG_ACK, 114, 0, b"mimic-second");
         data2[2] = 20;
@@ -1459,7 +1487,10 @@ mod tests {
         let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let raw_addr = raw_client.local_addr().unwrap();
 
-        raw_client.send_to(b"raw-client-hello", server_addr).await.unwrap();
+        raw_client
+            .send_to(b"raw-client-hello", server_addr)
+            .await
+            .unwrap();
         let mut buf = [0u8; 256];
         let (n, src) = carrier.recv_inner(&mut buf).await.unwrap();
         assert_eq!(src, raw_addr);

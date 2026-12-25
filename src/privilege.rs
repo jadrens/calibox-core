@@ -105,7 +105,13 @@ impl PortTracker {
         self.entries.push((ip, proto, first, last));
     }
 
-    fn try_reserve_single(&mut self, ip: IpAddr, uses_tcp: bool, uses_udp: bool, port: u16) -> bool {
+    fn try_reserve_single(
+        &mut self,
+        ip: IpAddr,
+        uses_tcp: bool,
+        uses_udp: bool,
+        port: u16,
+    ) -> bool {
         if uses_tcp && self.conflicts(ip, Proto::Tcp, port, port) {
             return false;
         }
@@ -143,10 +149,7 @@ fn inbound_needs_adtp_degrade(ib: &Inbound, caps: &Capabilities) -> bool {
         .is_some_and(|t| !can_run_adtp_transport(t, caps))
 }
 
-fn remap_privileged_port(
-    orig: u16,
-    policy: &PrivilegedPortPolicy,
-) -> Result<Option<u16>> {
+fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Option<u16>> {
     match policy {
         PrivilegedPortPolicy::Error | PrivilegedPortPolicy::Skip => Ok(None),
         PrivilegedPortPolicy::Remap {
@@ -156,7 +159,10 @@ fn remap_privileged_port(
                 return Ok(Some(mapped));
             }
             if let Some(f) = formula {
-                return f.eval_unprivileged(orig).map(Some).map_err(|e| anyhow::anyhow!("{e}"));
+                return f
+                    .eval_unprivileged(orig)
+                    .map(Some)
+                    .map_err(|e| anyhow::anyhow!("{e}"));
             }
             bail!(
                 "privileged port {orig} has no matching override or formula in config.on-unprivileged.privileged-port"
@@ -522,8 +528,9 @@ pub(crate) fn apply_unprivileged_policy(
                             continue;
                         }
                         PrivilegedPortPolicy::Remap { .. } => {
-                            target_port = remap_privileged_port(target_port, &policy.privileged_port)?
-                                .expect("remap returns Some");
+                            target_port =
+                                remap_privileged_port(target_port, &policy.privileged_port)?
+                                    .expect("remap returns Some");
                         }
                     }
                 }
@@ -597,7 +604,10 @@ pub(crate) fn apply_unprivileged_policy(
                     "disable",
                     Some(format!("{transport} ({})", inbound.listen)),
                     Some("disabled".to_owned()),
-                    format!("inbound '{name}' ({transport}) skipped because {:?} is unavailable", req_caps),
+                    format!(
+                        "inbound '{name}' ({transport}) skipped because {:?} is unavailable",
+                        req_caps
+                    ),
                 ));
             }
         }
@@ -1029,12 +1039,14 @@ pub(crate) fn apply_unprivileged_policy(
     // 6. ICMP forwarding (`forward-icmp`).
     if let Some(tun) = &mut cfg.proxy.tun {
         let missing: Option<(String, Vec<&'static str>)> = match &tun.options.forward_icmp {
-            ForwardIcmp::Direct if !caps.can_icmp_direct() => {
-                Some((tun.options.forward_icmp.as_str().to_owned(), vec!["CAP_NET_RAW"]))
-            }
-            ForwardIcmp::Device(_) if !caps.net_raw => {
-                Some((tun.options.forward_icmp.as_str().to_owned(), vec!["CAP_NET_RAW"]))
-            }
+            ForwardIcmp::Direct if !caps.can_icmp_direct() => Some((
+                tun.options.forward_icmp.as_str().to_owned(),
+                vec!["CAP_NET_RAW"],
+            )),
+            ForwardIcmp::Device(_) if !caps.net_raw => Some((
+                tun.options.forward_icmp.as_str().to_owned(),
+                vec!["CAP_NET_RAW"],
+            )),
             _ => None,
         };
         if let Some((orig_mode, req_caps)) = missing {
@@ -1270,7 +1282,10 @@ route: ['MATCH,node-raw']
         let err = apply_unprivileged_policy(&mut raw("adtp-ftcp-mimic: disable"), &caps)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("adtp-ftcp-raw") && err.contains("CAP_NET_RAW"), "{err}");
+        assert!(
+            err.contains("adtp-ftcp-raw") && err.contains("CAP_NET_RAW"),
+            "{err}"
+        );
 
         let mut cfg_dis = parse_cfg(
             r#"
@@ -1325,7 +1340,8 @@ proxy:
 route: ['MATCH,direct-mark']
 "#,
         );
-        let warns = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false)).unwrap();
+        let warns =
+            apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false)).unwrap();
         assert_eq!(cfg.api.listen.port(), 1080);
         assert_eq!(cfg.dns.listen.port(), 1053);
         assert_eq!(cfg.inbounds.len(), 1);
@@ -1335,10 +1351,26 @@ route: ['MATCH,direct-mark']
         assert!(cfg.proxy.tun.is_none());
         assert!(warns.iter().any(|w| w.code == "priv.tproxy.skip"));
         assert!(warns.iter().any(|w| w.code == "priv.tun.disable"));
-        assert!(warns.iter().any(|w| w.code == "priv.port.remap" && w.target == "api"));
-        assert!(warns.iter().any(|w| w.code == "priv.port.remap" && w.target == "dns"));
-        assert!(warns.iter().any(|w| w.code == "priv.socket_bind.ignore_interface"));
-        assert!(warns.iter().any(|w| w.code == "priv.socket_bind.ignore_mark"));
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.code == "priv.port.remap" && w.target == "api")
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.code == "priv.port.remap" && w.target == "dns")
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.code == "priv.socket_bind.ignore_interface")
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.code == "priv.socket_bind.ignore_mark")
+        );
 
         // Inherited VpnService tun_fd strips host-managed routes and degrades ICMP.
         let mut vpn_cfg = parse_cfg(
@@ -1449,7 +1481,9 @@ route: ['MATCH,ss-adtp']
         assert_eq!(warns_enc[0].action, "fallback-tcp");
         assert_eq!(cfg_enc.outbounds[0].transport_type(), Some("tcp"));
         assert_eq!(
-            cfg_enc.outbounds[0].option("server").and_then(Value::as_str),
+            cfg_enc.outbounds[0]
+                .option("server")
+                .and_then(Value::as_str),
             Some("198.51.100.7")
         );
         assert_eq!(cfg_enc.outbounds[0].server_port(), Some(9443));
@@ -1479,12 +1513,20 @@ inbounds:
 route: ['MATCH,DIRECT']
 "#,
         );
-        let warns = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false)).unwrap();
-        let adtp_in = cfg.inbounds.iter().find(|i| i.node.name == "adtp-in").unwrap();
+        let warns =
+            apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false)).unwrap();
+        let adtp_in = cfg
+            .inbounds
+            .iter()
+            .find(|i| i.node.name == "adtp-in")
+            .unwrap();
         assert_eq!(adtp_in.listen.port(), 1443);
         assert_eq!(adtp_in.node.adtp_transport_type(), Some("adtp-udp"));
         assert_eq!(
-            warns.iter().filter(|w| w.target == "inbound:adtp-in").count(),
+            warns
+                .iter()
+                .filter(|w| w.target == "inbound:adtp-in")
+                .count(),
             1
         );
 
@@ -1516,9 +1558,11 @@ route: ['MATCH,DIRECT']
                 .unwrap();
         assert_eq!(cfg_conflict.inbounds.len(), 1);
         assert_eq!(cfg_conflict.inbounds[0].node.name, "ss-udp");
-        assert!(warns_c
-            .iter()
-            .any(|w| w.code == "priv.port.conflict_skip" && w.target == "inbound:adtp-in"));
+        assert!(
+            warns_c
+                .iter()
+                .any(|w| w.code == "priv.port.conflict_skip" && w.target == "inbound:adtp-in")
+        );
     }
 
     #[test]
@@ -1551,9 +1595,11 @@ route: ['MATCH,vless-out']
         no_ebpf.linux_kernel_ebpf = false;
         // Android: no eBPF, but a kernel algorithm may be loaded at any time.
         let mut cfg_cc_android = parse_cfg(yaml_cc);
-        assert!(apply_unprivileged_policy(&mut cfg_cc_android, &no_ebpf)
-            .unwrap()
-            .is_empty());
+        assert!(
+            apply_unprivileged_policy(&mut cfg_cc_android, &no_ebpf)
+                .unwrap()
+                .is_empty()
+        );
         assert!(cfg_cc_android.outbounds[0].has_tcp_congestion());
 
         no_ebpf.linux_tcp_cc = false;
@@ -1600,13 +1646,18 @@ route: ['MATCH,DIRECT']
             apply_unprivileged_policy(&mut cfg_l4b, &Capabilities::unprivileged(true)).unwrap();
         assert!(cfg_l4b.dns.interface_name.is_none());
         assert!(cfg_l4b.proxy.tun.is_some());
-        assert!(l4b_warns
-            .iter()
-            .any(|w| w.code == "priv.socket_bind.ignore_interface" && w.target == "dns"));
+        assert!(
+            l4b_warns
+                .iter()
+                .any(|w| w.code == "priv.socket_bind.ignore_interface" && w.target == "dns")
+        );
         assert!(l4b_warns.iter().all(|w| w.target != "proxy.tun"));
 
         // Wrong TUN options are reported even if TUN would be left out.
-        for (options, valid) in [("stack: mixed", true), ("stack: mixed, addresses: []", false)] {
+        for (options, valid) in [
+            ("stack: mixed", true),
+            ("stack: mixed, addresses: []", false),
+        ] {
             let mut cfg = parse_cfg(&format!(
                 r#"
 config: {{ on-unprivileged: {{ tun: disable }} }}
@@ -1643,9 +1694,11 @@ route: ['MATCH,DIRECT']
         assert!(cfg_dangling.proxy.tun.is_none());
         assert!(cfg_dangling.proxy.system_proxy.is_none());
         assert!(d_warns.iter().any(|w| w.code == "priv.tun.inbound_removed"));
-        assert!(d_warns
-            .iter()
-            .any(|w| w.code == "priv.system_proxy.inbound_removed"));
+        assert!(
+            d_warns
+                .iter()
+                .any(|w| w.code == "priv.system_proxy.inbound_removed")
+        );
 
         // 4. Protocol/IP-aware port tracker + HY2 hop-ports conflict detection.
         let mut cfg_hy2 = parse_cfg(
@@ -1681,8 +1734,10 @@ route: ['MATCH,DIRECT']
         assert_eq!(cfg_hy2.api.listen.port(), 10055);
         // DNS (TCP+UDP on 127.0.0.1:53 -> 10053) DOES collide with wildcard 0.0.0.0 UDP hop-ports 10050-10060!
         assert!(!cfg_hy2.dns.enable);
-        assert!(h_warns
-            .iter()
-            .any(|w| w.code == "priv.port.conflict_skip" && w.target == "dns"));
+        assert!(
+            h_warns
+                .iter()
+                .any(|w| w.code == "priv.port.conflict_skip" && w.target == "dns")
+        );
     }
 }

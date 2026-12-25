@@ -173,9 +173,7 @@ pub async fn serve_with_interface(
     config.validate_users()?;
     let acceptor = if config.protocol == Protocol::Https {
         Some(tls::acceptor(
-            config
-                .tls
-                .context("HTTPS inbound requires tls.certs")?,
+            config.tls.context("HTTPS inbound requires tls.certs")?,
         )?)
     } else {
         None

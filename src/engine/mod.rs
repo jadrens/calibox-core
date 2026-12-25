@@ -8,7 +8,6 @@ mod relay;
 mod tests;
 
 use crate::accounting::Account;
-pub(crate) use dispatch::{Answer, Detection, remote_detection};
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{Config, FindMode, LogLevel, Mode};
@@ -17,6 +16,7 @@ use calibox_group::Groups;
 use calibox_route::Router;
 use calibox_transport::{Flow, Handler};
 use calibox_webapi::ControlError;
+pub(crate) use dispatch::{Answer, Detection, remote_detection};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -583,7 +583,9 @@ impl Engine {
 
     fn baseline_value_for_key(&self, cfg: &Config, key: &str) -> Option<Value> {
         let has_any_users = !cfg.users.is_empty() || !self.inbound_users.is_empty();
-        let base_stats = cfg.stats.resolve(cfg.api.enable, has_any_users, cfg.perf.route);
+        let base_stats = cfg
+            .stats
+            .resolve(cfg.api.enable, has_any_users, cfg.perf.route);
         let base_tun = cfg
             .proxy
             .tun
@@ -649,7 +651,9 @@ impl Engine {
         let _persist = self.config_persist_lock.lock();
         let has_any_users = !base_cfg.users.is_empty() || !self.inbound_users.is_empty();
         let mut next_stats =
-            base_cfg.stats.resolve(base_cfg.api.enable, has_any_users, base_cfg.perf.route);
+            base_cfg
+                .stats
+                .resolve(base_cfg.api.enable, has_any_users, base_cfg.perf.route);
         if let Some(p) = remaining.stats_persist {
             next_stats.persist = p;
         }
@@ -703,7 +707,9 @@ impl Engine {
         let next_routing = Routing {
             mode: remaining.mode.unwrap_or(base_cfg.config.mode),
             log_level: remaining.log_level.unwrap_or(base_cfg.config.log_level),
-            process: remaining.find_process.unwrap_or(base_cfg.perf.route.find_process),
+            process: remaining
+                .find_process
+                .unwrap_or(base_cfg.perf.route.find_process),
             sniffing: remaining.sniffing.unwrap_or(base_cfg.sniffer.enable),
             unified_delay: remaining
                 .unified_delay
@@ -739,14 +745,14 @@ impl Engine {
             self.route_perf,
             &self.groups,
         )?;
-        let dns_router =
-            dns_route::DnsRoute::compile(
-                &self.dns_route.rules,
-                &self.data_dir,
-                self.route_perf,
-                &self.groups,
-            )?;
-        self.dns.reload_filters(&dns_rules(&self.data_dir, self.route_perf))?;
+        let dns_router = dns_route::DnsRoute::compile(
+            &self.dns_route.rules,
+            &self.data_dir,
+            self.route_perf,
+            &self.groups,
+        )?;
+        self.dns
+            .reload_filters(&dns_rules(&self.data_dir, self.route_perf))?;
         *self.dns_route.own.write() = dns_router;
         if let Some(qos) = &self.qos {
             qos.set_sharing(router.has_qos_weight());

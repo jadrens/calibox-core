@@ -60,7 +60,10 @@ fn scale_to_bytes(num_str: &str, scale: u128, bits_to_bytes: bool) -> Result<u64
         let n: u128 = num_str.parse().context("invalid integer value")?;
         let scaled = n.checked_mul(scale).context("value overflows u64")?;
         let bytes = if bits_to_bytes {
-            ensure!(n == 0 || scaled >= 8, "non-zero rate must be at least 1 B/s");
+            ensure!(
+                n == 0 || scaled >= 8,
+                "non-zero rate must be at least 1 B/s"
+            );
             scaled / 8
         } else {
             scaled

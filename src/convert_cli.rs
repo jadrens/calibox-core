@@ -27,12 +27,19 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut format: Option<Format> = None;
     let mut opts = Options::default();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().with_context(|| format!("missing value for {arg}"));
+        let mut value = || {
+            args.next()
+                .with_context(|| format!("missing value for {arg}"))
+        };
         match arg.as_str() {
             "-o" | "--output" => output = Some(value()?.into()),
             "--from" => {
                 let name = value()?;
-                format = if name == "auto" { None } else { Some(name.parse()?) };
+                format = if name == "auto" {
+                    None
+                } else {
+                    Some(name.parse()?)
+                };
             }
             "--work-dir" => opts.work_dir = Some(value()?.into()),
             "--vpn" => opts.vpn = true,
@@ -54,7 +61,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
             std::io::stdin().read_to_string(&mut text)?;
             text
         }
-        Some(path) => std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?,
+        Some(path) => {
+            std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?
+        }
     };
     let converted = calibox_convert::convert(&text, format, &opts)?;
     for warning in &converted.warnings {

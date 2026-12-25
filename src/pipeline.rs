@@ -118,11 +118,8 @@ impl DatapathPipeline {
     /// Returns static string names for every stage present in this compiled pipeline.
     #[allow(dead_code)]
     pub const fn stage_names(&self) -> PipelineStageNames {
-        let tcp_pre_dispatch: &'static [&'static str] = if self.flags.sniffing {
-            &["sniff"]
-        } else {
-            &[]
-        };
+        let tcp_pre_dispatch: &'static [&'static str] =
+            if self.flags.sniffing { &["sniff"] } else { &[] };
         let tcp_intercept: &'static [&'static str] = if self.flags.mitm_active {
             &["mitm_capture"]
         } else {

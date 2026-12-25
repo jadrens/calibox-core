@@ -67,8 +67,11 @@ fn resolver(client: quinn::ClientConfig, node: Arc<To>) -> Resolver {
         "enable": true, "ns": ["127.0.0.1:1"], "dns-filter": ["DOMAIN,blocked.example.org"],
     }))
     .unwrap();
-    let blocked: crate::CompileRules<'_> =
-        &|_, _| Ok(Arc::new(|name, _| name.starts_with("blocked.").then_some(0)));
+    let blocked: crate::CompileRules<'_> = &|_, _| {
+        Ok(Arc::new(|name, _| {
+            name.starts_with("blocked.").then_some(0)
+        }))
+    };
     let resolver = Resolver::new_with_perf(config, "", None, Default::default(), blocked).unwrap();
     let _ = resolver.quic.client.set(client);
     resolver.set_prefer_quic(Box::new(move |name| {
@@ -103,26 +106,45 @@ async fn sites_with_http3_get_a_record() {
     let first = ask(&resolver, "www.example.org.", RecordType::HTTPS).await;
     assert!(has_h3(&first), "{first:?}");
     assert_eq!(first.answers().len(), 1);
-    assert!(has_h3(&ask(&resolver, "WWW.example.org.", RecordType::HTTPS).await));
+    assert!(has_h3(
+        &ask(&resolver, "WWW.example.org.", RecordType::HTTPS).await
+    ));
     assert_eq!(node.1.load(Relaxed), 1, "the result is remembered");
     assert!(resolver.told_quic("www.example.org"));
 
     // Only this query type and only names of the outbound.
-    assert!(!has_h3(&ask(&resolver, "a.example.org.", RecordType::A).await));
-    assert!(!has_h3(&ask(&resolver, "_8443._https.example.org.", RecordType::HTTPS).await));
-    assert!(!has_h3(&ask(&resolver, "www.example.com.", RecordType::HTTPS).await));
-    assert!(!has_h3(&ask(&resolver, "blocked.example.org.", RecordType::HTTPS).await));
+    assert!(!has_h3(
+        &ask(&resolver, "a.example.org.", RecordType::A).await
+    ));
+    assert!(!has_h3(
+        &ask(&resolver, "_8443._https.example.org.", RecordType::HTTPS).await
+    ));
+    assert!(!has_h3(
+        &ask(&resolver, "www.example.com.", RecordType::HTTPS).await
+    ));
+    assert!(!has_h3(
+        &ask(&resolver, "blocked.example.org.", RecordType::HTTPS).await
+    ));
     assert_eq!(node.1.load(Relaxed), 1);
 
     // On another network it is checked again, and the client does not wait for that.
     endpoint.close(quinn::VarInt::from_u32(0), b"");
     resolver.on_network_changed();
-    assert!(has_h3(&ask(&resolver, "www.example.org.", RecordType::HTTPS).await));
-    let mut accepts = resolver.quic.sites.lock()["www.example.org"].accepts.clone();
-    accepts.wait_for(|accepts| *accepts == Some(false)).await.unwrap();
+    assert!(has_h3(
+        &ask(&resolver, "www.example.org.", RecordType::HTTPS).await
+    ));
+    let mut accepts = resolver.quic.sites.lock()["www.example.org"]
+        .accepts
+        .clone();
+    accepts
+        .wait_for(|accepts| *accepts == Some(false))
+        .await
+        .unwrap();
     assert_eq!(node.1.load(Relaxed), 2);
     assert!(!resolver.told_quic("www.example.org"));
-    assert!(!has_h3(&ask(&resolver, "www.example.org.", RecordType::HTTPS).await));
+    assert!(!has_h3(
+        &ask(&resolver, "www.example.org.", RecordType::HTTPS).await
+    ));
     resolver.flush_dns();
     assert!(resolver.quic.sites.lock().is_empty());
 }
@@ -136,7 +158,10 @@ async fn sites_without_http3_get_no_record() {
     assert!(answer.answers().is_empty());
     assert!(!resolver.told_quic("www.example.org"));
     let until = resolver.quic.sites.lock()["www.example.org"].until;
-    assert!(until <= Instant::now() + RETRY, "a failure is tried again sooner");
+    assert!(
+        until <= Instant::now() + RETRY,
+        "a failure is tried again sooner"
+    );
 
     // Nothing answers: the client does not wait for the handshake to time out.
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -145,7 +170,11 @@ async fn sites_without_http3_get_no_record() {
     let start = Instant::now();
     let answer = ask(&resolver, "www.example.org.", RecordType::HTTPS).await;
     assert!(answer.answers().is_empty());
-    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test]

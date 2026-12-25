@@ -254,7 +254,9 @@ impl LogHub {
             dynamic_filter_fn(move |meta, _| {
                 is_calibox_target(meta.target())
                     && LogLevel::from_tracing(meta.level()).is_some_and(|level| {
-                        readers[..=level as usize].iter().any(|n| n.load(Ordering::Relaxed) > 0)
+                        readers[..=level as usize]
+                            .iter()
+                            .any(|n| n.load(Ordering::Relaxed) > 0)
                     })
             })
             // Tracing caches `never`, so the events of other crates are never created.
@@ -578,15 +580,15 @@ fn match_auth_scheme(lower: &str, idx: usize) -> Option<(usize, usize)> {
     if !is_boundary_before(bytes, idx) {
         return None;
     }
-    match_auth_scheme_at(lower, bytes, idx).map(|(span_start, span_end)| (span_start - idx, span_end))
+    match_auth_scheme_at(lower, bytes, idx)
+        .map(|(span_start, span_end)| (span_start - idx, span_end))
 }
 
 fn match_sensitive_kv(lower: &str, bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
     if !is_boundary_before(bytes, idx) {
         return None;
     }
-    let leading_quote = (idx > 0 && matches!(bytes[idx - 1], b'"' | b'\''))
-        .then(|| bytes[idx - 1]);
+    let leading_quote = (idx > 0 && matches!(bytes[idx - 1], b'"' | b'\'')).then(|| bytes[idx - 1]);
     for key in SENSITIVE_KEYS {
         if !lower[idx..].starts_with(key) {
             continue;
@@ -1034,11 +1036,7 @@ fn parse_proc_cgroup_paths(proc_cgroup: &str) -> (Option<String>, Option<String>
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-fn read_cgroup_hierarchy_limit(
-    base: &std::path::Path,
-    rel: &str,
-    file_name: &str,
-) -> Option<u64> {
+fn read_cgroup_hierarchy_limit(base: &std::path::Path, rel: &str, file_name: &str) -> Option<u64> {
     let mut cur = base.to_path_buf();
     for comp in std::path::Path::new(rel.trim_start_matches('/')).components() {
         if let std::path::Component::Normal(part) = comp {
@@ -1346,7 +1344,9 @@ mod tests {
             tracing::error!(target: "calibox_hy2", "x");
             assert!(!tracing::enabled!(target: "quinn_proto", Level::TRACE));
             assert!(!tracing::enabled!(target: "quinn_proto", Level::ERROR));
-            std::iter::from_fn(|| all.try_recv().ok()).map(|entry| entry.level).collect::<Vec<_>>()
+            std::iter::from_fn(|| all.try_recv().ok())
+                .map(|entry| entry.level)
+                .collect::<Vec<_>>()
         };
         use LogLevel::{Debug, Error, Info};
         tracing::subscriber::with_default(tracing_subscriber::registry().with(hub.layer()), || {
@@ -1573,7 +1573,10 @@ mod tests {
             "Authorization: Bearer secret123 host=example.com",
             MAX_PAYLOAD_BYTES,
         );
-        assert_eq!(trailing, "Authorization: Bearer [REDACTED] host=example.com");
+        assert_eq!(
+            trailing,
+            "Authorization: Bearer [REDACTED] host=example.com"
+        );
 
         let quoted_auth = sanitize_text(r#"Authorization: "Bearer secret123""#, MAX_PAYLOAD_BYTES);
         assert_eq!(quoted_auth, r#"Authorization: "[REDACTED]""#);
@@ -1614,7 +1617,11 @@ mod tests {
                 "Authorization: Bearer secret123 password=\"xxx\"\nnext"
             );
             let redacted = rx.try_recv().expect("redacted event");
-            assert!(redacted.payload.contains("Authorization: Bearer [REDACTED]"));
+            assert!(
+                redacted
+                    .payload
+                    .contains("Authorization: Bearer [REDACTED]")
+            );
             assert!(redacted.payload.contains("password=\"[REDACTED]\""));
             assert!(!redacted.payload.contains("secret123"));
             assert!(!redacted.payload.contains("xxx"));
@@ -1627,7 +1634,10 @@ mod tests {
                 "Authorization: Bearer secret123 password=\"xxx\"\nnext"
             );
             let raw = rx.try_recv().expect("unredacted event");
-            assert_eq!(raw.payload, "Authorization: Bearer secret123 password=\"xxx\" next");
+            assert_eq!(
+                raw.payload,
+                "Authorization: Bearer secret123 password=\"xxx\" next"
+            );
 
             // Re-enabling redaction takes effect immediately.
             hub.set_redact_logs(true);

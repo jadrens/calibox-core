@@ -217,7 +217,11 @@ struct OutboundState {
 }
 
 fn resolve_outbound(ifname: &str, need_v4: bool, need_v6: bool) -> OutboundInterfaces {
-    let lookup = |ipv6| default_route_info(ipv6, ifname).ok().and_then(|d| d.ifindex);
+    let lookup = |ipv6| {
+        default_route_info(ipv6, ifname)
+            .ok()
+            .and_then(|d| d.ifindex)
+    };
     OutboundInterfaces {
         v4: need_v4.then(|| lookup(false)).flatten(),
         v6: need_v6.then(|| lookup(true)).flatten(),

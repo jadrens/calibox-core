@@ -418,7 +418,10 @@ where
             Ok(T::from(v))
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
             let inner = M::deserialize(de::value::MapAccessDeserializer::new(map))?;
             Ok(T::from(inner))
         }
@@ -613,7 +616,12 @@ impl TcpSplitOptions {
     }
 
     pub(crate) fn uses_http_layout(&self) -> bool {
-        self.enable && self.position.as_slice().iter().any(|p| p.uses_http_layout())
+        self.enable
+            && self
+                .position
+                .as_slice()
+                .iter()
+                .any(|p| p.uses_http_layout())
     }
 }
 
@@ -782,10 +790,7 @@ impl HttpHostEvasionOptions {
             );
             ensure!(
                 !self.decoy_host.is_empty()
-                    && !self
-                        .decoy_host
-                        .bytes()
-                        .any(|b| b <= 0x20 || b == 0x7f),
+                    && !self.decoy_host.bytes().any(|b| b <= 0x20 || b == 0x7f),
                 "http-host-evasion.decoy-host must be a non-empty host without whitespace or control characters"
             );
         }
@@ -876,10 +881,7 @@ impl SynBaitPayload {
         if s.eq_ignore_ascii_case("random") {
             return Ok(Self::Random);
         }
-        if let Some(hex_part) = s
-            .strip_prefix("hex:")
-            .or_else(|| s.strip_prefix("HEX:"))
-        {
+        if let Some(hex_part) = s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:")) {
             let hex = hex_part.trim();
             if hex.is_empty() {
                 return Err("syn-bait.payload hex: must not be empty".to_owned());

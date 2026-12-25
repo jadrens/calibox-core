@@ -353,7 +353,12 @@ pub(crate) async fn relay(
 mod tests {
     use super::*;
 
-    fn rule(name: Option<&str>, alpn: Option<&str>, path: Option<&str>, dest: &str) -> FallbackRule {
+    fn rule(
+        name: Option<&str>,
+        alpn: Option<&str>,
+        path: Option<&str>,
+        dest: &str,
+    ) -> FallbackRule {
         FallbackRule {
             name: name.map(str::to_owned),
             alpn: alpn.map(str::to_owned),
@@ -377,8 +382,7 @@ mod tests {
             select_tls_target(&rules, Some("probe.example"), true, &default, 2);
         assert_eq!(unknown, &default);
 
-        let (matched, _, _, _) =
-            select_tls_target(&rules, Some("alt.example"), true, &default, 2);
+        let (matched, _, _, _) = select_tls_target(&rules, Some("alt.example"), true, &default, 2);
         assert_eq!(matched, &TargetAddr::Tcp("127.0.0.1:8443".into()));
 
         let (plaintext, _, _, _) = select_tls_target(&rules, None, false, &default, 2);
@@ -390,7 +394,12 @@ mod tests {
         let rules = vec![
             rule(None, None, None, "127.0.0.1:80"),
             rule(None, Some("h2"), None, "127.0.0.1:8002"),
-            rule(Some("a.example"), Some("http/1.1"), Some("/ws"), "127.0.0.1:8003"),
+            rule(
+                Some("a.example"),
+                Some("http/1.1"),
+                Some("/ws"),
+                "127.0.0.1:8003",
+            ),
         ];
         let matched = select_vless_fallback(
             &rules,
@@ -401,8 +410,13 @@ mod tests {
         .unwrap();
         assert_eq!(matched.dest, TargetAddr::Tcp("127.0.0.1:8003".into()));
 
-        let matched_h2 = select_vless_fallback(&rules, Some("other.example"), &["h2".into()], b"PRI * HTTP/2.0\r\n\r\n")
-            .unwrap();
+        let matched_h2 = select_vless_fallback(
+            &rules,
+            Some("other.example"),
+            &["h2".into()],
+            b"PRI * HTTP/2.0\r\n\r\n",
+        )
+        .unwrap();
         assert_eq!(matched_h2.dest, TargetAddr::Tcp("127.0.0.1:8002".into()));
     }
 }

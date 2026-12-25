@@ -223,7 +223,10 @@ impl Outbound {
             }
         };
 
-        let with_splice = matches!(c.transport.kind, OutboundTransport::DirtlsRealityVision { .. });
+        let with_splice = matches!(
+            c.transport.kind,
+            OutboundTransport::DirtlsRealityVision { .. }
+        );
         let (udp443, mode) = match c.transport.kind {
             OutboundTransport::DirtlsRealityVision { config: sec }
             | OutboundTransport::RealityVision { config: sec } => {
@@ -290,10 +293,7 @@ impl Outbound {
                     public,
                     identity,
                     reality,
-                    seed: sec
-                        .vision_seed
-                        .unwrap_or_else(Seed::standard)
-                        .checked()?,
+                    seed: sec.vision_seed.unwrap_or_else(Seed::standard).checked()?,
                     hybrid: sec.hybrid.unwrap_or(true),
                     fingerprint: match sec.client_fingerprint.as_deref() {
                         Some(name) => Fingerprint::parse(name)?,

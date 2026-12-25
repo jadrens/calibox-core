@@ -41,7 +41,9 @@ pub fn to_clash(doc: &Value, warnings: &Warnings) -> Result<Object> {
             let Some(outbound) = outbound.as_object() else {
                 continue;
             };
-            let protocol = text(outbound, "protocol").unwrap_or_default().to_lowercase();
+            let protocol = text(outbound, "protocol")
+                .unwrap_or_default()
+                .to_lowercase();
             let fallback = format!("{protocol}-{}", position + 1);
             let raw_tag = text(outbound, "tag").unwrap_or(&fallback);
             let tag = scoped(index, raw_tag);
@@ -181,7 +183,8 @@ pub fn to_clash(doc: &Value, warnings: &Warnings) -> Result<Object> {
                 continue;
             }
         };
-        b.rules.extend(expr.rules(&target, strategy == "ipondemand"));
+        b.rules
+            .extend(expr.rules(&target, strategy == "ipondemand"));
         if strategy == "ipifnonmatch" && expr.needs_ip() {
             second_pass.extend(expr.rules(&target, true));
         }
@@ -197,7 +200,11 @@ pub fn to_clash(doc: &Value, warnings: &Warnings) -> Result<Object> {
 
     convert_dns(main, &mut b);
     if let Some(level) = object(main, "log").and_then(|l| text(l, "loglevel")) {
-        let level = if level.eq_ignore_ascii_case("none") { "silent" } else { level };
+        let level = if level.eq_ignore_ascii_case("none") {
+            "silent"
+        } else {
+            level
+        };
         b.clash.insert("log-level".to_owned(), json!(level));
     }
     Ok(b.finish())
@@ -213,7 +220,9 @@ fn balancer_tag(tag: &str) -> String {
 fn endpoint<'a>(settings: &'a Object, key: &str) -> Result<&'a Object, String> {
     match array(settings, key) {
         [] => Ok(settings),
-        [one] => one.as_object().ok_or_else(|| "invalid server entry".to_owned()),
+        [one] => one
+            .as_object()
+            .ok_or_else(|| "invalid server entry".to_owned()),
         _ => Err("several servers in one outbound are not supported".to_owned()),
     }
 }
@@ -348,7 +357,9 @@ fn plain_stream(stream: &Object) -> Result<(), String> {
     let network = network_of(stream);
     let security = text(stream, "security").unwrap_or("none");
     if !matches!(network.as_str(), "raw" | "tcp") || security != "none" {
-        return Err(format!("unsupported transport {network} with security {security}"));
+        return Err(format!(
+            "unsupported transport {network} with security {security}"
+        ));
     }
     Ok(())
 }
@@ -366,7 +377,9 @@ fn tls_settings(stream: &Object, p: &mut Object, display: &str, b: &Builder<'_>)
     }
     if let Some(ech) = text(tls, "echConfigList") {
         if ech.contains("://") {
-            b.warn(format!("proxy {display:?}: ignored ECH, which is looked up over DNS"));
+            b.warn(format!(
+                "proxy {display:?}: ignored ECH, which is looked up over DNS"
+            ));
         } else {
             p.insert("ech-config".to_owned(), json!(ech));
         }
@@ -395,7 +408,8 @@ fn vless_stream(
         "tls" => {
             p.insert("tls".to_owned(), json!(true));
             tls_settings(stream, p, display, b);
-            if object(stream, "tlsSettings").is_some_and(|t| text(t, "pinnedPeerCertSha256").is_some())
+            if object(stream, "tlsSettings")
+                .is_some_and(|t| text(t, "pinnedPeerCertSha256").is_some())
             {
                 b.warn(format!(
                     "proxy {display:?}: ignored the certificate pin; a self-signed certificate will be rejected"
@@ -449,7 +463,8 @@ fn vless_stream(
         }
         p.insert("ws-opts".to_owned(), Value::Object(opts));
     } else if network == "xhttp" {
-        let settings = object(stream, "xhttpSettings").or_else(|| object(stream, "splithttpSettings"));
+        let settings =
+            object(stream, "xhttpSettings").or_else(|| object(stream, "splithttpSettings"));
         let mut opts = Object::new();
         if let Some(settings) = settings {
             xhttp_options(settings, &mut opts);
@@ -496,7 +511,9 @@ fn xhttp_options(src: &Object, dst: &mut Object) {
         let name = match key.as_str() {
             "extra" => continue,
             // Server-side options.
-            "noSSEHeader" | "scMaxBufferedPosts" | "scStreamUpServerSecs"
+            "noSSEHeader"
+            | "scMaxBufferedPosts"
+            | "scStreamUpServerSecs"
             | "serverMaxHeaderBytes" => continue,
             "xmux" => {
                 let xmux: Object = value
@@ -601,8 +618,10 @@ fn convert_inbounds(config: &Object, b: &mut Builder<'_>) {
             continue;
         };
         let protocol = text(inbound, "protocol").unwrap_or_default().to_lowercase();
-        if matches!(protocol.as_str(), "socks" | "http" | "mixed" | "tun" | "dokodemo-door" | "tunnel")
-            && let Some(options) = object(inbound, "sniffing")
+        if matches!(
+            protocol.as_str(),
+            "socks" | "http" | "mixed" | "tun" | "dokodemo-door" | "tunnel"
+        ) && let Some(options) = object(inbound, "sniffing")
             && yaml_bool(options.get("enabled")) == Some(true)
         {
             let route_only = yaml_bool(options.get("routeOnly")).unwrap_or(false);
@@ -618,7 +637,9 @@ fn convert_inbounds(config: &Object, b: &mut Builder<'_>) {
             // The caller decides how traffic is captured.
             "tun" | "dokodemo-door" | "tunnel" => continue,
             other => {
-                b.warn(format!("inbound {tag:?} skipped: unsupported protocol {other}"));
+                b.warn(format!(
+                    "inbound {tag:?} skipped: unsupported protocol {other}"
+                ));
                 continue;
             }
         };
@@ -633,14 +654,18 @@ fn convert_inbounds(config: &Object, b: &mut Builder<'_>) {
             .map(|a| json!({ "username": a.get("user"), "password": a.get("pass") }))
             .collect();
         if !ignored && protocol != "http" && users.is_empty() {
-            b.warn(format!("inbound {tag:?} skipped: it needs a password but has no accounts"));
+            b.warn(format!(
+                "inbound {tag:?} skipped: it needs a password but has no accounts"
+            ));
             continue;
         }
         let secured = object(inbound, "streamSettings")
             .and_then(|s| text(s, "security"))
             .is_some_and(|s| s != "none");
         if secured {
-            b.warn(format!("inbound {tag:?} skipped: TLS inbounds are not converted"));
+            b.warn(format!(
+                "inbound {tag:?} skipped: TLS inbounds are not converted"
+            ));
             continue;
         }
         let mut listener = Object::new();
@@ -741,7 +766,11 @@ fn domain(raw: &str) -> Option<Expr> {
         "full" => Expr::atom("DOMAIN", value),
         "regexp" => Expr::atom("DOMAIN-REGEX", value),
         "geosite" => Expr::atom("GEOSITE", value),
-        "dotless" if value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => {
+        "dotless"
+            if value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
             Expr::atom("DOMAIN-REGEX", format!("^[^.]*{value}[^.]*$"))
         }
         _ => None,
@@ -754,7 +783,10 @@ fn ips(items: &[String], source: bool) -> Result<Expr, String> {
         return Err("negated IPs in a list are not supported".to_owned());
     }
     any_of(items, "ip", |raw| {
-        if let Some(code) = raw.strip_prefix("geoip:").or_else(|| raw.strip_prefix("!geoip:")) {
+        if let Some(code) = raw
+            .strip_prefix("geoip:")
+            .or_else(|| raw.strip_prefix("!geoip:"))
+        {
             let code = rule::geoip(code);
             let code = match (raw.starts_with('!'), code.strip_prefix('!')) {
                 (true, Some(plain)) => plain.to_owned(),
@@ -821,7 +853,9 @@ fn convert_dns(config: &Object, b: &mut Builder<'_>) {
             let host = host.strip_prefix("full:").unwrap_or(host);
             let ips = list(Some(value));
             if host.contains(':') || ips.iter().any(|ip| ip.parse::<std::net::IpAddr>().is_err()) {
-                b.warn(format!("DNS host {host:?} skipped: only names with fixed IPs are supported"));
+                b.warn(format!(
+                    "DNS host {host:?} skipped: only names with fixed IPs are supported"
+                ));
                 continue;
             }
             hosts.insert(host.to_owned(), json!(ips));

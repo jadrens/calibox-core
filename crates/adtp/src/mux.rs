@@ -433,7 +433,12 @@ impl StreamState {
     /// Apply a peer `STREAM_RESET`: the peer's send direction ends at `final_size`.
     /// Returns `(highwater_growth, conn_bytes_to_credit)`; the credit covers every byte the
     /// peer charged to the connection window that will never reach `poll_read`.
-    pub fn on_peer_reset(&mut self, error_code: u64, final_size: u64, conn_budget: u64) -> (u64, u64) {
+    pub fn on_peer_reset(
+        &mut self,
+        error_code: u64,
+        final_size: u64,
+        conn_budget: u64,
+    ) -> (u64, u64) {
         let fin_reached = self
             .recv_fin_offset
             .is_some_and(|fin| self.recv_next_offset >= fin);
@@ -485,7 +490,9 @@ impl StreamState {
 
     /// How many bytes this stream can currently emit under peer's stream-level flow-control window.
     pub fn sendable_bytes(&self) -> usize {
-        let peer_avail = self.send_peer_max_offset.saturating_sub(self.send_next_offset) as usize;
+        let peer_avail = self
+            .send_peer_max_offset
+            .saturating_sub(self.send_next_offset) as usize;
         self.send_buf.len().min(peer_avail)
     }
 
@@ -668,7 +675,10 @@ impl AsyncRead for AdtpStream {
             // a clean EOF so callers do not mistake a cut-off transfer for a complete one.
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                format!("adtp connection closed before stream {} finished", st.stream_id),
+                format!(
+                    "adtp connection closed before stream {} finished",
+                    st.stream_id
+                ),
             )));
         }
         st.read_waker = Some(cx.waker().clone());
@@ -1027,7 +1037,11 @@ impl StreamMuxer {
 
     /// Open a new locally initiated stream pre-populated with 0-RTT initial bytes,
     /// returning `(AdtpStream, Frame::Stream)` to piggyback inside `CLIENT_HELLO`.
-    pub fn open_stream_with_early_data(&mut self, initial_data: Bytes, fin: bool) -> (AdtpStream, Frame) {
+    pub fn open_stream_with_early_data(
+        &mut self,
+        initial_data: Bytes,
+        fin: bool,
+    ) -> (AdtpStream, Frame) {
         let id = self.next_local_stream_id;
         self.next_local_stream_id += 2;
         let mut st = StreamState::new(id, self.local_stream_window, self.peer_stream_window);
@@ -1073,7 +1087,9 @@ impl StreamMuxer {
         };
         // Connection-level receive window: the peer may not push the sum of all stream
         // high-water marks past what `WINDOW_UPDATE(stream 0)` advertised.
-        let conn_budget = self.conn_recv_max_offset.saturating_sub(self.conn_recv_total);
+        let conn_budget = self
+            .conn_recv_max_offset
+            .saturating_sub(self.conn_recv_total);
         let mut st = state.lock().unwrap();
         let (added, discarded, growth) =
             st.on_incoming_data_limited(offset, fin, data, conn_budget);
@@ -1082,7 +1098,9 @@ impl StreamMuxer {
         self.conn_recv_total += growth;
         self.credit_conn_window(discarded);
         let conn_reorder_low = self.max_conn_window >= 16 * 1024 * 1024
-            && self.conn_recv_max_offset.saturating_sub(self.conn_recv_total)
+            && self
+                .conn_recv_max_offset
+                .saturating_sub(self.conn_recv_total)
                 <= self.local_conn_window / 2;
         if has_stream_wu || conn_reorder_low {
             if has_stream_wu {
@@ -1098,7 +1116,9 @@ impl StreamMuxer {
         let Some(state) = self.get_or_create_stream(stream_id) else {
             return;
         };
-        let conn_budget = self.conn_recv_max_offset.saturating_sub(self.conn_recv_total);
+        let conn_budget = self
+            .conn_recv_max_offset
+            .saturating_sub(self.conn_recv_total);
         let mut st = state.lock().unwrap();
         let (growth, credit) = st.on_peer_reset(error_code, final_size, conn_budget);
         drop(st);
@@ -1151,7 +1171,9 @@ impl StreamMuxer {
         let mut updates = Vec::new();
         let consumed = self.conn_recv_consumed.load(Ordering::Relaxed);
         let reorder_conn_low = self.max_conn_window >= 16 * 1024 * 1024
-            && self.conn_recv_max_offset.saturating_sub(self.conn_recv_total)
+            && self
+                .conn_recv_max_offset
+                .saturating_sub(self.conn_recv_total)
                 <= self.local_conn_window / 2
             && self.conn_recv_total.saturating_sub(consumed) < self.max_conn_window;
         if self.conn_recv_max_offset.saturating_sub(consumed) <= (self.local_conn_window * 3) / 4
@@ -1165,8 +1187,7 @@ impl StreamMuxer {
             let new_max = consumed + self.local_conn_window;
             if new_max > self.conn_recv_max_offset {
                 self.conn_recv_max_offset = new_max;
-                let next_threshold =
-                    new_max.saturating_sub((self.local_conn_window * 3) / 4);
+                let next_threshold = new_max.saturating_sub((self.local_conn_window * 3) / 4);
                 self.conn_recv_update_threshold
                     .store(next_threshold, Ordering::Relaxed);
                 updates.push(Frame::WindowUpdate {
@@ -1368,15 +1389,29 @@ mod tests {
         mux.on_stream_frame(2, 12_000, true, Bytes::from(vec![0xDD; 8000]));
         assert_eq!(mux.conn_recv_consumed.load(Ordering::Relaxed), 20_000);
         let updates = mux.take_window_updates();
-        assert!(updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. })));
+        assert!(
+            updates
+                .iter()
+                .any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. }))
+        );
         // Pop automatic FIN emitted by dropped stream, then GC reclaims it completely
         let fin_frame = mux.pop_next_stream_frame(1200);
-        assert!(matches!(fin_frame, Some(Frame::Stream { stream_id: 2, fin: true, .. })));
+        assert!(matches!(
+            fin_frame,
+            Some(Frame::Stream {
+                stream_id: 2,
+                fin: true,
+                ..
+            })
+        ));
         assert_eq!(mux.gc_closed_streams(), 1);
         assert_eq!(mux.active_stream_count(), 0);
     }
 
-    fn test_mux(conn_win: u64, stream_win: u64) -> (StreamMuxer, mpsc::UnboundedReceiver<AdtpStream>) {
+    fn test_mux(
+        conn_win: u64,
+        stream_win: u64,
+    ) -> (StreamMuxer, mpsc::UnboundedReceiver<AdtpStream>) {
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let mux = StreamMuxer::new(
             false,
@@ -1401,14 +1436,21 @@ mod tests {
         let updates = mux.take_window_updates();
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StopSending { stream_id: 2, error_code: STREAM_ERR_CANCELLED }
+            Frame::StopSending {
+                stream_id: 2,
+                error_code: STREAM_ERR_CANCELLED
+            }
         )));
 
         // The automatic FIN goes out; the peer has not finished, so the state must stay:
         // it is the only record of what the peer charged to the connection window.
         assert!(matches!(
             mux.pop_next_stream_frame(1200),
-            Some(Frame::Stream { stream_id: 2, fin: true, .. })
+            Some(Frame::Stream {
+                stream_id: 2,
+                fin: true,
+                ..
+            })
         ));
         assert_eq!(mux.gc_closed_streams(), 0);
 
@@ -1444,10 +1486,22 @@ mod tests {
         a.write_all(b"c").await.unwrap();
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
-        assert!(matches!(mux.pop_next_stream_frame(1),
-            Some(Frame::Stream { offset: 2, fin: true, .. })));
-        assert!(matches!(mux.pop_next_stream_frame(1),
-            Some(Frame::Stream { offset: 1, fin: true, .. })));
+        assert!(matches!(
+            mux.pop_next_stream_frame(1),
+            Some(Frame::Stream {
+                offset: 2,
+                fin: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mux.pop_next_stream_frame(1),
+            Some(Frame::Stream {
+                offset: 1,
+                fin: true,
+                ..
+            })
+        ));
         assert!(mux.drr_queue.is_empty());
         assert!(!mux.has_sendable_data());
     }
@@ -1504,15 +1558,25 @@ mod tests {
         }
         let _s2 = accept_rx.try_recv().unwrap();
         let _s4 = accept_rx.try_recv().unwrap();
-        assert!(accept_rx.try_recv().is_err(), "third stream must not reach the application");
+        assert!(
+            accept_rx.try_recv().is_err(),
+            "third stream must not reach the application"
+        );
         let updates = mux.take_window_updates();
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StopSending { stream_id: 6, error_code: STREAM_ERR_REFUSED }
+            Frame::StopSending {
+                stream_id: 6,
+                error_code: STREAM_ERR_REFUSED
+            }
         )));
         assert!(updates.iter().any(|f| matches!(
             f,
-            Frame::StreamReset { stream_id: 6, error_code: STREAM_ERR_REFUSED, .. }
+            Frame::StreamReset {
+                stream_id: 6,
+                error_code: STREAM_ERR_REFUSED,
+                ..
+            }
         )));
         // The refused stream's bytes are credited, not leaked.
         assert_eq!(mux.conn_recv_consumed.load(Ordering::Relaxed), 100);
@@ -1571,7 +1635,15 @@ mod tests {
         // Small 64 KiB conn window, 64 KiB per-stream window.
         // Reading 10 KiB each from 2 streams = 20 KiB >= 16 KiB (25% conn window)
         // must wake tx_notify even though neither stream hit its own 16 KiB threshold.
-        let mut mux = StreamMuxer::new(false, 64 * 1024, 64 * 1024, 64 * 1024, 64 * 1024, tx_notify.clone(), accept_tx);
+        let mut mux = StreamMuxer::new(
+            false,
+            64 * 1024,
+            64 * 1024,
+            64 * 1024,
+            64 * 1024,
+            tx_notify.clone(),
+            accept_tx,
+        );
         mux.on_stream_frame(2, 0, false, Bytes::from(vec![1u8; 10 * 1024]));
         mux.on_stream_frame(4, 0, false, Bytes::from(vec![2u8; 10 * 1024]));
         let mut s2 = accept_rx.recv().await.unwrap();
@@ -1590,14 +1662,26 @@ mod tests {
             .expect("conn-level WINDOW_UPDATE must wake tx_notify");
 
         let updates = mux.take_window_updates();
-        assert!(updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. })));
+        assert!(
+            updates
+                .iter()
+                .any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. }))
+        );
     }
 
     #[test]
     fn gc_closed_streams_reclaims_memory_and_blocks_recreation() {
         let tx_notify = Arc::new(Notify::new());
         let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
-        let mut mux = StreamMuxer::new(false, 64 * 1024, 64 * 1024, 16 * 1024, 16 * 1024, tx_notify, accept_tx);
+        let mut mux = StreamMuxer::new(
+            false,
+            64 * 1024,
+            64 * 1024,
+            16 * 1024,
+            16 * 1024,
+            tx_notify,
+            accept_tx,
+        );
 
         // Peer opens stream 2 with empty FIN
         mux.on_stream_frame(2, 0, true, Bytes::new());

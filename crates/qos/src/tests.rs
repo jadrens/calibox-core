@@ -20,7 +20,10 @@ fn qos(yaml: serde_json::Value, sharing: bool) -> Qos {
 }
 
 fn fixed(rate: &str) -> Qos {
-    qos(serde_json::json!({"enable": true, "up": rate, "down": rate}), true)
+    qos(
+        serde_json::json!({"enable": true, "up": rate, "down": rate}),
+        true,
+    )
 }
 
 fn tag(name: &str, spec: &str) -> RuleTag {
@@ -115,7 +118,8 @@ async fn weights_split_a_full_link_and_unused_share_spills_over() {
     near(heavy.take(), 37.5 * MB, 0.03);
     let each: Vec<_> = light.iter().map(Load::take).collect();
     near(each.iter().sum(), 12.5 * MB, 0.03);
-    each.iter().for_each(|bytes| near(*bytes, 12.5 / 4.0 * MB, 0.1));
+    each.iter()
+        .for_each(|bytes| near(*bytes, 12.5 / 4.0 * MB, 0.1));
 
     drop(light);
     sleep(Duration::from_secs(1)).await;
@@ -221,7 +225,11 @@ async fn auto_finds_the_link_rate_and_follows_it() {
         (sum(&heavy), sum(&light));
         sleep(Duration::from_secs(60)).await;
         let (a, b) = (sum(&heavy), sum(&light));
-        println!("link {rate} MB/s: {:.2} + {:.2} MB/s", a / 60.0 / MB, b / 60.0 / MB);
+        println!(
+            "link {rate} MB/s: {:.2} + {:.2} MB/s",
+            a / 60.0 / MB,
+            b / 60.0 / MB
+        );
         near(a + b, rate * 60.0 * MB, 0.1);
         assert!(a / b > 2.3, "weights must hold: {a} / {b}");
     }
@@ -252,7 +260,10 @@ async fn shaped_stream_keeps_data_intact() -> Result<()> {
     Ok(())
 }
 
-struct Pipe(mpsc::UnboundedSender<Vec<u8>>, mpsc::UnboundedReceiver<Vec<u8>>);
+struct Pipe(
+    mpsc::UnboundedSender<Vec<u8>>,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+);
 
 #[async_trait::async_trait]
 impl Datagram for Pipe {
@@ -270,7 +281,10 @@ async fn throttled_udp_upload_does_not_block_downloads() -> Result<()> {
     let qos = qos(config, true);
     let (out_tx, mut out) = mpsc::unbounded_channel();
     let (reply, replies) = mpsc::unbounded_channel();
-    let mut session = qos.attach(None).unwrap().datagram(Box::new(Pipe(out_tx, replies)));
+    let mut session = qos
+        .attach(None)
+        .unwrap()
+        .datagram(Box::new(Pipe(out_tx, replies)));
     // The first 32 KiB pass at once, the rest is paced at 10 KB/s.
     for i in 0..60u8 {
         session.send(vec![i; 1000]).await?;
@@ -301,7 +315,11 @@ fn config_block() {
     assert_eq!(config.up, Bandwidth::Fixed(Rate::parse("50Mbps").unwrap()));
     assert_eq!((config.down, config.default_weight), (Bandwidth::Auto, 50));
     assert!(!QosConfig::default().enable);
-    for bad in [r#"{"up":"fast"}"#, r#"{"default-weight":0}"#, r#"{"bandwidth":"1MB"}"#] {
+    for bad in [
+        r#"{"up":"fast"}"#,
+        r#"{"default-weight":0}"#,
+        r#"{"bandwidth":"1MB"}"#,
+    ] {
         assert!(serde_json::from_str::<QosConfig>(bad).is_err(), "{bad}");
     }
 }

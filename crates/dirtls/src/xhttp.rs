@@ -393,10 +393,7 @@ impl<T> XhttpConfig<T> {
                 let d = *d;
                 ensure!(!d.server.is_empty(), "xhttp download-settings needs server");
                 let (s, tls, nested) = d.config.build()?;
-                ensure!(
-                    nested.is_none(),
-                    "xhttp download-settings cannot be nested"
-                );
+                ensure!(nested.is_none(), "xhttp download-settings cannot be nested");
                 Some((d.server, d.port, s, tls))
             }
             None => None,
@@ -513,7 +510,9 @@ impl<T> XhttpConfig<T> {
         )?;
         let seq_key = meta_key(c.seq_key, seq_place, "X-Seq", "x_seq", "seq-key")?;
         let mut session_table = c.session_id_table.into_bytes();
-        if let Some((_, table)) = TABLES.iter().find(|(name, _)| name.as_bytes() == session_table)
+        if let Some((_, table)) = TABLES
+            .iter()
+            .find(|(name, _)| name.as_bytes() == session_table)
         {
             session_table = table.as_bytes().to_vec();
         }
@@ -531,8 +530,9 @@ impl<T> XhttpConfig<T> {
                 "xhttp session-id-table or session-id-length is too small"
             );
             ensure!(
-                session_table.iter().all(|b| b.is_ascii_alphanumeric()
-                    || matches!(b, b'-' | b'_' | b'.' | b'~')),
+                session_table
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')),
                 "xhttp session-id-table must contain only URL-safe ASCII characters"
             );
         }
@@ -562,7 +562,9 @@ impl<T> XhttpConfig<T> {
             xmux.h_max_request_times = Range::new(600, 900);
             xmux.h_max_reusable_secs = Range::new(1800, 3000);
         }
-        let mut max_post = c.sc_max_each_post_bytes.or(Range::new(1_000_000, 1_000_000));
+        let mut max_post = c
+            .sc_max_each_post_bytes
+            .or(Range::new(1_000_000, 1_000_000));
         ensure!(
             max_post.from > 0,
             "xhttp sc-max-each-post-bytes should be bigger than 0"
@@ -932,17 +934,16 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// HPACK static Huffman code lengths in bits (RFC 7541 appendix B).
 const HUFFMAN_BITS: [u8; 256] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30,
-    28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
-    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7,
-    7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22,
-    22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22,
-    23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21,
-    23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26,
-    27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24,
-    20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27,
-    28, 27, 27, 27, 27, 27, 26,
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 ];
 
 fn huffman_len(s: &str) -> i64 {
@@ -1492,7 +1493,12 @@ impl Target {
             }
         };
         let (place, key, name, tokenish) = if s.obfs {
-            (s.pad_place, s.pad_key.as_str(), s.pad_header.clone(), s.tokenish)
+            (
+                s.pad_place,
+                s.pad_key.as_str(),
+                s.pad_header.clone(),
+                s.tokenish,
+            )
         } else {
             (Place::QueryInHeader, "x_padding", header::REFERER, false)
         };
@@ -1680,11 +1686,7 @@ impl HttpClient {
             return Ok(());
         }
         loop {
-            let pooled = self
-                .h1_idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop();
+            let pooled = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let fresh = pooled.is_none();
             let mut sender = match pooled {
                 Some(sender) if sender.is_closed() => continue,
@@ -1693,7 +1695,10 @@ impl HttpClient {
             };
             let sent = async {
                 sender.ready().await?;
-                sender.send_request(built.packet()?).await.map_err(Into::into)
+                sender
+                    .send_request(built.packet()?)
+                    .await
+                    .map_err(Into::into)
             };
             let response: Response<Incoming> = match sent.await {
                 Ok(response) => response,
@@ -1821,7 +1826,9 @@ impl ClientTarget {
         } else {
             self.server.clone()
         };
-        if authority.contains(':') && !authority.starts_with('[') && authority.matches(':').count() > 1
+        if authority.contains(':')
+            && !authority.starts_with('[')
+            && authority.matches(':').count() > 1
         {
             authority = format!("[{authority}]");
         }
@@ -2125,7 +2132,11 @@ impl Server {
 
     fn remove(&self, id: &str, session: &Arc<Session>) {
         let mut sessions = self.sessions();
-        if sessions.live.get(id).is_some_and(|s| Arc::ptr_eq(s, session)) {
+        if sessions
+            .live
+            .get(id)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+        {
             sessions.live.remove(id);
             if !session.connected.load(Ordering::Relaxed) {
                 sessions.waiting -= 1;
@@ -2149,7 +2160,10 @@ impl Server {
     /// already had one or was reaped meanwhile.
     fn connect(&self, id: &str, session: &Arc<Session>) -> bool {
         let mut sessions = self.sessions();
-        if !sessions.live.get(id).is_some_and(|s| Arc::ptr_eq(s, session))
+        if !sessions
+            .live
+            .get(id)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
             || session.connected.swap(true, Ordering::Relaxed)
         {
             return false;
@@ -2291,7 +2305,11 @@ impl Server {
         if [s.session_place, s.seq_place, s.data_place].contains(&Place::Cookie)
             || s.pad_place == Place::Cookie
         {
-            set(&mut headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+            set(
+                &mut headers,
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                "true",
+            );
         }
         let preflight = header_str(rh, "access-control-request-method");
         if method == Method::OPTIONS {
@@ -2577,7 +2595,9 @@ impl Server {
             // The reassembly buffer is bounded; the stream cannot continue
             // past the missing packets, so the reader gets an error.
             order.kill();
-            session.upload.fail("xhttp upload reassembly buffer overflow");
+            session
+                .upload
+                .fail("xhttp upload reassembly buffer overflow");
             return false;
         }
         true
@@ -2755,7 +2775,10 @@ mod tests {
             let mut out = Vec::new();
             tcp.read_to_end(&mut out).await?;
             let line = String::from_utf8_lossy(&out);
-            ensure!(line.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {line}");
+            ensure!(
+                line.starts_with(&format!("HTTP/1.1 {status}")),
+                "{path}: {line}"
+            );
         }
         Ok(())
     }
@@ -2833,7 +2856,9 @@ mod tests {
         let mut out = ReadBuf::new(&mut buf);
         poll_fn(|cx| reader.poll_read(cx, &mut out)).await.unwrap();
         assert_eq!(out.filled(), b"abc");
-        let error = poll_fn(|cx| reader.poll_read(cx, &mut out)).await.unwrap_err();
+        let error = poll_fn(|cx| reader.poll_read(cx, &mut out))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 
         // A clean close is still an end of stream, also after a later failure.
@@ -2851,15 +2876,25 @@ mod tests {
         let server = Server::new(settings(serde_json::json!({}))?);
         let mut held = Vec::new();
         for i in 0..MAX_WAITING_SESSIONS {
-            held.push(server.upsert(&format!("s{i}")).map_err(|s| anyhow!("{s}"))?);
+            held.push(
+                server
+                    .upsert(&format!("s{i}"))
+                    .map_err(|s| anyhow!("{s}"))?,
+            );
         }
-        assert_eq!(server.upsert("extra").err(), Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            server.upsert("extra").err(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
         // A session with a download request no longer counts.
         assert!(server.connect("s0", &held[0]));
         assert!(!server.connect("s0", &held[0]));
         assert!(server.upsert("extra").is_ok());
         // Neither does a reaped one.
-        assert_eq!(server.upsert("more").err(), Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            server.upsert("more").err(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
         server.remove("s1", &held[1]);
         assert!(server.upsert("more").is_ok());
         assert_eq!(server.sessions().waiting, MAX_WAITING_SESSIONS);
@@ -2893,7 +2928,11 @@ mod tests {
         assert!(!server.push(&session, 4, Bytes::from_static(b"x")).await);
         assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(session.upload.take(16).await.as_deref(), Some(&b"ok"[..]));
-        assert!(poll_fn(|cx| session.upload.poll_take(cx, 16)).await.is_err());
+        assert!(
+            poll_fn(|cx| session.upload.poll_take(cx, 16))
+                .await
+                .is_err()
+        );
 
         // The byte budget is shared by all sessions.
         let big = Bytes::from(vec![0u8; MAX_PENDING_BYTES / 2 + 1]);
@@ -2903,7 +2942,10 @@ mod tests {
         );
         assert!(server.push(&b, 1, big.clone()).await);
         assert!(!server.push(&c, 1, big).await);
-        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), MAX_PENDING_BYTES / 2 + 1);
+        assert_eq!(
+            server.pending_bytes.load(Ordering::Relaxed),
+            MAX_PENDING_BYTES / 2 + 1
+        );
         server.remove("b", &b);
         assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 0);
         Ok(())
@@ -2913,7 +2955,10 @@ mod tests {
     /// to the returned channel.
     async fn reading_server(
         config: serde_json::Value,
-    ) -> Result<(u16, tokio::sync::mpsc::UnboundedReceiver<io::Result<Vec<u8>>>)> {
+    ) -> Result<(
+        u16,
+        tokio::sync::mpsc::UnboundedReceiver<io::Result<Vec<u8>>>,
+    )> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -2959,7 +3004,11 @@ mod tests {
         }
 
         // stream-up: the request body is cut in the middle of a chunk.
-        let _down = raw_request(port, format!("GET /xh/up?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let _down = raw_request(
+            port,
+            format!("GET /xh/up?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
         let mut up = raw_request(
             port,
             format!(
@@ -2975,7 +3024,11 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
 
         // stream-up that ends properly is still a clean end of stream.
-        let _down = raw_request(port, format!("GET /xh/ok?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let _down = raw_request(
+            port,
+            format!("GET /xh/ok?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
         let _up = raw_request(
             port,
             format!(
@@ -2987,7 +3040,11 @@ mod tests {
         assert_eq!(next(&mut streams).await??, b"hello");
 
         // packet-up: an oversized packet leaves a hole in the stream.
-        let _down = raw_request(port, format!("GET /xh/big?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let _down = raw_request(
+            port,
+            format!("GET /xh/big?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
         let mut post = raw_request(
             port,
             format!(
@@ -2999,7 +3056,11 @@ mod tests {
         .await?;
         let mut reply = Vec::new();
         post.read_to_end(&mut reply).await?;
-        ensure!(reply.starts_with(b"HTTP/1.1 413"), "{}", String::from_utf8_lossy(&reply));
+        ensure!(
+            reply.starts_with(b"HTTP/1.1 413"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
         assert!(next(&mut streams).await?.is_err());
 
         // A late packet for the ended session must not bring it back.
@@ -3014,7 +3075,11 @@ mod tests {
         .await?;
         let mut reply = Vec::new();
         post.read_to_end(&mut reply).await?;
-        ensure!(reply.starts_with(b"HTTP/1.1 410"), "{}", String::from_utf8_lossy(&reply));
+        ensure!(
+            reply.starts_with(b"HTTP/1.1 410"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
         Ok(())
     }
 

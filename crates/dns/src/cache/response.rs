@@ -128,7 +128,12 @@ impl AnswerCache {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
         let state = self.lock_state();
-        (state.entries.len(), state.current_cap, state.hits, state.misses)
+        (
+            state.entries.len(),
+            state.current_cap,
+            state.hits,
+            state.misses,
+        )
     }
 
     #[cfg(test)]
@@ -487,11 +492,7 @@ impl MessageCache {
         Self::with_perf(max_entries, max_entries, false)
     }
 
-    pub(crate) fn with_perf(
-        min_entries: usize,
-        max_entries: usize,
-        dynamic_scaling: bool,
-    ) -> Self {
+    pub(crate) fn with_perf(min_entries: usize, max_entries: usize, dynamic_scaling: bool) -> Self {
         let min_entries = min_entries.min(max_entries);
         let current_cap = initial_cache_cap(min_entries, max_entries, dynamic_scaling);
         Self {
@@ -505,7 +506,12 @@ impl MessageCache {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
         let state = self.lock_state();
-        (state.entries.len(), state.current_cap, state.hits, state.misses)
+        (
+            state.entries.len(),
+            state.current_cap,
+            state.hits,
+            state.misses,
+        )
     }
 
     pub(crate) fn flush(&self) {
@@ -593,8 +599,12 @@ impl MessageCache {
                             *tick = tick.saturating_add(1);
                             entry.last_hit = *tick;
                             entry.last_hit_at = now;
-                            let resp =
-                                prepare_cached_response(&entry.message, entry.inserted_at, request, now);
+                            let resp = prepare_cached_response(
+                                &entry.message,
+                                entry.inserted_at,
+                                request,
+                                now,
+                            );
                             *hits = hits.saturating_add(1);
                             return Ok(resp);
                         }

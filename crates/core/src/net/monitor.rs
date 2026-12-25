@@ -73,7 +73,11 @@ mod monitor {
             }
             let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             self.tx.send_replace(next);
-            tracing::info!(generation = next, reason, "physical network change detected");
+            tracing::info!(
+                generation = next,
+                reason,
+                "physical network change detected"
+            );
             next
         }
     }
@@ -227,7 +231,15 @@ mod monitor {
         pub(super) struct PhysicalFingerprint {
             links: BTreeMap<u32, u32>,
             addrs: BTreeSet<(u32, IpAddr, u8)>,
-            routes: BTreeSet<(u8, u32, u8, Option<IpAddr>, Option<u32>, Option<IpAddr>, u32)>,
+            routes: BTreeSet<(
+                u8,
+                u32,
+                u8,
+                Option<IpAddr>,
+                Option<u32>,
+                Option<IpAddr>,
+                u32,
+            )>,
         }
 
         static SEQ: AtomicU32 = AtomicU32::new(1);
@@ -343,8 +355,7 @@ mod monitor {
             let mut rx = vec![0u8; 32768];
             loop {
                 // SAFETY: fd is live and rx is valid writable memory.
-                let n =
-                    unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
+                let n = unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() == io::ErrorKind::Interrupted {
@@ -419,7 +430,9 @@ mod monitor {
                     continue;
                 }
                 let mut ifname = None;
-                for (attr, val) in (AttrIter { rem: &payload[16..] }) {
+                for (attr, val) in (AttrIter {
+                    rem: &payload[16..],
+                }) {
                     if attr == IFLA_IFNAME {
                         let nul = val.iter().position(|&b| b == 0).unwrap_or(val.len());
                         ifname = std::str::from_utf8(&val[..nul]).ok();
@@ -431,8 +444,7 @@ mod monitor {
                 }
                 let carrier_mask =
                     (libc::IFF_UP as u32) | (libc::IFF_RUNNING as u32) | IFF_LOWER_UP;
-                fp.links
-                    .insert(ifi_index as u32, ifi_flags & carrier_mask);
+                fp.links.insert(ifi_index as u32, ifi_flags & carrier_mask);
             }
 
             // 2. Interface addresses: populate ALL local IPs + physical non-tentative addresses.
@@ -455,8 +467,7 @@ mod monitor {
                                 ifa_addr = Some(IpAddr::V4(Ipv4Addr::from(octets)));
                             } else if family == libc::AF_INET6 && val.len() == 16 {
                                 let octets: [u8; 16] = val.try_into().unwrap();
-                                ifa_addr =
-                                    Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical());
+                                ifa_addr = Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical());
                             }
                         }
                         IFA_LOCAL => {
@@ -465,8 +476,7 @@ mod monitor {
                                 ifa_local = Some(IpAddr::V4(Ipv4Addr::from(octets)));
                             } else if family == libc::AF_INET6 && val.len() == 16 {
                                 let octets: [u8; 16] = val.try_into().unwrap();
-                                ifa_local =
-                                    Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical());
+                                ifa_local = Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical());
                             }
                         }
                         IFA_FLAGS if val.len() == 4 => {
@@ -505,7 +515,9 @@ mod monitor {
                     let mut gw_ip: Option<IpAddr> = None;
                     let mut oif: Option<u32> = None;
                     let mut prio: u32 = 0;
-                    for (attr, val) in (AttrIter { rem: &payload[12..] }) {
+                    for (attr, val) in (AttrIter {
+                        rem: &payload[12..],
+                    }) {
                         match attr {
                             RTA_TABLE if val.len() == 4 => {
                                 eff_table = u32::from_ne_bytes(val.try_into().unwrap());
@@ -633,7 +645,9 @@ mod monitor {
                 return true;
             }
             let mut eff_table = payload[4] as u32;
-            for (attr, val) in (AttrIter { rem: &payload[12..] }) {
+            for (attr, val) in (AttrIter {
+                rem: &payload[12..],
+            }) {
                 if attr == RTA_TABLE && val.len() == 4 {
                     eff_table = u32::from_ne_bytes(val.try_into().unwrap());
                     break;

@@ -348,7 +348,16 @@ mod tests {
             ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
         };
         let ps: [f64; 7] = [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.30];
-        let srs = [(2u8, 1u8), (4, 1), (8, 1), (8, 2), (16, 2), (16, 4), (32, 4), (16, 6)];
+        let srs = [
+            (2u8, 1u8),
+            (4, 1),
+            (8, 1),
+            (8, 2),
+            (16, 2),
+            (16, 4),
+            (32, 4),
+            (16, 6),
+        ];
         let mut checked = 0usize;
         for &p in &ps {
             let l_iid = 1.0 / (1.0 - p);
@@ -419,7 +428,11 @@ mod tests {
             let pl = plan(&i);
             if pl.y > 0.0 {
                 let direct = block_fail_prob(p, l, pl.block, pl.repairs);
-                assert!((pl.p_fail - direct).abs() < 1e-12, "p={p} l={l}: plan={} direct={direct}", pl.p_fail);
+                assert!(
+                    (pl.p_fail - direct).abs() < 1e-12,
+                    "p={p} l={l}: plan={} direct={direct}",
+                    pl.p_fail
+                );
             }
         }
     }

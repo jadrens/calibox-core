@@ -51,8 +51,7 @@ fn is_yaml_config_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    name.ends_with(".new")
-        && (name.contains(".yaml.") || name.contains(".yml."))
+    name.ends_with(".new") && (name.contains(".yaml.") || name.contains(".yml."))
 }
 
 fn resolve_sip003_plugin_opts_paths(base: &Path, raw: &str) -> Result<String> {
@@ -197,10 +196,7 @@ impl Config {
                 node.bind_address.is_none(),
                 "bind-address is outbound-only; set the inbound bind IP in listen"
             );
-            ensure!(
-                node.routing_mark.is_none(),
-                "routing-mark is outbound-only"
-            );
+            ensure!(node.routing_mark.is_none(), "routing-mark is outbound-only");
             if let Some(iface) = &node.interface_name {
                 validate_interface_name(iface)?;
             }
@@ -324,11 +320,9 @@ impl Config {
                 }
             }
             if node.kind == "hy2" {
-                if let Some(security) =
-                    options.get_mut("security").and_then(Value::as_object_mut)
+                if let Some(security) = options.get_mut("security").and_then(Value::as_object_mut)
                     && security.get("type").and_then(Value::as_str) == Some("masque")
-                    && let Some(masque) =
-                        security.get_mut("config").and_then(Value::as_object_mut)
+                    && let Some(masque) = security.get_mut("config").and_then(Value::as_object_mut)
                 {
                     relative_paths(base, masque, &["dir"])?;
                 }

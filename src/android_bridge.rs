@@ -62,10 +62,8 @@ fn checkpoint_sqlite_if_needed(path: &Path) -> Result<()> {
     if !is_sqlite_file(path) {
         return Ok(());
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let (busy, log, checkpointed): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -213,10 +211,8 @@ fn read_selection_rows(db: &Path) -> Result<SelectionRows> {
             db.display()
         )
     })?;
-    let conn = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let mut groups = Vec::new();
     let has_groups: i64 = conn.query_row(
@@ -415,10 +411,8 @@ fn read_raw_stat_db(db: &Path) -> Result<RawStatDb> {
             db.display()
         )
     })?;
-    let conn = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let mut out = RawStatDb {
         present: true,
@@ -537,7 +531,11 @@ fn merge_triple_with_baseline(
     let active_base = base.filter(|b| b.reset_at >= effective_reset);
     let (prev_merged, last_r, last_v) = match active_base {
         Some(b) => (b.merged, b.root, b.vpn),
-        None => (StatTriple::default(), StatTriple::default(), StatTriple::default()),
+        None => (
+            StatTriple::default(),
+            StatTriple::default(),
+            StatTriple::default(),
+        ),
     };
     let d_r = StatTriple {
         up: root_val.up.saturating_sub(last_r.up),
@@ -624,7 +622,10 @@ fn sync_stat_db(root_stat: &Path, vpn_stat: &Path, to_vpn: bool) -> Result<()> {
     let effective_reset = root_raw.reset_at.max(vpn_raw.reset_at);
     let root_valid = root_raw.present && root_raw.reset_at >= effective_reset;
     let vpn_valid = vpn_raw.present && vpn_raw.reset_at >= effective_reset;
-    let next_seq = root_raw.max_sync_seq.max(vpn_raw.max_sync_seq).saturating_add(1);
+    let next_seq = root_raw
+        .max_sync_seq
+        .max(vpn_raw.max_sync_seq)
+        .saturating_add(1);
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -659,14 +660,18 @@ fn sync_stat_db(root_stat: &Path, vpn_stat: &Path, to_vpn: bool) -> Result<()> {
             merge_triple_with_baseline(r_t, v_t, base, effective_reset, to_vpn, next_seq);
         let (uid, process) = if to_vpn {
             (
-                r_entry.and_then(|e| e.uid).or_else(|| v_entry.and_then(|e| e.uid)),
+                r_entry
+                    .and_then(|e| e.uid)
+                    .or_else(|| v_entry.and_then(|e| e.uid)),
                 r_entry
                     .and_then(|e| e.process.clone())
                     .or_else(|| v_entry.and_then(|e| e.process.clone())),
             )
         } else {
             (
-                v_entry.and_then(|e| e.uid).or_else(|| r_entry.and_then(|e| e.uid)),
+                v_entry
+                    .and_then(|e| e.uid)
+                    .or_else(|| r_entry.and_then(|e| e.uid)),
                 v_entry
                     .and_then(|e| e.process.clone())
                     .or_else(|| r_entry.and_then(|e| e.process.clone())),
@@ -1042,10 +1047,8 @@ mod unix_abstract {
             if err.raw_os_error() == Some(libc::EINTR) && Instant::now() < deadline {
                 continue;
             }
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EAGAIN | libc::ECONNREFUSED)
-            ) && Instant::now() + delay <= deadline
+            if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::ECONNREFUSED))
+                && Instant::now() + delay <= deadline
             {
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(MAX_DELAY);
@@ -1321,7 +1324,9 @@ mod owner {
                 uid,
                 path: None,
                 name,
-                gid: None,                mark: None,            })
+                gid: None,
+                mark: None,
+            })
         }
 
         pub(super) fn resolve_package(&self, uid: u32) -> Option<String> {
@@ -1451,7 +1456,8 @@ mod owner {
     fn send_all(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
         while !buf.is_empty() {
             // SAFETY: buf points to live bytes and MSG_NOSIGNAL prevents SIGPIPE.
-            let sent = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), libc::MSG_NOSIGNAL) };
+            let sent =
+                unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), libc::MSG_NOSIGNAL) };
             if sent < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -1460,7 +1466,10 @@ mod owner {
                 return Err(err);
             }
             if sent == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "short owner write"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short owner write",
+                ));
             }
             buf = &buf[sent as usize..];
         }
@@ -1786,7 +1795,8 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     }
 
     let rendered = to_yaml_string(&Value::Object(out));
-    let mut cfg = Config::parse(validation_path, &rendered).context("adapted profile failed validation")?;
+    let mut cfg =
+        Config::parse(validation_path, &rendered).context("adapted profile failed validation")?;
     let data_dir = opts
         .work_dir
         .clone()
@@ -1913,15 +1923,11 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
         if is_empty_array(dns.get("ns")) {
             dns.insert(
                 "ns".to_owned(),
-                json!([
-                    "https://1.1.1.1/dns-query",
-                    "https://dns.google/dns-query"
-                ]),
+                json!(["https://1.1.1.1/dns-query", "https://dns.google/dns-query"]),
             );
         }
         // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
-        if is_empty_array(dns.get("base-ns"))
-            && convert_nameservers(dns.get("ns"), true).is_empty()
+        if is_empty_array(dns.get("base-ns")) && convert_nameservers(dns.get("ns"), true).is_empty()
         {
             dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
         }
@@ -2411,12 +2417,23 @@ route:
         // GEOX URLs populate config.updates.{geoip,geosite,asn}.url.
         let hours = |cfg: &Config| -> Vec<_> {
             let schedules = cfg.config.updates.schedules();
-            schedules.map(|(kind, interval)| (kind, interval.as_secs() / 3600)).collect()
+            schedules
+                .map(|(kind, interval)| (kind, interval.as_secs() / 3600))
+                .collect()
         };
         let geox = BTreeMap::from([
-            ("geoip".to_owned(), "https://example.com/GeoIP.dat".to_owned()),
-            ("geosite".to_owned(), "https://example.com/GeoSite.dat".to_owned()),
-            ("mmdb".to_owned(), "https://example.com/Country.mmdb".to_owned()),
+            (
+                "geoip".to_owned(),
+                "https://example.com/GeoIP.dat".to_owned(),
+            ),
+            (
+                "geosite".to_owned(),
+                "https://example.com/GeoSite.dat".to_owned(),
+            ),
+            (
+                "mmdb".to_owned(),
+                "https://example.com/Country.mmdb".to_owned(),
+            ),
         ]);
         let geox_yaml = prepare_profile(
             native,
@@ -2431,11 +2448,21 @@ route:
         .unwrap();
         let geox_cfg = Config::parse(Path::new("cfg.yaml"), &geox_yaml).unwrap();
         assert_eq!(
-            geox_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
+            geox_cfg
+                .config
+                .updates
+                .geoip
+                .as_ref()
+                .map(|a| a.url.as_str()),
             Some("https://example.com/GeoIP.dat")
         );
         assert_eq!(
-            geox_cfg.config.updates.geosite.as_ref().map(|a| a.url.as_str()),
+            geox_cfg
+                .config
+                .updates
+                .geosite
+                .as_ref()
+                .map(|a| a.url.as_str()),
             Some("https://example.com/GeoSite.dat")
         );
 
@@ -2461,8 +2488,14 @@ route:
                 vpn: false,
                 defaults: true,
                 geox: BTreeMap::from([
-                    ("geoip".to_owned(), "https://mirror.example/GeoIP.dat".to_owned()),
-                    ("geosite".to_owned(), "https://mirror.example/GeoSite.dat".to_owned()),
+                    (
+                        "geoip".to_owned(),
+                        "https://mirror.example/GeoIP.dat".to_owned(),
+                    ),
+                    (
+                        "geosite".to_owned(),
+                        "https://mirror.example/GeoSite.dat".to_owned(),
+                    ),
                 ]),
                 ..Default::default()
             },
@@ -2470,12 +2503,14 @@ route:
         .unwrap();
         let preserved_cfg = Config::parse(Path::new("cfg.yaml"), &preserved_yaml).unwrap();
         assert!(preserved_cfg.config.updates.enable_auto);
+        assert_eq!(hours(&preserved_cfg), [("geoip", 6), ("geosite", 12)]);
         assert_eq!(
-            hours(&preserved_cfg),
-            [("geoip", 6), ("geosite", 12)]
-        );
-        assert_eq!(
-            preserved_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
+            preserved_cfg
+                .config
+                .updates
+                .geoip
+                .as_ref()
+                .map(|a| a.url.as_str()),
             Some("https://mirror.example/GeoIP.dat")
         );
 
@@ -2507,7 +2542,12 @@ rules:
             [("geoip", 48), ("geosite", 48), ("asn", 48)]
         );
         assert_eq!(
-            clash_geo_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
+            clash_geo_cfg
+                .config
+                .updates
+                .geoip
+                .as_ref()
+                .map(|a| a.url.as_str()),
             Some("https://clash.example/geoip.dat")
         );
 
@@ -2525,7 +2565,10 @@ rules:
             },
         )
         .unwrap();
-        let updates = Config::parse(Path::new("cfg.yaml"), &only_asn).unwrap().config.updates;
+        let updates = Config::parse(Path::new("cfg.yaml"), &only_asn)
+            .unwrap()
+            .config
+            .updates;
         assert!(updates.asn.is_some() && updates.geoip.is_none());
 
         // Native profile with existing TUN & DNS hijack: opts.dns_hijack overrides existing value,
@@ -2580,7 +2623,10 @@ route:
             let vpn_tun = vpn_full_cfg.proxy.tun.as_ref().unwrap();
             assert_eq!(vpn_tun.inbound, "mixed-in");
             assert!(vpn_tun.options.endpoint_independent_nat);
-            assert_eq!(vpn_tun.options.forward_icmp, calibox_tun::ForwardIcmp::Direct);
+            assert_eq!(
+                vpn_tun.options.forward_icmp,
+                calibox_tun::ForwardIcmp::Direct
+            );
             assert_eq!(vpn_tun.options.max_tcp_sessions, 4096);
             assert_eq!(vpn_tun.options.max_udp_sessions, 1024);
         }
@@ -2658,7 +2704,11 @@ route:
         drop(store);
         let vpn_store = crate::state::SelectStore::open(&vpn_dir).unwrap();
         assert_eq!(
-            vpn_store.load_group_selections().unwrap().get("proxy").map(String::as_str),
+            vpn_store
+                .load_group_selections()
+                .unwrap()
+                .get("proxy")
+                .map(String::as_str),
             Some("hk-node")
         );
 
@@ -2688,9 +2738,13 @@ route:
 
         // 1. User selects nodes in non-Root VPN mode before `/data/adb/calibox` exists at all.
         let vpn_store = crate::state::SelectStore::open(&vpn_dir).unwrap();
-        vpn_store.set_group_selection("Proxy", "JP-Tokyo-01").unwrap();
+        vpn_store
+            .set_group_selection("Proxy", "JP-Tokyo-01")
+            .unwrap();
         vpn_store.set_group_selection("Streaming", "SG-02").unwrap();
-        vpn_store.set_dialer_override("JP-Tokyo-01", Some("Relay-A")).unwrap();
+        vpn_store
+            .set_dialer_override("JP-Tokyo-01", Some("Relay-A"))
+            .unwrap();
         drop(vpn_store);
 
         let (orig_cache, orig_dir) = (
@@ -2709,7 +2763,11 @@ route:
         assert!(!root_dir.join("select.db").exists());
         let root_store = crate::state::SelectStore::open(&root_work_dir).unwrap();
         assert_eq!(
-            root_store.load_group_selections().unwrap().get("Proxy").map(String::as_str),
+            root_store
+                .load_group_selections()
+                .unwrap()
+                .get("Proxy")
+                .map(String::as_str),
             Some("JP-Tokyo-01")
         );
         drop(root_store);
@@ -2732,7 +2790,11 @@ route:
         assert_eq!(groups.get("Proxy").map(String::as_str), Some("JP-Tokyo-01"));
         assert_eq!(groups.get("Streaming").map(String::as_str), Some("SG-02"));
         assert_eq!(
-            survived_vpn.load_dialer_overrides().unwrap().get("JP-Tokyo-01").map(String::as_str),
+            survived_vpn
+                .load_dialer_overrides()
+                .unwrap()
+                .get("JP-Tokyo-01")
+                .map(String::as_str),
             Some("Relay-A")
         );
         drop(survived_vpn);
@@ -2752,8 +2814,14 @@ route:
         sync_selections_from_env(&root_cfg).unwrap();
         let merged_vpn = crate::state::SelectStore::open(&vpn_dir).unwrap();
         let merged_groups = merged_vpn.load_group_selections().unwrap();
-        assert_eq!(merged_groups.get("Proxy").map(String::as_str), Some("HK-03"));
-        assert_eq!(merged_groups.get("Streaming").map(String::as_str), Some("SG-02"));
+        assert_eq!(
+            merged_groups.get("Proxy").map(String::as_str),
+            Some("HK-03")
+        );
+        assert_eq!(
+            merged_groups.get("Streaming").map(String::as_str),
+            Some("SG-02")
+        );
         drop(merged_vpn);
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2942,7 +3010,11 @@ append-rules:
                 "http-tls"
             ]
         );
-        let vl_reality = cfg.outbounds.iter().find(|n| n.name == "vl-reality").unwrap();
+        let vl_reality = cfg
+            .outbounds
+            .iter()
+            .find(|n| n.name == "vl-reality")
+            .unwrap();
         let vl_tr = vl_reality.option("transport").unwrap();
         assert_eq!(
             vl_tr["config"]["public-key"],
@@ -2960,7 +3032,10 @@ append-rules:
         assert_eq!(hy2_sec["config"]["type"], json!("salamander"));
         assert_eq!(hy2_sec["config"]["password"], json!("test-obfs-password"));
         assert!(hy2_node.option("obfs").is_none());
-        assert_eq!(hy2_node.option("tls").unwrap()["server-name"], json!("hy.example.com"));
+        assert_eq!(
+            hy2_node.option("tls").unwrap()["server-name"],
+            json!("hy.example.com")
+        );
         assert_eq!(
             cfg.outbounds
                 .iter()
@@ -2989,16 +3064,26 @@ append-rules:
         assert_eq!(cfg.dns.mode, "fake-ip");
         assert_eq!(cfg.dns.listen.port(), 1053);
         assert_eq!(cfg.dns.base_ns, vec!["1.1.1.1"]);
-        assert_eq!(
-            cfg.dns.ns,
-            vec!["https://1.1.1.1/dns-query", "system"]
-        );
+        assert_eq!(cfg.dns.ns, vec!["https://1.1.1.1/dns-query", "system"]);
 
         // Pruned rules & unsupported rule types dropped; override prepend/append applied.
-        assert_eq!(cfg.route.first().map(String::as_str), Some("DOMAIN,override.example,DIRECT"));
-        assert!(cfg.route.contains(&"DST-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()));
-        assert!(!cfg.route.iter().any(|r| r.contains("DeadGroup") || r.contains("IP-ASN")));
-        assert_eq!(cfg.route.last().map(String::as_str), Some("DOMAIN,after.example,REJECT"));
+        assert_eq!(
+            cfg.route.first().map(String::as_str),
+            Some("DOMAIN,override.example,DIRECT")
+        );
+        assert!(
+            cfg.route
+                .contains(&"DST-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned())
+        );
+        assert!(
+            !cfg.route
+                .iter()
+                .any(|r| r.contains("DeadGroup") || r.contains("IP-ASN"))
+        );
+        assert_eq!(
+            cfg.route.last().map(String::as_str),
+            Some("DOMAIN,after.example,REJECT")
+        );
     }
 
     #[test]
@@ -3062,7 +3147,10 @@ rules:
         let cfg = Config::parse(Path::new("cfg.yaml"), &prepared).unwrap();
         let hk = cfg.outbounds.iter().find(|n| n.name == "🇭🇰 HK:").unwrap();
         let hk_quic = hk.option("quic").unwrap().as_object().unwrap();
-        assert_eq!(hk_quic.get("congestion").and_then(Value::as_str), Some("brutal"));
+        assert_eq!(
+            hk_quic.get("congestion").and_then(Value::as_str),
+            Some("brutal")
+        );
         let hk_brutal = hk_quic.get("brutal").and_then(Value::as_object).unwrap();
         assert!(hk_brutal.get("up").and_then(Value::as_str).is_some());
         assert!(hk_brutal.get("down").and_then(Value::as_str).is_some());
@@ -3072,9 +3160,20 @@ rules:
             cfg.dns.fake_ip_filter,
             vec!["+.lan", "time.*.com", "+.local"]
         );
-        assert!(cfg.route.contains(&"DOMAIN-SUFFIX,localhost,DIRECT".to_owned()));
-        assert!(!cfg.route.iter().any(|r| r.contains("PASS") || r.contains("RULE-SET")));
-        let tls_p = cfg.outbounds.iter().find(|n| n.name == "tls-plain").unwrap();
+        assert!(
+            cfg.route
+                .contains(&"DOMAIN-SUFFIX,localhost,DIRECT".to_owned())
+        );
+        assert!(
+            !cfg.route
+                .iter()
+                .any(|r| r.contains("PASS") || r.contains("RULE-SET"))
+        );
+        let tls_p = cfg
+            .outbounds
+            .iter()
+            .find(|n| n.name == "tls-plain")
+            .unwrap();
         assert!(tls_p.option("flow").is_none());
         assert!(!cfg.outbounds.iter().any(|n| n.name == "tls-vision"));
     }
@@ -3132,10 +3231,7 @@ rules:
         assert_eq!(parsed_doc["config"]["log-level"], json!("warning"));
 
         let cfg = Config::parse(Path::new("cfg.yaml"), &prepared).unwrap();
-        assert_eq!(
-            cfg.perf.route.find_process,
-            calibox_config::FindMode::Off
-        );
+        assert_eq!(cfg.perf.route.find_process, calibox_config::FindMode::Off);
         assert_eq!(cfg.dns.ns, vec!["https://223.5.5.5/dns-query"]);
         assert!(cfg.dns.proxy_ns.is_empty());
         assert!(
@@ -3214,7 +3310,8 @@ rules:
                 );
             }
             let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + bytes.len();
-            let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let raw =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             assert!(raw >= 0);
             let listener = unsafe { OwnedFd::from_raw_fd(raw) };
             let rc = unsafe {
@@ -3273,14 +3370,8 @@ rules:
             assert!(unsafe { libc::fcntl(received_fd, libc::F_GETFD) } >= 0);
             let _ = unsafe { OwnedFd::from_raw_fd(received_fd) };
 
-            let sent = unsafe {
-                libc::send(
-                    client.as_raw_fd(),
-                    (&raw const reply_byte).cast(),
-                    1,
-                    0,
-                )
-            };
+            let sent =
+                unsafe { libc::send(client.as_raw_fd(), (&raw const reply_byte).cast(), 1, 0) };
             assert_eq!(sent, 1);
             (buf[0], received_fd)
         }
@@ -3316,9 +3407,8 @@ rules:
             let mut op = [0u8; 1];
             let n = unsafe { libc::recv(client.as_raw_fd(), op.as_mut_ptr().cast(), 1, 0) };
             assert_eq!(n, 1);
-            let sent = unsafe {
-                libc::send(client.as_raw_fd(), (&raw const reply_byte).cast(), 1, 0)
-            };
+            let sent =
+                unsafe { libc::send(client.as_raw_fd(), (&raw const reply_byte).cast(), 1, 0) };
             assert_eq!(sent, 1);
             op[0]
         }
@@ -3381,6 +3471,7 @@ rules:
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn owner_socket_resolves_ipv4_ipv6_reuses_connection_and_recovers_on_eof() {
+        use crate::platform::{Inspect, Platform};
         use std::{
             io::{Read, Write},
             net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
@@ -3391,13 +3482,11 @@ rules:
                 atomic::{AtomicUsize, Ordering},
             },
         };
-        use crate::platform::{Inspect, Platform};
 
         fn bind_abstract(name: &str) -> OwnedFd {
             let (addr, len) = unix_abstract::sockaddr(name).unwrap();
-            let raw = unsafe {
-                libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-            };
+            let raw =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             assert!(raw >= 0);
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let rc = unsafe {
@@ -3413,9 +3502,8 @@ rules:
         }
 
         fn accept_stream(listener_fd: i32) -> UnixStream {
-            let client = unsafe {
-                libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut())
-            };
+            let client =
+                unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
             assert!(client >= 0);
             unsafe { UnixStream::from_raw_fd(client) }
         }
@@ -3468,7 +3556,8 @@ rules:
 
         // Real local TCP socket to verify fallback to calibox_linux::socket_owner when op=1 misses.
         let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let local_conn = std::net::TcpStream::connect(local_listener.local_addr().unwrap()).unwrap();
+        let local_conn =
+            std::net::TcpStream::connect(local_listener.local_addr().unwrap()).unwrap();
         let fallback_src = local_conn.local_addr().unwrap();
         let fallback_dst = local_listener.local_addr().unwrap();
 
@@ -3513,7 +3602,8 @@ rules:
         });
 
         let client = owner::OwnerClient::new(sock_name.clone());
-        let mapped_v4 = SocketAddr::new(Ipv4Addr::new(172, 19, 0, 1).to_ipv6_mapped().into(), 51234);
+        let mapped_v4 =
+            SocketAddr::new(Ipv4Addr::new(172, 19, 0, 1).to_ipv6_mapped().into(), 51234);
         let dst_v4 = SocketAddr::from((Ipv4Addr::new(91, 108, 56, 106), 443));
         let owner1 = client
             .resolve_connection("tcp", mapped_v4, Some(dst_v4), true)
@@ -3681,7 +3771,9 @@ rules:
             );
             let prepared =
                 prepare_profile(&clash, Path::new("cfg.yaml"), &PrepareOptions::default()).unwrap();
-            Config::parse(Path::new("cfg.yaml"), &prepared).unwrap().route
+            Config::parse(Path::new("cfg.yaml"), &prepared)
+                .unwrap()
+                .route
         };
         // MATCH pointing at a group pruned during conversion: fall back to the first group.
         assert_eq!(
@@ -3735,7 +3827,10 @@ rules:
         let started = std::time::Instant::now();
         let parsed = parse_yaml_document(&json_doc).unwrap();
         assert_eq!(parsed["proxies"].as_array().unwrap().len(), count);
-        assert_eq!(parsed["proxies"][count - 1]["name"], json!(format!("n{}", count - 1)));
+        assert_eq!(
+            parsed["proxies"][count - 1]["name"],
+            json!(format!("n{}", count - 1))
+        );
         // Quadratic re-parsing needs minutes here; linear parsing is far below a second.
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
@@ -3751,7 +3846,9 @@ rules:
             for vpn in [true, false] {
                 let opts = PrepareOptions {
                     vpn,
-                    override_yaml: Some("prepend-rules: ['DOMAIN,first.example,DIRECT']".to_owned()),
+                    override_yaml: Some(
+                        "prepend-rules: ['DOMAIN,first.example,DIRECT']".to_owned(),
+                    ),
                     ..PrepareOptions::default()
                 };
                 let prepared = prepare_profile(raw, &path, &opts).unwrap();

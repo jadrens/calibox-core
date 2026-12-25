@@ -75,7 +75,12 @@ impl Mapping {
         };
         let name = query.name().to_ascii().to_ascii_lowercase();
         let domain: Arc<str> = name.trim_end_matches('.').into();
-        for ip in answer.answers().iter().filter_map(|r| r.data()).flat_map(addresses) {
+        for ip in answer
+            .answers()
+            .iter()
+            .filter_map(|r| r.data())
+            .flat_map(addresses)
+        {
             if is_real(ip) {
                 self.insert(ip, domain.clone(), Instant::now());
             }
@@ -140,8 +145,15 @@ mod tests {
         assert_eq!(domain(1).as_deref(), Some("c.example"));
         assert_eq!(domain(2), None);
         assert_eq!(domain(3).as_deref(), Some("d.example"));
-        assert!(mapping.domain("::ffff:192.0.2.3".parse().unwrap()).is_some());
-        assert_eq!(mapping.domain_at(ip(3), now + Duration::from_secs(100)), None);
+        assert!(
+            mapping
+                .domain("::ffff:192.0.2.3".parse().unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            mapping.domain_at(ip(3), now + Duration::from_secs(100)),
+            None
+        );
         assert_eq!(mapping.state.lock().order.len(), 2);
     }
 
@@ -165,6 +177,9 @@ mod tests {
         answer.add_answer(Record::from_rdata(name, 60, RData::HTTPS(HTTPS(service))));
         let mapping = Mapping::new(&crate::Cache::default());
         mapping.record(&answer, |_| true);
-        assert_eq!(mapping.domain([192, 0, 2, 1].into()).as_deref(), Some("www.example"));
+        assert_eq!(
+            mapping.domain([192, 0, 2, 1].into()).as_deref(),
+            Some("www.example")
+        );
     }
 }

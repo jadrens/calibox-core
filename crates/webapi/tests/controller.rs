@@ -605,10 +605,7 @@ async fn config_overrides_endpoints_sanitize_nameservers_and_map_errors() {
         items[1]["value"],
         json!(["https://dns.example.test", "1.1.1.1"])
     );
-    assert_eq!(
-        items[1]["base_value"],
-        json!(["https://base.example.test"])
-    );
+    assert_eq!(items[1]["base_value"], json!(["https://base.example.test"]));
 
     let bad = s
         .request(Method::DELETE, "/configs/overrides/unknown")
@@ -663,7 +660,8 @@ async fn capture_websocket_reports_skipped_messages_when_it_lags() {
 
     // Overflow the 4-slot channel before the publisher gets to run.
     for id in 0..20 {
-        tx.send(json!({ "type": "exchange", "id": id }).to_string()).unwrap();
+        tx.send(json!({ "type": "exchange", "id": id }).to_string())
+            .unwrap();
     }
     let mut seen = Vec::new();
     for _ in 0..5 {
@@ -671,6 +669,9 @@ async fn capture_websocket_reports_skipped_messages_when_it_lags() {
         seen.push(serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap());
     }
     assert_eq!(seen[0], json!({ "type": "lagged", "skipped": 16 }));
-    let ids: Vec<_> = seen[1..].iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    let ids: Vec<_> = seen[1..]
+        .iter()
+        .map(|v| v["id"].as_u64().unwrap())
+        .collect();
     assert_eq!(ids, [16, 17, 18, 19]);
 }

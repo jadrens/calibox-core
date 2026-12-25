@@ -603,11 +603,16 @@ fn retx_weak_token_downgrades_cached_peak_after_lease_release() {
     // Driver 1 borrows lease, takes Weak identity token, then releases Arc lease once Resume finishes.
     let lease1 = cache.borrow_retx(ip, 1).unwrap();
     let weak1 = Arc::downgrade(&lease1);
-    assert!(cache.borrow_retx(ip, 1).is_none(), "active lease blocks concurrent borrow");
+    assert!(
+        cache.borrow_retx(ip, 1).is_none(),
+        "active lease blocks concurrent borrow"
+    );
     drop(lease1);
 
     // Concurrent driver 2 can now borrow immediately after lease release!
-    let lease2 = cache.borrow_retx(ip, 1).expect("concurrent borrow succeeds after release");
+    let lease2 = cache
+        .borrow_retx(ip, 1)
+        .expect("concurrent borrow succeeds after release");
     drop(lease2);
 
     // 2+ RTTs later, Driver 1's PeakProbe confirms decline and saves using `weak1`.
@@ -667,9 +672,18 @@ fn fec_entries_do_not_starve_put_retx_and_store_evicts_global_lru() {
     cache2.put_at(ip2, mk_fec(20_000_000.0), base);
     cache2.put_retx_at(ip3, 1, mk_retx(8_000_000, base), None, base);
     assert_eq!(cache2.len(), 2);
-    assert!(cache2.get_at(ip1, base).is_none(), "oldest FEC ip1 should be evicted");
-    assert!(cache2.get_at(ip2, base).is_some(), "newer FEC ip2 should remain");
-    assert!(cache2.borrow_retx(ip3, 1).is_some(), "newly inserted retx ip3 must exist");
+    assert!(
+        cache2.get_at(ip1, base).is_none(),
+        "oldest FEC ip1 should be evicted"
+    );
+    assert!(
+        cache2.get_at(ip2, base).is_some(),
+        "newer FEC ip2 should remain"
+    );
+    assert!(
+        cache2.borrow_retx(ip3, 1).is_some(),
+        "newly inserted retx ip3 must exist"
+    );
 
     // 3) store() evicts globally older FEC entry instead of newer retx entry.
     // Right now ip2 was accessed (older than ip3 which was just borrowed above).
@@ -677,8 +691,14 @@ fn fec_entries_do_not_starve_put_retx_and_store_evicts_global_lru() {
     let _ = cache2.borrow_retx(ip3, 1).unwrap();
     cache2.put_at(ip4, mk_fec(30_000_000.0), base + Duration::from_secs(1));
     assert_eq!(cache2.len(), 2);
-    assert!(cache2.get_at(ip2, base + Duration::from_secs(1)).is_none(), "globally older ip2 must be evicted");
-    assert!(cache2.borrow_retx(ip3, 1).is_some(), "more recently accessed retx ip3 must survive");
+    assert!(
+        cache2.get_at(ip2, base + Duration::from_secs(1)).is_none(),
+        "globally older ip2 must be evicted"
+    );
+    assert!(
+        cache2.borrow_retx(ip3, 1).is_some(),
+        "more recently accessed retx ip3 must survive"
+    );
     assert!(cache2.get_at(ip4, base + Duration::from_secs(1)).is_some());
 }
 
@@ -1033,12 +1053,7 @@ fn resume_rejects_compressed_sparse_lossy_and_queued_trains() {
             40_000,
             start + Duration::from_micros(micros / 2),
         );
-        opt.on_startup_ack(
-            20 * 1024,
-            loss,
-            rtt,
-            start + Duration::from_micros(micros),
-        );
+        opt.on_startup_ack(20 * 1024, loss, rtt, start + Duration::from_micros(micros));
         assert!(opt.is_resuming_from_cache());
     }
 }
@@ -1243,12 +1258,7 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     assert!(reopen.seed_from_profile(&warm_profile(2_500_000.0)));
     reopen.on_resume_sent(RESUME_TRAIN_BYTES);
     for n in 0..=10 {
-        reopen.on_startup_ack(
-            4096,
-            false,
-            40_000,
-            start + Duration::from_micros(1250 * n),
-        );
+        reopen.on_startup_ack(4096, false, 40_000, start + Duration::from_micros(1250 * n));
     }
     assert!(reopen.is_resuming_from_cache());
 
@@ -1299,10 +1309,18 @@ fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
         }
         assert_eq!(opt.y(), 0.0, "dial={dial}: no redundancy on a clean link");
         let onset = opt.on_loss_onset(0.08, 3.0, 0);
-        assert!(onset.y >= 0.10, "dial={dial}: sub-RTT onset must protect, y={}", onset.y);
+        assert!(
+            onset.y >= 0.10,
+            "dial={dial}: sub-RTT onset must protect, y={}",
+            onset.y
+        );
         opt.set_interval_app_limited(true);
         let closed = opt.on_observation(window(40.0, 2_500_000.0, 20, 90));
-        assert!(closed.y >= 0.10, "dial={dial}: RTT close must keep protection, y={}", closed.y);
+        assert!(
+            closed.y >= 0.10,
+            "dial={dial}: RTT close must keep protection, y={}",
+            closed.y
+        );
         assert_eq!(opt.policer_cooldown, 0, "dial={dial}");
         assert!(opt.w_max_ratio.is_none(), "dial={dial}");
     }
@@ -1444,7 +1462,13 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
 }
 
 /// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.
-fn run_lagged_link(opt: &mut UtilityOptimizer, capacity: f64, rtt_us: f64, lag: usize, windows: usize) -> Vec<f64> {
+fn run_lagged_link(
+    opt: &mut UtilityOptimizer,
+    capacity: f64,
+    rtt_us: f64,
+    lag: usize,
+    windows: usize,
+) -> Vec<f64> {
     let mut sent = VecDeque::from(vec![opt.decision().pacing_rate_bps / 1.035; lag]);
     let mut delivered = Vec::new();
     for _ in 0..windows {
@@ -1518,7 +1542,12 @@ fn startup_opens_up_under_random_loss_but_not_under_overload() {
         assert!(opt.startup_loss_random);
     }
     assert!(growth(&mut opt) > 1.5);
-    assert!(opt.x() * (1.0 + opt.y()) > 2.3, "x={} y={}", opt.x(), opt.y());
+    assert!(
+        opt.x() * (1.0 + opt.y()) > 2.3,
+        "x={} y={}",
+        opt.x(),
+        opt.y()
+    );
     window(&mut opt, 4e6);
     assert!(!opt.startup_loss_random);
     assert!(growth(&mut opt) <= 1.0);
@@ -1579,7 +1608,11 @@ fn shallow_fifo_15ms_tail_drop_exits_startup_and_suppresses_fec() {
     }
     // Hit 15 ms shallow FIFO tail-drop: rtt jumps to 135 ms and drops 28%.
     opt.on_observation(window(135.0, 12_500_000.0, 56, 144));
-    assert_eq!(opt.phase, OptPhase::Steady, "15ms queue + tail-drop must exit ColdStart");
+    assert_eq!(
+        opt.phase,
+        OptPhase::Steady,
+        "15ms queue + tail-drop must exit ColdStart"
+    );
     assert!(
         opt.bw_est_bps <= 13_500_000.0,
         "shallow FIFO tail-drop must not inflate bw_est_bps, got {}",
@@ -1619,7 +1652,11 @@ fn probe_rtt_prevents_standing_queue_from_poisoning_d0_and_adopts_real_shift() {
     assert_eq!(opt.probe_rtt_rtts, 1);
     opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
     assert_eq!(opt.probe_rtt_rtts, 0);
-    assert!(opt.d0_us() >= 158_000.0, "expected real route shift adoption, got {}", opt.d0_us());
+    assert!(
+        opt.d0_us() >= 158_000.0,
+        "expected real route shift adoption, got {}",
+        opt.d0_us()
+    );
 }
 
 #[test]

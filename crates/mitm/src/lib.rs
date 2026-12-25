@@ -8,8 +8,8 @@ pub mod store;
 
 pub use ca::{CaInfo, CaSource, CertificateAuthority};
 pub use capture::{
-    CaptureFramesPage, CapturePersistStats, CaptureQuery, CaptureStore, CaptureSummary, CapturedExchange, CapturedFrame,
-    RewriteDiff,
+    CaptureFramesPage, CapturePersistStats, CaptureQuery, CaptureStore, CaptureSummary,
+    CapturedExchange, CapturedFrame, RewriteDiff,
 };
 pub use config::{CaptureConfig, MitmConfig, RewriteKindConfig, RewriteRuleConfig};
 pub use matcher::HostMatcher;

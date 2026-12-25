@@ -557,9 +557,8 @@ impl<'de> Deserialize<'de> for AdtpFtcpPolicy {
         let value = serde_json::Value::deserialize(deserializer)?;
         match value {
             serde_json::Value::String(s) => {
-                let action: AdtpFtcpAction =
-                    serde_json::from_value(serde_json::Value::String(s))
-                        .map_err(D::Error::custom)?;
+                let action: AdtpFtcpAction = serde_json::from_value(serde_json::Value::String(s))
+                    .map_err(D::Error::custom)?;
                 Ok(Self { action, port: None })
             }
             serde_json::Value::Object(_) => {
@@ -857,7 +856,12 @@ mod tests {
         assert_eq!(rc.adtp_ftcp_mimic.action, AdtpFtcpAction::FallbackTcp);
         assert_eq!(rc.adtp_ftcp_raw.action, AdtpFtcpAction::Disable);
         assert_eq!(
-            rc.adtp_ftcp_mimic.port.as_ref().unwrap().eval_port(443).unwrap(),
+            rc.adtp_ftcp_mimic
+                .port
+                .as_ref()
+                .unwrap()
+                .eval_port(443)
+                .unwrap(),
             1443
         );
         assert_eq!(rc.tun, TunPrivilegePolicy::StripRoute);

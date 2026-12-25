@@ -90,7 +90,9 @@ impl PrecomputedCipher {
                 aead: Box::new(
                     Aes128Gcm::new_from_slice(&key[..16]).expect("16-byte AES-128-GCM key"),
                 ),
-                hp: Box::new(Aes128::new_from_slice(&hp_key[..16]).expect("16-byte AES-128 HP key")),
+                hp: Box::new(
+                    Aes128::new_from_slice(&hp_key[..16]).expect("16-byte AES-128 HP key"),
+                ),
             },
             CipherSuite::ChaCha8Poly1305 => Self::ChaCha8Poly1305,
             CipherSuite::ChaCha12Poly1305 => Self::ChaCha12Poly1305,
@@ -202,11 +204,7 @@ impl DirectionKeys {
             PrecomputedCipher::ChaCha20Poly1305(cipher) => {
                 let nonce_bytes = self.make_nonce(pn);
                 let tag = cipher
-                    .encrypt_in_place_detached(
-                        ChaChaNonce::from_slice(&nonce_bytes),
-                        aad,
-                        payload,
-                    )
+                    .encrypt_in_place_detached(ChaChaNonce::from_slice(&nonce_bytes), aad, payload)
                     .map_err(|_| AdtpError::Crypto("ChaCha20-Poly1305 encrypt failed".into()))?;
                 let mut tag_arr = [0u8; AEAD_TAG_LEN];
                 tag_arr.copy_from_slice(&tag);
@@ -249,7 +247,12 @@ impl DirectionKeys {
     }
 
     /// Encrypt `payload` in place and append the 16-byte AEAD tag (no-op for `CipherSuite::None`).
-    pub fn seal_in_place(&self, pn: u64, aad: &[u8], buf: &mut Vec<u8>) -> Result<[u8; AEAD_TAG_LEN]> {
+    pub fn seal_in_place(
+        &self,
+        pn: u64,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<[u8; AEAD_TAG_LEN]> {
         if matches!(self.cipher, PrecomputedCipher::None) {
             return Ok([0u8; AEAD_TAG_LEN]);
         }
@@ -319,7 +322,9 @@ impl DirectionKeys {
             PrecomputedCipher::ChaCha8Lite { sip_k0, sip_k1, .. } => {
                 let expected = siphash13_128_packet(*sip_k0, *sip_k1, pn, aad, ciphertext);
                 if expected.ct_eq(tag).unwrap_u8() != 1 {
-                    return Err(AdtpError::Crypto("ChaCha8-Lite SipHash-1-3 auth failed".into()));
+                    return Err(AdtpError::Crypto(
+                        "ChaCha8-Lite SipHash-1-3 auth failed".into(),
+                    ));
                 }
                 let nonce_bytes = self.make_nonce(pn);
                 let mut cipher = ChaCha8::new((&self.key).into(), (&nonce_bytes).into());
@@ -481,10 +486,16 @@ impl EarlyKeys {
     pub fn derive(psk: &[u8; 32], client_nonce: &[u8; 16], version: u16) -> Self {
         let early_secret = derive_early_secret(psk, client_nonce, version);
         // 0-RTT handshake packets always use ChaCha20-Poly1305 until SERVER_HELLO confirms the suite.
-        let c2s_early =
-            DirectionKeys::from_secret(CipherSuite::ChaCha20Poly1305, &early_secret, "adtp-v1 c2s early");
-        let s2c_hs =
-            DirectionKeys::from_secret(CipherSuite::ChaCha20Poly1305, &early_secret, "adtp-v1 s2c hs");
+        let c2s_early = DirectionKeys::from_secret(
+            CipherSuite::ChaCha20Poly1305,
+            &early_secret,
+            "adtp-v1 c2s early",
+        );
+        let s2c_hs = DirectionKeys::from_secret(
+            CipherSuite::ChaCha20Poly1305,
+            &early_secret,
+            "adtp-v1 s2c hs",
+        );
         Self { c2s_early, s2c_hs }
     }
 }
@@ -607,7 +618,12 @@ impl EarlyReplayGuard {
     }
 
     /// Check timestamp & nonce uniqueness. Returns `Ok(())` if fresh, `Err(AdtpError::Replay)` otherwise.
-    pub fn check_and_record(&mut self, client_ts_ms: u64, nonce: [u8; 16], server_now_ms: u64) -> Result<()> {
+    pub fn check_and_record(
+        &mut self,
+        client_ts_ms: u64,
+        nonce: [u8; 16],
+        server_now_ms: u64,
+    ) -> Result<()> {
         let diff = server_now_ms.abs_diff(client_ts_ms);
         if diff > self.window_ms {
             return Err(AdtpError::Replay(format!(
@@ -635,8 +651,9 @@ impl EarlyReplayGuard {
                 std::mem::swap(&mut self.prev2, &mut self.prev1);
                 std::mem::swap(&mut self.prev1, &mut self.current);
             }
-            self.current_bucket_start_ms =
-                self.current_bucket_start_ms.saturating_add(steps.saturating_mul(self.window_ms));
+            self.current_bucket_start_ms = self
+                .current_bucket_start_ms
+                .saturating_add(steps.saturating_mul(self.window_ms));
         }
 
         if self.current.contains(&nonce)
@@ -1086,17 +1103,30 @@ mod tests {
             let plain_hdr = hdr;
 
             let mut payload = b"hello adtp fast cipher suite".to_vec();
-            let tag = c_keys.c2s_app.seal_in_place(42, &plain_hdr, &mut payload).unwrap();
+            let tag = c_keys
+                .c2s_app
+                .seal_in_place(42, &plain_hdr, &mut payload)
+                .unwrap();
 
             // Tamper checks must fail closed
             let mut bad_payload = payload.clone();
             bad_payload[0] ^= 0x01;
-            assert!(s_keys.c2s_app.open_in_place(42, &plain_hdr, &mut bad_payload).is_err());
+            assert!(
+                s_keys
+                    .c2s_app
+                    .open_in_place(42, &plain_hdr, &mut bad_payload)
+                    .is_err()
+            );
 
             let mut bad_aad_payload = payload.clone();
             let mut wrong_hdr = plain_hdr;
             wrong_hdr[1] ^= 0x04;
-            assert!(s_keys.c2s_app.open_in_place(42, &wrong_hdr, &mut bad_aad_payload).is_err());
+            assert!(
+                s_keys
+                    .c2s_app
+                    .open_in_place(42, &wrong_hdr, &mut bad_aad_payload)
+                    .is_err()
+            );
 
             // Apply HP
             c_keys.c2s_app.apply_header_hp(&mut hdr, &tag);
@@ -1107,7 +1137,10 @@ mod tests {
             s_keys.c2s_app.apply_header_hp(&mut hdr, &tag);
             assert_eq!(hdr, plain_hdr);
 
-            s_keys.c2s_app.open_in_place(42, &hdr, &mut payload).unwrap();
+            s_keys
+                .c2s_app
+                .open_in_place(42, &hdr, &mut payload)
+                .unwrap();
             assert_eq!(payload, b"hello adtp fast cipher suite");
         }
     }
@@ -1121,7 +1154,9 @@ mod tests {
         for seed in 0..32u8 {
             let mut otk = [0u8; 32];
             for (i, b) in otk.iter_mut().enumerate() {
-                *b = seed.wrapping_mul(37).wrapping_add((i as u8).wrapping_mul(13));
+                *b = seed
+                    .wrapping_mul(37)
+                    .wrapping_add((i as u8).wrapping_mul(13));
             }
             for aad_len in [0usize, 1, 10, 15, 16, 17, 31, 32, 45] {
                 let aad: Vec<u8> = (0..aad_len).map(|i| (i as u8) ^ seed).collect();
@@ -1161,8 +1196,16 @@ mod tests {
         // Immediate replay rejected
         assert!(guard.check_and_record(1_000_000, n1, 1_000_005).is_err());
         // Skew > 30s rejected
-        assert!(guard.check_and_record(1_040_000, [2u8; 16], 1_000_000).is_err());
-        assert!(guard.check_and_record(960_000, [3u8; 16], 1_000_000).is_err());
+        assert!(
+            guard
+                .check_and_record(1_040_000, [2u8; 16], 1_000_000)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_and_record(960_000, [3u8; 16], 1_000_000)
+                .is_err()
+        );
         // After 1 window rotation, n1 is still in `previous` bucket -> rejected
         assert!(guard.check_and_record(1_030_000, n1, 1_030_000).is_err());
         // After 2 window rotations, old bucket cleared -> accepted again if ts fresh
@@ -1186,12 +1229,24 @@ mod tests {
         // Capacity saturation must fail closed rather than evicting unexpired entries
         let mut cap_guard = EarlyReplayGuard::new_at(30_000, 16, 2_000_000);
         for i in 0..16u8 {
-            assert!(cap_guard.check_and_record(2_000_000, [i; 16], 2_000_000).is_ok());
+            assert!(
+                cap_guard
+                    .check_and_record(2_000_000, [i; 16], 2_000_000)
+                    .is_ok()
+            );
         }
         // 17th distinct nonce in same window rejected (capacity full)
-        assert!(cap_guard.check_and_record(2_000_000, [0xFFu8; 16], 2_000_000).is_err());
+        assert!(
+            cap_guard
+                .check_and_record(2_000_000, [0xFFu8; 16], 2_000_000)
+                .is_err()
+        );
         // Earlier nonces remain protected against replay
-        assert!(cap_guard.check_and_record(2_000_000, [0u8; 16], 2_000_001).is_err());
+        assert!(
+            cap_guard
+                .check_and_record(2_000_000, [0u8; 16], 2_000_001)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1224,11 +1279,18 @@ mod tests {
         let mut payload = b"plaintext-ss2022-frame".to_vec();
         let orig_len = payload.len();
         let tag = keys.seal_in_place(7, &plain_hdr, &mut payload).unwrap();
-        assert_eq!(payload.len(), orig_len, "CipherSuite::None must not append 16B tag");
+        assert_eq!(
+            payload.len(),
+            orig_len,
+            "CipherSuite::None must not append 16B tag"
+        );
         assert_eq!(payload, b"plaintext-ss2022-frame");
 
         keys.apply_header_hp(&mut hdr, &tag);
-        assert_eq!(hdr, plain_hdr, "CipherSuite::None must leave header unmasked");
+        assert_eq!(
+            hdr, plain_hdr,
+            "CipherSuite::None must leave header unmasked"
+        );
 
         keys.open_in_place(7, &hdr, &mut payload).unwrap();
         assert_eq!(payload, b"plaintext-ss2022-frame");

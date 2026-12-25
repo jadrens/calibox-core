@@ -46,8 +46,12 @@ impl From<AdtpError> for std::io::Error {
     fn from(err: AdtpError) -> Self {
         match err {
             AdtpError::Io(io) => io,
-            AdtpError::Closed { .. } => std::io::Error::new(std::io::ErrorKind::ConnectionReset, err),
-            AdtpError::StreamReset { .. } => std::io::Error::new(std::io::ErrorKind::BrokenPipe, err),
+            AdtpError::Closed { .. } => {
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, err)
+            }
+            AdtpError::StreamReset { .. } => {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)
+            }
             AdtpError::HandshakeTimeout => std::io::Error::new(std::io::ErrorKind::TimedOut, err),
             AdtpError::Unsupported(_) => std::io::Error::new(std::io::ErrorKind::Unsupported, err),
             other => std::io::Error::other(other),

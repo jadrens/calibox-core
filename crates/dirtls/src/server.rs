@@ -330,7 +330,10 @@ impl Server {
     }
 
     #[cfg(test)]
-    pub(crate) fn validate_reality(&self, bytes: &[u8]) -> Result<(RealityServerConnection, String)> {
+    pub(crate) fn validate_reality(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(RealityServerConnection, String)> {
         match &self.mode {
             ServerMode::Reality(r) => Self::validate_reality_with(r, bytes),
             ServerMode::Standard(_) => anyhow::bail!("expected dirtls-reality-vision server"),
@@ -370,7 +373,9 @@ impl Server {
                     cfg, carrier,
                 )?));
             }
-            return Ok(BoundListener::Adtp(calibox_adtp::Listener::bind(cfg).await?));
+            return Ok(BoundListener::Adtp(
+                calibox_adtp::Listener::bind(cfg).await?,
+            ));
         }
         Ok(BoundListener::Tcp(
             calibox_transport::net::listen_tcp_with_interface(address, self.tfo, interface)?,
@@ -920,13 +925,7 @@ impl Server {
                                 anyhow::bail!("no matching VLESS fallback");
                             };
                             fallback::relay(
-                                stream,
-                                &rule.dest,
-                                rule.xver,
-                                source,
-                                local,
-                                &initial,
-                                rule.rxcap,
+                                stream, &rule.dest, rule.xver, source, local, &initial, rule.rxcap,
                                 rule.txcap,
                             )
                             .await

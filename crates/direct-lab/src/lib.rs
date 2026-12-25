@@ -12,9 +12,8 @@ mod tests;
 pub use config::{
     ClientHelloSplitPosition, DirectLabCongestion, DirectLabOptions, HappyEyeballsOptions,
     HttpCrlfPrefixOptions, HttpHostEvasionMode, HttpHostEvasionOptions, MAX_SYN_BAIT_LEN,
-    PreferQuicOptions,
-    QuicCryptoBogusFrameOptions, QuicCryptoSplitOptions, QuicTransformConfig, SplitPoint,
-    SynBaitOptions, SynBaitPayload, TcpOobOptions, TcpPipelineConfig, TcpSplitOptions,
+    PreferQuicOptions, QuicCryptoBogusFrameOptions, QuicCryptoSplitOptions, QuicTransformConfig,
+    SplitPoint, SynBaitOptions, SynBaitPayload, TcpOobOptions, TcpPipelineConfig, TcpSplitOptions,
     TlsRecordClientHelloSplitOptions,
 };
 pub use handler::{DirectLab, DirectLabDialer};

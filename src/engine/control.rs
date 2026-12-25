@@ -225,8 +225,7 @@ impl Control for Engine {
         #[cfg(not(unix))]
         let host_vpn = false;
 
-        let tun_key_touched =
-            key.is_none_or(|k| matches!(k, "tun" | "tun-enable" | "tun.enable"));
+        let tun_key_touched = key.is_none_or(|k| matches!(k, "tun" | "tun-enable" | "tun.enable"));
         if host_vpn && tun_key_touched {
             let wanted = remaining_session
                 .tun_enable
@@ -339,7 +338,11 @@ impl Control for Engine {
     fn proxies(&self) -> Value {
         let mut result = self.public_nodes.clone();
         for (name, all, now) in self.groups.snapshot() {
-            let behavior = self.groups.switch_behavior(name).unwrap_or_default().as_str();
+            let behavior = self
+                .groups
+                .switch_behavior(name)
+                .unwrap_or_default()
+                .as_str();
             result[name] = json!({
                 "name": name,
                 "type": "Selector",
@@ -380,7 +383,9 @@ impl Control for Engine {
         self.stats.traffic()
     }
     fn stats(&self) -> Result<Value, ControlError> {
-        Ok(self.stats.detailed_stats_with_accounts(Some(&self.accounts)))
+        Ok(self
+            .stats
+            .detailed_stats_with_accounts(Some(&self.accounts)))
     }
     fn reset_stats(&self) -> Result<(), ControlError> {
         if self.stats.retired.is_cancelled() {
@@ -394,8 +399,8 @@ impl Control for Engine {
         if let Some(store) = open_store {
             store.clear().map_err(|_| ControlError::Internal)?;
         } else if self.data_dir.join("stat.db").is_file() {
-            let store =
-                crate::state::StatStore::open(&self.data_dir).map_err(|_| ControlError::Internal)?;
+            let store = crate::state::StatStore::open(&self.data_dir)
+                .map_err(|_| ControlError::Internal)?;
             store.clear().map_err(|_| ControlError::Internal)?;
         }
         Ok(())
@@ -414,18 +419,18 @@ impl Control for Engine {
         let behavior = self.dialers.behavior_for_change(name, choice);
         let affected = self.dialers.change(name, choice)?;
         if !affected.is_empty() {
-            self.switches.on_switch(
-                None,
-                Some(&affected),
-                behavior,
-                &self.groups,
-                &self.dialers,
-            );
+            self.switches
+                .on_switch(None, Some(&affected), behavior, &self.groups, &self.dialers);
         }
         Ok(())
     }
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
-        if !self.groups.snapshot().iter().any(|(key, _, _)| *key == group) {
+        if !self
+            .groups
+            .snapshot()
+            .iter()
+            .any(|(key, _, _)| *key == group)
+        {
             if self.nodes.contains_key(group) || self.dialers.has_group(group) {
                 return Err(ControlError::Invalid);
             }
@@ -765,9 +770,9 @@ impl Control for Engine {
         if mitm.capture().get(id).is_none() {
             return Err(ControlError::NotFound);
         }
-        let page = mitm
-            .capture()
-            .list_frames(id, query.offset.unwrap_or(0), query.limit.unwrap_or(200));
+        let page =
+            mitm.capture()
+                .list_frames(id, query.offset.unwrap_or(0), query.limit.unwrap_or(200));
         serde_json::to_value(page).map_err(|_| ControlError::Internal)
     }
     fn clear_capture_requests(&self) -> Result<(), ControlError> {
@@ -887,8 +892,7 @@ pub(super) fn parse_config_patch(
                             tun_patch.mtu = Some(mtu);
                         }
                         "auto-route" | "enable-auto-route" => {
-                            tun_patch.auto_route =
-                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                            tun_patch.auto_route = Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "auto-redirect" | "enable-auto-redirect" => {
                             tun_patch.auto_redirect =
@@ -953,8 +957,7 @@ pub(super) fn parse_config_patch(
                             );
                         }
                         "dns-hijack" | "enable-dns-hijack" => {
-                            dns_patch.dns_hijack =
-                                Some(dv.as_bool().ok_or(ControlError::Invalid)?);
+                            dns_patch.dns_hijack = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "ns" => dns_patch.ns = Some(parse_string_list(dv)?),
                         "base-ns" => dns_patch.base_ns = Some(parse_string_list(dv)?),
@@ -991,18 +994,16 @@ pub(super) fn parse_config_patch(
                                 match fk.as_str() {
                                     "ipv4-range" => {
                                         let list = parse_string_list(fv)?;
-                                        let _: calibox_dns::FakeIp = serde_json::from_value(
-                                            json!({ "ipv4-range": list }),
-                                        )
-                                        .map_err(|_| ControlError::Invalid)?;
+                                        let _: calibox_dns::FakeIp =
+                                            serde_json::from_value(json!({ "ipv4-range": list }))
+                                                .map_err(|_| ControlError::Invalid)?;
                                         dns_patch.fake_ip_v4 = Some(list);
                                     }
                                     "ipv6-range" => {
                                         let list = parse_string_list(fv)?;
-                                        let _: calibox_dns::FakeIp = serde_json::from_value(
-                                            json!({ "ipv6-range": list }),
-                                        )
-                                        .map_err(|_| ControlError::Invalid)?;
+                                        let _: calibox_dns::FakeIp =
+                                            serde_json::from_value(json!({ "ipv6-range": list }))
+                                                .map_err(|_| ControlError::Invalid)?;
                                         dns_patch.fake_ip_v6 = Some(list);
                                     }
                                     "mode" => {

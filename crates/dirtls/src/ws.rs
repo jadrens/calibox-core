@@ -290,112 +290,113 @@ pub(crate) async fn accept_ws<S>(stream: S, opts: &WsOptions) -> Result<Stream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let expected_path = opts
-        .path
-        .split('?')
-        .next()
-        .unwrap_or(&opts.path)
-        .to_owned();
+    let expected_path = opts.path.split('?').next().unwrap_or(&opts.path).to_owned();
     let expected_headers = opts.headers.clone();
     let early_header = opts.early_data_header_name.clone();
     let max_early_data = opts.max_early_data;
     let mut early_data: Option<Vec<u8>> = None;
 
-    let ws = accept_hdr_async(stream, |req: &WsServerRequest, mut resp: WsServerResponse| {
-        if req.uri().path() != expected_path {
-            return Err(reject_response(StatusCode::NOT_FOUND, "not found"));
-        }
-        for (name, expected) in &expected_headers {
-            let Some(actual) = req.headers().get(name.as_str()).and_then(|v| v.to_str().ok())
-            else {
-                return Err(reject_response(StatusCode::BAD_REQUEST, "missing header"));
-            };
-            let matches = if name.eq_ignore_ascii_case("host") {
-                actual.eq_ignore_ascii_case(expected)
-            } else {
-                actual == expected
-            };
-            if !matches {
-                return Err(reject_response(StatusCode::FORBIDDEN, "header mismatch"));
+    let ws = accept_hdr_async(
+        stream,
+        |req: &WsServerRequest, mut resp: WsServerResponse| {
+            if req.uri().path() != expected_path {
+                return Err(reject_response(StatusCode::NOT_FOUND, "not found"));
             }
-        }
-        if let Some(raw_val) = req.headers().get(early_header.as_str()) {
-            let is_ws_protocol = early_header.eq_ignore_ascii_case("sec-websocket-protocol");
-            let early_limit = if max_early_data > 0 {
-                max_early_data
-            } else {
-                MAX_EARLY_DATA_LIMIT
-            };
-            let text_opt = raw_val.to_str().ok();
-            let decoded = text_opt.map(|text| {
-                let normalized: String = text
-                    .trim()
-                    .chars()
-                    .map(|c| match c {
-                        '+' => '-',
-                        '/' => '_',
-                        _ => c,
-                    })
-                    .filter(|&c| c != '=')
-                    .collect();
-                if normalized.is_empty() {
-                    Ok(Vec::new())
+            for (name, expected) in &expected_headers {
+                let Some(actual) = req
+                    .headers()
+                    .get(name.as_str())
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(reject_response(StatusCode::BAD_REQUEST, "missing header"));
+                };
+                let matches = if name.eq_ignore_ascii_case("host") {
+                    actual.eq_ignore_ascii_case(expected)
                 } else {
-                    URL_SAFE_NO_PAD.decode(&normalized)
-                }
-            });
-            match decoded {
-                Some(Ok(bytes)) if !bytes.is_empty() => {
-                    if bytes.len() > early_limit {
-                        return Err(reject_response(
-                            StatusCode::BAD_REQUEST,
-                            "early data exceeds limit",
-                        ));
-                    }
-                    early_data = Some(bytes);
-                    if is_ws_protocol {
-                        resp.headers_mut()
-                            .insert(http::header::SEC_WEBSOCKET_PROTOCOL, raw_val.clone());
-                    }
-                }
-                Some(Ok(_)) => {
-                    if is_ws_protocol {
-                        resp.headers_mut()
-                            .insert(http::header::SEC_WEBSOCKET_PROTOCOL, raw_val.clone());
-                    }
-                }
-                Some(Err(_)) | None => {
-                    if !is_ws_protocol {
-                        return Err(reject_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid base64url early data",
-                        ));
-                    }
-                    if let Some(first_proto) = text_opt
-                        .and_then(|s| s.split(',').next())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && let Ok(val) = HeaderValue::from_str(first_proto)
-                    {
-                        resp.headers_mut()
-                            .insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
-                    }
+                    actual == expected
+                };
+                if !matches {
+                    return Err(reject_response(StatusCode::FORBIDDEN, "header mismatch"));
                 }
             }
-        } else if let Some(subproto) = req.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL)
-            && let Some(first_proto) = subproto
-                .to_str()
-                .ok()
-                .and_then(|s| s.split(',').next())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && let Ok(val) = HeaderValue::from_str(first_proto)
-        {
-            resp.headers_mut()
-                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
-        }
-        Ok(resp)
-    })
+            if let Some(raw_val) = req.headers().get(early_header.as_str()) {
+                let is_ws_protocol = early_header.eq_ignore_ascii_case("sec-websocket-protocol");
+                let early_limit = if max_early_data > 0 {
+                    max_early_data
+                } else {
+                    MAX_EARLY_DATA_LIMIT
+                };
+                let text_opt = raw_val.to_str().ok();
+                let decoded = text_opt.map(|text| {
+                    let normalized: String = text
+                        .trim()
+                        .chars()
+                        .map(|c| match c {
+                            '+' => '-',
+                            '/' => '_',
+                            _ => c,
+                        })
+                        .filter(|&c| c != '=')
+                        .collect();
+                    if normalized.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        URL_SAFE_NO_PAD.decode(&normalized)
+                    }
+                });
+                match decoded {
+                    Some(Ok(bytes)) if !bytes.is_empty() => {
+                        if bytes.len() > early_limit {
+                            return Err(reject_response(
+                                StatusCode::BAD_REQUEST,
+                                "early data exceeds limit",
+                            ));
+                        }
+                        early_data = Some(bytes);
+                        if is_ws_protocol {
+                            resp.headers_mut()
+                                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, raw_val.clone());
+                        }
+                    }
+                    Some(Ok(_)) => {
+                        if is_ws_protocol {
+                            resp.headers_mut()
+                                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, raw_val.clone());
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        if !is_ws_protocol {
+                            return Err(reject_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid base64url early data",
+                            ));
+                        }
+                        if let Some(first_proto) = text_opt
+                            .and_then(|s| s.split(',').next())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && let Ok(val) = HeaderValue::from_str(first_proto)
+                        {
+                            resp.headers_mut()
+                                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
+                        }
+                    }
+                }
+            } else if let Some(subproto) = req.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                && let Some(first_proto) = subproto
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && let Ok(val) = HeaderValue::from_str(first_proto)
+            {
+                resp.headers_mut()
+                    .insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
+            }
+            Ok(resp)
+        },
+    )
     .await?;
 
     Ok(Box::new(WsStream::ready(
@@ -673,14 +674,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                         return Poll::Ready(Ok(0));
                     }
                     let early_len = buf.len().min(opts.max_early_data);
-                    let req = build_ws_request(
-                        server,
-                        *port,
-                        *is_tls,
-                        opts,
-                        Some(&buf[..early_len]),
-                    )
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let req =
+                        build_ws_request(server, *port, *is_tls, opts, Some(&buf[..early_len]))
+                            .map_err(|e| io::Error::other(e.to_string()))?;
                     let s = stream
                         .take()
                         .ok_or_else(|| io::Error::other("missing WebSocket stream"))?;

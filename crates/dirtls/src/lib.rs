@@ -47,9 +47,7 @@ pub use tls::{ServerTls, server_acceptor};
 
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(8);
 
-pub(crate) use outbound::{
-    OutboundMode, RealityOutbound, StandardOutbound, VlessAdtpOutbound,
-};
+pub(crate) use outbound::{OutboundMode, RealityOutbound, StandardOutbound, VlessAdtpOutbound};
 #[cfg(test)]
 pub(crate) use probe::record;
 pub(crate) use probe::{Guards, TargetTemplateCache};

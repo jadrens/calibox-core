@@ -11,11 +11,19 @@ pub(super) struct DisabledHandler {
 #[async_trait::async_trait]
 impl Handler for DisabledHandler {
     async fn connect(&self, _flow: Flow) -> Result<Stream> {
-        anyhow::bail!("outbound '{}' disabled (unprivileged): {}", self.name, self.reason)
+        anyhow::bail!(
+            "outbound '{}' disabled (unprivileged): {}",
+            self.name,
+            self.reason
+        )
     }
 
     async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
-        anyhow::bail!("outbound '{}' disabled (unprivileged): {}", self.name, self.reason)
+        anyhow::bail!(
+            "outbound '{}' disabled (unprivileged): {}",
+            self.name,
+            self.reason
+        )
     }
 }
 
@@ -53,12 +61,9 @@ impl DirectDialer {
 #[async_trait::async_trait]
 impl Handler for DirectDialer {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses = calibox_transport::net::resolve_host(
-            &flow.host,
-            flow.port,
-            self.resolver.as_deref(),
-        )
-        .await?;
+        let addresses =
+            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
+                .await?;
         let socket = calibox_transport::net::connect_addresses_with_bind(
             addresses.as_slice(),
             self.options.tfo,
@@ -73,12 +78,9 @@ impl Handler for DirectDialer {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let addresses = calibox_transport::net::resolve_host(
-            &flow.host,
-            flow.port,
-            self.resolver.as_deref(),
-        )
-        .await?;
+        let addresses =
+            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
+                .await?;
         let addresses = self.bind.filter_addresses(&addresses)?;
         let ordered = if let Some(he) = &self.happy_eyeballs {
             calibox_transport::net::interleave_addresses(
@@ -127,12 +129,7 @@ impl Handler for Outbound {
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         self.current().handler.associate(flow).await
     }
-    async fn query_dns(
-        &self,
-        query: Vec<u8>,
-        any: bool,
-        wait: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    async fn query_dns(&self, query: Vec<u8>, any: bool, wait: bool) -> Result<Option<Vec<u8>>> {
         self.current().handler.query_dns(query, any, wait).await
     }
     // One snapshot owns the relay until it ends. A node that declines has done no

@@ -181,7 +181,10 @@ impl Handler for DirectLab {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
+        let addresses = self
+            .resolver
+            .direct_addresses(&flow.host, flow.port)
+            .await?;
         associate_addresses(
             &flow.host,
             addresses.as_slice(),
@@ -239,12 +242,9 @@ impl DirectLabDialer {
 #[async_trait::async_trait]
 impl Handler for DirectLabDialer {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses = calibox_transport::net::resolve_host(
-            &flow.host,
-            flow.port,
-            self.resolver.as_deref(),
-        )
-        .await?;
+        let addresses =
+            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
+                .await?;
         connect_addresses(
             addresses.as_slice(),
             &self.options,
@@ -257,12 +257,9 @@ impl Handler for DirectLabDialer {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let addresses = calibox_transport::net::resolve_host(
-            &flow.host,
-            flow.port,
-            self.resolver.as_deref(),
-        )
-        .await?;
+        let addresses =
+            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
+                .await?;
         associate_addresses(
             &flow.host,
             addresses.as_slice(),

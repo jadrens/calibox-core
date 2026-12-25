@@ -633,8 +633,7 @@ fn client_version_config_validation() {
     }
 
     // Omitted `enabled` defaults to true.
-    let limit_default: VerLimit =
-        serde_json::from_str(r#"{"min":"1.8","max":"26.3.27"}"#).unwrap();
+    let limit_default: VerLimit = serde_json::from_str(r#"{"min":"1.8","max":"26.3.27"}"#).unwrap();
     assert!(limit_default.enabled);
     let mut ok = base_inbound(&priv_b64);
     ok.reality_cfg().ver_limit = Some(limit_default);
@@ -644,17 +643,15 @@ fn client_version_config_validation() {
 
     // `enable: false` still checks syntax/order, but clears enforced bounds.
     let mut disabled = base_inbound(&priv_b64);
-    disabled.reality_cfg().ver_limit = Some(
-        serde_json::from_str(r#"{"enable":false,"min":"1.8.0","max":"26.3.27"}"#).unwrap(),
-    );
+    disabled.reality_cfg().ver_limit =
+        Some(serde_json::from_str(r#"{"enable":false,"min":"1.8.0","max":"26.3.27"}"#).unwrap());
     let server = Server::new(disabled).unwrap();
     assert_eq!(server.reality().min_client_version, None);
     assert_eq!(server.reality().max_client_version, None);
 
     let mut disabled_inverted = base_inbound(&priv_b64);
-    disabled_inverted.reality_cfg().ver_limit = Some(
-        serde_json::from_str(r#"{"enable":false,"min":"2.0.0","max":"1.9.9"}"#).unwrap(),
-    );
+    disabled_inverted.reality_cfg().ver_limit =
+        Some(serde_json::from_str(r#"{"enable":false,"min":"2.0.0","max":"1.9.9"}"#).unwrap());
     assert!(Server::new(disabled_inverted).is_err());
 
     assert!(serde_json::from_str::<VerLimit>(r#"{"enabled":false}"#).is_err());
@@ -1058,11 +1055,24 @@ fn enable_tfo_belongs_to_the_transport() {
             "users": [{ "uuid": uuid }], "transport": transport
         }))
     };
-    for kind in ["dirtls-reality-vision", "reality-vision", "tls", "ws", "wss", "xhttp", "tcp"] {
+    for kind in [
+        "dirtls-reality-vision",
+        "reality-vision",
+        "tls",
+        "ws",
+        "wss",
+        "xhttp",
+        "tcp",
+    ] {
         let transport = serde_json::json!({ "type": kind, "config": { "enable-tfo": true } });
         assert!(proxy(transport.clone()).unwrap().transport.tfo, "{kind}");
         assert!(inbound(transport).unwrap().transport.tfo, "{kind}");
-        assert!(!proxy(serde_json::json!({ "type": kind })).unwrap().transport.tfo);
+        assert!(
+            !proxy(serde_json::json!({ "type": kind }))
+                .unwrap()
+                .transport
+                .tfo
+        );
     }
     let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
     assert!(!proxy(ws).unwrap().transport.tfo);

@@ -130,12 +130,8 @@ async fn unauthorized_tls_and_plaintext_fallback_with_xver_v1() -> Result<()> {
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (_outbound, server, _pub) = make_server_and_outbound(
-        server_addr.port(),
-        target_addr.to_string(),
-        1,
-        Vec::new(),
-    )?;
+    let (_outbound, server, _pub) =
+        make_server_and_outbound(server_addr.port(), target_addr.to_string(), 1, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -276,12 +272,8 @@ async fn authorized_reality_borrows_target_with_xver_v1() -> Result<()> {
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (outbound, server, _public) = make_server_and_outbound(
-        server_addr.port(),
-        target_addr.to_string(),
-        1,
-        Vec::new(),
-    )?;
+    let (outbound, server, _public) =
+        make_server_and_outbound(server_addr.port(), target_addr.to_string(), 1, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -388,12 +380,8 @@ async fn reality_caches_target_template_across_connections() -> Result<()> {
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (outbound, server, _public) = make_server_and_outbound(
-        server_addr.port(),
-        target_addr.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (outbound, server, _public) =
+        make_server_and_outbound(server_addr.port(), target_addr.to_string(), 0, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -449,12 +437,8 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (outbound, server, _public) = make_server_and_outbound(
-        server_addr.port(),
-        hrr_addr.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (outbound, server, _public) =
+        make_server_and_outbound(server_addr.port(), hrr_addr.to_string(), 0, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -483,12 +467,8 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (outbound, server, _public) = make_server_and_outbound(
-        server_addr.port(),
-        closed_addr.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (outbound, server, _public) =
+        make_server_and_outbound(server_addr.port(), closed_addr.to_string(), 0, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -545,12 +525,8 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = server_listener.local_addr()?;
-    let (_outbound, server, _public) = make_server_and_outbound(
-        server_addr.port(),
-        target_addr.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (_outbound, server, _public) =
+        make_server_and_outbound(server_addr.port(), target_addr.to_string(), 0, Vec::new())?;
 
     let local_addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
     let source_addr: std::net::SocketAddr = "127.0.0.1:50000".parse()?;
@@ -585,12 +561,8 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
     });
     let server_listener2 = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr2 = server_listener2.local_addr()?;
-    let (outbound2, server2, _public2) = make_server_and_outbound(
-        server_addr2.port(),
-        target_addr2.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (outbound2, server2, _public2) =
+        make_server_and_outbound(server_addr2.port(), target_addr2.to_string(), 0, Vec::new())?;
     let server_task2 =
         tokio::spawn(server2.serve(server_listener2, "vless-in".into(), Arc::new(EchoHandler)));
 
@@ -663,12 +635,8 @@ async fn fragmented_reality_client_hello_authenticates() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     });
 
-    let (outbound, server, _public) = make_server_and_outbound(
-        relay_addr.port(),
-        target_addr.to_string(),
-        0,
-        Vec::new(),
-    )?;
+    let (outbound, server, _public) =
+        make_server_and_outbound(relay_addr.port(), target_addr.to_string(), 0, Vec::new())?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 

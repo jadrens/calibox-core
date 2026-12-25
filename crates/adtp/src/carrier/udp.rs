@@ -230,7 +230,9 @@ impl PacketCarrier for UdpCarrier {
             loop {
                 let items = self
                     .socket
-                    .async_io(tokio::io::Interest::READABLE, || recv_mmsg_batch(&self.socket, batch))
+                    .async_io(tokio::io::Interest::READABLE, || {
+                        recv_mmsg_batch(&self.socket, batch)
+                    })
                     .await?;
                 let mut iter = items.into_iter();
                 if let Some(first) = iter.next() {
@@ -314,7 +316,10 @@ fn send_mmsg_segments(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn recv_mmsg_batch(socket: &UdpSocket, batch: &mut UdpRxBatch) -> io::Result<Vec<(Bytes, SocketAddr)>> {
+fn recv_mmsg_batch(
+    socket: &UdpSocket,
+    batch: &mut UdpRxBatch,
+) -> io::Result<Vec<(Bytes, SocketAddr)>> {
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
@@ -379,7 +384,9 @@ fn recv_mmsg_batch(socket: &UdpSocket, batch: &mut UdpRxBatch) -> io::Result<Vec
             batch.slab.reserve(65_536.max(len));
         }
         let start = i * UDP_SLOT;
-        batch.slab.extend_from_slice(&batch.data[start..start + len]);
+        batch
+            .slab
+            .extend_from_slice(&batch.data[start..start + len]);
         out.push((batch.slab.split().freeze(), addr));
     }
     Ok(out)

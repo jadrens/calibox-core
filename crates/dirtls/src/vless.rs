@@ -124,8 +124,9 @@ enum ResponseHeaderState {
     Ready,
 }
 
-pub(crate) type StandardRetryFn =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>> + Send>;
+pub(crate) type StandardRetryFn = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>> + Send,
+>;
 type StandardRetryFut = Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>>;
 
 const MAX_ZERO_RTT_REPLAY: usize = 65536;
@@ -805,8 +806,7 @@ pub async fn relay_direct_with(
                 && let Ok(pipe) = calibox_transport::splice::Pipe::new()
             {
                 tracing::debug!("Vision direct splice");
-                pipe.copy(source.as_ref(), &output, record_out)
-                    .await?;
+                pipe.copy(source.as_ref(), &output, record_out).await?;
                 return Ok(());
             }
         }

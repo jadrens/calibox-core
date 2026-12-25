@@ -340,7 +340,9 @@ impl Peers {
                 if let Some((_, (_, tx))) = self
                     .ips
                     .iter()
-                    .filter(|(target, (_, tx))| !tx.is_closed() && same_reply_family(**target, *addr))
+                    .filter(|(target, (_, tx))| {
+                        !tx.is_closed() && same_reply_family(**target, *addr)
+                    })
                     .min_by_key(|(target, _)| *target)
                 {
                     return vec![tx.clone()];
@@ -471,8 +473,10 @@ impl Pool {
             match existing {
                 Some(session) => session,
                 None => {
-                    let session =
-                        SharedSession::new(endpoint.clone(), Some((Arc::downgrade(self), source.clone())));
+                    let session = SharedSession::new(
+                        endpoint.clone(),
+                        Some((Arc::downgrade(self), source.clone())),
+                    );
                     sessions.insert(source, Arc::downgrade(&session));
                     session
                 }
@@ -542,7 +546,15 @@ async fn open_client_socket(endpoint: &Endpoint) -> Result<Association> {
     let host = addr.host();
     match &endpoint.dialer {
         Some(dialer) => dialer.udp(&host, addr.port()).await,
-        None => direct_socket(&host, addr.port(), endpoint.resolver.as_deref(), &endpoint.bind).await,
+        None => {
+            direct_socket(
+                &host,
+                addr.port(),
+                endpoint.resolver.as_deref(),
+                &endpoint.bind,
+            )
+            .await
+        }
     }
 }
 
@@ -699,10 +711,12 @@ impl Datagram for ClientAssoc {
         let mut control = Control::default();
         control.client_session_id = self.session.client_session_id;
         control.packet_id = next_packet_id(&self.session.packet_id)?;
-        let wire = self
-            .session
-            .endpoint
-            .encode(Direction::Request, &self.target, &mut control, &packet)?;
+        let wire = self.session.endpoint.encode(
+            Direction::Request,
+            &self.target,
+            &mut control,
+            &packet,
+        )?;
         let tx = self.session.sender().await?;
         let (done_tx, done_rx) = oneshot::channel();
         timeout(
@@ -1234,8 +1248,16 @@ mod tests {
             None,
         );
         let pool = Arc::new(Pool::default());
-        let src_a: Source = ("socks".into(), None, SocketAddr::from(([127, 0, 0, 1], 40001)));
-        let src_b: Source = ("socks".into(), None, SocketAddr::from(([127, 0, 0, 1], 40002)));
+        let src_a: Source = (
+            "socks".into(),
+            None,
+            SocketAddr::from(([127, 0, 0, 1], 40001)),
+        );
+        let src_b: Source = (
+            "socks".into(),
+            None,
+            SocketAddr::from(([127, 0, 0, 1], 40002)),
+        );
 
         let stun_cf = Address::DomainNameAddress("stun.cloudflare.com".into(), 3478);
         let stun_google = Address::DomainNameAddress("stun.l.google.com".into(), 19302);
@@ -1346,7 +1368,11 @@ mod tests {
             None,
         );
         let pool = Arc::new(Pool::default());
-        let src_a: Source = ("socks".into(), None, SocketAddr::from(([127, 0, 0, 1], 40001)));
+        let src_a: Source = (
+            "socks".into(),
+            None,
+            SocketAddr::from(([127, 0, 0, 1], 40001)),
+        );
 
         let stun1 = Address::DomainNameAddress("stun1.example.com".into(), 3478);
         let stun2 = Address::DomainNameAddress("stun2.example.com".into(), 3478);
@@ -1362,8 +1388,10 @@ mod tests {
             let exact = peers.route(&stun2);
             assert_eq!(exact.len(), 1);
             // Resolved IP reply on shared port fans out to both active domain associations.
-            let resolved =
-                peers.route(&Address::SocketAddress(SocketAddr::from(([198, 51, 100, 1], 3478))));
+            let resolved = peers.route(&Address::SocketAddress(SocketAddr::from((
+                [198, 51, 100, 1],
+                3478,
+            ))));
             assert_eq!(resolved.len(), 2);
         }
 
@@ -1374,8 +1402,10 @@ mod tests {
         drop(a1);
         {
             let peers = a2.session.peers.lock().unwrap();
-            let resolved =
-                peers.route(&Address::SocketAddress(SocketAddr::from(([198, 51, 100, 1], 3478))));
+            let resolved = peers.route(&Address::SocketAddress(SocketAddr::from((
+                [198, 51, 100, 1],
+                3478,
+            ))));
             assert_eq!(resolved.len(), 1);
         }
 

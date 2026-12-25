@@ -418,7 +418,9 @@ impl Quic {
         if let Some(size) = stream.0 {
             t.stream_receive_window(size);
         } else if !chrome {
-            t.stream_receive_window(VarInt::from_u64(DEFAULT_STREAM_RWND).expect("valid stream window"));
+            t.stream_receive_window(
+                VarInt::from_u64(DEFAULT_STREAM_RWND).expect("valid stream window"),
+            );
         }
         if let Some(size) = connection.0 {
             t.receive_window(size);

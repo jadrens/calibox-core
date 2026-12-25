@@ -263,7 +263,11 @@ mod tests {
             assert_eq!(scalar, expected, "scalar mismatch at len={len}");
             assert_eq!(simd, scalar, "simd mismatch at len={len}");
             #[cfg(target_arch = "x86_64")]
-            assert_eq!(checksum_sse2_entry(&buf), scalar, "sse2 mismatch at len={len}");
+            assert_eq!(
+                checksum_sse2_entry(&buf),
+                scalar,
+                "sse2 mismatch at len={len}"
+            );
         }
     }
 

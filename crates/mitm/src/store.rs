@@ -71,14 +71,18 @@ pub struct DynamicMitmRule {
 
 impl DynamicMitmRule {
     pub fn apply_to(&self, engine: &mut RewriteEngine) -> Result<()> {
-        if let Some(inline) = self.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(inline) = self
+            .rule
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             engine.parse_inline_rule(inline, self.name.clone())?;
             return Ok(());
         }
-        let kind = self
-            .kind
-            .clone()
-            .context("MITM rule must specify either `rule` or structured `kind`/`pattern`/`action`")?;
+        let kind = self.kind.clone().context(
+            "MITM rule must specify either `rule` or structured `kind`/`pattern`/`action`",
+        )?;
         let pattern = self
             .pattern
             .clone()
@@ -150,8 +154,7 @@ impl MitmStore {
         calibox_transport::protect_database(&path);
         let conn = Connection::open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        Self::init(conn, false)
-            .with_context(|| format!("failed to initialize {}", path.display()))
+        Self::init(conn, false).with_context(|| format!("failed to initialize {}", path.display()))
     }
 
     /// Hosts and rules that are gone when the process ends.
@@ -290,8 +293,7 @@ impl MitmStore {
 }
 
 fn load_hosts_in(conn: &Connection) -> Result<DynamicMitmHosts> {
-    let mut stmt =
-        conn.prepare("SELECT host, excluded FROM mitm_hosts ORDER BY rowid ASC")?;
+    let mut stmt = conn.prepare("SELECT host, excluded FROM mitm_hosts ORDER BY rowid ASC")?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
     })?;
@@ -361,7 +363,12 @@ fn get_rule_in(conn: &Connection, id: i64) -> Result<Option<DynamicMitmRule>> {
 
 fn create_rule_in(conn: &Connection, req: &CreateMitmRule) -> Result<DynamicMitmRule> {
     let now = now_epoch();
-    let rule_str = req.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let rule_str = req
+        .rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let name = req
         .name
         .as_deref()
@@ -410,7 +417,11 @@ fn create_rule_in(conn: &Connection, req: &CreateMitmRule) -> Result<DynamicMitm
     Ok(DynamicMitmRule { id, ..candidate })
 }
 
-fn update_rule_in(conn: &Connection, id: i64, patch: &UpdateMitmRule) -> Result<Option<DynamicMitmRule>> {
+fn update_rule_in(
+    conn: &Connection,
+    id: i64,
+    patch: &UpdateMitmRule,
+) -> Result<Option<DynamicMitmRule>> {
     let Some(mut existing) = get_rule_in(conn, id)? else {
         return Ok(None);
     };

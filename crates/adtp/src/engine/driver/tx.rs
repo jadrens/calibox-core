@@ -5,9 +5,7 @@ use crate::clock::Instant;
 
 use crate::arq::SentPacket;
 use crate::config::FecPolicy;
-use crate::wire::{
-    FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into,
-};
+use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
 use super::super::types::split_stream_frame;
@@ -143,9 +141,8 @@ impl ConnDriver {
                 if has_new_data {
                     *tx_src_pkts = tx_src_pkts.saturating_add(1);
                     *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);
-                    *selective_fec_budget_bytes = (*selective_fec_budget_bytes
-                        + (wire_len as i64 * 3) / 100)
-                        .min(6_000);
+                    *selective_fec_budget_bytes =
+                        (*selective_fec_budget_bytes + (wire_len as i64 * 3) / 100).min(6_000);
                 }
             }
         }
@@ -218,10 +215,11 @@ impl ConnDriver {
         let count = packets.len();
         let mut pre_sent = 0usize;
         if count > 1 && packets[count - 1].bytes <= segment {
-            match route
-                .carrier
-                .try_send_segments_count(route.peer_addr, &self.batch_wire, segment as u16)
-            {
+            match route.carrier.try_send_segments_count(
+                route.peer_addr,
+                &self.batch_wire,
+                segment as u16,
+            ) {
                 Ok(n) => pre_sent = n.min(count),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => self.batch_enabled = false,
@@ -297,11 +295,12 @@ impl ConnDriver {
         }
         let repair_pacer_deadline = self.send_due_repairs().await;
 
-        let budget = if self.protects() || (!self.datagram_queue.is_empty() && self.auto_fec_enabled()) {
-            self.protected_budget()
-        } else {
-            self.max_frame_budget()
-        };
+        let budget =
+            if self.protects() || (!self.datagram_queue.is_empty() && self.auto_fec_enabled()) {
+                self.protected_budget()
+            } else {
+                self.max_frame_budget()
+            };
         let mut burst_sent = 0usize;
         self.pacer_deadline = repair_pacer_deadline;
 
@@ -434,8 +433,11 @@ impl ConnDriver {
                     ..
                 } = &self.ctrl
             {
-                let affordable = *selective_fec_budget_bytes / (self.tx_plain_buf.len() as i64 + 64);
-                optimizer.selective_short_fec_repairs().min(affordable.max(0) as usize)
+                let affordable =
+                    *selective_fec_budget_bytes / (self.tx_plain_buf.len() as i64 + 64);
+                optimizer
+                    .selective_short_fec_repairs()
+                    .min(affordable.max(0) as usize)
             } else {
                 0
             };
@@ -443,7 +445,10 @@ impl ConnDriver {
                 || (ack_eliciting
                     && (self.protects() || (has_datagram && self.auto_fec_enabled())));
             if protected && let ModeController::Fec { fec_enc, .. } = &self.ctrl {
-                Frame::FecSource { sn: fec_enc.next_sn() }.encode(&mut self.tx_plain_buf);
+                Frame::FecSource {
+                    sn: fec_enc.next_sn(),
+                }
+                .encode(&mut self.tx_plain_buf);
             }
             if has_datagram
                 && let ModeController::Fec {
@@ -465,9 +470,7 @@ impl ConnDriver {
                         fec_enc.set_redundancy(bps);
                     }
                 }
-            } else if has_datagram
-                && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
-            {
+            } else if has_datagram && let ModeController::Fec { optimizer, .. } = &mut self.ctrl {
                 optimizer.note_datagram_sent(pacer_now);
             }
 
@@ -574,7 +577,8 @@ impl ConnDriver {
                 {
                     let dup_wire_len = self.tx_wire_buf.len();
                     if let Err(e) =
-                        send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf).await
+                        send_carrier_packet(&route.carrier, route.peer_addr, &self.tx_wire_buf)
+                            .await
                     {
                         self.on_send_error(&e, Instant::now());
                         break;

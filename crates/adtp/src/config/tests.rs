@@ -191,15 +191,12 @@ fn perf_profiles_match_spec() {
     assert_eq!(node_perf.stream_window, 4 * 1024 * 1024);
     assert_eq!(node_perf.fec_max_window, 64);
 
-    let obj_builtin: EbpfObject =
-        serde_json::from_value(serde_json::json!("built-in")).unwrap();
+    let obj_builtin: EbpfObject = serde_json::from_value(serde_json::json!("built-in")).unwrap();
     assert_eq!(obj_builtin, EbpfObject::BuiltIn);
-    let obj_path: EbpfObject =
-        serde_json::from_value(serde_json::json!("./adtp_mimic.o")).unwrap();
+    let obj_path: EbpfObject = serde_json::from_value(serde_json::json!("./adtp_mimic.o")).unwrap();
     assert_eq!(obj_path, EbpfObject::Path(PathBuf::from("./adtp_mimic.o")));
 
-    let cidr: TunIpCidr =
-        serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
+    let cidr: TunIpCidr = serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
     assert_eq!(
         cidr.ipv4_pair(),
         Some((
@@ -214,8 +211,7 @@ fn perf_profiles_match_spec() {
 
     // Legacy backend/backend-opts fields must be rejected, and carrier-scoped options enforced.
     assert!(
-        serde_json::from_value::<ClientConfig>(serde_json::json!({ "backend": "udp" }))
-            .is_err()
+        serde_json::from_value::<ClientConfig>(serde_json::json!({ "backend": "udp" })).is_err()
     );
     let mut wrong_scope = ClientConfig {
         carrier: CarrierKind::Udp,
@@ -384,10 +380,10 @@ fn startup_overrides_validation_and_serde() {
     assert_eq!(retx_cfg.startup_overrides.retx_early_brake, Some(true));
 
     // Unknown field rejected.
-    assert!(serde_json::from_str::<ClientConfig>(
-        r#"{"startup-overrides":{"unknown-knob":1}}"#
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<ClientConfig>(r#"{"startup-overrides":{"unknown-knob":1}}"#)
+            .is_err()
+    );
 
     // Cross-mode fields rejected.
     for bad in [
@@ -404,7 +400,10 @@ fn startup_overrides_validation_and_serde() {
         r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
     ] {
         let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
-        assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
+        assert!(
+            cfg.validate().is_err(),
+            "expected validation failure for {bad}"
+        );
     }
 }
 
@@ -412,7 +411,13 @@ fn startup_overrides_validation_and_serde() {
 fn max_rate_defaults_off_and_is_validated_in_both_modes() {
     assert_eq!(ClientConfig::default().max_rate_bps, 0);
     assert_eq!(ServerConfig::default().max_rate_bps, 0);
-    for (value, ok) in [(0u64, true), (12_500_000, true), (16_384, true), (16_383, false), (400_000_001, false)] {
+    for (value, ok) in [
+        (0u64, true),
+        (12_500_000, true),
+        (16_384, true),
+        (16_383, false),
+        (400_000_001, false),
+    ] {
         for mode in ["fec", "retransmit"] {
             let json = serde_json::json!({"max-rate-bps": value, "mode": mode});
             let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();

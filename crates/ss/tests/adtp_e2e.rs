@@ -257,30 +257,34 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
     let psk_hex = "55".repeat(32);
 
     // Inbound: top-level plugin field is strictly rejected by deny_unknown_fields
-    assert!(serde_json::from_value::<Inbound>(serde_json::json!({
-        "cipher": "2022-blake3-aes-128-gcm",
-        "password": ss_key,
-        "plugin": "obfs-local",
-        "transport": {
-            "type": "adtp-udp",
-            "config": { "psks": [psk_hex] }
-        }
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<Inbound>(serde_json::json!({
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "plugin": "obfs-local",
+            "transport": {
+                "type": "adtp-udp",
+                "config": { "psks": [psk_hex] }
+            }
+        }))
+        .is_err()
+    );
 
     // Outbound: top-level plugin field is strictly rejected by deny_unknown_fields
-    assert!(serde_json::from_value::<Proxy>(serde_json::json!({
-        "server": "127.0.0.1",
-        "port": 443,
-        "cipher": "2022-blake3-aes-128-gcm",
-        "password": ss_key,
-        "plugin": "obfs-local",
-        "transport": {
-            "type": "adtp-udp",
-            "config": { "psk": psk_hex }
-        }
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<Proxy>(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "plugin": "obfs-local",
+            "transport": {
+                "type": "adtp-udp",
+                "config": { "psk": psk_hex }
+            }
+        }))
+        .is_err()
+    );
 
     // Outbound: transport: adtp-udp + enable-udp: true + udp-over-tcp: false selects native ADTP datagrams
     let native_dgram_proxy: Proxy = serde_json::from_value(serde_json::json!({
@@ -505,8 +509,13 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                 }
             }
         }))?;
-        let outbound =
-            outbound_with_perf(kind, proxy, None, None, Some(calibox_adtp::AdtpPerf::default()))?;
+        let outbound = outbound_with_perf(
+            kind,
+            proxy,
+            None,
+            None,
+            Some(calibox_adtp::AdtpPerf::default()),
+        )?;
         let mut s = timeout(
             Duration::from_secs(5),
             outbound.connect(Flow {
@@ -526,7 +535,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await??;
         let mut expected = b"SS2022:".to_vec();
         expected.extend_from_slice(&msg);
-        assert_eq!(got, expected, "ADTP E2E mismatch for {ss_cipher}/{adtp_cipher}");
+        assert_eq!(
+            got, expected,
+            "ADTP E2E mismatch for {ss_cipher}/{adtp_cipher}"
+        );
 
         // Verify UoT v2 over ADTP works for every unofficial cipher too
         let uot_reply = timeout(

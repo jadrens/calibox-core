@@ -121,10 +121,7 @@ impl Scripts {
             }
             env.set(key, copy)?;
         }
-        env.set(
-            "jit_version",
-            globals.get::<String>("_CALI_JIT_VERSION")?,
-        )?;
+        env.set("jit_version", globals.get::<String>("_CALI_JIT_VERSION")?)?;
         self.budget.store(INSTRUCTION_BUDGET, Ordering::Relaxed);
         let function = self
             .lua

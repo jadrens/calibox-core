@@ -222,7 +222,6 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
 
-
         // Run 1: mutate group selection, dialer override, runtime config, and probe delay.
         let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
         let client = Client::builder().no_proxy().build()?;
@@ -502,8 +501,10 @@ async fn send_socks5_http_request(
     sock.read_exact(&mut rep).await?;
     ensure!(rep[1] == 0, "socks5 connect failed: {}", rep[1]);
 
-    sock.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: stat.example\r\nConnection: close\r\n\r\n")
-        .await?;
+    sock.write_all(
+        b"GET /generate_204 HTTP/1.1\r\nHost: stat.example\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
     let mut resp = Vec::new();
     sock.read_to_end(&mut resp).await?;
     ensure!(!resp.is_empty(), "empty HTTP response");
@@ -645,7 +646,15 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
         );
 
         // DELETE /stats clears both memory and stat.db across restarts.
-        api_json(&client, controller_addr, Method::DELETE, "/stats", None, 204).await?;
+        api_json(
+            &client,
+            controller_addr,
+            Method::DELETE,
+            "/stats",
+            None,
+            204,
+        )
+        .await?;
         stop_core_graceful(child2).await?;
 
         let child3 = start_core(&cfg_path, socks_addr, controller_addr).await?;

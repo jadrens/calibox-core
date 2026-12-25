@@ -417,14 +417,9 @@ mod tests {
             Some("[::1]")
         );
 
-        let bracketed = V2rayConfig::build_client(
-            "[::1]:8388".into(),
-            "/".into(),
-            true,
-            true,
-            BTreeMap::new(),
-        )
-        .unwrap();
+        let bracketed =
+            V2rayConfig::build_client("[::1]:8388".into(), "/".into(), true, true, BTreeMap::new())
+                .unwrap();
         let req = bracketed.build_ws_request().unwrap();
         assert_eq!(req.uri().to_string(), "wss://[::1]:8388/");
 

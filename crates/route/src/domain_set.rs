@@ -63,19 +63,28 @@ impl Labels {
             hash.add(byte);
         }
         names.push((0, hash.finish()));
-        Self { names, secret: OnceCell::new() }
+        Self {
+            names,
+            secret: OnceCell::new(),
+        }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u64)> {
-        self.names.iter().map(|&(start, hash)| (start as usize, hash))
+        self.names
+            .iter()
+            .map(|&(start, hash)| (start as usize, hash))
     }
 
     /// Like [`Self::iter`]. `domain` is the one of [`Self::new`].
     fn secret(&self, domain: &str) -> impl Iterator<Item = (usize, u64)> {
         let hashes = self.secret.get_or_init(|| {
-            self.iter().map(|(start, _)| secret_hash(&domain[start..])).collect()
+            self.iter()
+                .map(|(start, _)| secret_hash(&domain[start..]))
+                .collect()
         });
-        self.iter().map(|(start, _)| start).zip(hashes.iter().copied())
+        self.iter()
+            .map(|(start, _)| start)
+            .zip(hashes.iter().copied())
     }
 }
 
@@ -121,7 +130,9 @@ impl NameTable {
     fn new(names: HashSet<String>) -> Self {
         let mut table = HashTable::with_capacity(names.len());
         for name in names {
-            table.insert_unique(hash_name(&name), name.into_boxed_str(), |name| hash_name(name));
+            table.insert_unique(hash_name(&name), name.into_boxed_str(), |name| {
+                hash_name(name)
+            });
         }
         Self(table)
     }
@@ -181,7 +192,11 @@ impl DomainSetBuilder {
     /// With `low_mem`, the set does not keep the names.
     pub(crate) fn new(low_mem: bool) -> Self {
         let names = || {
-            if low_mem { NameSetBuilder::Hashes(Vec::new()) } else { NameSetBuilder::default() }
+            if low_mem {
+                NameSetBuilder::Hashes(Vec::new())
+            } else {
+                NameSetBuilder::default()
+            }
         };
         Self {
             full: names(),
@@ -305,11 +320,19 @@ impl DomainSet {
         match &self.names {
             NameSets::Names(names) => labels.iter().any(|(start, hash)| {
                 let name = &domain[start..];
-                let other = if start == 0 { &names.full } else { &names.strict_suffix };
+                let other = if start == 0 {
+                    &names.full
+                } else {
+                    &names.strict_suffix
+                };
                 names.suffix.contains(name, hash) || other.contains(name, hash)
             }),
             NameSets::Hashes(names) => labels.secret(domain).any(|(start, hash)| {
-                let other = if start == 0 { &names.full } else { &names.strict_suffix };
+                let other = if start == 0 {
+                    &names.full
+                } else {
+                    &names.strict_suffix
+                };
                 names.suffix.contains(hash) || other.contains(hash)
             }),
         }

@@ -5,8 +5,8 @@ use crate::clock::Instant;
 use crate::arq::DeliveryRateSample;
 use crate::config::{CcAlgo, Startup, StartupOverrides};
 
-use super::*;
 use super::bbr3::PathLoss;
+use super::*;
 
 fn trial_path(now: Instant) -> RetxPath {
     RetxPath {
@@ -321,7 +321,15 @@ fn bbr3_non_monotonic_timestamp_does_not_panic() {
     // Next bulk window closes with an earlier timestamp than prev.observed (e.g. non-monotonic test clock).
     let t_earlier = base + Duration::from_millis(150);
     // Force a new window open at base + 10ms so elapsed >= win_dur when closing at t_earlier.
-    cc.on_ack(1_000, 0, 0, 100_000, 100_000, 0, base + Duration::from_millis(10));
+    cc.on_ack(
+        1_000,
+        0,
+        0,
+        100_000,
+        100_000,
+        0,
+        base + Duration::from_millis(10),
+    );
     cc.on_rate_sample(DeliveryRateSample {
         delivery_rate_bps: 8_000_000,
         is_app_limited: false,
@@ -342,7 +350,15 @@ fn bbr3_conservative_probe_bw_allows_cwnd_below_initial_cwnd() {
     cc.btl_bw = 100_000;
     cc.has_bw_sample = true;
     cc.in_startup = false;
-    cc.on_ack(4_000, 0, 0, 40_000, 40_000, 0, t0 + Duration::from_millis(50));
+    cc.on_ack(
+        4_000,
+        0,
+        0,
+        40_000,
+        40_000,
+        0,
+        t0 + Duration::from_millis(50),
+    );
     assert!(
         cc.cwnd_bytes() < INITIAL_CWND_BYTES,
         "ProbeBW must clamp at MIN_CWND_BYTES, not INITIAL_CWND_BYTES; got {}",
@@ -790,7 +806,9 @@ fn drive(secs: u64, capacity: f64, loss: f64, seed: u64) -> f64 {
         queue -= out;
         let mut lost = 0.0;
         for _ in 0..(out / PACKET) as u64 {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             if ((state >> 33) as f64) < loss * (1u64 << 31) as f64 {
                 lost += PACKET;
             }
@@ -831,7 +849,13 @@ fn policer_loss_is_not_taken_for_path_loss() {
     let mut round = |at: u64, percent: u64| {
         let start = start + Duration::from_millis(at);
         path.on_ack(0, 0, Some(start), rtt, start);
-        path.on_ack(100_000 * (100 - percent) / 100, 100_000 * percent / 100, None, rtt, start + rtt * 2);
+        path.on_ack(
+            100_000 * (100 - percent) / 100,
+            100_000 * percent / 100,
+            None,
+            rtt,
+            start + rtt * 2,
+        );
         path.on_ack(0, 0, None, rtt, start + rtt * 3);
         path.bps
     };

@@ -6,9 +6,14 @@ use bytes::Bytes;
 use calibox_transport::{Flow, Stream};
 use http_body_util::{Either, Empty};
 use hyper::{
-    HeaderMap, Method, Request, Response, StatusCode, Uri, body::Incoming,
-    client::conn::http1 as client, header, http::uri::{Authority, PathAndQuery},
-    server::conn::http1 as server, service::service_fn, upgrade,
+    HeaderMap, Method, Request, Response, StatusCode, Uri,
+    body::Incoming,
+    client::conn::http1 as client,
+    header,
+    http::uri::{Authority, PathAndQuery},
+    server::conn::http1 as server,
+    service::service_fn,
+    upgrade,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{io::copy_bidirectional_with_sizes, net::TcpStream, time::timeout};
@@ -297,8 +302,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONNECTION, "keep-alive, Upgrade".parse().unwrap());
         headers.insert(header::UPGRADE, "websocket".parse().unwrap());
-        headers.insert(header::PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
-        headers.insert("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap());
+        headers.insert(
+            header::PROXY_AUTHORIZATION,
+            "Basic dXNlcjpwYXNz".parse().unwrap(),
+        );
+        headers.insert(
+            "sec-websocket-key",
+            "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+        );
 
         assert!(is_upgrade_request(&headers));
 
@@ -312,7 +323,10 @@ mod tests {
         strip_hop_headers(&mut ws, true);
         assert_eq!(ws.get(header::CONNECTION).unwrap(), "upgrade");
         assert_eq!(ws.get(header::UPGRADE).unwrap(), "websocket");
-        assert_eq!(ws.get("sec-websocket-key").unwrap(), "dGhlIHNhbXBsZSBub25jZQ==");
+        assert_eq!(
+            ws.get("sec-websocket-key").unwrap(),
+            "dGhlIHNhbXBsZSBub25jZQ=="
+        );
         assert!(!ws.contains_key(header::PROXY_AUTHORIZATION));
     }
 

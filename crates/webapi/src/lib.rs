@@ -581,7 +581,11 @@ async fn private_network_cors(req: Request, next: Next) -> Response {
         .headers()
         .contains_key("access-control-request-private-network");
     let mut resp = next.run(req).await;
-    if pna_preflight || resp.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+    if pna_preflight
+        || resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    {
         resp.headers_mut().insert(
             header::HeaderName::from_static("access-control-allow-private-network"),
             header::HeaderValue::from_static("true"),
@@ -723,10 +727,7 @@ async fn mitm_hosts(State(app): State<App>) -> Result<Json<Value>, ControlError>
         .map(Json)
 }
 
-async fn put_mitm_hosts(
-    State(app): State<App>,
-    body: Bytes,
-) -> Result<Json<Value>, ControlError> {
+async fn put_mitm_hosts(State(app): State<App>, body: Bytes) -> Result<Json<Value>, ControlError> {
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
         return Err(ControlError::Invalid);
@@ -899,7 +900,10 @@ pub async fn serve_with_ui(
             "/configs/overrides",
             get(config_overrides).delete(clear_config_overrides),
         )
-        .route("/configs/overrides/{key}", delete(delete_one_config_override))
+        .route(
+            "/configs/overrides/{key}",
+            delete(delete_one_config_override),
+        )
         .route("/dialers", get(dialers))
         .route(
             "/dialers/{name}",
@@ -950,10 +954,7 @@ pub async fn serve_with_ui(
             get(capture_requests).delete(clear_capture_requests),
         )
         .route("/capture/requests/{id}", get(capture_request_detail))
-        .route(
-            "/capture/requests/{id}/frames",
-            get(capture_request_frames),
-        )
+        .route("/capture/requests/{id}/frames", get(capture_request_frames))
         .fallback(|| async { ControlError::NotFound })
         .layer(middleware::from_fn_with_state(app.clone(), authorize_rest))
         // 流接口自行鉴权，仅在 WebSocket 升级成功解析后接受查询参数 token。
@@ -1037,10 +1038,19 @@ mod tests {
     fn loopback_authorize_allows_loopback_hosts_origins_and_blocks_cross_site() {
         let (_tx, app) = test_app(None);
 
-        for host in ["localhost:9090", "LOCALHOST:9090", "127.0.0.1:9090", "127.0.0.2:9090", "[::1]:9090"] {
+        for host in [
+            "localhost:9090",
+            "LOCALHOST:9090",
+            "127.0.0.1:9090",
+            "127.0.0.2:9090",
+            "[::1]:9090",
+        ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::HOST, host.parse().unwrap());
-            assert!(app.authorize(&headers, None).is_ok(), "host {host} should be allowed");
+            assert!(
+                app.authorize(&headers, None).is_ok(),
+                "host {host} should be allowed"
+            );
         }
 
         for origin in [
@@ -1051,7 +1061,10 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::ORIGIN, origin.parse().unwrap());
-            assert!(app.authorize(&headers, None).is_ok(), "origin {origin} should be allowed");
+            assert!(
+                app.authorize(&headers, None).is_ok(),
+                "origin {origin} should be allowed"
+            );
         }
 
         let mut bad_host = HeaderMap::new();
@@ -1108,7 +1121,11 @@ mod tests {
         // Non-Bearer Authorization header does not block a valid WS ?token=...
         let mut basic_with_ws = HeaderMap::new();
         basic_with_ws.insert(header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
-        assert!(auth_app.authorize(&basic_with_ws, Some("topsecret")).is_ok());
+        assert!(
+            auth_app
+                .authorize(&basic_with_ws, Some("topsecret"))
+                .is_ok()
+        );
     }
 
     struct CaptureMockControl;
@@ -1198,7 +1215,9 @@ mod tests {
                 b.len()
             )
         } else {
-            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n"
+            )
         };
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
@@ -1231,7 +1250,11 @@ mod tests {
         for (method, path, body) in [
             ("GET", "/mitm/ca.crt", None),
             ("GET", "/capture/status", None),
-            ("PATCH", "/capture/status", Some(r#"{"capture_enabled":false}"#)),
+            (
+                "PATCH",
+                "/capture/status",
+                Some(r#"{"capture_enabled":false}"#),
+            ),
             ("GET", "/capture/requests", None),
             ("DELETE", "/capture/requests", None),
             ("GET", "/capture/requests/1", None),
@@ -1246,7 +1269,8 @@ mod tests {
         }
 
         // 2. GET /mitm/ca.crt includes security headers (nosniff + no-store + content-type).
-        let (status, head, body) = raw_http(addr, "GET", "/mitm/ca.crt", Some("topsecret"), None).await;
+        let (status, head, body) =
+            raw_http(addr, "GET", "/mitm/ca.crt", Some("topsecret"), None).await;
         assert_eq!(status, 200);
         assert!(head.contains("content-type: application/x-x509-ca-cert"));
         assert!(head.contains("x-content-type-options: nosniff"));
@@ -1261,7 +1285,8 @@ mod tests {
             "/capture/requests/not-a-number",
             "/capture/requests/-5",
         ] {
-            let (status, head, body) = raw_http(addr, "GET", bad_path, Some("topsecret"), None).await;
+            let (status, head, body) =
+                raw_http(addr, "GET", bad_path, Some("topsecret"), None).await;
             assert_eq!(status, 400, "{bad_path} must return 400");
             assert!(
                 head.contains("content-type: application/json"),
@@ -1286,11 +1311,26 @@ mod tests {
         assert!(parsed["mitm"].is_null());
 
         // 5. Missing ID returns 404 JSON; invalid PATCH bodies return 400 JSON.
-        let (status, _, body) = raw_http(addr, "GET", "/capture/requests/999", Some("topsecret"), None).await;
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/capture/requests/999",
+            Some("topsecret"),
+            None,
+        )
+        .await;
         assert_eq!(status, 404);
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["message"], "Not found");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["message"],
+            "Not found"
+        );
 
-        for bad_body in ["{}", r#"{"unknown":true}"#, r#"{"capture_enabled":"yes"}"#, "not-json"] {
+        for bad_body in [
+            "{}",
+            r#"{"unknown":true}"#,
+            r#"{"capture_enabled":"yes"}"#,
+            "not-json",
+        ] {
             let (status, _, body) = raw_http(
                 addr,
                 "PATCH",
@@ -1300,7 +1340,10 @@ mod tests {
             )
             .await;
             assert_eq!(status, 400, "PATCH {bad_body} must return 400");
-            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["message"], "Bad request");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["message"],
+                "Bad request"
+            );
         }
 
         server.abort();

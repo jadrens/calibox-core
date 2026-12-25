@@ -43,8 +43,12 @@ impl ConnDriver {
                 // Late physical arrival of a packet previously recovered via FEC
                 // (e.g. Wi-Fi jitter reordering). Record physical reception so the
                 // sender deducts this spurious FEC loss, without re-delivering frames.
-                self.ack_rx
-                    .on_physical_recv(full_pn, false, (hdr.flags & FLAG_FEC_REPAIR) != 0, now);
+                self.ack_rx.on_physical_recv(
+                    full_pn,
+                    false,
+                    (hdr.flags & FLAG_FEC_REPAIR) != 0,
+                    now,
+                );
             }
             return;
         }
@@ -53,9 +57,7 @@ impl ConnDriver {
         let Ok(frames) = decode_frames_bytes(&plain) else {
             return;
         };
-        if self.mode.is_retransmit()
-            && !frames.is_empty()
-            && frames.iter().all(|f| f.is_fec_only())
+        if self.mode.is_retransmit() && !frames.is_empty() && frames.iter().all(|f| f.is_fec_only())
         {
             self.fec_frames_rejected += frames.len() as u64;
             return;
@@ -311,9 +313,7 @@ impl ConnDriver {
                 needed,
             } => {
                 if let ModeController::Fec {
-                    fec_enc,
-                    optimizer,
-                    ..
+                    fec_enc, optimizer, ..
                 } = &mut self.ctrl
                 {
                     let allow_fb = fec_enc.active()
@@ -382,13 +382,9 @@ impl ConnDriver {
         rank_deficit: u16,
         now: Instant,
     ) {
-        let outcome = self.arq.on_ack_received(
-            largest_acked,
-            ack_delay_us,
-            recv_ranges,
-            fec_ranges,
-            now,
-        );
+        let outcome =
+            self.arq
+                .on_ack_received(largest_acked, ack_delay_us, recv_ranges, fec_ranges, now);
 
         // Check PMTUD probe acknowledgement
         if let Some((probe_pn, probe_mtu)) = self.pmtud_probe_pn
@@ -656,11 +652,8 @@ impl ConnDriver {
                     } else {
                         outcome.burst_len_sample.max(1.0)
                     };
-                    apply_decision = Some(optimizer.on_loss_onset(
-                        instant_loss,
-                        burst_len,
-                        rank_deficit,
-                    ));
+                    apply_decision =
+                        Some(optimizer.on_loss_onset(instant_loss, burst_len, rank_deficit));
                 }
 
                 if apply_decision.is_none() && plan_changed {
@@ -682,9 +675,9 @@ impl ConnDriver {
                     let target_bps = match *fec_policy {
                         FecPolicy::Off => 0,
                         FecPolicy::Fixed => *fec_fixed_redundancy_bps,
-                        FecPolicy::Auto => {
-                            (optimizer.repair_share() * 10_000.0).round().clamp(0.0, 6500.0) as u16
-                        }
+                        FecPolicy::Auto => (optimizer.repair_share() * 10_000.0)
+                            .round()
+                            .clamp(0.0, 6500.0) as u16,
                     };
                     if target_bps.abs_diff(*last_redundancy_bps) >= 50
                         || (target_bps == 0 && *last_redundancy_bps != 0)
@@ -728,7 +721,9 @@ impl ConnDriver {
                     self.save_path_profile(self.peer_addr.ip());
                 }
                 self.retx_peak = None;
-            } else if !self.peer_ip_migrated && !is_resuming && (just_confirmed_decline || periodic_due)
+            } else if !self.peer_ip_migrated
+                && !is_resuming
+                && (just_confirmed_decline || periodic_due)
             {
                 if periodic_due {
                     self.last_retx_save_rtt = self.retx_rtt_count;

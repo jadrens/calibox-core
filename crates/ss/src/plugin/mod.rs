@@ -306,16 +306,17 @@ pub(crate) fn build_client_sip003(
     chained: bool,
 ) -> Result<ClientPlugin> {
     let program = program.trim();
-    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
-    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    ensure!(
+        !program.is_empty(),
+        "SIP003 plugin executable must not be empty"
+    );
+    ensure!(
+        program != "shadow-tls",
+        "shadow-tls plugin is not supported"
+    );
     ensure!(!chained, "external SIP003 cannot use dialer-proxy");
     let opts_str = plugin_opts.map(PluginOpts::to_sip003_string);
-    let proc = Sip003Process::spawn_client(
-        program,
-        server_host,
-        server_port,
-        opts_str.as_deref(),
-    )?;
+    let proc = Sip003Process::spawn_client(program, server_host, server_port, opts_str.as_deref())?;
     Ok(ClientPlugin::External(Arc::new(proc)))
 }
 
@@ -371,8 +372,14 @@ pub(crate) fn build_server_sip003(
     plugin_opts: Option<&PluginOpts>,
 ) -> Result<ServerPlugin> {
     let program = program.trim();
-    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
-    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    ensure!(
+        !program.is_empty(),
+        "SIP003 plugin executable must not be empty"
+    );
+    ensure!(
+        program != "shadow-tls",
+        "shadow-tls plugin is not supported"
+    );
     let opts = plugin_opts.map(PluginOpts::to_sip003_string);
     Ok(ServerPlugin::External {
         program: program.to_owned(),

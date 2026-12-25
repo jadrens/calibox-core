@@ -129,7 +129,11 @@ impl RawCarrier {
                 .map_or(u16::MAX, |(_, mtu)| mtu)
         };
         let endpoint = Endpoint {
-            role: if is_server { Role::Server } else { Role::Client },
+            role: if is_server {
+                Role::Server
+            } else {
+                Role::Client
+            },
             port,
             mtu_v4: mtu(use_v4, false),
             mtu_v6: mtu(use_v6, true),
@@ -164,7 +168,10 @@ impl RawCarrier {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
-                    format!("adtp-ftcp-raw carrier on {} cannot reach {dst}", self.local_addr),
+                    format!(
+                        "adtp-ftcp-raw carrier on {} cannot reach {dst}",
+                        self.local_addr
+                    ),
                 )
             })
     }
@@ -226,7 +233,12 @@ impl RawCarrier {
     }
 
     /// Send segments without waiting, returning the error if the kernel took none.
-    fn send_now(&self, src: IpAddr, dst: SocketAddr, segs: &[(Encoded, &[u8])]) -> Option<io::Error> {
+    fn send_now(
+        &self,
+        src: IpAddr,
+        dst: SocketAddr,
+        segs: &[(Encoded, &[u8])],
+    ) -> Option<io::Error> {
         let pair = match self.pair(dst) {
             Ok(pair) => pair,
             Err(e) => return Some(e),

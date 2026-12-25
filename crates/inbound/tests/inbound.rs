@@ -204,7 +204,9 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
         "ip route add local default dev lo table 100",
         &format!("nft '{rules}'"),
     ] {
-        let output = std::process::Command::new("sh").args(["-c", command]).output()?;
+        let output = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()?;
         anyhow::ensure!(output.status.success(), "{command}: {output:?}");
     }
 

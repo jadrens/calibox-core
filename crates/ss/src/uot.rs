@@ -376,7 +376,8 @@ where
         }
     }
     loop {
-        let Ok(Ok((_, data))) = timeout(IDLE, frame_reader.read_frame(&mut reader, false)).await else {
+        let Ok(Ok((_, data))) = timeout(IDLE, frame_reader.read_frame(&mut reader, false)).await
+        else {
             return Ok(());
         };
         let reply = timeout(SETUP_TIMEOUT, handler.exchange(flow.clone(), data)).await??;

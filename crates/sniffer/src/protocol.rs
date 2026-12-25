@@ -58,7 +58,9 @@ impl Protocol {
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|protocol| protocol.as_str() == name)
+        Self::ALL
+            .into_iter()
+            .find(|protocol| protocol.as_str() == name)
     }
 }
 
@@ -111,7 +113,9 @@ impl ProtocolSet {
     }
 
     pub fn first(self) -> Option<Protocol> {
-        Protocol::ALL.into_iter().find(|protocol| self.contains(*protocol))
+        Protocol::ALL
+            .into_iter()
+            .find(|protocol| self.contains(*protocol))
     }
 
     pub fn without(self, other: Self) -> Self {
@@ -127,7 +131,9 @@ impl From<Protocol> for ProtocolSet {
 
 impl FromIterator<Protocol> for ProtocolSet {
     fn from_iter<T: IntoIterator<Item = Protocol>>(protocols: T) -> Self {
-        protocols.into_iter().fold(Self::NONE, |set, protocol| set | protocol.into())
+        protocols
+            .into_iter()
+            .fold(Self::NONE, |set, protocol| set | protocol.into())
     }
 }
 
@@ -161,7 +167,10 @@ mod tests {
         }
         assert_eq!(set, ProtocolSet::ALL);
         assert_eq!(set, Protocol::ALL.into_iter().collect());
-        assert_eq!(set.without(Protocol::Tls.into()) & Protocol::Tls.into(), ProtocolSet::NONE);
+        assert_eq!(
+            set.without(Protocol::Tls.into()) & Protocol::Tls.into(),
+            ProtocolSet::NONE
+        );
         assert_eq!(Protocol::parse("ftp"), None);
     }
 }

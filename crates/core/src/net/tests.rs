@@ -164,8 +164,8 @@ mod unix_tests {
         assert!(only_v6.local_udp_addr(false).is_ok());
         assert!(only_v6.local_udp_addr(true).is_err());
 
-        let dual = BindOptions::default()
-            .with_ips(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST));
+        let dual =
+            BindOptions::default().with_ips(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST));
         assert_eq!(dual.filter_addresses(&[v4, v6]).unwrap(), vec![v4, v6]);
 
         assert!(validate_interface_name("eth0").is_ok());
@@ -285,9 +285,15 @@ mod unix_tests {
     #[test]
     fn resolve_udp_buffer_size_prefers_explicit_configured_value() {
         // Explicit smaller configured buffer overrides larger preferred value.
-        assert_eq!(resolve_udp_buffer_size(64 * 1024, 4 * 1024 * 1024), 64 * 1024);
+        assert_eq!(
+            resolve_udp_buffer_size(64 * 1024, 4 * 1024 * 1024),
+            64 * 1024
+        );
         // Explicit larger configured buffer overrides smaller preferred value.
-        assert_eq!(resolve_udp_buffer_size(8 * 1024 * 1024, 1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(
+            resolve_udp_buffer_size(8 * 1024 * 1024, 1024 * 1024),
+            8 * 1024 * 1024
+        );
         // Zero configured value falls back to preferred.
         assert_eq!(resolve_udp_buffer_size(0, 4 * 1024 * 1024), 4 * 1024 * 1024);
         assert_eq!(resolve_udp_buffer_size(0, 0), 0);
@@ -311,7 +317,8 @@ mod unix_tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let client = client.unwrap();
         let _server = accepted.unwrap();
         apply_tcp_stream_options(&client);

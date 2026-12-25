@@ -125,9 +125,7 @@ pub(crate) fn build_key(
         network: mask
             .network
             .then(|| ctx.network.to_ascii_lowercase().into_boxed_str()),
-        inbound: mask
-            .inbound
-            .then(|| ctx.inbound.as_str().into()),
+        inbound: mask.inbound.then(|| ctx.inbound.as_str().into()),
         process: if mask.process {
             #[cfg(windows)]
             {
@@ -195,7 +193,10 @@ pub(crate) fn coarse_now() -> Instant {
     {
         static START: std::sync::OnceLock<(Instant, Duration)> = std::sync::OnceLock::new();
         let coarse = || {
-            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             // SAFETY: `time` is valid for writing.
             let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut time) };
             (result == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
@@ -531,7 +532,12 @@ impl AdaptiveRouteCache {
     /// Return `(entries, current_cap, hits, misses)`.
     pub fn metrics(&self) -> (usize, usize, u64, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (state.entries.len(), state.current_cap, state.hits, state.misses)
+        (
+            state.entries.len(),
+            state.current_cap,
+            state.hits,
+            state.misses,
+        )
     }
 }
 
@@ -627,7 +633,10 @@ mod tests {
             cache.insert(k, "PROXY", Arc::clone(&info), now);
         }
         let (_, cap, _, _) = cache.metrics();
-        assert!(cap >= 16 && cap <= 32, "expected growth up to max_cap, got {cap}");
+        assert!(
+            cap >= 16 && cap <= 32,
+            "expected growth up to max_cap, got {cap}"
+        );
     }
 
     #[test]
@@ -682,7 +691,10 @@ mod tests {
         assert!(cache.maintain(t1, Duration::from_secs(60)));
         let (len, cap_after, _, _) = cache.metrics();
         assert_eq!(len, 0);
-        assert!(cap_after < cap_peak, "cap {cap_after} should be < {cap_peak}");
+        assert!(
+            cap_after < cap_peak,
+            "cap {cap_after} should be < {cap_peak}"
+        );
 
         while cache.metrics().1 > 4 {
             cache.maintain(t1, Duration::from_secs(60));
@@ -704,9 +716,17 @@ mod tests {
         let k1 = host_key("a.example");
         let k2 = host_key("b.example");
         cache.insert(k1.clone(), "PROXY", dummy_info("PROXY"), t0);
-        cache.insert(k2.clone(), "DIRECT", dummy_info("DIRECT"), t0 + Duration::from_secs(5));
+        cache.insert(
+            k2.clone(),
+            "DIRECT",
+            dummy_info("DIRECT"),
+            t0 + Duration::from_secs(5),
+        );
 
-        assert_eq!(cache.get(&k1, t0 + Duration::from_secs(9)).unwrap().0, "PROXY");
+        assert_eq!(
+            cache.get(&k1, t0 + Duration::from_secs(9)).unwrap().0,
+            "PROXY"
+        );
         // At t0+10s, k1 is expired while k2 is still valid.
         assert!(cache.get(&k1, t0 + Duration::from_secs(10)).is_none());
         assert_eq!(cache.metrics().0, 1);
@@ -826,14 +846,34 @@ mod tests {
                 path,
                 ..Default::default()
             };
-            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL, Detected::default())
+            build_key(
+                mask,
+                &ctx,
+                Some("example.com"),
+                None,
+                &owner,
+                OwnerLookup::ALL,
+                Detected::default(),
+            )
         };
         let lower_path = Some(PathBuf::from("/opt/app/bin"));
-        assert_ne!(key(Some("bin"), lower_path.clone()), key(Some("bin"), Some("/opt/App/bin".into())));
-        assert_ne!(key(Some("app"), lower_path.clone()), key(Some("App"), lower_path));
+        assert_ne!(
+            key(Some("bin"), lower_path.clone()),
+            key(Some("bin"), Some("/opt/App/bin".into()))
+        );
+        assert_ne!(
+            key(Some("app"), lower_path.clone()),
+            key(Some("App"), lower_path)
+        );
 
-        let k_raw_a = key(None, Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xff/bin"))));
-        let k_raw_b = key(None, Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xfe/bin"))));
+        let k_raw_a = key(
+            None,
+            Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xff/bin"))),
+        );
+        let k_raw_b = key(
+            None,
+            Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xfe/bin"))),
+        );
         assert_ne!(k_raw_a, k_raw_b);
         assert_eq!(k_raw_a.process_path.as_deref(), Some(&b"/opt/\xff/bin"[..]));
         assert_eq!(k_raw_b.process_path.as_deref(), Some(&b"/opt/\xfe/bin"[..]));
@@ -888,10 +928,26 @@ mod tests {
         };
         let (owner_a, owner_b) = (owner("curl", 100), owner("wget", 200));
         let key_a = |mask| {
-            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL, Detected::default())
+            build_key(
+                mask,
+                &ctx_a,
+                Some("example.com"),
+                None,
+                &owner_a,
+                OwnerLookup::ALL,
+                Detected::default(),
+            )
         };
         let key_b = |mask| {
-            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL, Detected::default())
+            build_key(
+                mask,
+                &ctx_b,
+                Some("example.com"),
+                None,
+                &owner_b,
+                OwnerLookup::ALL,
+                Detected::default(),
+            )
         };
 
         // Empty mask: all unreferenced context differences collapse to the same key.
@@ -901,12 +957,30 @@ mod tests {
 
         // Enabling each individual flag isolates that dimension.
         let flags = [
-            CacheKeyMask { network: true, ..Default::default() },
-            CacheKeyMask { inbound: true, ..Default::default() },
-            CacheKeyMask { process: true, ..Default::default() },
-            CacheKeyMask { uid: true, ..Default::default() },
-            CacheKeyMask { source_ip: true, ..Default::default() },
-            CacheKeyMask { user: true, ..Default::default() },
+            CacheKeyMask {
+                network: true,
+                ..Default::default()
+            },
+            CacheKeyMask {
+                inbound: true,
+                ..Default::default()
+            },
+            CacheKeyMask {
+                process: true,
+                ..Default::default()
+            },
+            CacheKeyMask {
+                uid: true,
+                ..Default::default()
+            },
+            CacheKeyMask {
+                source_ip: true,
+                ..Default::default()
+            },
+            CacheKeyMask {
+                user: true,
+                ..Default::default()
+            },
         ];
         for mask in flags {
             let ka = key_a(mask);

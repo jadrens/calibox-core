@@ -439,7 +439,10 @@ fn validate_adtp_ftcp_tun_conflicts(
             && !val.is_null()
         {
             let tun_name = val.as_str().with_context(|| {
-                format!("{role} {}: adtp-ftcp-tun tun-name must be a string", node.name)
+                format!(
+                    "{role} {}: adtp-ftcp-tun tun-name must be a string",
+                    node.name
+                )
             })?;
             if !tun_name.is_empty() {
                 if let Some(tun) = tun {

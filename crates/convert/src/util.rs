@@ -83,7 +83,9 @@ pub(crate) fn object<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a M
 }
 
 pub(crate) fn array<'a>(map: &'a Map<String, Value>, key: &str) -> &'a [Value] {
-    map.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    map.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Whether a field is set to something other than null, false, zero or an empty value.

@@ -122,10 +122,8 @@ pub(super) fn apply_clamp(rate: u64, clamp: Option<(u64, Instant)>, now: Instant
     if let Some((base, until)) = clamp
         && now < until
     {
-        let lo = ((u128::from(base) * 3) / 4)
-            .min(u128::from(u64::MAX)) as u64;
-        let hi = ((u128::from(base) * 5) / 4)
-            .min(u128::from(u64::MAX)) as u64;
+        let lo = ((u128::from(base) * 3) / 4).min(u128::from(u64::MAX)) as u64;
+        let hi = ((u128::from(base) * 5) / 4).min(u128::from(u64::MAX)) as u64;
         let lo = lo.max(16_384);
         let hi = hi.max(lo);
         return rate.clamp(lo, hi);
@@ -160,8 +158,8 @@ impl InitialTrain {
         }
         self.bytes = self.bytes.saturating_add(acked);
         if elapsed >= 400 && ((initial / 2).min(8_000)..=initial).contains(&self.bytes) {
-            let est = (u128::from(self.bytes) * 1_035_000 / elapsed)
-                .min(u128::from(u64::MAX)) as u64;
+            let est =
+                (u128::from(self.bytes) * 1_035_000 / elapsed).min(u128::from(u64::MAX)) as u64;
             self.limit = Some(est);
         }
     }

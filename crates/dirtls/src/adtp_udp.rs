@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use calibox_adtp::AdtpConnection;
 use calibox_adtp::dgram_mux::{DgramSendHalf, FragmentAssembler, next_packet_id, send_fragmented};
-use calibox_transport::udp::{Association, Datagram, DatagramRecv, DatagramSend, same_reply_family};
+use calibox_transport::udp::{
+    Association, Datagram, DatagramRecv, DatagramSend, same_reply_family,
+};
 use calibox_transport::{Flow, Handler};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -87,12 +89,7 @@ impl ClientPool {
             .parse::<SocketAddr>()
             .ok();
         let addr_bytes = vless::address(&flow)?;
-        let source_key: SourceKey = (
-            conn.cid(),
-            flow.inbound.clone(),
-            flow.user,
-            flow.source,
-        );
+        let source_key: SourceKey = (conn.cid(), flow.inbound.clone(), flow.user, flow.source);
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
 
         let (shared_session, sid, shared_key) = {
@@ -101,9 +98,7 @@ impl ClientPool {
                 table.associations < MAX_ASSOCIATIONS,
                 "VLESS ADTP UDP association limit reached"
             );
-            table
-                .sessions
-                .retain(|_, s| Arc::strong_count(s) > 1);
+            table.sessions.retain(|_, s| Arc::strong_count(s) > 1);
             let joined = target_ip.and_then(|target| {
                 let sid = *table.sources.get(&source_key)?;
                 let sess = table.sessions.get(&sid)?.clone();

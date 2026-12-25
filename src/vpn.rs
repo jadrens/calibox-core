@@ -72,10 +72,12 @@ impl Platform for Host {
             u32::try_from(uid).ok()
         });
         if let Some(uid) = host_uid {
-            let name = inspect_process.then(|| {
-                resolve_package_cb(self.0.resolve_package, self.0.context, uid)
-                    .or_else(|| calibox_linux::android_package_for_uid(uid))
-            }).flatten();
+            let name = inspect_process
+                .then(|| {
+                    resolve_package_cb(self.0.resolve_package, self.0.context, uid)
+                        .or_else(|| calibox_linux::android_package_for_uid(uid))
+                })
+                .flatten();
             return Some(SocketOwner {
                 uid,
                 name,

@@ -13,13 +13,18 @@ use rustls::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
     crypto::{CryptoProvider, aws_lc_rs},
-    pki_types::{CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+    pki_types::{
+        CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime, pem::PemObject,
+    },
     server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
     sign::CertifiedKey,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream, server::TlsStream as ServerTlsStream};
+use tokio_rustls::{
+    TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream,
+    server::TlsStream as ServerTlsStream,
+};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer};
 
 #[derive(Clone, Deserialize)]
@@ -354,8 +359,8 @@ fn decode_ech_config(raw: &str) -> Result<EchConfig> {
 
 pub(crate) fn build_connector(tls: &ClientTls, default_server: &str) -> Result<TlsConnectorWrap> {
     let sni = tls.server_name.as_deref().unwrap_or(default_server);
-    let server_name =
-        ServerName::try_from(sni.to_owned()).map_err(|_| anyhow::anyhow!("invalid TLS server-name"))?;
+    let server_name = ServerName::try_from(sni.to_owned())
+        .map_err(|_| anyhow::anyhow!("invalid TLS server-name"))?;
 
     if tls.skip_cert_verify {
         ensure!(
@@ -392,8 +397,7 @@ pub(crate) fn build_connector(tls: &ClientTls, default_server: &str) -> Result<T
     } else {
         let mut roots = RootCertStore::empty();
         if tls.ca_file.is_some() || tls.ca.is_some() {
-            let ca_certs =
-                load_cert_source(tls.ca_file.as_ref(), tls.ca.as_ref(), "trusted CA")?;
+            let ca_certs = load_cert_source(tls.ca_file.as_ref(), tls.ca.as_ref(), "trusted CA")?;
             for cert in ca_certs {
                 roots.add(cert).context("invalid CA certificate")?;
             }
@@ -464,8 +468,6 @@ impl ServerCertVerifier for NoCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }

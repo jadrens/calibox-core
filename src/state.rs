@@ -602,8 +602,10 @@ pub(crate) fn is_valid_override_key(key: &str) -> bool {
 }
 
 pub(crate) fn override_key_needs_generation_reload(key: &str) -> bool {
-    matches!(key, "allow-lan" | "tun-enable" | "tun.enable" | "tun" | "tun-patch" | "dns" | "dns-patch")
-        || key.starts_with("tun.")
+    matches!(
+        key,
+        "allow-lan" | "tun-enable" | "tun.enable" | "tun" | "tun-patch" | "dns" | "dns-patch"
+    ) || key.starts_with("tun.")
         || key.starts_with("dns.")
 }
 
@@ -1407,8 +1409,7 @@ impl StatStore {
             }
         }
         {
-            let mut acc_stmt =
-                conn.prepare("SELECT name, upload, download FROM stat_accounts")?;
+            let mut acc_stmt = conn.prepare("SELECT name, upload, download FROM stat_accounts")?;
             let rows = acc_stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1465,9 +1466,8 @@ impl StatStore {
             }
         }
         {
-            let mut meta_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO stat_meta (key, value) VALUES (?1, ?2)",
-            )?;
+            let mut meta_stmt =
+                tx.prepare_cached("INSERT OR REPLACE INTO stat_meta (key, value) VALUES (?1, ?2)")?;
             let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
             meta_stmt.execute(params!["closed_total", clamp(snap.closed_total)])?;
             meta_stmt.execute(params!["global_up", clamp(snap.global_up)])?;
@@ -1715,9 +1715,21 @@ mod tests {
             false
         )?);
         let entries = store.list_entries()?;
-        assert!(entries.iter().any(|e| e.key == "dns.ipv6" && e.value == serde_json::json!(false)));
-        assert!(entries.iter().any(|e| e.key == "tun.mtu" && e.value == serde_json::json!(1400)));
-        assert!(entries.iter().any(|e| e.key == "stats.persist" && e.value == serde_json::json!(true)));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "dns.ipv6" && e.value == serde_json::json!(false))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "tun.mtu" && e.value == serde_json::json!(1400))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "stats.persist" && e.value == serde_json::json!(true))
+        );
 
         assert_eq!(store.remove_key("unknown-field")?, None);
         assert_eq!(store.remove_key("dns.ipv6")?, Some(true));
