@@ -38,7 +38,7 @@ Loading needs root and Linux 5.15 or later (6.0 or later on arm64). Under system
 
 When a connection has negotiated ECN, `cb_bbr*` responds to congestion marks. Linux does not request ECN on outgoing connections by default. Set `net.ipv4.tcp_ecn=1` to enable it.
 
-On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/kernel/module/tcp-cc` provides `cb_bbr*` and `cb_brutal` with every option on this page. Until then the OS default is kept. New connections use it once it is loaded, without restarting calibox.
+On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/kernel/module/tcp-cc` provides `cb_bbr*` and `cb_brutal` with every option on this page. The module can be built into calibox, see `tools/kernel/module/tcp-cc/README.md`. It is then loaded automatically when a node uses it, calibox has root and the kernel version is exactly the same. If the phone restarts unexpectedly after that, it is no longer loaded automatically. Until it is loaded the OS default is kept. New connections use it once it is loaded, without restarting calibox.
 
 **`algorithm`**: `string`
 

@@ -84,7 +84,7 @@ Lists functions that were turned off or changed because the core lacks a privile
 | `priv.socket_bind.ignore_interface`, `priv.socket_bind.ignore_mark` | `interface-name` or `routing-mark` is ignored |
 | `priv.icmp.local`, `priv.icmp.blackhole` | ICMP is answered locally or dropped |
 | `priv.tcp_cc.kernel_default` | `tcp-congestion` is ignored on this platform |
-| `tcp_cc.not_loaded` | The eBPF congestion control could not be loaded |
+| `tcp_cc.not_loaded` | The eBPF congestion control, or the kernel module built in on Android, could not be loaded |
 
 | Field in `capabilities` | Description |
 | --- | --- |

@@ -209,9 +209,9 @@ impl Platform for Native {
     }
 }
 
-/// Loads the eBPF congestion controls if a node uses them. Without them connections fall back to the
-/// kernel's own, so a failure is only a warning.
-#[cfg(target_os = "linux")]
+/// Loads the eBPF congestion controls, or on Android the kernel module of this build, if a node uses
+/// them. Without them connections fall back to the kernel's own, so a failure is only a warning.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn load_congestion_controls(
     cfg: &calibox_config::Config,
 ) -> Option<calibox_transport::privilege::RuntimeWarning> {
@@ -221,32 +221,43 @@ pub(crate) fn load_congestion_controls(
         .map(|inbound| ("inbound", &inbound.node))
         .chain(cfg.outbounds.iter().map(|node| ("outbound", node)))
         .find(|(_, node)| node.uses_ebpf_congestion())?;
-    match calibox_tcp_cc::ensure_loaded() {
-        Ok(calibox_tcp_cc::Status::Present) => None,
-        Ok(status) => {
+    let error = load(cfg).err()?;
+    let message =
+        format!("cb_bbr and cb_brutal are not loaded, connections use the kernel's: {error:#}");
+    tracing::warn!(code = "tcp_cc.not_loaded", "{message}");
+    return Some(calibox_transport::privilege::RuntimeWarning::privilege(
+        "tcp_cc.not_loaded",
+        "tcp-cc",
+        format!("{scope}:{}", node.name),
+        [],
+        "kernel-default",
+        Some("ebpf".to_owned()),
+        Some("kernel".to_owned()),
+        message,
+    ));
+
+    #[cfg(target_os = "linux")]
+    fn load(_: &calibox_config::Config) -> Result<()> {
+        let status = calibox_tcp_cc::ensure_loaded()?;
+        if status != calibox_tcp_cc::Status::Present {
             tracing::info!(?status, "eBPF TCP congestion control loaded");
-            None
         }
-        Err(error) => {
-            let message = format!(
-                "eBPF TCP congestion control is not loaded, connections use the kernel's: {error:#}"
-            );
-            tracing::warn!(code = "tcp_cc.not_loaded", "{message}");
-            Some(calibox_transport::privilege::RuntimeWarning::privilege(
-                "tcp_cc.not_loaded",
-                "tcp-cc",
-                format!("{scope}:{}", node.name),
-                [],
-                "kernel-default",
-                Some("ebpf".to_owned()),
-                Some("kernel".to_owned()),
-                message,
-            ))
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn load(cfg: &calibox_config::Config) -> Result<()> {
+        use anyhow::Context as _;
+        let data_dir = cfg.config.data_dir.as_ref().context("missing data-dir")?;
+        let status = calibox_kernel_module::ensure_loaded(data_dir)?;
+        if status == calibox_kernel_module::Status::Loaded {
+            tracing::info!("TCP congestion control module loaded");
         }
+        Ok(())
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn load_congestion_controls(
     _: &calibox_config::Config,
 ) -> Option<calibox_transport::privilege::RuntimeWarning> {

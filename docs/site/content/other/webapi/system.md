@@ -84,7 +84,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | `priv.socket_bind.ignore_interface`、`priv.socket_bind.ignore_mark` | 忽略 `interface-name` 或 `routing-mark` |
 | `priv.icmp.local`、`priv.icmp.blackhole` | ICMP 由本地应答，或被丢弃 |
 | `priv.tcp_cc.kernel_default` | 当前平台上忽略 `tcp-congestion` |
-| `tcp_cc.not_loaded` | 未能加载 eBPF 拥塞控制 |
+| `tcp_cc.not_loaded` | 未能加载 eBPF 拥塞控制，或 Android 上内置的内核模块 |
 
 | `capabilities` 中的字段 | 说明 |
 | --- | --- |

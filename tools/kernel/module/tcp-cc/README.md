@@ -85,7 +85,32 @@ export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 
 2026-12-24 及更早的模块没有 `release` 命令，存在这种连接时仍需重启一次才能换下。
 
-## 加载
+## 内置到 calibox
+
+默认不内置。把模块以手机的 `uname -r` 命名，放进一个目录，编译时用 `CALIBOX_KERNEL_MODULES` 指定。可以放多个内核的模块：
+
+```sh
+mkdir -p modules
+cp build/tcp_cbcc.ko modules/5.15.189-android13-8-00012-g742fd6fce289-ab14327796.ko
+CALIBOX_KERNEL_MODULES=$PWD/modules cargo build --release --target aarch64-linux-android
+```
+
+模块内只记录了内核的提交，因此完整版本取自文件名。提交不一致时编译失败。
+
+calibox 启动或重载时，以下条件全部满足才加载：
+
+- 配置中有节点使用 `cb_bbr*` 或 `cb_brutal`。
+- 有 root，`uname -r` 与文件名完全一致。
+- 内核中还没有 `cb_bbr`。
+- 同一个模块没有造成过异常重启，本次开机后也没有被手动卸载。
+
+加载前后的状态写入数据目录的 `kernel-module`。重启后如果加载没有完成，或 `sys.boot.reason` 不是正常重启（如 `kernel_panic`、`watchdog`、长按电源键），就不再加载这个模块。原因未知时也按异常处理。换成新编译的模块会重新尝试，也可以删除该文件。没有加载时，警告 `tcp_cc.not_loaded` 会说明原因。
+
+更新 calibox 不会替换正在使用的旧模块，重启手机或先运行 `unload.sh` 后才会加载新的。
+
+`test/autoload.sh` 在模拟器中测试以上行为。
+
+## 手动加载
 
 需要 root，不需要解锁 Bootloader。模块只进入内存，不写任何分区，重启即消失。
 
