@@ -247,9 +247,10 @@ async fn direct_lab_works_as_dialer_proxy_for_socks5_outbound() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     });
 
-    // Upstream SOCKS5 server started via calibox-core.
-    let dir = tempfile::tempdir()?;
-    let upstream_cfg = dir.path().join("upstream.yaml");
+    // Upstream SOCKS5 server started via calibox-core. A core keeps its databases next to its
+    // configuration, so each of the two needs a folder of its own.
+    let (dir, upstream_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let upstream_cfg = upstream_dir.path().join("upstream.yaml");
     std::fs::write(
         &upstream_cfg,
         format!(
