@@ -527,6 +527,7 @@ name = "calibox-convert"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "regex",
  "serde_json",
  "url",
 ]
@@ -679,6 +680,7 @@ name = "calibox-group"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "http",
  "parking_lot",
  "serde",
  "serde_json",

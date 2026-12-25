@@ -99,7 +99,6 @@ calibox-core convert -o config.yaml profile.json
 | VMess、Trojan、TUIC 节点，gRPC 传输，以及核心不支持的其他内容 | 略过 |
 | Xray 和 sing-box 配置中未启用 Vision 的 REALITY | 略过 |
 | 前置代理被略过的节点 | 同样略过，不会改为直连 |
-| 自动分组（`url-test`、`urltest`、负载均衡器） | 变成 `select` 分组 |
 | TUN 设置 | 不转换 |
 
 略过的内容在 stderr 中以 `warning:` 行列出．没有剩下任何支持的节点时，不会写出结果，退出码为 `1`．

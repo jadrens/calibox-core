@@ -2947,3 +2947,209 @@ mod protocol_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mihomo_groups_tests {
+    use super::*;
+    use crate::platform::Native;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_delay_server(delay_ms: u64, status: u16) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let resp = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn url_test_fix_unfix_and_delay_api() -> Result<()> {
+        let (port_ok, srv_ok) = spawn_delay_server(5, 204).await;
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+  - {{ name: n3, type: direct }}
+groups:
+  - name: auto
+    type: url-test
+    url: http://127.0.0.1:{port_ok}/generate_204
+    expected-status: 204
+    enable-hidden: true
+    tolerance: 20
+    proxies: [n1, n2, n3]
+  - name: lb
+    type: load-balance
+    strategy: round-robin
+    proxies: [n1, n2]
+route:
+  - MATCH,auto
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+
+        let proxies = Control::proxies(&engine);
+        assert_eq!(proxies["auto"]["type"], "URLTest");
+        assert_eq!(proxies["auto"]["hidden"], true);
+        assert_eq!(
+            proxies["auto"]["testUrl"],
+            format!("http://127.0.0.1:{port_ok}/generate_204")
+        );
+        assert_eq!(proxies["auto"]["expectedStatus"], "204");
+        assert_eq!(proxies["lb"]["type"], "LoadBalance");
+        assert_eq!(proxies["lb"]["now"], "");
+
+        // load-balance rejects manual select/unselect.
+        assert!(matches!(
+            Control::select(&engine, "lb", "n1"),
+            Err(ControlError::Invalid)
+        ));
+        assert!(matches!(
+            Control::unselect(&engine, "lb"),
+            Err(ControlError::Invalid)
+        ));
+
+        // Fix even if now is already n1.
+        Control::select(&engine, "auto", "n1").unwrap();
+        assert_eq!(Control::proxies(&engine)["auto"]["fixed"], "n1");
+
+        // GET /group/auto/delay without url uses group's configured url and releases fixed.
+        let res = Control::delay(
+            &engine,
+            "auto",
+            true,
+            calibox_webapi::Delay {
+                url: String::new(),
+                timeout: None,
+                expected: None,
+                unified: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res["n1"].as_u64().unwrap() > 0);
+        assert!(Control::proxies(&engine)["auto"].get("fixed").is_none());
+
+        // Fix again, then unselect via DELETE /proxies/auto.
+        Control::select(&engine, "auto", "n3").unwrap();
+        assert_eq!(Control::proxies(&engine)["auto"]["fixed"], "n3");
+        Control::unselect(&engine, "auto").unwrap();
+        assert!(Control::proxies(&engine)["auto"].get("fixed").is_none());
+
+        srv_ok.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn load_balance_switch_preserves_surviving_member_flows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+groups:
+  - name: lb
+    type: load-balance
+    strategy: round-robin
+    proxies: [n1, n2]
+route:
+  - MATCH,lb
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+
+        let tok1 = calibox_transport::CancellationToken::new();
+        let tok2 = calibox_transport::CancellationToken::new();
+        let _g1 = engine.switches.register_tcp(
+            &["n1".into(), "lb".into()],
+            None,
+            tok1.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
+        let _g2 = engine.switches.register_tcp(
+            &["n2".into(), "lb".into()],
+            None,
+            tok2.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
+
+        let changed = engine.groups.update_node_delay("n1", 0);
+        assert_eq!(changed, vec!["lb"]);
+        engine.apply_group_switches(&changed);
+
+        assert!(tok1.is_cancelled(), "flow on dead member must be reset");
+        assert!(
+            !tok2.is_cancelled(),
+            "flow on surviving healthy member must stay alive"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reload_inherits_auto_group_health_and_fixed_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: n1, type: direct }}
+  - {{ name: n2, type: direct }}
+groups:
+  - name: fb
+    type: fallback
+    proxies: [n1, n2]
+route:
+  - MATCH,fb
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine1 = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let _ = engine1.groups.update_node_delay("n1", 0);
+        assert_eq!(engine1.groups.resolve("fb")?, "n2");
+        let _ = engine1.groups.fix_selection("fb", "n2")?;
+
+        let engine2 = Engine::build(&cfg, Arc::new(Native), false, Some(&engine1))?;
+        assert_eq!(engine2.groups.resolve("fb")?, "n2");
+        assert_eq!(Control::proxies(&engine2)["fb"]["fixed"], "n2");
+        Ok(())
+    }
+}

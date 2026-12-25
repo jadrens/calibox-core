@@ -138,6 +138,14 @@ impl Control for Mock {
         Ok(())
     }
 
+    fn unselect(&self, group: &str) -> Result<(), ControlError> {
+        if group != GROUP {
+            return Err(ControlError::NotFound);
+        }
+        self.selected.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn flush_fakeip(&self) -> Result<(), ControlError> {
         self.flushed.store(true, Ordering::Relaxed);
         Ok(())
@@ -345,6 +353,15 @@ async fn selection_checks_bad_input_and_updates_the_snapshot() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(s.get(PATH).await["now"], "香港");
+
+    let res = s
+        .request(Method::DELETE, PATH)
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(s.get(PATH).await["now"], "DIRECT");
 }
 
 #[tokio::test]

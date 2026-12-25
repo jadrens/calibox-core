@@ -47,11 +47,18 @@ pub fn to_clash(config: &Object, warnings: &Warnings) -> Result<Object> {
                     members[..=at].rotate_right(1);
                 }
                 if kind == "urltest" {
-                    b.warn(format!(
-                        "group {tag:?} became a manual group: automatic selection is not supported"
-                    ));
+                    let mut options = Object::new();
+                    copy(outbound, "url", &mut options, "url");
+                    if let Some(secs) = text(outbound, "interval").and_then(seconds) {
+                        options.insert("interval".to_owned(), json!(secs));
+                    }
+                    if let Some(tol) = yaml_u16(outbound.get("tolerance")) {
+                        options.insert("tolerance".to_owned(), json!(tol));
+                    }
+                    b.group_with(tag, tag, "url-test", members, options);
+                } else {
+                    b.group(tag, tag, members);
                 }
-                b.group(tag, tag, members);
             }
             _ => match convert_outbound(kind, outbound, tag, &b) {
                 Ok(proxy) => b.proxy(tag, tag, proxy),

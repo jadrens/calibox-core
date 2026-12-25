@@ -19,9 +19,19 @@ impl Control for Engine {
         &self,
         name: &str,
         group: bool,
-        query: calibox_webapi::Delay,
+        mut query: calibox_webapi::Delay,
     ) -> Result<Value, ControlError> {
         use futures_util::{StreamExt, stream};
+        if group
+            && query.url.trim().is_empty()
+            && let Some((def_url, def_timeout, def_expected)) = self.groups.auto_test_params(name)
+        {
+            query.url = def_url;
+            query.timeout.get_or_insert(def_timeout);
+            if query.expected.is_none() {
+                query.expected = def_expected;
+            }
+        }
         if !(1..=60000).contains(&query.timeout.unwrap_or(5000)) {
             return Err(ControlError::Invalid);
         }
@@ -32,17 +42,25 @@ impl Control for Engine {
                 .resolve(name)
                 .map_err(|_| ControlError::NotFound)?;
             let delay = self.measure(name, &query).await;
+            if self.nodes.contains_key(name) {
+                let changed = self.groups.update_node_delay(name, delay);
+                self.apply_group_switches(&changed);
+            }
             if delay == 0 {
                 return Err(ControlError::Timeout);
             }
             return Ok(json!({"delay":delay}));
         }
+        let kind = self.groups.group_kind(name).ok_or(ControlError::NotFound)?;
         let (_, members, _) = self
             .groups
             .snapshot()
             .into_iter()
             .find(|(key, _, _)| *key == name)
             .ok_or(ControlError::NotFound)?;
+        if kind.supports_fix() {
+            let _ = self.groups.clear_fixed(name);
+        }
         let query = &query;
         let result: HashMap<String, u16> = stream::iter(members.to_vec())
             .map(|member| async move {
@@ -52,7 +70,31 @@ impl Control for Engine {
             .buffer_unordered(self.perf.probe_concurrency.max(1))
             .collect()
             .await;
-        if let Some((_, _, current_selected)) = self
+        if !self.stats.retired.is_cancelled() {
+            let mut leaf_delays = HashMap::new();
+            for (member, &delay) in &result {
+                if self.groups.has_group(member) {
+                    if !self.groups.is_load_balance(member)
+                        && let Ok(leaf) = self.groups.resolve(member)
+                    {
+                        leaf_delays.entry(leaf).or_insert(delay);
+                    }
+                } else {
+                    leaf_delays.insert(member.clone(), delay);
+                }
+            }
+            let changed = self.groups.apply_group_probe_results(name, &leaf_delays);
+            self.apply_group_switches(&changed);
+        }
+        if kind == calibox_group::GroupKind::LoadBalance {
+            let group_delay = result
+                .values()
+                .copied()
+                .filter(|&d| d > 0)
+                .min()
+                .unwrap_or(0);
+            self.history.record_async(name, group_delay).await;
+        } else if let Some((_, _, current_selected)) = self
             .groups
             .snapshot()
             .into_iter()
@@ -337,24 +379,35 @@ impl Control for Engine {
     }
     fn proxies(&self) -> Value {
         let mut result = self.public_nodes.clone();
-        for (name, all, now) in self.groups.snapshot() {
-            let behavior = self
-                .groups
-                .switch_behavior(name)
-                .unwrap_or_default()
-                .as_str();
-            result[name] = json!({
-                "name": name,
-                "type": "Selector",
-                "all": all,
-                "now": now,
-                "switch-behavior": behavior,
+        for snap in self.groups.snapshots() {
+            let mut entry = json!({
+                "name": snap.name,
+                "type": snap.kind.api_type(),
+                "all": snap.all,
+                "now": snap.now,
+                "switch-behavior": snap.switch_behavior.as_str(),
                 "history": []
             });
+            if let Some(fixed) = snap.fixed {
+                entry["fixed"] = json!(fixed);
+            }
+            if snap.hidden {
+                entry["hidden"] = json!(true);
+            }
+            if let Some(icon) = snap.icon {
+                entry["icon"] = json!(icon);
+            }
+            if let Some(url) = snap.test_url {
+                entry["testUrl"] = json!(url);
+            }
+            if let Some(exp) = snap.expected_status {
+                entry["expectedStatus"] = json!(exp);
+            }
+            result[snap.name] = entry;
         }
         for (name, proxy) in result.as_object_mut().unwrap() {
             let history = self.history.get(name);
-            if self.disabled_nodes.contains(name) {
+            if self.disabled_nodes.contains(name) || self.groups.node_alive(name) == Some(false) {
                 proxy["alive"] = json!(false);
             } else if let Some(last) = history.as_array().and_then(|list| list.last()) {
                 proxy["alive"] = json!(last["delay"] != 0);
@@ -425,17 +478,12 @@ impl Control for Engine {
         Ok(())
     }
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
-        if !self
-            .groups
-            .snapshot()
-            .iter()
-            .any(|(key, _, _)| *key == group)
-        {
+        let Some(kind) = self.groups.group_kind(group) else {
             if self.nodes.contains_key(group) || self.dialers.has_group(group) {
                 return Err(ControlError::Invalid);
             }
             return Err(ControlError::NotFound);
-        }
+        };
         if !self.groups.has_member(group, name) {
             return Err(ControlError::Invalid);
         }
@@ -446,29 +494,66 @@ impl Control for Engine {
         } else {
             None
         };
-        let current_direct = self
-            .groups
-            .snapshot()
-            .into_iter()
-            .find(|(key, _, _)| *key == group)
-            .map(|(_, _, now)| now);
-        if current_direct.as_deref() == Some(name) {
-            return Ok(());
+        match kind {
+            calibox_group::GroupKind::Select => {
+                let current_direct = self
+                    .groups
+                    .snapshot()
+                    .into_iter()
+                    .find(|(key, _, _)| *key == group)
+                    .map(|(_, _, now)| now);
+                if current_direct.as_deref() == Some(name) {
+                    return Ok(());
+                }
+                let affected_dialers = self.dialers.select(&self.groups, group, name)?;
+                let behavior = self
+                    .groups
+                    .switch_behavior(group)
+                    .or_else(|| self.dialers.group_behavior(group))
+                    .unwrap_or_default();
+                let affected_opt = self.dialers.has_group(group).then_some(&affected_dialers);
+                self.switches.on_switch(
+                    Some(group),
+                    affected_opt,
+                    behavior,
+                    &self.groups,
+                    &self.dialers,
+                );
+                Ok(())
+            }
+            calibox_group::GroupKind::UrlTest | calibox_group::GroupKind::Fallback => {
+                let changed = self
+                    .groups
+                    .fix_selection(group, name)
+                    .map_err(|_| ControlError::Invalid)?;
+                self.apply_group_switches(&changed);
+                Ok(())
+            }
+            calibox_group::GroupKind::LoadBalance => Err(ControlError::Invalid),
         }
-        let affected_dialers = self.dialers.select(&self.groups, group, name)?;
-        let behavior = self
+    }
+    fn unselect(&self, group: &str) -> Result<(), ControlError> {
+        let Some(kind) = self.groups.group_kind(group) else {
+            if self.nodes.contains_key(group) || self.dialers.has_group(group) {
+                return Err(ControlError::Invalid);
+            }
+            return Err(ControlError::NotFound);
+        };
+        if !kind.supports_fix() {
+            return Err(ControlError::Invalid);
+        }
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let changed = self
             .groups
-            .switch_behavior(group)
-            .or_else(|| self.dialers.group_behavior(group))
-            .unwrap_or_default();
-        let affected_opt = self.dialers.has_group(group).then_some(&affected_dialers);
-        self.switches.on_switch(
-            Some(group),
-            affected_opt,
-            behavior,
-            &self.groups,
-            &self.dialers,
-        );
+            .unfix_selection(group)
+            .map_err(|_| ControlError::Invalid)?;
+        self.apply_group_switches(&changed);
         Ok(())
     }
     fn flush_fakeip(&self) -> Result<(), ControlError> {

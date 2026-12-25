@@ -107,11 +107,25 @@ pub fn to_clash(doc: &Value, warnings: &Warnings) -> Result<Object> {
             .filter(|t| selectors.iter().any(|s| t.starts_with(&scoped(0, s))))
             .cloned()
             .collect();
-        members.extend(text(balancer, "fallbackTag").map(|t| scoped(0, t)));
-        b.warn(format!(
-            "balancer {tag:?} became a manual group: automatic selection is not supported"
-        ));
-        b.group(&balancer_tag(tag), tag, members);
+        let strategy = object(balancer, "strategy").and_then(|s| text(s, "type"));
+        let (kind, options) = match strategy {
+            Some("leastPing" | "leastLoad") => ("url-test", Object::new()),
+            _ => {
+                let mut opts = Object::new();
+                opts.insert("strategy".to_owned(), json!("round-robin"));
+                ("load-balance", opts)
+            }
+        };
+        if let Some(fallback) = text(balancer, "fallbackTag") {
+            let scoped_fb = scoped(0, fallback);
+            if !members.contains(&scoped_fb) {
+                members.push(scoped_fb);
+            }
+            b.warn(format!(
+                "balancer {tag:?}: fallbackTag {fallback:?} added as a group member"
+            ));
+        }
+        b.group_with(&balancer_tag(tag), tag, kind, members, options);
     }
     // The first outbound is the default even when a rule names it explicitly, so both follow
     // the same group.

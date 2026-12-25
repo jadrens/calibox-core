@@ -224,6 +224,7 @@ pub struct Engine {
     config_persist_lock: parking_lot::Mutex<()>,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
+    hc_wake: Arc<tokio::sync::Notify>,
     routing: Arc<AtomicRouting>,
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
@@ -255,12 +256,175 @@ impl Engine {
     pub(crate) fn has_active_tun(&self) -> bool {
         self.has_active_tun
     }
+    pub(crate) fn has_auto_groups(&self) -> bool {
+        self.groups.has_auto_groups()
+    }
     pub fn on_network_changed(&self) {
         self.dns.on_network_changed();
         self.udp_endpoints.clear();
         self.dialers.on_network_changed();
+        self.groups.on_network_changed();
         for node in self.nodes.values() {
             node.on_network_changed();
+        }
+    }
+    pub(crate) fn apply_group_switches(&self, changed: &[String]) {
+        for group in changed {
+            let behavior = self
+                .groups
+                .switch_behavior(group)
+                .or_else(|| self.dialers.group_behavior(group))
+                .unwrap_or_default();
+            self.switches
+                .on_switch(Some(group), None, behavior, &self.groups, &self.dialers);
+        }
+    }
+    pub(crate) async fn run_group_healthcheck_loop(self: Arc<Self>) {
+        use futures_util::{StreamExt, stream};
+
+        let specs = self.groups.auto_group_configs();
+        if specs.is_empty() {
+            return;
+        }
+        let mut next_due: Vec<Option<tokio::time::Instant>> = specs
+            .iter()
+            .map(|spec| (!spec.lazy).then_some(tokio::time::Instant::now()))
+            .collect();
+
+        loop {
+            if self.stats.retired.is_cancelled() {
+                break;
+            }
+            let pending = self.groups.take_pending_probes();
+            let now = tokio::time::Instant::now();
+            let now_ms = calibox_group::now_unix_ms();
+            let mut due_indices = Vec::new();
+            for (i, spec) in specs.iter().enumerate() {
+                if pending.contains(&spec.name) {
+                    due_indices.push(i);
+                } else if next_due[i].is_some_and(|due| due <= now) {
+                    if spec.lazy && !self.groups.is_lazy_active(&spec.name, now_ms) {
+                        next_due[i] = None;
+                        continue;
+                    }
+                    due_indices.push(i);
+                }
+            }
+
+            if !due_indices.is_empty() {
+                #[derive(Clone, Eq, Hash, PartialEq)]
+                struct ProbeKey {
+                    node: String,
+                    url: String,
+                    timeout_ms: u64,
+                    expected: Option<String>,
+                }
+
+                let mut seen_keys = HashSet::new();
+                let mut leaf_jobs = Vec::new();
+                let start_ms = calibox_group::now_unix_ms();
+                for &i in &due_indices {
+                    let spec = &specs[i];
+                    self.groups.mark_probed(&spec.name, start_ms);
+                    for leaf in self.groups.leaf_members(&spec.name) {
+                        let key = ProbeKey {
+                            node: leaf,
+                            url: spec.url.clone(),
+                            timeout_ms: spec.timeout_ms,
+                            expected: spec.expected_status.clone(),
+                        };
+                        if seen_keys.insert(key.clone()) {
+                            leaf_jobs.push(key);
+                        }
+                    }
+                }
+
+                let probe_results: Vec<(ProbeKey, u16)> = stream::iter(leaf_jobs)
+                    .map(|job| {
+                        let engine = Arc::clone(&self);
+                        async move {
+                            if engine.stats.retired.is_cancelled() {
+                                return (job, 0);
+                            }
+                            let query = calibox_webapi::Delay {
+                                url: job.url.clone(),
+                                timeout: Some(job.timeout_ms),
+                                expected: job.expected.clone(),
+                                unified: None,
+                            };
+                            let delay = engine.measure(&job.node, &query).await;
+                            (job, delay)
+                        }
+                    })
+                    .buffer_unordered(self.perf.probe_concurrency.max(1))
+                    .collect()
+                    .await;
+
+                if self.stats.retired.is_cancelled() {
+                    break;
+                }
+
+                let leaf_map: HashMap<ProbeKey, u16> = probe_results.into_iter().collect();
+
+                for &i in &due_indices {
+                    if self.stats.retired.is_cancelled() {
+                        break;
+                    }
+                    let spec = &specs[i];
+                    let mut leaf_delays = HashMap::new();
+                    for leaf in self.groups.leaf_members(&spec.name) {
+                        let key = ProbeKey {
+                            node: leaf.clone(),
+                            url: spec.url.clone(),
+                            timeout_ms: spec.timeout_ms,
+                            expected: spec.expected_status.clone(),
+                        };
+                        let delay = leaf_map.get(&key).copied().unwrap_or(0);
+                        leaf_delays.insert(leaf, delay);
+                    }
+                    let changed = self
+                        .groups
+                        .apply_group_probe_results(&spec.name, &leaf_delays);
+                    self.apply_group_switches(&changed);
+
+                    let group_delay = if spec.kind == calibox_group::GroupKind::LoadBalance {
+                        spec.members
+                            .iter()
+                            .filter_map(|m| self.groups.effective_delay(m))
+                            .filter(|&d| d > 0)
+                            .min()
+                            .unwrap_or(0)
+                    } else {
+                        self.groups
+                            .snapshot()
+                            .into_iter()
+                            .find(|(k, _, _)| *k == spec.name)
+                            .and_then(|(_, _, selected)| self.groups.effective_delay(&selected))
+                            .unwrap_or(0)
+                    };
+                    self.history.record_async(&spec.name, group_delay).await;
+                    next_due[i] = Some(tokio::time::Instant::now() + spec.interval);
+                }
+            }
+
+            let earliest = next_due.iter().filter_map(|&t| t).min();
+            match earliest {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stats.retired.cancelled() => break,
+                        _ = self.hc_wake.notified() => {}
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stats.retired.cancelled() => break,
+                        _ = self.hc_wake.notified() => {}
+                    }
+                }
+            }
         }
     }
     pub(crate) fn set_inactive_tun_template(&mut self, options: &calibox_tun::Config) {

@@ -35,15 +35,21 @@ impl Engine {
                     proxies.push(builtin.into());
                 }
             }
-            selectors.push(calibox_group::Group {
-                name: "GLOBAL".into(),
-                kind: "select".into(),
-                hidden: None,
-                switch_behavior: calibox_group::SwitchBehavior::ResetConn,
-                proxies,
-            });
+            selectors.push(calibox_group::Group::select("GLOBAL", proxies));
         }
         let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
+        let disabled_nodes: HashSet<String> = cfg
+            .outbounds
+            .iter()
+            .filter(|n| n.disabled_reason().is_some())
+            .map(|n| n.name.clone())
+            .collect();
+        groups.set_disabled_nodes(&disabled_nodes);
+        let hc_wake = Arc::new(tokio::sync::Notify::new());
+        {
+            let wake = Arc::clone(&hc_wake);
+            groups.set_wake_hook(Arc::new(move || wake.notify_one()));
+        }
         let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
         let perf = cfg.perf.resolve();
         let select_store = if check {
@@ -66,6 +72,9 @@ impl Engine {
                 }
             }
         };
+        if let Some(prev) = previous.filter(|_| !check) {
+            groups.inherit_runtime_state(&prev.groups, &disabled_nodes);
+        }
         let route_store = if check {
             None
         } else if !cfg.config.persist.route {
@@ -715,16 +724,12 @@ impl Engine {
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
+            hc_wake,
             routing,
             pipeline,
             sniffer,
             mitm,
-            disabled_nodes: cfg
-                .outbounds
-                .iter()
-                .filter(|n| n.disabled_reason().is_some())
-                .map(|n| n.name.clone())
-                .collect(),
+            disabled_nodes,
             capabilities: calibox_transport::privilege::Capabilities::all(),
             warnings: Vec::new(),
         };

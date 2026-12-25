@@ -369,3 +369,109 @@ fn bad_input_is_an_error() {
         );
     }
 }
+
+#[test]
+fn clash_mihomo_groups_and_filters() {
+    let text = r#"
+proxies:
+  - { name: hk-ss, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-128-gcm, password: p }
+  - { name: hk-hy2, type: hy2, server: 192.0.2.2, port: 443, password: p }
+  - { name: us-ss, type: ss, server: 192.0.2.3, port: 8388, cipher: aes-128-gcm, password: p }
+  - { name: jp-socks, type: socks5, server: 192.0.2.4, port: 1080 }
+proxy-groups:
+  - name: auto-hk
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 120
+    timeout: 3000
+    tolerance: 50
+    lazy: true
+    expected-status: 204
+    max-failed-times: 3
+    include-all: true
+    filter: "^hk-"
+    exclude-type: hysteria2
+    icon: "https://example.com/hk.png"
+    hidden: true
+  - name: fb
+    type: fallback
+    interval: 5m
+    proxies: [hk-ss, us-ss]
+  - name: lb-hash
+    type: load-balance
+    strategy: consistent-hashing
+    hash-key: in-user
+    include-all-proxies: true
+    exclude-filter: "^jp-`^hk-hy2$"
+  - name: lb-rr
+    type: load-balance
+    strategy: round-robin
+    hash-key: in-user
+    proxies: [hk-ss, us-ss]
+rules:
+  - MATCH,auto-hk
+"#;
+    let c = run(text);
+    let auto = node(&c, "groups", "auto-hk");
+    assert_eq!(auto["type"], "url-test");
+    assert_eq!(auto["proxies"], json!(["hk-ss"]));
+    assert_eq!(auto["url"], "http://www.gstatic.com/generate_204");
+    assert_eq!(auto["interval"], 120);
+    assert_eq!(auto["timeout"], 3000);
+    assert_eq!(auto["tolerance"], 50);
+    assert_eq!(auto["enable-lazy"], true);
+    assert_eq!(auto["expected-status"], "204");
+    assert_eq!(auto["max-failed-times"], 3);
+    assert_eq!(auto["icon"], "https://example.com/hk.png");
+    assert_eq!(auto["enable-hidden"], true);
+
+    let fb = node(&c, "groups", "fb");
+    assert_eq!(fb["type"], "fallback");
+    assert_eq!(fb["interval"], "5m");
+    assert_eq!(fb["proxies"], json!(["hk-ss", "us-ss"]));
+
+    let lb_hash = node(&c, "groups", "lb-hash");
+    assert_eq!(lb_hash["type"], "load-balance");
+    assert_eq!(lb_hash["strategy"], "consistent-hashing");
+    assert_eq!(lb_hash["hash-key"], "in-user");
+    assert_eq!(lb_hash["proxies"], json!(["hk-ss", "us-ss"]));
+
+    let lb_rr = node(&c, "groups", "lb-rr");
+    assert_eq!(lb_rr["type"], "load-balance");
+    assert_eq!(lb_rr["strategy"], "round-robin");
+    assert!(lb_rr.get("hash-key").is_none());
+    assert!(warned(&c, "ignored hash-key on round-robin"));
+
+    // Verify sing-box urltest and Xray balancer types are preserved.
+    let sb = run(SING_BOX);
+    assert_eq!(node(&sb, "groups", "auto")["type"], "url-test");
+    let xr = run(XRAY);
+    assert_eq!(node(&xr, "groups", "auto")["type"], "load-balance");
+    assert_eq!(node(&xr, "groups", "auto")["strategy"], "round-robin");
+
+    // Verify exclude-type aliases (shadowsocks, socks) and fail-closed invalid filter.
+    let edge = r#"
+proxies:
+  - { name: s1, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-128-gcm, password: p }
+  - { name: s2, type: socks5, server: 192.0.2.2, port: 1080 }
+  - { name: h1, type: hy2, server: 192.0.2.3, port: 443, password: p }
+proxy-groups:
+  - name: only-hy2
+    type: select
+    include-all: true
+    exclude-type: "shadowsocks|socks"
+  - name: bad-filter
+    type: select
+    include-all: true
+    filter: "[unclosed"
+rules:
+  - MATCH,only-hy2
+"#;
+    let ec = run(edge);
+    assert_eq!(node(&ec, "groups", "only-hy2")["proxies"], json!(["h1"]));
+    assert!(
+        !names(&ec, "groups").contains(&"bad-filter".to_owned()),
+        "group with all-invalid filter must fail closed and be pruned"
+    );
+    assert!(warned(&ec, "ignored invalid filter regex"));
+}

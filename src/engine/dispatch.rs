@@ -543,7 +543,13 @@ impl Dispatcher {
         };
         let protocol = protocol.map(Protocol::as_str);
         flow.host = dial_host;
-        let chains = self.groups.chains(&target)?;
+        let flow_key = calibox_group::FlowKey {
+            source_ip: Some(source.ip().to_canonical()),
+            host: &flow.host,
+            port: flow.port,
+            in_user: user_name.as_deref(),
+        };
+        let chains = self.groups.chains_for_flow(&target, flow_key)?;
         let name = &chains[0];
         // The domain that was used for routing: another one can share the address, and
         // can have been looked up since.
@@ -614,6 +620,19 @@ impl Dispatcher {
         self.reject_nodes.contains(name)
     }
 
+    pub(crate) fn on_outbound_dial_failure(&self, leaf: &str) {
+        let changed = self.groups.record_dial_failure(leaf);
+        for group in &changed {
+            let behavior = self
+                .groups
+                .switch_behavior(group)
+                .or_else(|| self.dialers.group_behavior(group))
+                .unwrap_or_default();
+            self.switches
+                .on_switch(Some(group), None, behavior, &self.groups, &self.dialers);
+        }
+    }
+
     pub(crate) async fn connect_tcp(
         &self,
         mut flow: Flow,
@@ -633,12 +652,31 @@ impl Dispatcher {
             crate::stats::ConnChainsHandle::default(),
         );
         let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
+        let leaf = decision.chains[0].clone();
         let user_name = decision.user_name.clone();
         let node = self.tcp_outbound(&decision);
-        let stream = close
+        let connect_res = close
             .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow.clone())))
             .await
-            .context("TCP connection cancelled")???;
+            .context("TCP connection cancelled")?;
+        let stream = match connect_res {
+            Ok(Ok(s)) => {
+                self.groups.record_dial_success(&leaf);
+                s
+            }
+            Ok(Err(e)) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(&leaf);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(&leaf);
+                }
+                return Err(e.into());
+            }
+        };
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
                 let guard = a.enter_unlimited_opt();
@@ -717,8 +755,12 @@ impl Dispatcher {
                 }
             }
             match bound {
-                Some(session) => Ok(session),
+                Some(session) => {
+                    self.groups.record_dial_success(leaf);
+                    Ok(session)
+                }
                 None => {
+                    self.on_outbound_dial_failure(leaf);
                     Err(last_err
                         .unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address")))
                 }
@@ -728,9 +770,21 @@ impl Dispatcher {
                 .nodes
                 .get(leaf)
                 .with_context(|| format!("unknown outbound {leaf}"))?;
-            timeout(Duration::from_secs(15), node.associate(flow.clone()))
-                .await??
-                .context("selected outbound does not support UDP")
+            let res = timeout(Duration::from_secs(15), node.associate(flow.clone()))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .and_then(|opt| opt.context("selected outbound does not support UDP"));
+            match res {
+                Ok(session) => {
+                    self.groups.record_dial_success(leaf);
+                    Ok(session)
+                }
+                Err(err) => {
+                    self.on_outbound_dial_failure(leaf);
+                    Err(err)
+                }
+            }
         }
     }
 

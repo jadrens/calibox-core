@@ -35,13 +35,16 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
         let mut selector = group.clone();
         if group.kind == "dialer" {
             ensure!(group.name != "GLOBAL", "GLOBAL cannot be a dialer group");
+            ensure!(
+                !group.has_non_dialer_options(),
+                "dialer group {} only supports enable-hidden and switch-behavior",
+                group.name
+            );
             if group.hidden.unwrap_or(true) {
                 continue;
             }
             selector.kind = "select".into();
             selector.hidden = None;
-        } else {
-            ensure!(group.hidden.is_none(), "hidden requires a dialer group");
         }
         selectors.push(selector);
     }

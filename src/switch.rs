@@ -209,6 +209,12 @@ impl SwitchRegistry {
                 });
 
                 if let Some((idx, target_group)) = group_pos {
+                    if groups.is_load_balance(target_group) {
+                        let chosen_member = &st.chains[idx - 1];
+                        if groups.is_member_alive(target_group, chosen_member) {
+                            continue;
+                        }
+                    }
                     let Ok(mut new_chains) = groups.chains(target_group) else {
                         continue;
                     };
