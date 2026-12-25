@@ -1,6 +1,7 @@
 obj-m := tcp_bbr.o tcp_cbcc.o
 tcp_bbr-y := calibox_bbr.o
 tcp_cbcc-y := cbcc_module.o
-ccflags-y += -I$(srctree)
+# Without the directory, the module does not name the folders of whoever builds it.
+ccflags-y += -I$(srctree) -ffile-prefix-map=$(src)/= -fsanitize-undefined-strip-path-components=-1
 # cc.bpf.c is C11 and written for -Wall without the kernel's extra warnings.
 CFLAGS_cbcc_module.o := -std=gnu11 -Wno-declaration-after-statement -I$(src) -I$(src)/shim
