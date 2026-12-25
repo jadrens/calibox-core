@@ -26,6 +26,8 @@ pub use io::{
     connect_with_tfo_and_bind, listen_tcp_with_interface, listen_tfo,
     std_udp_listener_with_interface, tune_udp_socket, udp_socket, udp_socket_with_bind,
 };
+#[cfg(windows)]
+pub(crate) use monitor::address_generation;
 pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
 };
@@ -37,6 +39,8 @@ pub use socket::{
     configure_socket_tuning, mark, mark_with_bind, routing_mark, set_outbound_interface,
     set_routing_mark, socket_tuning,
 };
+#[cfg(windows)]
+pub(crate) use socket::{outbound_interface_v4, outbound_interface_v6, resolve_interface_index};
 #[cfg(windows)]
 pub use tcp_cc::windows::set_congestion_driver;
 pub use tcp_cc::{

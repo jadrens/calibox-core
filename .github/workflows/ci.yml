@@ -160,12 +160,15 @@ jobs:
           -p calibox-transport
           -p calibox-windows
           -p calibox-tun
+          -p calibox-direct-lab
           -p calibox-config
           -p calibox-route
           -p calibox-group
           -p calibox-dns
           -p calibox-proxy
           -p calibox-webapi
+      - name: DirTLS config tests
+        run: cargo test --lib --locked -p calibox-dirtls config::tests
       - name: Fake-TCP with WinDivert
         shell: bash
         run: |

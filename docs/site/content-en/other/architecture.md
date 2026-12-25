@@ -85,7 +85,7 @@ WantedBy=multi-user.target
 
 | Feature | Windows Behavior |
 | --- | --- |
-| Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal, [`perf.win`](/docs/config/perf/#perf-win) | Unprivileged |
+| Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct` / `<adapter alias>`, `IN-INTERFACE` (matched by local address), `direct-lab` `tcp-oob`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal, [`perf.win`](/docs/config/perf/#perf-win) | Unprivileged |
 | `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-driver) | Administrator, plus WinDivert or `ftcp-win.sys` in the directory of `calibox-core.exe` |
 | [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) of outbounds | Administrator, plus `tcp-cc-win.sys` in the directory of `calibox-core.exe` |

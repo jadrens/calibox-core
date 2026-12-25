@@ -98,7 +98,7 @@ transport:
 - 出站 `transport.config` 可填 `enable-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。
 - 出站 `transport.config` 可填 `client-fingerprint`：仅支持 `chrome`（Chrome 155），省略时默认使用 `chrome`。该选项控制回落时新建的 REALITY ClientHello，拼接和原地升级使用应用的 ClientHello。
 - 出站可填 `xudp-reuse-mode`：`source`（默认）或 `multi-session`。开启 `multi-session` 时可填 `xudp-max-sessions`（`1..=65535`，默认 `16`）限定单条底层 VLESS Mux 隧道复用的最大并发会话数；`source` 模式下不允许设置 `xudp-max-sessions`。
-- 入站与出站分别设置 `transport.config.enable-tfo`，默认关闭。Linux、Android 可启用，内核需要支持对应方向。启用时监听套接字设置 `TCP_FASTOPEN`，拨号在出站标记和 VPN 保护后设置 `TCP_FASTOPEN_CONNECT`。系统调用失败时返回错误。
+- 入站与出站分别设置 `transport.config.enable-tfo`，默认关闭。Linux、Android 上监听套接字设置 `TCP_FASTOPEN`、拨号设置 `TCP_FASTOPEN_CONNECT`；不支持的平台单次告警并回退普通 TCP。
 
 - 入站 `vless::accept` 与出站 `vision::Reader` 均按 Protobuf wire 格式解码 VLESS v0 请求与响应 `addons`（解析字段 1 `Flow` 与字段 2 `Seed`、跳过未知有效字段并拒绝畸形编码），兼容带额外 `Seed` 或非空响应 `addons` 的 Xray v26 实现；畸形请求按配置走 `fallbacks` 回落。
 

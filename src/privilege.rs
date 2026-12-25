@@ -1034,10 +1034,12 @@ pub(crate) fn apply_unprivileged_policy(
                 tun.options.forward_icmp.as_str().to_owned(),
                 vec!["CAP_NET_RAW"],
             )),
-            ForwardIcmp::Device(_) if !caps.net_raw => Some((
-                tun.options.forward_icmp.as_str().to_owned(),
-                vec!["CAP_NET_RAW"],
-            )),
+            ForwardIcmp::Device(_) if !(caps.can_icmp_direct() && caps.can_bind_interface) => {
+                Some((
+                    tun.options.forward_icmp.as_str().to_owned(),
+                    vec!["CAP_NET_RAW"],
+                ))
+            }
             _ => None,
         };
         if let Some((orig_mode, req_caps)) = missing {

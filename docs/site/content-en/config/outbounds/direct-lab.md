@@ -219,7 +219,7 @@ tcp-oob:
   byte: 97
 ```
 
-Sends one extra byte as TCP urgent data (`MSG_OOB`) within the first message. Servers normally leave urgent data out of the stream, while a DPI may read it as part of the message. Not available on Windows, where it is skipped.
+Sends one extra byte as TCP urgent data (`MSG_OOB`) within the first message. Servers normally leave urgent data out of the stream, while a DPI may read it as part of the message.
 
 **`enable`**: `boolean`
 
