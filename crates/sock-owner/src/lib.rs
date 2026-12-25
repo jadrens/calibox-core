@@ -1,5 +1,5 @@
 //! Finds the process that opened a local socket with an eBPF program, which records it when the
-//! socket is made. The program is built from `tools/sock-owner` with `make -C tools/sock-owner embed`.
+//! socket is made. The program is built from `tools/kernel/ebpf/sock-owner` with `make -C tools/kernel/ebpf/sock-owner embed`.
 //!
 //! Nothing is pinned, so the kernel removes everything when calibox exits.
 #![cfg(target_os = "linux")]

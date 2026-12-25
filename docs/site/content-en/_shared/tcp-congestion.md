@@ -34,11 +34,11 @@ The target website → proxy server direction is decided by the website and cann
 
 The eBPF module is built into calibox. If a node in the configuration uses it, calibox loads it at startup or reload. It stays loaded after calibox exits, so a restart on the same network keeps the learned bandwidth. A newer calibox replaces it, and open connections keep the version they started with.
 
-Loading needs root and Linux 5.15 or later (6.0 or later on arm64). Under systemd with a restricted `CapabilityBoundingSet`, it needs `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. If it cannot be loaded, connections use the fallback described under `prefer`, and [`GET /warnings`](/docs/other/webapi/system/#get-warnings) gives the reason. A module loaded by hand with `tools/tcp-cc/load.sh` is left as it is. See `tools/tcp-cc/README.md` for unloading and runtime tuning.
+Loading needs root and Linux 5.15 or later (6.0 or later on arm64). Under systemd with a restricted `CapabilityBoundingSet`, it needs `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. If it cannot be loaded, connections use the fallback described under `prefer`, and [`GET /warnings`](/docs/other/webapi/system/#get-warnings) gives the reason. A module loaded by hand with `tools/kernel/ebpf/tcp-cc/load.sh` is left as it is. See `tools/kernel/ebpf/tcp-cc/README.md` for unloading and runtime tuning.
 
 When a connection has negotiated ECN, `cb_bbr*` responds to congestion marks. Linux does not request ECN on outgoing connections by default. Set `net.ipv4.tcp_ecn=1` to enable it.
 
-On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/tcp-bbr-ko` provides `cb_bbr*` and `cb_brutal` with every option on this page. Until then the OS default is kept. New connections use it once it is loaded, without restarting calibox.
+On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/kernel/module/tcp-cc` provides `cb_bbr*` and `cb_brutal` with every option on this page. Until then the OS default is kept. New connections use it once it is loaded, without restarting calibox.
 
 **`algorithm`**: `string`
 

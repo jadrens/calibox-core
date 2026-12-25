@@ -2,7 +2,7 @@ CLANG ?= clang
 OUT ?= build
 # Without the directory, the object is the same wherever it is built.
 CFLAGS := -O2 -g -target bpf -mcpu=v3 -Wall -Werror -Wno-missing-declarations -fdebug-compilation-dir=.
-EMBED := ../../crates/sock-owner/bpf
+EMBED := ../../../../crates/sock-owner/bpf
 
 .PHONY: all embed clean
 all: $(OUT)/owner.bpf.o

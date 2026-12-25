@@ -14,7 +14,7 @@ macro_rules! embedded {
     };
 }
 
-/// One object per kernel interface, see `tools/tcp-cc/README.md`.
+/// One object per kernel interface, see `tools/kernel/ebpf/tcp-cc/README.md`.
 pub const CC: Embedded = embedded!("cc");
 pub const CC_LEGACY: Embedded = embedded!("cc-legacy");
 pub const CC_V60: Embedded = embedded!("cc-v60");

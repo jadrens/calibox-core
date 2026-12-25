@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 const BPFFS: &str = "/sys/fs/bpf";
-/// Same directory as `tools/tcp-cc/load.sh`.
+/// Same directory as `tools/kernel/ebpf/tcp-cc/load.sh`.
 const PINS: &str = "calibox-tcp-cc";
 const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
 

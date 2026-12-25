@@ -75,16 +75,16 @@ AccECN 一行沿用 BBRv3 的公式和常量。经典接收端会重复 ECE 直�
 - 卸载后，calibox 下次启动或重载时会重新加载。不需要时在配置中使用 `prefer: kernel`。
 - 加载失败只产生警告 `tcp_cc.not_loaded`，连接回退到内核实现。
 
-修改 `cc.bpf.c`、`hook.bpf.c` 或头文件后，运行 `make -C tools/tcp-cc embed` 更新内置对象，并一起提交。
+修改 `cc.bpf.c`、`hook.bpf.c` 或头文件后，运行 `make -C tools/kernel/ebpf/tcp-cc embed` 更新内置对象，并一起提交。
 
 ## 手动构建与加载
 
 用于调整 `CAPACITY`、`BRUTAL_NAME`，或在不运行 calibox 的机器上使用。
 
 ```sh
-make -C tools/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128，须与已固定的 cbcc_peak 一致
-sudo tools/tcp-cc/load.sh [CGROUP]       # 默认根 cgroup
-sudo tools/tcp-cc/unload.sh [CGROUP]     # 加 --purge 同时清空历史
+make -C tools/kernel/ebpf/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128，须与已固定的 cbcc_peak 一致
+sudo tools/kernel/ebpf/tcp-cc/load.sh [CGROUP]       # 默认根 cgroup
+sudo tools/kernel/ebpf/tcp-cc/unload.sh [CGROUP]     # 加 --purge 同时清空历史
 cat /proc/sys/net/ipv4/tcp_available_congestion_control
 ```
 
@@ -145,15 +145,15 @@ tcp-congestion:
 ## 运行时调参
 
 ```sh
-sudo tools/tcp-cc/ctl.py show aggressive
-sudo tools/tcp-cc/ctl.py set aggressive startup_pacing_gain=3.2 warm_cwnd_cap=1024
+sudo tools/kernel/ebpf/tcp-cc/ctl.py show aggressive
+sudo tools/kernel/ebpf/tcp-cc/ctl.py set aggressive startup_pacing_gain=3.2 warm_cwnd_cap=1024
 ```
 
 增益类字段按倍数填写。热启动参数在连接初始化时读取，模型参数在后续计算时读取，卸载后恢复编译默认值；带 `bbr-overrides` 的连接在初始化时已固化快照，不受后续 `ctl.py set` 影响。字段含义见 `cbcc.h` 的 `struct cbcc_profile`。
 
 ## 验证
 
-运行 `make -C tools/tcp-cc test` 编译四个对象，并执行无需 root 的状态机、热启动、ECN 测试和单瓶颈闭环仿真。仿真分别走 `cong_control` 和 5.15 两条入口。隔离 Linux VM 的 netem 结果见 [调试日志](../../docs/debug-log.md)。
+运行 `make -C tools/kernel/ebpf/tcp-cc test` 编译四个对象，并执行无需 root 的状态机、热启动、ECN 测试和单瓶颈闭环仿真。仿真分别走 `cong_control` 和 5.15 两条入口。隔离 Linux VM 的 netem 结果见 [调试日志](../../../../docs/debug-log.md)。
 
 x86-64 隔离 VM（主线 5.15、5.19、6.1、6.6、6.12，100 Mbit/s、20 ms 瓶颈，每项单次 3–6 秒）中，`load.sh` 均选中对应对象，加载、传输和卸载正常：
 

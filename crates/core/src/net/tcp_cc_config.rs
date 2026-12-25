@@ -88,7 +88,7 @@ impl<'de> Deserialize<'de> for CcOverrides {
                 use Kind::*;
                 let mut out = BbrOverrides::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    // Word indices in tools/tcp-cc/cbcc.h. Word 14 is controlled by warm-start.
+                    // Word indices in tools/kernel/ebpf/tcp-cc/cbcc.h. Word 14 is controlled by warm-start.
                     let (i, kind) = match key.as_str() {
                         "startup-pacing-gain" => (0, Gain),
                         "startup-cwnd-gain" => (1, Gain),

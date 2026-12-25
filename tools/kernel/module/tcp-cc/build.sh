@@ -66,7 +66,7 @@ if ! diff <(opts "$KCONFIG") <(opts "$OUT/.config") > "$BUILD/config.diff"; then
 fi
 mk -j"${JOBS:-6}" modules_prepare
 cp -r "$HERE/Kbuild" "$HERE"/*.c "$HERE"/*.h "$HERE/shim" "$MOD/"
-cp "$HERE/../tcp-cc/"{cc.bpf.c,cbcc.h,tuning.bpf.h} "$MOD/"
+cp "$HERE/../../ebpf/tcp-cc/"{cc.bpf.c,cbcc.h,tuning.bpf.h} "$MOD/"
 mk M="$MOD" modules
 for m in tcp_bbr tcp_cbcc; do
 	echo "== $m"

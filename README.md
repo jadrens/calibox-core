@@ -263,7 +263,7 @@ Copyright 2026 Jadren
 > [!WARNING]
 > **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
-由内核加载的 eBPF 程序和内核模块采用 GPL-2.0，源码在 `tools/tcp-cc/`、`tools/sock-owner/`、`tools/tcp-bbr-ko/`、`crates/adtp/bpf/` 和 `crates/direct-lab/bpf/`。
+由内核加载的 eBPF 程序和内核模块源码在 [`tools/kernel/`](tools/kernel) 中，采用 GPL-2.0；其中 `ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 也可以选用 MIT。
 
 ### 第三方代码
 
@@ -276,7 +276,7 @@ Copyright 2026 Jadren
 | [xray-rust](https://github.com/aimalygin/xray-rust) | aimalygin | `crates/hy2/`、`crates/chrome-quic/`，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) |
 | [Quinn](https://github.com/quinn-rs/quinn)，经由 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto) | The quinn Developers | `crates/chrome-quic/`，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) |
 | [h3](https://github.com/hyperium/h3) | h3 authors | `crates/hy2/src/dispatch.rs` |
-| [BBR v3](https://github.com/google/bbr) | Google | `tools/tcp-cc/`、`tools/tcp-bbr-ko/` |
-| [tcp-brutal](https://github.com/apernet/tcp-brutal) | apernet | `tools/tcp-cc/` 中 `brutal` 的算法 |
+| [BBR v3](https://github.com/google/bbr) | Google | `tools/kernel/ebpf/tcp-cc/`、`tools/kernel/module/tcp-cc/` |
+| [tcp-brutal](https://github.com/apernet/tcp-brutal) | apernet | `tools/kernel/ebpf/tcp-cc/` 中 `brutal` 的算法 |
 | [Yacd](https://github.com/haishanh/yacd) | Haishan | `dashboard/`，见 [LICENSE](dashboard/LICENSE) |
 | [Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体 | Patrick Wagesreiter | `tools/code-lines/`，字体仍按 [OFL](tools/code-lines/OFL.txt) 使用 |

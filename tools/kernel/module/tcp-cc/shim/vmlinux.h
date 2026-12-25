@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Lets tools/tcp-cc/cc.bpf.c build as kernel code: real kernel headers in place
+/* Lets tools/kernel/ebpf/tcp-cc/cc.bpf.c build as kernel code: real kernel headers in place
  * of the BTF dump, then drop the names cc.bpf.c defines itself. */
 #ifndef CBCC_SHIM_VMLINUX_H
 #define CBCC_SHIM_VMLINUX_H
