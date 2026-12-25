@@ -263,23 +263,20 @@ Copyright 2026 Jadren
 > [!WARNING]
 > **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
-以下部分沿用各自的许可证：
+由内核加载的 eBPF 程序和内核模块采用 GPL-2.0，源码在 `tools/tcp-cc/`、`tools/sock-owner/`、`tools/tcp-bbr-ko/`、`crates/adtp/bpf/` 和 `crates/direct-lab/bpf/`。
 
-| 路径 | 许可证 |
-| --- | --- |
-| `crates/reality/`，其中改编自 [shoes](https://github.com/cfal/shoes) 的文件见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) | [MIT](crates/reality/LICENSE) |
-| `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
-| `crates/link/` | [MPL-2.0](crates/link/LICENSE) |
-| `crates/tsubasa/`，默认不编译，不可商用 | [PolyForm Noncommercial 1.0.0](crates/tsubasa/LICENSE)，见 [NOTICE](crates/tsubasa/NOTICE) |
-| `crates/hy2/` 中的拥塞控制和 `chrome.rs`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust)，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
-| `crates/chrome-quic/`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust) 和 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto)，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) | [MPL-2.0](crates/chrome-quic/LICENSE-MPL-2.0) 和 [MIT](crates/chrome-quic/LICENSE-MIT-quinn) |
-| `crates/hy2/src/dispatch.rs`，改编自 [h3-quinn](https://github.com/hyperium/h3) | [MIT](crates/hy2/LICENSE-MIT-h3) |
-| `crates/adtp/bpf/` | GPL-2.0 或 MIT |
-| `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |
-| `tools/sock-owner/` 中的 eBPF 代码，及其编译产物 `crates/sock-owner/bpf/` | GPL-2.0 |
-| `tools/tcp-bbr-ko/` 中的内核模块 | GPL-2.0 |
-| `crates/direct-lab/bpf/` | GPL-2.0 或 MIT |
-| `dashboard/`，基于 [Yacd](https://github.com/haishanh/yacd) | [MIT](dashboard/LICENSE) |
-| `tools/code-lines/PatrickHandSC.woff2`，[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体的子集 | [OFL-1.1](tools/code-lines/OFL.txt) |
+### 第三方代码
 
-GPL-2.0 的 eBPF 程序和内核模块是独立的程序，由内核加载运行。核心附带它们编译好的文件，对应的源码就在上表的目录中。
+本项目使用了以下作者的代码，他们的版权声明和许可证原文保留在对应目录中：
+
+| 来源 | 原作者 | 位置 |
+| --- | --- | --- |
+| [shoes](https://github.com/cfal/shoes) | Alex Lau | `crates/reality/`，见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) |
+| [Xray-core](https://github.com/XTLS/Xray-core) | XTLS | `crates/dirtls/`、`crates/link/`，见 [THIRD-PARTY.md](crates/dirtls/THIRD-PARTY.md) |
+| [xray-rust](https://github.com/aimalygin/xray-rust) | aimalygin | `crates/hy2/`、`crates/chrome-quic/`，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) |
+| [Quinn](https://github.com/quinn-rs/quinn)，经由 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto) | The quinn Developers | `crates/chrome-quic/`，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) |
+| [h3](https://github.com/hyperium/h3) | h3 authors | `crates/hy2/src/dispatch.rs` |
+| [BBR v3](https://github.com/google/bbr) | Google | `tools/tcp-cc/`、`tools/tcp-bbr-ko/` |
+| [tcp-brutal](https://github.com/apernet/tcp-brutal) | apernet | `tools/tcp-cc/` 中 `brutal` 的算法 |
+| [Yacd](https://github.com/haishanh/yacd) | Haishan | `dashboard/`，见 [LICENSE](dashboard/LICENSE) |
+| [Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体 | Patrick Wagesreiter | `tools/code-lines/`，字体仍按 [OFL](tools/code-lines/OFL.txt) 使用 |
