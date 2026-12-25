@@ -307,6 +307,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     cipher: none                          # Data-plane cipher: none (default, avoids double encryption) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
     #     # obfs-password: '<password>'         # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
+    #     # target: 'www.example.com:443'       # [adtp-udp-quic only, optional] HTTP/3 website for strangers, host:port or a local port (no answer if omitted)
     #     # driver-type: default                # [optional, adtp-ftcp-driver only] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
     #     # driver-iface: eth0                  # [optional, adtp-ftcp-driver only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
@@ -741,7 +742,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # ebpf-object: built-in             # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, adtp-ftcp-tun only] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, adtp-ftcp-tun only] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
-  #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true)
+  #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane

@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 26 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Stream`, `Handler`) are defined in `crates/core/src/lib.rs`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 27 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Stream`, `Handler`) are defined in `crates/core/src/lib.rs`.
 
 ## Data Flow
 
@@ -41,7 +41,7 @@ In step 3, the engine looks something up only when a connection reaches a rule t
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | Shared types, REALITY, groups, sniffing, rules and LuaJIT, bandwidth and priority, MITM and capture, WebAPI, conversion of Clash, Xray and sing-box files |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux sockets and capabilities, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab` |
+| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux sockets and capabilities, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
 | L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |

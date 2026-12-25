@@ -205,6 +205,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
     #     # obfs-password: '<口令>'             # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
+    #     # target: 'www.example.com:443'       # [仅 adtp-udp-quic，可选] 向陌生人展示的 HTTP/3 网站，host:port 或本地端口（省略时不回应）
     #     # driver-type: default                # [可选，仅 adtp-ftcp-driver] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
     #     # driver-iface: eth0                  # [可选，仅 adtp-ftcp-driver] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
@@ -639,7 +640,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # ebpf-object: built-in             # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
-  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
+  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
