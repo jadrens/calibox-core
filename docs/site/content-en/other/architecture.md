@@ -14,7 +14,7 @@ For the steps of startup, and what connections and DNS queries go through, see [
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | Shared types, REALITY, groups, sniffing, rules and LuaJIT, bandwidth and priority, MITM and capture, WebAPI, conversion of Clash, Xray and sing-box files |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux sockets and capabilities, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
+| L1 Platform & Transport | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows sockets, process lookup and system proxy, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
 | L2 Config & Protocols | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, the shared transports (TLS, WebSocket, XHTTP, `adtp-*`), VLESS/DirTLS, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
@@ -23,9 +23,9 @@ The runtime follows these rules:
 
 - A failed proxy dial never falls back to `DIRECT`.
 - `dialer-proxy` chains have at most `16` nodes. They are read from snapshots, without a lock. A reload only reuses nodes whose chain did not change.
-- On Unix, `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` pause new inbound and outbound connections for 250 ms. Existing connections keep running.
+- On Unix, `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` (`WSAEMFILE`/`WSAENOBUFS` on Windows) pause new inbound and outbound connections for 250 ms. Existing connections keep running.
 - On Linux, plain `DIRECT` TCP and suitable DirTLS connections are forwarded with `splice(2)`, without copying the data.
-- With TUN `auto-route` or `auto-redirect`, all sockets of the core carry the mark `2026` (`routing-mark`), so that its own traffic does not enter the TUN again.
+- With TUN `auto-route` or `auto-redirect`, Linux/Android sockets carry mark `2026` (`routing-mark`), and Windows sockets bind to the physical default egress interface (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`), so core traffic does not enter the TUN again.
 
 ## Adding a Protocol
 
@@ -81,6 +81,22 @@ WantedBy=multi-user.target
 - `systemctl reload` reads the configuration file again. The process ID stays the same after a reload and after [`POST /restart`](/docs/other/webapi/system/#post-restart).
 - For rules or statistics with process names of other users, add `CAP_SYS_PTRACE` to both capability lines.
 
+## Windows Privileges & Boundaries
+
+| Feature | Windows Behavior |
+| --- | --- |
+| Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal | Unprivileged |
+| `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
+| Per-socket TCP `tcp-congestion`, `adtp-ftcp-{driver,tun,raw}`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
+
+Windows Service (SCM) example:
+
+```powershell
+sc.exe create calibox-core binPath= "\"C:\calibox\calibox-core.exe\" --service -d C:\ProgramData\calibox -c C:\ProgramData\calibox\config.yaml" start= auto
+sc.exe start calibox-core
+sc.exe control calibox-core paramchange   # Hot-reload config (equivalent to SIGHUP)
+```
+
 ## Build
 
 The release profile sets `lto = "thin"`, `codegen-units = 1` and `strip = "symbols"`. For local tests, `--profile release-fast` builds faster, without LTO.
@@ -92,6 +108,16 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \
   TARGET_LD="/usr/bin/musl-gcc -static -Wl,--defsym=_dl_find_object=0" \
   cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
+```
+
+```sh
+# Windows x86-64 (native MSVC, requires NASM and CMake; see examples/windows.yaml)
+cargo build --release --locked --bin calibox-core
+
+# Cross-compile Windows x86-64 GNU from Linux (zero external MinGW DLL dependencies)
+rustup target add x86_64-pc-windows-gnu
+systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
+  cargo build --release --locked --target x86_64-pc-windows-gnu --bin calibox-core -j 12
 ```
 
 ```sh

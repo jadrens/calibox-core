@@ -14,7 +14,7 @@ sidebar_position: 5
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
 | L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux 套接字与能力、TUN、HTTP 与 SOCKS5、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF 加载、拥塞控制与进程查找、`direct-lab`、Chrome 的 QUIC 握手 |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows 套接字、进程查询与系统代理，TUN，HTTP 与 SOCKS5，DNS，HY2，ADTP，WireGuard，Tailscale，eBPF 加载，拥塞控制与进程查找，`direct-lab`，Chrome 的 QUIC 握手 |
 | L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
@@ -23,9 +23,9 @@ sidebar_position: 5
 
 - 代理拨号失败时不会回退到 `DIRECT`．
 - `dialer-proxy` 链路最多 `16` 个节点．转发时读取快照，不加锁．重载时只复用链路未变的节点．
-- 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 时，暂停接受和建立新连接 250 ms．已有连接不受影响．
+- 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`（Windows 上为 `WSAEMFILE`/`WSAENOBUFS`）时，暂停接受和建立新连接 250 ms．已有连接不受影响．
 - 在 Linux 上，普通的 `DIRECT` TCP 和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
-- 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，核心的所有套接字都带有标记 `2026`（`routing-mark`），使自身流量不会再次进入 TUN．
+- 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，Linux/Android 上核心的所有套接字都带有标记 `2026`（`routing-mark`），Windows 上绑定物理默认出口网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`），使自身流量不会再次进入 TUN．
 
 ## 添加协议
 
@@ -81,6 +81,22 @@ WantedBy=multi-user.target
 - `systemctl reload` 重新读取配置文件．重载和 [`POST /restart`](/docs/other/webapi/system/#post-restart) 之后，进程 ID 不变．
 - 如果规则或统计需要其他用户的进程名，在两行能力设置中都加上 `CAP_SYS_PTRACE`．
 
+## Windows 权限与平台边界
+
+| 功能 | Windows 行为 |
+| --- | --- |
+| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal | 无需管理员 |
+| `proxy.tun`（Wintun + `iphlpapi` + 动态 WFP 53 端口防泄漏）、其他用户/系统进程名 | 需要管理员（与 `wintun.dll`） |
+| 逐连接 TCP `tcp-congestion`、`adtp-ftcp-{driver,tun,raw}`、`direct-lab` `syn-bait`、`tproxy`、`stack: mixed/system`、`enable-auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级或告警（`syn-bait` 在 `--check` 期告警） |
+
+Windows Service（SCM）示例：
+
+```powershell
+sc.exe create calibox-core binPath= "\"C:\calibox\calibox-core.exe\" --service -d C:\ProgramData\calibox -c C:\ProgramData\calibox\config.yaml" start= auto
+sc.exe start calibox-core
+sc.exe control calibox-core paramchange   # 热重载配置（等价 SIGHUP）
+```
+
 ## 构建
 
 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．本地测试可以用 `--profile release-fast`，它不做 LTO，编译更快．
@@ -92,6 +108,16 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \
   TARGET_LD="/usr/bin/musl-gcc -static -Wl,--defsym=_dl_find_object=0" \
   cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
+```
+
+```sh
+# Windows x86-64（原生 MSVC，需要 NASM 与 CMake；参考 examples/windows.yaml）
+cargo build --release --locked --bin calibox-core
+
+# Linux 上交叉编译 Windows x86-64 GNU（无外部 MinGW DLL 依赖）
+rustup target add x86_64-pc-windows-gnu
+systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
+  cargo build --release --locked --target x86_64-pc-windows-gnu --bin calibox-core -j 12
 ```
 
 ```sh

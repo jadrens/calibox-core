@@ -6,7 +6,7 @@ sidebar_position: 1
 # 命令行
 
 ```sh
-calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check]
+calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
 ```
 
@@ -20,6 +20,8 @@ calibox-core convert [options] [input]
 | `-d <dir>` | 工作目录，必须已存在． |
 | `-ext-ctl <addr>` | [WebAPI](/docs/other/webapi/) 的监听地址． |
 | `-t`、`--check` | 校验配置后退出． |
+| `--service` | 以 Windows Service（SCM）模式运行（仅 Windows）． |
+| `--service-name <name>` | `--service` 模式下的服务名，默认为 `calibox-core`． |
 | `-v`、`-V`、`--version` | 输出版本号后退出． |
 | `-h`、`--help` | 输出用法后退出． |
 
@@ -108,7 +110,8 @@ calibox-core convert -o config.yaml profile.json
 | 信号 | 作用 |
 | --- | --- |
 | `SIGHUP` | 重新加载配置文件（仅 Unix）．新配置无效时记录错误，继续使用当前配置．TUN 设备由宿主系统提供时忽略此信号． |
-| `SIGTERM`、`SIGINT`（`Ctrl+C`） | 退出． |
+| `PARAMCHANGE` | Windows Service 模式下重新加载配置文件（`sc.exe control calibox-core paramchange`）． |
+| `SIGTERM`、`SIGINT`（`Ctrl+C`） | 退出．在 Windows 上同时响应 `Ctrl+Break`、关闭控制台、注销和关机事件． |
 
 ```sh
 kill -HUP "$(pidof calibox-core)"
