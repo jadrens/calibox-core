@@ -76,8 +76,12 @@ jobs:
           ROUNDS: ${{ inputs.rounds || '9' }}
         run: |
           chmod +x bin/base bin/new
+          # The tracked connections of a few rounds fill the default table, and then packets are lost.
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152
           {
             echo "base $(cat bin/base.txt), new $(cat bin/new.txt)"
             echo
             python3 tools/core_bench.py base=bin/base new=bin/new --rounds "$ROUNDS"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          cat /proc/sys/net/netfilter/nf_conntrack_count
+          sudo dmesg | grep -i conntrack || true
