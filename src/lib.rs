@@ -502,7 +502,7 @@ impl Runtime {
         let mut caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
         #[cfg(windows)]
         if !check {
-            privilege::probe_ftcp_driver(&cfg, &mut caps)?;
+            privilege::probe_windows_drivers(&cfg, &mut caps)?;
         }
         let mut warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
         for w in &warnings {
@@ -1597,6 +1597,8 @@ async fn run_with_cli_overrides(
         operation: Default::default(),
         current: Default::default(),
     });
+    #[cfg(windows)]
+    let _congestion_driver = platform::CongestionDriver;
     let initial = runtime.prepare(cfg, check)?;
     if check {
         println!("configuration valid");

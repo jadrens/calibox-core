@@ -323,6 +323,21 @@ pub(crate) fn load_congestion_controls(
     None
 }
 
+/// Stops the driver for `tcp-congestion` when calibox exits, if it was in use.
+#[cfg(windows)]
+pub(crate) struct CongestionDriver;
+
+#[cfg(windows)]
+impl Drop for CongestionDriver {
+    fn drop(&mut self) {
+        if calibox_transport::net::set_congestion_driver(None)
+            && let Err(error) = calibox_windows::tcp_cc_driver::stop()
+        {
+            tracing::warn!("cannot stop tcp-cc-win.sys: {error}");
+        }
+    }
+}
+
 /// Loads the eBPF process lookup. Without it, lookups search `/proc`.
 pub(crate) fn start_process_lookup() {
     #[cfg(target_os = "linux")]

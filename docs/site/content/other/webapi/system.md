@@ -54,6 +54,9 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
     "linux-kernel-ebpf": true,
     "linux-tcp-cc": true,
     "linux-ftcp-tun": true,
+    "windows-ftcp": false,
+    "windows-ftcp-driver": false,
+    "windows-tcp-cc-driver": false,
     "icmp-dgram": true,
     "inherited-tun-fd": false
   }
@@ -91,6 +94,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | `net-bind-service`、`net-admin`、`net-raw`、`bpf` | 核心是否有这项 Linux 能力 |
 | `tun-device` | 是否可以使用 `/dev/net/tun` |
 | `linux-kernel-ebpf`、`linux-tcp-cc`、`linux-ftcp-tun` | 平台是否支持 eBPF、按连接设置拥塞控制和 `adtp-ftcp` 的 `raw`、`tun` |
+| `windows-ftcp`、`windows-ftcp-driver`、`windows-tcp-cc-driver` | 是否为 Windows，以及能否加载 `adtp-ftcp` 和 `tcp-congestion` 的驱动 |
 | `icmp-dgram` | 没有 `CAP_NET_RAW` 时是否能使用 ICMP |
 | `inherited-tun-fd` | TUN 设备是否由宿主系统提供 |
 

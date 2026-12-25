@@ -40,6 +40,13 @@ When a connection has negotiated ECN, `cb_bbr*` responds to congestion marks. Li
 
 On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/kernel/module/tcp-cc` provides `cb_bbr*` and `cb_brutal` with every option on this page. The module can be built into calibox, see `tools/kernel/module/tcp-cc/README.md`. It is then loaded automatically when a node uses it, calibox has root and the kernel version is exactly the same. If the phone restarts unexpectedly after that, it is no longer loaded automatically. Until it is loaded the OS default is kept. New connections use it once it is loaded, without restarting calibox.
 
+On Windows, the driver `tcp-cc-win.sys` provides `cb_bbr*` and `cb_brutal`. It supports every field on this page, and `prefer` has no effect. It is only used if needed:
+
+- Put `tcp-cc-win.sys` in the directory of `calibox-core.exe` and run calibox as administrator. The driver loads by itself and stops when calibox exits, so the learned bandwidth is lost by the next start. Without it, [`config.on-unprivileged.tcp-cc`](/docs/config/config/#config-on-unprivileged) applies.
+- It works for outbounds, not for inbounds. It handles up to 128 connections at once, and the others use the default of the system. So do connections that have been idle for 2 minutes.
+- The driver handles each packet itself. That pays off on lines that lose packets, and costs speed on very fast networks. In a virtual machine, uploads went from about 30 to 130–190 Mbit/s with 20 ms of delay and 1% loss, and from about 1600 to 250–430 Mbit/s on a local network without loss.
+- It is not signed by Microsoft and only loads in test mode, so it is not part of the packages. Its [hash is checked](/docs/protocols/adtp/#windows-driver) too. See `tools/kernel/windows/README.md` for how to build it.
+
 **`algorithm`**: `string`
 
 The congestion control algorithm. Available values:

@@ -233,11 +233,13 @@ Windows 不允许程序自行发送 TCP 报文，因此只支持 `ftcp-mode: dri
 
 | 顺序 | 文件 | 做法 | 签名 |
 | --- | --- | --- | --- |
-| 1 | `ftcp-win.sys` | 收发 UDP，由驱动改写成 TCP 报文，与 Linux 的 `driver` 相同 | 没有微软签名，只能在[测试模式](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)下加载．从 [`tools/kernel/windows/adtp-ftcp`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows/adtp-ftcp) 编译 |
-| 2 | `WinDivert.dll` 和 `WinDivert64.sys` | calibox 直接收发 TCP 报文，在 Windows 处理之前取走对端的报文 | 已签名．Windows 的发布包自带，也可以从 [WinDivert](https://github.com/basil00/WinDivert/releases) 2.2.2 的 `x64` 目录中取得 |
+| 1 | `WinDivert.dll` 和 `WinDivert64.sys` | calibox 直接收发 TCP 报文，在 Windows 处理之前取走对端的报文 | 已签名．Windows 的发布包自带，也可以从 [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) 2.2.2-A 的 `x64` 目录中取得 |
+| 2 | `ftcp-win.sys` | 收发 UDP，由驱动改写成 TCP 报文，与 Linux 的 `driver` 相同 | 没有微软签名，只能在[测试模式](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)下加载．从 [`tools/kernel/windows`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows) 编译 |
 
-存在 `ftcp-win.sys` 但无法加载时，会记录一条警告并改用 WinDivert．
+WinDivert 不存在或无法使用时，才会尝试 `ftcp-win.sys`．
 
+- 加载前会核对文件的 SHA-256，只加载 calibox 编译时已知的版本，核对后到加载完成前文件不能被替换．WinDivert 必须是 2.2.2-A 的原文件．自行编译 `ftcp-win.sys` 后，需要更新哈希并重新编译 calibox，见 `tools/kernel/windows/README.md`．
+- `calibox-core.exe` 所在的目录应只允许管理员写入，否则其他程序可以替换 `calibox-core.exe` 本身．
 - 驱动在首次使用时自动加载，不需要手动安装．calibox 退出后它仍留在内存中，但不再处理报文．要删除或更新文件，先运行 `sc stop WinDivert` 或 `sc stop CaliboxFtcp`．
 - 使用 `ftcp-win.sys` 的服务端要在 Windows 防火墙中放行同号的 UDP 端口．使用 WinDivert 时不经过 Windows 防火墙，无需放行．
 - 杀毒软件和游戏的反作弊程序可能会拦截 WinDivert．

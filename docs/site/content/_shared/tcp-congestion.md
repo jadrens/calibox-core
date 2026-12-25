@@ -40,6 +40,13 @@ eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启�
 
 Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/kernel/module/tcp-cc` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．编译 calibox 时可以内置这个模块，方法见 `tools/kernel/module/tcp-cc/README.md`．内置后，配置中有节点使用它、有 root 且内核版本完全一致时自动加载．如果加载后手机异常重启，就不再自动加载．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
 
+Windows 上由驱动 `tcp-cc-win.sys` 实现 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段，`prefer` 不起作用．只在需要时使用：
+
+- 把 `tcp-cc-win.sys` 放在 `calibox-core.exe` 所在的目录，并以管理员身份运行．驱动自动加载，calibox 退出时停止，因此学到的带宽不会保留到下次启动．没有它时按 [`config.on-unprivileged.tcp-cc`](/docs/config/config/#config-on-unprivileged) 处理．
+- 只用于出站，不支持入站．最多同时处理 128 个连接，其余连接使用系统默认算法．连接空闲 2 分钟后也改用系统默认算法．
+- 驱动逐个处理报文，适合有丢包的线路，在很快的网络上会降低速度．虚拟机测试中，延迟 20 ms、丢包 1% 时上传从约 30 Mbit/s 提高到 130 至 190 Mbit/s，没有丢包的本地网络则从约 1600 Mbit/s 降到 250 至 430 Mbit/s．
+- 它没有微软签名，只能在测试模式下加载，因此不在发布包中．加载前同样[核对哈希](/docs/protocols/adtp/#windows-qu-dong)．编译方法见 `tools/kernel/windows/README.md`．
+
 **`algorithm`**: `string`
 
 拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．默认为 `bbr`．`brutal` 以固定速率发送．`system` 表示不覆盖系统设置，此时只能同时填写 `prefer`．

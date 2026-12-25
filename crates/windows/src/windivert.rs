@@ -14,13 +14,11 @@ use windows_sys::Win32::{
         ERROR_FILE_NOT_FOUND, ERROR_INVALID_IMAGE_HASH, ERROR_NO_DATA, HANDLE,
         INVALID_HANDLE_VALUE,
     },
-    System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LoadLibraryExW,
-    },
+    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
 };
 
-use crate::{program_dir, wide};
+use crate::driver::{Known, Trusted, context, trusted};
+use crate::wide;
 
 /// Most packets that one call receives or sends.
 pub const MAX_BATCH: usize = 255;
@@ -99,42 +97,50 @@ struct Library {
     close: Close,
 }
 
+/// Version 2.2.2. `tools/package-windows.py` downloads the same files.
+const DLL: Known = Known::File("c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2");
+const SYS: Known = Known::File("8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2");
+
+/// The files stay open as long as the library is used, as it loads the driver whenever it is not
+/// loaded.
+struct Loaded {
+    library: Library,
+    _files: [Trusted; 2],
+}
+
 impl Library {
-    /// Only from the directory of the program: whoever can write there controls it anyway.
     fn get() -> io::Result<Self> {
-        static LOADED: Mutex<Option<Library>> = Mutex::new(None);
+        static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
         let mut loaded = LOADED.lock().unwrap();
-        if let Some(library) = *loaded {
-            return Ok(library);
+        if let Some(loaded) = &*loaded {
+            return Ok(loaded.library);
         }
-        let library = Self::load(&program_dir()?)?;
-        *loaded = Some(library);
+        let files = [
+            trusted("WinDivert.dll", DLL)?,
+            trusted("WinDivert64.sys", SYS)?,
+        ];
+        let library = Self::load(&files[0].path)?;
+        *loaded = Some(Loaded {
+            library,
+            _files: files,
+        });
         Ok(library)
     }
 
-    fn load(dir: &Path) -> io::Result<Self> {
-        for name in ["WinDivert.dll", "WinDivert64.sys"] {
-            if !dir.join(name).is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{name} is missing in {}", dir.display()),
-                ));
-            }
-        }
-        let path = wide(dir.join("WinDivert.dll").as_os_str());
-        // SAFETY: `path` is NUL-terminated and absolute, as this search order asks for.
+    fn load(path: &Path) -> io::Result<Self> {
+        let path = wide(path.as_os_str());
+        // SAFETY: `path` is NUL-terminated and absolute. What the library needs comes from Windows.
         let module = unsafe {
             LoadLibraryExW(
                 path.as_ptr(),
                 std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
         if module.is_null() {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("loading WinDivert.dll failed: {error}"),
+            return Err(context(
+                "loading WinDivert.dll failed",
+                io::Error::last_os_error(),
             ));
         }
         macro_rules! function {
@@ -312,14 +318,6 @@ mod tests {
     fn addresses_have_the_layout_of_windivert_h() {
         assert_eq!(size_of::<Address>(), 80);
         assert_eq!(std::mem::offset_of!(Address, layer_data), 16);
-    }
-
-    #[test]
-    fn missing_files_are_named() {
-        let dir = std::env::temp_dir();
-        let error = Library::load(&dir).err().expect("nothing to load there");
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains("WinDivert.dll"), "{error}");
     }
 
     #[test]

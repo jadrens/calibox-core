@@ -212,11 +212,13 @@ Windows does not let programs send TCP packets of their own. Only `ftcp-mode: dr
 
 | Order | Files | How it works | Signature |
 | --- | --- | --- | --- |
-| 1 | `ftcp-win.sys` | calibox uses UDP, and the driver turns it into TCP packets, like `driver` on Linux | Not signed by Microsoft, so it only loads in [test mode](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). Built from [`tools/kernel/windows/adtp-ftcp`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows/adtp-ftcp) |
-| 2 | `WinDivert.dll` and `WinDivert64.sys` | calibox handles the TCP packets itself, and takes those of the peer before Windows sees them | Signed. Part of the Windows packages, or take them from the `x64` directory of [WinDivert](https://github.com/basil00/WinDivert/releases) 2.2.2 |
+| 1 | `WinDivert.dll` and `WinDivert64.sys` | calibox handles the TCP packets itself, and takes those of the peer before Windows sees them | Signed. Part of the Windows packages, or take them from the `x64` directory of [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) 2.2.2-A |
+| 2 | `ftcp-win.sys` | calibox uses UDP, and the driver turns it into TCP packets, like `driver` on Linux | Not signed by Microsoft, so it only loads in [test mode](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). Built from [`tools/kernel/windows`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows) |
 
-If `ftcp-win.sys` is there but cannot be loaded, calibox logs a warning and uses WinDivert.
+`ftcp-win.sys` is only tried if WinDivert is missing or does not work.
 
+- calibox checks the SHA-256 of the files first. It only loads the versions that it was compiled for, and nobody can replace a file between the check and the loading. WinDivert has to be the original 2.2.2-A. After building `ftcp-win.sys` yourself, update its hash and rebuild calibox, see `tools/kernel/windows/README.md`.
+- Only administrators should be able to write to the directory of `calibox-core.exe`. Otherwise other programs could replace `calibox-core.exe` itself.
 - The driver loads by itself on first use and needs no installation. It stays in memory after calibox exits, but no longer handles packets. To delete or update the files, run `sc stop WinDivert` or `sc stop CaliboxFtcp` first.
 - A server with `ftcp-win.sys` needs the UDP port of the same number open in the Windows firewall. WinDivert works in front of the firewall and needs no rule.
 - Antivirus software and the anti-cheat programs of games may block WinDivert.

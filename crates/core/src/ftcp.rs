@@ -31,7 +31,7 @@ impl FtcpMode {
     pub const fn needs(self, caps: &Capabilities) -> &'static [&'static str] {
         match self {
             Self::Driver if caps.windows_ftcp && caps.net_admin => {
-                &["ftcp-win.sys or WinDivert next to calibox-core.exe"]
+                &["WinDivert or ftcp-win.sys next to calibox-core.exe"]
             }
             Self::Driver if caps.windows_ftcp => &["administrator rights"],
             _ if caps.windows_ftcp => &["Linux"],

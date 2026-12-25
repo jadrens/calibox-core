@@ -1,9 +1,9 @@
 //! `ftcp-mode: driver` on Windows.
 //!
-//! Windows lets no program send TCP segments of its own, so a driver has to. With `ftcp-win.sys`
-//! next to the program, segments travel as marked UDP datagrams and the driver converts them, as
-//! the eBPF programs do on Linux. Otherwise WinDivert sends finished segments, and takes those of
-//! the peer off the network before Windows can answer them with an RST.
+//! Windows lets no program send TCP segments of its own, so a driver has to. WinDivert sends
+//! finished segments, and takes those of the peer off the network before Windows can answer them
+//! with an RST. Without it, segments travel as marked UDP datagrams, and `ftcp-win.sys` converts
+//! them, as the eBPF programs do on Linux.
 
 use std::collections::VecDeque;
 use std::io;
@@ -134,25 +134,17 @@ impl WindowsCarrier {
         };
 
         let bad_checksums = Arc::new(AtomicU64::new(0));
-        let (port, local_addr, link, batches) = match Self::open_driver(listen, server, &bind)? {
-            Some((port, local_addr, link)) => (port, local_addr, link, None),
-            None => {
-                let (port, local_addr) = reserve_port(listen)?;
-                let receiver = Arc::new(Receiver::open(&filter(local_addr, server))?);
-                let sender = Sender::shared()?;
-                let (tx, rx) = mpsc::channel(DIVERT_BATCHES);
-                let (source, bad) = (receiver.clone(), bad_checksums.clone());
-                std::thread::Builder::new()
-                    .name("adtp-ftcp-recv".into())
-                    .spawn(move || receive(&source, &tx, &bad))?;
-                (
-                    port,
-                    local_addr,
-                    Link::Divert { sender, receiver },
-                    Some(rx),
-                )
-            }
-        };
+        let (port, local_addr, link, batches) =
+            match Self::open_divert(listen, server, &bad_checksums) {
+                Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+                    match Self::open_driver(listen, server, &bind) {
+                        Ok((port, local_addr, link)) => (port, local_addr, link, None),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(error),
+                        Err(e) => return Err(io::Error::new(e.kind(), format!("{error}; {e}"))),
+                    }
+                }
+                opened => opened?,
+            };
 
         // Without a route yet (a client started offline) the caller's assumption stands.
         let mtu = |v6: bool| {
@@ -197,46 +189,62 @@ impl WindowsCarrier {
         })
     }
 
-    /// `None` if there is no `ftcp-win.sys`, or it cannot be loaded.
+    #[allow(clippy::type_complexity)]
+    fn open_divert(
+        listen: SocketAddr,
+        server: Option<SocketAddr>,
+        bad_checksums: &Arc<AtomicU64>,
+    ) -> io::Result<(
+        Socket,
+        SocketAddr,
+        Link,
+        Option<mpsc::Receiver<Vec<Received>>>,
+    )> {
+        let sender = Sender::shared()?;
+        let (port, local_addr) = reserve_port(listen)?;
+        let receiver = Arc::new(Receiver::open(&filter(local_addr, server))?);
+        let (tx, rx) = mpsc::channel(DIVERT_BATCHES);
+        let (source, bad) = (receiver.clone(), bad_checksums.clone());
+        std::thread::Builder::new()
+            .name("adtp-ftcp-recv".into())
+            .spawn(move || receive(&source, &tx, &bad))?;
+        Ok((
+            port,
+            local_addr,
+            Link::Divert { sender, receiver },
+            Some(rx),
+        ))
+    }
+
+    /// The error is `NotFound` if there is no `ftcp-win.sys`.
     fn open_driver(
         listen: SocketAddr,
         server: Option<SocketAddr>,
         bind: &BindOptions,
-    ) -> io::Result<Option<(Socket, SocketAddr, Link)>> {
+    ) -> io::Result<(Socket, SocketAddr, Link)> {
         let v4 = server.map_or(listen.is_ipv4() || listen.ip().is_unspecified(), |s| {
             s.is_ipv4()
         });
         let v6 = listen.is_ipv6();
-        for attempt in 1.. {
+        let mut attempts = if listen.port() == 0 { PORT_ATTEMPTS } else { 1 };
+        loop {
             let (port, local_addr) = reserve_port(listen)?;
             let number = local_addr.port();
             let opened = Claim::port(number, v4, v6).and_then(|claim| {
-                let Some(claim) = claim else {
-                    return Ok(None);
-                };
-                let socket = UdpCarrier::open_socket(SocketAddr::new(listen.ip(), number), bind)?;
+                let address = SocketAddr::new(listen.ip(), number);
+                let socket = UdpCarrier::open_socket(address, bind)?;
                 calibox_windows::never_fragment(&socket, v6);
-                Ok(Some(Link::Driver {
+                Ok(Link::Driver {
                     socket: UdpSocket::from_std(socket.into())?,
                     _claim: claim,
-                }))
+                })
             });
+            attempts -= 1;
             match opened {
-                Ok(link) => return Ok(link.map(|link| (port, local_addr, link))),
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                    // WinDivert needs no UDP port.
-                    if listen.port() != 0 || attempt >= PORT_ATTEMPTS {
-                        tracing::info!("UDP port {number} is in use, using WinDivert");
-                        return Ok(None);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("cannot use ftcp-win.sys, trying WinDivert: {e}");
-                    return Ok(None);
-                }
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempts != 0 => {}
+                opened => return opened.map(|link| (port, local_addr, link)),
             }
         }
-        Ok(None)
     }
 
     fn check_len(&self, dst: SocketAddr, len: usize) -> io::Result<()> {

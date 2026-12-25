@@ -54,6 +54,9 @@ Lists functions that were turned off or changed because the core lacks a privile
     "linux-kernel-ebpf": true,
     "linux-tcp-cc": true,
     "linux-ftcp-tun": true,
+    "windows-ftcp": false,
+    "windows-ftcp-driver": false,
+    "windows-tcp-cc-driver": false,
     "icmp-dgram": true,
     "inherited-tun-fd": false
   }
@@ -91,6 +94,7 @@ Lists functions that were turned off or changed because the core lacks a privile
 | `net-bind-service`, `net-admin`, `net-raw`, `bpf` | Whether the core has this Linux capability |
 | `tun-device` | Whether `/dev/net/tun` can be used |
 | `linux-kernel-ebpf`, `linux-tcp-cc`, `linux-ftcp-tun` | Whether the platform supports eBPF, congestion control per connection, and the `raw` and `tun` modes of `adtp-ftcp` |
+| `windows-ftcp`, `windows-ftcp-driver`, `windows-tcp-cc-driver` | Whether this is Windows, and whether it can load the drivers for `adtp-ftcp` and `tcp-congestion` |
 | `icmp-dgram` | Whether ICMP works without `CAP_NET_RAW` |
 | `inherited-tun-fd` | Whether the TUN device comes from the host system |
 

@@ -87,8 +87,9 @@ WantedBy=multi-user.target
 | --- | --- |
 | Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal, [`perf.win`](/docs/config/perf/#perf-win) | Unprivileged |
 | `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
-| [`adtp-ftcp`](/docs/protocols/adtp/#windows-driver) | Administrator, plus `ftcp-win.sys` or WinDivert in the directory of `calibox-core.exe` |
-| Per-socket TCP `tcp-congestion`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
+| [`adtp-ftcp`](/docs/protocols/adtp/#windows-driver) | Administrator, plus WinDivert or `ftcp-win.sys` in the directory of `calibox-core.exe` |
+| [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) of outbounds | Administrator, plus `tcp-cc-win.sys` in the directory of `calibox-core.exe` |
+| `tcp-congestion` of inbounds, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
 
 Windows Service (SCM) example:
 

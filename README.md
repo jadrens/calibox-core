@@ -269,7 +269,7 @@ Copyright 2026 Jadren
 > [!WARNING]
 > **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
-由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0，`windows/adtp-ftcp/` 采用 MIT 或 Apache-2.0。Windows 发布包附带未经修改的 [WinDivert](https://github.com/basil00/WinDivert)（LGPL-3.0 或 GPL-2.0）。
+由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0，`windows/adtp-ftcp/` 采用 MIT 或 Apache-2.0，`windows/tcp-cc/` 采用 GPL-2.0-or-later。Windows 发布包附带未经修改的 [WinDivert](https://github.com/basil00/WinDivert)（LGPL-3.0 或 GPL-2.0）。
 
 ### 第三方代码与参考
 

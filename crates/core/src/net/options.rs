@@ -85,6 +85,14 @@ impl Congestion {
         self
     }
 
+    /// For a socket that is about to connect to `remote`. Only Windows needs it.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub(super) fn prepare(&self, socket: &tokio::net::TcpSocket, remote: std::net::SocketAddr) {
+        #[cfg(windows)]
+        tcp_cc::windows::prepare(socket, remote, &self.algorithm, self.scope);
+    }
+
+    /// For a socket that is connected.
     pub fn apply(&self, socket: &TcpStream) -> Option<&'static str> {
         tcp_cc::apply_tcp_congestion(socket, &self.algorithm, self.scope)
     }
