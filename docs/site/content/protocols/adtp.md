@@ -38,11 +38,12 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 内核的 NAPI GRO 可能把多个报文合并，因此 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文．
 
-### 四种传输载体
+### 五种传输载体
 
 | 载体 | 外层协议 | 开销（v4 / v6） | 权限与平台 | 防 RST 机制 |
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
+| `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
 | `adtp-ftcp-tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp-raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
@@ -69,6 +70,34 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 每个受保护的包在各自方向上有独立的序号，从 0 开始连续递增，放在加密部分内．修复包是一段连续序号的随机线性组合，并完整写明起始序号和长度，因此乱序、重复或修复包丢失都不会让窗口错位．发送修复包不清空窗口，相邻的修复包互相重叠，一个包补不齐的丢失可以由后面的包补上．窗口长度约为半个往返时间内发送的包数，在 8 到 64 之间．流量暂停时，短定时器会为末尾的包补发修复包，长期占比仍不超过设定的冗余率．
 
 热点算子 `mul_add_slice` 在启动时检测 CPU，支持 AVX2/SSE2/NEON 时通过函数指针选用对应的 SIMD 实现．
+
+### `adtp-udp-quic` 的伪装
+
+该载体把 ADTP 报文放进 UDP，外形是一条 QUIC v1 连接，像浏览器带着 0-RTT 数据恢复会话．内层的 ADTP 和代理协议不变．
+
+| 顺序 | 方向 | 数据报内容 |
+| :---: | --- | --- |
+| 1 | 客户端 → 服务端 | Initial：ClientHello 的前半部分 |
+| 2 | 客户端 → 服务端 | Initial：ClientHello 的后半部分；0-RTT：ADTP `CLIENT_HELLO` |
+| 3 | 服务端 → 客户端 | Initial：ACK 与 ServerHello；Handshake；1-RTT：ADTP `SERVER_HELLO` |
+| 4 | 客户端 → 服务端 | Initial：ACK；Handshake |
+| 之后 | 双向 | 1-RTT：ADTP 报文 |
+
+- 前 4 个数据报各为 1200 字节，每条路径多用约 4.6 KB．往返次数与 `adtp-udp` 相同．
+- Initial 按 RFC 9001 加密，任何人都能解开并检查．ClientHello 带有 `sni` 指定的服务器名、ALPN `h3`、`X25519MLKEM768` 密钥和 QUIC 传输参数．Handshake 是随机字节，真实的 Handshake 在观察者看来也是如此．
+- 两端都不依赖这些伪装内容．它们丢失、重复或乱序时，数据照常收发．
+- 数据报文前只加短头：上行 9 字节，下行 1 字节．ADTP 的明文头用 AES 掩码遮住，做法与 QUIC 的头保护相同．载荷由 ADTP 加密，不再重复加密，因此 `cipher` 不能为 `none`．
+- `sockets`、端口跳跃和地址变化都可以使用．每个新套接字各自完成一次开场，地址变化后凭连接 ID 继续．
+
+服务端只回应持有 PSK 的客户端．其他报文一律丢弃，不回复，也不保存状态．重放录下的客户端开场时，对方会收到一个外形正常的 QUIC 应答，但连接不会建立．在地址得到验证之前，回复不超过所收字节的 3 倍．
+
+这种伪装有以下限制：
+
+- 主动探测者向该端口发送正常的 QUIC 请求时得不到任何回应．真实的网站会回应．
+- 如果 `sni` 指向的网站不在服务器的 IP 上，观察者查询 DNS 就能发现．
+- 每条连接都像在恢复会话．观察者如果记录了客户端的全部历史，会发现之前没有完整的握手．
+- ClientHello 的内容参照 Chrome，但不是逐字节的复制．CRYPTO 帧的切分方式、重传时机、包长和流量特征与浏览器不同．
+- 限速或封锁 QUIC 的网络会同样对待该载体．
 
 ### `adtp-ftcp-mimic` 原地改写
 
@@ -120,7 +149,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 ### 多套接字与端口跳跃（可选）
 
-客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp` 与全部 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）载体：
+客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp`、`adtp-udp-quic` 与全部 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）载体：
 
 - **默认零开销**：当 `sockets: 1` 且 `hop-interval-sec: 0` 时不发送额外能力字节，也不启动后台任务，保持单路径与现有 NAT 迁移行为．
 - **先建后切（Fake-TCP 零丢包）**：新增或轮换路径在后台绑定独立本地套接字，完成 Fake-TCP 三次握手与加密 `PathChallenge`/`PathResponse` 双向验证（服务端校验前执行 3× 防放大限额）后才晋升为 `Active`，随后向旧路径发送 `PathAbandon`（`0x0F`）并排空在途报文．
@@ -140,7 +169,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
+      type: adtp-udp                            # adtp-udp | adtp-udp-quic | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
         # <!-- quote: yaml-adtp-common -->
@@ -152,6 +181,7 @@ inbounds:
 ADTP 的承载方式．
 
 - `adtp-udp`：标准 UDP，不需要特权．
+- `adtp-udp-quic`：外形是 QUIC 的 UDP，不需要特权．见 [`adtp-udp-quic` 的伪装](#adtp-udp-quic-de-wei-zhuang)．
 - `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 - `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．

@@ -1,4 +1,5 @@
 # psk: '<PSK>'                        # 32 字节，十六进制或 Base64．cipher 不为 none 时必填
+# sni: www.example.com                # 伪装的服务器名，仅用于 adtp-udp-quic 且必填
 # server-addr: '192.0.2.20:8443'      # 连接该地址，代替 server 和 port
 # bind-addr: '192.0.2.10:0'           # 本地地址和端口．默认：由系统选择
 enable-zero-rtt: true                 # 在首包中发送数据．默认：true

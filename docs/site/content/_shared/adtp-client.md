@@ -2,6 +2,10 @@
 
 32 字节的预共享密钥，使用 64 位十六进制或 Base64 编码．`cipher` 不为 `none` 时必填，其余情况可选．
 
+**`sni`**: `string`
+
+伪装的 ClientHello 中的服务器名．仅用于 `adtp-udp-quic`，且必填．线路上的观察者能看到它．
+
 **`server-addr`**: `string`
 
 连接到该 `IP:port`，不使用 `server` 和 `port`．可选．
@@ -20,11 +24,11 @@
 
 **`sockets`**: `integer`
 
-单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．同时支持 `adtp-udp` 与 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
+单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．同时支持 `adtp-udp`、`adtp-udp-quic` 与 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
 
 **`hop-interval-sec`**: `integer`
 
-端口跳跃轮换间隔（秒），`0` 表示关闭，或取值 `5–3600`．默认为 `0`．同时支持 `adtp-udp` 与 `adtp-ftcp-*`．每次轮换先在后台建立并验证新路径（Fake-TCP 载体先完成三次握手与 `PathChallenge`/`PathResponse`），再发送 `PathAbandon` 平滑排空旧路径，实现零丢包切换．
+端口跳跃轮换间隔（秒），`0` 表示关闭，或取值 `5–3600`．默认为 `0`．同时支持 `adtp-udp`、`adtp-udp-quic` 与 `adtp-ftcp-*`．每次轮换先在后台建立并验证新路径（Fake-TCP 载体先完成三次握手与 `PathChallenge`/`PathResponse`），再发送 `PathAbandon` 平滑排空旧路径，实现零丢包切换．
 
 **`hop-ports`**: `string`
 

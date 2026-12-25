@@ -54,7 +54,7 @@ outbounds:
     #     # opts: 'mode=example'                # Options for the plugin. Default: none
 
     # transport:                                # ADTP, for lossy links. Not with dialer-proxy
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
+    #   type: adtp-udp                          # adtp-udp | adtp-udp-quic | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
     #   config:
     #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
@@ -260,6 +260,7 @@ transport:
 ```
 
 - `adtp-udp`: plain UDP. No privileges are required.
+- `adtp-udp-quic`: UDP that looks like QUIC. No privileges are required. Requires `sni`, `psk` and a `cipher` other than `none`.
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 - `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.

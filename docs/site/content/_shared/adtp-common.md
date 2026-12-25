@@ -1,6 +1,6 @@
 **`cipher`**: `string`
 
-ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密．
+ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密．`adtp-udp-quic` 不能使用 `none`．
 
 可选值为 `none`、`auto`、`auto-fast`、`chacha20-poly1305`、`aes-128-gcm`、`chacha8-poly1305`、`chacha12-poly1305` 和 `chacha8-lite`．
 

@@ -1,4 +1,5 @@
 # psk: '<PSK>'                        # 32 bytes in hex or Base64. Required unless cipher is none
+# sni: www.example.com                # Server name of the disguise. Only adtp-udp-quic, required there
 # server-addr: '192.0.2.20:8443'      # Connect to this address instead of server and port
 # bind-addr: '192.0.2.10:0'           # Local address and port. Default: chosen by the OS
 enable-zero-rtt: true                 # Send data in the first packet. Default: true

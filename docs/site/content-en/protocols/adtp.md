@@ -33,6 +33,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | Carrier | Outer Proto | Overhead (v4 / v6) | Privileges & Platform | RST Prevention |
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
+| `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp-mimic` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
 | `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
 | `adtp-ftcp-raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
@@ -75,6 +76,34 @@ All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested i
 - With `transport.config.allow-udp-fallback: true`, an `adtp-ftcp-mimic` server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
 - Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged). A port formula is optional.
 
+### The disguise of `adtp-udp-quic`
+
+This carrier puts ADTP packets into UDP datagrams that form a QUIC v1 connection. It looks like a browser that resumes a session with 0-RTT data. ADTP and the proxy protocol inside are unchanged.
+
+| Order | Direction | Datagram |
+| :---: | --- | --- |
+| 1 | Client → server | Initial: first part of the ClientHello |
+| 2 | Client → server | Initial: rest of the ClientHello. 0-RTT: ADTP `CLIENT_HELLO` |
+| 3 | Server → client | Initial: ACK and ServerHello. Handshake. 1-RTT: ADTP `SERVER_HELLO` |
+| 4 | Client → server | Initial: ACK. Handshake |
+| Then | Both | 1-RTT: ADTP packets |
+
+- The first four datagrams have 1200 bytes each. They cost about 4.6 KB more for each path. The number of round trips is the same as with `adtp-udp`.
+- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The ClientHello carries the server name from `sni`, the ALPN `h3`, an `X25519MLKEM768` key and QUIC transport parameters. The Handshake packets are random bytes. Real ones look the same to an observer.
+- Neither end depends on the disguise. Data keeps flowing when parts of it are lost, repeated or reordered.
+- A data packet gets a short header only: 9 bytes up and 1 byte down. The plaintext header of ADTP is covered with an AES mask, as in QUIC header protection. ADTP encrypts the payload, and it is not encrypted again. This is why `cipher` must not be `none`.
+- `sockets`, port hopping and address changes all work. Every new socket goes through its own opening. After an address change, the connection ID is enough to continue.
+
+The server answers only clients that hold the PSK. It drops everything else without an answer and keeps no state for it. A replayed opening of a real client gets an answer in the form of QUIC, but no connection. Until an address is verified, the server sends at most 3 times the bytes that it received.
+
+The disguise has limits:
+
+- An active prober that sends a normal QUIC request to the port gets no answer. A real website would answer.
+- If the website in `sni` is not hosted on the IP address of the server, a DNS lookup shows it.
+- Every connection looks like a resumed session. An observer with the complete history of a client can see that no full handshake came before.
+- The ClientHello follows Chrome, but it is not an exact copy. The split into CRYPTO frames, the timing of retransmissions, the packet sizes and the traffic pattern differ from a browser.
+- A network that throttles or blocks QUIC does the same to this carrier.
+
 ### Startup Presets, Warm Start & Per-Sender Overrides
 
 The startup policy applies only to the local sender and is not negotiated on the wire. The client controls upload and the server controls download.
@@ -99,7 +128,7 @@ Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedb
 
 ### Optional Multi-Socket & Port Hopping
 
-Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). Both `adtp-udp` and all `adtp-ftcp-*` (`mimic`, `tun`, `raw`) carriers are supported:
+Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-quic` and all `adtp-ftcp-*` (`mimic`, `tun`, `raw`) carriers are supported:
 
 - **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
 - **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), promote to `Active`, and only then send `PathAbandon` (`0x0F`) and drain the retiring path for zero-loss cutover.
@@ -119,7 +148,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
+      type: adtp-udp                            # adtp-udp | adtp-udp-quic | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
         # <!-- quote: yaml-adtp-common -->
@@ -131,6 +160,7 @@ inbounds:
 The carrier used by ADTP. Available values:
 
 - `adtp-udp`: plain UDP. No privileges are required.
+- `adtp-udp-quic`: UDP that looks like QUIC. No privileges are required. See [The disguise of `adtp-udp-quic`](#the-disguise-of-adtp-udp-quic).
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 - `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.

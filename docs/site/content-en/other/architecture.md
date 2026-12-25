@@ -58,7 +58,7 @@ The runtime follows these rules:
 
 | Feature | Capability |
 | --- | --- |
-| High-port inbounds, `adtp-udp`, `proxy.tun.file-descriptor` | Unprivileged |
+| High-port inbounds, `adtp-udp`, `adtp-udp-quic`, `proxy.tun.file-descriptor` | Unprivileged |
 | Ports `< 1024` | `CAP_NET_BIND_SERVICE` |
 | `interface-name` (`SO_BINDTODEVICE`) | `CAP_NET_RAW` |
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
