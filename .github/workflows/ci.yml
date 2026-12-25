@@ -156,7 +156,7 @@ jobs:
         run: cargo check --bin calibox-core --features tsubasa,flight-recorder --locked
       - name: Test
         run: >-
-          cargo test --lib --locked
+          cargo test --lib --locked --no-fail-fast
           -p calibox-transport
           -p calibox-windows
           -p calibox-tun

@@ -4,6 +4,11 @@ use serde_json::json;
 
 use crate::*;
 
+/// `file` as the config stores it, with the separator of this system.
+fn beside(dir: &str, file: &str) -> String {
+    Path::new(dir).join(file).to_str().unwrap().to_owned()
+}
+
 #[test]
 fn core_config_block_parses_all_fields_and_rejects_stray_top_level_keys() {
     let base = |extra: &str| {
@@ -354,7 +359,10 @@ route:
     let opts = v2ray_cfg.inbounds[0].node.options["transport"]["config"]
         .as_object()
         .unwrap();
-    assert_eq!(opts["certificate"], "/etc/calibox/./certs/site.pem");
+    assert_eq!(
+        opts["certificate"],
+        beside("/etc/calibox", "./certs/site.pem")
+    );
     assert!(
         opts["private-key"]
             .as_str()
@@ -411,7 +419,7 @@ route:
     assert_eq!(cfg.config.data_dir, Some(PathBuf::from(".")));
     let tls = cfg.inbounds[0].node.options["tls"].as_object().unwrap();
     assert_eq!(tls["certs"][0]["cert-file"], "");
-    assert_eq!(tls["certs"][0]["key-file"], "././a.key");
+    assert_eq!(tls["certs"][0]["key-file"], beside(".", "./a.key"));
     let plugin_opts = cfg.inbounds[1].node.options["transport"]["config"]
         .as_object()
         .unwrap();
@@ -470,6 +478,7 @@ route: ['MATCH,DIRECT']
         )
         .is_ok()
     );
+    let escaped = |file| beside("/etc/calibox", file).replace('\\', r"\\");
     // String-form SIP003 config under ws-plug-v2ray resolves relative cert/key paths
     let sip_cfg = parse(
         r#"
@@ -488,7 +497,11 @@ route: ['MATCH,DIRECT']
     .unwrap();
     assert_eq!(
         sip_cfg.inbounds[0].node.options["transport"]["config"],
-        "server;tls;cert=/etc/calibox/./certs/a.pem;key=/etc/calibox/./certs/a.key;host=example.com"
+        format!(
+            "server;tls;cert={};key={};host=example.com",
+            escaped("./certs/a.pem"),
+            escaped("./certs/a.key")
+        )
     );
     // FindMode and LogLevel
     let core_cfg = parse(
@@ -552,7 +565,7 @@ route: ['MATCH,DIRECT']
     assert!(ok.inbounds[1].node.uses_adtp_transport());
     assert_eq!(
         ok.inbounds[2].node.options["transport"]["config"]["ebpf-object"],
-        "/etc/calibox/./bpf/adtp_mimic.o"
+        beside("/etc/calibox", "./bpf/adtp_mimic.o")
     );
     assert_eq!(
         ok.inbounds[3].node.options["transport"]["config"]["ebpf-object"],
@@ -761,13 +774,15 @@ route: ['MATCH,DIRECT']
     );
 
     // Invalid bind-address variants: unspecified, duplicate family, empty list, mapped IPv6, oversized interface name
+    let limit = if cfg!(windows) { 255 } else { 15 };
+    let long_name = format!("interface-name: '{}'", "x".repeat(limit + 1));
     for bad in [
         "bind-address: '0.0.0.0'",
         "bind-address: '::'",
         "bind-address: ['192.0.2.1', '192.0.2.2']",
         "bind-address: []",
         "bind-address: '::ffff:192.0.2.1'",
-        "interface-name: '0123456789abcdef'",
+        long_name.as_str(),
         "interface-name: ''",
         "routing-mark: 0",
     ] {
