@@ -558,6 +558,7 @@ dependencies = [
  "calibox-dns",
  "calibox-group",
  "calibox-inbound",
+ "calibox-kernel-module",
  "calibox-linux",
  "calibox-mitm",
  "calibox-outbound",
@@ -751,6 +752,15 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "calibox-kernel-module"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

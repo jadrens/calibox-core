@@ -38,7 +38,7 @@ eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启�
 
 连接协商了 ECN 时，`cb_bbr*` 会响应拥塞标记．Linux 默认不为主动连接请求 ECN，需要时设置 `net.ipv4.tcp_ecn=1`．
 
-Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/kernel/module/tcp-cc` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
+Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/kernel/module/tcp-cc` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．编译 calibox 时可以内置这个模块，方法见 `tools/kernel/module/tcp-cc/README.md`．内置后，配置中有节点使用它、有 root 且内核版本完全一致时自动加载．如果加载后手机异常重启，就不再自动加载．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
 
 **`algorithm`**: `string`
 

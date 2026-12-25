@@ -58,6 +58,9 @@ libc = "0.2"
 calibox-tcp-cc = { path = "crates/tcp-cc" }
 calibox-sock-owner = { path = "crates/sock-owner" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+calibox-kernel-module = { path = "crates/kernel-module" }
+
 [dev-dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
