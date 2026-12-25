@@ -2,6 +2,7 @@
 
 mod net;
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -158,31 +159,102 @@ async fn flows_share_the_connection_that_is_being_opened() {
 /// Lose or delay every packet of the first flights in turn.
 #[tokio::test(start_paused = true)]
 async fn loss_and_reordering_lose_and_repeat_nothing() {
-    for (mode, cipher, psk) in KINDS {
-        let (server, client) = configs(mode, cipher, psk);
-        let net = warm_net(server).await;
-        for victim in 0..8 {
-            for fate in [None, Some(RTT / 4), Some(RTT * 3)] {
-                let mut n = 0;
-                net.set_rule(move |_, _, _| {
-                    n += 1;
-                    if n == victim + 1 {
-                        fate
-                    } else {
-                        Some(Duration::ZERO)
-                    }
-                });
-                let flows = net.flows.load(Ordering::Relaxed);
-                let pool = pool(&net, client.clone());
-                let start = Instant::now();
-                timeout(SEC * 5, visit(&pool, &client_hello()))
-                    .await
-                    .unwrap_or_else(|_| panic!("{mode:?} {cipher:?} {victim} {fate:?}"))
-                    .unwrap();
-                assert!(start.elapsed() < SEC * 2, "{:?}", start.elapsed());
-                assert_eq!(net.flows.load(Ordering::Relaxed), flows + 1);
-            }
+    for kind in KINDS {
+        lose_or_delay_each_packet(kind, 1).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_and_reordering_with_several_sockets() {
+    for kind in [KINDS[1], KINDS[3]] {
+        lose_or_delay_each_packet(kind, 4).await;
+    }
+}
+
+async fn lose_or_delay_each_packet(
+    (mode, cipher, psk): (AdtpMode, CipherSuite, bool),
+    sockets: u8,
+) {
+    let (server, mut client) = configs(mode, cipher, psk);
+    client.sockets = sockets;
+    let net = warm_net(server).await;
+    for victim in 0..8 {
+        for fate in [None, Some(RTT / 4), Some(RTT * 3)] {
+            let mut n = 0;
+            net.set_rule(move |_, _, _| {
+                n += 1;
+                if n == victim + 1 {
+                    fate
+                } else {
+                    Some(Duration::ZERO)
+                }
+            });
+            let flows = net.flows.load(Ordering::Relaxed);
+            let pool = pool(&net, client.clone());
+            let start = Instant::now();
+            timeout(SEC * 5, visit(&pool, &client_hello()))
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {cipher:?} {victim} {fate:?}"))
+                .unwrap();
+            assert!(start.elapsed() < SEC * 2, "{:?}", start.elapsed());
+            assert_eq!(net.flows.load(Ordering::Relaxed), flows + 1);
         }
+    }
+}
+
+/// The first flight leaves before it is known that packet numbers name a path, on path 0. The
+/// other sockets join later. A number belongs to one packet per key and direction.
+#[tokio::test(start_paused = true)]
+async fn several_sockets_share_no_packet_number_with_early_data() {
+    for (mode, cipher, psk) in KINDS {
+        let (server, mut client) = configs(mode, cipher, psk);
+        client.sockets = 4;
+        let net = warm_net(server).await;
+        let sent = Arc::new(Mutex::new(HashMap::new()));
+        let ports = Arc::new(Mutex::new(HashSet::new()));
+        let (log, used) = (sent.clone(), ports.clone());
+        net.set_rule(move |from, to, packet| {
+            let header = PacketHeader::decode(packet).unwrap();
+            let up = to.port() == 443;
+            if up {
+                used.lock().unwrap().insert(from.port());
+            }
+            // The CLIENT_HELLO has the same key as early data.
+            let before = header.pkt_type != PacketType::Short;
+            let key = (up, before, header.pn);
+            let known = log.lock().unwrap().insert(key, packet.to_vec());
+            assert!(
+                known.is_none_or(|k| k == packet),
+                "{mode:?} {cipher:?} {header:?}"
+            );
+            Some(Duration::ZERO)
+        });
+        let pool = pool(&net, client);
+        let start = Instant::now();
+        let stream = pool.open_stream().await.unwrap();
+        let mut stream = stream.early_gate().watch(stream);
+        exchange(&mut stream, &client_hello()).await.unwrap();
+        assert!(round_trips(start) < 1.15, "{}", round_trips(start));
+        assert!(
+            pool.get_connection()
+                .await
+                .unwrap()
+                .stats()
+                .zero_rtt_accepted
+        );
+        exchange(&mut stream, &vec![7; 200_000]).await.unwrap();
+        sleep(SEC).await;
+        exchange(&mut stream, &vec![8; 200_000]).await.unwrap();
+
+        assert_eq!(ports.lock().unwrap().len(), 4);
+        let sent = sent.lock().unwrap();
+        let early = |e: bool| sent.keys().filter(move |k| k.0 && k.1 == e).map(|k| k.2);
+        assert!(
+            early(true).max().unwrap() >= 2,
+            "a CLIENT_HELLO and two packets"
+        );
+        // Both use the number space of path 0.
+        assert!(early(false).min().unwrap() > early(true).max().unwrap());
     }
 }
 
