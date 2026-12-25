@@ -6,13 +6,13 @@ resolver = "3"
 name = "calibox-core"
 version = "0.1.0"
 edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "calibox"
 
 [features]
-# Commercial use needs permission from the author of tsubasa, so normal builds leave it out.
+# Not under the GPL: builds with this feature must not be used commercially. See NOTICE.
 tsubasa = ["calibox-inbound/tsubasa", "calibox-outbound/tsubasa"]
 flight-recorder = ["calibox-outbound/flight-recorder"]
 

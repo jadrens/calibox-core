@@ -8,7 +8,7 @@
   <a href="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml"><img src="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml/badge.svg?branch=main" alt="Deploy Docs"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-DEA584?logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-3DDC84" alt="Linux | Android arm64">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue" alt="License: PolyForm Noncommercial 1.0.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
 </p>
 
 calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux 和 Android（arm64）上。它在本机接管网络流量，按你写的规则决定每条连接直连、拦截，还是经由代理服务器转发。同一个程序既可以做客户端，也可以做服务端。
@@ -258,19 +258,19 @@ Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](ru
 
 Copyright 2026 Jadren
 
-本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)：可以为非商业目的使用、修改和分发，不可用于商业用途。分发时须附上许可证和 [NOTICE](NOTICE)。源码公开，但这不是开源许可证。
+本项目采用 [GNU General Public License v3.0](LICENSE) 或其更新版本（GPL-3.0-or-later）。
 
-换用这个许可证之前的提交以 Apache License 2.0 发布，那些版本仍可按原许可证使用。
+> [!WARNING]
+> **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
-`crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，版权归原作者所有，同样采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)，见 [NOTICE](crates/tsubasa/NOTICE)。基于它的商业用途（包括收费服务）须向原作者另行取得授权，因此只在使用 `--features tsubasa` 编译时包含。
-
-以下部分不受上述限制，沿用各自的许可证：
+以下部分沿用各自的许可证：
 
 | 路径 | 许可证 |
 | --- | --- |
 | `crates/reality/`，其中改编自 [shoes](https://github.com/cfal/shoes) 的文件见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) | [MIT](crates/reality/LICENSE) |
 | `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
 | `crates/link/` | [MPL-2.0](crates/link/LICENSE) |
+| `crates/tsubasa/`，默认不编译，不可商用 | [PolyForm Noncommercial 1.0.0](crates/tsubasa/LICENSE)，见 [NOTICE](crates/tsubasa/NOTICE) |
 | `crates/hy2/` 中的拥塞控制和 `chrome.rs`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust)，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
 | `crates/chrome-quic/`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust) 和 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto)，见 [THIRD-PARTY.md](crates/chrome-quic/THIRD-PARTY.md) | [MPL-2.0](crates/chrome-quic/LICENSE-MPL-2.0) 和 [MIT](crates/chrome-quic/LICENSE-MIT-quinn) |
 | `crates/hy2/src/dispatch.rs`，改编自 [h3-quinn](https://github.com/hyperium/h3) | [MIT](crates/hy2/LICENSE-MIT-h3) |

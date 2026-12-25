@@ -2,7 +2,7 @@
 name = "calibox-hy2"
 version = "0.1.0"
 edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0 AND MPL-2.0 AND MIT"
+license = "GPL-3.0-or-later AND MPL-2.0 AND MIT"
 publish = false
 
 [dependencies]
