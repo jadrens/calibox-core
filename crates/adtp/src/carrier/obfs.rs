@@ -8,15 +8,18 @@
 //! one now and then. With it a datagram that was not made with the password gets no reply.
 //!
 //! Hysteria's Salamander repeats a 32-byte key over the datagram, so runs of equal bytes, such as
-//! the padding of MTU probes, stay visible. A real keystream does not have this problem and costs
-//! less than the BLAKE2b hash that Salamander needs for each packet.
+//! the padding of MTU probes, stay visible. A real keystream has no such pattern. It costs less for
+//! small packets and up to 80 ns more for full ones. AWS-LC uses the AES instructions on x86 and
+//! ARM, while the `aes` crate needs a build flag for them on ARM.
 
 use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 
 use aws_lc_rs::cipher::{AES_128, EncryptingKey, EncryptionContext, UnboundCipherKey};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+use bytes::{Buf, BytesMut};
 use rand::RngCore;
 
 use super::{CarrierFuture, PacketCarrier, udp::UdpCarrier};
