@@ -152,8 +152,9 @@ impl Opening {
                 self.flight.push(early);
                 break;
             }
-            // Whatever waits has to go elsewhere.
-            if self.mux.has_sendable_data(0) || !self.datagrams.is_empty() {
+            // The datagram is too large. Data of a stream does not end the wait: it may be the
+            // header of a proxy protocol, with the ClientHello right behind it.
+            if !self.datagrams.is_empty() {
                 break;
             }
             match tokio::time::timeout_at(until, self.wait()).await {
