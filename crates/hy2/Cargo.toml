@@ -9,6 +9,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
+calibox-chrome-quic = { path = "../chrome-quic" }
 calibox-transport = { path = "../core" }
 h3 = { package = "xray-h3", version = "=0.0.800" }
 h3-quinn = { package = "xray-h3-quinn", version = "=0.0.1000" }
@@ -19,7 +20,6 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 quinn-proto = { package = "xray-quinn-proto", version = "=0.11.1900", default-features = false, features = ["rustls-aws-lc-rs"] }
 rand = "0.8"
-x25519-dalek = "2"
 quinn = { package = "xray-quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["aws_lc_rs", "std", "brotli"] }
 serde = { version = "1", features = ["derive"] }

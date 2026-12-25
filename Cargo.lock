@@ -494,6 +494,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-chrome-quic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rand 0.8.8",
+ "x25519-dalek",
+ "xray-quinn-proto",
+]
+
+[[package]]
 name = "calibox-config"
 version = "0.1.0"
 dependencies = [
@@ -680,6 +690,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "calibox-chrome-quic",
  "calibox-transport",
  "http",
  "http-body",
@@ -699,7 +710,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
- "x25519-dalek",
  "x509-parser",
  "xray-h3",
  "xray-h3-quinn",
