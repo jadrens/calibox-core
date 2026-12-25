@@ -146,7 +146,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }
 ```
 
-响应包含每个成员的延迟．失败的成员为 `0`，因此全部失败时状态码也是 `200`．策略组不存在或已隐藏时返回 `404`，参数无效时返回 `400`．结果写入 `history`，`LoadBalance` 策略组记录存活成员中的最小延迟，其他策略组记录其选中成员的结果．同时测试的数量由 [`probe-concurrency`](/docs/config/perf/) 限制．
+响应包含每个成员的延迟．失败的成员为 `0`，因此全部失败时状态码也是 `200`．策略组不存在或为隐藏的 `dialer` 组时返回 `404`，参数无效时返回 `400`．结果写入 `history`，`LoadBalance` 策略组记录存活成员中的最小延迟，其他策略组记录其选中成员的结果．同时测试的数量由 [`probe-concurrency`](/docs/config/perf/) 限制．
 
 ## `GET /dialers`
 

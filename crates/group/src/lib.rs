@@ -566,8 +566,6 @@ struct GroupsState {
     selected: BTreeMap<String, String>,
     fixed: BTreeMap<String, String>,
     node_health: HashMap<String, NodeHealth>,
-    /// Direct probe override for a child group when probed as a member of a parent group.
-    group_probe: HashMap<String, (bool, u16)>,
     lb_alive: HashMap<String, Vec<bool>>,
 }
 
@@ -641,6 +639,7 @@ pub struct Groups {
     groups: BTreeMap<String, GroupMeta>,
     topo_order: Vec<String>,
     node_fail_thresholds: HashMap<String, u32>,
+    node_auto_groups: HashMap<String, Vec<String>>,
     failed_times: HashMap<String, AtomicU32>,
     rr_cursors: HashMap<String, AtomicUsize>,
     sticky_caches: HashMap<String, Mutex<StickyCache>>,
@@ -946,10 +945,12 @@ impl Groups {
             );
         }
 
-        // Precompute per-node failure thresholds from all enclosing auto groups.
+        // Precompute per-node failure thresholds and enclosing auto groups.
         let mut node_fail_thresholds = HashMap::new();
+        let mut node_auto_groups: HashMap<String, Vec<String>> = HashMap::new();
         for (name, meta) in &meta_map {
             if meta.kind.is_auto() {
+                let mut group_leaves = HashMap::new();
                 let mut visited = HashSet::new();
                 collect_leaf_thresholds(
                     name,
@@ -957,8 +958,15 @@ impl Groups {
                     &meta_map,
                     &all,
                     &mut visited,
-                    &mut node_fail_thresholds,
+                    &mut group_leaves,
                 );
+                for (leaf, threshold) in group_leaves {
+                    node_fail_thresholds
+                        .entry(leaf.clone())
+                        .and_modify(|cur: &mut u32| *cur = (*cur).min(threshold))
+                        .or_insert(threshold);
+                    node_auto_groups.entry(leaf).or_default().push(name.clone());
+                }
             }
         }
 
@@ -996,6 +1004,7 @@ impl Groups {
             groups: meta_map,
             topo_order,
             node_fail_thresholds,
+            node_auto_groups,
             failed_times,
             rr_cursors,
             sticky_caches,
@@ -1005,7 +1014,6 @@ impl Groups {
                 selected,
                 fixed: BTreeMap::new(),
                 node_health,
-                group_probe: HashMap::new(),
                 lb_alive,
             }),
         })
@@ -1043,6 +1051,34 @@ impl Groups {
     pub fn effective_delay(&self, member: &str) -> Option<u16> {
         let st = self.state.read();
         self.member_health_locked(member, &st).1
+    }
+
+    pub fn node_alive(&self, node: &str) -> Option<bool> {
+        let st = self.state.read();
+        st.node_health.get(node).map(|h| h.alive)
+    }
+
+    pub fn leaf_members(&self, group: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen_nodes = HashSet::new();
+        let mut visited_groups = HashSet::new();
+        let mut stack = vec![group.to_owned()];
+        while let Some(name) = stack.pop() {
+            if !visited_groups.insert(name.clone()) {
+                continue;
+            }
+            let Some(meta) = self.groups.get(&name) else {
+                continue;
+            };
+            for member in &meta.proxies {
+                if self.groups.contains_key(member) {
+                    stack.push(member.clone());
+                } else if seen_nodes.insert(member.clone()) {
+                    out.push(member.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn has_auto_groups(&self) -> bool {
@@ -1202,9 +1238,6 @@ impl Groups {
 
     fn member_health_locked(&self, member: &str, st: &GroupsState) -> (bool, Option<u16>) {
         if let Some(meta) = self.groups.get(member) {
-            if let Some(&(alive, delay)) = st.group_probe.get(member) {
-                return (alive, (alive && delay > 0).then_some(delay));
-            }
             match meta.kind {
                 GroupKind::Select | GroupKind::UrlTest | GroupKind::Fallback => {
                     match st.selected.get(member) {
@@ -1292,7 +1325,6 @@ impl Groups {
                     };
                     if next != prev {
                         st.selected.insert(name.clone(), next);
-                        st.group_probe.remove(name);
                         changed.push(name.clone());
                     }
                 }
@@ -1309,7 +1341,6 @@ impl Groups {
                     };
                     if next != prev {
                         st.selected.insert(name.clone(), next);
-                        st.group_probe.remove(name);
                         changed.push(name.clone());
                     }
                 }
@@ -1319,10 +1350,6 @@ impl Groups {
                         .iter()
                         .map(|m| self.member_health_locked(m, st).0)
                         .collect();
-                    let changed_mask = st
-                        .lb_alive
-                        .get(name)
-                        .is_some_and(|prev| prev != &next_alive);
                     let mut dropped = false;
                     if let Some(prev_alive) = st.lb_alive.get(name) {
                         for (&was_alive, &now_alive) in prev_alive.iter().zip(next_alive.iter()) {
@@ -1333,9 +1360,6 @@ impl Groups {
                         }
                     }
                     st.lb_alive.insert(name.clone(), next_alive);
-                    if changed_mask {
-                        st.group_probe.remove(name);
-                    }
                     if dropped {
                         changed.push(name.clone());
                     }
@@ -1580,7 +1604,6 @@ impl Groups {
         );
         let mut st = self.state.write();
         st.selected.insert(name.into(), member.into());
-        st.group_probe.remove(name);
         let _ = self.reevaluate_all_locked(&mut st);
         Ok(())
     }
@@ -1628,14 +1651,12 @@ impl Groups {
 
     pub fn apply_group_probe_results(
         &self,
-        group: &str,
+        _group: &str,
         results: &HashMap<String, u16>,
     ) -> Vec<String> {
         let mut st = self.state.write();
         for (member, &delay) in results {
-            if self.groups.contains_key(member) {
-                st.group_probe.insert(member.clone(), (delay > 0, delay));
-            } else if let Some(health) = st.node_health.get_mut(member) {
+            if let Some(health) = st.node_health.get_mut(member) {
                 health.tested = true;
                 health.delay = delay;
                 health.alive = !health.disabled && delay > 0;
@@ -1646,8 +1667,6 @@ impl Groups {
                 }
             }
         }
-        // Clear any stale parent-level probe override for the group just probed itself.
-        st.group_probe.remove(group);
         self.reevaluate_all_locked(&mut st)
     }
 
@@ -1714,7 +1733,19 @@ impl Groups {
         health.delay = 0;
         let changed = self.reevaluate_all_locked(&mut st);
         drop(st);
-        if let Some(hook) = self.wake_hook.read().clone() {
+        let mut wake = false;
+        if let Some(groups) = self.node_auto_groups.get(leaf) {
+            for group in groups {
+                if let Some(meta) = self.groups.get(group)
+                    && let Some(lazy) = self.lazy_state.get(group)
+                    && (!meta.lazy || lazy.last_touch_ms.load(Ordering::Acquire) > 0)
+                {
+                    lazy.probe_pending.store(true, Ordering::Release);
+                    wake = true;
+                }
+            }
+        }
+        if wake && let Some(hook) = self.wake_hook.read().clone() {
             hook();
         }
         changed
@@ -2172,8 +2203,44 @@ mod tests {
         groups.record_dial_success("n1");
         assert!(groups.record_dial_failure("n1").is_empty());
         assert!(groups.record_dial_failure("n1").is_empty());
+        assert_eq!(groups.record_dial_failure("n1"), vec!["fb"]);
+        assert_eq!(groups.resolve("fb").unwrap(), "n2");
+    }
+
+    #[test]
+    fn dial_failure_arms_pending_probe_and_propagates_through_nested_groups() {
+        let sel = Group::select("sel", vec!["n1".into()]);
+        let lb: Group = serde_json::from_value(serde_json::json!({
+            "name": "lb",
+            "type": "load-balance",
+            "proxies": ["n1", "n2"]
+        }))
+        .unwrap();
+        let fb: Group = serde_json::from_value(serde_json::json!({
+            "name": "fb",
+            "type": "fallback",
+            "proxies": ["sel", "lb", "n3"],
+            "max-failed-times": 2
+        }))
+        .unwrap();
+        let groups =
+            Groups::new(["n1".into(), "n2".into(), "n3".into()], vec![fb, lb, sel]).unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_clone = Arc::clone(&woken);
+        groups.set_wake_hook(Arc::new(move || {
+            woken_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        assert!(groups.record_dial_failure("n1").is_empty());
         let changed = groups.record_dial_failure("n1");
-        assert_eq!(changed, vec!["fb"]);
+        assert!(changed.contains(&"fb".to_owned()));
+        assert!(changed.contains(&"lb".to_owned()));
+        assert_eq!(groups.node_alive("n1"), Some(false));
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
+        let pending = groups.take_pending_probes();
+        assert!(pending.contains("fb"));
+        assert!(pending.contains("lb"));
+        // sel is dead (only n1), lb is still alive (n2), so fb falls back to n2.
         assert_eq!(groups.resolve("fb").unwrap(), "n2");
     }
 

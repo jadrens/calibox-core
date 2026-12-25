@@ -448,4 +448,30 @@ rules:
     let xr = run(XRAY);
     assert_eq!(node(&xr, "groups", "auto")["type"], "load-balance");
     assert_eq!(node(&xr, "groups", "auto")["strategy"], "round-robin");
+
+    // Verify exclude-type aliases (shadowsocks, socks) and fail-closed invalid filter.
+    let edge = r#"
+proxies:
+  - { name: s1, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-128-gcm, password: p }
+  - { name: s2, type: socks5, server: 192.0.2.2, port: 1080 }
+  - { name: h1, type: hy2, server: 192.0.2.3, port: 443, password: p }
+proxy-groups:
+  - name: only-hy2
+    type: select
+    include-all: true
+    exclude-type: "shadowsocks|socks"
+  - name: bad-filter
+    type: select
+    include-all: true
+    filter: "[unclosed"
+rules:
+  - MATCH,only-hy2
+"#;
+    let ec = run(edge);
+    assert_eq!(node(&ec, "groups", "only-hy2")["proxies"], json!(["h1"]));
+    assert!(
+        !names(&ec, "groups").contains(&"bad-filter".to_owned()),
+        "group with all-invalid filter must fail closed and be pruned"
+    );
+    assert!(warned(&ec, "ignored invalid filter regex"));
 }

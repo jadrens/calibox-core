@@ -322,14 +322,13 @@ impl Engine {
 
                 let mut seen_keys = HashSet::new();
                 let mut leaf_jobs = Vec::new();
+                let start_ms = calibox_group::now_unix_ms();
                 for &i in &due_indices {
                     let spec = &specs[i];
-                    for member in &spec.members {
-                        if self.groups.has_group(member) {
-                            continue;
-                        }
+                    self.groups.mark_probed(&spec.name, start_ms);
+                    for leaf in self.groups.leaf_members(&spec.name) {
                         let key = ProbeKey {
-                            node: member.clone(),
+                            node: leaf,
                             url: spec.url.clone(),
                             timeout_ms: spec.timeout_ms,
                             expected: spec.expected_status.clone(),
@@ -366,57 +365,32 @@ impl Engine {
                 }
 
                 let leaf_map: HashMap<ProbeKey, u16> = probe_results.into_iter().collect();
-                let mut fresh_groups = HashSet::new();
 
                 for &i in &due_indices {
                     if self.stats.retired.is_cancelled() {
                         break;
                     }
                     let spec = &specs[i];
-                    let mut member_delays = HashMap::new();
-                    let query = calibox_webapi::Delay {
-                        url: spec.url.clone(),
-                        timeout: Some(spec.timeout_ms),
-                        expected: spec.expected_status.clone(),
-                        unified: None,
-                    };
-                    for member in &spec.members {
-                        if self.groups.has_group(member) {
-                            if fresh_groups.contains(member) {
-                                continue;
-                            }
-                            let delay = self.measure(member, &query).await;
-                            member_delays.insert(member.clone(), delay);
-                        } else {
-                            let key = ProbeKey {
-                                node: member.clone(),
-                                url: spec.url.clone(),
-                                timeout_ms: spec.timeout_ms,
-                                expected: spec.expected_status.clone(),
-                            };
-                            let delay = leaf_map.get(&key).copied().unwrap_or(0);
-                            member_delays.insert(member.clone(), delay);
-                        }
+                    let mut leaf_delays = HashMap::new();
+                    for leaf in self.groups.leaf_members(&spec.name) {
+                        let key = ProbeKey {
+                            node: leaf.clone(),
+                            url: spec.url.clone(),
+                            timeout_ms: spec.timeout_ms,
+                            expected: spec.expected_status.clone(),
+                        };
+                        let delay = leaf_map.get(&key).copied().unwrap_or(0);
+                        leaf_delays.insert(leaf, delay);
                     }
-                    if self.stats.retired.is_cancelled() {
-                        break;
-                    }
-                    self.groups
-                        .mark_probed(&spec.name, calibox_group::now_unix_ms());
                     let changed = self
                         .groups
-                        .apply_group_probe_results(&spec.name, &member_delays);
+                        .apply_group_probe_results(&spec.name, &leaf_delays);
                     self.apply_group_switches(&changed);
 
                     let group_delay = if spec.kind == calibox_group::GroupKind::LoadBalance {
                         spec.members
                             .iter()
-                            .filter_map(|m| {
-                                member_delays
-                                    .get(m)
-                                    .copied()
-                                    .or_else(|| self.groups.effective_delay(m))
-                            })
+                            .filter_map(|m| self.groups.effective_delay(m))
                             .filter(|&d| d > 0)
                             .min()
                             .unwrap_or(0)
@@ -425,16 +399,10 @@ impl Engine {
                             .snapshot()
                             .into_iter()
                             .find(|(k, _, _)| *k == spec.name)
-                            .and_then(|(_, _, selected)| {
-                                member_delays
-                                    .get(&selected)
-                                    .copied()
-                                    .or_else(|| self.groups.effective_delay(&selected))
-                            })
+                            .and_then(|(_, _, selected)| self.groups.effective_delay(&selected))
                             .unwrap_or(0)
                     };
                     self.history.record_async(&spec.name, group_delay).await;
-                    fresh_groups.insert(spec.name.clone());
                     next_due[i] = Some(tokio::time::Instant::now() + spec.interval);
                 }
             }

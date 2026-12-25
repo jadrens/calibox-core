@@ -71,7 +71,19 @@ impl Control for Engine {
             .collect()
             .await;
         if !self.stats.retired.is_cancelled() {
-            let changed = self.groups.apply_group_probe_results(name, &result);
+            let mut leaf_delays = HashMap::new();
+            for (member, &delay) in &result {
+                if self.groups.has_group(member) {
+                    if !self.groups.is_load_balance(member)
+                        && let Ok(leaf) = self.groups.resolve(member)
+                    {
+                        leaf_delays.entry(leaf).or_insert(delay);
+                    }
+                } else {
+                    leaf_delays.insert(member.clone(), delay);
+                }
+            }
+            let changed = self.groups.apply_group_probe_results(name, &leaf_delays);
             self.apply_group_switches(&changed);
         }
         if kind == calibox_group::GroupKind::LoadBalance {
@@ -395,7 +407,7 @@ impl Control for Engine {
         }
         for (name, proxy) in result.as_object_mut().unwrap() {
             let history = self.history.get(name);
-            if self.disabled_nodes.contains(name) {
+            if self.disabled_nodes.contains(name) || self.groups.node_alive(name) == Some(false) {
                 proxy["alive"] = json!(false);
             } else if let Some(last) = history.as_array().and_then(|list| list.last()) {
                 proxy["alive"] = json!(last["delay"] != 0);

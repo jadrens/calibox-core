@@ -215,14 +215,7 @@ impl SwitchRegistry {
                             continue;
                         }
                     }
-                    let chain_res = if groups.is_load_balance(target_group) {
-                        groups
-                            .chains_for_flow(target_group, calibox_group::FlowKey::default())
-                            .or_else(|_| groups.chains(target_group))
-                    } else {
-                        groups.chains(target_group)
-                    };
-                    let Ok(mut new_chains) = chain_res else {
+                    let Ok(mut new_chains) = groups.chains(target_group) else {
                         continue;
                     };
                     if idx + 1 < st.chains.len() {

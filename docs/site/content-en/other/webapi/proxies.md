@@ -146,7 +146,7 @@ Tests all members of a group at the same time. The parameters are those of [`GET
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }
 ```
 
-The answer has the delay of each member. A failed member is listed with `0`, so the status is `200` even if all fail. An unknown or hidden group gives `404`, and an invalid parameter `400`. The results are added to `history`; `LoadBalance` records the minimum alive delay while other groups record their selected member's result. The number of parallel tests is limited by [`probe-concurrency`](/docs/config/perf/).
+The answer has the delay of each member. A failed member is listed with `0`, so the status is `200` even if all fail. An unknown group or hidden `dialer` group gives `404`, and an invalid parameter `400`. The results are added to `history`; `LoadBalance` records the minimum alive delay while other groups record their selected member's result. The number of parallel tests is limited by [`probe-concurrency`](/docs/config/perf/).
 
 ## `GET /dialers`
 

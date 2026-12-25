@@ -568,7 +568,8 @@ fn convert_proxies(
 fn normalize_proxy_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hy2" => "hysteria2".to_owned(),
-        "ss2022" => "ss".to_owned(),
+        "ss2022" | "shadowsocks" => "ss".to_owned(),
+        "socks" => "socks5".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -1399,12 +1400,12 @@ fn compile_mihomo_filters(
     field: &str,
     raw: Option<&str>,
     warnings: &Warnings,
-) -> Vec<regex::Regex> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
+) -> Option<Vec<regex::Regex>> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
     let mut out = Vec::new();
+    let mut had_pattern = false;
     for pat in raw.split('`').map(str::trim).filter(|s| !s.is_empty()) {
+        had_pattern = true;
         match regex::Regex::new(pat) {
             Ok(re) => out.push(re),
             Err(err) => warnings.push(format!(
@@ -1412,7 +1413,7 @@ fn compile_mihomo_filters(
             )),
         }
     }
-    out
+    had_pattern.then_some(out)
 }
 
 fn is_valid_probe_url(raw: &str) -> bool {
@@ -1751,10 +1752,14 @@ fn convert_groups(
                 if exclude_types.contains(proxy_kind) {
                     continue;
                 }
-                if !filters.is_empty() && !filters.iter().any(|re| re.is_match(proxy_name)) {
+                if let Some(ref res) = filters
+                    && !res.iter().any(|re| re.is_match(proxy_name))
+                {
                     continue;
                 }
-                if exclude_filters.iter().any(|re| re.is_match(proxy_name)) {
+                if let Some(ref res) = exclude_filters
+                    && res.iter().any(|re| re.is_match(proxy_name))
+                {
                     continue;
                 }
                 if seen_members.insert(proxy_name.clone()) {
