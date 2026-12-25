@@ -10,6 +10,10 @@ A page at `config/<section>/<page>.md` or `other/<section>/<page>.md` (in both `
 
 Heading ids only use `a-z`, `0-9`, `_` and `-`; Chinese headings become pinyin. Link to `## 多个端口` as `#duo-ge-duan-kou`, and to `` ## `GET /mitm/ca` `` as `#get-mitm-ca`.
 
+## Typical and full examples
+
+A long example gets a short one in front of it. Two YAML blocks in a row, marked ` ```yaml typical ` and ` ```yaml full `, are shown in one frame with two tabs; the typical one is open at first. With many transports, add the name of one to both, such as ` ```yaml typical tls `: a second row of tabs then picks the transport, and the choice applies to both examples. The typical example should hold what most readers need and pass `calibox-core --check` once the placeholders are filled in.
+
 ## Commands
 
 ```sh
@@ -42,7 +46,7 @@ bunx tsc --noEmit
 ## Structure
 
 - `content/`, `content-en/` — Markdown sources in Chinese and English (51 pages each, 3 categories); `inbounds` and `outbounds` have one page per protocol.
-  A section shared by several pages lives in `_shared/` and is inserted with a `<!-- quote: name -->` line
+  A section shared by several pages lives in `_shared/` and is inserted with a `<!-- quote: name -->` line; `adtp/name` reads from the folder `_shared/adtp/`
 - `public/calibox-icon.svg` — Official Calibox SVG icon (served under `basePath`)
 - `src/app/` — App Router pages (`/zh/` and `/en/`, each with a landing page, `docs/` index and `docs/[...slug]/` articles; `/` redirects to `/zh/`) and the search index route (`/search/<locale>.json`)
 - `src/components/` — Navigation, search dialog, footer, sidebar, Markdown renderer, code blocks, reading progress, TOC

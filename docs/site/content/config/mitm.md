@@ -5,7 +5,19 @@ sidebar_position: 12
 
 # mitm / 重写
 
-```yaml
+```yaml typical
+mitm:
+  enable: true
+  hosts: ['api.example.org']                  # 需要解密的主机
+  rewrites:
+    - kind: request-header                    # 给请求添加一个头
+      pattern: '^https://api\.example\.org/'
+      action: add
+      target: X-Debug
+      value: Calibox
+```
+
+```yaml full
 mitm:
   enable: true                                  # 解密 HTTPS 并重写请求．默认：false
   hosts: ['api.example.org', '*.example.net']   # 需要解密的主机．默认：[]

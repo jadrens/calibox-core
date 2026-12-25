@@ -5,7 +5,12 @@ sidebar_position: 11
 
 # sniffer
 
-```yaml
+```yaml typical
+sniffer:
+  enable: true   # Read the domain from the first packets
+```
+
+```yaml full
 sniffer:
   enable: true                             # Read domains from the first packets. Default: false
   # enable-override-destination: true      # Connect to the domain found, not to the IP. Default: true

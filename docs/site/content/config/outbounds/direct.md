@@ -8,7 +8,14 @@ tag: outbounds
 
 # Direct 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: DIRECT           # 覆盖内置的直连节点
+    type: direct
+    interface-name: eth0   # 从该网卡连接
+```
+
+```yaml full
 outbounds:
   - name: DIRECT                                # 名称，不能重复，DIRECT 覆盖内置节点．必填
     type: direct                                # 必填
@@ -17,8 +24,7 @@ outbounds:
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # 默认：系统设置
-    #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
-    <!-- quote: yaml-tcp-congestion -->
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 使用物理套接字直接连接目标．解析域名时先查 `dns.hosts`，再查 `dns.ns`．`dns.ns` 为空时使用系统解析器．解析结果中的 Fake-IP 网段地址会被过滤．

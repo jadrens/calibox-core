@@ -439,7 +439,7 @@ const SHARED_DIR = "_shared";
  * Inside a YAML example, the indentation and `#` before the quote are repeated on every line.
  */
 function expandQuotes(content: string, contentRoot: string): string {
-  return content.replace(/^([ #]*)<!-- quote: ([\w-]+) -->$/gm, (_, prefix: string, name: string) => {
+  return content.replace(/^([ #]*)<!-- quote: ([\w/-]+) -->$/gm, (_, prefix: string, name: string) => {
     const shared = fs.readFileSync(path.join(contentRoot, SHARED_DIR, `${name}.md`), "utf8").trim();
     return expandQuotes(shared, contentRoot)
       .split("\n")

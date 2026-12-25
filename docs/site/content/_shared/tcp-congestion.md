@@ -1,13 +1,12 @@
-```yaml
+```yaml typical
 tcp-congestion:
   algorithm: bbr
-  prefer: ebpf
-  bbr-profile: standard
-  warm-start: true
-  ecn: auto
-  bbr-overrides:
-    warm-cwnd-cap: 768
-    warm-rounds: 1
+  bbr-profile: standard   # 更激进可用 aggressive
+```
+
+```yaml full
+tcp-congestion:
+  <!-- quote: yaml-tcp-congestion -->
 ```
 
 使用固定速率：

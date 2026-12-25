@@ -8,7 +8,18 @@ tag: outbounds
 
 # HTTPS outbound
 
-```yaml
+```yaml typical
+outbounds:
+  - name: corp-https
+    type: https
+    server: proxy.example.org
+    port: 8443
+    auth:
+      username: app
+      password: '<password>'
+```
+
+```yaml full
 outbounds:
   - name: corp-https                            # Unique name. Required
     type: https                                 # Required

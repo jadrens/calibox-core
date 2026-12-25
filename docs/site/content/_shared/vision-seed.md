@@ -1,16 +1,7 @@
 ## `transport.config.vision-seed`
 
 ```yaml
-vision-seed:
-  packets: 2
-  regular-min: 8
-  regular-max: 16
-  long-min: 16
-  long-max: 32
-  delay-min-ms: 0
-  delay-max-ms: 1
-  interval-ms: 1
-  scheme: ['0=128-256', '1=256', 'stop=2']
+<!-- quote: yaml-vision-seed -->
 ```
 
 设置 Vision 握手阶段的填充长度与发送时序．省略时与 Xray 的填充方式相同．

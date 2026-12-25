@@ -5,7 +5,14 @@ sidebar_position: 8
 
 # tun
 
-```yaml
+```yaml typical
+proxy:
+  tun:
+    inbound: local-mixed      # Inbound that the traffic belongs to
+    enable-auto-route: true   # Send the traffic of this device to the TUN
+```
+
+```yaml full
 proxy:
   tun:
     inbound: local-mixed                              # Inbound that the traffic is assigned to. Required

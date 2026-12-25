@@ -8,7 +8,16 @@ tag: outbounds
 
 # Hysteria 2 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: upstream-hy2
+    type: hy2
+    server: hy2.example.org
+    port: 443
+    password: '<auth password>'
+```
+
+```yaml full
 outbounds:
   - name: upstream-hy2                          # 名称，不能重复．必填
     type: hy2                                   # 必填
@@ -17,7 +26,7 @@ outbounds:
     password: '<auth password>'                 # 没有 user 时必填
     # user: alice                               # 代替 password，引用顶层 users
     # enable-udp: true                          # 默认：true
-    <!-- quote: yaml-hy2-quic -->
+    # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: false            # 不模拟 Chrome．默认：false
     #   enable-zero-rtt: false                  # 在首包中发送数据．默认：false
     #   # hop-ports: '443,20000-20010'          # 端口跳跃的端口．默认：仅 port
@@ -108,10 +117,16 @@ QUIC 拥塞控制与窗口参数．可选．
 
 ## `tls`
 
-```yaml
+```yaml typical
 tls:
-  server-name: hy2.example.org
-  ca-file: ./certs/ca.pem
+  server-name: hy2.example.org   # 与服务端证书一致
+```
+
+```yaml full
+tls:
+  <!-- quote: yaml-tls-client -->
+  # pin-sha256: '<SHA-256 in hex>'            # 同时校验该证书指纹．默认：无
+  # alpn: [h3]                                # 默认：[h3]
 ```
 
 **`server-name`**: `string`
@@ -150,6 +165,22 @@ Base64 编码的 ECHConfigList．可选．启用后停用 Chrome Parrot．
 | [`obfs`](#type-obfs) | 混淆数据包，使其不像 QUIC |
 
 <!-- quote: hy2-obfs -->
+
+## `quic`
+
+```yaml typical
+quic:
+  congestion: bbr
+  bbr-profile: standard
+```
+
+```yaml full
+<!-- quote: yaml-hy2-quic -->
+  disable-chrome-parrot: false            # 不模拟 Chrome．默认：false
+  enable-zero-rtt: false                  # 在首包中发送数据．默认：false
+  # hop-ports: '443,20000-20010'          # 端口跳跃的端口．默认：仅 port
+  # hop-interval: 30                      # 秒，至少 5，仅用于 hop-ports．默认：30
+```
 
 <!-- quote: hy2-quic -->
 

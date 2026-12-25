@@ -8,7 +8,19 @@ tag: outbounds
 
 # Direct Lab 出站
 
-```yaml
+```yaml typical
+outbounds:
+  - name: LAB
+    type: direct-lab
+    tls-record-clienthello-split:       # 把 ClientHello 拆成多个 TLS 记录
+      enable: true
+
+route:
+  - DOMAIN-SUFFIX,blocked.example,LAB   # 这些域名使用该出站
+  - MATCH,DIRECT
+```
+
+```yaml full
 outbounds:
   - name: LAB                                   # 名称，不能重复．必填
     type: direct-lab                            # 必填
@@ -55,8 +67,7 @@ outbounds:
     #   # ebpf-object: ./syn_bait.o             # 默认：内置文件
 
     # tcp-congestion:                       # 默认：系统设置
-    #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
-    <!-- quote: yaml-tcp-congestion -->
+    #   <!-- quote: yaml-tcp-congestion -->
 
 route:
   - DOMAIN-SUFFIX,blocked.example,LAB           # 这些域名使用该出站

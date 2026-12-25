@@ -5,7 +5,17 @@ sidebar_position: 9
 
 # route / 路由
 
-```yaml
+```yaml typical
+route:
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'     # 局域网直连
+  - 'DOMAIN-KEYWORD,tracker,REJECT'       # 拦截
+  - 'DOMAIN-SUFFIX,example.org,default'   # 走 default 组
+  - 'GEOSITE,cn,DIRECT'                   # 国内域名直连．需要 geosite.dat
+  - 'DST-GEOIP,CN,DIRECT'                 # 国内 IP 直连．需要 geoip.dat
+  - 'MATCH,default'                       # 其余所有连接，放在最后
+```
+
+```yaml full
 route:
   - 'SLOT,default'                                           # 运行时添加的规则插入此处
   - 'NETWORK,UDP,default'                                    # TCP | UDP

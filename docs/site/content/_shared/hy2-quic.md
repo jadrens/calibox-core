@@ -1,13 +1,3 @@
-## `quic`
-
-```yaml
-quic:
-  congestion: bbr
-  bbr-profile: standard
-  max-idle-timeout: 30
-  keep-alive-period: 10
-```
-
 **`congestion`**: `string`
 
 拥塞控制算法．可选值为 `bbr`、`cubic`、`reno`、`brutal` 和 `force-brutal`．默认为 `bbr`．
