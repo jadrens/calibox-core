@@ -2,6 +2,7 @@
 name = "calibox-sock-owner"
 version = "0.1.0"
 edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0 AND GPL-2.0-only"
 publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
