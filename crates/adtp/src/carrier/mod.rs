@@ -1,6 +1,8 @@
 //! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`,
 //! `adtp-ftcp-tun`, `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod ftcp;
 pub mod mimic;
 pub mod obfs;
 pub mod quic;
@@ -79,6 +81,24 @@ pub trait PacketCarrier: Send + Sync {
 
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
+
+    /// How many bytes of packets, plus two for each packet, `send_first` can put into the segment
+    /// that opens a connection to `dst`. `None` if it cannot carry any, and nothing is gained by
+    /// waiting for more packets.
+    fn syn_room(&self, _dst: SocketAddr) -> Option<usize> {
+        None
+    }
+
+    /// Send the packets that begin a connection. Those that fit into `syn_room` share the first
+    /// segment.
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            for packet in packets {
+                self.send_inner(dst, packet).await?;
+            }
+            Ok(())
+        })
+    }
 
     /// Receive one complete ADTP inner packet and its source `SocketAddr`.
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)>;

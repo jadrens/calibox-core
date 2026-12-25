@@ -44,7 +44,7 @@ pub(super) struct Attempt {
     c_sk: x25519_dalek::StaticSecret,
     early_keys: Option<EarlyKeys>,
     mac_keys: Option<([u8; 32], [u8; 32])>,
-    pkt: Vec<u8>,
+    pub(super) pkt: Vec<u8>,
 }
 
 impl Attempt {
@@ -133,16 +133,23 @@ impl PoolInner {
         // The same packet is sent again if no answer comes, so that the server recognizes it.
         let mut attempts = vec![self.hello(cid, opening.is_none(), version, 0, &[])?];
         let mut too_early = Vec::new();
+        let mut syn_room = carrier.syn_room(target);
 
         for wait_ms in [200, 350, 600, 900, 1200, 1600, 2000] {
             if Instant::now() >= deadline {
                 break;
             }
             let attempt = attempts.last().unwrap();
-            carrier.send_inner(target, &attempt.pkt).await?;
-            if let Some(o) = &mut opening {
-                o.resend(&carrier, target).await?;
-                o.send(attempt, &carrier, target, packet_size).await?;
+            match &mut opening {
+                Some(o) => {
+                    if let Some(room) = syn_room.take() {
+                        let room = room.min(usize::from(config.mtu.initial));
+                        o.fill_syn(attempt, room).await?;
+                    }
+                    carrier.send_first(target, &o.flight(attempt)).await?;
+                    o.send(attempt, &carrier, target, packet_size).await?;
+                }
+                None => carrier.send_inner(target, &attempt.pkt).await?,
             }
 
             let next = (Instant::now() + Duration::from_millis(wait_ms)).min(deadline);

@@ -53,7 +53,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ![ADTP 握手时序与双模式硬隔离](/diagrams/adtp-lifecycle.svg)
 
-1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP `CLIENT_HELLO`．
+1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．启用 [TCP Fast Open](#tcp-fast-open) 时，选项中另有 cookie，`SYN` 可以携带数据．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP `CLIENT_HELLO`．
 2. 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放、时钟超差或查重缓存已满时，服务端返回含 `retry_token` 的无状态 `RETRY`，客户端多用一个 RTT 重试．同一 `CLIENT_HELLO` 因丢包重发时，服务端重发相同的 `SERVER_HELLO`．
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
 4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-driver` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
@@ -80,6 +80,8 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp-quic`（首包数据默认关闭，且第一条连接不发送） | 2 RTT | 1 RTT |
 | `adtp-ftcp-*`（含 Fake-TCP 握手） | 3 RTT | 2 RTT |
 
+`adtp-ftcp-*` 可以用 [TCP Fast Open](#tcp-fast-open) 再省一个 RTT．
+
 首包数据可能被录下并重放，因此只有以下内容可以提前发出，总共不超过 10 个包：
 
 - 以 TLS `ClientHello` 开头的流．重放者无法继续该 TLS 握手．
@@ -90,6 +92,27 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 服务端按 `client_nonce` 拒绝重放．重启后它不知道之前收到过什么，因此在启动后的 `replay-window-ms` 内不接受首包数据，由客户端在握手后重发，不会丢失或重复．多台服务器共用同一个 PSK 时彼此不知道对方收到的 nonce，录下的首包可以在另一台上重放一次．不能接受时请在服务端关闭 [`allow-zero-rtt`](#fu-wu-duan-pei-zhi)．
 
 客户端在握手完成前就向应用报告连接成功．服务器无法访问时，应用看到的是连接中断；此后的流会等待握手结果，直到恢复．首包数据只用于连接池中的第一条连接．已有其他连接时，需要新连接的流会等待握手，握手失败还能改用已有的连接．
+
+### TCP Fast Open
+
+`adtp-ftcp-*` 需要先完成 Fake-TCP 握手．两端都设置 `enable-tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭，由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关．
+
+| 首次访问，到收到目标的第一个回复 | 默认 | `enable-tfo` |
+| --- | :---: | :---: |
+| UDP 数据报，或 1100 字节以内的 TLS `ClientHello` | 2 RTT | 1 RTT |
+| 更大的 TLS `ClientHello` | 2 RTT | 2 RTT |
+| 其他数据，例如 HTTP 明文请求和 SSH | 3 RTT | 2 RTT |
+
+现在的浏览器默认使用后量子密钥交换，`ClientHello` 约为 1.5–1.8 KB，放不进一个 `SYN`，因此打开网站的 RTT 数不变．服务端能提前半个多 RTT 得知目标地址并开始连接．
+
+工作方式与 RFC 7413 相同：
+
+- 第一次连接时，客户端在 `SYN` 中索取 cookie，此次不携带数据．cookie 与客户端的 IP 绑定，由服务端用随机密钥计算，因此伪造源地址的人无法让服务端向他人发送数据．
+- cookie 保存在内存中．服务端重启或客户端更换 IP 后，旧 cookie 失效，数据在 `SYN+ACK` 之后重发，同时取得新的 cookie．
+- `SYN` 没有回应时，客户端在 250 毫秒内改发不带选项的 `SYN`．如果只有后者得到回应，说明路径可能丢弃这种报文，客户端在 1 分钟内不再尝试．连续失败时该时间逐次加倍，最长约 1 小时．设备的网络发生变化后重新尝试．
+- `SYN` 最多等待 10 毫秒，以便带上应用的首包数据．
+
+带数据的 `SYN` 在互联网上较少见，部分防火墙会丢弃或记录它．
 
 ## 核心机制
 
@@ -182,7 +205,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 
 ### `adtp-ftcp-driver` 原地改写
 
-用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
+用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MM"` + TCP 头长度 + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．网卡必须有以太网头，在 TUN、WireGuard 和 PPP 网卡上无法启动，请改用 `adtp-ftcp-raw`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
 服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
 
@@ -204,7 +227,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 设置 `interface-name` 时，收发都绑定到该网卡．
 
-三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-driver` 的互通尚未测试．
+三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun`、`adtp-ftcp-driver` 之间的互通都经过双向测试．
 
 ### 启动档位、热启动与单端覆盖
 

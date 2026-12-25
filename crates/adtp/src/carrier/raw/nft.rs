@@ -14,6 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::super::ftcp::segment::RST;
 use super::super::tun_nft::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFT_CMP_EQ, NFT_CMP_NEQ,
     NFT_META_L4PROTO, NFT_MSG_DELTABLE, NFT_MSG_NEWTABLE, NFT_PAYLOAD_NETWORK_HEADER,
@@ -23,7 +24,6 @@ use super::super::tun_nft::{
     add_rule, attr, attr_i32_be, attr_str, attr_u32_be, expr, expr_cmp, expr_meta_load,
     expr_payload_load, nested, push_batch_marker, push_nlmsg,
 };
-use super::segment::RST;
 
 const NFPROTO_IPV6: u8 = 10;
 const NF_INET_LOCAL_OUT: u32 = 3;

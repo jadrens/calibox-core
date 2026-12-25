@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc};
@@ -17,13 +18,16 @@ use super::types::ConnCommand;
 use crate::arq::SentPacket;
 use crate::carrier::PacketCarrier;
 use crate::clock::Instant;
-use crate::crypto::DirectionKeys;
+use crate::crypto::{BASE_HDR_LEN, DirectionKeys};
 use crate::error::{AdtpError, Result};
 use crate::mux::StreamMuxer;
 use crate::wire::{FLAG_ACK_ELICITING, Frame, PacketType, seal_data_packet_into};
 
 /// A usual initial window. More would be sent without knowing anything about the path.
 const MAX_PACKETS: usize = 10;
+/// How long a SYN waits for the data that it could carry. An application that speaks first does
+/// so within a few milliseconds, and one that does not loses little.
+const SYN_WAIT: Duration = Duration::from_millis(10);
 
 struct EarlyPacket {
     packet: SentPacket,
@@ -138,6 +142,33 @@ impl Opening {
         }
     }
 
+    /// Prepare the first early packet for a SYN that has `room` for it and the `CLIENT_HELLO`,
+    /// each with a prefix of two bytes. Waits a moment if there is no data yet.
+    pub(super) async fn fill_syn(&mut self, attempt: &Attempt, room: usize) -> Result<()> {
+        let keys = attempt.early_tx().cloned();
+        let keys = keys.unwrap_or_else(DirectionKeys::none);
+        let taken = attempt.pkt.len() + 2 + 2 + BASE_HDR_LEN + keys.suite.tag_len();
+        let until = Instant::now() + SYN_WAIT;
+        while self.allowed {
+            let frames = self.next_frames(room.saturating_sub(taken));
+            if !frames.is_empty() {
+                let early = self.seal(frames, &keys)?;
+                self.flight.push(early);
+                break;
+            }
+            // The datagram is too large. Data of a stream does not end the wait: it may be the
+            // header of a proxy protocol, with the ClientHello right behind it.
+            if !self.datagrams.is_empty() {
+                break;
+            }
+            match tokio::time::timeout_at(until, self.wait()).await {
+                Ok(served) => served?,
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Send what is allowed to go out early and was not sent yet.
     pub(super) async fn send(
         &mut self,
@@ -217,16 +248,11 @@ impl Opening {
         })
     }
 
-    /// Everything once more, behind a `CLIENT_HELLO` that is sent again.
-    pub(super) async fn resend(
-        &self,
-        carrier: &Arc<dyn PacketCarrier>,
-        to: SocketAddr,
-    ) -> Result<()> {
-        for early in &self.flight {
-            carrier.send_inner(to, &early.wire).await?;
-        }
-        Ok(())
+    /// The `CLIENT_HELLO` and all early packets behind it.
+    pub(super) fn flight<'a>(&'a self, attempt: &'a Attempt) -> Vec<&'a [u8]> {
+        std::iter::once(&attempt.pkt[..])
+            .chain(self.flight.iter().map(|early| &early.wire[..]))
+            .collect()
     }
 
     /// A new `CLIENT_HELLO` has new keys.

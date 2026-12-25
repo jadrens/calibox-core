@@ -53,6 +53,10 @@ pub struct Net {
     sent: AtomicU64,
     /// Streams and datagrams that reached a server.
     pub flows: AtomicU64,
+    /// Room in the first segment of a client, for a network with TCP Fast Open.
+    pub syn_room: Mutex<Option<usize>>,
+    /// When each of these segments was sent, and how many packets were in it.
+    pub syns: Mutex<Vec<(Instant, usize)>>,
 }
 
 impl Net {
@@ -63,6 +67,8 @@ impl Net {
             rule: Mutex::new(Box::new(|_, _, _| Some(Duration::ZERO))),
             sent: AtomicU64::new(0),
             flows: AtomicU64::new(0),
+            syn_room: Mutex::default(),
+            syns: Mutex::default(),
         })
     }
 
@@ -172,6 +178,21 @@ impl PacketCarrier for End {
             to.arrived.notify_one();
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn syn_room(&self, _dst: SocketAddr) -> Option<usize> {
+        *self.net.syn_room.lock().unwrap()
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        let mut syns = self.net.syns.lock().unwrap();
+        syns.push((Instant::now(), packets.len()));
+        Box::pin(async move {
+            for packet in packets {
+                self.send_inner(dst, packet).await?;
+            }
+            Ok(())
+        })
     }
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {

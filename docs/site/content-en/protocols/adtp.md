@@ -70,6 +70,8 @@ When a new connection is needed, a flow joins it before the handshake is complet
 | `adtp-udp-quic` (early data is off by default, and the first connection never sends it) | 2 RTT | 1 RTT |
 | `adtp-ftcp-*` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
 
+[TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp-*`.
+
 Someone could record this data and send it again, so only the following goes out early, in at most 10 packets:
 
 - Streams that start with a TLS `ClientHello`. Whoever repeats one cannot continue that TLS handshake.
@@ -80,6 +82,27 @@ Everything else waits for the handshake, such as a plain HTTP request. Protocols
 The server recognizes replays by their `client_nonce`. After a restart it does not know what it received before, so it refuses early data for `replay-window-ms`. The client then sends it again after the handshake. Nothing is lost or duplicated. Servers that share a PSK do not know each other's nonces, so a recorded first flight can be replayed once to another one. If you cannot accept that, turn off [`allow-zero-rtt`](#server-configuration) on the servers.
 
 The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again. Early data is only for the first connection of a pool. While another one is open, a flow that needs a new connection waits for the handshake, so that it can still use the open one if the handshake fails.
+
+### TCP Fast Open
+
+`adtp-ftcp-*` starts with a Fake-TCP handshake. With `enable-tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
+
+| First visit, until the first answer of the target | Default | `enable-tfo` |
+| --- | :---: | :---: |
+| UDP datagrams, or a TLS `ClientHello` of up to 1100 bytes | 2 RTT | 1 RTT |
+| A larger TLS `ClientHello` | 2 RTT | 2 RTT |
+| Other data, such as plain HTTP requests and SSH | 3 RTT | 2 RTT |
+
+Current browsers use a post-quantum key exchange by default. Their `ClientHello` has about 1.5–1.8 KB and does not fit into one `SYN`, so opening a website takes as many round trips as before. The server does learn the target address earlier and can start to connect to it.
+
+It works like RFC 7413:
+
+- On the first connection, the client asks for a cookie in the `SYN` and sends no data in it. The server computes the cookie from the IP address of the client with a random key. Someone who forges a source address therefore cannot make the server send data to others.
+- Cookies are kept in memory. After a restart of the server or a change of the client's IP address, the old cookie is no longer valid. The data then follows after the `SYN+ACK`, which brings a new cookie.
+- If the `SYN` gets no answer, the client sends one without the option within 250 milliseconds. If only that one is answered, the path may drop such packets, and the client does not try again for 1 minute. This time doubles with each further failure, up to about 1 hour. The client tries again when the network of the device changes.
+- The `SYN` waits up to 10 milliseconds for the first data of the application.
+
+A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 ## Core Mechanisms
 
@@ -107,7 +130,7 @@ Each datagram grows by 12B, and the usable MTU shrinks by the same amount.
 
 The format is not compatible with Salamander of Hysteria 2. Salamander repeats a 32B key inside a datagram, so equal parts of the content still show a pattern.
 
-**`adtp-ftcp-driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
+**`adtp-ftcp-driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `adtp-ftcp-raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
 **`adtp-ftcp-tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
 
@@ -121,7 +144,7 @@ The format is not compatible with Salamander of Hysteria 2. Salamander repeats a
 
 With `interface-name`, both directions are bound to that interface.
 
-All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun`, but not yet with `adtp-ftcp-driver`.
+All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun` and `adtp-ftcp-driver`.
 
 **Unprivileged fallback** is configured on each side:
 
