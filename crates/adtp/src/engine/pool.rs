@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -115,6 +115,8 @@ pub(super) struct Pooled {
     /// Streams open on it.
     streams: Arc<AtomicUsize>,
     doubt: Doubt,
+    /// Whether it stays if a silent connection comes back before it is open.
+    needed: Arc<AtomicBool>,
 }
 
 impl Pooled {
@@ -156,6 +158,8 @@ pub(super) struct Picked {
     lease: Lease,
     /// Whether a flow can start before the handshake is complete.
     early: bool,
+    /// The connections that were silent at that time.
+    silent: Vec<Pooled>,
 }
 
 pub struct AdtpClientPool {
@@ -250,7 +254,7 @@ impl AdtpClientPool {
         if picked.early {
             return Ok(picked.pooled.conn);
         }
-        Ok(self.inner.usable(picked.pooled).await?.conn)
+        Ok(self.inner.usable(&picked).await?.conn)
     }
 
     /// Open a stream, on a new connection if necessary. With `enable_zero_rtt` it returns before
@@ -258,21 +262,17 @@ impl AdtpClientPool {
     pub async fn open_stream(&self) -> Result<AdtpStream> {
         // A connection can die right before its stream opens; bound the retries.
         for _ in 0..8 {
-            let Picked {
-                mut pooled,
-                mut lease,
-                early,
-            } = self.inner.pick(true);
-            if !early {
-                pooled = self.inner.usable(pooled).await?;
-                lease = Lease::new(&pooled.streams);
+            let mut picked = self.inner.pick(true);
+            if !picked.early {
+                picked.pooled = self.inner.usable(&picked).await?;
+                picked.lease = Lease::new(&picked.pooled.streams);
             }
-            match pooled.conn.open_stream().await {
+            match picked.pooled.conn.open_stream().await {
                 Ok(mut stream) => {
-                    stream.hold(lease);
+                    stream.hold(picked.lease);
                     return Ok(stream);
                 }
-                Err(e) if !pooled.conn.is_closed() => return Err(e),
+                Err(e) if !picked.pooled.conn.is_closed() => return Err(e),
                 Err(_) => {}
             }
         }
@@ -337,13 +337,21 @@ impl PoolInner {
         };
         let mut st = self.state.lock().unwrap();
         st.conns.retain(|p| !p.conn.is_closed());
-        let silent = !fixed && st.conns.iter().any(|p| !p.is_trusted());
+        let silent: Vec<Pooled> = {
+            let silent = st.conns.iter().filter(|p| !fixed && !p.is_trusted());
+            silent.cloned().collect()
+        };
+        // If the server cannot be reached, a flow must not depend on a handshake alone while
+        // there is a connection that can survive the outage.
+        let early =
+            self.config.enable_zero_rtt && !st.failed && !st.conns.iter().any(Pooled::is_open);
         let good: Vec<&Pooled> = st
             .conns
             .iter()
             .filter(|p| fixed || p.is_trusted())
             .collect();
-        let pooled = if let Some(idle) = good.iter().find(|p| stream && p.load() == 0) {
+        let idle = |p: &&&Pooled| p.load() == 0 && (early || p.is_open());
+        let pooled = if let Some(idle) = good.iter().find(idle).filter(|_| stream) {
             (*idle).clone()
         } else if good.is_empty() || (stream && good.len() < max_pool) {
             let new = self.open();
@@ -352,33 +360,45 @@ impl PoolInner {
             st.conns.push(new.clone());
             new
         } else {
-            // Least-loaded connection, tie-broken round-robin.
+            // Least-loaded connection, tie-broken round-robin. Better one that is open.
             let start = self.next_rr.fetch_add(1, Ordering::Relaxed);
             let best = (0..good.len())
                 .map(|step| good[(start + step) % good.len()])
-                .min_by_key(|p| p.load());
+                .min_by_key(|p| (!p.is_open(), p.load()));
             best.unwrap().clone()
         };
+        if early || silent.is_empty() {
+            pooled.needed.store(true, Ordering::Relaxed);
+        }
         Picked {
             lease: Lease::new(&pooled.streams),
-            // If a silent connection comes back, it is better than one that may not open.
-            early: pooled.is_open() || (self.config.enable_zero_rtt && !st.failed && !silent),
+            early: early || pooled.is_open(),
+            silent,
             pooled,
         }
     }
 
+    /// A silent connection hears from the server again. Give up what was to replace it.
+    pub(super) fn regained(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.conns.retain(|p| {
+            let keep = p.is_open() || p.needed.load(Ordering::Relaxed);
+            if !keep {
+                p.conn.abandon("the previous connection works again");
+            }
+            keep
+        });
+        drop(st);
+        self.changed();
+    }
+
     /// Wait until the connection is open, or another one hears from the server again.
-    async fn usable(&self, picked: Pooled) -> Result<Pooled> {
-        let silent: Vec<Pooled> = {
-            let st = self.state.lock().unwrap();
-            let silent = st.conns.iter().filter(|p| !p.is_trusted());
-            silent.cloned().collect()
-        };
+    async fn usable(&self, picked: &Picked) -> Result<Pooled> {
         let back = async {
             loop {
                 let changed = self.pool_changed.notified();
                 // A closed connection leaves its last doubt behind.
-                if let Some(back) = silent.iter().find(|p| p.is_trusted()) {
+                if let Some(back) = picked.silent.iter().find(|p| p.is_trusted()) {
                     return back.clone();
                 }
                 changed.await;
@@ -387,10 +407,14 @@ impl PoolInner {
         tokio::select! {
             biased;
             back = back => Ok(back),
-            opened = picked.opened() => match opened {
-                Ok(()) => Ok(picked.clone()),
-                // The outage may end before a silent connection is given up.
-                Err(e) => silent.iter().find(|p| !p.conn.is_closed()).cloned().ok_or(e),
+            opened = picked.pooled.opened() => match opened {
+                Ok(()) => Ok(picked.pooled.clone()),
+                Err(e) => {
+                    let st = self.state.lock().unwrap();
+                    let open = st.conns.iter().filter(|p| p.is_open() && !p.conn.is_closed());
+                    // The outage may end before a silent connection is given up.
+                    open.min_by_key(|p| !p.is_trusted()).cloned().ok_or(e)
+                }
             },
         }
     }
@@ -438,7 +462,12 @@ impl PoolInner {
         };
         tokio::spawn(async move {
             let done = pool.handshake(cid, Some(&mut opening)).await;
-            pool.state.lock().unwrap().failed = done.is_err();
+            match &done {
+                Ok(_) => pool.state.lock().unwrap().failed = false,
+                // Nobody needs it any more. That says nothing about the server.
+                Err(AdtpError::Closed { .. }) => {}
+                Err(_) => pool.state.lock().unwrap().failed = true,
+            }
             match done {
                 Ok(done) => {
                     let running = pool.start(cid, done, opening, client);
@@ -472,6 +501,7 @@ impl PoolInner {
             outcome,
             streams: Arc::default(),
             doubt,
+            needed: Arc::default(),
         }
     }
 
