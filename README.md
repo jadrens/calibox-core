@@ -265,6 +265,8 @@ Copyright 2026 Jadren
 
 由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0。
 
+提交代码前请先阅读[参与贡献](CONTRIBUTING.md)。只有接受[贡献者许可协议](CLA.zh.md)后，贡献才会被合并。
+
 ### 第三方代码与参考
 
 **改编**：以原代码为基础修改而来。原作者的版权声明和许可证原文保留在对应目录中。
