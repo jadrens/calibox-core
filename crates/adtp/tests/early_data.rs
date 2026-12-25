@@ -266,6 +266,32 @@ async fn a_recorded_first_flight_starts_no_flow() {
     }
 }
 
+/// The new connection of a growing pool fails, but the one before it survives the outage.
+#[tokio::test(start_paused = true)]
+async fn an_outage_does_not_end_the_flow_of_a_growing_pool() {
+    let (server, client) = configs(AdtpMode::Fec, CipherSuite::None, true);
+    let net = warm_net(server).await;
+    let client = ClientConfig {
+        max_pool_connections: 2,
+        ..client
+    };
+    let pool = pool(&net, client);
+    let mut first = pool.open_stream().await.unwrap();
+    exchange(&mut first, b"hello").await.unwrap();
+    net.set_rule(|_, _, _| None);
+    let network = async {
+        sleep(SEC * 8).await;
+        net.lossless();
+    };
+    let new = async {
+        sleep(SEC / 2).await;
+        visit(&pool, &client_hello()).await
+    };
+    let (old, new, ()) = tokio::join!(exchange(&mut first, b"again"), new, network);
+    old.unwrap();
+    new.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_server_ends_the_flow() {
     let (server, client) = configs(AdtpMode::Fec, CipherSuite::None, false);

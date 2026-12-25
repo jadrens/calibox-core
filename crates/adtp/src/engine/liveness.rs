@@ -112,8 +112,10 @@ pub(super) async fn watch_over(pool: Weak<PoolInner>, conn: AdtpConnection, mut 
             tracing::info!(cid = conn.cid(), reason, "adtp connection is dead");
             conn.abandon(reason);
             conn.closed().await;
+            pool.changed();
+        } else {
+            pool.regained();
         }
-        pool.changed();
     }
 }
 
