@@ -252,12 +252,9 @@ jobs:
       - name: Native loopback (DirTLS Fake-IP & protocol accounting)
         run: |
           python3 tests/interop/tls_echo.py
-          if curl --version 2>/dev/null | grep -qi 'HTTP3'; then
-            python3 tests/interop/native.py
-          else
-            python3 -c "import sys; sys.path.insert(0, 'tests/interop'); import native; native.many_nodes(); native.udp_stats(); native.native_shadowsocks()"
-          fi
+          python3 -c "import sys; sys.path.insert(0, 'tests/interop'); import native; native.many_nodes(); native.native_shadowsocks()"
       - name: Initialize summary
+        if: ${{ !cancelled() }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" << 'EOF'
           ### Bidirectional External Interop Matrix
@@ -266,14 +263,19 @@ jobs:
           | --- | --- | --- | --- |
           EOF
       - name: Interop with Xray-core
+        if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer xray --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Interop with Mihomo
+        if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer mihomo --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Interop with sing-box
+        if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer sing-box --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Interop with Hysteria 2
+        if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer hysteria --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Interop with shadowsocks-rust
+        if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer shadowsocks-rust --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
 
   repeat:

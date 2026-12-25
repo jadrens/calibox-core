@@ -1484,9 +1484,12 @@ mod addons_tests {
     async fn deferred_pending_write_flushes_on_server_first_read() -> Result<()> {
         let id: Id = rand::random();
         let flow = Flow {
+            user: None,
             host: "127.0.0.1".into(),
             port: 2222,
-            ..Flow::default()
+            source: "127.0.0.1:50000".parse()?,
+            inbound: "in".into(),
+            ingress: Default::default(),
         };
         let header = encode_request_standard(id, Some(&flow))?;
         let (c_raw, s_raw) = duplex(16384);
