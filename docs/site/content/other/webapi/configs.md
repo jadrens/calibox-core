@@ -78,6 +78,7 @@ tag: API
   "perf": {
     "profile": "client",
     "linux": { "tcp-splice": true, "splice-pipe-bytes": 262144, "huge-pages": false, "allocator-arenas": 4, "allocator-trim": true },
+    "win": { "precise-timer": true, "udp-segmentation": true, "udp-coalescing": false },
     "ip-matcher": "binary-search",
     "domain-matcher": "compact",
     "dir24-8-min-ranges": 64,

@@ -360,6 +360,9 @@ fn perf_all_ten_profiles() {
         assert_eq!(r.ip_matcher, ip, "ip_matcher {name}");
         assert_eq!(r.domain_matcher, domain, "domain_matcher {name}");
         assert_eq!(r.linux.huge_pages, huge, "huge_pages {name}");
+        assert!(r.win.precise_timer && r.win.udp_segmentation, "win {name}");
+        let coalescing = expected == PerfProfile::MaxThroughput;
+        assert_eq!(r.win.udp_coalescing, coalescing, "win {name}");
         assert_eq!(
             (r.route_cache_min, r.route_cache_max),
             route,
@@ -512,6 +515,10 @@ perf:
     huge-pages: true
     allocator-arenas: 0
     allocator-trim: false
+  win:
+    precise-timer: false
+    udp-segmentation: false
+    udp-coalescing: true
   relay-buffer-kb: 4
   tun-tcp-buffer-kb: 256
   dir24-8-min-ranges: 128
@@ -603,6 +610,14 @@ perf:
         (45, 21)
     );
     assert!(!rc.linux.tcp_splice);
+    assert_eq!(
+        (
+            rc.win.precise_timer,
+            rc.win.udp_segmentation,
+            rc.win.udp_coalescing
+        ),
+        (false, false, true)
+    );
     assert!(!rc.tcp_nodelay);
     assert_eq!((rc.tcp_listen_backlog, rc.tcp_keepalive_secs), (4096, 90));
     assert_eq!(
@@ -713,6 +728,9 @@ perf:
         "perf:\n  unknown-field: true",
         "perf:\n  tcp-splice: true",
         "perf:\n  linux: { relay-buffer-kb: 64 }",
+        "perf:\n  precise-timer: true",
+        "perf:\n  win: { tcp-splice: true }",
+        "perf:\n  win: { precise-timer: 1 }",
         "perf:\n  profile: turbo",
         "perf:\n  profile: max-throughout",
     ] {
@@ -730,7 +748,7 @@ fn every_field_defaults_to_profile() {
     let fields = |value: &serde_json::Value, indent: &str| -> String {
         let fields = value.as_object().unwrap().iter();
         fields
-            .filter(|(field, _)| !["profile", "route", "linux"].contains(&field.as_str()))
+            .filter(|(field, _)| !["profile", "route", "linux", "win"].contains(&field.as_str()))
             .map(|(field, value)| {
                 assert_eq!(value, "profile", "{field}");
                 format!("{indent}{field}: profile\n")
@@ -738,8 +756,10 @@ fn every_field_defaults_to_profile() {
             .collect()
     };
     yaml += &fields(&defaults, "  ");
-    yaml += "  linux:\n";
-    yaml += &fields(&defaults["linux"], "    ");
+    for block in ["linux", "win"] {
+        yaml += &format!("  {block}:\n");
+        yaml += &fields(&defaults[block], "    ");
+    }
     let written = parse_with_perf(&yaml).unwrap().perf;
     let omitted = parse_with_perf("perf: { profile: server }").unwrap().perf;
     assert_eq!(written, omitted);

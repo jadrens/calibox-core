@@ -119,12 +119,22 @@ pub struct LinuxPerfConfig {
     pub allocator_trim: ProfileOr<bool>,
 }
 
+/// Only has an effect on Windows. Accepted everywhere, like `LinuxPerfConfig`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WinPerfConfig {
+    pub precise_timer: ProfileOr<bool>,
+    pub udp_segmentation: ProfileOr<bool>,
+    pub udp_coalescing: ProfileOr<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
     pub linux: LinuxPerfConfig,
+    pub win: WinPerfConfig,
     pub ip_matcher: ProfileOr<ResolvedIpMatcher>,
     pub domain_matcher: ProfileOr<ResolvedDomainMatcher>,
     pub checksum: ProfileOr<SimdMode>,
@@ -186,10 +196,19 @@ pub struct ResolvedLinuxPerf {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub struct ResolvedWinPerf {
+    pub precise_timer: bool,
+    pub udp_segmentation: bool,
+    pub udp_coalescing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
     pub linux: ResolvedLinuxPerf,
+    pub win: ResolvedWinPerf,
     pub geoip_load_mode: LoadMode,
     pub geosite_load_mode: LoadMode,
     pub ip_matcher: ResolvedIpMatcher,
@@ -581,6 +600,11 @@ impl PerfConfig {
                 huge_pages: linux.huge_pages.unwrap_or(d.huge_pages),
                 allocator_arenas: linux.allocator_arenas.unwrap_or(d.allocator_arenas),
                 allocator_trim: linux.allocator_trim.unwrap_or(d.allocator_trim),
+            },
+            win: ResolvedWinPerf {
+                precise_timer: self.win.precise_timer.unwrap_or(true),
+                udp_segmentation: self.win.udp_segmentation.unwrap_or(true),
+                udp_coalescing: self.win.udp_coalescing.unwrap_or(d.udp_coalescing),
             },
             geoip_load_mode: self.route.geoip_load_mode.unwrap_or(load_mode),
             geosite_load_mode: self.route.geosite_load_mode.unwrap_or(load_mode),

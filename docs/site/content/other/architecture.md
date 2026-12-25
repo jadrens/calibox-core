@@ -85,7 +85,7 @@ WantedBy=multi-user.target
 
 | 功能 | Windows 行为 |
 | --- | --- |
-| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal | 无需管理员 |
+| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal、[`perf.win`](/docs/config/perf/#perf-win) | 无需管理员 |
 | `proxy.tun`（Wintun + `iphlpapi` + 动态 WFP 53 端口防泄漏）、其他用户/系统进程名 | 需要管理员（与 `wintun.dll`） |
 | 逐连接 TCP `tcp-congestion`、`adtp-ftcp-{driver,tun,raw}`、`direct-lab` `syn-bait`、`tproxy`、`stack: mixed/system`、`enable-auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级或告警（`syn-bait` 在 `--check` 期告警） |
 

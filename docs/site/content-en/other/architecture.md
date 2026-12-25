@@ -85,7 +85,7 @@ WantedBy=multi-user.target
 
 | Feature | Windows Behavior |
 | --- | --- |
-| Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal | Unprivileged |
+| Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal, [`perf.win`](/docs/config/perf/#perf-win) | Unprivileged |
 | `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
 | Per-socket TCP `tcp-congestion`, `adtp-ftcp-{driver,tun,raw}`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
 

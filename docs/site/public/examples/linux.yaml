@@ -24,6 +24,10 @@
 #     huge-pages: profile                       # 是否对大块查找表启用 MADV_HUGEPAGE 提示
 #     allocator-arenas: profile                 # 内存分配器 arena 数（0..=128，0 使用分配器默认；仅 glibc）
 #     allocator-trim: profile                   # 是否定期归还未使用的内存（仅 glibc）
+#   win:                                        # 仅对 Windows 有效，其他系统忽略
+#     precise-timer: profile                    # ADTP 和 HY2 按速率发送时使用 1 毫秒的定时器
+#     udp-segmentation: profile                 # adtp-udp 一次系统调用发送多个包（USO）
+#     udp-coalescing: profile                   # adtp-udp 一次系统调用接收多个包（URO）
 #   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8
 #   domain-matcher: profile                     # 域名规则匹配器：compact | fast
 #   checksum: profile                           # 校验和实现：auto（检测 CPU）| scalar | simd

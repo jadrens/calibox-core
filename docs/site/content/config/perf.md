@@ -29,6 +29,10 @@ perf:
   #   huge-pages: profile                    # true | false．大型查找表使用大页．默认：profile
   #   allocator-arenas: profile              # 0-128．0：由分配器决定．默认：profile
   #   allocator-trim: profile                # true | false．定期归还未使用的内存．默认：profile
+  # win:                                     # 仅对 Windows 有效
+  #   precise-timer: profile                 # true | false．限速发送时使用 1 毫秒的定时器．默认：profile
+  #   udp-segmentation: profile              # true | false．一次系统调用发送多个 UDP 包．默认：profile
+  #   udp-coalescing: profile                # true | false．一次系统调用接收多个 UDP 包．默认：profile
   # ip-matcher: profile                      # binary-search | dir24-8．默认：profile
   # domain-matcher: profile                  # compact | fast．默认：profile
   # checksum: profile                        # auto | scalar | simd．默认：profile
@@ -90,6 +94,10 @@ perf:
 **`linux`**: [`object`](#perf-linux)
 
 只对 Linux 和 Android 有效的选项．
+
+**`win`**: [`object`](#perf-win)
+
+只对 Windows 有效的选项．
 
 **`ip-matcher`**: `string`
 
@@ -311,11 +319,11 @@ perf:
 
 **`find-socket`**: `string`
 
-向系统内核查询连接对应的本机套接字，得到用户 ID 和套接字的标记，使用 [eBPF](#ebpf-jin-cheng-cha-zhao) 时还能得到组 ID．查询很快，同时也是查找进程的第一步：设为 `off` 时也无法找到进程，上表中需要它的规则都不会命中．默认为 `on-demand`．
+向系统内核查询连接对应的本机套接字，得到用户 ID 和套接字的标记，使用 [eBPF](#ebpf-jin-cheng-cha-zhao) 时还能得到组 ID．Windows 的套接字没有这些信息，只能得到所属的进程．查询很快，同时也是查找进程的第一步：设为 `off` 时也无法找到进程，上表中需要它的规则都不会命中．默认为 `on-demand`．
 
 **`find-process`**: `string`
 
-查找套接字所属的进程，得到进程名、路径和组 ID．不使用 eBPF 时比 `find-socket` 慢得多．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．默认为 `on-demand`．
+查找套接字所属的进程，得到进程名、路径和组 ID．在 Linux 上不使用 eBPF 时比 `find-socket` 慢得多；在 Windows 上几乎没有额外开销．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．默认为 `on-demand`．
 
 开启 [`stats.apps`](/docs/config/stats/) 时，每个连接的流量都要计入对应的应用，因此 `find-socket` 和 `find-process` 都等同于 `always`．
 
@@ -422,6 +430,30 @@ perf:
 
 是否定期用 `malloc_trim` 将未使用的内存归还系统．只在使用 glibc 时有效．默认为 `profile`．
 
+## `perf.win`
+
+```yaml
+perf:
+  win:
+    precise-timer: true
+    udp-segmentation: true
+    udp-coalescing: false
+```
+
+这些选项使用 Windows 的功能．在其他系统上可以写，但没有任何效果．
+
+**`precise-timer`**: `boolean`
+
+[ADTP](/docs/protocols/adtp/) 和 [Hysteria 2](/docs/protocols/hysteria2/) 按速率发送时，是否把定时器精度从 15.6 毫秒提高到 1 毫秒．关闭时，在局域网等延迟很低的线路上可能远远达不到应有的速率；延迟在 10 毫秒以上时影响很小．只在需要时提高，约 1 秒不用后恢复，期间会增加耗电．默认为 `profile`．
+
+**`udp-segmentation`**: `boolean`
+
+`adtp-udp` 是否把多个 UDP 包交给系统一次发送（USO），以减少 CPU 占用．需要 Windows 10 2004 及以上，系统不支持时自动逐个发送．对之后打开的套接字生效．默认为 `profile`．
+
+**`udp-coalescing`**: `boolean`
+
+`adtp-udp` 是否让系统把收到的多个 UDP 包合并后一次交付（URO）．需要 Windows 10 2004 及以上．在部分电脑上，系统合并后不提供包的大小，这一批包会丢失；calibox 发现后会对该套接字关闭此功能．对之后打开的套接字生效．默认为 `profile`．
+
 ## 预设档位对比
 
 以下字段在所有档位中取值相同，不列入表格：
@@ -430,6 +462,7 @@ perf:
 - `dir24-8-min-ranges` 为 `64`．
 - `route-cache-ttl-secs` 为 `300`，`dynamic-shrink-idle-secs` 为 `120`，`dynamic-tick-secs` 为 `30`．
 - `linux.tcp-splice` 和 `tcp-nodelay` 为 `true`．
+- `win.precise-timer` 和 `win.udp-segmentation` 为 `true`．
 - `tcp-recv-buffer-kb` 和 `tcp-send-buffer-kb` 为 `0`．
 
 | 字段 | `low-mem` | `low-compute` | `client-lite` | `client`（默认） | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
@@ -449,6 +482,7 @@ perf:
 | `stats-max-buckets` | `256` | `512` | `512` | `1024` | `2048` | `512` | `2048` | `4096` | `2048` | `2048` |
 | `linux.allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
 | `linux.allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
+| `win.udp-coalescing` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` | `false` |
 | `sqlite-cache-kb` | `128` | `256` | `256` | `256` | `512` | `256` | `512` | `1024` | `1024` | `256` |
 | `dynamic-scaling` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` |
 | `worker-threads` | `2` | `2` | `2` | `0` | `0` | `0` | `0` | `0` | `0` | `0` |

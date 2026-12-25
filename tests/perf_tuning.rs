@@ -68,6 +68,8 @@ perf:
   tokio-global-queue-interval: 23
   linux:
     tcp-splice: false
+  win:
+    precise-timer: false
   tcp-nodelay: true
   tcp-listen-backlog: 512
   tcp-keepalive-secs: 90
@@ -148,6 +150,7 @@ route:
     assert_eq!(perf["tokio-event-interval"], 45);
     assert_eq!(perf["tokio-global-queue-interval"], 23);
     assert_eq!(perf["linux"]["tcp-splice"], false);
+    assert_eq!(perf["win"]["precise-timer"], false);
     assert_eq!(perf["tcp-nodelay"], true);
     assert_eq!(perf["tcp-listen-backlog"], 512);
     assert_eq!(perf["tcp-keepalive-secs"], 90);
