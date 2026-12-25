@@ -1,0 +1,24 @@
+LIBRARY fwpkclnt.sys
+EXPORTS
+FwpmCalloutAdd0
+FwpmCalloutDeleteByKey0
+FwpmEngineClose0
+FwpmEngineOpen0
+FwpmFilterAdd0
+FwpmFilterDeleteById0
+FwpmSubLayerAdd0
+FwpmSubLayerDeleteByKey0
+FwpmTransactionAbort0
+FwpmTransactionBegin0
+FwpmTransactionCommit0
+FwpsAllocateCloneNetBufferList0
+FwpsAllocateNetBufferAndNetBufferList0
+FwpsCalloutRegister0
+FwpsCalloutUnregisterById0
+FwpsFreeCloneNetBufferList0
+FwpsFreeNetBufferList0
+FwpsInjectNetworkReceiveAsync0
+FwpsInjectNetworkSendAsync0
+FwpsInjectionHandleCreate0
+FwpsInjectionHandleDestroy0
+FwpsQueryPacketInjectionState0
