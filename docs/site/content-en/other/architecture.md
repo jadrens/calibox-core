@@ -63,7 +63,7 @@ The runtime follows these rules:
 | `interface-name` (`SO_BINDTODEVICE`) | `CAP_NET_RAW` |
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
 | `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
-| `adtp-ftcp-mimic` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
+| `adtp-ftcp-driver` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
 | `adtp-ftcp-raw` (raw sockets + `nf_tables`) | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF process lookup ([`perf.route`](/docs/config/perf/#perf-route)) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |

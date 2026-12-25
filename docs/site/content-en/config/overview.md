@@ -181,7 +181,7 @@ config:                                         # Global core runtime parameters
   # on-unprivileged:
   #   default: error                            # Default action for unspecified items (error | degrade)
   #   privileged-port: "x + 10000"              # Ports < 1024: error | skip | formula (supports x/port, arithmetic, ternary) | { overrides, formula, on-conflict }
-  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable (optional port formula)
+  #   adtp-ftcp-driver: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable (optional port formula)
   #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
   #   adtp-ftcp-raw: fallback-udp               # error | fallback-udp | fallback-tcp | disable
   #   tun: disable                              # error | strip-route | disable
@@ -302,14 +302,15 @@ inbounds:                                       # Inbound listener list (at leas
     #     plugin: /usr/local/bin/custom-sip003  # External SIP003 executable name or path
     #     opts: 'server;mode=custom'            # Semicolon string or key-value object passed to SS_PLUGIN_OPTIONS (optional)
     # transport:                                # [variant 5/6/7] Carried over ADTP (Adaptive Datagram Transport Protocol), a loss-resilient multiplexed transport
-    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-ftcp-mimic (built-in eBPF TCX/XDP zero-copy Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in userspace point-to-point TUN + Netlink nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
+    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-ftcp-driver (built-in eBPF TCX/XDP zero-copy Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in userspace point-to-point TUN + Netlink nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
     #   config:                                 # ADTP server config
     #     cipher: none                          # Data-plane cipher: none (default, avoids double encryption) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
     #     # obfs-password: '<password>'         # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
-    #     # ebpf-iface: eth0                    # [optional, adtp-ftcp-mimic only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # ebpf-object: built-in               # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # allow-udp-fallback: false           # [optional, adtp-ftcp-mimic only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
+    #     # driver-type: default                # [optional, adtp-ftcp-driver only] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
+    #     # driver-iface: eth0                  # [optional, adtp-ftcp-driver only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [optional, adtp-ftcp-driver only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, adtp-ftcp-tun only] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, adtp-ftcp-tun only] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
@@ -385,7 +386,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   cipher: 2022-blake3-aes-128-gcm           # Cipher: standard 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B); Calibox proprietary (16B/32B both allowed) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64-encoded master key (or use user: alice to reference a global user)
   #   enable-udp: true                          # Enable native UDP and UoT (default true)
-  #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in local-ss)
+  #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw; fields as in local-ss)
 
   # - name: local-hy2                           # [optional] Hysteria 2 (QUIC/HTTP3) inbound
   #   type: hy2                                 # Inbound type: hy2
@@ -471,7 +472,7 @@ inbounds:                                       # Inbound listener list (at leas
 
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
   #   type: vless                               # Inbound type: vless
-  #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp / adtp-udp-obfs, Fake-TCP for adtp-ftcp-mimic / adtp-ftcp-tun / adtp-ftcp-raw, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+  #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp / adtp-udp-obfs, Fake-TCP for adtp-ftcp-driver / adtp-ftcp-tun / adtp-ftcp-raw, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
   #   decryption: none                          # VLESS inner decryption: none (default) or post-quantum mlkem768x25519plus.native.600s.<server private key...>
   #   enable-udp: true                          # Allow UDP forwarding via XUDP / VLESS Mux (default true)
@@ -632,7 +633,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   #       certs:                            # Server certificate list
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
-  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
+  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-ftcp-driver [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
   #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
@@ -728,14 +729,15 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #   type: tcp-plug-sip003                 # Transport type: tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [variant] Carried over the ADTP client transport (mutually exclusive with dialer-proxy)
-  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-ftcp-mimic (built-in eBPF Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in point-to-point TUN + nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
+  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-ftcp-driver (built-in eBPF Fake-TCP) [requires root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun (built-in point-to-point TUN + nf_tables NAT Fake-TCP) [requires root / CAP_NET_ADMIN] | adtp-ftcp-raw (userspace Fake-TCP over raw sockets, Linux 5.12+) [requires root / CAP_NET_RAW + CAP_NET_ADMIN]
   #   #   config:                               # ADTP client configuration
   #   #     cipher: none                        # Data-plane cipher: none (default) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64-hex or Base64>'       # [optional] 32-byte pre-shared key (required when cipher != none)
   #   #     # obfs-password: '<password>'     # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
   #   #     # bind-addr: '0.0.0.0:0'            # [optional] Local bind address and source port
-  #   #     # ebpf-iface: eth0                  # [optional, adtp-ftcp-mimic only] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
-  #   #     # ebpf-object: built-in             # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
+  #   #     # driver-type: default              # [optional, adtp-ftcp-driver only] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
+  #   #     # driver-iface: eth0                # [optional, adtp-ftcp-driver only] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
+  #   #     # ebpf-object: built-in             # [optional, adtp-ftcp-driver only] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, adtp-ftcp-tun only] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, adtp-ftcp-tun only] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
   #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true)
@@ -804,7 +806,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: 2022-blake3-aes-256-gcm           # Cipher: standard 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305; Calibox-specific 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64 master key (or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in upstream-ss)
+  #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw; fields as in upstream-ss)
 
   # - name: upstream-hy2                        # [optional] Hysteria 2 outbound
   #   type: hy2                                 # Outbound type: hy2
@@ -985,7 +987,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     tls:                                # [optional] Client TLS (plaintext HTTP/1.1 if omitted; HTTP/1.1 only when alpn is just http/1.1, otherwise HTTP/2)
   #   #       server-name: xhttp.example.org    # SNI hostname
   #   # transport:                              # [variant] VLESS over ADTP client transport (mutually exclusive with dialer-proxy)
-  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
+  #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-ftcp-driver [requires root] | adtp-ftcp-tun [requires root] | adtp-ftcp-raw [requires root]
   #   #   config:                               # ADTP client parameters (full fields as for upstream-ss ADTP transport.config, incl. startup/startup-overrides/congestion)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit

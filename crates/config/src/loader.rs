@@ -264,7 +264,7 @@ impl Config {
                             resolve_tls_paths(base, tls)?;
                         }
                     }
-                    (Some("adtp-ftcp-mimic"), Some(Value::Object(cfg))) => {
+                    (Some("adtp-ftcp-driver"), Some(Value::Object(cfg))) => {
                         if let Some(Value::String(obj)) = cfg.get_mut("ebpf-object")
                             && !obj.trim().is_empty()
                             && obj.trim() != "built-in"

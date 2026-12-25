@@ -88,7 +88,7 @@ const adtpWire: Diagram = {
         b: { zh: "跨平台 · 无需特权", en: "cross-platform · unprivileged" },
       },
       {
-        name: "adtp-ftcp-mimic",
+        name: "adtp-ftcp-driver",
         tone: "green",
         a: { zh: "eBPF TCX/XDP 原地改写头部", en: "eBPF TCX/XDP in-place rewrite" },
         b: { zh: "双栈 · CAP_BPF + NET_ADMIN", en: "dual-stack · CAP_BPF + NET_ADMIN" },

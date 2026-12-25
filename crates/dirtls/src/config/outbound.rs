@@ -109,7 +109,7 @@ pub(super) enum OutboundTransport {
         #[serde(default)]
         config: Box<calibox_adtp::ClientConfig>,
     },
-    AdtpFtcpMimic {
+    AdtpFtcpDriver {
         #[serde(default)]
         config: Box<calibox_adtp::ClientConfig>,
     },
@@ -374,7 +374,7 @@ impl Outbound {
             ),
             transport @ (OutboundTransport::AdtpUdp { .. }
             | OutboundTransport::AdtpUdpObfs { .. }
-            | OutboundTransport::AdtpFtcpMimic { .. }
+            | OutboundTransport::AdtpFtcpDriver { .. }
             | OutboundTransport::AdtpFtcpTun { .. }
             | OutboundTransport::AdtpFtcpRaw { .. }) => {
                 let (carrier, mut config) = match transport {
@@ -384,8 +384,8 @@ impl Outbound {
                     OutboundTransport::AdtpUdpObfs { config } => {
                         (calibox_adtp::CarrierKind::UdpObfs, config)
                     }
-                    OutboundTransport::AdtpFtcpMimic { config } => {
-                        (calibox_adtp::CarrierKind::FtcpMimic, config)
+                    OutboundTransport::AdtpFtcpDriver { config } => {
+                        (calibox_adtp::CarrierKind::FtcpDriver, config)
                     }
                     OutboundTransport::AdtpFtcpTun { config } => {
                         (calibox_adtp::CarrierKind::FtcpTun, config)

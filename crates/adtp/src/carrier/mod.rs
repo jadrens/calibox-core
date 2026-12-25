@@ -1,4 +1,4 @@
-//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`,
+//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-ftcp-driver`, `adtp-ftcp-tun`,
 //! `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
 
 pub mod mimic;
@@ -112,7 +112,7 @@ pub async fn bind_carrier_with_context(
         CarrierKind::FtcpTun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
-        CarrierKind::FtcpMimic => Ok(Arc::new(
+        CarrierKind::FtcpDriver => Ok(Arc::new(
             mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
         #[cfg(target_os = "linux")]

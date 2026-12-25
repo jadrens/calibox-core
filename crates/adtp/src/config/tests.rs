@@ -230,7 +230,7 @@ fn perf_profiles_match_spec() {
     assert!(bad_fallback.validate().is_err());
     bad_fallback.carrier = CarrierKind::FtcpTun;
     assert!(bad_fallback.validate().is_err());
-    bad_fallback.carrier = CarrierKind::FtcpMimic;
+    bad_fallback.carrier = CarrierKind::FtcpDriver;
     assert!(bad_fallback.validate().is_ok());
 
     // adtp-ftcp-raw has no options of its own, but takes a plain interface-name.
@@ -245,13 +245,27 @@ fn perf_profiles_match_spec() {
     for options in [
         serde_json::json!({ "tun-name": "adtp0" }),
         serde_json::json!({ "tun-ip": "100.127.250.1/30" }),
-        serde_json::json!({ "ebpf-iface": "eth0" }),
+        serde_json::json!({ "driver-type": "ebpf" }),
+        serde_json::json!({ "driver-iface": "eth0" }),
         serde_json::json!({ "ebpf-object": "custom.o" }),
     ] {
         let mut wrong: ClientConfig = serde_json::from_value(options.clone()).unwrap();
         wrong.carrier = CarrierKind::FtcpRaw;
         assert!(wrong.validate().is_err(), "{options}");
     }
+}
+
+#[test]
+fn driver_type_is_default_or_ebpf() {
+    let parse = |v| serde_json::from_value::<ClientConfig>(serde_json::json!({ "driver-type": v }));
+    for (name, driver_type) in [("default", DriverType::Default), ("ebpf", DriverType::Ebpf)] {
+        let mut config = parse(name).unwrap();
+        config.carrier = CarrierKind::FtcpDriver;
+        assert_eq!(config.driver_type, driver_type);
+        assert!(config.validate().is_ok());
+    }
+    assert_eq!(ClientConfig::default().driver_type, DriverType::Default);
+    assert!(parse("ko").is_err());
 }
 
 #[test]
@@ -480,7 +494,7 @@ fn multi_socket_and_hop_ports_validation() {
         CarrierKind::Udp,
         CarrierKind::UdpObfs,
         CarrierKind::FtcpRaw,
-        CarrierKind::FtcpMimic,
+        CarrierKind::FtcpDriver,
         CarrierKind::FtcpTun,
     ] {
         let cfg = ClientConfig {

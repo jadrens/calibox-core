@@ -44,7 +44,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-udp-obfs` | UDP（`17`） | `40B / 60B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
-| `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
+| `adtp-ftcp-driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
 | `adtp-ftcp-tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp-raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
 
@@ -55,7 +55,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP 0-RTT `CLIENT_HELLO`．
 2. 0-RTT 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放或时钟超差时，服务端丢弃早期帧．此时若 PSK 合法，则返回含 `retry_token` 的无状态 `RETRY`，要求客户端以 1-RTT 重试．
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
-4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-mimic` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
+4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-driver` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
 
 ## 核心机制
 
@@ -91,7 +91,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 
 该格式与 Hysteria 2 的 Salamander 不兼容．Salamander 在一个报文内重复使用 32B 的密钥，内容相同的段落仍会显出规律．
 
-### `adtp-ftcp-mimic` 原地改写
+### `adtp-ftcp-driver` 原地改写
 
 用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
@@ -115,7 +115,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 设置 `interface-name` 时，收发都绑定到该网卡．
 
-三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-mimic` 的互通尚未测试．
+三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-driver` 的互通尚未测试．
 
 ### 启动档位、热启动与单端覆盖
 
@@ -141,7 +141,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 ### 多套接字与端口跳跃（可选）
 
-客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp`、`adtp-udp-obfs` 与全部 `adtp-ftcp-*`（`mimic` / `tun` / `raw`）载体：
+客户端可按需设置 `sockets`（`1–8`，默认 `1`）与 `hop-interval-sec`（`0` 关闭，或 `5–3600` 秒；配合可选的 `hop-ports` 切换目的端口），服务端通过 `max-paths`（`1–8`，默认 `8`）控制上限．该能力同时适用于 `adtp-udp`、`adtp-udp-obfs` 与全部 `adtp-ftcp-*`（`driver` / `tun` / `raw`）载体：
 
 - **默认零开销**：当 `sockets: 1` 且 `hop-interval-sec: 0` 时不发送额外能力字节，也不启动后台任务，保持单路径与现有 NAT 迁移行为．
 - **先建后切（Fake-TCP 零丢包）**：新增或轮换路径在后台绑定独立本地套接字，完成 Fake-TCP 三次握手与加密 `PathChallenge`/`PathResponse` 双向验证（服务端校验前执行 3× 防放大限额）后才晋升为 `Active`，随后向旧路径发送 `PathAbandon`（`0x0F`）并排空在途报文．
@@ -161,7 +161,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
+      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-ftcp-driver | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
         # <!-- quote: yaml-adtp-common -->
@@ -174,7 +174,7 @@ ADTP 的承载方式．
 
 - `adtp-udp`：标准 UDP，不需要特权．
 - `adtp-udp-obfs`：同样是 UDP，但用 `obfs-password` 加扰整个报文，不需要特权．
-- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
+- `adtp-ftcp-driver`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 - `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
 
