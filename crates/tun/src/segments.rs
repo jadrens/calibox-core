@@ -16,6 +16,8 @@ struct Told {
     scale: u8,
     /// The newest confirmation that smoltcp has seen.
     confirmed: TcpSeqNumber,
+    /// The other side has no room, so data can only be a probe.
+    probing: bool,
 }
 
 pub struct Segments<K>(HashMap<K, Told>);
@@ -98,6 +100,7 @@ impl<K: Hash + Eq> Segments<K> {
                     furthest: tcp.ack().then_some(ack + window),
                     scale,
                     confirmed: end - 1,
+                    probing: false,
                 },
             );
             return;
@@ -114,7 +117,10 @@ impl<K: Hash + Eq> Segments<K> {
             );
         }
         if end > told.sent {
-            told.sent = end;
+            // smoltcp does not count a probe as sent, and the other side has not accepted it.
+            if !told.probing || tcp.fin() {
+                told.sent = end;
+            }
         } else if tcp.segment_len() == 0 && !tcp.rst() && tcp.seq_number() < told.sent {
             tcp.set_seq_number(told.sent);
             tcp.fill_checksum(&src, &dst);
@@ -124,7 +130,8 @@ impl<K: Hash + Eq> Segments<K> {
     /// smoltcp drops a segment outside its window together with the confirmation in it. The other
     /// side may have filled a window that was a few bytes larger before, and then all it sends is
     /// outside. If this side has to send before it can read, both sides wait forever. RFC 9293
-    /// (3.10.7.4) accepts valid confirmations even when the window is closed.
+    /// (3.10.7.4) accepts valid confirmations even when the window is closed. The other side may also
+    /// count one byte that it sent as a probe.
     pub fn incoming(
         &mut self,
         packet: &[u8],
@@ -147,12 +154,15 @@ impl<K: Hash + Eq> Segments<K> {
         }
         let furthest = told.furthest?;
         let (seq, ack, empty) = (tcp.seq_number(), tcp.ack_number(), tcp.segment_len() == 0);
+        if ack >= told.confirmed {
+            told.probing = tcp.window_len() == 0;
+        }
         let in_window = seq >= told.ack && seq < told.window_end;
         if in_window || (empty && seq == told.ack) {
             told.confirmed = told.confirmed.max(ack);
             return None;
         }
-        if seq < told.ack || seq > furthest || !(empty || ack > told.confirmed) {
+        if seq < told.ack || seq > furthest + 1 || !(empty || ack > told.confirmed) {
             return None;
         }
         told.confirmed = told.confirmed.max(ack);
@@ -266,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_does_not_count_as_sent() {
+        let mut segments = start(None);
+        send(&mut segments, 100, 5000, 1000, 50);
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(THERE, HERE, 64)
+            .tcp(2, 1, 5000, 0)
+            .ack(150)
+            .write(&mut packet, &[])
+            .unwrap();
+        assert!(segments.incoming(&packet, |_, _| ()).is_none());
+        assert_eq!(send(&mut segments, 150, 5000, 1000, 1).0, 150);
+        assert_eq!(send(&mut segments, 150, 5000, 1000, 0).0, 150);
+        assert_eq!(receive(&mut segments, 5000, 150, 0), None);
+        assert_eq!(send(&mut segments, 150, 5000, 1000, 20).0, 150);
+        assert_eq!(send(&mut segments, 150, 5000, 1000, 0).0, 170);
+    }
+
+    #[test]
     fn a_closed_window_still_lets_confirmations_in() {
         let mut segments = start(Some(3));
         send(&mut segments, 100, 5000, 2, 500);
@@ -283,8 +311,13 @@ mod tests {
         // Nothing new, so only the segment itself counts.
         assert_eq!(receive(&mut segments, 5012, 300, 1), None);
         assert_eq!(receive(&mut segments, 5012, 400, 0), None);
+        // A probe that the other side counts as sent.
+        assert_eq!(
+            receive(&mut segments, 5017, 450, 0),
+            Some((5012, 450, false))
+        );
         // Never allowed, and already received.
-        assert_eq!(receive(&mut segments, 5017, 500, 0), None);
+        assert_eq!(receive(&mut segments, 5018, 500, 0), None);
         assert_eq!(receive(&mut segments, 5011, 500, 0), None);
     }
 }

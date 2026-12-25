@@ -352,7 +352,7 @@ pub(super) struct TcpStack {
     mtu: usize,
     tcp_buffer: usize,
     checksum_fn: ChecksumFn,
-    congestion: tcp::CongestionControl,
+    local: bool,
     clock: Clock,
 }
 
@@ -361,7 +361,7 @@ impl TcpStack {
         mtu: u16,
         tcp_buffer: u32,
         checksum_fn: ChecksumFn,
-        congestion: tcp::CongestionControl,
+        local: bool,
         clock: Clock,
     ) -> Self {
         let mtu = usize::from(mtu);
@@ -401,7 +401,7 @@ impl TcpStack {
             // avoiding zero-window stalls under 64 KiB relay chunks.
             tcp_buffer: (tcp_buffer as usize).max(8 * 1024).saturating_mul(2),
             checksum_fn,
-            congestion,
+            local,
             clock,
         }
     }
@@ -446,9 +446,13 @@ impl TcpStack {
             let rx = tcp::SocketBuffer::new(vec![0u8; self.tcp_buffer]);
             let tx = tcp::SocketBuffer::new(vec![0u8; self.tcp_buffer]);
             let mut socket = tcp::Socket::new(rx, tx);
-            socket.set_congestion_control(self.congestion);
             socket.set_nagle_enabled(false);
-            socket.set_ack_delay(None);
+            if self.local {
+                socket.set_congestion_control(tcp::CongestionControl::None);
+                socket.set_ack_delay(None);
+            } else {
+                socket.set_congestion_control(tcp::CongestionControl::Cubic);
+            }
             socket.set_keep_alive(Some(KEEP_ALIVE));
             socket.set_timeout(Some(TCP_TIMEOUT));
             if socket.listen(target).is_err() {

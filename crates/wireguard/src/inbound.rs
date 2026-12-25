@@ -20,6 +20,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 /// Handshakes per second, over all peers, before clients have to prove their address.
 const HANDSHAKE_LIMIT: u64 = 100;
 const MAX_DATAGRAM: usize = 65535;
+/// How many messages without a packet to skip before other work gets a turn.
+const MAX_READS: usize = 64;
 
 struct Peer {
     config: config::Peer,
@@ -188,33 +190,42 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Returns the next packet for the stack, if one has already arrived.
+    fn try_read(&self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        let buffers = &mut *self.buffers.lock();
+        for _ in 0..MAX_READS {
+            let (len, from) = match self.socket.try_recv_from(&mut buffers.datagram) {
+                Ok(received) => received,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                // Windows reports an unreachable client on the next receive.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(error) => return Err(error),
+            };
+            let datagram = &buffers.datagram[..len];
+            if let Some(n) = self.receive(datagram, from, &mut buffers.packet, out) {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The decrypted side of the server.
 struct Device(Arc<Server>);
 
 impl calibox_tun::PacketDevice for Device {
     async fn read_packet(&self, out: &mut [u8]) -> io::Result<usize> {
-        let server = &self.0;
         loop {
-            server.socket.readable().await?;
-            let buffers = &mut *server.buffers.lock();
-            let (len, from) = match server.socket.try_recv_from(&mut buffers.datagram) {
-                Ok(received) => received,
-                // Windows reports an unreachable client on the next receive.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let datagram = &buffers.datagram[..len];
-            if let Some(n) = server.receive(datagram, from, &mut buffers.packet, out) {
+            self.0.socket.readable().await?;
+            if let Some(n) = self.0.try_read(out)? {
                 return Ok(n);
             }
         }
+    }
+
+    fn try_read_packet_vec(&self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        self.0.try_read(out)
     }
 
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
