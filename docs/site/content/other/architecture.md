@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 27 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Stream`、`Handler`）定义在 `crates/core/src/lib.rs` 中．
+`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 28 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Target`、`Stream`、`Handler`、`Upstream`）定义在 `crates/core` 中．
 
 ## 数据流
 
@@ -42,7 +42,7 @@ Client / Kernel
 | --- | --- | --- |
 | L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
 | L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux 套接字与能力、TUN、HTTP 与 SOCKS5、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF 加载、拥塞控制与进程查找、`direct-lab`、Chrome 的 QUIC 握手 |
-| L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
+| L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
 
