@@ -83,7 +83,7 @@ transport:
 
 ## 配置（`dirtls-reality-vision`）
 
-直拨 VLESS 节点时，引擎用 `dns.proxy-ns` 解析 `server` 域名，IP 地址跳过解析。普通 TCP、Linux TCP splice、XUDP 新建隧道及升级失败后的重拨都使用当前引擎的解析器。复用已有 TCP 连接时无需重新解析。配置 `dialer-proxy` 时，上游接收原始 `server` 和 `port`。独立使用本库时可通过 `Outbound::with_resolver` 注入解析器，省略时直拨使用系统解析。
+直拨 VLESS 节点时，引擎用 `dns.proxy-ns` 解析 `server` 域名，IP 地址跳过解析。普通 TCP、Linux TCP splice、XUDP 新建隧道及升级失败后的重拨都使用当前引擎的解析器。复用已有 TCP 连接时无需重新解析。配置 `dialer-proxy` 时，上游接收原始 `server` 和 `port`。独立使用本库时可通过 `Outbound::with_upstream` 注入解析器，省略时直拨使用系统解析。
 
 - `transport.type: dirtls-reality-vision` 下的 REALITY / DirTLS / Vision 专属参数全部收口在 `transport.config` 中（节点顶层只保留 `listen`/`server`/`port`/`users`/`uuid`/`enable-udp`/`encryption`/`decryption`/`xudp-reuse-mode`/`xudp-max-sessions`）。两端都需要 `transport.config.splice-secret` 与伪装域名。出站配置单个 `transport.config.server-name`；入站使用 `transport.config.server-name` 或非空 `transport.config.server-names` 数组（二选一互斥，逐项校验并规范化为小写、去除末尾根点）。ECH 拼接、原地升级和普通 REALITY 握手都按大小写无关且忽略末尾根点的域名集合匹配 SNI；普通 REALITY 握手的证书与回落分流使用实际命中的域名（不限于首项），SNI 不在集合内的连接走透明回落。`enable-udp` 默认开启。节点密钥和用户身份由部署者单独配置。
 - 出站在节点顶层配置 `server`、`port`、`uuid`，在 `transport.config` 下配置 `public-key`、`server-name`、`splice-secret` 及可选 `short-id`、`flow`。可选 `transport.config.mldsa65-verify`（无填充 Base64URL 编码的 1952 字节 ML-DSA-65 公钥，用于校验服务端 REALITY 证书扩展）。`encryption` 默认 `none`，支持 Xray v26 的 VLESS 后量子加密字符串 `mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>[.<padding>...].<公钥...>`（Base64 RawURL 编码的 32 字节 X25519 公钥或 1184 字节 ML-KEM-768 封装密钥，支持多密钥级联）。`transport.config.flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
