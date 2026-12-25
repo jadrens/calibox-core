@@ -41,7 +41,7 @@ pub(super) fn patience(rtt: &RttEstimator) -> Duration {
 /// Watches in the driver whether the server answers.
 pub(super) struct Liveness {
     doubt: watch::Sender<Option<Duration>>,
-    /// When the oldest packet was sent that asks for an answer, with nothing heard since.
+    /// Since when the server owes an answer without anything heard from it.
     waiting_since: Option<Instant>,
     pings: u32,
 }
@@ -62,9 +62,12 @@ impl Liveness {
         }
     }
 
+    /// Call this after the acknowledgements of a packet are processed. `owed` tells whether some
+    /// are still missing: the packet can be older than what waits for them.
     #[inline]
-    pub(super) fn heard(&mut self) {
-        if self.waiting_since.take().is_some() {
+    pub(super) fn heard(&mut self, now: Instant, owed: bool) {
+        self.waiting_since = owed.then_some(now);
+        if self.pings > 0 {
             self.pings = 0;
             if self.doubt.borrow().is_some() {
                 self.doubt.send_replace(None);
@@ -174,7 +177,12 @@ mod tests {
         assert!(doubt.borrow().is_none());
         assert!(live.tick(start + MS * 1001, MS * 1000));
         assert_eq!(*doubt.borrow(), Some(MS * 1000));
-        live.heard();
+        live.heard(start + MS * 1500, true);
+        assert!(doubt.borrow().is_none());
+        assert!(!live.tick(start + MS * 1800, MS * 1000));
+        assert!(live.tick(start + MS * 2500, MS * 1000));
+        assert!(doubt.borrow().is_some(), "the rest was never answered");
+        live.heard(start + MS * 2600, false);
         assert!(doubt.borrow().is_none());
         assert!(!live.tick(start + MS * 5000, MS * 1000));
     }

@@ -119,9 +119,6 @@ impl ConnDriver {
             // The client has completed the handshake.
             self.early_rx = None;
         }
-        if let Some(live) = &mut self.liveness {
-            live.heard();
-        }
         if !self.paths.is_enabled() && src != self.peer_addr {
             self.update_peer_addr(src);
         }
@@ -149,6 +146,9 @@ impl ConnDriver {
 
         for frame in frames {
             self.handle_frame(frame, now);
+        }
+        if let Some(live) = &mut self.liveness {
+            live.heard(now, self.arq.awaits_ack());
         }
         if self.packets_recv >= 20
             && let ModeController::Fec { optimizer, .. } = &mut self.ctrl

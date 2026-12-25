@@ -85,7 +85,7 @@ async fn a_new_flow_does_not_wait_for_the_verdict() {
         (!asked).then_some(Duration::ZERO)
     });
     old.write_all(b"lost").await.unwrap();
-    // The doubt comes after 1.2 seconds at this round trip time.
+    // The doubt comes 1.2 seconds after the last packet of the old server.
     sleep(SEC * 3 / 2).await;
     let start = Instant::now();
     visit(&pool).await;
@@ -138,7 +138,9 @@ async fn an_outage_of_seconds_ends_nothing() {
             assert_eq!(pool.get_connection().await.unwrap().cid(), cid);
         }
         echo(&mut stream).await.unwrap();
-        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        // When the network is back, the CLIENT_HELLO of the new flow can arrive before the old
+        // connection is heard. The client drops it then, but the server has answered it.
+        assert!(accepted.load(Ordering::Relaxed) <= 4);
     }
 }
 
