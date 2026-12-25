@@ -18,6 +18,9 @@ on:
       mode:
         description: 'Suite to run: pathbench, full, or all'
         default: 'full'
+      cells:
+        description: Path benchmark runs per path and revision
+        default: '10'
 
 permissions:
   contents: read
@@ -164,11 +167,25 @@ jobs:
           path: bin-${{ matrix.name }}
 
   # Real calibox-core + adtp_path_probe over emulated lossy links (tools/adtp_pathbench).
+  # Every path has a runner of its own, where both revisions alternate.
   pathbench:
     needs: pathbench-build
     if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'pathbench' || inputs.mode == 'all')
+    name: pathbench (${{ matrix.suite }} ${{ matrix.path }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [download]
+        path: [loss0, loss5, loss10, loss20, loss30, burst5, burst10, shallow, policer, jitter5]
+        include:
+          - { suite: fetch, path: loss5 }
+          - { suite: fetch, path: loss20 }
+          - { suite: udp200, path: loss0 }
+          - { suite: udp200, path: loss5 }
+          - { suite: udp200, path: loss20 }
+          - { suite: udp200, path: burst5 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -181,45 +198,61 @@ jobs:
         run: |
           mkdir -p out
           chmod +x bin/pathbench-bin-new/* bin/pathbench-bin-base/*
-          echo "base $(cat bin/pathbench-bin-base/sha.txt)  new $(cat bin/pathbench-bin-new/sha.txt)" | tee out/revisions.txt
           go build -C tools/adtp_pathbench -o /tmp/pathbench .
-          sudo modprobe tun tcp_bbr || true
-          sudo chmod 0666 /dev/net/tun || true
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
-          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647" || true
-          cat /proc/sys/net/ipv4/tcp_available_congestion_control || true
-          unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc ls -la /proc/sys/net/ipv4/tcp_congestion_control || true
-      - name: Codec bench and emulator validation
+          sudo modprobe tun
+          sudo chmod 0666 /dev/net/tun
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - name: Run
+        env:
+          CELLS: ${{ inputs.cells }}
         run: |
-          { echo "## FEC codec bench"; ./bin/pathbench-bin-new/fec_codec_bench; echo; } | tee out/fec_codec_bench.md >> "$GITHUB_STEP_SUMMARY"
-          { echo "## Emulator validation"; python3 tools/adtp_pathbench/validate.py /tmp/pathbench || echo "validate skipped (see runner sysctl output)"; echo; } | tee out/validate.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Run pathbench suites
-        run: |
-          python3 tools/adtp_pathbench/run.py --suite download \
-            --pathbench /tmp/pathbench \
-            --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
-            --paths loss0,loss5,loss10,loss20,loss30,burst5,burst10,shallow,policer,jitter5 \
-            --stacks adtp-fec --seeds 2 --secs 15 --jobs 2 \
-            --out out/pathbench.jsonl.gz
-          python3 tools/adtp_pathbench/run.py --suite fetch \
-            --pathbench /tmp/pathbench \
-            --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
-            --paths loss5,loss20 --stacks adtp-fec --seeds 2 --jobs 2 \
-            --out out/pathbench.jsonl.gz
-          python3 tools/adtp_pathbench/run.py --suite udp200 \
-            --pathbench /tmp/pathbench \
+          case ${{ matrix.suite }} in
+            download) args="--stacks adtp-fec --secs 15" ;;
+            fetch) args="--stacks adtp-fec" ;;
+            udp200) args="--stacks adtp-fec,dgram-analytic --secs 18" ;;
+          esac
+          python3 tools/adtp_pathbench/run.py --suite ${{ matrix.suite }} --paths ${{ matrix.path }} $args \
+            --pathbench /tmp/pathbench --seeds "$CELLS" --jobs 4 \
             --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
             --probe new=bin/pathbench-bin-new/probe --probe base=bin/pathbench-bin-base/probe \
-            --paths loss0,loss5,loss20,burst5 \
-            --stacks adtp-fec,dgram-analytic --seeds 2 --secs 18 --jobs 2 \
-            --out out/pathbench.jsonl.gz
-      - name: Report
-        run: |
-          { echo "## pathbench (base -> new)"; cat out/revisions.txt; echo; python3 tools/adtp_pathbench/report.py out/pathbench.jsonl.gz; } | tee out/report.md >> "$GITHUB_STEP_SUMMARY"
-          cat out/report.md
+            --out out/${{ matrix.suite }}-${{ matrix.path }}.jsonl.gz
       - uses: actions/upload-artifact@v4
         if: always()
+        with:
+          name: pathbench-${{ matrix.suite }}-${{ matrix.path }}
+          path: out
+
+  pathbench-report:
+    needs: pathbench
+    if: ${{ !cancelled() && needs.pathbench.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pathbench-*
+          path: in
+          merge-multiple: false
+      - name: Codec bench and emulator validation
+        run: |
+          mkdir -p out
+          chmod +x in/pathbench-bin-new/fec_codec_bench
+          { echo "## FEC codec bench"; in/pathbench-bin-new/fec_codec_bench; echo; } | tee out/fec_codec_bench.md >> "$GITHUB_STEP_SUMMARY"
+          go build -C tools/adtp_pathbench -o /tmp/pathbench .
+          sudo modprobe tun tcp_bbr
+          sudo chmod 0666 /dev/net/tun
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          { echo "## Emulator validation"; python3 tools/adtp_pathbench/validate.py /tmp/pathbench || echo "validation failed"; echo; } | tee out/validate.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Report
+        run: |
+          echo "base $(cat in/pathbench-bin-base/sha.txt)  new $(cat in/pathbench-bin-new/sha.txt)" > out/revisions.txt
+          cat in/pathbench-*/*.jsonl.gz > out/pathbench.jsonl.gz
+          { echo "## pathbench (base -> new)"; cat out/revisions.txt; echo; python3 tools/adtp_pathbench/report.py out/pathbench.jsonl.gz; } | tee out/report.md | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
         with:
           name: pathbench
           path: out
