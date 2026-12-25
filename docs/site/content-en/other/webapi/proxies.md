@@ -48,7 +48,7 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
 | `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
 | `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
 | `dialer-proxy` | The configured upstream hop. Absent if there is none |
-| `alive` | Whether the last delay test succeeded. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
+| `alive` | Whether the last delay test succeeded. Also `false` after [`max-failed-times`](/docs/config/group/#health-checks) failed connections in a row. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
 | `history` | Up to 10 delay tests, oldest first. `delay` is in milliseconds, `0` means failed |
 
 ## `GET /proxies/{name}`
