@@ -130,11 +130,19 @@ pub(crate) type StandardRetryFn = Box<
 type StandardRetryFut = Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>>;
 
 const MAX_ZERO_RTT_REPLAY: usize = 65536;
+const EARLY_DATA_COALESCE_DELAY: Duration = Duration::from_millis(20);
+
+enum CoalesceState {
+    Idle,
+    Waiting(Pin<Box<tokio::time::Sleep>>),
+    Flushing,
+}
 
 pub(crate) struct StandardClientStream {
     inner: calibox_transport::Stream,
     state: ResponseHeaderState,
     pending_write: Vec<u8>,
+    coalesce: CoalesceState,
     retry: Option<StandardRetryFn>,
     replay_buf: Vec<u8>,
     reconnecting: Option<StandardRetryFut>,
@@ -153,6 +161,7 @@ impl StandardClientStream {
                 filled: 0,
             },
             pending_write,
+            coalesce: CoalesceState::Idle,
             retry,
             replay_buf: Vec::new(),
             reconnecting: None,
@@ -204,6 +213,26 @@ impl AsyncRead for StandardClientStream {
         'outer: loop {
             if this.reconnecting.is_some() {
                 ready!(this.poll_reconnecting(cx))?;
+            }
+            // When 0-RTT WebSocket early-data defers the VLESS header until the first
+            // client write, server-first protocols (SSH/SMTP/MySQL) never write before
+            // reading the greeting. Bound coalescing to EARLY_DATA_COALESCE_DELAY so the
+            // VLESS header and WS upgrade still flush cleanly on server-first streams.
+            if !this.pending_write.is_empty() || matches!(this.coalesce, CoalesceState::Flushing) {
+                if matches!(this.coalesce, CoalesceState::Idle) {
+                    this.coalesce = CoalesceState::Waiting(Box::pin(tokio::time::sleep(
+                        EARLY_DATA_COALESCE_DELAY,
+                    )));
+                }
+                if let CoalesceState::Waiting(timer) = &mut this.coalesce {
+                    ready!(timer.as_mut().poll(cx));
+                    this.coalesce = CoalesceState::Flushing;
+                }
+                if matches!(this.coalesce, CoalesceState::Flushing) {
+                    ready!(this.poll_drain_pending(cx))?;
+                    ready!(Pin::new(this.inner.as_mut()).poll_flush(cx))?;
+                    this.coalesce = CoalesceState::Idle;
+                }
             }
             match &mut this.state {
                 ResponseHeaderState::Header { buf, filled } => {
@@ -312,6 +341,7 @@ impl AsyncWrite for StandardClientStream {
                 }
                 if n >= prefix_len {
                     this.pending_write.clear();
+                    this.coalesce = CoalesceState::Idle;
                     let app_written = n - prefix_len;
                     if this.retry.is_some() && app_written > 0 {
                         if this.replay_buf.len() + app_written <= MAX_ZERO_RTT_REPLAY {
@@ -348,6 +378,7 @@ impl AsyncWrite for StandardClientStream {
             ready!(this.poll_reconnecting(cx))?;
         }
         ready!(this.poll_drain_pending(cx))?;
+        this.coalesce = CoalesceState::Idle;
         Pin::new(this.inner.as_mut()).poll_flush(cx)
     }
 
@@ -357,6 +388,7 @@ impl AsyncWrite for StandardClientStream {
             ready!(this.poll_reconnecting(cx))?;
         }
         ready!(this.poll_drain_pending(cx))?;
+        this.coalesce = CoalesceState::Idle;
         Pin::new(this.inner.as_mut()).poll_shutdown(cx)
     }
 }
@@ -1445,6 +1477,47 @@ mod addons_tests {
         s_bad.write_all(&[END, 0, 1, 0, 0, CONTINUE]).await?;
         let mut bad_reader = Reader::new(c_bad, id, true);
         assert!(bad_reader.read().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_pending_write_flushes_on_server_first_read() -> Result<()> {
+        let id: Id = rand::random();
+        let flow = Flow {
+            host: "127.0.0.1".into(),
+            port: 2222,
+            ..Flow::default()
+        };
+        let header = encode_request_standard(id, Some(&flow))?;
+        let (c_raw, s_raw) = duplex(16384);
+        let ws_opts = crate::ws::WsConfig {
+            path: Some("/ws".into()),
+            max_early_data: Some(2048),
+            ..Default::default()
+        }
+        .validate(false)?;
+
+        let server_task = tokio::spawn(async move {
+            let mut ws_srv = crate::ws::accept_ws(s_raw, &ws_opts).await?;
+            let mut got_hdr = vec![0u8; header.len()];
+            ws_srv.read_exact(&mut got_hdr).await?;
+            assert_eq!(got_hdr, header);
+            ws_srv.write_all(&[0, 0]).await?;
+            ws_srv.write_all(b"SSH-2.0-ServerFirst\r\n").await?;
+            ws_srv.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let ws_cli = crate::ws::connect_ws(c_raw, "localhost", 80, false, &ws_opts).await?;
+        let mut client = StandardClientStream::with_options(
+            ws_cli,
+            encode_request_standard(id, Some(&flow))?,
+            None,
+        );
+        let mut banner = [0u8; 21];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut banner)).await??;
+        assert_eq!(&banner, b"SSH-2.0-ServerFirst\r\n");
+        server_task.await??;
         Ok(())
     }
 }

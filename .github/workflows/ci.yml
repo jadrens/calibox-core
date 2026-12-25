@@ -218,6 +218,66 @@ jobs:
           done < tests.txt
           exit $failed
 
+  # Bidirectional wire-level interop against pinned official Xray-core, Mihomo,
+  # sing-box, Hysteria 2, and shadowsocks-rust binaries (both directions).
+  interop:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      INTEROP_BIN_DIR: ${{ runner.temp }}/calibox-interop-bins
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
+      - name: Ensure Python cryptography
+        run: |
+          python3 -c "import cryptography" 2>/dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          }
+      - name: Cache external official binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.INTEROP_BIN_DIR }}
+          key: interop-bins-linux-x64-${{ hashFiles('tests/interop/fetch_external_bins.sh') }}
+      - name: Fetch and SHA-256 verify external binaries
+        run: ./tests/interop/fetch_external_bins.sh "$INTEROP_BIN_DIR"
+      - name: Build calibox-core
+        run: cargo build --bin calibox-core --locked
+      - name: Native loopback (DirTLS Fake-IP & protocol accounting)
+        run: |
+          python3 tests/interop/tls_echo.py
+          if curl --version 2>/dev/null | grep -qi 'HTTP3'; then
+            python3 tests/interop/native.py
+          else
+            python3 -c "import sys; sys.path.insert(0, 'tests/interop'); import native; native.many_nodes(); native.udp_stats(); native.native_shadowsocks()"
+          fi
+      - name: Initialize summary
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" << 'EOF'
+          ### Bidirectional External Interop Matrix
+
+          | External Implementation | Directions (`calibox->peer` / `peer->calibox`) | Result | Elapsed |
+          | --- | --- | --- | --- |
+          EOF
+      - name: Interop with Xray-core
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer xray --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with Mihomo
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer mihomo --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with sing-box
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer sing-box --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with Hysteria 2
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer hysteria --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with shadowsocks-rust
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer shadowsocks-rust --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+
   repeat:
     if: inputs.repeat != ''
     runs-on: ubuntu-24.04
