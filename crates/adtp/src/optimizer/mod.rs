@@ -830,7 +830,12 @@ impl UtilityOptimizer {
         let bw_collapsed = rate_sample > 1000.0 && rate_sample < prev_bw * 0.65;
         let clean_history = self.clean_rtts >= 2 && self.p_base < 0.010;
         let shallow_q_cap_us = (8_000.0_f64).max(0.14 * self.d0_us).min(18_000.0);
+        let cold_burst_clustered = self.phase == OptPhase::ColdStart
+            && instant_q_us < 4_500.0
+            && eff_q_us < 4_000.0
+            && obs.burst_len > 1.32 / (1.0 - instant_loss.min(0.75));
         let policer_cliff = !is_ultra_low_rtt
+            && !cold_burst_clustered
             && self.has_bw_sample
             && self.rtt_count >= 3
             && prev_bw >= 1_200_000.0
