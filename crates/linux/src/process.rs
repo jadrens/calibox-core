@@ -1298,6 +1298,11 @@ mod tests {
         // TIME_WAIT: closed first by the client.
         drop(client);
         drop(accepted);
+        // A child process that another test is starting can hold them a little longer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while exact(source, server).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(exact(source, server), None);
         assert!(socket_owner(source, Some(server), "tcp", true).is_none());
     }
