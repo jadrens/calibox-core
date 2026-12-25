@@ -986,3 +986,106 @@ fn the_first_flight_has_room_for_early_data() {
     }
     assert_eq!(got, answers);
 }
+
+/// A packet with early data as ADTP seals it, always with the same content.
+fn early_data(pn: u64) -> Vec<u8> {
+    let keys = crate::crypto::EarlyKeys::derive(&PSK, &[7; 16], 2).c2s_early;
+    let mut wire = Vec::new();
+    let kind = crate::wire::PacketType::EarlyData;
+    crate::wire::seal_data_packet_into(kind, &keys, 9, pn, 0, &[b'e'; 200], &mut wire).unwrap();
+    wire
+}
+
+/// The header of early data is readable in ADTP. On the wire no byte of it is, neither in the
+/// opening nor behind it, and every copy of a packet looks different.
+#[test]
+fn early_data_shows_nothing_of_its_header() {
+    const N: usize = 2048;
+    let packet = early_data(1);
+    assert!(!is_data(&packet));
+    let spread = |datagrams: &[Vec<u8>], hidden: usize| {
+        let len = datagrams[0].len();
+        assert!(datagrams.iter().all(|d| d.len() == len));
+        for at in hidden..len {
+            let mut counts = [0; 256];
+            for datagram in datagrams {
+                counts[usize::from(datagram[at])] += 1;
+            }
+            let most = counts.iter().max().unwrap();
+            assert!(*most < 40, "byte {at} of {len}: {most} of {N}");
+        }
+    };
+
+    let server = Server::new(&[PSK]);
+    let resuming = client(&PSK, true);
+    let now = Instant::now();
+    let in_opening: Vec<_> = (0..N)
+        .map(|_| resuming.open_with(HOME, &packet, now).pop().unwrap())
+        .collect();
+    for datagram in &in_opening {
+        let long = parse_long(datagram).unwrap();
+        assert_eq!((long.ty, long.body.end), (ZERO_RTT, datagram.len()));
+    }
+    let head = parse_long(&in_opening[0]).unwrap().body.start;
+    spread(&in_opening, head);
+
+    let open = opened(&server, addr(1), &PSK);
+    let behind: Vec<_> = (0..N)
+        .map(|_| client_sends(&open, &packet).remove(0))
+        .collect();
+    assert!(behind.iter().all(|d| d[0] & 0xe0 == 0x40));
+    spread(&behind, 1 + CID);
+    assert_eq!(server_gets(&server, addr(1), &behind[0]), Some(packet));
+}
+
+/// Every datagram with a 0-RTT packet proves by itself whose it is, so ADTP gets early data in
+/// whatever order the network delivers it.
+#[test]
+fn early_data_may_overtake_the_client_hello() {
+    for turn in 0..5u32 {
+        let server = Server::new(&[PSK]);
+        let client = client(&PSK, true);
+        let now = Instant::now();
+        let packets = [hello(200), early_data(1), early_data(2)];
+        let mut flight: Vec<_> = packets
+            .iter()
+            .flat_map(|packet| client.open_with(HOME, packet, now))
+            .collect();
+        assert_eq!(flight.len(), 5);
+        flight.reverse();
+        flight.rotate_left(turn as usize);
+        let mut got: Vec<_> = flight
+            .iter()
+            .filter_map(|d| server_reads(&server, addr(turn), d).unwrap().0)
+            .collect();
+        got.sort();
+        let mut expected = packets.to_vec();
+        expected.sort();
+        assert_eq!(got, expected);
+        let answer = server_sends(&server, addr(turn), &hello(150));
+        assert!(
+            answer
+                .iter()
+                .any(|d| client_gets(&client, d) == Some(hello(150)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn early_data_fits_the_link_with_its_longer_header() {
+    let bind = || UdpCarrier::bind("127.0.0.1:0".parse().unwrap());
+    let server = SocketAddr::new(HOME, 443);
+    let full = QuicCarrier::client(bind().await.unwrap(), &PSK, SNI, false);
+    assert_eq!(full.max_early_payload(1500, server), None);
+    let End::Client(state) = &full.end else {
+        unreachable!()
+    };
+    state.keep_ticket(HOME);
+    let resuming = QuicCarrier::client(bind().await.unwrap(), &PSK, SNI, true);
+    let room = resuming.max_early_payload(1500, server).unwrap();
+    let End::Client(state) = &resuming.end else {
+        unreachable!()
+    };
+    let flight = state.open_with(HOME, &vec![0x14; room], Instant::now());
+    assert_eq!(flight.last().unwrap().len(), 1500 - 28);
+}

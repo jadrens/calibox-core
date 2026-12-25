@@ -66,9 +66,10 @@ pub trait PacketCarrier: Send + Sync {
         None
     }
 
-    /// Whether packets with early data can leave right behind a `CLIENT_HELLO` to `dst`.
-    fn takes_early_data(&self, _dst: SocketAddr) -> bool {
-        true
+    /// Size limit of packets with early data, which leave right behind a `CLIENT_HELLO` to `dst`.
+    /// `None` if the carrier cannot send them.
+    fn max_early_payload(&self, link_mtu: usize, dst: SocketAddr) -> Option<usize> {
+        Some(self.max_inner_payload(link_mtu, dst.is_ipv6()))
     }
 
     /// Notify the carrier that `peer` passed ADTP packet authentication (e.g. valid

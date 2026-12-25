@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use super::client::Client;
 use super::shape::Shape;
 use super::*;
-use crate::config::{CarrierKind, CipherSuite, ClientConfig, ServerConfig};
+use crate::config::{CarrierKind, CipherSuite, ClientConfig, MtuConfig, ServerConfig};
 use crate::{AdtpClientPool, AdtpListener};
 
 const PSK: [u8; 32] = [0x42; 32];
@@ -300,7 +300,7 @@ async fn the_server_copies_the_shape_of_the_site() {
 }
 
 /// The second connection resumes, and the first data of a flow leaves behind its CLIENT_HELLO
-/// before the server has said anything.
+/// before the server has said anything. It is taken even if everything arrives in reverse.
 #[tokio::test]
 async fn early_data_leaves_in_the_first_flight_of_a_resumed_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -314,18 +314,23 @@ async fn early_data_leaves_in_the_first_flight_of_a_resumed_connection() {
 
     let mut data = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
     data.resize(1792, 5);
-    for resumed in [false, true] {
+    for (resumed, reversed) in [(false, false), (true, false), (true, true)] {
         let front = UdpSocket::bind(LOCAL).await.unwrap();
         let back = UdpSocket::bind(LOCAL).await.unwrap();
         let client = ClientConfig {
             server_addr: front.local_addr().unwrap(),
             sni: Some("early.example".into()),
             enable_zero_rtt: Some(true),
+            mtu: MtuConfig {
+                initial: 1460,
+                max: 1460,
+            },
             ..client.clone()
         };
         // What the client sends before the first answer, which takes a while.
         let first_flight = tokio::spawn(async move {
-            let (mut flight, mut answered) = (Vec::new(), false);
+            let mut flight: Vec<Vec<u8>> = Vec::new();
+            let (mut answered, mut held) = (false, reversed);
             let (mut up, mut down) = (vec![0; 4096], vec![0; 4096]);
             let (tx, mut later) = mpsc::unbounded_channel::<Vec<u8>>();
             let mut from = None;
@@ -337,7 +342,14 @@ async fn early_data_leaves_in_the_first_flight_of_a_resumed_connection() {
                         if !answered {
                             flight.push(up[..n].to_vec());
                         }
-                        back.send_to(&up[..n], address).await.unwrap();
+                        if !held {
+                            back.send_to(&up[..n], address).await.unwrap();
+                        } else if flight.len() == 5 {
+                            held = false;
+                            for datagram in flight.iter().rev() {
+                                back.send_to(datagram, address).await.unwrap();
+                            }
+                        }
                     }
                     Ok((n, _)) = back.recv_from(&mut down) => {
                         let (tx, datagram) = (tx.clone(), down[..n].to_vec());

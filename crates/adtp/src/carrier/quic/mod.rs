@@ -89,12 +89,8 @@ pub struct QuicCarrier {
 impl QuicCarrier {
     pub(super) fn new(udp: UdpCarrier, is_server: bool, opts: &CarrierOptions) -> Result<Self> {
         if is_server {
-            // The same rules as for the TCP fallback: `interface-name` is where clients come from.
-            let bind = calibox_transport::net::BindOptions {
-                routing_mark: opts.bind.routing_mark,
-                ..Default::default()
-            };
-            let site = opts.target.as_deref().map(|target| (target, bind));
+            let target = opts.target.as_deref();
+            let site = target.map(|target| (target, opts.bind.clone()));
             return Self::server(udp, &opts.psks, site);
         }
         match (opts.psks.as_slice(), &opts.sni) {
@@ -270,11 +266,15 @@ impl PacketCarrier for QuicCarrier {
         })
     }
 
-    fn takes_early_data(&self, dst: SocketAddr) -> bool {
-        match &self.end {
-            End::Client(client) => client.resumes(dst.ip()),
-            End::Server(..) => false,
-        }
+    fn max_early_payload(&self, link_mtu: usize, dst: SocketAddr) -> Option<usize> {
+        let End::Client(client) = &self.end else {
+            return None;
+        };
+        let room = self.udp.max_inner_payload(link_mtu, dst.is_ipv6());
+        let overhead = packet::opaque_overhead(CID, 0) + veil::SEAL_OVERHEAD;
+        client
+            .resumes(dst.ip())
+            .then(|| room.saturating_sub(overhead))
     }
 
     fn confirm_authenticated_peer(&self, peer: SocketAddr) {

@@ -682,3 +682,67 @@ async fn vless_first_flight_carries_a_client_hello_and_datagrams() -> Result<()>
     }
     Ok(())
 }
+
+/// `interface-name` changes where the server listens, not what it speaks there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let psk = "42".repeat(32);
+    for (kind, server_side, client_side) in [
+        ("adtp-udp", serde_json::json!({}), serde_json::json!({})),
+        (
+            "adtp-udp-obfs",
+            serde_json::json!({ "obfs-password": "test-password" }),
+            serde_json::json!({ "obfs-password": "test-password" }),
+        ),
+        (
+            "adtp-udp-quic",
+            serde_json::json!({ "cipher": "auto" }),
+            serde_json::json!({ "cipher": "auto", "sni": "www.example.com" }),
+        ),
+    ] {
+        let (mut server_side, mut client_side) = (server_side, client_side);
+        server_side["psks"] = serde_json::json!([psk]);
+        client_side["psk"] = psk.clone().into();
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "users": [{ "uuid": uuid }],
+            "transport": { "type": kind, "config": server_side }
+        }))?;
+        let server = Server::new_with_perf(inbound, None)?;
+        let bound = server
+            .bind_with_interface("127.0.0.1:0".parse()?, Some("lo"))
+            .await?;
+        let port = bound.local_addr()?.port();
+        let serve_task = tokio::spawn(async move {
+            let _ = server
+                .serve(bound, "vless-adtp-in".into(), Arc::new(DirectLoopback))
+                .await;
+        });
+        let proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": port,
+            "uuid": uuid,
+            "transport": { "type": kind, "config": client_side }
+        }))?;
+        let outbound = Outbound::new_with_perf(proxy, None)?;
+        let connect = outbound.connect(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: echo_addr.ip().to_string(),
+            port: echo_addr.port(),
+            source: "127.0.0.1:10000".parse()?,
+            ingress: Default::default(),
+        });
+        let mut stream = timeout(Duration::from_secs(10), connect).await??;
+        stream.write_all(b"hello").await?;
+        stream.shutdown().await?;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(10), stream.read_to_end(&mut got)).await??;
+        assert_eq!(got, b"ECHO:hello", "{kind}");
+        serve_task.abort();
+    }
+    echo_task.abort();
+    Ok(())
+}

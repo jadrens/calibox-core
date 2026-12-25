@@ -360,19 +360,6 @@ impl Server {
             && let Some(cfg) = &std.adtp
         {
             let cfg = prepare_adtp_server_config(cfg, address, interface)?;
-            if let Some(iface) = interface {
-                let std_udp = calibox_transport::net::std_udp_listener_with_interface(
-                    address,
-                    false,
-                    Some(iface),
-                )?;
-                calibox_transport::net::tune_udp_socket(&std_udp, 2 * 1024 * 1024);
-                let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-                let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(udp));
-                return Ok(BoundListener::Adtp(calibox_adtp::Listener::with_carrier(
-                    cfg, carrier,
-                )?));
-            }
             return Ok(BoundListener::Adtp(
                 calibox_adtp::Listener::bind(cfg).await?,
             ));

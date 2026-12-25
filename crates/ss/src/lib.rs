@@ -697,19 +697,7 @@ pub async fn prepare_with_options(
     let (listener, udp, external_guard) = match adtp_inbound_cfg {
         Some(adtp_cfg) => {
             let adtp_cfg = prepare_adtp_server_config(*adtp_cfg, listen, interface, adtp_perf)?;
-            let adtp_listener = if let Some(iface) = interface {
-                let std_udp = calibox_transport::net::std_udp_listener_with_interface(
-                    listen,
-                    false,
-                    Some(iface),
-                )?;
-                calibox_transport::net::tune_udp_socket(&std_udp, 2 * 1024 * 1024);
-                let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-                let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(udp));
-                calibox_adtp::Listener::with_carrier(adtp_cfg, carrier)?
-            } else {
-                calibox_adtp::Listener::bind(adtp_cfg).await?
-            };
+            let adtp_listener = calibox_adtp::Listener::bind(adtp_cfg).await?;
             // ADTP owns the outer carrier port; UDP traffic is served via UoT over ADTP streams.
             (tcp::SsListener::Adtp(adtp_listener), None, None)
         }

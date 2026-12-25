@@ -86,6 +86,15 @@ fn is_listener(address: SocketAddr, listen: SocketAddr) -> bool {
             || own.is_unspecified() && (ip.is_loopback() || is_local_ip(ip)))
 }
 
+/// How to reach the site at `ip`. The interface of the listener does not lead to this machine.
+fn bind_for(ip: IpAddr, bind: &BindOptions) -> BindOptions {
+    let mut bind = bind.clone();
+    if ip.to_canonical().is_loopback() || is_local_ip(ip) {
+        bind.interface = None;
+    }
+    bind
+}
+
 struct Flow {
     id: u64,
     queue: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -247,12 +256,6 @@ impl Relay {
         };
         flows.by_client.insert(client, flow);
     }
-
-    #[cfg(test)]
-    pub(super) fn counts(&self) -> (usize, usize) {
-        let flows = self.0.flows.lock().unwrap();
-        (flows.by_client.len(), flows.unproven.len())
-    }
 }
 
 async fn run(
@@ -321,7 +324,8 @@ impl Shared {
 
     async fn connect_to(&self, address: SocketAddr) -> Option<UdpSocket> {
         let dial = async || -> io::Result<UdpSocket> {
-            let socket = udp_socket_with_bind(address.is_ipv4(), &self.bind)?;
+            let bind = bind_for(address.ip(), &self.bind);
+            let socket = udp_socket_with_bind(address.is_ipv4(), &bind)?;
             let socket = UdpSocket::from_std(socket)?;
             socket.connect(address).await?;
             Ok(socket)
@@ -448,6 +452,19 @@ fn uses(datagram: &[u8], cid: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interface_leads_to_sites_elsewhere_only() {
+        let bind = BindOptions::default()
+            .with_interface(Some("eth0"))
+            .with_routing_mark(Some(7));
+        let to = |ip: &str| bind_for(ip.parse().unwrap(), &bind);
+        assert_eq!(to("192.0.2.1").interface.as_deref(), Some("eth0"));
+        for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(to(here).interface, None);
+            assert_eq!(to(here).routing_mark, Some(7));
+        }
+    }
 
     #[test]
     fn a_target_is_a_host_with_a_port_or_a_local_port() {
