@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * calibox congestion control as a kernel module, for arm64 kernels before 6.0
- * that cannot run BPF struct_ops. The algorithms are tools/tcp-cc/cc.bpf.c,
+ * that cannot run BPF struct_ops. The algorithms are tools/kernel/ebpf/tcp-cc/cc.bpf.c,
  * compiled unmodified. This file supplies what BPF provided:
  *
  *   sk_storage     table keyed by socket, living from CC init to release

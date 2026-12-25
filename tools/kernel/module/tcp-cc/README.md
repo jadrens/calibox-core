@@ -1,10 +1,10 @@
 # Android 拥塞控制内核模块
 
-arm64 在 6.0 之前没有 BPF 跳板，无法加载 [tcp-cc](../tcp-cc/README.md) 的任何对象，包括 `cc-v515.bpf.o`。这里为 5.15 GKI 手机提供两个内核模块：
+arm64 在 6.0 之前没有 BPF 跳板，无法加载 [tcp-cc](../../ebpf/tcp-cc/README.md) 的任何对象，包括 `cc-v515.bpf.o`。这里为 5.15 GKI 手机提供两个内核模块：
 
 | 模块 | 提供的算法 | 说明 |
 |---|---|---|
-| `tcp_cbcc.ko`（默认） | `cb_bbr`、`cb_bbr_cons`、`cb_bbr_aggr`、`cb_bbr_insane`、`cb_brutal` | 直接编译 `../tcp-cc/cc.bpf.c`，不改源码 |
+| `tcp_cbcc.ko`（默认） | `cb_bbr`、`cb_bbr_cons`、`cb_bbr_aggr`、`cb_bbr_insane`、`cb_brutal` | 直接编译 `../../ebpf/tcp-cc/cc.bpf.c`，不改源码 |
 | `tcp_bbr.ko` | `bbr` | 内核源码自带的 BBR，不修改 |
 
 `tcp_cbcc.ko` 使用 6.0–6.9 的两参数 `cong_control` 路径，由模型直接设置 pacing，没有 tcp-cc 中 5.15 对象的限制。`shim/` 把 BPF 头文件换成内核头文件，`cbcc_module.c` 代替 BPF 映射和钩子：

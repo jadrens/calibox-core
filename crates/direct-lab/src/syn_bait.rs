@@ -5,7 +5,7 @@ use rand::RngCore;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
-/// Built-in pure-UAPI `tc/egress` eBPF object compiled from `crates/direct-lab/bpf/syn_bait.c`.
+/// Built-in pure-UAPI `tc/egress` eBPF object compiled from `tools/kernel/ebpf/syn-bait/syn_bait.c`.
 pub const BUILTIN_SYN_BAIT_ELF: &[u8] = include_bytes!("../bpf/syn_bait.o");
 
 pub const SYN_BAIT_MAP_MAX_ENTRIES: u32 = 4096;

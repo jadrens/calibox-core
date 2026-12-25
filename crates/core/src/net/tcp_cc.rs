@@ -4,14 +4,14 @@ use tokio::net::TcpStream;
 /// one is the fallback, then the socket keeps the system default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CcImpl {
-    /// calibox BPF struct_ops from `tools/tcp-cc` (`cb_bbr*`, `cb_brutal`).
+    /// calibox BPF struct_ops from `tools/kernel/ebpf/tcp-cc` (`cb_bbr*`, `cb_brutal`).
     #[default]
     Ebpf,
     /// Kernel modules: `bbr`, or `brutal` from apernet/tcp-brutal.
     Kernel,
 }
 
-/// Profile IDs match CBCC_PROFILE_* in tools/tcp-cc/cbcc.h.
+/// Profile IDs match CBCC_PROFILE_* in tools/kernel/ebpf/tcp-cc/cbcc.h.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BbrProfile {
@@ -51,7 +51,7 @@ pub enum TcpCongestion {
     },
 }
 
-/// Bounds shared with tcp-brutal and `tools/tcp-cc/cbcc.h`.
+/// Bounds shared with tcp-brutal and `tools/kernel/ebpf/tcp-cc/cbcc.h`.
 pub const BRUTAL_RATE_RANGE: std::ops::RangeInclusive<u64> = 62_500..=125_000_000_000;
 pub const BRUTAL_GAIN_RANGE: std::ops::RangeInclusive<u32> = 5..=80;
 
@@ -108,7 +108,7 @@ mod tcp_cc {
     use std::os::fd::AsRawFd;
     use tokio::net::TcpStream;
 
-    // ABI of tools/tcp-cc/cbcc.h and tcp-brutal.
+    // ABI of tools/kernel/ebpf/tcp-cc/cbcc.h and tcp-brutal.
     const CBCC_OPT: libc::c_int = 0x4342;
     const TCP_BRUTAL_PARAMS: libc::c_int = 23301;
     const CBCC_F_WARM: u32 = 1;
@@ -208,7 +208,7 @@ mod tcp_cc {
     }
 
     /// The BPF hook takes CBCC_OPT at the TCP level. The kernel module for older
-    /// arm64 kernels (`tools/tcp-bbr-ko`) can only register it at the IP level,
+    /// arm64 kernels (`tools/kernel/module/tcp-cc`) can only register it at the IP level,
     /// for IPv6 sockets too.
     fn set_cbcc_opt<T>(socket: &TcpStream, value: &T) -> std::io::Result<()> {
         match setopt(socket, CBCC_OPT, value) {
@@ -380,7 +380,7 @@ mod tcp_cc {
                         if brutal.is_some() {
                             // Without the hook cb_brutal would run at its 1 Mbps default.
                             note(
-                                "cb_brutal skipped, neither tools/tcp-cc hook nor kernel module takes options",
+                                "cb_brutal skipped, neither tools/kernel/ebpf/tcp-cc hook nor kernel module takes options",
                                 error,
                             );
                             continue;

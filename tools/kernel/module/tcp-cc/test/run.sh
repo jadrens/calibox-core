@@ -12,7 +12,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 initrd() { # source module name-in-initrd
 	mkdir -p "$T/root/dev"
-	"$CC" -static -O2 -Wall -I"$HERE/.." -I"$HERE/../../tcp-cc" -o "$T/root/init" "$HERE/$1"
+	"$CC" -static -O2 -Wall -I"$HERE/.." -I"$HERE/../../../ebpf/tcp-cc" -o "$T/root/init" "$HERE/$1"
 	"$CC" -static -O2 -Wall -o "$T/root/release" "$HERE/../release.c"
 	cp "$HERE/../build/$2" "$T/root/$3"
 	(cd "$T/root" && find . | cpio -o -H newc --quiet) > "$T/initrd"

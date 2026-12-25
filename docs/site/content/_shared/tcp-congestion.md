@@ -34,11 +34,11 @@ tcp-congestion:
 
 eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启动或重载时自动加载．退出后模块仍保持加载，网络不变时，重启不会丢失学到的带宽．更新 calibox 后会替换为新版本，已有连接继续使用原来的版本．
 
-加载需要 root 和 Linux 5.15 及以上（arm64 需 6.0 及以上）．在 systemd 中限制了 `CapabilityBoundingSet` 时，需要包含 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．无法加载时，连接按 `prefer` 中说明的顺序回退，原因见 [`GET /warnings`](/docs/other/webapi/system/#get-warnings)．用 `tools/tcp-cc/load.sh` 手动加载的模块不会被替换．卸载方法和运行参数见 `tools/tcp-cc/README.md`．
+加载需要 root 和 Linux 5.15 及以上（arm64 需 6.0 及以上）．在 systemd 中限制了 `CapabilityBoundingSet` 时，需要包含 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．无法加载时，连接按 `prefer` 中说明的顺序回退，原因见 [`GET /warnings`](/docs/other/webapi/system/#get-warnings)．用 `tools/kernel/ebpf/tcp-cc/load.sh` 手动加载的模块不会被替换．卸载方法和运行参数见 `tools/kernel/ebpf/tcp-cc/README.md`．
 
 连接协商了 ECN 时，`cb_bbr*` 会响应拥塞标记．Linux 默认不为主动连接请求 ECN，需要时设置 `net.ipv4.tcp_ecn=1`．
 
-Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/tcp-bbr-ko` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
+Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/kernel/module/tcp-cc` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
 
 **`algorithm`**: `string`
 

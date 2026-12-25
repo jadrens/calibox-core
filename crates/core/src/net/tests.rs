@@ -373,7 +373,7 @@ async fn tcp_congestion_falls_back_and_stays_socket_local() {
     }
 
     // Brutal needs either the tcp-brutal module or cb_brutal with its hook.
-    // CALIBOX_TCPCC_HOOK=1 (set in the tools/tcp-cc VM run) asserts the hook is attached.
+    // CALIBOX_TCPCC_HOOK=1 (set in the tools/kernel/ebpf/tcp-cc VM run) asserts the hook is attached.
     let hook = std::env::var_os("CALIBOX_TCPCC_HOOK").is_some();
     for prefer in [CcImpl::Ebpf, CcImpl::Kernel] {
         let brutal = TcpCongestion::Brutal {
