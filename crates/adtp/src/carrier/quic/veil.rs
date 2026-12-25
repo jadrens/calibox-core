@@ -8,10 +8,10 @@
 //! ```
 //!
 //! ADTP handshake packets carry plaintext fields, so they are sealed as a whole, together with
-//! what the two carriers have to tell each other:
+//! what the two carriers have to tell each other. A 0-RTT packet is bound to its connection ID:
 //!
 //! ```text
-//! seed (8) | check (4) | ChaCha20-Poly1305(note | ADTP packet) | tag (16)
+//! seed (8) | check (4) | ChaCha20-Poly1305(note | ADTP packet | padding) | tag (16)
 //! ```
 
 use std::ops::Range;
@@ -21,14 +21,20 @@ use aes::cipher::{BlockEncrypt, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, aead::AeadInPlace};
 use rand::RngCore;
 
+use super::tls::HIDDEN;
+
 const TAG: usize = 16;
 const NONCE: usize = 12;
-const SEED: usize = 8;
+pub(super) const SEED: usize = 8;
 /// ADTP header bytes to cover; ADTP protects the packet number after them itself.
 const COVERED: usize = 6;
 /// The low five bits of the first byte, which QUIC header protection randomizes.
 const PROTECTED_BITS: u8 = 0x1f;
 const SEALED: u8 = 1;
+/// Length of the ADTP packet hidden in a ClientHello.
+const HIDDEN_NOTE: usize = 2;
+/// The longest one.
+pub(super) const MAX_HIDDEN: usize = HIDDEN - SEAL_OVERHEAD - HIDDEN_NOTE;
 
 /// Shortest encrypted ADTP packet: its 10-byte header and the tag.
 pub(super) const MIN_DATA: usize = 10 + TAG;
@@ -63,18 +69,19 @@ impl Lane {
         [block[0], block[1], block[2], block[3]]
     }
 
-    fn seal(&self, note: &[u8], packet: &[u8]) -> Vec<u8> {
+    fn seal(&self, dcid: &[u8], note: &[u8], packet: &[u8], padding: usize) -> Vec<u8> {
         let mut nonce = [0; NONCE];
         rand::thread_rng().fill_bytes(&mut nonce[..SEED]);
         let check = self.check(&nonce[..SEED]);
         nonce[SEED..].copy_from_slice(&check);
-        let mut out = Vec::with_capacity(SEAL_OVERHEAD + note.len() + packet.len());
+        let mut out = Vec::with_capacity(SEAL_OVERHEAD + note.len() + packet.len() + padding);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(note);
         out.extend_from_slice(packet);
+        out.resize(out.len() + padding, 0);
         let tag = self
             .aead
-            .encrypt_in_place_detached(&nonce.into(), &[], &mut out[NONCE..])
+            .encrypt_in_place_detached(&nonce.into(), dcid, &mut out[NONCE..])
             .expect("a datagram is far below the ChaCha20 limit");
         out.extend_from_slice(&tag);
         out
@@ -82,7 +89,7 @@ impl Lane {
 
     /// Decrypt in place and return where the plaintext is. Bytes from someone without the PSK are
     /// refused after one AES block.
-    fn open(&self, buf: &mut [u8]) -> Option<Range<usize>> {
+    fn open(&self, dcid: &[u8], buf: &mut [u8]) -> Option<Range<usize>> {
         if buf.len() < SEAL_OVERHEAD || buf[SEED..NONCE] != self.check(&buf[..SEED]) {
             return None;
         }
@@ -90,7 +97,7 @@ impl Lane {
         let end = buf.len() - TAG;
         let tag: [u8; TAG] = buf[end..].try_into().ok()?;
         self.aead
-            .decrypt_in_place_detached(&nonce.into(), &[], &mut buf[NONCE..end], &tag.into())
+            .decrypt_in_place_detached(&nonce.into(), dcid, &mut buf[NONCE..end], &tag.into())
             .ok()?;
         Some(NONCE..end)
     }
@@ -127,12 +134,29 @@ impl Veil {
         }
     }
 
-    pub(super) fn seal(&self, note: &[u8], packet: &[u8]) -> Vec<u8> {
-        self.tx.seal(note, packet)
+    /// The body of a 0-RTT packet.
+    pub(super) fn seal(&self, dcid: &[u8], packet: &[u8]) -> Vec<u8> {
+        self.tx.seal(dcid, &[], packet, 0)
     }
 
-    pub(super) fn open(&self, buf: &mut [u8]) -> Option<Range<usize>> {
-        self.rx.open(buf)
+    /// What the ClientHello of the connection `dcid` hides, always [`HIDDEN`] bytes long.
+    pub(super) fn hide(&self, dcid: &[u8], packet: &[u8]) -> Vec<u8> {
+        let note = (packet.len() as u16).to_be_bytes();
+        self.tx.seal(dcid, &note, packet, MAX_HIDDEN - packet.len())
+    }
+
+    /// Take a hidden packet out again.
+    pub(super) fn unhide(&self, dcid: &[u8], hidden: &mut [u8]) -> Option<Range<usize>> {
+        let plain = self.rx.open(dcid, hidden)?;
+        let (note, packet) = hidden[plain.clone()].split_first_chunk::<HIDDEN_NOTE>()?;
+        let len = usize::from(u16::from_be_bytes(*note));
+        let start = plain.start + HIDDEN_NOTE;
+        (len <= packet.len()).then_some(start..start + len)
+    }
+
+    /// Leaves `buf` as it is when it refuses it.
+    pub(super) fn open(&self, dcid: &[u8], buf: &mut [u8]) -> Option<Range<usize>> {
+        self.rx.open(dcid, buf)
     }
 
     /// Append a short-header packet around an encrypted ADTP data packet.
@@ -149,8 +173,15 @@ impl Veil {
     }
 
     /// Append a short-header packet around an ADTP handshake packet.
-    pub(super) fn put_sealed(&self, out: &mut Vec<u8>, dcid: &[u8], note: &[u8], packet: &[u8]) {
-        let sealed = self.seal(note, packet);
+    pub(super) fn put_sealed(
+        &self,
+        out: &mut Vec<u8>,
+        dcid: &[u8],
+        note: &[u8],
+        packet: &[u8],
+        padding: usize,
+    ) {
+        let sealed = self.tx.seal(&[], note, packet, padding);
         let mask = self.tx.mask(&sealed);
         out.push(0x40 | (mask[0] ^ SEALED) & PROTECTED_BITS);
         out.extend_from_slice(dcid);
@@ -173,7 +204,7 @@ impl Veil {
                 Some(Short::Data(start..buf.len()))
             }
             SEALED => {
-                let plain = self.rx.open(&mut buf[start..])?;
+                let plain = self.rx.open(&[], &mut buf[start..])?;
                 Some(Short::Sealed(start + plain.start..start + plain.end))
             }
             _ => None,

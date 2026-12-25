@@ -45,7 +45,7 @@ pub struct ClientConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    pub enable_zero_rtt: bool,
+    pub enable_zero_rtt: Option<bool>,
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
     pub mode: AdtpMode,
@@ -106,7 +106,7 @@ impl Default for ClientConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
-            enable_zero_rtt: true,
+            enable_zero_rtt: None,
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
@@ -136,9 +136,18 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Whether early data is on. On `adtp-udp-quic` it changes what the connection looks like, so
+    /// it is off there unless asked for.
+    pub fn zero_rtt(&self) -> bool {
+        self.enable_zero_rtt
+            .unwrap_or(self.carrier != CarrierKind::UdpQuic)
+    }
+
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
             sni: self.sni.clone(),
+            target: None,
+            zero_rtt: self.zero_rtt(),
             psks: self.psk.into_iter().collect(),
             obfs_password: self.obfs_password.clone(),
             driver_type: self.driver_type,
@@ -290,6 +299,9 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
+    /// HTTP/3 site that `adtp-udp-quic` shows to everyone who is not one of our clients, as
+    /// `host:port` or a local port. Without it they get no answer.
+    pub target: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     pub driver_type: DriverType,
@@ -338,6 +350,7 @@ impl Default for ServerConfig {
             psks: Vec::new(),
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
+            target: None,
             obfs_password: None,
             driver_type: DriverType::Default,
             driver_iface: None,
@@ -375,6 +388,8 @@ impl ServerConfig {
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
             sni: None,
+            target: self.target.clone(),
+            zero_rtt: false,
             psks: self.psks.clone(),
             obfs_password: self.obfs_password.clone(),
             driver_type: self.driver_type,

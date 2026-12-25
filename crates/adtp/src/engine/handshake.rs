@@ -115,6 +115,11 @@ impl PoolInner {
             Some(o) => o.during(self.open_carrier(target)).await?,
             None => self.open_carrier(target).await?,
         };
+        if let Some(o) = &mut opening
+            && !carrier.takes_early_data(target)
+        {
+            o.forbid_early_data();
+        }
         let packet_size = usize::from(config.mtu.initial)
             .min(carrier.max_inner_payload(1500, target.is_ipv6()))
             .saturating_sub(BASE_HDR_LEN);

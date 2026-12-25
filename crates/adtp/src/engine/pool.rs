@@ -361,7 +361,7 @@ impl PoolInner {
         Picked {
             lease: Lease::new(&pooled.streams),
             // If a silent connection comes back, it is better than one that may not open.
-            early: pooled.is_open() || (self.config.enable_zero_rtt && !st.failed && !silent),
+            early: pooled.is_open() || (self.config.zero_rtt() && !st.failed && !silent),
             pooled,
         }
     }
@@ -426,7 +426,7 @@ impl PoolInner {
             accept_stream_tx.clone(),
         );
         mux.set_stream_limits(config.max_streams, config.max_streams);
-        let mut opening = Opening::new(cid, config.enable_zero_rtt, cmd_rx, mux, tx_notify);
+        let mut opening = Opening::new(cid, config.zero_rtt(), cmd_rx, mux, tx_notify);
 
         let pool = Arc::clone(self);
         let client = ClientEnds {

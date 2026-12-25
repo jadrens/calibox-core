@@ -155,7 +155,7 @@ jobs:
               --workspace --exclude calibox-core --exclude calibox-hy2
               --exclude calibox-dirtls --exclude calibox-adtp
           # The end-to-end tests measure timing, so they run one by one.
-          - { name: adtp, packages: '-p calibox-adtp', serial: adtp_e2e }
+          - { name: adtp, packages: '-p calibox-adtp', serial: '--test adtp_e2e --test early_data' }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -182,7 +182,7 @@ jobs:
         run: cargo test ${{ matrix.packages }} --lib --locked --no-fail-fast
       - name: End-to-end tests
         if: ${{ !cancelled() && matrix.serial }}
-        run: cargo test ${{ matrix.packages }} --test ${{ matrix.serial }} --locked --no-fail-fast -- --test-threads=1
+        run: cargo test ${{ matrix.packages }} ${{ matrix.serial }} --locked --no-fail-fast -- --test-threads=1
 
   # Ignored tests that need root and their own network: TUN routes, nftables and TPROXY.
   netns:

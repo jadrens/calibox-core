@@ -1,23 +1,30 @@
 //! The listening end, shared by the paths of all clients.
 //!
-//! State begins only when a packet opens under one of the PSKs. Everything else is dropped without
-//! an answer, so a stranger costs one AES block for each PSK and no memory.
+//! A path begins only when a packet opens under one of the PSKs, and only once: a copy from another
+//! address counts as foreign, like everything that shows no knowledge of a PSK. The carrier hands
+//! foreign datagrams to a real site or drops them.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::{Rng, RngCore, SeedableRng};
 
+use super::crypto_stream::CryptoStream;
 use super::packet::{
-    HANDSHAKE, INITIAL, InitialKeys, ZERO_RTT, ack_frame, crypto_frame, initial_overhead, opaque,
+    HANDSHAKE, INITIAL, InitialKeys, ZERO_RTT, ack_frame, initial_overhead, is_long, opaque,
     opaque_overhead, parse_long,
 };
-use super::veil::{Short, Veil};
-use super::{CID, CLIENT_NOTE, Cid, DATAGRAM, MAX_INITIALS, is_data, tls};
+use super::proof::{Proof, Ticks};
+use super::seen::{Received, Seed, Seen, Time};
+use super::shape::{Part, Shape, Shapes, initial_frames, noise};
+use super::veil::{self, SEAL_OVERHEAD, Short, Veil};
+use super::{CID, Cid, MAX_INITIALS, SERVER_NOTE, is_data, tls};
+use crate::clock::Instant;
 
 /// Peers that opened a path but have not shown that they receive our answers.
 const MAX_FRESH: usize = 4096;
@@ -30,15 +37,88 @@ const AMPLIFICATION: usize = 3;
 const MAX_SEALED_DATA: usize = 1100;
 /// Long-header packets looked at in one datagram.
 const MAX_COALESCED: usize = 4;
+const WARN_AGAIN: Duration = Duration::from_secs(60);
+
+/// ClientHellos of which a part is missing.
+const MAX_INCOMPLETE: usize = 1024;
+
+/// What a datagram turned out to be.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Arrival {
+    Ours {
+        /// Where the ADTP packet is, if there is one.
+        packet: Option<Range<usize>>,
+        /// Datagrams to send back at once.
+        reply: Vec<Vec<u8>>,
+        /// A server name that needs its site measured.
+        measure: Option<String>,
+    },
+    /// Comes from someone else. The datagram is unchanged.
+    Foreign,
+}
+
+impl Arrival {
+    /// Belongs to one of our clients, and there is nothing to do.
+    const QUIET: Self = Self::Ours {
+        packet: None,
+        reply: Vec::new(),
+        measure: None,
+    };
+
+    fn packet(packet: Range<usize>) -> Self {
+        Self::Ours {
+            packet: Some(packet),
+            reply: Vec::new(),
+            measure: None,
+        }
+    }
+}
+
+/// The Initial packets of a client until its ClientHello is complete.
+struct Incomplete {
+    keys: InitialKeys,
+    stream: CryptoStream,
+}
+
+/// The body of the first 0-RTT packet for `dcid` in a datagram.
+fn early_data(buf: &[u8], dcid: &Cid) -> Option<Range<usize>> {
+    let mut at = 0;
+    for _ in 0..MAX_COALESCED {
+        let long = parse_long(buf.get(at..)?)?;
+        let body = at + long.body.start..at + long.body.end;
+        if long.ty == ZERO_RTT && buf[at..][long.dcid] == *dcid {
+            return Some(body);
+        }
+        at = body.end;
+    }
+    None
+}
+
+/// See [`SERVER_NOTE`].
+fn note(peer: &Peer, opening: &Opening, padding: usize) -> [u8; SERVER_NOTE] {
+    let mut note = [0; SERVER_NOTE];
+    note[..CID].copy_from_slice(&peer.scid);
+    // An empty range until there are Initials.
+    note[CID] = 1;
+    if let (Some(shape), Some(last)) = (&opening.shape, opening.last_pn) {
+        note[CID] = shape.first_pn;
+        note[CID + 1] = last;
+    }
+    note[CID + 2..].copy_from_slice(&(padding as u16).to_be_bytes());
+    note
+}
 
 struct Opening {
     dcid: Cid,
-    client_initials: u8,
-    /// Initial packets sent, and so the next packet number.
-    sent: u8,
+    /// The client used a session ticket.
+    resumed: bool,
+    /// How our side of the handshake looks, once it was sent.
+    shape: Option<Arc<Shape>>,
+    received: Received,
+    /// Our last Initial packet, `None` before the first.
+    last_pn: Option<u8>,
     /// The client still waits for our Initial and Handshake packets.
     flight_due: bool,
-    bytes_in: usize,
     bytes_out: usize,
 }
 
@@ -85,6 +165,12 @@ impl Table {
 
 pub(super) struct Server {
     veils: Vec<Veil>,
+    proofs: Vec<Proof>,
+    started: Instant,
+    seen: Mutex<Seen>,
+    incomplete: Mutex<(HashMap<Cid, Incomplete>, VecDeque<Cid>)>,
+    shapes: Arc<Shapes>,
+    warned: Mutex<Option<Instant>>,
     /// Derived from the PSKs, so that connection IDs stay valid over a restart.
     secret: [u8; 32],
     table: RwLock<Table>,
@@ -94,13 +180,25 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) fn new(psks: &[[u8; 32]]) -> Self {
+        let secret = blake3::derive_key("calibox adtp-udp-quic connection id", psks.as_flattened());
+        let shape = blake3::derive_key("calibox adtp-udp-quic shape", &secret);
         Self {
             veils: psks.iter().map(|psk| Veil::new(psk, true)).collect(),
-            secret: blake3::derive_key("calibox adtp-udp-quic connection id", psks.as_flattened()),
+            proofs: psks.iter().map(Proof::new).collect(),
+            started: Instant::now(),
+            seen: Mutex::default(),
+            incomplete: Mutex::default(),
+            shapes: Arc::new(Shapes::new(StdRng::from_seed(shape))),
+            warned: Mutex::default(),
+            secret,
             table: RwLock::default(),
             moved: Mutex::default(),
             any_moved: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn shapes(&self) -> &Arc<Shapes> {
+        &self.shapes
     }
 
     /// The connection ID for a path: five pseudorandom bytes, then the PSK index and a zero byte,
@@ -156,82 +254,151 @@ impl Server {
         let proven = peer.proven.load(Ordering::Relaxed);
         let mut opening = peer.opening.lock().unwrap();
         let opening = &mut *opening;
-        let mut short = Vec::new();
+        let budget = AMPLIFICATION * opening.received.bytes - opening.bytes_out;
         let mut out = Vec::new();
         if is_data(packet) && (proven || packet.len() > MAX_SEALED_DATA) {
+            let mut short = Vec::new();
             veil.put_data(&mut short, &[], packet);
-        } else {
-            let budget = AMPLIFICATION * opening.bytes_in - opening.bytes_out;
-            let flight =
-                !proven && opening.flight_due && opening.sent < MAX_INITIALS && budget >= DATAGRAM;
-            opening.sent += u8::from(flight);
-            let mut note = [0; super::SERVER_NOTE];
-            note[..CID].copy_from_slice(&peer.scid);
-            note[CID] = opening.sent;
-            veil.put_sealed(&mut short, &[], &note, packet);
-            if flight {
-                opening.flight_due = false;
-                out.push(self.flight(peer, opening, &mut short));
-            }
+            out.push(short);
+        } else if !proven && opening.flight_due {
+            out = self.flight(peer, opening, packet, budget);
         }
-        if !short.is_empty() {
+        if out.is_empty() {
+            let mut short = Vec::new();
+            veil.put_sealed(&mut short, &[], &note(peer, opening, 0), packet, 0);
             out.push(short);
         }
         if !proven {
-            out.retain(|datagram| {
-                let total = opening.bytes_out + datagram.len();
-                let fits = total <= AMPLIFICATION * opening.bytes_in;
-                if fits {
-                    opening.bytes_out = total;
-                }
-                fits
-            });
-        }
-        out
-    }
-
-    /// The server's Initial and Handshake packets, with `short` coalesced behind them when it fits.
-    fn flight(&self, peer: &Peer, opening: &Opening, short: &mut Vec<u8>) -> Vec<u8> {
-        let seed = blake3::keyed_hash(&self.secret, &[&b"flight"[..], &peer.scid].concat());
-        let mut rng = StdRng::from_seed(*seed.as_bytes());
-        let hello = tls::server_hello(&mut rng);
-        // EncryptedExtensions and Finished: a resumed handshake has no certificate.
-        let mut rest = vec![0; rng.gen_range(176..216)];
-        rand::thread_rng().fill_bytes(&mut rest);
-
-        let mut frames = Vec::with_capacity(DATAGRAM);
-        ack_frame(&mut frames, opening.client_initials);
-        crypto_frame(&mut frames, 0, &hello);
-        let fixed = initial_overhead(0, CID) + opaque_overhead(0, CID) + rest.len();
-        let tail = if fixed + frames.len() + short.len() <= DATAGRAM {
-            std::mem::take(short)
-        } else {
-            Vec::new()
-        };
-        frames.resize(DATAGRAM - fixed - tail.len(), 0);
-
-        let mut out = Vec::with_capacity(DATAGRAM);
-        let pn = u32::from(opening.sent - 1);
-        InitialKeys::server(&opening.dcid).seal(&mut out, &[], &peer.scid, pn, 1, &frames);
-        opaque(&mut out, HANDSHAKE, &[], &peer.scid, &rest);
-        out.extend_from_slice(&tail);
-        out
-    }
-
-    /// Find the ADTP packet in a datagram from a client.
-    pub(super) fn accept(&self, buf: &mut [u8], src: SocketAddr) -> Option<Range<usize>> {
-        if buf.first()? & 0x80 != 0 {
-            return self.accept_long(buf, src);
-        }
-        let dcid: Cid = buf.get(1..1 + CID)?.try_into().ok()?;
-        let known = self.known_psk(src, &dcid);
-        let psk = known.or_else(|| self.psk_of(dcid))?;
-        let packet = match self.veils[psk].open_short(buf, CID)? {
-            Short::Data(packet) => packet,
-            Short::Sealed(plain) if plain.len() > CLIENT_NOTE => {
-                plain.start + CLIENT_NOTE..plain.end
+            let total: usize = out.iter().map(Vec::len).sum();
+            if total > budget {
+                return Vec::new();
             }
-            Short::Sealed(_) => return None,
+            opening.bytes_out += total;
+        }
+        out
+    }
+
+    /// The server's Initial and Handshake packets, with `packet` in a short-header packet behind
+    /// them. Leaves out what the budget does not cover, and is empty if that is too much.
+    fn flight(
+        &self,
+        peer: &Peer,
+        opening: &mut Opening,
+        packet: &[u8],
+        budget: usize,
+    ) -> Vec<Vec<u8>> {
+        let shape = Arc::clone(opening.shape.get_or_insert_with(|| {
+            let pair = self
+                .shapes
+                .get(opening.received.name.as_deref().unwrap_or(""));
+            Arc::clone(if opening.resumed {
+                &pair.resumed
+            } else {
+                &pair.full
+            })
+        }));
+        let first = opening.last_pn.map_or(shape.first_pn, |pn| pn + 1);
+        let count = shape.initials() as u8;
+        let own = 1 + SEAL_OVERHEAD + SERVER_NOTE + packet.len();
+        let size = |parts: &[Part]| parts.iter().map(Part::len).sum::<usize>();
+        let mut datagrams = shape.datagrams.clone();
+
+        // Our packet takes the place of a short-header packet of the site, or follows the last one.
+        let place = datagrams
+            .iter()
+            .position(|parts| matches!(parts.last(), Some(Part::Short(len)) if *len >= own));
+        let place = place.unwrap_or_else(|| {
+            let last = datagrams.last_mut().filter(|parts| {
+                !matches!(parts.last(), Some(Part::Short(_)))
+                    && size(parts) + own <= shape.datagram()
+            });
+            match last {
+                Some(parts) => parts.push(Part::Short(own)),
+                None => datagrams.push(vec![Part::Short(own)]),
+            }
+            datagrams.len() - 1
+        });
+        let Some(mut left) = budget.checked_sub(size(&datagrams[place])) else {
+            return Vec::new();
+        };
+        let mut fits = true;
+        let kept: Vec<bool> = datagrams
+            .iter()
+            .enumerate()
+            .map(|(i, parts)| {
+                if i == place {
+                    return true;
+                }
+                fits = fits && size(parts) <= left;
+                left -= if fits { size(parts) } else { 0 };
+                fits
+            })
+            .collect();
+        if first.saturating_add(count) >= MAX_INITIALS || !kept[0] {
+            return Vec::new();
+        }
+        opening.flight_due = false;
+        opening.last_pn = Some(first + count - 1);
+
+        let seed = blake3::keyed_hash(&self.secret, &[&b"flight"[..], &peer.scid].concat());
+        let hello = shape.hello.draw(&mut StdRng::from_seed(*seed.as_bytes()));
+        let keys = InitialKeys::server(&opening.dcid);
+        let mut rng = rand::thread_rng();
+        let mut pn = u32::from(first);
+        let mut out = Vec::with_capacity(datagrams.len());
+        for (i, parts) in datagrams.iter().enumerate().filter(|(i, _)| kept[*i]) {
+            let mut datagram = Vec::with_capacity(size(parts));
+            for part in parts {
+                match part {
+                    Part::Initial(frames, len) => {
+                        let len = len.saturating_sub(initial_overhead(0, CID));
+                        let frames = initial_frames(frames, &hello, len, |out| {
+                            // Clients count from one, see `Initials`.
+                            ack_frame(out, 1..opening.received.largest + 1);
+                        });
+                        keys.seal(&mut datagram, &[], &peer.scid, pn, 1, &frames);
+                        pn += 1;
+                    }
+                    Part::Handshake(len) => {
+                        let len = len.saturating_sub(opaque_overhead(0, CID)).max(20);
+                        let body = noise(&mut rng, len);
+                        opaque(&mut datagram, HANDSHAKE, &[], &peer.scid, &body);
+                    }
+                    Part::Short(len) => {
+                        let packet = if i == place { packet } else { &[] };
+                        let own = 1 + SEAL_OVERHEAD + SERVER_NOTE + packet.len();
+                        let padding = len.saturating_sub(own);
+                        let note = note(peer, opening, padding);
+                        let veil = &self.veils[peer.psk];
+                        veil.put_sealed(&mut datagram, &[], &note, packet, padding);
+                    }
+                }
+            }
+            out.push(datagram);
+        }
+        out
+    }
+
+    pub(super) fn accept(&self, buf: &mut [u8], src: SocketAddr) -> Arrival {
+        if is_long(buf) {
+            let time = Time {
+                now: Ticks::now(),
+                // Rounded up, or the first moment would be missing.
+                up: Ticks(Ticks::of(self.started.elapsed()).0 + 1),
+            };
+            return self.accept_long(buf, src, time);
+        }
+        let Some(dcid) = buf.get(1..1 + CID).and_then(|c| Cid::try_from(c).ok()) else {
+            return Arrival::Foreign;
+        };
+        let known = self.known_psk(src, &dcid);
+        let Some(psk) = known.or_else(|| self.psk_of(dcid)) else {
+            return Arrival::Foreign;
+        };
+        let packet = match self.veils[psk].open_short(buf, CID) {
+            Some(Short::Data(packet)) => packet,
+            Some(Short::Sealed(plain)) if !plain.is_empty() => plain,
+            _ => return Arrival::QUIET,
         };
         if known.is_none() {
             let mut moved = self.moved.lock().unwrap();
@@ -241,7 +408,7 @@ impl Server {
             moved.insert(src, (psk, dcid));
             self.any_moved.store(true, Ordering::Release);
         }
-        Some(packet)
+        Arrival::packet(packet)
     }
 
     /// The PSK of a peer that uses the connection ID we gave to its address, which proves the
@@ -259,64 +426,186 @@ impl Server {
         Some(peer.psk)
     }
 
-    fn accept_long(&self, buf: &mut [u8], src: SocketAddr) -> Option<Range<usize>> {
-        let mut at = 0;
-        let mut initial = false;
-        let mut early = None;
-        for _ in 0..MAX_COALESCED {
-            let Some(long) = buf.get(at..).and_then(parse_long) else {
-                break;
+    pub(super) fn accept_long(&self, buf: &mut [u8], src: SocketAddr, time: Time) -> Arrival {
+        let Some(dcid) =
+            parse_long(buf).and_then(|long| Cid::try_from(&buf[long.dcid.clone()]).ok())
+        else {
+            return Arrival::Foreign;
+        };
+        if self.known_psk(src, &dcid).is_some() {
+            return Arrival::QUIET;
+        }
+        let mut proofs = self.proofs.iter().enumerate();
+        let Some((psk, minted)) =
+            proofs.find_map(|(psk, proof)| Some((psk, proof.read(&dcid, time.now)?)))
+        else {
+            return match self.psk_of(dcid) {
+                Some(_) => Arrival::QUIET,
+                None => Arrival::Foreign,
             };
-            let body = at + long.body.start..at + long.body.end;
-            let dcid = Cid::try_from(&buf[at..][long.dcid]).ok();
-            initial |= long.ty == INITIAL;
-            if long.ty == ZERO_RTT && early.is_none() {
-                early = dcid.map(|dcid| (dcid, body.clone()));
-            } else if let Some(dcid) = dcid {
-                self.known_psk(src, &dcid);
-            }
-            at = body.end;
+        };
+        let mut seen = self.seen.lock().unwrap();
+        if !seen.covers(minted, time) {
+            self.warn_of_age(time.now.seconds() - minted.seconds());
+            return Arrival::Foreign;
         }
-        let (dcid, body) = early?;
-        let (psk, plain) = self
-            .veils
-            .iter()
-            .enumerate()
-            .find_map(|(psk, veil)| Some((psk, veil.open(&mut buf[body.clone()])?)))?;
-        let packet = body.start + plain.start + CLIENT_NOTE..body.start + plain.end;
-        if packet.is_empty() {
-            return None;
-        }
-        let client_initials = buf[packet.start - CLIENT_NOTE];
 
+        let Some(body) = early_data(buf, &dcid) else {
+            let Some(received) = seen.arrived(minted, dcid, src) else {
+                return Arrival::Foreign;
+            };
+            received.bytes += buf.len();
+            return self.accept_initial(buf, src, psk, dcid, received);
+        };
+        // The network may deliver a datagram twice.
+        let refused = if seen.is_from(&dcid, src) {
+            Arrival::QUIET
+        } else {
+            Arrival::Foreign
+        };
+        let Some(seed) = buf[body.clone()]
+            .get(..veil::SEED)
+            .and_then(|seed| Seed::try_from(seed).ok())
+            .filter(|seed| !seen.has(seed))
+        else {
+            return refused;
+        };
+        let Some(plain) = self.veils[psk].open(&dcid, &mut buf[body.clone()]) else {
+            return refused;
+        };
+        let mut received = seen.opened(minted, dcid, seed, src);
+        drop(seen);
+        received.bytes += buf.len();
+        self.meet(src, psk, dcid, true, received);
+        let packet = body.start + plain.start..body.start + plain.end;
+        if packet.is_empty() {
+            return Arrival::QUIET;
+        }
+        Arrival::packet(packet)
+    }
+
+    /// Read an Initial of an opening that `src` has begun. The ClientHello of a full handshake
+    /// hides an ADTP packet, which ends up at the start of `buf`.
+    fn accept_initial(
+        &self,
+        buf: &mut [u8],
+        src: SocketAddr,
+        psk: usize,
+        dcid: Cid,
+        received: &mut Received,
+    ) -> Arrival {
+        let message = self.read_initial(buf, dcid, received);
+        let read = message.and_then(|message| tls::read_client_hello(&message));
+        let mut hidden = None;
+        if let Some((name, mut bytes)) = read {
+            received.name = Some(name);
+            hidden = self.veils[psk]
+                .unhide(&dcid, &mut bytes)
+                .map(|at| bytes[at].to_vec());
+        }
+        let measure = received.name.clone().filter(|_| hidden.is_some());
+        let known = self.is_opening(src, &dcid);
+        if known || hidden.is_some() {
+            self.meet(src, psk, dcid, false, std::mem::take(received));
+        }
+        let Some(packet) = hidden.filter(|packet| packet.len() <= buf.len()) else {
+            return Arrival::QUIET;
+        };
+        buf[..packet.len()].copy_from_slice(&packet);
+        // ADTP does not answer everything a second time, but a client needs our connection ID.
+        let reply = if known || packet.is_empty() {
+            self.open_with(src, &[])
+        } else {
+            Vec::new()
+        };
+        Arrival::Ours {
+            packet: (!packet.is_empty()).then_some(0..packet.len()),
+            reply,
+            measure,
+        }
+    }
+
+    /// Returns the ClientHello when this packet completes it.
+    fn read_initial(&self, buf: &[u8], dcid: Cid, received: &mut Received) -> Option<Vec<u8>> {
+        let long = parse_long(buf).filter(|long| long.ty == INITIAL)?;
+        let mut incomplete = self.incomplete.lock().unwrap();
+        let (streams, order) = &mut *incomplete;
+        let entry = streams.entry(dcid).or_insert_with(|| {
+            order.push_back(dcid);
+            Incomplete {
+                keys: InitialKeys::client(&dcid),
+                stream: CryptoStream::default(),
+            }
+        });
+        let (pn, payload) = entry.keys.open(&buf[..long.body.end], long.body)?;
+        received.largest = received
+            .largest
+            .max(pn.min(u32::from(2 * MAX_INITIALS)) as u8);
+        entry.stream.add(&payload)?;
+        let message = entry.stream.message();
+        if message.is_some() {
+            streams.remove(&dcid);
+            order.retain(|cid| *cid != dcid);
+        } else if order.len() > MAX_INCOMPLETE
+            && let Some(old) = order.pop_front()
+        {
+            streams.remove(&old);
+        }
+        message
+    }
+
+    fn is_opening(&self, src: SocketAddr, dcid: &Cid) -> bool {
+        let table = self.table.read().unwrap();
+        table
+            .peers
+            .get(&src)
+            .is_some_and(|peer| peer.opening.lock().unwrap().dcid == *dcid)
+    }
+
+    /// `src` has shown that it is one of our clients, with a packet of the opening `dcid`.
+    fn meet(&self, src: SocketAddr, psk: usize, dcid: Cid, resumed: bool, received: Received) {
         let scid = self.mint(&dcid, src, psk);
         let mut table = self.table.write().unwrap();
         if let Some(peer) = table.peers.get_mut(&src).filter(|p| p.scid == scid) {
             let opening = peer.opening.get_mut().unwrap();
-            opening.bytes_in = opening.bytes_in.saturating_add(buf.len());
-            opening.flight_due |= initial;
-            opening.client_initials = opening.client_initials.max(client_initials);
-        } else {
-            let opening = Opening {
-                dcid,
-                client_initials,
-                sent: 0,
-                flight_due: true,
-                bytes_in: buf.len(),
-                bytes_out: 0,
-            };
-            table.insert(
-                src,
-                Peer {
-                    psk,
-                    scid,
-                    proven: AtomicBool::new(false),
-                    active: AtomicBool::new(true),
-                    opening: Mutex::new(opening),
-                },
+            opening.flight_due |= received.largest > 0;
+            let known = &mut opening.received;
+            known.bytes = known.bytes.saturating_add(received.bytes);
+            known.largest = known.largest.max(received.largest);
+            known.name = received.name.or(known.name.take());
+            return;
+        }
+        let opening = Opening {
+            dcid,
+            resumed,
+            shape: None,
+            flight_due: received.largest > 0,
+            received,
+            last_pn: None,
+            bytes_out: 0,
+        };
+        table.insert(
+            src,
+            Peer {
+                psk,
+                scid,
+                proven: AtomicBool::new(false),
+                active: AtomicBool::new(true),
+                opening: Mutex::new(opening),
+            },
+        );
+    }
+
+    fn warn_of_age(&self, seconds: i64) {
+        let mut warned = self.warned.lock().unwrap();
+        if warned.is_none_or(|at| at.elapsed() >= WARN_AGAIN) {
+            *warned = Some(Instant::now());
+            tracing::warn!(
+                seconds,
+                "adtp-udp-quic refused an opening for its age: a replay, a client whose clock is \
+                 wrong, or one from before this server started"
             );
         }
-        Some(packet)
     }
 
     /// ADTP authenticated a packet from `src`. A client that changed its address is known by its
@@ -338,10 +627,11 @@ impl Server {
         };
         let opening = Opening {
             dcid: scid,
-            client_initials: 0,
-            sent: 0,
+            resumed: false,
+            shape: None,
+            received: Received::default(),
+            last_pn: None,
             flight_due: false,
-            bytes_in: 0,
             bytes_out: 0,
         };
         self.table.write().unwrap().insert(
@@ -354,6 +644,11 @@ impl Server {
                 opening: Mutex::new(opening),
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn seen_count(&self) -> usize {
+        self.seen.lock().unwrap().len()
     }
 
     #[cfg(test)]

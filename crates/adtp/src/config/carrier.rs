@@ -202,6 +202,11 @@ impl<'de> Deserialize<'de> for TunIpCidr {
 pub struct CarrierOptions {
     /// Server name in the ClientHello of `adtp-udp-quic`. Clients only.
     pub sni: Option<String>,
+    /// HTTP/3 site that `adtp-udp-quic` shows to strangers. Servers only.
+    pub target: Option<String>,
+    /// Whether `adtp-udp-quic` clients resume sessions with 0-RTT packets.
+    #[serde(skip)]
+    pub zero_rtt: bool,
     /// Keys of `adtp-udp-quic`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
@@ -235,6 +240,18 @@ impl CarrierOptions {
             if !is_host_name(sni) {
                 return Err(AdtpError::InvalidConfig(
                     "sni must be a host name such as 'www.example.com'".into(),
+                ));
+            }
+        }
+        if let Some(target) = &self.target {
+            if carrier != CarrierKind::UdpQuic {
+                return Err(AdtpError::InvalidConfig(
+                    "target is only valid on adtp-udp-quic transport".into(),
+                ));
+            }
+            if crate::carrier::quic::Target::parse(target).is_none() {
+                return Err(AdtpError::InvalidConfig(
+                    "target must be host:port or a local port".into(),
                 ));
             }
         }

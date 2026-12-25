@@ -91,6 +91,34 @@ impl InitialKeys {
             out[pn_at + i] ^= mask[1 + i];
         }
     }
+
+    /// Remove the protection of an Initial whose packet number and payload are at `body`. Returns
+    /// the packet number and the frames.
+    pub(super) fn open(&self, packet: &[u8], body: Range<usize>) -> Option<(u32, Vec<u8>)> {
+        let sample = packet.get(body.start + 4..body.start + 20)?;
+        let mut mask = aes::Block::clone_from_slice(sample);
+        self.hp.encrypt_block(&mut mask);
+        let mut head = packet[..body.start].to_vec();
+        head[0] ^= mask[0] & 0x0f;
+        let pn_len = usize::from(head[0] & 3) + 1;
+        let payload = body.start + pn_len;
+        let mut pn = 0;
+        for (byte, m) in packet[body.start..payload].iter().zip(&mask[1..]) {
+            head.push(byte ^ m);
+            pn = pn << 8 | u32::from(byte ^ m);
+        }
+        let end = body.end.checked_sub(TAG).filter(|&end| end >= payload)?;
+        let mut frames = packet[payload..end].to_vec();
+        let mut nonce = self.iv;
+        for (n, p) in nonce[8..].iter_mut().zip(pn.to_be_bytes()) {
+            *n ^= p;
+        }
+        let tag: [u8; TAG] = packet[end..body.end].try_into().ok()?;
+        self.aead
+            .decrypt_in_place_detached(&nonce.into(), &head, &mut frames, &tag.into())
+            .ok()?;
+        Some((pn, frames))
+    }
 }
 
 /// `HKDF-Expand-Label` of TLS 1.3 with an empty context.
@@ -175,10 +203,80 @@ pub(super) fn parse_long(buf: &[u8]) -> Option<Long> {
     })
 }
 
+pub(super) fn is_long(buf: &[u8]) -> bool {
+    buf.first().is_some_and(|b| b & 0x80 != 0)
+}
+
+/// Destination and source connection ID of a long-header packet of any QUIC version (RFC 8999).
+pub(super) fn connection_ids_of(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !is_long(buf) {
+        return None;
+    }
+    let dcid = connection_id(buf, 5)?;
+    let scid = connection_id(buf, dcid.end)?;
+    Some((&buf[dcid], &buf[scid]))
+}
+
 fn connection_id(buf: &[u8], at: usize) -> Option<Range<usize>> {
     let len = usize::from(*buf.get(at)?);
     let end = at + 1 + len;
     (len <= MAX_CID && end <= buf.len()).then_some(at + 1..end)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Frame<'a> {
+    Padding(usize),
+    Ping,
+    Ack,
+    Crypto(usize, &'a [u8]),
+}
+
+/// The frames of an Initial packet. Ends with a `None` inside when it meets another kind.
+pub(super) fn frames(mut rest: &[u8]) -> impl Iterator<Item = Option<Frame<'_>>> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let frame = next_frame(&mut rest);
+        if frame.is_none() {
+            rest = &[];
+        }
+        Some(frame)
+    })
+}
+
+fn next_frame<'a>(rest: &mut &'a [u8]) -> Option<Frame<'a>> {
+    let (&ty, tail) = rest.split_first()?;
+    *rest = tail;
+    let field = |rest: &mut &[u8]| {
+        let (value, len) = decode_varint(rest).ok()?;
+        *rest = &rest[len..];
+        usize::try_from(value).ok()
+    };
+    Some(match ty {
+        0 => {
+            let more = rest.iter().take_while(|&&b| b == 0).count();
+            *rest = &rest[more..];
+            Frame::Padding(1 + more)
+        }
+        1 => Frame::Ping,
+        2 | 3 => {
+            let (_largest, _delay) = (field(rest)?, field(rest)?);
+            let ranges = field(rest)?.min(rest.len());
+            let ecn = if ty == 3 { 3 } else { 0 };
+            for _ in 0..1 + 2 * ranges + ecn {
+                field(rest)?;
+            }
+            Frame::Ack
+        }
+        6 => {
+            let (offset, len) = (field(rest)?, field(rest)?);
+            let data = rest.get(..len)?;
+            *rest = &rest[len..];
+            Frame::Crypto(offset, data)
+        }
+        _ => return None,
+    })
 }
 
 pub(super) fn crypto_frame(out: &mut Vec<u8>, offset: usize, data: &[u8]) {
@@ -188,15 +286,14 @@ pub(super) fn crypto_frame(out: &mut Vec<u8>, offset: usize, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// Acknowledge packets `0..count` of a packet number space.
-pub(super) fn ack_frame(out: &mut Vec<u8>, count: u8) {
-    if count == 0 {
+/// Acknowledge consecutive packets of a packet number space.
+pub(super) fn ack_frame(out: &mut Vec<u8>, packets: Range<u8>) {
+    let Some(largest) = packets.clone().next_back().map(u64::from) else {
         return;
-    }
-    let largest = u64::from(count - 1);
+    };
     out.push(0x02);
     encode_varint(largest, out);
     encode_varint(rand::thread_rng().gen_range(8..60), out);
     out.push(0);
-    encode_varint(largest, out);
+    encode_varint(largest - u64::from(packets.start), out);
 }

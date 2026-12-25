@@ -1,23 +1,37 @@
 //! `adtp-udp-quic`: ADTP over UDP in the shape of a QUIC v1 connection.
 //!
-//! Every path looks like a browser that resumes a session with 0-RTT data:
+//! Every path looks like a connection of Chrome to a web site, by default with a full handshake:
 //!
 //! ```text
-//! client  Initial (ClientHello, first part)
-//!         Initial (ClientHello, rest) | 0-RTT (ADTP CLIENT_HELLO)
-//! server  Initial (ACK, ServerHello) | Handshake | 1-RTT (ADTP SERVER_HELLO)
+//! client  Initial (ClientHello, both ends) ... Initial (ClientHello, middle)
+//!           the ADTP CLIENT_HELLO is hidden in the ML-KEM key
+//! server  Initial (ACK, ServerHello) | Handshake ... | 1-RTT (ADTP SERVER_HELLO)
 //! client  Initial (ACK) | Handshake
 //! both    1-RTT (ADTP packets)
 //! ```
 //!
+//! With `enable-zero-rtt`, connections after the first one resume its session. Their ADTP
+//! CLIENT_HELLO and early data follow the ClientHello in 0-RTT packets, and the server sends
+//! no certificate.
+//!
 //! The Initial packets are real: an observer can decrypt and check them. The Handshake packets are
-//! random bytes, which is all an observer can see of real ones. Neither end reads any of them. What
-//! the carriers have to know travels with the ADTP packets, sealed under a key from the ADTP PSK,
-//! so the disguise can be lost, repeated or reordered and never holds data up.
+//! random bytes, which is all an observer can see of real ones. What the carriers have to know
+//! travels with the ADTP packets, sealed under a key from the ADTP PSK. The server needs the whole
+//! ClientHello of a full handshake; the rest of the disguise can be lost, repeated or reordered.
+//!
+//! The first connection ID of a client proves that it knows the PSK. A server can pass everything
+//! without such a proof, and every copy of an opening, on to a real HTTP/3 site.
 
 mod client;
+mod crypto_stream;
 mod packet;
+mod proof;
+mod relay;
+mod seen;
 mod server;
+mod shape;
+#[cfg(test)]
+mod site_tests;
 #[cfg(test)]
 mod tests;
 mod tls;
@@ -27,10 +41,13 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bytes::{Buf, Bytes};
 
+pub(crate) use self::relay::Target;
+use self::server::Arrival;
 use super::udp::UdpCarrier;
 use super::{CarrierFuture, PacketCarrier};
 use crate::clock::Instant;
@@ -40,14 +57,11 @@ use crate::error::{AdtpError, Result};
 /// Length of the connection IDs both ends choose for the server. Clients use an empty one.
 const CID: usize = 8;
 type Cid = [u8; CID];
-/// Size of every datagram with an Initial packet, the least RFC 9000 allows.
-const DATAGRAM: usize = 1200;
-/// Bounds the one-byte packet numbers of Initial packets.
+/// No more Initial packets after this many, which keeps their numbers in one byte.
 const MAX_INITIALS: u8 = 100;
-/// Sealed in front of a client's ADTP packet: how many Initial packets it has sent.
-const CLIENT_NOTE: usize = 1;
-/// Sealed in front of a server's ADTP packet: its connection ID and number of Initial packets.
-const SERVER_NOTE: usize = CID + 1;
+/// Sealed in front of a server's ADTP packet: its connection ID, the numbers of its first and last
+/// Initial packet, and two bytes for the length of the padding behind the ADTP packet.
+const SERVER_NOTE: usize = CID + 4;
 const MAX_UDP_PAYLOAD: usize = 65_507;
 
 thread_local! {
@@ -62,45 +76,69 @@ fn is_data(packet: &[u8]) -> bool {
 
 enum End {
     Client(client::Client),
-    Server(server::Server),
+    /// Without a relay, strangers get no answer.
+    Server(server::Server, Option<relay::Relay>),
 }
 
 /// UDP carrier whose datagrams form QUIC connections, one for each path.
 pub struct QuicCarrier {
-    udp: UdpCarrier,
+    udp: Arc<UdpCarrier>,
     end: End,
 }
 
 impl QuicCarrier {
     pub(super) fn new(udp: UdpCarrier, is_server: bool, opts: &CarrierOptions) -> Result<Self> {
         if is_server {
-            return Self::server(udp, &opts.psks);
+            // The same rules as for the TCP fallback: `interface-name` is where clients come from.
+            let bind = calibox_transport::net::BindOptions {
+                routing_mark: opts.bind.routing_mark,
+                ..Default::default()
+            };
+            let site = opts.target.as_deref().map(|target| (target, bind));
+            return Self::server(udp, &opts.psks, site);
         }
         match (opts.psks.as_slice(), &opts.sni) {
-            ([psk], Some(sni)) => Ok(Self::client(udp, psk, sni)),
+            ([psk], Some(sni)) => Ok(Self::client(udp, psk, sni, opts.zero_rtt)),
             _ => Err(AdtpError::InvalidConfig(
                 "adtp-udp-quic requires a psk and an sni".into(),
             )),
         }
     }
 
-    /// `sni` is the server name in the ClientHello.
-    pub fn client(udp: UdpCarrier, psk: &[u8; 32], sni: &str) -> Self {
+    /// `sni` is the server name in the ClientHello. `zero_rtt` lets paths after the first one
+    /// resume its session.
+    pub fn client(udp: UdpCarrier, psk: &[u8; 32], sni: &str, zero_rtt: bool) -> Self {
         Self {
-            udp,
-            end: End::Client(client::Client::new(psk, sni)),
+            udp: Arc::new(udp),
+            end: End::Client(client::Client::new(psk, sni, zero_rtt)),
         }
     }
 
-    pub fn server(udp: UdpCarrier, psks: &[[u8; 32]]) -> Result<Self> {
+    /// `site` is the address of the HTTP/3 site for strangers, and how to reach it.
+    pub fn server(
+        udp: UdpCarrier,
+        psks: &[[u8; 32]],
+        site: Option<(&str, calibox_transport::net::BindOptions)>,
+    ) -> Result<Self> {
         if psks.is_empty() || psks.len() > usize::from(u16::MAX) {
             return Err(AdtpError::InvalidConfig(
                 "adtp-udp-quic requires 1 to 65535 psks".into(),
             ));
         }
+        let udp = Arc::new(udp);
+        let relay = site
+            .map(|(target, bind)| relay::Relay::new(Arc::clone(&udp), target, bind))
+            .transpose()?;
+        let server = server::Server::new(psks);
+        if let Some(relay) = &relay
+            && let Some(name) = relay.site_name()
+            && server.shapes().is_due(name, Instant::now())
+        {
+            relay.measure(name.to_owned(), Arc::clone(server.shapes()));
+        }
         Ok(Self {
             udp,
-            end: End::Server(server::Server::new(psks)),
+            end: End::Server(server, relay),
         })
     }
 
@@ -108,34 +146,58 @@ impl QuicCarrier {
     fn header_len(&self) -> usize {
         match self.end {
             End::Client(_) => 1 + CID,
-            End::Server(_) => 1,
+            End::Server(..) => 1,
         }
     }
 
     fn frame(&self, dst: SocketAddr, packet: &[u8], out: &mut Vec<u8>) -> bool {
         match &self.end {
             End::Client(client) => client.frame(packet, out),
-            End::Server(server) => server.frame(dst, packet, out),
+            End::Server(server, _) => server.frame(dst, packet, out),
         }
     }
 
     fn open_with(&self, dst: SocketAddr, packet: &[u8]) -> Vec<Vec<u8>> {
         match &self.end {
-            End::Client(client) => client.open_with(packet, Instant::now()),
-            End::Server(server) => server.open_with(dst, packet),
+            End::Client(client) => client.open_with(dst.ip(), packet, Instant::now()),
+            End::Server(server, _) => server.open_with(dst, packet),
         }
     }
 
     fn accept(&self, buf: &mut [u8], src: SocketAddr) -> Option<Range<usize>> {
         match &self.end {
             End::Client(client) => {
-                let (packet, reply) = client.accept(buf)?;
-                if let Some(reply) = reply {
-                    let _ = self.udp.try_send_inner(src, &reply);
-                }
-                Some(packet)
+                let (packet, replies) = client.accept(buf, src.ip())?;
+                self.reply(src, &replies);
+                packet
             }
-            End::Server(server) => server.accept(buf, src),
+            End::Server(server, relay) => match server.accept(buf, src) {
+                Arrival::Ours {
+                    packet,
+                    reply,
+                    measure,
+                } => {
+                    self.reply(src, &reply);
+                    if let (Some(relay), Some(name)) = (relay, measure)
+                        && server.shapes().is_due(&name, Instant::now())
+                    {
+                        relay.measure(name, Arc::clone(server.shapes()));
+                    }
+                    packet
+                }
+                Arrival::Foreign => {
+                    if let Some(relay) = relay {
+                        relay.offer(src, buf);
+                    }
+                    None
+                }
+            },
+        }
+    }
+
+    fn reply(&self, dst: SocketAddr, datagrams: &[Vec<u8>]) {
+        for datagram in datagrams {
+            let _ = self.udp.try_send_inner(dst, datagram);
         }
     }
 
@@ -159,7 +221,7 @@ impl QuicCarrier {
         };
         match &self.end {
             End::Client(client) => put(client.veil(), &client.dcid()?, out),
-            End::Server(server) => server.with_veil(dst, |veil| put(veil, &[], out))?,
+            End::Server(server, _) => server.with_veil(dst, |veil| put(veil, &[], out))?,
         }
     }
 }
@@ -208,8 +270,15 @@ impl PacketCarrier for QuicCarrier {
         })
     }
 
+    fn takes_early_data(&self, dst: SocketAddr) -> bool {
+        match &self.end {
+            End::Client(client) => client.resumes(dst.ip()),
+            End::Server(..) => false,
+        }
+    }
+
     fn confirm_authenticated_peer(&self, peer: SocketAddr) {
-        if let End::Server(server) = &self.end {
+        if let End::Server(server, _) = &self.end {
             server.confirm(peer);
         }
     }

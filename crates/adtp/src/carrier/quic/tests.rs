@@ -7,14 +7,31 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
 use super::client::Client;
+use super::crypto_stream::CryptoStream;
 use super::packet::{INITIAL, InitialKeys, ZERO_RTT, crypto_frame, parse_long};
+use super::proof::Ticks;
+use super::seen::Time;
 use super::server::Server;
+use super::shape::{Part, Shape};
 use super::*;
 use crate::wire::decode_varint;
 
 const PSK: [u8; 32] = [0x42; 32];
 const OTHER_PSK: [u8; 32] = [0x17; 32];
 const SNI: &str = "www.example.com";
+/// Address of the server.
+const HOME: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+/// Size of a client's datagram with an Initial packet.
+const DATAGRAM: usize = 1250;
+
+/// A client that has been there before if `resumed`, and else makes a full handshake.
+fn client(psk: &[u8; 32], resumed: bool) -> Client {
+    let client = Client::new(psk, SNI, resumed);
+    if resumed {
+        client.keep_ticket(HOME);
+    }
+    client
+}
 
 fn addr(n: u32) -> SocketAddr {
     SocketAddr::new(
@@ -38,16 +55,39 @@ fn data(rng: &mut StdRng, len: usize) -> Vec<u8> {
     packet
 }
 
-fn server_gets(server: &Server, src: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
+/// The ADTP packet in a datagram and what the server sends back at once. `None` for a stranger's,
+/// which has to stay as it is.
+fn server_reads(
+    server: &Server,
+    src: SocketAddr,
+    datagram: &[u8],
+) -> Option<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
     let mut buf = datagram.to_vec();
-    let packet = server.accept(&mut buf, src)?;
-    Some(buf[packet].to_vec())
+    match server.accept(&mut buf, src) {
+        Arrival::Ours { packet, reply, .. } => Some((packet.map(|at| buf[at].to_vec()), reply)),
+        Arrival::Foreign => {
+            assert!(buf == datagram);
+            None
+        }
+    }
 }
 
-fn client_gets(client: &Client, datagram: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+fn server_gets(server: &Server, src: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
+    server_reads(server, src, datagram)?.0
+}
+
+fn is_foreign(server: &Server, src: SocketAddr, datagram: &[u8]) -> bool {
+    server_reads(server, src, datagram).is_none()
+}
+
+fn client_reads(client: &Client, datagram: &[u8]) -> Option<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
     let mut buf = datagram.to_vec();
-    let (packet, reply) = client.accept(&mut buf)?;
-    Some((buf[packet].to_vec(), reply))
+    let (packet, replies) = client.accept(&mut buf, HOME)?;
+    Some((packet.map(|at| buf[at].to_vec()), replies))
+}
+
+fn client_gets(client: &Client, datagram: &[u8]) -> Option<Vec<u8>> {
+    client_reads(client, datagram)?.0
 }
 
 fn client_sends(client: &Client, packet: &[u8]) -> Vec<Vec<u8>> {
@@ -55,7 +95,7 @@ fn client_sends(client: &Client, packet: &[u8]) -> Vec<Vec<u8>> {
     if client.frame(packet, &mut out) {
         vec![out]
     } else {
-        client.open_with(packet, Instant::now())
+        client.open_with(HOME, packet, Instant::now())
     }
 }
 
@@ -68,15 +108,17 @@ fn server_sends(server: &Server, dst: SocketAddr, packet: &[u8]) -> Vec<Vec<u8>>
     }
 }
 
-/// A client and a server after the opening, and the bytes both have sent.
+/// A client after its handshake with the server.
 fn opened(server: &Server, src: SocketAddr, psk: &[u8; 32]) -> Client {
-    let client = Client::new(psk, SNI);
+    let client = client(psk, src.port() % 2 == 1);
     for datagram in client_sends(&client, &hello(200)) {
         server_gets(server, src, &datagram);
     }
     for datagram in server_sends(server, src, &hello(150)) {
-        if let Some((_, Some(reply))) = client_gets(&client, &datagram) {
-            server_gets(server, src, &reply);
+        if let Some((_, replies)) = client_reads(&client, &datagram) {
+            for reply in replies {
+                server_gets(server, src, &reply);
+            }
         }
     }
     assert!(client.dcid().is_some());
@@ -110,6 +152,12 @@ fn initial_protection_matches_rfc9001_appendix_a() {
     let mut packet = Vec::new();
     InitialKeys::client(&dcid).seal(&mut packet, &dcid, &[], 2, 4, &frames);
     assert_eq!(packet.len(), 1200);
+    let body = parse_long(&packet).unwrap().body;
+    let opened = InitialKeys::client(&dcid).open(&packet, body.clone());
+    assert_eq!(opened, Some((2, frames)));
+    packet[600] ^= 1;
+    assert_eq!(InitialKeys::client(&dcid).open(&packet, body), None);
+    packet[600] ^= 1;
     let start = unhex(
         "c000000001088394c8f03e5157080000 449e7b9aec34d1b1c98dd7689fb8ec11
          d242b123dc9bd8bab936b47d92ec356c 0bab7df5976d27cd449f63300099f399",
@@ -171,33 +219,40 @@ fn rustls_opens(datagram: &[u8], dcid: &[u8], from_server: bool) -> (Vec<u8>, u6
     (head, pn, frames)
 }
 
-/// The acknowledged range and the CRYPTO data at offset zero. Anything else must be PADDING.
-fn frames_of(mut frames: &[u8]) -> (Option<std::ops::RangeInclusive<u64>>, Vec<u8>) {
-    let (mut acked, mut crypto) = (None, Vec::new());
-    while let Some((&ty, rest)) = frames.split_first() {
-        frames = rest;
-        let mut field = || {
-            let (value, n) = decode_varint(frames).unwrap();
-            frames = &frames[n..];
-            value
-        };
-        match ty {
-            0 => {}
-            2 => {
-                let (largest, _delay, ranges, first) = (field(), field(), field(), field());
-                assert_eq!(ranges, 0);
-                acked = Some(largest - first..=largest);
-            }
-            6 => {
-                assert_eq!(field(), 0);
-                let len = field() as usize;
-                crypto = frames[..len].to_vec();
-                frames = &frames[len..];
-            }
-            _ => panic!("unexpected frame {ty}"),
-        }
+/// The acknowledged range at the start of the frames.
+fn acked(mut frames: &[u8]) -> Option<std::ops::RangeInclusive<u64>> {
+    let mut field = || {
+        let (value, n) = decode_varint(frames).unwrap();
+        frames = &frames[n..];
+        value
+    };
+    if field() != 2 {
+        return None;
     }
-    (acked, crypto)
+    let (largest, _delay, ranges, first) = (field(), field(), field(), field());
+    assert_eq!(ranges, 0);
+    Some(largest - first..=largest)
+}
+
+fn message(payloads: &[Vec<u8>]) -> Vec<u8> {
+    let mut stream = CryptoStream::default();
+    for payload in payloads {
+        stream.add(payload).unwrap();
+    }
+    stream.message().unwrap()
+}
+
+/// The types of the extensions in a ClientHello.
+fn extensions(hello: &[u8]) -> Vec<u16> {
+    let suites = 4 + 2 + 32 + 1;
+    let list = suites + 2 + usize::from(hello[suites + 1]) + 2 + 2;
+    let mut rest = &hello[list..];
+    let mut types = Vec::new();
+    while let [a, b, c, d, tail @ ..] = rest {
+        types.push(u16::from_be_bytes([*a, *b]));
+        rest = &tail[usize::from(u16::from_be_bytes([*c, *d]))..];
+    }
+    types
 }
 
 /// quinn takes the client's opening for a new connection, reads the ClientHello and starts to
@@ -222,7 +277,13 @@ fn a_real_quic_server_accepts_the_client_hello() {
         QuicServerConfig::try_from(tls).unwrap(),
     )));
 
-    for sni in [SNI, "a.example", &"long-label.".repeat(20)[..219]] {
+    let long = &"long-label.".repeat(20)[..219];
+    for (sni, resumed) in [
+        (SNI, false),
+        (SNI, true),
+        ("a.example", false),
+        (long, true),
+    ] {
         let mut endpoint = Endpoint::new(
             Arc::new(EndpointConfig::default()),
             Some(Arc::clone(&config)),
@@ -231,7 +292,11 @@ fn a_real_quic_server_accepts_the_client_hello() {
         );
         let mut connection = None;
         let mut buf = Vec::new();
-        for datagram in Client::new(&PSK, sni).open_with(&hello(200), Instant::now()) {
+        let client = Client::new(&PSK, sni, resumed);
+        if resumed {
+            client.keep_ticket(HOME);
+        }
+        for datagram in client.open_with(HOME, &hello(200), Instant::now()) {
             let now = std::time::Instant::now();
             let bytes = BytesMut::from(&datagram[..]);
             match endpoint.handle(now, addr(1), None, None, bytes, &mut buf) {
@@ -270,52 +335,59 @@ fn a_real_quic_server_accepts_the_client_hello() {
 }
 
 #[test]
-fn the_opening_has_the_layout_of_a_resumed_quic_handshake() {
+fn a_full_handshake_looks_like_one_and_hides_the_adtp_packet() {
     let server = Server::new(&[PSK]);
-    let client = Client::new(&PSK, SNI);
-    let first = client.open_with(&hello(200), Instant::now());
+    let client = client(&PSK, false);
+    let first = client.open_with(HOME, &hello(200), Instant::now());
     assert_eq!(first.len(), 2);
-    assert!(first.iter().all(|d| d.len() == DATAGRAM));
     let dcid = first[0][6..14].to_vec();
-    let mut early = None;
+    let mut payloads = Vec::new();
     for (n, datagram) in first.iter().enumerate() {
-        let (_, pn, _) = rustls_opens(datagram, &dcid, false);
-        assert_eq!(pn, n as u64);
-        let initial = parse_long(datagram).unwrap();
-        assert_eq!(datagram[initial.dcid.clone()], dcid);
-        if n == 1 {
-            early = parse_long(&datagram[initial.body.end..]);
-        }
+        assert_eq!(datagram.len(), DATAGRAM);
+        let (_, pn, payload) = rustls_opens(datagram, &dcid, false);
+        assert_eq!(pn, n as u64 + 1);
+        assert_eq!(parse_long(datagram).unwrap().body.end, DATAGRAM);
+        payloads.push(payload);
         let got = server_gets(&server, addr(1), datagram);
         assert_eq!(got, (n == 1).then(|| hello(200)));
     }
-    assert_eq!(early.unwrap().ty, ZERO_RTT);
+    let types = extensions(&message(&payloads));
+    assert_eq!(types.len(), 11);
+    assert!(!types.contains(&41) && !types.contains(&42));
 
-    // The answer is one datagram, and carries the ADTP answer already.
     let answer = server_sends(&server, addr(1), &hello(150));
-    assert_eq!(answer.len(), 1);
-    assert_eq!(answer[0].len(), DATAGRAM);
+    let total: usize = answer.iter().map(Vec::len).sum();
+    assert!(answer.len() >= 3 && (4000..3 * 2 * DATAGRAM).contains(&total));
     let (head, pn, frames) = rustls_opens(&answer[0], &dcid, true);
-    assert_eq!((pn, head[5]), (0, 0));
+    assert_eq!((answer[0].len(), pn, head[5]), (1250, 0, 0));
     let scid = head[7..15].to_vec();
-    let (acked, tls) = frames_of(&frames);
-    assert_eq!(acked, Some(0..=1));
-    assert_eq!(&tls[..6], &[2, 0, 0, (tls.len() - 4) as u8, 3, 3]);
-    assert_eq!(&tls[38..42], &[0, 0x13, 1, 0]);
-    let handshake = &answer[0][parse_long(&answer[0]).unwrap().body.end..];
-    let long = parse_long(handshake).unwrap();
-    assert_eq!(long.ty, packet::HANDSHAKE);
-    assert_eq!(&handshake[7..15], &scid[..]);
-    assert_eq!(handshake[long.body.end] & 0xc0, 0x40);
+    assert_eq!(acked(&frames), Some(1..=2));
+    let tls = message(&[frames]);
+    assert_eq!((tls[0], &tls[38..42]), (2, &[0, 0x13, 1, 0][..]));
+    assert_eq!(tls.len(), 1178);
+    // An observer reads the same shape from our answer as from that of a site.
+    let shape = Shape::read(&answer, &dcid.clone().try_into().unwrap()).unwrap();
+    let certificates = shape.datagrams.iter().flatten();
+    let certificates: usize = certificates
+        .filter(|part| matches!(part, Part::Handshake(_)))
+        .map(Part::len)
+        .sum();
+    assert!((2600..3700).contains(&certificates));
 
-    let (packet, reply) = client_gets(&client, &answer[0]).unwrap();
-    assert_eq!(packet, hello(150));
-    let reply = reply.unwrap();
-    assert_eq!(reply.len(), DATAGRAM);
-    let (head, pn, frames) = rustls_opens(&reply, &dcid, false);
-    assert_eq!((pn, &head[6..14]), (2, &scid[..]));
-    assert_eq!(frames_of(&frames), (Some(0..=0), Vec::new()));
-    assert_eq!(server_gets(&server, addr(1), &reply), None);
+    let (last, others) = answer.split_last().unwrap();
+    for datagram in others {
+        assert_eq!(client_reads(&client, datagram), None);
+    }
+    let (packet, replies) = client_reads(&client, last).unwrap();
+    assert_eq!(packet, Some(hello(150)));
+    assert_eq!((replies.len(), replies[0].len()), (1, DATAGRAM));
+    let (head, pn, frames) = rustls_opens(&replies[0], &dcid, false);
+    assert_eq!((pn, &head[6..14]), (3, &scid[..]));
+    assert_eq!(acked(&frames), Some(0..=0));
+    assert_eq!(
+        server_reads(&server, addr(1), &replies[0]),
+        Some((None, vec![]))
+    );
 
     // Data starts at once, with the connection ID of the server.
     let mut rng = StdRng::seed_from_u64(1);
@@ -327,55 +399,125 @@ fn the_opening_has_the_layout_of_a_resumed_quic_handshake() {
 }
 
 #[test]
+fn a_resumed_handshake_sends_the_adtp_packet_as_early_data() {
+    let server = Server::new(&[PSK]);
+    let client = client(&PSK, true);
+    let first = client.open_with(HOME, &hello(200), Instant::now());
+    assert_eq!(first.len(), 3);
+    let dcid = first[0][6..14].to_vec();
+    let mut payloads = Vec::new();
+    for datagram in &first[..2] {
+        assert_eq!(datagram.len(), DATAGRAM);
+        payloads.push(rustls_opens(datagram, &dcid, false).2);
+        assert_eq!(
+            server_reads(&server, addr(1), datagram),
+            Some((None, vec![]))
+        );
+    }
+    let types = extensions(&message(&payloads));
+    assert_eq!((types.len(), types[12]), (13, 41));
+    assert!(types.contains(&42));
+    let early = parse_long(&first[2]).unwrap();
+    assert_eq!((early.ty, early.body.end), (ZERO_RTT, first[2].len()));
+    assert_eq!(first[2][early.dcid], dcid);
+    assert_eq!(server_gets(&server, addr(1), &first[2]), Some(hello(200)));
+
+    // No certificate, so the answer is short and accepts the ticket.
+    let answer = server_sends(&server, addr(1), &hello(150));
+    assert_eq!(answer.len(), 2);
+    let (_, _, frames) = rustls_opens(&answer[0], &dcid, true);
+    assert_eq!(acked(&frames), Some(1..=2));
+    assert_eq!(message(&[frames])[1178..], [0, 41, 0, 2, 0, 0]);
+    assert_eq!(client_reads(&client, &answer[0]), None);
+    let (packet, replies) = client_reads(&client, &answer[1]).unwrap();
+    assert_eq!((packet, replies.len()), (Some(hello(150)), 1));
+}
+
+/// Without a ticket or without 0-RTT the handshake is a full one, whatever came before.
+#[test]
+fn only_a_second_connection_with_zero_rtt_resumes() {
+    let server = Server::new(&[PSK]);
+    let open = |zero_rtt, n| {
+        let client = Client::new(&PSK, "tickets.example", zero_rtt);
+        let resumes = client.resumes(HOME);
+        let up = client_sends(&client, &hello(200));
+        assert_eq!(up.len(), if resumes { 3 } else { 2 });
+        for datagram in up {
+            server_gets(&server, addr(n), &datagram);
+        }
+        for datagram in server_sends(&server, addr(n), &hello(150)) {
+            client_reads(&client, &datagram);
+        }
+        assert!(client.dcid().is_some());
+        resumes
+    };
+    assert!(!open(false, 1));
+    assert!(!open(true, 2));
+    assert!(open(true, 3));
+    assert!(!open(false, 4));
+}
+
+#[test]
 fn a_repeated_opening_repeats_the_handshake() {
     let server = Server::new(&[PSK]);
-    let client = Client::new(&PSK, SNI);
+    let client = client(&PSK, false);
     let start = Instant::now();
-    let first = client.open_with(&hello(200), start);
-    // A packet right after the first one does not repeat the Initials.
-    let second = client.open_with(&hello(60), start + Duration::from_millis(5));
-    assert_eq!(second.len(), 1);
-    assert_eq!(parse_long(&second[0]).unwrap().ty, ZERO_RTT);
-    let third = client.open_with(&hello(200), start + Duration::from_millis(200));
-    assert_eq!(third.len(), 2);
-
+    let first = client.open_with(HOME, &hello(200), start);
+    assert!(
+        client
+            .open_with(HOME, &hello(200), start + Duration::from_millis(5))
+            .is_empty()
+    );
+    let second = client.open_with(HOME, &hello(200), start + Duration::from_millis(200));
     let dcid = first[0][6..14].to_vec();
-    for (a, b) in first.iter().zip(&third) {
-        let (_, pn_a, a) = rustls_opens(a, &dcid, false);
-        let (_, pn_b, b) = rustls_opens(b, &dcid, false);
-        assert_eq!(pn_b, pn_a + 2);
-        assert_eq!(a, b);
-    }
+    let hello_of = |flight: &[Vec<u8>], first: u64| {
+        let mut payloads = Vec::new();
+        for (n, datagram) in flight.iter().enumerate() {
+            let (_, pn, payload) = rustls_opens(datagram, &dcid, false);
+            assert_eq!(pn, first + n as u64);
+            payloads.push(payload);
+        }
+        message(&payloads)
+    };
+    assert_eq!(hello_of(&first, 1), hello_of(&second, 3));
 
     let mut hellos = Vec::new();
-    for (round, opening) in [&first, &third].into_iter().enumerate() {
-        for datagram in opening {
-            server_gets(&server, addr(1), datagram);
-        }
-        let answer = server_sends(&server, addr(1), &hello(150));
+    for (round, opening) in [first, second].iter().enumerate() {
+        assert_eq!(server_gets(&server, addr(1), &opening[0]), None);
+        let (packet, reply) = server_reads(&server, addr(1), &opening[1]).unwrap();
+        assert_eq!(packet, Some(hello(200)));
+        // The second time the carrier answers by itself, because ADTP may not.
+        assert_eq!(reply.is_empty(), round == 0);
+        let answer = if round == 0 {
+            server_sends(&server, addr(1), &hello(150))
+        } else {
+            reply
+        };
         let (head, pn, frames) = rustls_opens(&answer[0], &dcid, true);
         assert_eq!(pn, round as u64);
-        hellos.push((head[7..15].to_vec(), frames_of(&frames).1));
+        hellos.push((head[7..15].to_vec(), message(&[frames])));
+        let got = client_reads(&client, answer.last().unwrap());
+        assert_eq!(got.unwrap().0, (round == 0).then(|| hello(150)));
     }
     assert_eq!(hellos[0], hellos[1]);
 }
 
-/// ADTP sends its handshake again by itself. Whatever happens to the datagrams of the opening, one
-/// that arrives with the ADTP packet is enough.
+/// ADTP sends its handshake again by itself, and the server gets the packet as soon as one copy of
+/// each part it needs has arrived.
 #[test]
 fn any_part_of_the_opening_can_be_lost_repeated_or_late() {
     let mut rng = StdRng::seed_from_u64(7);
     for round in 0..400u32 {
         let server = Server::new(&[PSK]);
-        let client = Client::new(&PSK, SNI);
+        let client = client(&PSK, round % 2 == 1);
         let mut to_server = Vec::new();
         let mut to_client = Vec::new();
         let mut answered = false;
         let start = Instant::now();
-        for step in 0..20 {
+        for step in 0..100 {
             if !answered {
                 let now = start + Duration::from_millis(100) * step;
-                to_server.extend(client.open_with(&hello(200), now));
+                to_server.extend(client.open_with(HOME, &hello(200), now));
             }
             for wire in [&mut to_server, &mut to_client] {
                 if wire.len() > 1 && rng.gen_bool(0.3) {
@@ -389,15 +531,17 @@ fn any_part_of_the_opening_can_be_lost_repeated_or_late() {
                 wire.retain(|_| rng.gen_bool(0.6));
             }
             for datagram in to_server.drain(..) {
-                if server_gets(&server, addr(round), &datagram).is_some() {
+                let (packet, reply) = server_reads(&server, addr(round), &datagram).unwrap();
+                to_client.extend(reply);
+                if packet.is_some() {
                     to_client.extend(server_sends(&server, addr(round), &hello(150)));
                 }
             }
             for datagram in to_client.drain(..) {
-                if let Some((packet, reply)) = client_gets(&client, &datagram) {
-                    assert_eq!(packet, hello(150));
-                    answered = true;
-                    to_server.extend(reply);
+                if let Some((packet, replies)) = client_reads(&client, &datagram) {
+                    assert!(packet.is_none() || packet == Some(hello(150)));
+                    answered |= packet.is_some();
+                    to_server.extend(replies);
                 }
             }
         }
@@ -408,29 +552,68 @@ fn any_part_of_the_opening_can_be_lost_repeated_or_late() {
             server_gets(&server, addr(round), &up[0]),
             Some(packet.clone())
         );
+        server.confirm(addr(round));
         let down = server_sends(&server, addr(round), &packet);
         assert_eq!(down[0].len(), 901);
-        assert_eq!(client_gets(&client, &down[0]).unwrap().0, packet);
+        assert_eq!(client_gets(&client, &down[0]), Some(packet));
     }
 }
 
-/// The server may send data before the client has shown its address, and the client may need more
-/// packets before the first answer. Neither waits.
+/// A full handshake has no place for more packets than the hidden one. They leave as soon as the
+/// server has answered, even if ADTP has nothing to say.
 #[test]
-fn data_does_not_wait_for_the_opening() {
+fn packets_wait_for_a_full_handshake() {
     let mut rng = StdRng::seed_from_u64(3);
+    for first in [40, 1400] {
+        let server = Server::new(&[PSK]);
+        let client = client(&PSK, false);
+        let packets = [first, 60, 70].map(|len| data(&mut rng, len));
+        let now = Instant::now();
+        let mut up = Vec::new();
+        for packet in &packets {
+            up.extend(client.open_with(HOME, packet, now));
+        }
+        assert_eq!(up.len(), 2);
+        let mut got = Vec::new();
+        let mut down = Vec::new();
+        for round in 0..2 {
+            for datagram in &up {
+                let (packet, reply) = server_reads(&server, addr(1), datagram).unwrap();
+                got.extend(packet.filter(|_| round == 0));
+                down.extend(reply);
+            }
+            // A packet that does not fit is answered at once, any other when it comes again.
+            assert_eq!(down.is_empty(), round == 0 && first == 40);
+        }
+        for datagram in down {
+            for reply in client_reads(&client, &datagram).map_or(vec![], |(_, r)| r) {
+                got.extend(server_gets(&server, addr(1), &reply));
+            }
+        }
+        assert_eq!(got, packets);
+    }
+}
+
+/// The server may send data before the client has shown its address, and a resuming client may need
+/// more packets before the first answer. Neither waits.
+#[test]
+fn data_does_not_wait_for_a_resumed_handshake() {
+    let mut rng = StdRng::seed_from_u64(4);
     let server = Server::new(&[PSK]);
-    let client = Client::new(&PSK, SNI);
+    let client = client(&PSK, true);
     let packet = data(&mut rng, 40);
     let up = client_sends(&client, &packet);
-    assert_eq!(server_gets(&server, addr(1), &up[1]), Some(packet));
+    for datagram in &up[..2] {
+        server_gets(&server, addr(1), datagram);
+    }
+    assert_eq!(server_gets(&server, addr(1), &up[2]), Some(packet));
     for len in [26, 300, 1100, 1101, 1400] {
         let packet = data(&mut rng, len);
         let down = server.open_with(addr(1), &packet);
         let Some(last) = down.last() else {
             continue;
         };
-        assert_eq!(client_gets(&client, last).unwrap().0, packet);
+        assert_eq!(client_gets(&client, last), Some(packet));
     }
 }
 
@@ -446,19 +629,26 @@ fn every_size_survives_with_a_fixed_overhead() {
         assert_eq!(server_gets(&server, addr(1), &up[0]), Some(packet.clone()));
         let down = server_sends(&server, addr(1), &packet);
         assert_eq!((down.len(), down[0].len()), (1, len + 1));
-        assert_eq!(client_gets(&client, &down[0]).unwrap().0, packet);
+        assert_eq!(client_gets(&client, &down[0]), Some(packet));
     }
     // ADTP handshake packets of any size, also on an open path.
     for len in 1..1600 {
         for datagram in client_sends(&client, &hello(len)) {
             assert_eq!(server_gets(&server, addr(1), &datagram), Some(hello(len)));
         }
-        let fresh = Client::new(&PSK, SNI);
-        let got: Vec<_> = client_sends(&fresh, &hello(len))
-            .iter()
-            .filter_map(|d| server_gets(&server, addr(2), d))
-            .collect();
-        assert_eq!(got, [hello(len)]);
+    }
+    for len in (1..1600).step_by(7) {
+        for resumed in [false, true] {
+            if !resumed && len > veil::MAX_HIDDEN {
+                continue;
+            }
+            let fresh = self::client(&PSK, resumed);
+            let got: Vec<_> = client_sends(&fresh, &hello(len))
+                .iter()
+                .filter_map(|d| server_gets(&server, addr(2), d))
+                .collect();
+            assert_eq!(got, [hello(len)]);
+        }
     }
 }
 
@@ -494,14 +684,16 @@ fn short_headers_show_only_the_fixed_bits_and_the_connection_id() {
 }
 
 #[test]
-fn strangers_get_no_answer_and_no_state() {
+fn strangers_are_foreign_and_leave_no_state() {
     let mut rng = StdRng::seed_from_u64(11);
     let server = Server::new(&[PSK]);
     // Someone else's QUIC, or a client with the wrong key.
-    for datagram in Client::new(&OTHER_PSK, SNI).open_with(&hello(200), Instant::now()) {
-        assert_eq!(server_gets(&server, addr(1), &datagram), None);
+    for resumed in [false, true] {
+        for datagram in client_sends(&client(&OTHER_PSK, resumed), &hello(200)) {
+            assert!(is_foreign(&server, addr(1), &datagram));
+        }
     }
-    let client = Client::new(&PSK, SNI);
+    let client = client(&PSK, false);
     for _ in 0..50_000 {
         let len = rng.gen_range(0..200);
         let mut junk = vec![0; len];
@@ -511,56 +703,143 @@ fn strangers_get_no_answer_and_no_state() {
             junk[1..5].copy_from_slice(&[0, 0, 0, 1]);
             junk[5] %= 24;
         }
-        assert_eq!(server_gets(&server, addr(1), &junk), None);
-        client_gets(&client, &junk);
+        assert!(is_foreign(&server, addr(1), &junk));
+        client_reads(&client, &junk);
     }
-    assert_eq!(server.peer_count(), 0);
+    assert_eq!((server.peer_count(), server.seen_count()), (0, 0));
     assert_eq!(client.dcid(), None);
     assert!(server_sends(&server, addr(1), &hello(150)).is_empty());
+}
+
+/// Whoever records an opening and sends it again from elsewhere is a stranger, from the first
+/// datagram on.
+#[test]
+fn a_copy_of_an_opening_is_foreign() {
+    let server = Server::new(&[PSK]);
+    for (n, resumed) in [(10, false), (20, true)] {
+        let client = client(&PSK, resumed);
+        let flight = client_sends(&client, &hello(200));
+        let got: Vec<_> = flight
+            .iter()
+            .filter_map(|d| server_gets(&server, addr(n), d))
+            .collect();
+        assert_eq!(got, [hello(200)]);
+        for datagram in &flight {
+            assert!(is_foreign(&server, addr(n + 1), datagram));
+        }
+        // The first datagram is enough to know the copies of the others.
+        let early = Server::new(&[PSK]);
+        server_gets(&early, addr(n), &flight[0]);
+        assert!(is_foreign(&early, addr(n + 1), &flight[0]));
+        // The network may also deliver something twice.
+        for datagram in &flight {
+            assert!(!is_foreign(&server, addr(n), datagram));
+        }
+    }
+    assert_eq!(server.peer_count(), 2);
+}
+
+/// The answer was lost and the client now comes from another port. That looks like a copy, until it
+/// sends something new: at once in a resumed handshake, and after two seconds in a full one.
+#[test]
+fn a_client_may_change_its_port_while_it_opens() {
+    for resumed in [false, true] {
+        let server = Server::new(&[PSK]);
+        let client = client(&PSK, resumed);
+        let start = Instant::now();
+        for datagram in client.open_with(HOME, &hello(200), start) {
+            server_gets(&server, addr(1), &datagram);
+        }
+        let mut taken_at = None;
+        for ms in [200, 550, 1150, 2050] {
+            let now = start + Duration::from_millis(ms);
+            for datagram in client.open_with(HOME, &hello(200), now) {
+                if server_gets(&server, addr(2), &datagram).is_some() {
+                    taken_at = taken_at.or(Some(ms));
+                }
+            }
+        }
+        assert_eq!(taken_at, Some(if resumed { 200 } else { 2050 }));
+        let answer = server_sends(&server, addr(2), &hello(150));
+        let got = client_gets(&client, answer.last().unwrap());
+        assert_eq!(got, Some(hello(150)));
+    }
+}
+
+#[test]
+fn an_opening_from_before_the_start_is_foreign() {
+    let server = Server::new(&[PSK]);
+    for resumed in [false, true] {
+        let flight = client_sends(&client(&PSK, resumed), &hello(200));
+        let accept = |now: i64, up: i64| {
+            let mut buf = flight[0].clone();
+            let time = Time {
+                now: Ticks(Ticks::now().0 + now),
+                up: Ticks(up),
+            };
+            server.accept_long(&mut buf, addr(1), time) != Arrival::Foreign
+        };
+        // One second is 16 ticks.
+        assert!(!accept(160, 80));
+        assert!(!accept(16 * 301, 16 * 3600));
+        assert!(!accept(-16 * 301, 16 * 3600));
+        assert!(accept(160, 240));
+    }
 }
 
 #[test]
 fn damaged_datagrams_are_dropped() {
     let mut rng = StdRng::seed_from_u64(13);
     let server = Server::new(&[PSK]);
-    let client = Client::new(&PSK, SNI);
-    let up = client.open_with(&hello(200), Instant::now());
-    let early = parse_long(&up[1]).unwrap().body.end;
-    for end in 0..up[1].len() {
-        assert_eq!(server_gets(&server, addr(1), &up[1][..end]), None);
+    let client = client(&PSK, true);
+    let up = client.open_with(HOME, &hello(200), Instant::now());
+    for end in 0..up[2].len() {
+        assert!(is_foreign(&server, addr(1), &up[2][..end]));
     }
-    for at in early..up[1].len() {
-        let mut bad = up[1].clone();
+    for at in 0..up[2].len() {
+        let mut bad = up[2].clone();
         bad[at] ^= 1 << rng.gen_range(0..8);
         let got = server_gets(&server, addr(3), &bad);
-        // The protected bits of the header and the connection ID are not authenticated.
-        assert!(got.is_none() || at < early + 15, "byte {at}");
+        // The protected bits of the header are not authenticated.
+        assert!(got.is_none() || at == 0, "byte {at}");
     }
-    assert!(server_gets(&server, addr(1), &up[1]).is_some());
-    let down = server_sends(&server, addr(1), &hello(150)).remove(0);
+    let server = Server::new(&[PSK]);
+    for datagram in &up[..2] {
+        for end in 0..datagram.len() {
+            assert_eq!(server_gets(&server, addr(1), &datagram[..end]), None);
+        }
+        server_gets(&server, addr(1), datagram);
+    }
+    assert!(server_gets(&server, addr(1), &up[2]).is_some());
+    let down = server_sends(&server, addr(1), &hello(150));
+    let down = down.last().unwrap();
     for end in 0..down.len() {
-        client_gets(&client, &down[..end]);
+        client_reads(&client, &down[..end]);
     }
     assert_eq!(client.dcid(), None);
-    assert!(client_gets(&client, &down).is_some());
+    assert!(client_gets(&client, down).is_some());
 }
 
-/// A captured opening, replayed from a forged address, must not make the server send more than
-/// three times what it received, whatever ADTP wants to send.
+/// Whatever ADTP wants to send, an address that has not shown that it receives our answers gets no
+/// more than three times what it sent.
 #[test]
 fn an_unproven_address_gets_at_most_three_times_its_bytes() {
     let mut rng = StdRng::seed_from_u64(15);
-    for opening in 0..60u32 {
+    let mut most = 0;
+    for opening in 0..100u32 {
         let server = Server::new(&[PSK]);
-        let client = Client::new(&PSK, SNI);
-        let now = Instant::now();
-        let mut datagrams = client.open_with(&hello(200), now);
-        datagrams.extend(client.open_with(&hello(rng.gen_range(30..400)), now));
+        let client = client(&PSK, opening % 2 == 0);
+        let start = Instant::now();
         let (mut received, mut sent) = (0, 0);
+        let mut datagrams = Vec::new();
+        for step in 0..8 {
+            let now = start + Duration::from_millis(200) * step;
+            datagrams.extend(client.open_with(HOME, &hello(rng.gen_range(30..400)), now));
+        }
         for _ in 0..30 {
             let datagram = &datagrams[rng.gen_range(0..datagrams.len())];
             received += datagram.len();
-            server_gets(&server, addr(opening), datagram);
+            let (_, mut out) = server_reads(&server, addr(opening), datagram).unwrap();
             for _ in 0..rng.gen_range(0..8) {
                 let packet = if rng.r#gen() {
                     hello(rng.gen_range(1..1500))
@@ -568,27 +847,30 @@ fn an_unproven_address_gets_at_most_three_times_its_bytes() {
                     let len = rng.gen_range(26..1500);
                     data(&mut rng, len)
                 };
-                let out = server_sends(&server, addr(opening), &packet);
-                sent += out.iter().map(Vec::len).sum::<usize>();
-                assert!(sent <= 3 * received, "{sent} for {received}");
+                out.extend(server_sends(&server, addr(opening), &packet));
             }
+            sent += out.iter().map(Vec::len).sum::<usize>();
+            assert!(sent <= 3 * received, "{sent} for {received}");
         }
-        assert!(sent > 0);
+        most = most.max(sent);
     }
+    assert!(most > 5000);
 }
 
 #[test]
-fn replayed_openings_cannot_fill_the_memory() {
+fn many_openings_cannot_fill_the_memory() {
     let server = Server::new(&[PSK]);
-    let opening = Client::new(&PSK, SNI).open_with(&hello(200), Instant::now());
     let honest = opened(&server, addr(0), &PSK);
     let mut rng = StdRng::seed_from_u64(17);
     let packet = data(&mut rng, 100);
     server_gets(&server, addr(0), &client_sends(&honest, &packet)[0]);
     for n in 1..6000 {
-        assert!(server_gets(&server, addr(n), &opening[1]).is_some());
+        // Openings that never end, and others that ADTP does not take.
+        let flight = client_sends(&client(&PSK, true), &packet);
+        server_gets(&server, addr(n), &flight[if n % 2 == 0 { 0 } else { 2 }]);
+        assert!(server.peer_count() <= 4097);
+        assert!(server.seen_count() <= 1024);
     }
-    assert!(server.peer_count() <= 4097);
     // A client that has proven its address stays.
     assert_eq!(server_sends(&server, addr(0), &packet)[0].len(), 101);
 }
@@ -606,7 +888,7 @@ fn a_client_keeps_its_connection_when_its_address_changes() {
     assert!(server_sends(&server, addr(2), &packet).is_empty());
     server.confirm(addr(2));
     let down = server_sends(&server, addr(2), &packet);
-    assert_eq!(client_gets(&client, &down[0]).unwrap().0, packet);
+    assert_eq!(client_gets(&client, &down[0]), Some(packet.clone()));
 
     // A restarted server with the same keys knows the connection ID as well.
     let restarted = Server::new(&[OTHER_PSK, PSK]);
@@ -628,8 +910,8 @@ fn each_client_is_answered_under_its_own_key() {
         let up = client_sends(client, &packet);
         assert_eq!(server_gets(&server, src, &up[0]), Some(packet.clone()));
         let down = server_sends(&server, src, &packet);
-        assert_eq!(client_gets(client, &down[0]).unwrap().0, packet);
-        assert!(client_gets(&clients[1 - n], &down[0]).is_none_or(|(got, _)| got != packet));
+        assert_eq!(client_gets(client, &down[0]), Some(packet.clone()));
+        assert!(client_gets(&clients[1 - n], &down[0]).is_none_or(|got| got != packet));
     }
 }
 
@@ -640,8 +922,8 @@ async fn a_batch_keeps_its_packets_apart() {
             .await
             .unwrap()
     }
-    let server = QuicCarrier::server(udp().await, &[PSK]).unwrap();
-    let client = QuicCarrier::client(udp().await, &PSK, SNI);
+    let server = QuicCarrier::server(udp().await, &[PSK], None).unwrap();
+    let client = QuicCarrier::client(udp().await, &PSK, SNI, false);
     let to = server.local_addr().unwrap();
     let mut buf = vec![0; 65_535];
     client.send_inner(to, &hello(200)).await.unwrap();
@@ -673,7 +955,7 @@ async fn a_batch_keeps_its_packets_apart() {
 #[test]
 fn the_first_flight_has_room_for_early_data() {
     let server = Server::new(&[PSK]);
-    let client = Client::new(&PSK, SNI);
+    let client = client(&PSK, true);
     let now = Instant::now();
     let early = |n: u8| {
         let mut packet = vec![n; 1380];
@@ -683,9 +965,9 @@ fn the_first_flight_has_room_for_early_data() {
     let packets = [hello(200), early(1), early(2), early(3)];
     let flight: Vec<_> = packets
         .iter()
-        .flat_map(|packet| client.open_with(packet, now))
+        .flat_map(|packet| client.open_with(HOME, packet, now))
         .collect();
-    assert_eq!(flight.len(), 5);
+    assert_eq!(flight.len(), 6);
     assert!(flight.iter().all(|d| d.len() <= 1452));
     let got: Vec<_> = flight
         .iter()
@@ -699,7 +981,7 @@ fn the_first_flight_has_room_for_early_data() {
     let mut got = Vec::new();
     for packet in &answers {
         for datagram in server_sends(&server, addr(1), packet) {
-            got.extend(client_gets(&client, &datagram).map(|(packet, _)| packet));
+            got.extend(client_gets(&client, &datagram));
         }
     }
     assert_eq!(got, answers);

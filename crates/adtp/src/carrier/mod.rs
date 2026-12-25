@@ -66,6 +66,11 @@ pub trait PacketCarrier: Send + Sync {
         None
     }
 
+    /// Whether packets with early data can leave right behind a `CLIENT_HELLO` to `dst`.
+    fn takes_early_data(&self, _dst: SocketAddr) -> bool {
+        true
+    }
+
     /// Notify the carrier that `peer` passed ADTP packet authentication (e.g. valid
     /// `ClientHello` or authenticated short packet), allowing fallback peer tables to
     /// promote `peer` out of unauthenticated pending slots.
