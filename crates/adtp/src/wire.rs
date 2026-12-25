@@ -1010,13 +1010,26 @@ pub fn seal_short_packet_into(
     plaintext: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    seal_data_packet_into(PacketType::Short, keys, cid, full_pn, flags, plaintext, out)
+}
+
+/// Seal a packet of type `Short` or `EarlyData`. They only differ in their type and key.
+pub fn seal_data_packet_into(
+    pkt_type: PacketType,
+    keys: &DirectionKeys,
+    cid: u32,
+    full_pn: u64,
+    flags: u8,
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let mut f = flags & 0x3F;
     if !keys.suite.is_none() {
         f |= FLAG_ENCRYPTED;
     }
     let hdr = PacketHeader {
         ver: ADTP_SHORT_VER,
-        pkt_type: PacketType::Short,
+        pkt_type,
         ext: false,
         flags: f,
         cid,
@@ -1124,6 +1137,16 @@ pub fn open_short_packet_bytes(
     full_pn: impl FnOnce(u32) -> u64,
     pkt: &Bytes,
 ) -> Result<(PacketHeader, u64, Bytes)> {
+    open_data_packet_bytes(PacketType::Short, keys, full_pn, pkt)
+}
+
+/// Open a packet of type `Short` or `EarlyData`.
+pub fn open_data_packet_bytes(
+    pkt_type: PacketType,
+    keys: &DirectionKeys,
+    full_pn: impl FnOnce(u32) -> u64,
+    pkt: &Bytes,
+) -> Result<(PacketHeader, u64, Bytes)> {
     if pkt.len() < BASE_HDR_LEN {
         return Err(AdtpError::Wire("short packet truncated".into()));
     }
@@ -1137,8 +1160,8 @@ pub fn open_short_packet_bytes(
             pre_hdr.ver
         )));
     }
-    if pre_hdr.pkt_type != PacketType::Short {
-        return Err(AdtpError::Wire("expected Short packet".into()));
+    if pre_hdr.pkt_type != pkt_type {
+        return Err(AdtpError::Wire("unexpected packet type".into()));
     }
     if pre_hdr.ext {
         return Err(AdtpError::Wire(

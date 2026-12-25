@@ -115,8 +115,10 @@ pub(super) async fn watch_over(pool: Weak<PoolInner>, conn: AdtpConnection, mut 
             tracing::info!(cid = conn.cid(), reason, "adtp connection is dead");
             conn.abandon(reason);
             conn.closed().await;
+            pool.changed();
+        } else {
+            pool.regained();
         }
-        pool.changed();
     }
 }
 
@@ -130,20 +132,15 @@ impl PoolInner {
         let mut pause = Duration::from_secs(1);
         loop {
             // The ordinary case: a server that restarted answers in one round trip.
-            let asked = tokio::time::timeout(patience * 2, self.handshake(Some(cid))).await;
+            let asked = tokio::time::timeout(patience * 2, self.handshake(cid, None)).await;
             if matches!(asked, Ok(Ok(_))) {
                 return "the server does not know this connection any more";
             }
             // It knows the connection, or cannot be reached. A connection that works now, while
             // this one still gets no answer to its pings, tells one from the other.
-            let reached = match self.trusted() {
-                Some(other) => {
-                    other.probe();
-                    true
-                }
-                None => self.dial().await.is_ok(),
-            };
-            if reached {
+            let other = self.pick(false).pooled;
+            if other.opened().await.is_ok() {
+                other.conn.probe();
                 tokio::time::sleep(patience * 2).await;
                 if self.trusted().is_some() {
                     return "the server answers on new connections only";

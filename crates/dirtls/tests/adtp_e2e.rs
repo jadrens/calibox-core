@@ -515,3 +515,96 @@ fn adtp_udp_obfs_needs_a_password_on_both_sides() -> Result<()> {
     }
     Ok(())
 }
+
+/// A path that loses everything the server sends.
+async fn spawn_one_way(server: SocketAddr) -> Result<SocketAddr> {
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = front.local_addr()?;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65_535];
+        while let Ok((n, _)) = front.recv_from(&mut buf).await {
+            let _ = back.send_to(&buf[..n], server).await;
+        }
+    });
+    Ok(addr)
+}
+
+/// What reaches the target although the client never hears from the server.
+async fn assert_early_data(make: impl Fn() -> Result<Outbound>) -> Result<()> {
+    let flow = |target: SocketAddr| Flow {
+        user: Some(0),
+        inbound: "test".into(),
+        host: target.ip().to_string(),
+        port: target.port(),
+        source: "127.0.0.1:12345".parse().unwrap(),
+        ingress: Default::default(),
+    };
+    let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
+    hello.resize(1792, 0x5a);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    for (data, early) in [(hello, true), (b"GET / HTTP/1.1\r\n\r\n".to_vec(), false)] {
+        let outbound = make()?;
+        let mut stream = outbound.connect(flow(listener.local_addr()?)).await?;
+        stream.write_all(&data).await?;
+        stream.flush().await?;
+        let arrives = async {
+            let mut got = vec![0; data.len()];
+            listener.accept().await?.0.read_exact(&mut got).await?;
+            anyhow::Ok(got)
+        };
+        if early {
+            assert_eq!(timeout(Duration::from_secs(10), arrives).await??, data);
+        } else {
+            assert!(timeout(Duration::from_secs(1), arrives).await.is_err());
+        }
+    }
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let outbound = make()?;
+    let mut udp = outbound
+        .associate(flow(target.local_addr()?))
+        .await?
+        .unwrap();
+    udp.send(b"question".to_vec()).await?;
+    let mut buf = [0; 64];
+    let n = timeout(Duration::from_secs(10), target.recv(&mut buf)).await??;
+    assert_eq!(&buf[..n], b"question");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
+    let uuid = "55555555-6666-7777-8888-999999999999";
+    for psk in [None, Some("42".repeat(32))] {
+        // The server only trusts first flights once it runs for longer than this.
+        let mut config = serde_json::json!({ "replay-window-ms": 500 });
+        if let Some(psk) = &psk {
+            config["psks"] = serde_json::json!([psk]);
+        }
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "users": [{ "uuid": uuid }],
+            "transport": { "type": "adtp-udp", "config": config }
+        }))?;
+        let server = Server::new_with_perf(inbound, None)?;
+        let bound = server.bind("127.0.0.1:0".parse()?).await?;
+        let path = spawn_one_way(bound.local_addr()?).await?;
+        let serving = tokio::spawn(async move {
+            let _ = server
+                .serve(bound, "vless-early-in".into(), Arc::new(DirectLoopback))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_early_data(|| {
+            let proxy: Proxy = serde_json::from_value(serde_json::json!({
+                "server": "127.0.0.1",
+                "port": path.port(),
+                "uuid": uuid,
+                "transport": { "type": "adtp-udp", "config": { "psk": psk } }
+            }))?;
+            Outbound::new_with_perf(proxy, None)
+        })
+        .await?;
+        serving.abort();
+    }
+    Ok(())
+}

@@ -29,6 +29,7 @@ use crate::wire::{
 
 use super::controller::ModeController;
 use super::liveness::{Liveness, patience};
+use super::opening::Opened;
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
 use super::types::{
     ConnCommand, ConnectionStats, InboundPkt, MTU_BLACKHOLE_LOSSES, is_msg_too_big,
@@ -92,6 +93,10 @@ pub(super) struct ConnInitParams {
     pub(super) local_max_paths: u8,
     /// Where a client tells that its server is silent.
     pub(super) doubt: Option<watch::Sender<Option<Duration>>>,
+    /// What a client did before the handshake was complete.
+    pub(super) opened: Option<Opened>,
+    /// Opens the early packets of a client, if they are accepted.
+    pub(super) early_rx: Option<DirectionKeys>,
 }
 
 pub(super) struct ConnDriver {
@@ -127,6 +132,7 @@ pub(super) struct ConnDriver {
     peer_dial_seq: u32,
     pub(super) tx_keys: DirectionKeys,
     pub(super) rx_keys: DirectionKeys,
+    pub(super) early_rx: Option<DirectionKeys>,
     pub(super) mux: StreamMuxer,
     pub(super) tx_notify: Arc<Notify>,
     pub(super) retransmit_queue: VecDeque<(Frame, u8)>,
@@ -159,16 +165,27 @@ pub(super) struct ConnDriver {
 impl ConnDriver {
     pub(super) fn new(p: ConnInitParams) -> Self {
         let now = Instant::now();
-        let tx_notify = Arc::new(Notify::new());
-        let mut mux = StreamMuxer::new(
-            p.is_client,
-            p.perf.conn_window as u64,
-            p.peer_caps.max_data,
-            p.perf.stream_window as u64,
-            p.peer_caps.max_stream_data,
-            Arc::clone(&tx_notify),
-            p.accept_stream_tx,
-        );
+        let (mut mux, tx_notify, opened) = match p.opened {
+            Some(mut o) => {
+                o.mux
+                    .update_peer_windows(p.peer_caps.max_data, p.peer_caps.max_stream_data);
+                let early = (o.sent, o.refused, o.datagrams, o.next_pn);
+                (o.mux, o.tx_notify, Some(early))
+            }
+            None => {
+                let tx_notify = Arc::new(Notify::new());
+                let mux = StreamMuxer::new(
+                    p.is_client,
+                    p.perf.conn_window as u64,
+                    p.peer_caps.max_data,
+                    p.perf.stream_window as u64,
+                    p.peer_caps.max_stream_data,
+                    Arc::clone(&tx_notify),
+                    p.accept_stream_tx,
+                );
+                (mux, tx_notify, None)
+            }
+        };
         mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
         let (new_carrier_tx, new_carrier_rx) = mpsc::unbounded_channel();
         // A client that hops asks for one path more than it has sockets, so both ends know that
@@ -236,6 +253,7 @@ impl ConnDriver {
             peer_dial_seq: 0,
             tx_keys: p.tx_keys,
             rx_keys: p.rx_keys,
+            early_rx: p.early_rx,
             mux,
             tx_notify,
             retransmit_queue: VecDeque::new(),
@@ -246,7 +264,7 @@ impl ConnDriver {
             last_activity: now,
             closed: false,
             close_reason: "closed",
-            liveness: p.doubt.map(Liveness::new),
+            liveness: None,
             datagram_tx: p.datagram_tx,
             on_close: p.on_close,
             peer_ip_migrated: false,
@@ -261,6 +279,18 @@ impl ConnDriver {
             batch: Vec::new(),
             batch_wire: Vec::new(),
         };
+        if let Some((sent, refused, datagrams, next_pn)) = opened {
+            drv.path.arq.start_at_pn(next_pn);
+            for packet in sent {
+                let sent_at = packet.sent_at;
+                drv.record_sent_at(packet, true, true, u64::MAX, sent_at);
+            }
+            // The SERVER_HELLO shows that the path works.
+            drv.path.arq.restart_timers(now);
+            drv.requeue_unsent(refused, 0);
+            drv.datagram_queue.extend(datagrams);
+        }
+        drv.liveness = p.doubt.map(Liveness::new);
         for f in p.initial_frames_in {
             drv.handle_frame(f, now);
         }
@@ -678,7 +708,7 @@ impl ConnDriver {
         }
     }
 
-    fn handle_command(&mut self, cmd: ConnCommand) {
+    pub(super) fn handle_command(&mut self, cmd: ConnCommand) {
         self.select_fastest();
         match cmd {
             ConnCommand::OpenStream { reply } => {
@@ -1164,6 +1194,8 @@ mod tests {
             hop_ports: None,
             local_max_paths: 8,
             doubt: None,
+            opened: None,
+            early_rx: None,
         });
         (drv, accept_stream_rx, datagram_rx)
     }

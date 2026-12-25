@@ -1,4 +1,5 @@
 //! A network in memory. With a paused clock its delays are exact, and cost no time.
+#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -8,15 +9,36 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
-use calibox_adtp::{AdtpListener, CarrierFactory, ServerConfig};
+use calibox_adtp::{
+    AdtpListener, AdtpMode, CarrierFactory, CipherSuite, ClientConfig, ServerConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub const SERVER: &str = "10.0.0.2:443";
+pub const PSK: [u8; 32] = [0x42; 32];
 
 /// What happens to a packet: extra delay, or `None` if it gets lost.
 type Rule = Box<dyn FnMut(SocketAddr, SocketAddr, &[u8]) -> Option<Duration> + Send>;
+
+/// Settings that fit together, all with the same key if there is one.
+pub fn configs(mode: AdtpMode, cipher: CipherSuite, psk: bool) -> (ServerConfig, ClientConfig) {
+    let server = ServerConfig {
+        psks: if psk { vec![PSK] } else { Vec::new() },
+        cipher,
+        mode,
+        ..Default::default()
+    };
+    let client = ClientConfig {
+        server_addr: SERVER.parse().unwrap(),
+        psk: psk.then_some(PSK),
+        cipher,
+        mode,
+        ..Default::default()
+    };
+    (server, client)
+}
 
 #[derive(Default)]
 struct Inbox {
@@ -29,6 +51,8 @@ pub struct Net {
     ends: Mutex<HashMap<SocketAddr, Arc<Inbox>>>,
     rule: Mutex<Rule>,
     sent: AtomicU64,
+    /// Streams and datagrams that reached a server.
+    pub flows: AtomicU64,
 }
 
 impl Net {
@@ -38,6 +62,7 @@ impl Net {
             ends: Mutex::default(),
             rule: Mutex::new(Box::new(|_, _, _| Some(Duration::ZERO))),
             sent: AtomicU64::new(0),
+            flows: AtomicU64::new(0),
         })
     }
 
@@ -74,18 +99,28 @@ impl Net {
         })
     }
 
-    /// Start a server that echoes every stream. A second call restarts it: the new one knows
+    /// Start a server that echoes every stream and datagram. A second call restarts it: the new one knows
     /// nothing of the connections of the old one.
     pub fn serve(self: &Arc<Self>, config: ServerConfig) -> Arc<AtomicU64> {
         let carrier = self.bind(SERVER.parse().unwrap());
         let listener = AdtpListener::with_carrier(config, carrier).unwrap();
         let accepted = Arc::new(AtomicU64::new(0));
         let count = accepted.clone();
+        let net = self.clone();
         tokio::spawn(async move {
             while let Ok(conn) = listener.accept().await {
                 count.fetch_add(1, Ordering::Relaxed);
+                let (net, datagrams) = (net.clone(), conn.clone());
+                let echoed = net.clone();
+                tokio::spawn(async move {
+                    while let Ok(data) = datagrams.recv_datagram().await {
+                        echoed.flows.fetch_add(1, Ordering::Relaxed);
+                        let _ = datagrams.send_datagram(data);
+                    }
+                });
                 tokio::spawn(async move {
                     while let Ok(stream) = conn.accept_stream().await {
+                        net.flows.fetch_add(1, Ordering::Relaxed);
                         tokio::spawn(async move {
                             let (mut r, mut w) = tokio::io::split(stream);
                             let mut buf = vec![0; 16 * 1024];

@@ -1,23 +1,26 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
+use rand::RngCore;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_client};
 use crate::cc::RateCap;
 use crate::config::{CarrierKind, ClientConfig};
 use crate::error::{AdtpError, Result};
-use crate::mux::AdtpStream;
+use crate::mux::{AdtpStream, Lease, StreamMuxer};
 use crate::optimizer::PathProfileCache;
 
 use super::connection::AdtpConnection;
 use super::driver::{ConnDriver, ConnInitParams};
 use super::handshake::Handshake;
 use super::liveness::{Doubt, watch_over};
+use super::opening::Opening;
 use super::types::{
     ConnectionStats, DATAGRAM_RX_QUEUE, InboundPkt, RecvErrorAction, classify_recv_error,
 };
@@ -102,12 +105,18 @@ pub(super) fn spawn_client_rx_loop(
     });
 }
 
+/// How the handshake ended, if it did.
+type Outcome = Option<std::result::Result<(), Arc<AdtpError>>>;
+
 #[derive(Clone)]
 pub(super) struct Pooled {
-    conn: AdtpConnection,
+    pub(super) conn: AdtpConnection,
+    outcome: watch::Receiver<Outcome>,
     /// Streams open on it.
     streams: Arc<AtomicUsize>,
     doubt: Doubt,
+    /// Whether it stays if a silent connection comes back before it is open.
+    needed: Arc<AtomicBool>,
 }
 
 impl Pooled {
@@ -115,41 +124,42 @@ impl Pooled {
         self.streams.load(Ordering::Relaxed)
     }
 
+    fn is_open(&self) -> bool {
+        matches!(*self.outcome.borrow(), Some(Ok(())))
+    }
+
     fn is_trusted(&self) -> bool {
         self.doubt.borrow().is_none()
+    }
+
+    /// Wait for the handshake. All who wait for the same one share its result.
+    pub(super) async fn opened(&self) -> Result<()> {
+        let mut outcome = self.outcome.clone();
+        let ended = outcome.wait_for(Option::is_some).await;
+        match ended.as_deref() {
+            Ok(Some(Ok(()))) => Ok(()),
+            Ok(Some(Err(e))) => Err(e.share()),
+            _ => Err(no_usable_connection()),
+        }
     }
 }
 
 #[derive(Default)]
 struct PoolState {
+    /// Including those whose handshake is not complete.
     conns: Vec<Pooled>,
-    /// Handshakes currently in flight; they count against `max_pool_connections`.
-    connecting: usize,
-    /// Bumped every time a pooled handshake fails, so callers that were waiting on it share
-    /// the failure instead of each running their own full handshake timeout in turn.
-    failed_connects: u64,
-    last_connect_error: Option<String>,
+    /// The last handshake failed. The next flow waits for the result of its own, so that it can
+    /// tell its caller at once.
+    failed: bool,
 }
 
-/// Releases a pool slot reserved for an in-flight handshake (also when the caller is
-/// cancelled) and wakes callers waiting for the pool to change.
-struct ConnectingGuard<'a> {
-    pool: &'a PoolInner,
-}
-
-impl Drop for ConnectingGuard<'_> {
-    fn drop(&mut self) {
-        let mut st = self.pool.state.lock().unwrap();
-        st.connecting = st.connecting.saturating_sub(1);
-        drop(st);
-        self.pool.changed();
-    }
-}
-
-enum PoolPick {
-    Use(Pooled),
-    Connect,
-    Wait(u64),
+pub(super) struct Picked {
+    pub(super) pooled: Pooled,
+    lease: Lease,
+    /// Whether a flow can start before the handshake is complete.
+    early: bool,
+    /// The connections that were silent at that time.
+    silent: Vec<Pooled>,
 }
 
 pub struct AdtpClientPool {
@@ -230,25 +240,39 @@ impl AdtpClientPool {
 
     /// Open a connection that does not belong to the pool.
     pub async fn connect(&self) -> Result<AdtpConnection> {
-        Ok(self.inner.connect().await?.conn)
+        let pooled = self.inner.open();
+        pooled.opened().await?;
+        Ok(pooled.conn)
     }
 
     /// Return a live pooled connection (reusing an existing connection when available)
     /// without opening a stream. Intended for multiplexed native datagram sessions.
+    ///
+    /// With `enable_zero_rtt` its handshake may still be going on. Datagrams go out at once.
     pub async fn get_connection(&self) -> Result<AdtpConnection> {
-        Ok(self.inner.acquire(false).await?.conn)
+        let picked = self.inner.pick(false);
+        if picked.early {
+            return Ok(picked.pooled.conn);
+        }
+        Ok(self.inner.usable(&picked).await?.conn)
     }
 
+    /// Open a stream, on a new connection if necessary. With `enable_zero_rtt` it returns before
+    /// the handshake of that connection is complete, and a later failure ends the stream.
     pub async fn open_stream(&self) -> Result<AdtpStream> {
         // A connection can die right before its stream opens; bound the retries.
         for _ in 0..8 {
-            let pooled = self.inner.acquire(true).await?;
-            match pooled.conn.open_stream().await {
+            let mut picked = self.inner.pick(true);
+            if !picked.early {
+                picked.pooled = self.inner.usable(&picked).await?;
+                picked.lease = Lease::new(&picked.pooled.streams);
+            }
+            match picked.pooled.conn.open_stream().await {
                 Ok(mut stream) => {
-                    stream.attach_live_counter(pooled.streams);
+                    stream.hold(picked.lease);
                     return Ok(stream);
                 }
-                Err(e) if !pooled.conn.is_closed() => return Err(e),
+                Err(e) if !picked.pooled.conn.is_closed() => return Err(e),
                 Err(_) => {}
             }
         }
@@ -292,179 +316,223 @@ impl PoolInner {
         self.pool_changed.notify_waiters();
     }
 
-    /// A pooled connection whose server is not known to be silent.
+    /// An open connection whose server is not known to be silent.
     pub(super) fn trusted(&self) -> Option<AdtpConnection> {
         let st = self.state.lock().unwrap();
         st.conns
             .iter()
-            .find(|p| p.is_trusted() && !p.conn.is_closed())
+            .find(|p| p.is_open() && p.is_trusted() && !p.conn.is_closed())
             .map(|p| p.conn.clone())
     }
 
-    /// A connection to use now, new if necessary. A `stream` prefers a connection of its own
-    /// while the pool may grow, so that parallel transfers get independent congestion windows.
-    async fn acquire(self: &Arc<Self>, stream: bool) -> Result<Pooled> {
+    /// Choose a connection, new if necessary. A `stream` prefers a connection of its own while
+    /// the pool may grow, so that parallel transfers get independent congestion windows.
+    pub(super) fn pick(self: &Arc<Self>, stream: bool) -> Picked {
         let fixed = self.has_fixed_carrier();
         let max_pool = if fixed {
             1
         } else {
             self.config.max_pool_connections.max(1)
         };
-        for _ in 0..8 {
-            let notified = self.pool_changed.notified();
-            tokio::pin!(notified);
-            let pick = {
-                let mut st = self.state.lock().unwrap();
-                st.conns.retain(|p| !p.conn.is_closed());
-                let good: Vec<Pooled> = st
-                    .conns
-                    .iter()
-                    .filter(|p| fixed || p.is_trusted())
-                    .cloned()
-                    .collect();
-                let may_dial = st.connecting + good.len() < max_pool;
-                if let Some(idle) = good.iter().find(|p| stream && p.load() == 0) {
-                    PoolPick::Use(idle.clone())
-                } else if may_dial && (stream || good.is_empty()) {
-                    st.connecting += 1;
-                    PoolPick::Connect
-                } else if !good.is_empty() {
-                    // Least-loaded connection, tie-broken round-robin.
-                    let start = self.next_rr.fetch_add(1, Ordering::Relaxed);
-                    let best = (0..good.len())
-                        .map(|step| &good[(start + step) % good.len()])
-                        .min_by_key(|p| p.load());
-                    PoolPick::Use(best.unwrap().clone())
-                } else {
-                    // Every slot is taken by a handshake another caller is running.
-                    notified.as_mut().enable();
-                    PoolPick::Wait(st.failed_connects)
-                }
-            };
-
-            match pick {
-                PoolPick::Use(pooled) => return Ok(pooled),
-                PoolPick::Connect => {
-                    let guard = ConnectingGuard { pool: self };
-                    let dialed = tokio::select! {
-                        biased;
-                        () = self.regained_trust() => None,
-                        dialed = self.dial() => Some(dialed),
-                    };
-                    match dialed {
-                        None => {}
-                        Some(Ok(pooled)) => return Ok(pooled),
-                        Some(Err(e)) => {
-                            let mut st = self.state.lock().unwrap();
-                            st.failed_connects += 1;
-                            st.last_connect_error = Some(e.to_string());
-                            // The outage may end before a silent connection is given up.
-                            let silent = st.conns.iter().find(|p| !p.conn.is_closed()).cloned();
-                            drop(st);
-                            drop(guard);
-                            return silent.ok_or(e);
-                        }
-                    }
-                }
-                PoolPick::Wait(seen_failures) => {
-                    notified.await;
-                    let st = self.state.lock().unwrap();
-                    if st.failed_connects != seen_failures && st.conns.is_empty() {
-                        let reason = st.last_connect_error.clone().unwrap_or_default();
-                        return Err(AdtpError::Io(std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            format!("adtp pooled connect failed: {reason}"),
-                        )));
-                    }
-                }
-            }
-        }
-        Err(no_usable_connection())
-    }
-
-    /// Resolves when a pooled connection that was in doubt hears from the server again.
-    async fn regained_trust(&self) {
-        let doubted: Vec<Doubt> = {
-            let st = self.state.lock().unwrap();
-            let silent = st.conns.iter().filter(|p| !p.is_trusted());
-            silent.map(|p| p.doubt.clone()).collect()
+        let mut st = self.state.lock().unwrap();
+        st.conns.retain(|p| !p.conn.is_closed());
+        let silent: Vec<Pooled> = {
+            let silent = st.conns.iter().filter(|p| !fixed && !p.is_trusted());
+            silent.cloned().collect()
         };
-        loop {
-            let changed = self.pool_changed.notified();
-            // A closed connection leaves its last doubt behind.
-            if doubted.iter().any(|d| d.borrow().is_none()) {
-                return;
-            }
-            changed.await;
+        // If the server cannot be reached, a flow must not depend on a handshake alone while
+        // there is a connection that can survive the outage.
+        let early =
+            self.config.enable_zero_rtt && !st.failed && !st.conns.iter().any(Pooled::is_open);
+        let good: Vec<&Pooled> = st
+            .conns
+            .iter()
+            .filter(|p| fixed || p.is_trusted())
+            .collect();
+        let idle = |p: &&&Pooled| p.load() == 0 && (early || p.is_open());
+        let pooled = if let Some(idle) = good.iter().find(idle).filter(|_| stream) {
+            (*idle).clone()
+        } else if good.is_empty() || (stream && good.len() < max_pool) {
+            let new = self.open();
+            let watch = watch_over(Arc::downgrade(self), new.conn.clone(), new.doubt.clone());
+            tokio::spawn(watch);
+            st.conns.push(new.clone());
+            new
+        } else {
+            // Least-loaded connection, tie-broken round-robin. Better one that is open.
+            let start = self.next_rr.fetch_add(1, Ordering::Relaxed);
+            let best = (0..good.len())
+                .map(|step| good[(start + step) % good.len()])
+                .min_by_key(|p| (!p.is_open(), p.load()));
+            best.unwrap().clone()
+        };
+        if early || silent.is_empty() {
+            pooled.needed.store(true, Ordering::Relaxed);
+        }
+        Picked {
+            lease: Lease::new(&pooled.streams),
+            early: early || pooled.is_open(),
+            silent,
+            pooled,
         }
     }
 
-    /// Open a connection and add it to the pool.
-    pub(super) async fn dial(self: &Arc<Self>) -> Result<Pooled> {
-        let pooled = self.connect().await?;
-        self.add(pooled.clone());
-        Ok(pooled)
-    }
-
-    fn add(self: &Arc<Self>, pooled: Pooled) {
-        let watch = watch_over(
-            Arc::downgrade(self),
-            pooled.conn.clone(),
-            pooled.doubt.clone(),
-        );
-        tokio::spawn(watch);
-        self.state.lock().unwrap().conns.push(pooled);
+    /// A silent connection hears from the server again. Give up what was to replace it.
+    pub(super) fn regained(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.conns.retain(|p| {
+            let keep = p.is_open() || p.needed.load(Ordering::Relaxed);
+            if !keep {
+                p.conn.abandon("the previous connection works again");
+            }
+            keep
+        });
+        drop(st);
         self.changed();
     }
 
-    async fn connect(&self) -> Result<Pooled> {
-        Ok(self.start(self.handshake(None).await?))
+    /// Wait until the connection is open, or another one hears from the server again.
+    async fn usable(&self, picked: &Picked) -> Result<Pooled> {
+        let back = async {
+            loop {
+                let changed = self.pool_changed.notified();
+                // A closed connection leaves its last doubt behind.
+                if let Some(back) = picked.silent.iter().find(|p| p.is_trusted()) {
+                    return back.clone();
+                }
+                changed.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            back = back => Ok(back),
+            opened = picked.pooled.opened() => match opened {
+                Ok(()) => Ok(picked.pooled.clone()),
+                Err(e) => {
+                    let st = self.state.lock().unwrap();
+                    let open = st.conns.iter().filter(|p| p.is_open() && !p.conn.is_closed());
+                    // The outage may end before a silent connection is given up.
+                    open.min_by_key(|p| !p.is_trusted()).cloned().ok_or(e)
+                }
+            },
+        }
     }
 
-    fn start(&self, done: Handshake) -> Pooled {
-        let Handshake {
-            cid,
-            server_hello: sh,
-            peer_addr,
-            carrier,
-            tx_keys,
-            rx_keys,
-            hop_ports,
-        } = done;
+    /// Start a new connection. Its handle can be used at once.
+    fn open(self: &Arc<Self>) -> Pooled {
         let config = &self.config;
-        let mode = sh.selected_mode;
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let cid = config
+            .mode
+            .apply_to_cid(rand::thread_rng().next_u32().max(2));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RX_QUEUE);
         let (doubt_tx, doubt) = watch::channel(None);
-
+        let (outcome_tx, outcome) = watch::channel(None);
         let stats = Arc::new(RwLock::new(ConnectionStats {
             cid,
-            mode,
-            dial: sh.selected_dial,
-            negotiated_version: sh.selected_version,
-            cipher_suite: sh.selected_cipher,
-            fec_allocated: mode.is_fec(),
-            zero_rtt_accepted: sh.zero_rtt_accepted,
-            peer_addr,
+            mode: config.mode,
+            dial: config.dial,
+            fec_allocated: config.mode.is_fec(),
+            peer_addr: config.server_addr,
             current_mtu: config.mtu.initial,
             ..ConnectionStats::default()
         }));
+        let tx_notify = Arc::new(Notify::new());
+        // The windows of the server are not known yet. The smallest ones are enough.
+        let mut mux = StreamMuxer::new(
+            true,
+            config.perf.conn_window as u64,
+            0,
+            config.perf.stream_window as u64,
+            0,
+            Arc::clone(&tx_notify),
+            accept_stream_tx.clone(),
+        );
+        mux.set_stream_limits(config.max_streams, config.max_streams);
+        let mut opening = Opening::new(cid, config.enable_zero_rtt, cmd_rx, mux, tx_notify);
 
-        // Spawn client RX reader loop
-        let (stop_tx, stop_rx) = watch::channel(false);
-        spawn_client_rx_loop(Arc::clone(&carrier), 0, cid, inbound_tx.clone(), stop_rx);
+        let pool = Arc::clone(self);
+        let client = ClientEnds {
+            stats: Arc::clone(&stats),
+            accept_stream_tx,
+            datagram_tx,
+            doubt: doubt_tx,
+        };
+        tokio::spawn(async move {
+            let done = pool.handshake(cid, Some(&mut opening)).await;
+            match &done {
+                Ok(_) => pool.state.lock().unwrap().failed = false,
+                // Nobody needs it any more. That says nothing about the server.
+                Err(AdtpError::Closed { .. }) => {}
+                Err(_) => pool.state.lock().unwrap().failed = true,
+            }
+            match done {
+                Ok(done) => {
+                    let running = pool.start(cid, done, opening, client);
+                    let _ = outcome_tx.send(Some(Ok(())));
+                    pool.changed();
+                    drop(pool);
+                    running.await;
+                }
+                Err(e) => {
+                    tracing::debug!(cid, error = %e, "adtp handshake failed");
+                    opening.fail(match e {
+                        AdtpError::HandshakeTimeout => "the server does not answer",
+                        _ => "the connection could not be opened",
+                    });
+                    let _ = outcome_tx.send(Some(Err(Arc::new(e))));
+                    pool.changed();
+                }
+            }
+        });
 
-        let driver = ConnDriver::new(ConnInitParams {
+        Pooled {
+            conn: AdtpConnection {
+                cid,
+                mode: config.mode,
+                cmd_tx,
+                accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
+                datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
+                dgram_mux: Arc::new(std::sync::OnceLock::new()),
+                stats,
+            },
+            outcome,
+            streams: Arc::default(),
+            doubt,
+            needed: Arc::default(),
+        }
+    }
+
+    /// Continue an opened connection with its driver.
+    fn start(
+        &self,
+        cid: u32,
+        done: Handshake,
+        opening: Opening,
+        client: ClientEnds,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let config = &self.config;
+        let sh = done.server_hello;
+        let mode = sh.selected_mode;
+        let (opened, cmd_rx, later) = opening.finish(done.early_accepted);
+        {
+            let mut stats = client.stats.write().unwrap();
+            stats.dial = sh.selected_dial;
+            stats.negotiated_version = sh.selected_version;
+            stats.cipher_suite = sh.selected_cipher;
+            stats.zero_rtt_accepted = !opened.sent.is_empty();
+            stats.peer_addr = done.peer_addr;
+        }
+        let mut driver = ConnDriver::new(ConnInitParams {
             cid,
             is_client: true,
             mode,
             dial: sh.selected_dial,
-            peer_addr,
-            carrier,
-            tx_keys,
-            rx_keys,
+            peer_addr: done.peer_addr,
+            carrier: done.carrier,
+            tx_keys: done.tx_keys,
+            rx_keys: done.rx_keys,
             fec_cfg: config.fec,
             startup: config.startup,
             startup_overrides: config.startup_overrides,
@@ -475,37 +543,36 @@ impl PoolInner {
             keepalive: config.keepalive_interval(),
             idle_timeout: config.idle_timeout(),
             initial_frames_in: sh.initial_frames,
-            stats: Arc::clone(&stats),
-            accept_stream_tx,
-            datagram_tx,
+            stats: client.stats,
+            accept_stream_tx: client.accept_stream_tx,
+            datagram_tx: client.datagram_tx,
             local_max_streams: config.max_streams,
             on_close: None,
             path_cache: Some(Arc::clone(&self.path_cache)),
             rate_cap: self.rate_cap.clone(),
-            inbound_tx_mp: Some(inbound_tx),
+            inbound_tx_mp: Some(done.inbound_tx),
             carrier_factory: self.carrier_factory.clone(),
-            initial_stop_tx: Some(stop_tx),
+            initial_stop_tx: Some(done.stop_tx),
             target_sockets: config.sockets,
             hop_interval: (config.hop_interval_sec > 0)
                 .then(|| Duration::from_secs(u64::from(config.hop_interval_sec))),
-            hop_ports,
+            hop_ports: done.hop_ports,
             local_max_paths: 8,
-            doubt: Some(doubt_tx),
+            doubt: Some(client.doubt),
+            opened: Some(opened),
+            early_rx: None,
         });
-        tokio::spawn(driver.run(inbound_rx, cmd_rx));
-
-        Pooled {
-            conn: AdtpConnection {
-                cid,
-                mode,
-                cmd_tx,
-                accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
-                datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
-                dgram_mux: Arc::new(std::sync::OnceLock::new()),
-                stats,
-            },
-            streams: Arc::default(),
-            doubt,
+        for cmd in later {
+            driver.handle_command(cmd);
         }
+        driver.run(done.inbound_rx, cmd_rx)
     }
+}
+
+/// The ends of the channels to a client's handle.
+struct ClientEnds {
+    stats: Arc<RwLock<ConnectionStats>>,
+    accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
+    datagram_tx: mpsc::Sender<Bytes>,
+    doubt: watch::Sender<Option<Duration>>,
 }

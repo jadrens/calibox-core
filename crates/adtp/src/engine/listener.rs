@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -19,9 +19,9 @@ use crate::crypto::{
 use crate::error::{AdtpError, Result};
 use crate::optimizer::PathProfileCache;
 use crate::wire::{
-    EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, PacketHeader, PacketType, RetryPacket, ServerHello,
-    VersionNegotiation, find_ext, open_client_hello, parse_client_hello_header, seal_retry_packet,
-    seal_server_hello, seal_version_negotiation,
+    EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, FLAG_ENCRYPTED, PacketHeader, PacketType,
+    RetryPacket, ServerHello, VersionNegotiation, find_ext, open_client_hello,
+    parse_client_hello_header, seal_retry_packet, seal_server_hello, seal_version_negotiation,
 };
 
 use super::connection::AdtpConnection;
@@ -126,6 +126,9 @@ fn verify_retry_token(
     if diff == 0 { Some(ts_ms) } else { None }
 }
 
+/// Packets kept for connections that do not exist yet.
+const MAX_TOO_EARLY: usize = 64;
+
 async fn run_server_demux(
     config: ServerConfig,
     carrier: Arc<dyn PacketCarrier>,
@@ -147,11 +150,14 @@ async fn run_server_demux(
     // retransmitted immediately when the client resends its authenticated ClientHello.
     let mut recent_server_hellos: HashMap<u32, ([u8; 16], Bytes, Instant)> = HashMap::new();
 
+    // Early packets can overtake their CLIENT_HELLO.
+    let mut too_early: VecDeque<(u32, SocketAddr, Bytes)> = VecDeque::new();
+    let started = Instant::now();
+
     let rate_cap = RateCap::new(config.max_rate_bps);
     let mut buf = vec![0u8; 65_535];
     let mut recv_errors = 0u32;
-    let mut pending_batch: std::collections::VecDeque<(Bytes, SocketAddr)> =
-        std::collections::VecDeque::new();
+    let mut pending_batch: VecDeque<(Bytes, SocketAddr)> = VecDeque::new();
     loop {
         let (pkt_bytes, src) = if let Some(item) = pending_batch.pop_front() {
             item
@@ -198,7 +204,7 @@ async fn run_server_demux(
             continue;
         };
 
-        if hdr.pkt_type == PacketType::Short {
+        if matches!(hdr.pkt_type, PacketType::Short | PacketType::EarlyData) {
             let tx_opt = conns.read().unwrap().get(&hdr.cid).cloned();
             if let Some(tx) = tx_opt {
                 let _ = tx.send(InboundPkt {
@@ -206,6 +212,11 @@ async fn run_server_demux(
                     src,
                     pkt: pkt_bytes,
                 });
+            } else if hdr.pkt_type == PacketType::EarlyData {
+                if too_early.len() >= MAX_TOO_EARLY {
+                    too_early.pop_front();
+                }
+                too_early.push_back((hdr.cid, src, pkt_bytes));
             }
             continue;
         }
@@ -267,6 +278,16 @@ async fn run_server_demux(
         // (before sending RetryPacket or ServerHello).
         carrier.confirm_authenticated_peer(src);
 
+        // The answer to this very packet may have been lost.
+        if let Some((nonce, answer, at)) = recent_server_hellos.get(&ch_hdr.cid)
+            && *nonce == ch.client_nonce
+            && at.elapsed() <= Duration::from_secs(30)
+            && conns.read().unwrap().contains_key(&ch_hdr.cid)
+        {
+            let _ = carrier.send_inner(src, answer).await;
+            continue;
+        }
+
         // 3) Anti-replay check
         let now_epoch = now_ms();
         let verified_retry_ts = if !ch.retry_token.is_empty() {
@@ -286,9 +307,12 @@ async fn run_server_demux(
         } else {
             ch.timestamp_ms
         };
-        if replay_guard
+        let recorded = replay_guard
             .check_and_record(eff_ts, ch.client_nonce, now_epoch)
-            .is_err()
+            .is_ok();
+        // While no more nonces can be recorded, a RETRY token has to do. It is good for a
+        // connection, but not for early data.
+        if !recorded && !(verified_retry_ts.is_some() && replay_guard.is_full_for(&ch.client_nonce))
         {
             if ch.retry_token.is_empty() {
                 let retry = RetryPacket {
@@ -312,14 +336,15 @@ async fn run_server_demux(
         let cid = selected_mode.apply_to_cid(ch_hdr.cid);
 
         if conns.read().unwrap().contains_key(&cid) {
-            if let Some((cached_nonce, cached_sh, cached_at)) = recent_server_hellos.get(&cid)
-                && *cached_nonce == ch.client_nonce
-                && cached_at.elapsed() <= Duration::from_secs(30)
-            {
-                let _ = carrier.send_inner(src, cached_sh).await;
-            }
             continue;
         }
+
+        // This process does not know what an earlier one has accepted. A CLIENT_HELLO that may
+        // be from before the start gets a connection, but its early data has to come again.
+        let age_ms = now_epoch as i64 - ch.timestamp_ms as i64;
+        let from_our_time = verified_retry_ts.is_some()
+            || started.elapsed().as_millis() as i64 > config.replay_window_ms as i64 + age_ms;
+        let zero_rtt_accepted = config.allow_zero_rtt && recorded && from_our_time;
 
         let (s_sk, s_pk) = generate_x25519_keypair();
         let sh = ServerHello {
@@ -329,7 +354,7 @@ async fn run_server_demux(
             selected_cipher,
             selected_mode,
             selected_dial,
-            zero_rtt_accepted: config.allow_zero_rtt && !ch.early_frames.is_empty(),
+            zero_rtt_accepted,
             capabilities: server_capabilities(&config, selected_mode, selected_dial),
             initial_frames: Vec::new(),
         };
@@ -408,6 +433,17 @@ async fn run_server_demux(
             ..ConnectionStats::default()
         }));
 
+        too_early.retain(|(early_cid, from, pkt)| {
+            let ours = *early_cid == cid && *from == src;
+            if ours {
+                let _ = inbound_tx.send(InboundPkt {
+                    local_id: 0,
+                    src,
+                    pkt: pkt.clone(),
+                });
+            }
+            !ours
+        });
         conns.write().unwrap().insert(cid, inbound_tx);
         let conns_cleanup = Arc::clone(&conns);
 
@@ -451,6 +487,11 @@ async fn run_server_demux(
             hop_ports: None,
             local_max_paths: config.max_paths,
             doubt: None,
+            opened: None,
+            early_rx: zero_rtt_accepted.then(|| match early_keys {
+                Some(keys) if hdr.flags & FLAG_ENCRYPTED != 0 => keys.c2s_early,
+                _ => DirectionKeys::none(),
+            }),
         });
         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 

@@ -12,7 +12,7 @@
 
 **`enable-zero-rtt`**: `boolean`
 
-客户端是否发送 0-RTT 首包．默认为 `true`．
+是否在握手完成前发送首包数据，使新连接少用一个 RTT．只包括以 TLS `ClientHello` 开头的流和 UDP 数据报，原因见[首包数据](/docs/protocols/adtp/#shou-bao-shu-ju-0-rtt)．默认为 `true`．
 
 **`max-pool-connections`**: `integer`
 

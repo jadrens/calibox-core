@@ -16,30 +16,12 @@ use calibox_adtp::wire::{
     Capabilities, ClientHello, Frame, PacketHeader, seal_client_hello, seal_short_packet,
 };
 use calibox_adtp::{AdtpClientPool, AdtpMode, AdtpStream, CipherSuite, ClientConfig, ServerConfig};
-use net::{Net, SERVER};
+use net::{Net, PSK, SERVER, configs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, sleep, timeout};
 
-const PSK: [u8; 32] = [0x42; 32];
 const RTT: Duration = Duration::from_millis(200);
 const SEC: Duration = Duration::from_secs(1);
-
-fn configs(mode: AdtpMode, cipher: CipherSuite, psk: bool) -> (ServerConfig, ClientConfig) {
-    let server = ServerConfig {
-        psks: if psk { vec![PSK] } else { Vec::new() },
-        cipher,
-        mode,
-        ..Default::default()
-    };
-    let client = ClientConfig {
-        server_addr: SERVER.parse().unwrap(),
-        psk: psk.then_some(PSK),
-        cipher,
-        mode,
-        ..Default::default()
-    };
-    (server, client)
-}
 
 fn plain() -> (ServerConfig, ClientConfig) {
     configs(AdtpMode::Fec, CipherSuite::None, false)

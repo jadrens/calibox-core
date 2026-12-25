@@ -80,14 +80,30 @@ impl ConnDriver {
 
     pub(super) fn record_sent(
         &mut self,
-        mut packet: SentPacket,
+        packet: SentPacket,
         has_data_frame: bool,
         has_new_data: bool,
         pacing_bps: u64,
     ) {
+        self.record_sent_at(
+            packet,
+            has_data_frame,
+            has_new_data,
+            pacing_bps,
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn record_sent_at(
+        &mut self,
+        mut packet: SentPacket,
+        has_data_frame: bool,
+        has_new_data: bool,
+        pacing_bps: u64,
+        sent_at: Instant,
+    ) {
         let wire_len = packet.bytes;
         let ack_eliciting = packet.ack_eliciting;
-        let sent_at = Instant::now();
         self.path.last_send = sent_at;
         if ack_eliciting && let Some(live) = &mut self.liveness {
             live.sent(sent_at);

@@ -9,8 +9,8 @@ use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq
 use crate::mux::CONN_ERR_STREAM_LIMIT;
 use crate::optimizer::{OBS_WINDOW_MAX_US, UtilityObservation};
 use crate::wire::{
-    FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, decode_frames, decode_frames_bytes,
-    open_short_packet_bytes,
+    FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, PacketHeader, PacketType, decode_frames,
+    decode_frames_bytes, open_data_packet_bytes,
 };
 
 use super::super::controller::ModeController;
@@ -22,6 +22,11 @@ impl ConnDriver {
     pub(super) async fn on_raw_packet(&mut self, inbound: InboundPkt) {
         let InboundPkt { local_id, src, pkt } = inbound;
         let now = Instant::now();
+        let early = PacketHeader::decode(&pkt).is_ok_and(|h| h.pkt_type == PacketType::EarlyData);
+        let (pkt_type, keys) = match &self.early_rx {
+            Some(keys) if early => (PacketType::EarlyData, keys),
+            _ => (PacketType::Short, &self.rx_keys),
+        };
         let expand = |wire_pn: u32| {
             if !self.multi() {
                 return decode_pn_u32(self.path.largest_rx_pn, wire_pn);
@@ -33,7 +38,7 @@ impl ConnDriver {
                 .map_or_else(|| seq_of_wire_pn(0, wire_pn), |p| p.seq_of(wire_pn));
             path_pn(id, seq)
         };
-        let Ok((hdr, full_pn, plain)) = open_short_packet_bytes(&self.rx_keys, expand, &pkt) else {
+        let Ok((hdr, full_pn, plain)) = open_data_packet_bytes(pkt_type, keys, expand, &pkt) else {
             return;
         };
         if hdr.cid != self.cid {
@@ -69,6 +74,13 @@ impl ConnDriver {
         let Ok(frames) = decode_frames_bytes(&plain) else {
             return;
         };
+        if early
+            && !frames
+                .iter()
+                .all(|f| matches!(f, Frame::Stream { .. } | Frame::Datagram { .. }))
+        {
+            return;
+        }
         if self.mode.is_retransmit() && !frames.is_empty() && frames.iter().all(|f| f.is_fec_only())
         {
             self.fec_frames_rejected += frames.len() as u64;
@@ -93,6 +105,10 @@ impl ConnDriver {
             self.path.largest_rx_pn = full_pn;
         }
         self.last_activity = now;
+        if !early {
+            // The client has completed the handshake.
+            self.early_rx = None;
+        }
         if !self.multi() && src != self.peer_addr {
             self.update_peer_addr(src);
         }
