@@ -2,7 +2,9 @@
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use calibox_linux::SocketOwner;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(windows)]
+use calibox_windows::SocketOwner;
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 pub struct SocketOwner {
     pub uid: u32,
     pub name: Option<String>,
@@ -127,8 +129,20 @@ pub trait Platform: Send + Sync {
 }
 #[cfg(windows)]
 pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let mut c = ctrl_c()?;
+    let mut brk = ctrl_break()?;
+    let mut close = ctrl_close()?;
+    let mut logoff = ctrl_logoff()?;
+    let mut shutdown = ctrl_shutdown()?;
+    Ok(async move {
+        tokio::select! {
+            _ = c.recv() => {},
+            _ = brk.recv() => {},
+            _ = close.recv() => {},
+            _ = logoff.recv() => {},
+            _ = shutdown.recv() => {},
+        }
     })
 }
 
@@ -183,15 +197,10 @@ impl Platform for Native {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 impl Platform for Native {
     fn system_hosts(&self) -> Result<String> {
-        #[cfg(target_os = "macos")]
-        let path = "/etc/hosts";
-        #[cfg(windows)]
-        let path = std::path::PathBuf::from(std::env::var("SystemRoot")?)
-            .join("System32/drivers/etc/hosts");
-        Ok(std::fs::read_to_string(path)?)
+        Ok(std::fs::read_to_string("/etc/hosts")?)
     }
 
     fn owner(
@@ -206,6 +215,29 @@ impl Platform for Native {
 
     fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
         anyhow::bail!("system proxy is unavailable on this platform")
+    }
+}
+
+#[cfg(windows)]
+impl Platform for Native {
+    fn system_hosts(&self) -> Result<String> {
+        let path = std::path::PathBuf::from(std::env::var("SystemRoot")?)
+            .join("System32/drivers/etc/hosts");
+        Ok(std::fs::read_to_string(path)?)
+    }
+
+    fn owner(
+        &self,
+        source: SocketAddr,
+        target: Option<SocketAddr>,
+        network: &str,
+        inspect: Inspect,
+    ) -> Option<SocketOwner> {
+        calibox_windows::socket_owner(source, target, network, inspect == Inspect::Process)
+    }
+
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+        Ok(Box::new(calibox_windows::system_proxy(kind, address)?))
     }
 }
 

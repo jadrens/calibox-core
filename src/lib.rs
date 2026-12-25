@@ -422,7 +422,7 @@ impl Runtime {
             "update sources are fixed at startup"
         );
         upgrade::validate(&cfg.config.updates)?;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         ensure!(
             cfg.proxy.system_proxy.is_none(),
             "unsupported system proxy platform"
@@ -482,6 +482,11 @@ impl Runtime {
             );
         }
         resolve_runtime_paths(&cfg)?;
+        #[cfg(windows)]
+        if !check {
+            calibox_windows::set_recovery_dir(cfg.config.data_dir.as_deref());
+            calibox_windows::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
+        }
         let previous = self.current.read().upgrade();
         let mut engine = Engine::build(&cfg, self.os.clone(), check, previous.as_deref())?;
         if !check {
