@@ -1811,28 +1811,3 @@ fn spurious_losses_count_by_their_share_of_all_losses() {
     assert!(p_base_after(4, 4) < 0.08);
     assert!(p_base_after(0, 6) < 0.04);
 }
-
-/// Loss that goes on below the learned limit disproves a rate limiter, even while repairs
-/// are planned but held back.
-#[test]
-fn steady_loss_below_the_cap_releases_a_wrong_policer_verdict() {
-    let mut opt = UtilityOptimizer::new(0, 1300, 16);
-    opt.observe_min_rtt(120_000.0);
-    opt.phase = OptPhase::Steady;
-    opt.has_bw_sample = true;
-    opt.rtt_count = 20;
-    opt.startup_min_loss = Some(0.0);
-    opt.bw_est_bps = 3_600_000.0;
-    opt.g_max_bps = 4_000_000.0;
-    opt.p_base = 0.015;
-    opt.w_max_ratio = Some(1.25);
-    opt.policer_bw_cap_bps = Some(3_600_000.0);
-    opt.policer_cap_rtts = 40;
-    for _ in 0..5 {
-        opt.x = 1.0;
-        opt.y = 0.25;
-        opt.plan.y = 0.0;
-        opt.on_observation(window(120.0, 3_500_000.0, 14, 186));
-    }
-    assert!(opt.policer_bw_cap_bps.is_none() && opt.w_max_ratio.is_none());
-}

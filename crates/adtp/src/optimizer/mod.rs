@@ -968,7 +968,7 @@ impl UtilityOptimizer {
                     let cruising = !self.probing_bw
                         && self.probe_pending == 0
                         && !prev_overpushed
-                        && sent_load <= 1.01
+                        && eff_wire_load <= 1.01
                         && self.policer_cooldown <= 4;
                     if cruising {
                         self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
