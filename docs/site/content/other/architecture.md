@@ -1,40 +1,13 @@
 ---
 title: 架构与构建
-sidebar_position: 4
+sidebar_position: 5
 ---
 
 # 架构与构建
 
 `calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 28 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Target`、`Stream`、`Handler`、`Upstream`）定义在 `crates/core` 中．
 
-## 数据流
-
-```text
-Client / Kernel
-  ├─ TCP/UDP 53 (enable-dns-hijack) ─► calibox-dns (Fake-IP 198.18.0.0/15, 2001:2::/64)
-  └─ Inbounds / proxy.tun
-       ▼
-     Engine
-       1. Fake-IP or redir-host restore
-       2. Sniffer: domain (HTTP / TLS / QUIC)
-       3. Route rules / LuaJIT, first match, with lookups on demand
-       4. Group resolve (select)
-       5. MITM / capture, if turned on
-       6. Dial, through the dialer-proxy chain; QoS, quota and traffic counters
-       ▼
-     DIRECT | REJECT | Outbounds (http(s) / socks5 / ss / ss2022 / hy2 / vless / adtp / wireguard / tailscale / direct-lab)
-```
-
-第 3 步中，只有连接走到需要某项信息的规则时，才会去查询：
-
-| 规则需要 | 处理 |
-| --- | --- |
-| 进程、UID、GID 或 mark | 通过 eBPF 或 `/proc` 查找 |
-| GeoIP、GeoSite 或 ASN 数据 | 从文件载入，只载入一次 |
-| 协议，或嗅探得到的域名 | 从客户端最先发送的数据中识别 |
-| 域名的 IP | DNS 查询，最长 5 秒 |
-
-可以用 [`perf.route`](/docs/config/perf/#perf-route) 修改．如果嗅探到的域名会替换连接目标，则在第 3 步之前读取．`global` 和 `direct` 模式不使用规则．
+核心的启动步骤，以及连接和 DNS 查询的处理顺序，见[启动与流量处理顺序](/docs/other/flow/)．
 
 ## Crate 分层
 

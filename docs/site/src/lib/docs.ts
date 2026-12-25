@@ -247,9 +247,16 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     description: "控制接口的各类端点、调用示例和数据文件．",
     tag: "API",
   },
-  "other/architecture": {
+  "other/flow": {
     category: "other",
     order: 4,
+    title: "启动与流量处理顺序",
+    description: "核心启动和重载的步骤，以及连接、数据包和 DNS 查询依次经过哪些处理．",
+    tag: "流程",
+  },
+  "other/architecture": {
+    category: "other",
+    order: 5,
     title: "架构与构建",
     description: "代码分层、所需权限、构建方法和 systemd 配置．",
     tag: "构建",
@@ -418,9 +425,16 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     description: "Endpoints of the control API, first requests and data files.",
     tag: "API",
   },
-  "other/architecture": {
+  "other/flow": {
     category: "other",
     order: 4,
+    title: "Startup and Traffic Order",
+    description: "The steps of startup and reload, and what connections, packets and DNS queries go through, in order.",
+    tag: "Flow",
+  },
+  "other/architecture": {
+    category: "other",
+    order: 5,
     title: "Architecture & Build",
     description: "Code layers, required capabilities, builds and a systemd unit.",
     tag: "Build",

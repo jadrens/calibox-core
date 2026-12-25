@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 960" width="760" height="960" role="img" aria-label="核心的启动顺序">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#9aa3b2"/></marker></defs>
+<rect x="116" y="1" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<circle cx="139" cy="27" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="31.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">1</text>
+<text x="160" y="23" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">读取命令行参数</text>
+<text x="160" y="41" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">准备日志，进入工作目录</text>
+<line x1="302" y1="53" x2="302" y2="71" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="73" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<circle cx="139" cy="99" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="103.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">2</text>
+<text x="160" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">读取并检查配置文件</text>
+<text x="160" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">命令行参数优先于文件</text>
+<line x1="488" y1="99" x2="546" y2="99" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="73" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">配置有误</text>
+<text x="562" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">报错并退出</text>
+<line x1="302" y1="125" x2="302" y2="143" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="145" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="171" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="175.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">3</text>
+<text x="160" y="167" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">应用已保存的运行时修改</text>
+<text x="160" y="185" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">DNS、TUN 和 allow-lan</text>
+<rect x="102" y="1" width="3" height="196" rx="1.5" fill="#7ba4d9" stroke="none" stroke-width="1"/>
+<text x="0" y="103" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#3f6ea8">读取配置</text>
+<line x1="302" y1="197" x2="302" y2="229" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="231" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<circle cx="139" cy="257" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="261.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">4</text>
+<text x="160" y="253" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">检查系统权限</text>
+<text x="160" y="271" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">权限不足的功能降级或关闭，并写入日志</text>
+<line x1="302" y1="283" x2="302" y2="301" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="303" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<circle cx="139" cy="329" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="333.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">5</text>
+<text x="160" y="325" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">建立引擎</text>
+<text x="160" y="343" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">策略组 → 规则 → DNS → 出站 → 用户 → 嗅探与统计</text>
+<line x1="488" y1="329" x2="546" y2="329" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="303" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="325" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">无法建立</text>
+<text x="562" y="343" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">报错并退出</text>
+<line x1="302" y1="355" x2="302" y2="373" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="375" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="401" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="405.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">6</text>
+<text x="160" y="397" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">载入 TCP 拥塞控制</text>
+<text x="160" y="415" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">配置用到时</text>
+<line x1="302" y1="427" x2="302" y2="445" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="447" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<circle cx="139" cy="473" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="477.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">7</text>
+<text x="160" y="469" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">检查入站设置和 TUN 地址</text>
+<text x="160" y="487" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">TUN 地址不能在 Fake-IP 范围内</text>
+<line x1="488" y1="473" x2="546" y2="473" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="447" width="212" height="52" rx="7" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="562" y="469" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3a4150">--check</text>
+<text x="562" y="487" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">到此结束，跳过第 3、6 步</text>
+<line x1="302" y1="499" x2="302" y2="517" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="519" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="545" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="549.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">8</text>
+<text x="160" y="541" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">启动 eBPF 进程查找</text>
+<text x="160" y="559" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">规则或统计需要进程时</text>
+<rect x="102" y="231" width="3" height="340" rx="1.5" fill="#a993d8" stroke="none" stroke-width="1"/>
+<text x="0" y="399" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#6b52a8">准备</text>
+<text x="0" y="416" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">尚未监听端口</text>
+<line x1="302" y1="571" x2="302" y2="603" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="605" width="372" height="52" rx="7" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
+<circle cx="139" cy="631" r="12" fill="#f7f9fc" stroke="#d4a87a"/>
+<text x="139" y="635.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#99683a">9</text>
+<text x="160" y="627" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">监听端口</text>
+<text x="160" y="645" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">API → DNS → 各个入站</text>
+<line x1="488" y1="631" x2="546" y2="631" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="605" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="627" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">第 9–11 步失败</text>
+<text x="562" y="645" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">全部撤销并退出</text>
+<line x1="302" y1="657" x2="302" y2="675" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="677" width="372" height="52" rx="7" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="703" r="12" fill="#f7f9fc" stroke="#d4a87a"/>
+<text x="139" y="707.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#99683a">10</text>
+<text x="160" y="699" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">建立 TUN</text>
+<text x="160" y="717" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">创建网卡，设置路由和 nftables</text>
+<line x1="302" y1="729" x2="302" y2="747" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="749" width="372" height="52" rx="7" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="775" r="12" fill="#f7f9fc" stroke="#d4a87a"/>
+<text x="139" y="779.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#99683a">11</text>
+<text x="160" y="780" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">设置系统代理</text>
+<rect x="102" y="605" width="3" height="196" rx="1.5" fill="#d4a87a" stroke="none" stroke-width="1"/>
+<text x="0" y="701" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#99683a">启动</text>
+<text x="0" y="718" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">尚未处理流量</text>
+<line x1="302" y1="801" x2="302" y2="833" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="835" width="372" height="52" rx="7" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<circle cx="139" cy="861" r="12" fill="#f7f9fc" stroke="#5fb894"/>
+<text x="139" y="865.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#2c7f5c">12</text>
+<text x="160" y="857" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#2c7f5c">开始处理流量</text>
+<text x="160" y="875" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">所有端口和 TUN 一起开始，同时启动统计和测速</text>
+<line x1="302" y1="887" x2="302" y2="905" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="907" width="372" height="52" rx="7" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<circle cx="139" cy="933" r="12" fill="#f7f9fc" stroke="#5fb894"/>
+<text x="139" y="937.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#2c7f5c">13</text>
+<text x="160" y="938" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#2c7f5c">通知 systemd 已就绪</text>
+<rect x="102" y="835" width="3" height="124" rx="1.5" fill="#5fb894" stroke="none" stroke-width="1"/>
+<text x="0" y="901" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2c7f5c">运行</text>
+</svg>

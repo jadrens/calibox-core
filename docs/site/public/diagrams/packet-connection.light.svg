@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 700" width="760" height="700" role="img" aria-label="一个连接的处理顺序">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#9aa3b2"/></marker></defs>
+<rect x="116" y="1" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="27" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="31.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">1</text>
+<text x="160" y="32" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">检查用户的流量限额</text>
+<line x1="488" y1="27" x2="546" y2="27" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="1" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="23" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">限额已用完</text>
+<text x="562" y="41" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">拒绝</text>
+<line x1="302" y1="53" x2="302" y2="71" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="73" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<circle cx="139" cy="99" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="103.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">2</text>
+<text x="160" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">是 DNS 查询吗？</text>
+<text x="160" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">端口 53，且开启了 enable-dns-hijack</text>
+<line x1="488" y1="99" x2="546" y2="99" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="73" width="212" height="52" rx="7" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
+<text x="562" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">DNS 模块</text>
+<text x="562" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">由核心应答</text>
+<line x1="302" y1="125" x2="302" y2="143" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="145" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<circle cx="139" cy="171" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="175.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">3</text>
+<text x="160" y="167" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">由 IP 找回域名</text>
+<text x="160" y="185" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">Fake-IP，或 DNS 给出过的真实 IP</text>
+<line x1="302" y1="197" x2="302" y2="215" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="217" width="372" height="52" rx="7" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1" stroke-dasharray="4 3"/>
+<circle cx="139" cy="243" r="12" fill="#f7f9fc" stroke="#7ba4d9"/>
+<text x="139" y="247.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#3f6ea8">4</text>
+<text x="160" y="239" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">提前嗅探</text>
+<text x="160" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">仅当必须先知道域名或协议时</text>
+<line x1="488" y1="243" x2="546" y2="243" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="217" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="239" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">Fake-IP 找不到域名</text>
+<text x="562" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">拒绝</text>
+<rect x="102" y="1" width="3" height="268" rx="1.5" fill="#7ba4d9" stroke="none" stroke-width="1"/>
+<text x="0" y="139" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#3f6ea8">识别</text>
+<line x1="302" y1="269" x2="302" y2="301" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="303" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<circle cx="139" cy="329" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="333.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">5</text>
+<text x="160" y="325" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">从上到下匹配规则</text>
+<text x="160" y="343" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">第一条匹配的规则决定出站或策略组</text>
+<line x1="488" y1="329" x2="548" y2="329" stroke="#9aa3b2" stroke-width="1.2" stroke-dasharray="4 3"/>
+<rect x="548" y="303" width="212" height="52" rx="7" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="562" y="325" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#3a4150">规则需要时才查询</text>
+<text x="562" y="343" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">进程、协议、域名的 IP</text>
+<line x1="302" y1="355" x2="302" y2="373" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="375" width="372" height="52" rx="7" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<circle cx="139" cy="401" r="12" fill="#f7f9fc" stroke="#a993d8"/>
+<text x="139" y="405.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#6b52a8">6</text>
+<text x="160" y="406" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6b52a8">由策略组选出节点</text>
+<line x1="488" y1="401" x2="546" y2="401" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="548" y="375" width="212" height="52" rx="7" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="562" y="397" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#b04545">REJECT</text>
+<text x="562" y="415" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">关闭</text>
+<rect x="102" y="303" width="3" height="124" rx="1.5" fill="#a993d8" stroke="none" stroke-width="1"/>
+<text x="0" y="369" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#6b52a8">选择出站</text>
+<path d="M302 427 V443 H273 V451" fill="none" stroke="#9aa3b2" stroke-width="1.2"/>
+<line x1="273" y1="449" x2="273" y2="465" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M302 427 V443 H603 V451" fill="none" stroke="#9aa3b2" stroke-width="1.2"/>
+<line x1="603" y1="449" x2="603" y2="465" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="116" y="467" width="314" height="232" rx="7" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="273" y="490" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#2c7f5c">TCP</text>
+<line x1="128" y1="501" x2="418" y2="501" stroke="#d5dce8" stroke-width="1"/>
+<text x="130" y="520" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">开始统计</text>
+<text x="130" y="538" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">连接出现在面板中</text>
+<line x1="128" y1="549" x2="418" y2="549" stroke="#d5dce8" stroke-width="1"/>
+<text x="130" y="568" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">MITM 与抓包（开启时）</text>
+<text x="130" y="586" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">命中的域名在这里解密</text>
+<line x1="128" y1="597" x2="418" y2="597" stroke="#d5dce8" stroke-width="1"/>
+<text x="130" y="616" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">经由 dialer-proxy 连接节点</text>
+<text x="130" y="634" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">失败则关闭，不改用 DIRECT</text>
+<line x1="128" y1="645" x2="418" y2="645" stroke="#d5dce8" stroke-width="1"/>
+<text x="130" y="664" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">双向转发，直到一方关闭</text>
+<text x="130" y="682" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">普通 DIRECT 由 Linux 内核直接转发</text>
+<rect x="446" y="467" width="314" height="232" rx="7" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="603" y="490" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#2c7f5c">UDP</text>
+<line x1="458" y1="501" x2="748" y2="501" stroke="#d5dce8" stroke-width="1"/>
+<text x="460" y="520" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">经由 dialer-proxy 建立会话</text>
+<text x="460" y="538" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">失败则关闭，不改用 DIRECT</text>
+<line x1="458" y1="549" x2="748" y2="549" stroke="#d5dce8" stroke-width="1"/>
+<text x="460" y="568" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">开始统计</text>
+<text x="460" y="586" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">连接出现在面板中</text>
+<line x1="458" y1="597" x2="748" y2="597" stroke="#d5dce8" stroke-width="1"/>
+<text x="460" y="616" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">逐个转发数据包</text>
+<text x="460" y="634" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">QoS → 统计 → 限额 → 节点</text>
+<line x1="458" y1="645" x2="748" y2="645" stroke="#d5dce8" stroke-width="1"/>
+<text x="460" y="664" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#2f3644">一段时间没有数据包后结束</text>
+<text x="460" y="682" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">udp-session-idle-secs</text>
+<rect x="102" y="467" width="3" height="232" rx="1.5" fill="#5fb894" stroke="none" stroke-width="1"/>
+<text x="0" y="587" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2c7f5c">连接与转发</text>
+</svg>
