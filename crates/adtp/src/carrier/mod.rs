@@ -1,6 +1,8 @@
 //! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-ftcp-driver`, `adtp-ftcp-tun`,
 //! `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ftcp;
 pub mod mimic;
 pub mod obfs;
 #[cfg(target_os = "linux")]

@@ -17,7 +17,6 @@ bytes = "1"
 calibox-transport = { path = "../core" }
 chacha20 = "0.9"
 chacha20poly1305 = "0.10"
-etherparse = "0.21.1"
 hkdf = "0.12"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -37,6 +36,7 @@ libc = "0.2"
 tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
 
 [dev-dependencies]
+etherparse = "0.21.1"
 anyhow = "1"
 async-trait = "0.1"
 calibox-dirtls = { path = "../dirtls" }

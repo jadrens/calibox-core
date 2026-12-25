@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::super::ftcp::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
 use super::RawCarrier;
 use super::nft::{RstGuard, RstScope};
-use super::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use crate::config::{AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig};
 use crate::engine::{AdtpClientPool, AdtpListener};
 

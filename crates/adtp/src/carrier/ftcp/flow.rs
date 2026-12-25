@@ -14,11 +14,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rand::RngCore;
 
-use super::super::tun::DEFAULT_WSCALE_SHIFT;
-use super::segment::{ACK, Header, PSH, RST, SYN};
+use super::segment::{ACK, Header, PSH, RST, SYN, Tcp, WINDOW_SCALE, next_frame};
 
 /// The advertised receive window: every segment says 65535 with this scale.
-const WINDOW: u32 = 65_535 << DEFAULT_WSCALE_SHIFT;
+const WINDOW: u32 = 65_535 << WINDOW_SCALE;
 /// Packets held while the handshake is under way.
 const MAX_PENDING: usize = 32;
 /// A bare ACK is due after this much data without any segment going the other way.
@@ -40,7 +39,7 @@ const TRUSTED_IDLE: Duration = Duration::from_secs(600);
 const GENERATION_AGE: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Role {
+pub(crate) enum Role {
     Client,
     Server,
 }
@@ -50,7 +49,7 @@ fn random_u32() -> u32 {
 }
 
 #[derive(Debug)]
-pub(super) struct Flow {
+pub(crate) struct Flow {
     established: bool,
     /// Our initial sequence number (client flows).
     isn: u32,
@@ -62,8 +61,8 @@ pub(super) struct Flow {
     /// `(peer ISN, our ISN)` of a SYN answered while this flow was up. Taken over only once a
     /// segment proves that the peer received our SYN-ACK.
     reopening: Option<(u32, u32)>,
-    pub(super) local_ip: IpAddr,
-    pub(super) route_checked: Instant,
+    pub(crate) local_ip: IpAddr,
+    pub(crate) route_checked: Instant,
     ip_id: u16,
     flow_label: u32,
     pending: VecDeque<Bytes>,
@@ -76,7 +75,7 @@ pub(super) struct Flow {
 
 /// What a client flow does with a packet.
 #[derive(Debug)]
-pub(super) enum Outgoing {
+pub(crate) enum Outgoing {
     /// Send the packet behind this header.
     Data(Header),
     /// The packet waits for the handshake; send this SYN.
@@ -108,7 +107,7 @@ impl Flow {
         }
     }
 
-    pub(super) fn client(local_ip: IpAddr, now: Instant) -> Self {
+    pub(crate) fn client(local_ip: IpAddr, now: Instant) -> Self {
         Self::new(local_ip, now)
     }
 
@@ -127,12 +126,12 @@ impl Flow {
         self.reopening = None;
     }
 
-    pub(super) fn is_established(&self) -> bool {
+    pub(crate) fn is_established(&self) -> bool {
         self.established
     }
 
     /// Forget the connection and open a new one with the next packet.
-    pub(super) fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.established = false;
         self.isn = random_u32();
         self.snd_nxt = self.isn.wrapping_add(1);
@@ -156,7 +155,7 @@ impl Flow {
     }
 
     /// Header for the next `inner_len`-byte packet of an established flow.
-    pub(super) fn data(
+    pub(crate) fn data(
         &mut self,
         ep: &Endpoint,
         peer: SocketAddr,
@@ -172,7 +171,7 @@ impl Flow {
         h
     }
 
-    pub(super) fn bare_ack(&mut self, ep: &Endpoint, peer: SocketAddr) -> Header {
+    pub(crate) fn bare_ack(&mut self, ep: &Endpoint, peer: SocketAddr) -> Header {
         self.unacked_rx = 0;
         self.header(ep.port, peer, 0, ACK)
     }
@@ -182,7 +181,7 @@ impl Flow {
         self.header(ep.port, peer, ep.mss(peer), SYN)
     }
 
-    pub(super) fn send(
+    pub(crate) fn send(
         &mut self,
         ep: &Endpoint,
         peer: SocketAddr,
@@ -208,7 +207,7 @@ impl Flow {
         }
     }
 
-    pub(super) fn take_pending(&mut self) -> VecDeque<Bytes> {
+    pub(crate) fn take_pending(&mut self) -> VecDeque<Bytes> {
         std::mem::take(&mut self.pending)
     }
 
@@ -249,11 +248,11 @@ impl Flow {
 
 /// The local side of every flow of one carrier.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Endpoint {
-    pub(super) role: Role,
-    pub(super) port: u16,
-    pub(super) mtu_v4: u16,
-    pub(super) mtu_v6: u16,
+pub(crate) struct Endpoint {
+    pub(crate) role: Role,
+    pub(crate) port: u16,
+    pub(crate) mtu_v4: u16,
+    pub(crate) mtu_v6: u16,
 }
 
 impl Endpoint {
@@ -268,25 +267,37 @@ impl Endpoint {
 
 /// A received segment, reduced to what the state machine needs.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Segment {
-    pub(super) peer: SocketAddr,
-    pub(super) local_ip: IpAddr,
-    pub(super) seq: u32,
-    pub(super) ack: u32,
-    pub(super) flags: u8,
-    pub(super) len: usize,
+pub(crate) struct Segment {
+    pub(crate) peer: SocketAddr,
+    pub(crate) local_ip: IpAddr,
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) flags: u8,
+    pub(crate) len: usize,
     /// The payload starts with a complete frame.
-    pub(super) framed: bool,
+    pub(crate) framed: bool,
 }
 
 impl Segment {
+    pub(crate) fn new(peer: SocketAddr, local_ip: IpAddr, tcp: &Tcp, payload: &[u8]) -> Self {
+        Self {
+            peer,
+            local_ip,
+            seq: tcp.seq,
+            ack: tcp.ack,
+            flags: tcp.flags,
+            len: payload.len(),
+            framed: next_frame(payload).is_some(),
+        }
+    }
+
     fn end(&self) -> u32 {
         self.seq.wrapping_add(self.len as u32)
     }
 }
 
 #[derive(Debug)]
-pub(super) enum Verdict {
+pub(crate) enum Verdict {
     Drop,
     /// Hand the payload up, and acknowledge it on its own if `ack`.
     Deliver {
@@ -301,7 +312,7 @@ pub(super) enum Verdict {
 }
 
 /// Peers of one carrier, bounded in number and in idle time.
-pub(super) struct Peers {
+pub(crate) struct Peers {
     /// Peers this side dialled, or whose ADTP handshake authenticated.
     trusted: HashMap<SocketAddr, Flow>,
     /// Everyone else, in two generations. A full or old `young` replaces `old`, which evicts
@@ -313,7 +324,7 @@ pub(super) struct Peers {
 }
 
 impl Peers {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             trusted: HashMap::new(),
             young: HashMap::new(),
@@ -323,7 +334,7 @@ impl Peers {
         }
     }
 
-    pub(super) fn get(&mut self, peer: &SocketAddr) -> Option<&mut Flow> {
+    pub(crate) fn get(&mut self, peer: &SocketAddr) -> Option<&mut Flow> {
         if self.trusted.contains_key(peer) {
             return self.trusted.get_mut(peer);
         }
@@ -340,7 +351,7 @@ impl Peers {
         self.young.insert(peer, flow);
     }
 
-    pub(super) fn insert_trusted(&mut self, peer: SocketAddr, flow: Flow) -> &mut Flow {
+    pub(crate) fn insert_trusted(&mut self, peer: SocketAddr, flow: Flow) -> &mut Flow {
         if self.trusted.len() >= MAX_TRUSTED
             && !self.trusted.contains_key(&peer)
             && let Some(stalest) = self
@@ -361,13 +372,13 @@ impl Peers {
     }
 
     /// The peer's ADTP handshake authenticated: keep it out of reach of floods.
-    pub(super) fn trust(&mut self, peer: &SocketAddr) {
+    pub(crate) fn trust(&mut self, peer: &SocketAddr) {
         if let Some(flow) = self.young.remove(peer).or_else(|| self.old.remove(peer)) {
             self.insert_trusted(*peer, flow);
         }
     }
 
-    pub(super) fn expire(&mut self, now: Instant) {
+    pub(crate) fn expire(&mut self, now: Instant) {
         if now.saturating_duration_since(self.rotated) < GENERATION_AGE {
             return;
         }
@@ -377,12 +388,12 @@ impl Peers {
             .retain(|_, f| now.saturating_duration_since(f.last_active) < TRUSTED_IDLE);
     }
 
-    pub(super) fn syn_deadline(&self) -> Option<Instant> {
+    pub(crate) fn syn_deadline(&self) -> Option<Instant> {
         self.trusted.values().filter_map(Flow::syn_deadline).min()
     }
 
     /// SYNs whose timer has run out.
-    pub(super) fn due_syns(&mut self, ep: &Endpoint, now: Instant) -> Vec<Header> {
+    pub(crate) fn due_syns(&mut self, ep: &Endpoint, now: Instant) -> Vec<Header> {
         self.trusted
             .iter_mut()
             .filter(|(_, f)| f.syn_deadline().is_some_and(|t| t <= now))
@@ -417,7 +428,7 @@ impl Peers {
     }
 
     /// Advance the state machine by one received segment.
-    pub(super) fn on_segment(&mut self, ep: &Endpoint, seg: &Segment, now: Instant) -> Verdict {
+    pub(crate) fn on_segment(&mut self, ep: &Endpoint, seg: &Segment, now: Instant) -> Verdict {
         self.expire(now);
         if seg.flags & RST != 0 {
             return self.on_reset(ep, seg, now);
@@ -453,9 +464,10 @@ impl Peers {
             return Verdict::Drop;
         }
         let Some(flow) = self.get(&seg.peer) else {
-            if ep.role == Role::Server {
-                self.insert_untrusted(seg.peer, Flow::from_data(seg, now));
+            if ep.role == Role::Client {
+                return Verdict::Drop;
             }
+            self.insert_untrusted(seg.peer, Flow::from_data(seg, now));
             return Verdict::Deliver { ack: false };
         };
         flow.last_active = now;
@@ -496,7 +508,7 @@ impl Peers {
         }
         match seg.seq.wrapping_sub(flow.rcv_nxt) {
             0 => {
-                tracing::debug!(peer = %seg.peer, "adtp-ftcp-raw flow reset");
+                tracing::debug!(peer = %seg.peer, "Fake-TCP flow reset");
                 match ep.role {
                     // The next packet opens a new connection from the same port.
                     Role::Client => {

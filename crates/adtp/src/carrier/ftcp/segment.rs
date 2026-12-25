@@ -2,49 +2,51 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use super::super::tun::{DEFAULT_WSCALE_SHIFT, build_handshake_tcp_options};
+const IPPROTO_TCP: u8 = 6;
+/// Window scale of SYN and SYN-ACK: 65535 << 9, about 32 MiB.
+pub(crate) const WINDOW_SCALE: u8 = 9;
 
-pub(super) const SYN: u8 = 0x02;
-pub(super) const RST: u8 = 0x04;
-pub(super) const PSH: u8 = 0x08;
-pub(super) const ACK: u8 = 0x10;
+pub(crate) const SYN: u8 = 0x02;
+pub(crate) const RST: u8 = 0x04;
+pub(crate) const PSH: u8 = 0x08;
+pub(crate) const ACK: u8 = 0x10;
 
 /// Largest header: IPv6 (40) + TCP with SYN options (32).
 const MAX_HEADER: usize = 72;
 
-pub(super) const fn ip_header_len(v6: bool) -> usize {
+pub(crate) const fn ip_header_len(v6: bool) -> usize {
     if v6 { 40 } else { 20 }
 }
 
 /// IP header, TCP header and `u16` length prefix around one inner packet.
-pub(super) const fn overhead(v6: bool) -> usize {
+pub(crate) const fn overhead(v6: bool) -> usize {
     ip_header_len(v6) + 20 + 2
 }
 
 /// Everything that varies between outgoing segments.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Header {
-    pub(super) src: SocketAddr,
-    pub(super) dst: SocketAddr,
-    pub(super) seq: u32,
-    pub(super) ack: u32,
-    pub(super) flags: u8,
+pub(crate) struct Header {
+    pub(crate) src: SocketAddr,
+    pub(crate) dst: SocketAddr,
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) flags: u8,
     /// IPv4 identification.
-    pub(super) ip_id: u16,
+    pub(crate) ip_id: u16,
     /// IPv6 flow label.
-    pub(super) flow_label: u32,
+    pub(crate) flow_label: u32,
     /// MSS option, sent on SYN and SYN-ACK only.
-    pub(super) mss: u16,
+    pub(crate) mss: u16,
 }
 
 /// Encoded headers, to be sent in front of the inner packet.
-pub(super) struct Encoded {
+pub(crate) struct Encoded {
     buf: [u8; MAX_HEADER],
     len: usize,
 }
 
 impl Encoded {
-    pub(super) fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 }
@@ -77,7 +79,7 @@ fn v6_octets(ip: IpAddr) -> [u8; 16] {
 }
 
 fn pseudo_sum(src: IpAddr, dst: IpAddr, tcp_len: usize) -> u64 {
-    let acc = sum(&[0, 0, 0, libc::IPPROTO_TCP as u8], 0);
+    let acc = sum(&[0, 0, 0, IPPROTO_TCP], 0);
     let acc = sum(&(tcp_len as u32).to_be_bytes(), acc);
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => sum(&d.octets(), sum(&s.octets(), acc)),
@@ -85,10 +87,17 @@ fn pseudo_sum(src: IpAddr, dst: IpAddr, tcp_len: usize) -> u64 {
     }
 }
 
+/// MSS, SACK permitted, three NOPs and window scale. Without timestamps, because PAWS would drop
+/// reordered packets.
+pub(crate) fn handshake_options(mss: u16) -> [u8; 12] {
+    let [hi, lo] = mss.to_be_bytes();
+    [2, 4, hi, lo, 4, 2, 1, 1, 1, 3, 3, WINDOW_SCALE]
+}
+
 /// Encode the headers for `inner` (empty for SYN, SYN-ACK and bare ACK), including the length
 /// prefix and the full TCP checksum. The IPv4 header checksum is left to the kernel, which
 /// always writes it for header-included raw sockets.
-pub(super) fn encode(h: &Header, inner: &[u8]) -> Encoded {
+pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     let mut buf = [0u8; MAX_HEADER];
     let ip = ip_header_len(h.dst.is_ipv6());
     let syn = h.flags & SYN != 0;
@@ -103,14 +112,14 @@ pub(super) fn encode(h: &Header, inner: &[u8]) -> Encoded {
             buf[4..6].copy_from_slice(&h.ip_id.to_be_bytes());
             buf[6] = 0x40; // don't fragment
             buf[8] = 64;
-            buf[9] = libc::IPPROTO_TCP as u8;
+            buf[9] = IPPROTO_TCP;
             buf[12..16].copy_from_slice(&s.octets());
             buf[16..20].copy_from_slice(&d.octets());
         }
         (s, d) => {
             buf[..4].copy_from_slice(&(0x6000_0000 | (h.flow_label & 0xf_ffff)).to_be_bytes());
             buf[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
-            buf[6] = libc::IPPROTO_TCP as u8;
+            buf[6] = IPPROTO_TCP;
             buf[7] = 64;
             buf[8..24].copy_from_slice(&v6_octets(s));
             buf[24..40].copy_from_slice(&v6_octets(d));
@@ -127,7 +136,7 @@ pub(super) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     tcp[13] = h.flags;
     tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
     if syn {
-        tcp[20..32].copy_from_slice(&build_handshake_tcp_options(h.mss, DEFAULT_WSCALE_SHIFT));
+        tcp[20..32].copy_from_slice(&handshake_options(h.mss));
     }
     if prefix != 0 {
         tcp[tcp_header..].copy_from_slice(&(inner.len() as u16).to_be_bytes());
@@ -137,18 +146,31 @@ pub(super) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     Encoded { buf, len: end }
 }
 
-/// Fields of a received TCP header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Tcp {
-    pub(super) src_port: u16,
-    pub(super) dst_port: u16,
-    pub(super) seq: u32,
-    pub(super) ack: u32,
-    pub(super) flags: u8,
-    pub(super) header_len: usize,
+/// A complete IP packet, for a device that does not fill in the IPv4 header checksum.
+pub(crate) fn packet(h: &Header, inner: &[u8]) -> Vec<u8> {
+    let head = encode(h, inner);
+    let mut out = Vec::with_capacity(head.len + inner.len());
+    out.extend_from_slice(head.as_slice());
+    out.extend_from_slice(inner);
+    if h.dst.is_ipv4() {
+        let checksum = !fold(sum(&out[..20], 0));
+        out[10..12].copy_from_slice(&checksum.to_ne_bytes());
+    }
+    out
 }
 
-pub(super) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
+/// Fields of a received TCP header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tcp {
+    pub(crate) src_port: u16,
+    pub(crate) dst_port: u16,
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) flags: u8,
+    pub(crate) header_len: usize,
+}
+
+pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
     let h = seg.first_chunk::<20>()?;
     let header_len = usize::from(h[12] >> 4) * 4;
     if header_len < 20 || header_len > seg.len() {
@@ -165,21 +187,35 @@ pub(super) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
 }
 
 /// Source, destination and TCP offset of an IPv4 packet as a raw socket delivers it.
-pub(super) fn parse_ipv4(pkt: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
+pub(crate) fn parse_ipv4(pkt: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
     let h = pkt.first_chunk::<20>()?;
     let len = usize::from(h[0] & 0x0f) * 4;
-    if h[0] >> 4 != 4 || len < 20 || len > pkt.len() || h[9] != libc::IPPROTO_TCP as u8 {
+    if h[0] >> 4 != 4 || len < 20 || len > pkt.len() || h[9] != IPPROTO_TCP {
         return None;
     }
     let ip = |at: usize| IpAddr::from([h[at], h[at + 1], h[at + 2], h[at + 3]]);
     Some((ip(12), ip(16), len))
 }
 
+/// Source, destination and TCP segment of an IP packet.
+pub(crate) fn parse_ip(pkt: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
+    if pkt.first()? >> 4 == 4 {
+        let (src, dst, at) = parse_ipv4(pkt)?;
+        let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        return Some((src, dst, pkt.get(at..total)?));
+    }
+    let h = pkt.first_chunk::<40>()?;
+    let ip = |at: usize| <[u8; 16]>::try_from(&h[at..at + 16]).ok().map(IpAddr::from);
+    let len = usize::from(u16::from_be_bytes([h[4], h[5]]));
+    (h[0] >> 4 == 6 && h[6] == IPPROTO_TCP).then_some(())?;
+    Some((ip(8)?, ip(24)?, pkt.get(40..40 + len)?))
+}
+
 /// Verify the checksum of a segment that [`parse_tcp`] accepted.
 ///
 /// Segments that never crossed a wire (loopback, veth, a VM's virtio NIC) and segments merged
 /// by GRO carry only the pseudo-header sum, so that form is valid as well.
-pub(super) fn checksum_ok(src: IpAddr, dst: IpAddr, seg: &[u8]) -> bool {
+pub(crate) fn checksum_ok(src: IpAddr, dst: IpAddr, seg: &[u8]) -> bool {
     let pseudo = pseudo_sum(src, dst, seg.len());
     u16::from_ne_bytes([seg[16], seg[17]]) == fold(pseudo) || fold(sum(seg, pseudo)) == 0xffff
 }
@@ -188,7 +224,7 @@ pub(super) fn checksum_ok(src: IpAddr, dst: IpAddr, seg: &[u8]) -> bool {
 ///
 /// Segments sent as one packet each may arrive merged, so a payload holds any number of frames.
 /// Nothing after a malformed frame can be trusted; framing restarts with the next segment.
-pub(super) fn next_frame(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn next_frame(payload: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = payload.split_first_chunk::<2>()?;
     let len = usize::from(u16::from_be_bytes(*len));
     if len == 0 {
@@ -199,7 +235,8 @@ pub(super) fn next_frame(payload: &[u8]) -> Option<(&[u8], &[u8])> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::tun::{decode_faketcp_ip_packet, encode_faketcp_ip_packet};
+    use etherparse::PacketBuilder;
+
     use super::*;
 
     fn header(v6: bool, flags: u8) -> Header {
@@ -220,13 +257,30 @@ mod tests {
         }
     }
 
-    fn packet(h: &Header, inner: &[u8]) -> Vec<u8> {
-        [encode(h, inner).as_slice(), inner].concat()
+    /// The same segment from an independent encoder.
+    fn reference(h: &Header, payload: &[u8]) -> Vec<u8> {
+        let ip = match (h.src.ip(), h.dst.ip()) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => PacketBuilder::ipv4(s.octets(), d.octets(), 64),
+            (IpAddr::V6(s), IpAddr::V6(d)) => PacketBuilder::ipv6(s.octets(), d.octets(), 64),
+            _ => unreachable!(),
+        };
+        let mut tcp = ip.tcp(h.src.port(), h.dst.port(), h.seq, u16::MAX);
+        if h.flags & SYN != 0 {
+            tcp = tcp.syn().options_raw(&handshake_options(h.mss)).unwrap();
+        }
+        if h.flags & ACK != 0 {
+            tcp = tcp.ack(h.ack);
+        }
+        if h.flags & PSH != 0 {
+            tcp = tcp.psh();
+        }
+        let mut out = Vec::new();
+        tcp.write(&mut out, payload).unwrap();
+        out
     }
 
-    /// The other Fake-TCP carriers define the wire format: every byte must match theirs.
     #[test]
-    fn segments_are_byte_identical_to_the_tun_carrier() {
+    fn segments_match_an_independent_encoder() {
         for v6 in [false, true] {
             for flags in [SYN, SYN | ACK, ACK, PSH | ACK] {
                 for len in [0usize, 1, 2, 3, 1399, 1400] {
@@ -239,30 +293,21 @@ mod tests {
                     } else {
                         [&(len as u16).to_be_bytes()[..], &inner].concat()
                     };
-                    let h = header(v6, flags);
-                    let mut ours = packet(&h, &inner);
-                    let mut theirs = encode_faketcp_ip_packet(
-                        h.src,
-                        h.dst,
-                        h.seq,
-                        h.ack,
-                        flags & SYN != 0,
-                        flags & ACK != 0,
-                        flags & PSH != 0,
-                        false,
-                        65535,
-                        h.mss,
-                        DEFAULT_WSCALE_SHIFT,
-                        &framed,
-                    )
-                    .unwrap();
-                    if !v6 {
-                        // The kernel fills in the IPv4 header checksum.
-                        ours[10..12].fill(0);
-                        theirs[10..12].fill(0);
+                    let mut h = header(v6, flags);
+                    if flags & ACK == 0 {
+                        h.ack = 0;
                     }
-                    assert_eq!(ours, theirs, "v6={v6} flags={flags:#x} len={len}");
-                    assert!(decode_faketcp_ip_packet(&ours).is_some());
+                    let ours = packet(&h, &inner);
+                    assert_eq!(
+                        ours,
+                        reference(&h, &framed),
+                        "v6={v6} flags={flags:#x} len={len}"
+                    );
+                    let (src, dst, tcp) = parse_ip(&ours).unwrap();
+                    assert_eq!((src, dst), (h.src.ip(), h.dst.ip()));
+                    let at = parse_tcp(tcp).unwrap().header_len;
+                    assert_eq!(&tcp[at..], framed);
+                    assert!(parse_ip(&ours[..ours.len() - 1]).is_none());
                 }
             }
         }
