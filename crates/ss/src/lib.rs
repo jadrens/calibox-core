@@ -117,7 +117,11 @@ pub enum SsTransport<T> {
         #[serde(default)]
         config: Box<T>,
     },
-    AdtpFtcpMimic {
+    AdtpUdpObfs {
+        #[serde(default)]
+        config: Box<T>,
+    },
+    AdtpFtcpDriver {
         #[serde(default)]
         config: Box<T>,
     },
@@ -144,7 +148,8 @@ impl<T> SsTransport<T> {
         match self {
             Self::AdtpUdp { .. } => Some(calibox_adtp::CarrierKind::Udp),
             Self::AdtpUdpQuic { .. } => Some(calibox_adtp::CarrierKind::UdpQuic),
-            Self::AdtpFtcpMimic { .. } => Some(calibox_adtp::CarrierKind::FtcpMimic),
+            Self::AdtpUdpObfs { .. } => Some(calibox_adtp::CarrierKind::UdpObfs),
+            Self::AdtpFtcpDriver { .. } => Some(calibox_adtp::CarrierKind::FtcpDriver),
             Self::AdtpFtcpTun { .. } => Some(calibox_adtp::CarrierKind::FtcpTun),
             Self::AdtpFtcpRaw { .. } => Some(calibox_adtp::CarrierKind::FtcpRaw),
             _ => None,
@@ -270,7 +275,8 @@ pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
         }
         SsTransport::AdtpUdp { config: adtp_cfg }
         | SsTransport::AdtpUdpQuic { config: adtp_cfg }
-        | SsTransport::AdtpFtcpMimic { config: adtp_cfg }
+        | SsTransport::AdtpUdpObfs { config: adtp_cfg }
+        | SsTransport::AdtpFtcpDriver { config: adtp_cfg }
         | SsTransport::AdtpFtcpTun { config: adtp_cfg }
         | SsTransport::AdtpFtcpRaw { config: adtp_cfg } => {
             let mut cfg = (**adtp_cfg).clone();
@@ -347,7 +353,7 @@ fn prepare_adtp_client_config(
         if bind.interface.is_some() {
             ensure!(
                 adtp_cfg.carrier.supports_interface_name(),
-                "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+                "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
             );
         }
     }
@@ -369,7 +375,7 @@ fn prepare_adtp_server_config_with_mark(
     if let Some(iface) = interface {
         ensure!(
             adtp_cfg.carrier.supports_interface_name(),
-            "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+            "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
         );
         adtp_cfg.bind = adtp_cfg.bind.with_interface(Some(iface));
     }
@@ -658,8 +664,12 @@ pub async fn prepare_with_options(
             cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
             (plugin::ServerPlugin::None, Some(cfg))
         }
-        SsTransport::AdtpFtcpMimic { config: mut cfg } => {
-            cfg.carrier = calibox_adtp::CarrierKind::FtcpMimic;
+        SsTransport::AdtpUdpObfs { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpObfs;
+            (plugin::ServerPlugin::None, Some(cfg))
+        }
+        SsTransport::AdtpFtcpDriver { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::FtcpDriver;
             (plugin::ServerPlugin::None, Some(cfg))
         }
         SsTransport::AdtpFtcpTun { config: mut cfg } => {
@@ -869,8 +879,12 @@ fn build_client(
             cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
             (plugin::ClientPlugin::None, Some(cfg))
         }
-        SsTransport::AdtpFtcpMimic { config: mut cfg } => {
-            cfg.carrier = calibox_adtp::CarrierKind::FtcpMimic;
+        SsTransport::AdtpUdpObfs { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpObfs;
+            (plugin::ClientPlugin::None, Some(cfg))
+        }
+        SsTransport::AdtpFtcpDriver { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::FtcpDriver;
             (plugin::ClientPlugin::None, Some(cfg))
         }
         SsTransport::AdtpFtcpTun { config: mut cfg } => {
@@ -911,7 +925,7 @@ fn build_client(
                 if bind.interface.is_some() {
                     ensure!(
                         adtp_cfg.carrier.supports_interface_name(),
-                        "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+                        "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
                     );
                 }
                 let mut check_cfg = (*adtp_cfg).clone();
@@ -1186,7 +1200,7 @@ mod tests {
             "cipher": "2022-blake3-aes-128-gcm",
             "password": ss_key,
             "transport": {
-                "type": "adtp-ftcp-mimic",
+                "type": "adtp-ftcp-driver",
                 "config": { "psk": psk }
             }
         }))?;
@@ -1258,7 +1272,7 @@ mod tests {
 
         // Fake-TCP inbound rejects interface-name and preserves fallback routing_mark
         let mut mimic_srv = calibox_adtp::ServerConfig::default();
-        mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpMimic;
+        mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpDriver;
         assert!(
             prepare_adtp_server_config_with_mark(mimic_srv.clone(), listen, Some("eth0"), None, 0)
                 .is_err()

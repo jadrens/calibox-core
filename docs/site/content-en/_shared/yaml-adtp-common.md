@@ -1,3 +1,4 @@
+# obfs-password: '<password>'         # 4-4096 bytes, the same on both ends. Required by adtp-udp-obfs only
 mode: fec                             # fec | retransmit. Default: fec
 dial: 0                               # -100 less loss, 100 more speed, fec only. Default: 0
 startup: normal                       # conservative | normal | aggressive | insane. Default: normal
@@ -43,8 +44,9 @@ max-rate-bps: 0                       # Ceiling of the sending rate in bytes per
 mtu:                                  # Packet size of ADTP
   initial: 1380                       # At least 1200. Default: 1380
   max: 1460                           # Up to 9000. Default: 1460
-# ebpf-iface: eth0                    # Only adtp-ftcp-mimic. Default: found from the routes
-# ebpf-object: built-in               # Only adtp-ftcp-mimic. Default: built-in
+# driver-type: default                # Only adtp-ftcp-driver. default | ebpf. Default: default
+# driver-iface: eth0                  # Only adtp-ftcp-driver. Default: found from the routes
+# ebpf-object: built-in               # Only adtp-ftcp-driver. Default: built-in
 # tun-name: adtp0                     # Only adtp-ftcp-tun. Default: chosen automatically
 # tun-ip: '100.127.250.1/30'          # Only adtp-ftcp-tun. Default: a free 100.127.x.1/30
 max-streams: 256                      # Streams per connection. Default: 256

@@ -58,12 +58,12 @@ Client / Kernel
 
 | 功能 | 权限 |
 | --- | --- |
-| 高位端口普通入站、`adtp-udp`、`adtp-udp-quic`、`proxy.tun.file-descriptor` | 无需特权 |
+| 高位端口普通入站、`adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic`、`proxy.tun.file-descriptor` | 无需特权 |
 | 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
 | `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
 | `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
-| `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
+| `adtp-ftcp-driver`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
 | `adtp-ftcp-raw`（原始套接字 + `nf_tables`） | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal`（eBPF `struct_ops`） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF 进程查找（[`perf.route`](/docs/config/perf/#perf-route)） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |

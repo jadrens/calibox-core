@@ -1,6 +1,6 @@
 //! Userspace Fake-TCP over raw sockets (`adtp-ftcp-raw`).
 //!
-//! Same wire format as `adtp-ftcp-mimic` and `adtp-ftcp-tun`, without eBPF, a TUN device or
+//! Same wire format as `adtp-ftcp-driver` and `adtp-ftcp-tun`, without eBPF, a TUN device or
 //! NAT. The carrier builds whole IP packets for a header-included raw socket and reads the
 //! peer's segments from a raw TCP socket with a port filter. Three kernel objects belong to a
 //! carrier, all of them tied to its file descriptors:

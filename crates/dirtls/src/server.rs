@@ -264,7 +264,7 @@ pub(crate) fn prepare_adtp_server_config_with_mark(
     if let Some(iface) = interface {
         ensure!(
             cfg.carrier.supports_interface_name(),
-            "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
+            "VLESS ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
         );
         cfg.bind = cfg.bind.with_interface(Some(iface));
     }

@@ -7,26 +7,40 @@ use super::protocol::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-udp-quic`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, or
+/// `adtp-ftcp-raw`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
     UdpQuic,
-    FtcpMimic,
+    UdpObfs,
+    FtcpDriver,
     FtcpTun,
     FtcpRaw,
 }
 
 impl CarrierKind {
     /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
-    /// `ebpf-iface` and `tun-name` instead.
+    /// `driver-iface` and `tun-name` instead.
     pub fn supports_interface_name(self) -> bool {
-        matches!(self, Self::Udp | Self::UdpQuic | Self::FtcpRaw)
+        matches!(
+            self,
+            Self::Udp | Self::UdpObfs | Self::UdpQuic | Self::FtcpRaw
+        )
     }
 }
 
-/// eBPF object source for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+/// Kernel driver of `adtp-ftcp-driver`. `Default` picks the best one available, eBPF today.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriverType {
+    #[default]
+    Default,
+    Ebpf,
+}
+
+/// eBPF object source for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EbpfObject {
     #[default]
@@ -181,7 +195,8 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-udp-quic`, `adtp-ftcp-mimic` and `adtp-ftcp-tun`.
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver` and
+/// `adtp-ftcp-tun`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
@@ -190,15 +205,19 @@ pub struct CarrierOptions {
     /// Keys of `adtp-udp-quic`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
-    /// Physical NIC name for `adtp-ftcp-mimic` eBPF TC/XDP attachment (auto-detected if `None`).
-    pub ebpf_iface: Option<String>,
-    /// eBPF object for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+    /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    /// Kernel driver of `adtp-ftcp-driver`.
+    pub driver_type: DriverType,
+    /// Physical NIC name for `adtp-ftcp-driver` eBPF TC/XDP attachment (auto-detected if `None`).
+    pub driver_iface: Option<String>,
+    /// eBPF object for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
     pub ebpf_object: EbpfObject,
     /// Dedicated TUN device name for `adtp-ftcp-tun` (optional, auto-assigned if `None`).
     pub tun_name: Option<String>,
     /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `adtp-ftcp-tun` (auto-allocated if `None`).
     pub tun_ip: Option<TunIpCidr>,
-    /// Allow a server-side `adtp-ftcp-mimic` listener to also accept plain `adtp-udp` packets on the same port.
+    /// Allow a server-side `adtp-ftcp-driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
     /// Optional socket/egress binding (interface, source IP, routing mark).
     #[serde(skip)]
@@ -224,27 +243,51 @@ impl CarrierOptions {
                 "adtp-udp-quic transport requires a psk".into(),
             ));
         }
-        if carrier != CarrierKind::FtcpMimic {
-            if self.ebpf_iface.is_some() {
+        match &self.obfs_password {
+            Some(_) if carrier != CarrierKind::UdpObfs => {
                 return Err(AdtpError::InvalidConfig(
-                    "ebpf-iface is only valid on adtp-ftcp-mimic transport".into(),
+                    "obfs-password is only valid on adtp-udp-obfs transport".into(),
+                ));
+            }
+            None if carrier == CarrierKind::UdpObfs => {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-udp-obfs transport requires obfs-password".into(),
+                ));
+            }
+            Some(password) if !(4..=4096).contains(&password.len()) => {
+                return Err(AdtpError::InvalidConfig(
+                    "obfs-password must be 4 to 4096 bytes".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        if carrier != CarrierKind::FtcpDriver {
+            if self.driver_type != DriverType::Default {
+                return Err(AdtpError::InvalidConfig(
+                    "driver-type is only valid on adtp-ftcp-driver transport".into(),
+                ));
+            }
+            if self.driver_iface.is_some() {
+                return Err(AdtpError::InvalidConfig(
+                    "driver-iface is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
             if !self.ebpf_object.is_built_in() {
                 return Err(AdtpError::InvalidConfig(
-                    "ebpf-object is only valid on adtp-ftcp-mimic transport".into(),
+                    "ebpf-object is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
             if self.allow_udp_fallback {
                 return Err(AdtpError::InvalidConfig(
-                    "allow-udp-fallback is only valid on adtp-ftcp-mimic transport".into(),
+                    "allow-udp-fallback is only valid on adtp-ftcp-driver transport".into(),
                 ));
             }
-        } else if let Some(ref iface) = self.ebpf_iface
+        } else if let Some(ref iface) = self.driver_iface
             && iface.trim().is_empty()
         {
             return Err(AdtpError::InvalidConfig(
-                "ebpf-iface cannot be empty".into(),
+                "driver-iface cannot be empty".into(),
             ));
         }
 

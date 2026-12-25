@@ -175,6 +175,8 @@ pub struct UtilityOptimizer {
     // tail-drops during RTT k+1 after `x` has already snapped back to ~1.0x)
     pub(super) prev_rtt_x: f64,
     pub(super) prev_rtt_wire_load: f64,
+    /// Packets lost in the latest observation, or half of the previous value if larger.
+    recent_lost: f64,
     pub(super) prev_rtt_was_cold_start: bool,
 
     // SPSA slow-loop state
@@ -299,6 +301,7 @@ impl UtilityOptimizer {
             d0_win_rtts: 0,
             prev_rtt_x: 1.0,
             prev_rtt_wire_load: 1.0,
+            recent_lost: 0.0,
             prev_rtt_was_cold_start: false,
             spsa_state: SpsaState::Idle,
             spsa_cooldown: 6,
@@ -433,10 +436,13 @@ impl UtilityOptimizer {
         }
         // Confirmed late physical arrivals prove prior "loss" was pure reordering:
         // decay `p_fast`/`p_slow`/`p_base` immediately so pure-reorder links don't hold stale FEC.
-        let steps = count.min(6) as i32;
-        self.p_fast *= 0.60_f64.powi(steps);
-        self.p_slow *= 0.72_f64.powi(steps);
-        self.p_base *= 0.70_f64.powi(steps);
+        // Weigh them against all recent losses: a few late arrivals among many real
+        // losses must not erase the loss rate of the path.
+        let count = count as f64;
+        let steps = count.min(6.0 * count / self.recent_lost.max(count));
+        self.p_fast *= 0.60_f64.powf(steps);
+        self.p_slow *= 0.72_f64.powf(steps);
+        self.p_base *= 0.70_f64.powf(steps);
         if self.p_fast < 0.001 && self.p_slow < 0.002 {
             self.p_fast = 0.0;
             self.p_slow = 0.0;
@@ -488,6 +494,7 @@ impl UtilityOptimizer {
     /// Feed a new RTT / `FEC_ACK` observation and run the 3-timescale update.
     pub fn on_observation(&mut self, obs: UtilityObservation) -> OptimizerDecision {
         self.last_feats = None;
+        self.recent_lost = (self.recent_lost * 0.5).max(obs.phys_lost as f64);
         let _ = self.observe(obs);
         self.refresh_plan();
         self.decision()
@@ -812,6 +819,7 @@ impl UtilityOptimizer {
         // An application-limited sender did not put `x > 1` on the wire: judging its losses as
         // overshoot would misread random loss as a policer cliff and hold FEC off for 6 RTTs.
         let cur_x = self.x;
+        let sent_y = self.output_y();
         let pushed_x = if raw_app_lim { cur_x.min(1.0) } else { cur_x };
         let wire_load = pushed_x * (1.0 + self.y);
         let prev_overpushed = self.prev_rtt_x > 1.12;
@@ -929,15 +937,22 @@ impl UtilityOptimizer {
             // Skip updating wireless loss estimators during the first 2 RTTs of RACK drain
             // immediately following a shallow-policer cliff (`policer_cooldown >= 5`).
             if !policer_cliff && self.policer_cooldown < 5 {
+                // Losses are only our own overshoot if the load was really sent: `y` may be
+                // planned but held back, and then hides the loss rate of the path.
+                let sent_load = if prev_overpushed {
+                    eff_wire_load
+                } else {
+                    pushed_x * (1.0 + sent_y)
+                };
                 let loss_for_fec = if cold_start_ceiling_hit {
                     self.p_base.max(0.01)
                 } else if !is_ultra_low_rtt
                     && eff_q_us < 8_000.0
                     && (!rate_growing || prev_overpushed)
-                    && eff_wire_load > 1.12
+                    && sent_load > 1.12
                     && prev_bw >= 1_200_000.0
                 {
-                    let overshoot = ((eff_wire_load - 1.05) / eff_wire_load).max(0.0);
+                    let overshoot = ((sent_load - 1.05) / sent_load).max(0.0);
                     (instant_loss - overshoot).max(self.p_base)
                 } else {
                     instant_loss
@@ -972,7 +987,7 @@ impl UtilityOptimizer {
                             self.policer_cooldown = 0;
                         }
                     }
-                } else if (eff_wire_load <= 1.08
+                } else if (sent_load <= 1.08
                     || (self.phase == OptPhase::ColdStart
                         && !cold_start_ceiling_hit
                         && prev_bw < 1_500_000.0))
@@ -1239,6 +1254,13 @@ impl UtilityOptimizer {
             };
             let default_rounds = if self.long_feedback_path() {
                 default_rounds.max((4.0 * self.d0_us / OBS_WINDOW_MAX_US).ceil().min(32.0) as u16)
+            } else {
+                default_rounds
+            };
+            // Without a queue the plateau decides when the rate stopped growing: loss slows
+            // the opening, and ending it halfway leaves only slow probes to climb the rest.
+            let default_rounds = if eff_q_us < 4_000.0 {
+                default_rounds * 2
             } else {
                 default_rounds
             };

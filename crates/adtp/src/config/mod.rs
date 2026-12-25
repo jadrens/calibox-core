@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
 
-pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, HopPorts, TunIpCidr};
+pub use carrier::{CarrierKind, CarrierOptions, DriverType, EbpfObject, HopPorts, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
@@ -38,7 +38,10 @@ pub struct ClientConfig {
     pub bind: calibox_transport::net::BindOptions,
     /// Server name an observer sees in the ClientHello of `adtp-udp-quic`.
     pub sni: Option<String>,
-    pub ebpf_iface: Option<String>,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    pub driver_type: DriverType,
+    pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
@@ -97,7 +100,9 @@ impl Default for ClientConfig {
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
             sni: None,
-            ebpf_iface: None,
+            obfs_password: None,
+            driver_type: DriverType::Default,
+            driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
@@ -135,7 +140,9 @@ impl ClientConfig {
         CarrierOptions {
             sni: self.sni.clone(),
             psks: self.psk.into_iter().collect(),
-            ebpf_iface: self.ebpf_iface.clone(),
+            obfs_password: self.obfs_password.clone(),
+            driver_type: self.driver_type,
+            driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
@@ -283,11 +290,14 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
-    pub ebpf_iface: Option<String>,
+    /// Password of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
+    pub driver_type: DriverType,
+    pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-mimic` on the same UDP port.
+    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
     pub replay_window_ms: u64,
@@ -328,7 +338,9 @@ impl Default for ServerConfig {
             psks: Vec::new(),
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
-            ebpf_iface: None,
+            obfs_password: None,
+            driver_type: DriverType::Default,
+            driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
@@ -364,7 +376,9 @@ impl ServerConfig {
         CarrierOptions {
             sni: None,
             psks: self.psks.clone(),
-            ebpf_iface: self.ebpf_iface.clone(),
+            obfs_password: self.obfs_password.clone(),
+            driver_type: self.driver_type,
+            driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,

@@ -187,8 +187,8 @@ impl Node {
         }
         match self.transport_type() {
             Some(
-                t @ ("adtp-udp" | "adtp-udp-quic" | "adtp-ftcp-mimic" | "adtp-ftcp-tun"
-                | "adtp-ftcp-raw"),
+                t @ ("adtp-udp" | "adtp-udp-obfs" | "adtp-udp-quic" | "adtp-ftcp-driver"
+                | "adtp-ftcp-tun" | "adtp-ftcp-raw"),
             ) => Some(t),
             _ => None,
         }
@@ -210,7 +210,8 @@ impl Node {
         transport.insert("type".into(), Value::String("adtp-udp".into()));
         if let Some(Value::Object(cfg)) = transport.get_mut("config") {
             for key in [
-                "ebpf-iface",
+                "driver-type",
+                "driver-iface",
                 "ebpf-object",
                 "tun-name",
                 "tun-ip",
@@ -295,8 +296,9 @@ impl Node {
                 ttype.as_deref(),
                 Some(
                     "adtp-udp"
+                        | "adtp-udp-obfs"
                         | "adtp-udp-quic"
-                        | "adtp-ftcp-mimic"
+                        | "adtp-ftcp-driver"
                         | "adtp-ftcp-tun"
                         | "adtp-ftcp-raw"
                 )

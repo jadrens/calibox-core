@@ -4,6 +4,10 @@ ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密�
 
 可选值为 `none`、`auto`、`auto-fast`、`chacha20-poly1305`、`aes-128-gcm`、`chacha8-poly1305`、`chacha12-poly1305` 和 `chacha8-lite`．
 
+**`obfs-password`**: `string`
+
+`adtp-udp-obfs` 的加扰口令，长度为 `4–4096` 字节，两端必须一致．使用 `adtp-udp-obfs` 时必填，不能用于其他传输．建议使用随机生成的长口令．它只用来隐藏报文特征，不能代替 `cipher`．
+
 **`mode`**: `string`
 
 丢包恢复方式．可选值为 `fec`（前向纠错）和 `retransmit`（纯重传）．默认为 `fec`．
@@ -99,9 +103,13 @@ FEC 参数．可选．仅用于 `fec` 模式．
 
 ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`initial` 至少为 `1200`，`max` 最大为 `9000`．
 
-**`ebpf-iface` / `ebpf-object`**: `string`
+**`driver-type`**: `string`
 
-eBPF 挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-mimic`．省略网卡时按路由探测，eBPF 对象默认为 `built-in`．
+用哪种内核驱动构造 Fake-TCP．可选值为 `default` 和 `ebpf`．默认为 `default`，由 calibox 选择，目前即 `ebpf`．仅用于 `adtp-ftcp-driver`．
+
+**`driver-iface` / `ebpf-object`**: `string`
+
+驱动挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-driver`．省略网卡时按路由探测，eBPF 对象默认为 `built-in`．
 
 **`tun-name` / `tun-ip`**: `string`
 

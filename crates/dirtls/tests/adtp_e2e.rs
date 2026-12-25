@@ -383,3 +383,209 @@ async fn vless_over_adtp_udp_quic_with_one_and_several_sockets() -> Result<()> {
     udp_echo_task.abort();
     Ok(())
 }
+
+type Datagrams = Arc<std::sync::Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
+
+/// Forwards UDP to `server` and keeps the datagrams of both directions with the client address.
+async fn spawn_udp_tap(server: SocketAddr) -> Result<(SocketAddr, Datagrams)> {
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = front.local_addr()?;
+    let seen = Datagrams::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let mut backs = std::collections::HashMap::new();
+        let mut buf = [0u8; 65_535];
+        while let Ok((n, client)) = front.recv_from(&mut buf).await {
+            log.lock().unwrap().push((client, buf[..n].to_vec()));
+            let back = match backs.entry(client) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                    back.connect(server).await?;
+                    let (front, reader, log) = (front.clone(), back.clone(), log.clone());
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 65_535];
+                        while let Ok(n) = reader.recv(&mut buf).await {
+                            log.lock().unwrap().push((client, buf[..n].to_vec()));
+                            let _ = front.send_to(&buf[..n], client).await;
+                        }
+                    });
+                    entry.insert(back)
+                }
+            };
+            let _ = back.send(&buf[..n]).await;
+        }
+        anyhow::Ok(())
+    });
+    Ok((addr, seen))
+}
+
+fn vless_obfs_outbound(port: u16, uuid: &str, password: &str, sockets: u8) -> Result<Outbound> {
+    let proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": port,
+        "uuid": uuid,
+        "transport": {
+            "type": "adtp-udp-obfs",
+            "config": {
+                "obfs-password": password,
+                "sockets": sockets,
+                "handshake-timeout-ms": 5000
+            }
+        }
+    }))?;
+    Outbound::new_with_perf(proxy, None)
+}
+
+async fn echo_once(outbound: &Outbound, echo: SocketAddr, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut stream = outbound
+        .connect(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: echo.ip().to_string(),
+            port: echo.port(),
+            source: "127.0.0.1:10003".parse()?,
+            ingress: Default::default(),
+        })
+        .await?;
+    stream.write_all(payload).await?;
+    stream.shutdown().await?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await?;
+    Ok(reply)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_over_adtp_udp_obfs_with_one_and_several_sockets() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let uuid = "44444444-5555-6666-7777-888888888888";
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "uuid": uuid }],
+        "transport": {
+            "type": "adtp-udp-obfs",
+            "config": { "obfs-password": "end to end password" }
+        }
+    }))?;
+    let server = Server::new_with_perf(inbound, None)?;
+    let bound = server.bind("127.0.0.1:0".parse()?).await?;
+    let listen_addr = bound.local_addr()?;
+    let serve_task = tokio::spawn(async move {
+        let _ = server
+            .serve(bound, "vless-obfs-in".into(), Arc::new(DirectLoopback))
+            .await;
+    });
+    let payload = vec![0u8; 128 * 1024];
+    let expected = [b"ECHO:", payload.as_slice()].concat();
+
+    for sockets in [1u8, 3] {
+        let (tap_addr, seen) = spawn_udp_tap(listen_addr).await?;
+        let outbound = vless_obfs_outbound(tap_addr.port(), uuid, "end to end password", sockets)?;
+        timeout(Duration::from_secs(60), async {
+            loop {
+                assert_eq!(echo_once(&outbound, echo_addr, &payload).await?, expected);
+                let clients: std::collections::HashSet<_> =
+                    seen.lock().unwrap().iter().map(|(from, _)| *from).collect();
+                if clients.len() >= usize::from(sockets) {
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await??;
+
+        // Zeros over ADTP without a cipher: nothing of them or of the headers may show.
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 100);
+        for at in 0..22 {
+            let values: std::collections::HashSet<_> =
+                seen.iter().filter_map(|(_, data)| data.get(at)).collect();
+            assert!(values.len() > 16, "byte {at} has {} values", values.len());
+        }
+        for (_, data) in seen.iter() {
+            assert!(!data.windows(16).any(|w| w == [0; 16]));
+        }
+    }
+
+    // The transfer that follows on the same server socket proves that these were handled.
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut state = 1u64;
+    for _ in 0..100 {
+        let junk: Vec<u8> = (0..64)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        probe.send_to(&junk, listen_addr).await?;
+    }
+    let outbound = vless_obfs_outbound(listen_addr.port(), uuid, "end to end password", 1)?;
+    let reply = timeout(
+        Duration::from_secs(20),
+        echo_once(&outbound, echo_addr, b"after junk"),
+    )
+    .await??;
+    assert_eq!(reply, b"ECHO:after junk");
+    let mut buf = [0u8; 2048];
+    assert!(probe.try_recv_from(&mut buf).is_err());
+
+    let stranger = vless_obfs_outbound(listen_addr.port(), uuid, "some other password", 1)?;
+    let refused = timeout(
+        Duration::from_secs(20),
+        echo_once(&stranger, echo_addr, b"hello"),
+    )
+    .await?;
+    assert!(refused.is_err());
+
+    serve_task.abort();
+    echo_task.abort();
+    Ok(())
+}
+
+#[test]
+fn adtp_udp_obfs_needs_a_password_on_both_sides() -> Result<()> {
+    let uuid = "44444444-5555-6666-7777-888888888888";
+    for (transport, config, ok) in [
+        ("adtp-udp-obfs", serde_json::json!({}), false),
+        (
+            "adtp-udp-obfs",
+            serde_json::json!({ "obfs-password": "abc" }),
+            false,
+        ),
+        (
+            "adtp-udp-obfs",
+            serde_json::json!({ "obfs-password": "abcd" }),
+            true,
+        ),
+        (
+            "adtp-udp",
+            serde_json::json!({ "obfs-password": "abcd" }),
+            false,
+        ),
+    ] {
+        let transport = serde_json::json!({ "type": transport, "config": config });
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "users": [{ "uuid": uuid }],
+            "transport": transport
+        }))?;
+        assert_eq!(
+            Server::new_with_perf(inbound, None).is_ok(),
+            ok,
+            "{transport}"
+        );
+        for server in ["127.0.0.1", "adtp.example.invalid"] {
+            let proxy: Proxy = serde_json::from_value(serde_json::json!({
+                "server": server,
+                "port": 443,
+                "uuid": uuid,
+                "transport": transport
+            }))?;
+            assert_eq!(
+                Outbound::new_with_perf(proxy, None).is_ok(),
+                ok,
+                "{transport}"
+            );
+        }
+    }
+    Ok(())
+}
