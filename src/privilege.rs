@@ -2,13 +2,12 @@
 
 use anyhow::{Result, bail};
 use calibox_config::{
-    AdtpFtcpAction, AdtpFtcpPolicy, Config, IcmpPrivilegePolicy, Inbound, PortConflictPolicy,
-    PrivilegedPortPolicy, ResolvedOnUnprivileged, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy,
-    TproxyPrivilegePolicy, TunPrivilegePolicy,
+    AdtpFtcpAction, Config, IcmpPrivilegePolicy, Inbound, Node, PortConflictPolicy, Privilege,
+    PrivilegedPortPolicy, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy, TproxyPrivilegePolicy,
+    TunPrivilegePolicy,
 };
 use calibox_transport::privilege::{Capabilities, RuntimeWarning};
 use calibox_tun::ForwardIcmp;
-use serde_json::Value;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -33,41 +32,6 @@ fn ips_collide(a: IpAddr, b: IpAddr) -> bool {
         (IpAddr::V4(x), IpAddr::V4(y)) => x.is_unspecified() || y.is_unspecified(),
         (IpAddr::V6(x), IpAddr::V6(y)) => x.is_unspecified() || y.is_unspecified(),
         (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified(),
-    }
-}
-
-fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
-    match inbound.node.adtp_transport_type() {
-        Some("adtp-udp") => return (false, true),
-        Some("adtp-udp-obfs") => return (false, true),
-        Some("adtp-udp-quic") => return (false, true),
-        Some("adtp-ftcp-driver") => return (true, true),
-        Some("adtp-ftcp-tun" | "adtp-ftcp-raw") => return (true, false),
-        _ => {}
-    }
-    match inbound.node.kind.as_str() {
-        "hy2" | "wireguard" => (false, true),
-        "ss" | "ss2022" => (
-            true,
-            inbound
-                .node
-                .option("enable-udp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        ),
-        "tproxy" => (
-            inbound
-                .node
-                .option("enable-tcp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            inbound
-                .node
-                .option("enable-udp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        ),
-        _ => (true, false),
     }
 }
 
@@ -130,7 +94,7 @@ impl PortTracker {
     }
 
     fn reserve_inbound(&mut self, ib: &Inbound) {
-        let (uses_tcp, uses_udp) = inbound_transports(ib);
+        let (uses_tcp, uses_udp) = ib.node.listen_networks();
         let ip = ib.listen.ip();
         let port = ib.listen.port();
         if uses_tcp {
@@ -143,12 +107,6 @@ impl PortTracker {
             self.insert_range(ip, Proto::Udp, first, last);
         }
     }
-}
-
-fn inbound_needs_adtp_degrade(ib: &Inbound, caps: &Capabilities) -> bool {
-    ib.node
-        .adtp_transport_type()
-        .is_some_and(|t| !can_run_adtp_transport(t, caps))
 }
 
 fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Option<u16>> {
@@ -173,34 +131,11 @@ fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Opt
     }
 }
 
-fn adtp_required_caps(transport: &str) -> &'static [&'static str] {
-    match transport {
-        "adtp-ftcp-driver" => &["CAP_BPF", "CAP_NET_ADMIN"],
-        "adtp-ftcp-tun" => &["CAP_NET_ADMIN", "/dev/net/tun"],
-        "adtp-ftcp-raw" => &["CAP_NET_RAW", "CAP_NET_ADMIN"],
-        _ => &[],
-    }
-}
-
-fn adtp_policy_for<'a>(
-    transport: &str,
-    policy: &'a ResolvedOnUnprivileged,
-) -> Option<&'a AdtpFtcpPolicy> {
-    match transport {
-        "adtp-ftcp-driver" => Some(&policy.adtp_ftcp_driver),
-        "adtp-ftcp-tun" => Some(&policy.adtp_ftcp_tun),
-        "adtp-ftcp-raw" => Some(&policy.adtp_ftcp_raw),
-        _ => None,
-    }
-}
-
-fn can_run_adtp_transport(transport: &str, caps: &Capabilities) -> bool {
-    match transport {
-        "adtp-ftcp-driver" => caps.can_adtp_ftcp_driver(),
-        "adtp-ftcp-tun" => caps.can_adtp_ftcp_tun(),
-        "adtp-ftcp-raw" => caps.can_adtp_ftcp_raw(),
-        _ => true,
-    }
+/// The privilege that the ADTP transport of a node needs and this process does not have.
+fn missing_privilege(node: &Node, caps: &Capabilities) -> Option<(String, &'static Privilege)> {
+    let transport = node.adtp_transport()?;
+    let privilege = transport.privilege.as_ref()?;
+    (!(privilege.available)(caps)).then(|| (transport.name.to_owned(), privilege))
 }
 
 fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
@@ -303,7 +238,7 @@ pub(crate) fn apply_unprivileged_policy(
         );
     }
     for ib in &cfg.inbounds {
-        if !inbound_needs_adtp_degrade(ib, caps)
+        if missing_privilege(&ib.node, caps).is_none()
             && (caps.net_bind_service || ib.listen.port() >= 1024)
         {
             occupied_ports.reserve_inbound(ib);
@@ -312,16 +247,10 @@ pub(crate) fn apply_unprivileged_policy(
 
     // 2. ADTP Fake-TCP carriers (`adtp-ftcp-driver` / `-tun` / `-raw`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
-        let Some(transport) = node.adtp_transport_type().map(str::to_owned) else {
+        let Some((transport, privilege)) = missing_privilege(node, caps) else {
             continue;
         };
-        if can_run_adtp_transport(&transport, caps) {
-            continue;
-        }
-        let Some(adtp_policy) = adtp_policy_for(&transport, &policy) else {
-            continue;
-        };
-        let req_caps = adtp_required_caps(&transport);
+        let (req_caps, adtp_policy) = (privilege.needs, (privilege.policy)(&policy));
         match adtp_policy.action {
             AdtpFtcpAction::Error => {
                 bail!(
@@ -457,19 +386,11 @@ pub(crate) fn apply_unprivileged_policy(
 
     let mut kept_inbounds = Vec::with_capacity(cfg.inbounds.len());
     for mut inbound in cfg.inbounds.drain(..) {
-        let Some(transport) = inbound.node.adtp_transport_type().map(str::to_owned) else {
+        let Some((transport, privilege)) = missing_privilege(&inbound.node, caps) else {
             kept_inbounds.push(inbound);
             continue;
         };
-        if can_run_adtp_transport(&transport, caps) {
-            kept_inbounds.push(inbound);
-            continue;
-        }
-        let Some(adtp_policy) = adtp_policy_for(&transport, &policy) else {
-            kept_inbounds.push(inbound);
-            continue;
-        };
-        let req_caps = adtp_required_caps(&transport);
+        let (req_caps, adtp_policy) = (privilege.needs, (privilege.policy)(&policy));
         match adtp_policy.action {
             AdtpFtcpAction::Error => {
                 bail!(
@@ -542,7 +463,7 @@ pub(crate) fn apply_unprivileged_policy(
                 } else {
                     inbound.node.set_transport_adtp_udp();
                 }
-                let (uses_tcp, uses_udp) = inbound_transports(&inbound);
+                let (uses_tcp, uses_udp) = inbound.node.listen_networks();
                 if !occupied_ports.try_reserve_single(
                     inbound.listen.ip(),
                     uses_tcp,
@@ -788,7 +709,7 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    let (uses_tcp, uses_udp) = inbound_transports(&ib);
+                    let (uses_tcp, uses_udp) = ib.node.listen_networks();
                     let hop_ranges = parse_hy2_hop_ranges(&ib);
                     let hop_conflict = hop_ranges.iter().any(|&(first, last)| {
                         occupied_ports.conflicts(old.ip(), Proto::Udp, first, last)
@@ -1151,6 +1072,7 @@ pub(crate) fn apply_unprivileged_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::path::Path;
 
     fn parse_cfg(yaml: &str) -> Config {
@@ -1218,7 +1140,10 @@ route: ['MATCH,node-mimic']
             apply_unprivileged_policy(&mut cfg_udp, &Capabilities::unprivileged(false)).unwrap();
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0].action, "fallback-udp");
-        assert_eq!(cfg_udp.outbounds[0].adtp_transport_type(), Some("adtp-udp"));
+        assert_eq!(
+            cfg_udp.outbounds[0].adtp_transport().map(|t| t.name),
+            Some("adtp-udp")
+        );
         assert_eq!(cfg_udp.outbounds[0].server_port(), Some(1443));
 
         let mut cfg_tcp = parse_cfg(
@@ -1276,7 +1201,10 @@ route: ['MATCH,node-raw']
         for policy in ["adtp-ftcp-raw: fallback-udp", "adtp-ftcp: fallback-udp"] {
             let mut cfg = raw(policy);
             assert_eq!(apply_unprivileged_policy(&mut cfg, &caps).unwrap().len(), 1);
-            assert_eq!(cfg.outbounds[0].adtp_transport_type(), Some("adtp-udp"));
+            assert_eq!(
+                cfg.outbounds[0].adtp_transport().map(|t| t.name),
+                Some("adtp-udp")
+            );
         }
         let mut cfg = raw("adtp-ftcp-raw: disable");
         apply_unprivileged_policy(&mut cfg, &caps).unwrap();
@@ -1523,7 +1451,10 @@ route: ['MATCH,DIRECT']
             .find(|i| i.node.name == "adtp-in")
             .unwrap();
         assert_eq!(adtp_in.listen.port(), 1443);
-        assert_eq!(adtp_in.node.adtp_transport_type(), Some("adtp-udp"));
+        assert_eq!(
+            adtp_in.node.adtp_transport().map(|t| t.name),
+            Some("adtp-udp")
+        );
         assert_eq!(
             warns
                 .iter()

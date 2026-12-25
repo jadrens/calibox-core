@@ -1,44 +1,12 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::{Config, Inbound, users, validate::validate_interface_name};
-
-fn relative_paths(base: &Path, options: &mut Map<String, Value>, keys: &[&str]) -> Result<()> {
-    for key in keys {
-        if let Some(Value::String(path)) = options.get_mut(*key) {
-            if path.trim().is_empty() {
-                continue;
-            }
-            *path = base
-                .join(&*path)
-                .to_str()
-                .context("invalid config path")?
-                .to_owned();
-        }
-    }
-    Ok(())
-}
-
-fn resolve_tls_paths(base: &Path, tls: &mut Map<String, Value>) -> Result<()> {
-    relative_paths(
-        base,
-        tls,
-        &[
-            "ca-file",
-            "client-ca-file",
-            "client-cert-file",
-            "client-key-file",
-        ],
-    )?;
-    if let Some(certs) = tls.get_mut("certs").and_then(Value::as_array_mut) {
-        for cert in certs.iter_mut().filter_map(Value::as_object_mut) {
-            relative_paths(base, cert, &["cert-file", "key-file"])?;
-        }
-    }
-    Ok(())
-}
+use crate::{
+    Config, Inbound, Protocol, Role, paths::resolve_tls_paths, users,
+    validate::validate_interface_name,
+};
 
 fn is_yaml_config_path(path: &Path) -> bool {
     if matches!(
@@ -52,101 +20,6 @@ fn is_yaml_config_path(path: &Path) -> bool {
         return false;
     };
     name.ends_with(".new") && (name.contains(".yaml.") || name.contains(".yml."))
-}
-
-fn resolve_sip003_plugin_opts_paths(base: &Path, raw: &str) -> Result<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut escaped = false;
-    for ch in raw.chars() {
-        if escaped {
-            cur.push('\\');
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            ';' => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if escaped {
-        cur.push('\\');
-    }
-    parts.push(cur);
-
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        // Find first unescaped '='.
-        let mut eq_idx = None;
-        let mut esc = false;
-        for (idx, ch) in part.char_indices() {
-            if esc {
-                esc = false;
-                continue;
-            }
-            if ch == '\\' {
-                esc = true;
-            } else if ch == '=' {
-                eq_idx = Some(idx);
-                break;
-            }
-        }
-        let Some(eq) = eq_idx else {
-            out.push(part);
-            continue;
-        };
-        let raw_key = &part[..eq];
-        let raw_val = &part[eq + 1..];
-        let key = unescape_sip003(raw_key);
-        if matches!(key.as_str(), "certificate" | "cert" | "private-key" | "key") {
-            let val = unescape_sip003(raw_val);
-            if !val.trim().is_empty() && !val.trim_start().starts_with("-----BEGIN") {
-                let resolved = base
-                    .join(&val)
-                    .to_str()
-                    .context("invalid config path")?
-                    .to_owned();
-                out.push(format!("{raw_key}={}", escape_sip003(&resolved)));
-                continue;
-            }
-        }
-        out.push(part);
-    }
-    Ok(out.join(";"))
-}
-
-fn unescape_sip003(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else {
-            out.push(ch);
-        }
-    }
-    if escaped {
-        out.push('\\');
-    }
-    out
-}
-
-fn escape_sip003(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(ch, '\\' | ';' | '=') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 impl Config {
@@ -212,7 +85,7 @@ impl Config {
                     "invalid outbound routing-mark {mark}"
                 );
             }
-            if node.kind == "reject" {
+            if node.role() == Role::Reject {
                 ensure!(
                     node.interface_name.is_none()
                         && node.bind_address.is_none()
@@ -248,84 +121,8 @@ impl Config {
             if let Some(tls) = options.get_mut("tls").and_then(Value::as_object_mut) {
                 resolve_tls_paths(base, tls)?;
             }
-            if matches!(node.kind.as_str(), "vless" | "ss" | "ss2022")
-                && let Some(transport) = options.get_mut("transport").and_then(Value::as_object_mut)
-            {
-                let kind = transport
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                match (kind.as_deref(), transport.get_mut("config")) {
-                    (Some("tls"), Some(Value::Object(cfg))) if node.kind == "vless" => {
-                        resolve_tls_paths(base, cfg)?;
-                    }
-                    (Some("wss"), Some(Value::Object(cfg))) if node.kind == "vless" => {
-                        if let Some(tls) = cfg.get_mut("tls").and_then(Value::as_object_mut) {
-                            resolve_tls_paths(base, tls)?;
-                        }
-                    }
-                    (Some("adtp-ftcp-driver"), Some(Value::Object(cfg))) => {
-                        if let Some(Value::String(obj)) = cfg.get_mut("ebpf-object")
-                            && !obj.trim().is_empty()
-                            && obj.trim() != "built-in"
-                        {
-                            *obj = base
-                                .join(&*obj)
-                                .to_str()
-                                .context("invalid config path")?
-                                .to_owned();
-                        }
-                    }
-                    (Some("ws-plug-v2ray"), Some(Value::Object(opts)))
-                        if matches!(node.kind.as_str(), "ss" | "ss2022") =>
-                    {
-                        for key in ["certificate", "cert", "private-key", "key"] {
-                            if let Some(Value::String(path)) = opts.get_mut(key)
-                                && !path.trim().is_empty()
-                                && !path.trim_start().starts_with("-----BEGIN")
-                            {
-                                *path = base
-                                    .join(&*path)
-                                    .to_str()
-                                    .context("invalid config path")?
-                                    .to_owned();
-                            }
-                        }
-                    }
-                    (Some("ws-plug-v2ray"), Some(Value::String(raw)))
-                        if matches!(node.kind.as_str(), "ss" | "ss2022") =>
-                    {
-                        *raw = resolve_sip003_plugin_opts_paths(base, raw)?;
-                    }
-                    (Some("tcp-plug-sip003"), Some(Value::Object(cfg)))
-                        if matches!(node.kind.as_str(), "ss" | "ss2022") =>
-                    {
-                        if let Some(Value::String(raw)) = cfg.get_mut("opts") {
-                            *raw = resolve_sip003_plugin_opts_paths(base, raw)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if node.kind == "tailscale" {
-                relative_paths(base, options, &["state-dir", "ca-file"])?;
-            }
-            if matches!(node.kind.as_str(), "wireguard" | "tailscale")
-                && let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut)
-            {
-                for server in servers {
-                    if let Value::String(raw) = server {
-                        *raw = calibox_dns::resolve_ca_in_spec(raw, base);
-                    }
-                }
-            }
-            if node.kind == "hy2" {
-                if let Some(security) = options.get_mut("security").and_then(Value::as_object_mut)
-                    && security.get("type").and_then(Value::as_str) == Some("masque")
-                    && let Some(masque) = security.get_mut("config").and_then(Value::as_object_mut)
-                {
-                    relative_paths(base, masque, &["dir"])?;
-                }
+            if let Some(protocol) = Protocol::find(&node.kind) {
+                (protocol.resolve_paths)(base, options)?;
             }
         }
         Ok(cfg)

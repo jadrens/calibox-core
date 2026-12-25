@@ -256,13 +256,9 @@ impl<'a> Directory<'a> {
         if single.is_none() && list.is_none() {
             return Ok(Vec::new());
         }
-        let protocol = match kind {
-            "http" | "https" | "socks5" | "mixed" => Protocol::Basic,
-            "ss" | "ss2022" => Protocol::Shadowsocks,
-            "hy2" => Protocol::Hy2,
-            "vless" => Protocol::Vless,
-            _ => bail!("user references unsupported for this protocol"),
-        };
+        let login = crate::Protocol::find(kind)
+            .and_then(|protocol| protocol.login)
+            .context("user references unsupported for this protocol")?;
         ensure!(
             !["auth", "username", "password", "short-password", "uuid"]
                 .iter()
@@ -276,7 +272,7 @@ impl<'a> Directory<'a> {
         let mut has_missing_short_id = false;
         if let Some(reference) = single {
             ensure!(
-                !inbound || protocol == Protocol::Shadowsocks,
+                !inbound || login == Login::Shadowsocks,
                 "single-user reference on inbound is not supported; use users list"
             );
             ensure!(
@@ -284,14 +280,14 @@ impl<'a> Directory<'a> {
                 "user and users are mutually exclusive"
             );
             let user = self.resolve(reference)?;
-            protocol.write_auth(user, &mut updates, false)?;
+            login.write_auth(user, &mut updates, false)?;
             if inbound {
                 names.push(Some(Arc::from(user.name.as_str())));
             }
             short_ids.extend(user.short_id.as_deref());
         } else if let Some(entries) = list {
             ensure!(
-                inbound && protocol != Protocol::Shadowsocks,
+                inbound && login != Login::Shadowsocks,
                 "user lists unsupported here"
             );
             let mut expanded = entries.clone();
@@ -307,13 +303,13 @@ impl<'a> Directory<'a> {
                 ensure!(
                     fields
                         .keys()
-                        .all(|key| protocol == Protocol::Vless && key == "transconf-override"),
+                        .all(|key| login == Login::Vless && key == "transconf-override"),
                     "unexpected field or credential override at users[{index}]"
                 );
                 let user = self
                     .resolve(&reference)
                     .with_context(|| format!("users[{index}]"))?;
-                protocol
+                login
                     .write_auth(user, fields, true)
                     .with_context(|| format!("users[{index}]"))?;
                 names.push(Some(Arc::from(user.name.as_str())));
@@ -323,10 +319,10 @@ impl<'a> Directory<'a> {
                     has_missing_short_id = true;
                 }
             }
-            protocol.check_identities(&expanded)?;
+            login.check_identities(&expanded)?;
             updates.insert("users".into(), Value::Array(expanded));
         }
-        if protocol == Protocol::Vless {
+        if login == Login::Vless {
             apply_short_ids(
                 options,
                 &mut updates,
@@ -341,15 +337,16 @@ impl<'a> Directory<'a> {
     }
 }
 
+/// The kind of credentials that a protocol takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Protocol {
+pub(crate) enum Login {
     Basic,
     Shadowsocks,
     Hy2,
     Vless,
 }
 
-impl Protocol {
+impl Login {
     fn write_auth(self, user: &User, fields: &mut Options, in_list: bool) -> Result<()> {
         match self {
             Self::Basic => {
@@ -386,7 +383,7 @@ impl Protocol {
     // attribution depend on the protocol's lookup order.
     fn check_identities(self, entries: &[Value]) -> Result<()> {
         #[derive(PartialEq, Eq, Hash)]
-        enum Login<'a> {
+        enum Identity<'a> {
             Basic(&'a str, &'a str),
             Hy2(&'a str),
             Vless(Uuid),
@@ -400,9 +397,9 @@ impl Protocol {
                     .filter(|s| !s.is_empty())
                     .with_context(|| format!("missing {key} at users[{index}]"))
             };
-            let login = match self {
-                Self::Basic => Login::Basic(required("username")?, required("password")?),
-                Self::Hy2 => Login::Hy2(required("auth")?),
+            let identity = match self {
+                Self::Basic => Identity::Basic(required("username")?, required("password")?),
+                Self::Hy2 => Identity::Hy2(required("auth")?),
                 Self::Vless => {
                     ensure!(
                         entry.get("short-id").is_none() && entry.get("short-ids").is_none(),
@@ -411,11 +408,11 @@ impl Protocol {
                     let uuid = Uuid::try_parse(required("uuid")?)
                         .ok()
                         .with_context(|| format!("invalid uuid at users[{index}]"))?;
-                    Login::Vless(uuid)
+                    Identity::Vless(uuid)
                 }
                 Self::Shadowsocks => bail!("user lists unsupported for Shadowsocks"),
             };
-            ensure!(seen.insert(login), "duplicate login at users[{index}]");
+            ensure!(seen.insert(identity), "duplicate login at users[{index}]");
         }
         Ok(())
     }

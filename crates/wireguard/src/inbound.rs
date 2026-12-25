@@ -249,7 +249,7 @@ pub fn prepare(
     tcp_buffer: u32,
     relay_buffer: usize,
     handler: Arc<dyn Handler>,
-) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     config.check()?;
     let socket = calibox_transport::net::bind_udp_with_interface(listen, interface)?;
     calibox_transport::net::tune_udp_socket(&socket, 4 * 1024 * 1024);

@@ -1,7 +1,9 @@
 mod loader;
 mod node;
+mod paths;
 mod perf;
 mod privilege;
+mod protocol;
 mod types;
 mod users;
 mod validate;
@@ -19,6 +21,7 @@ pub use privilege::{
     PortFormula, PrivilegedPortPolicy, ResolvedOnUnprivileged, SocketBindPrivilegePolicy,
     TcpCcPrivilegePolicy, TproxyPrivilegePolicy, TunPrivilegePolicy, UnprivilegedDefault,
 };
+pub use protocol::{ADTP, AdtpTransport, Network, PROTOCOLS, Privilege, Protocol, Role, Udp};
 pub use types::{
     ApiConfig, Artifact, BindAddresses, Binding, Config, CoreConfig, Inbound, LogLevel, Mode,
     PersistConfig, Proxy, ResolvedStatsConfig, StatsConfig, Tun, UpdateInterval, Updates,
