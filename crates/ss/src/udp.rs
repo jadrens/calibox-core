@@ -570,7 +570,12 @@ fn is_transient_udp_io_error(err: &std::io::Error) -> bool {
                 | libc::EHOSTDOWN
         )
     );
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let transient_os = matches!(
+        err.raw_os_error(),
+        Some(10040 | 10050 | 10051 | 10052 | 10054 | 10055 | 10060 | 10061 | 10064 | 10065)
+    );
+    #[cfg(not(any(unix, windows)))]
     let transient_os = false;
     transient_kind || transient_os
 }
@@ -1161,6 +1166,15 @@ mod tests {
         }
         #[cfg(unix)]
         assert!(reply_sent(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)), 10).is_ok());
+        #[cfg(windows)]
+        {
+            for code in [10040, 10052, 10054, 10055] {
+                assert!(
+                    reply_sent(Err(std::io::Error::from_raw_os_error(code)), 10).is_ok(),
+                    "WSA error {code}"
+                );
+            }
+        }
         assert!(reply_sent(Ok(10), 10).is_ok());
         assert!(reply_sent(Ok(9), 10).is_err());
         assert!(reply_sent(Err(ErrorKind::PermissionDenied.into()), 10).is_err());

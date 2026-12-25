@@ -33,9 +33,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex},
-    net::TcpStream,
     time::timeout,
 };
 use x25519_dalek::PublicKey;
@@ -236,6 +237,7 @@ impl Outbound {
         Ok(self)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) async fn dial_tcp(&self) -> Result<TcpStream> {
         let (host, port) = (&self.server, self.port);
         Ok(self.upstream.connect_tcp(host, port, &self.options).await?)

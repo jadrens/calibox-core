@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -21,7 +23,9 @@ use crate::config::TunIpCidr;
 use crate::error::{AdtpError, Result};
 
 use super::ftcp::Stack;
-use super::ftcp::flow::{Endpoint, Outgoing, Role, Segment};
+#[cfg(target_os = "linux")]
+use super::ftcp::flow::{Endpoint, Role};
+use super::ftcp::flow::{Outgoing, Segment};
 use super::ftcp::segment::{next_frame, packet, parse_ip, parse_tcp};
 #[cfg(target_os = "linux")]
 use super::tun_nft::{TunNatMode, TunNftGuard};
@@ -50,7 +54,7 @@ pub struct TunCarrier {
     mtu: u16,
     stack: Stack,
     rx: tokio::sync::Mutex<Rx>,
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     dev: tun_rs::AsyncDevice,
     #[cfg(target_os = "linux")]
     _nft_guard: Option<TunNftGuard>,
@@ -202,54 +206,18 @@ impl TunCarrier {
                 _sysctl_guard: sysctl_guard,
             })
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(not(target_os = "linux"))]
         {
-            let mut builder = tun_rs::DeviceBuilder::new().mtu(1500);
-            if let Some(ref name) = opts.tun_name {
-                builder = builder.name(name);
-            }
-            let (local_ip, prefix_opt) = match opts.tun_ip {
-                Some(cidr) => (cidr.addr, Some(cidr.prefix_len)),
-                None => (bind_addr.ip(), None),
-            };
-            match local_ip {
-                IpAddr::V4(v4) => {
-                    let prefix = prefix_opt.unwrap_or(24);
-                    builder = builder.ipv4(v4, prefix, None);
-                }
-                IpAddr::V6(v6) => {
-                    let prefix = prefix_opt.unwrap_or(64);
-                    builder = builder.ipv6(v6, prefix);
-                }
-            }
-            let dev = builder.build_async().map_err(AdtpError::Io)?;
-            let port = if bind_addr.port() == 0 {
-                45_000
-            } else {
-                bind_addr.port()
-            };
-            let stack_addr = SocketAddr::new(local_ip, port);
-            Ok(Self {
-                reported_addr: stack_addr,
-                stack_addr,
-                mtu: 1460,
-                stack: stack(is_server, stack_addr.port(), 1460, opts.enable_tfo),
-                rx: rx(),
-                dev,
-            })
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = (bind_addr, is_server, opts);
+            let _ = (bind_addr, is_server, peer_hint, opts);
             Err(AdtpError::Unsupported(
-                "tun-rs carrier is not enabled on this target; use VpnService fd or UDP backend"
+                "adtp-ftcp-tun requires Linux kernel nf_tables NAT; use adtp-udp on this platform"
                     .into(),
             ))
         }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 impl TunCarrier {
     async fn device_send(&self, pkt: &[u8]) -> io::Result<()> {
         self.dev.send(pkt).await.map(drop)
@@ -260,7 +228,7 @@ impl TunCarrier {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 impl TunCarrier {
     async fn device_send(&self, _pkt: &[u8]) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -371,6 +339,7 @@ impl PacketCarrier for TunCarrier {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn stack(is_server: bool, port: u16, mtu: u16, fast_open: bool) -> Stack {
     Stack::new(
         Endpoint {
@@ -387,6 +356,7 @@ fn stack(is_server: bool, port: u16, mtu: u16, fast_open: bool) -> Stack {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn rx() -> tokio::sync::Mutex<Rx> {
     tokio::sync::Mutex::new(Rx {
         buf: vec![0; 65_536],

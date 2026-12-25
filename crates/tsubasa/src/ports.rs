@@ -212,9 +212,7 @@ pub fn bind_udp_reuseport(
     let _ = reuse_port;
 
     if let Some(iface) = interface {
-        calibox_transport::net::validate_interface_name(iface)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        sock.bind_device(Some(iface.as_bytes()))?;
+        calibox_transport::net::bind_interface(&sock, iface)?;
     }
 
     sock.bind(&addr.into())?;

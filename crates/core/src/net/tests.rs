@@ -5,12 +5,12 @@ use std::{
     time::Duration,
 };
 
-#[cfg(unix)]
-mod unix_tests {
+mod net_tests {
     use super::super::PRESSURE_LOCK;
     use super::*;
     use crate::net::io::{accept_error_is_fatal, pressure, record_result, resolve_udp_buffer_size};
 
+    #[cfg(unix)]
     #[test]
     fn accept_retries_errors_of_the_pending_connection() {
         for code in [
@@ -36,16 +36,40 @@ mod unix_tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_accept_error_classification() {
+        for code in [10053, 10054, 10050, 10051, 10060, 10065] {
+            assert!(
+                !accept_error_is_fatal(&stdio::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        for code in [10009, 10014, 10022, 10038, 10045] {
+            assert!(
+                accept_error_is_fatal(&stdio::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+    }
+
     #[test]
     fn backoff_recovers_and_preserves_other_errors() {
         let _guard = PRESSURE_LOCK.blocking_lock();
-        let normal = stdio::Error::from_raw_os_error(libc::ECONNREFUSED);
+        #[cfg(unix)]
+        let (normal_code, exhausted_codes): (i32, &[i32]) = (
+            libc::ECONNREFUSED,
+            &[libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM],
+        );
+        #[cfg(windows)]
+        let (normal_code, exhausted_codes): (i32, &[i32]) = (10061, &[10024, 10055]);
+        let normal = stdio::Error::from_raw_os_error(normal_code);
         assert!(!pressure::record(&normal));
         assert_eq!(
             record_result::<()>(Err(normal)).unwrap_err().raw_os_error(),
-            Some(libc::ECONNREFUSED)
+            Some(normal_code)
         );
-        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        for &code in exhausted_codes {
             assert!(pressure::record(&stdio::Error::from_raw_os_error(code)));
             assert_eq!(
                 check_capacity().unwrap_err().kind(),
@@ -171,7 +195,10 @@ mod unix_tests {
         assert!(validate_interface_name("").is_err());
         assert!(validate_interface_name(" eth0").is_err());
         assert!(validate_interface_name("eth/0").is_err());
+        #[cfg(unix)]
         assert!(validate_interface_name("0123456789abcdef").is_err());
+        #[cfg(windows)]
+        assert!(validate_interface_name("以太网").is_ok());
 
         let empty = BindOptions::default();
         assert!(empty.is_empty());
@@ -271,13 +298,34 @@ mod unix_tests {
         let (server_stream, _) = accepted.expect("accept");
         assert!(!client.nodelay().unwrap());
         assert!(!server_stream.nodelay().unwrap());
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             assert!(socket2::SockRef::from(&client).keepalive().unwrap());
             assert!(socket2::SockRef::from(&server_stream).keepalive().unwrap());
             let udp = udp_socket_with_bind(true, &BindOptions::default()).unwrap();
             assert!(socket2::SockRef::from(&udp).recv_buffer_size().unwrap() >= 64 * 1024);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_udp_disables_connreset_and_tracks_local_ips() {
+        assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_local_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // Reserve and drop a UDP port so sending to it triggers ICMP Port Unreachable.
+        let closed_port = {
+            let tmp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let std_sock = udp_socket_with_bind(true, &BindOptions::default()).unwrap();
+        let sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
+        sock.send_to(b"probe", SocketAddr::from(([127, 0, 0, 1], closed_port)))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 32];
+        let res = tokio::time::timeout(Duration::from_millis(200), sock.recv_from(&mut buf)).await;
+        // Must time out cleanly rather than returning WSAECONNRESET (10054).
+        assert!(res.is_err(), "expected clean timeout, got {res:?}");
     }
 
     #[test]

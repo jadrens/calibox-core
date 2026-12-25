@@ -1,11 +1,14 @@
 //! Native ICMPv4/ICMPv6 Echo execution.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
+    net::{Ipv4Addr, SocketAddr},
 };
+use std::{net::IpAddr, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use anyhow::{Context, ensure};
+use anyhow::{Result, bail};
 
 use crate::net::BindOptions;
 

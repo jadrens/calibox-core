@@ -76,12 +76,12 @@ pub(super) fn tcp_listen_backlog() -> u32 {
     TCP_LISTEN_BACKLOG.load(Ordering::Relaxed).clamp(16, 65535)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn udp_recv_buffer_bytes() -> usize {
     UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn udp_send_buffer_bytes() -> usize {
     UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed)
 }
@@ -101,18 +101,48 @@ pub fn apply_tcp_stream_options(stream: &TcpStream) {
     let _ = stream.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
     let keepalive_secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);
     if keepalive_secs > 0 {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let ka = socket2::TcpKeepalive::new()
                 .with_time(Duration::from_secs(u64::from(keepalive_secs)));
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                windows
+            ))]
             let ka = ka.with_interval(Duration::from_secs(u64::from(
                 (keepalive_secs / 3).clamp(5, 60),
             )));
             let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = Duration::from_secs(u64::from(keepalive_secs));
+    }
+}
+
+/// Disable Windows `WSAECONNRESET` (10054) notifications on unconnected UDP sockets
+/// triggered by ICMP Port Unreachable responses from closed peers.
+#[cfg(windows)]
+pub(super) fn disable_udp_connreset(raw_socket: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAIoctl};
+    let enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    let raw = raw_socket as usize;
+    // SAFETY: `raw` is a live Winsock UDP handle, `enable` and `bytes_returned` are valid stack
+    // slots, and overlapped/completion pointers are null for synchronous SIO_UDP_CONNRESET.
+    unsafe {
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            std::ptr::from_ref(&enable).cast(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
     }
 }
 
@@ -417,6 +447,57 @@ pub fn bind_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::R
 }
 
 #[cfg(windows)]
+pub fn resolve_interface_index(interface: &str) -> io::Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, ConvertInterfaceNameToLuidW,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn if_nametoindex(name: *const u8) -> u32;
+    }
+
+    validate_interface_name(interface)?;
+    let wide: Vec<u16> = std::ffi::OsStr::new(interface)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let mut idx: u32 = 0;
+
+    // 1. Friendly alias (e.g. "WLAN", "Ethernet", "以太网").
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `luid`/`idx` are valid writable structs.
+    if unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) } == 0
+        && unsafe { ConvertInterfaceLuidToIndex(&luid, &mut idx) } == 0
+        && idx != 0
+    {
+        return Ok(idx);
+    }
+    // 2. NDIS canonical name (e.g. "ethernet_32768", "loopback_0").
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `luid`/`idx` are valid writable structs.
+    if unsafe { ConvertInterfaceNameToLuidW(wide.as_ptr(), &mut luid) } == 0
+        && unsafe { ConvertInterfaceLuidToIndex(&luid, &mut idx) } == 0
+        && idx != 0
+    {
+        return Ok(idx);
+    }
+    // 3. Legacy ANSI fallback (`if_nametoindex`).
+    if let Ok(c_name) = std::ffi::CString::new(interface) {
+        // SAFETY: `c_name` is a valid NUL-terminated C string.
+        let legacy = unsafe { if_nametoindex(c_name.as_ptr().cast()) };
+        if legacy != 0 {
+            return Ok(legacy);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("unknown network interface '{interface}'"),
+    ))
+}
+
+#[cfg(windows)]
 pub fn bind_interface(
     socket: &impl std::os::windows::io::AsRawSocket,
     interface: &str,
@@ -429,31 +510,13 @@ pub fn bind_interface(
     const WSAENOPROTOOPT: i32 = 10042;
     const WSAEAFNOSUPPORT: i32 = 10047;
 
-    #[link(name = "iphlpapi")]
-    unsafe extern "system" {
-        fn if_nametoindex(name: *const u8) -> u32;
-    }
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
         fn WSAGetLastError() -> i32;
     }
 
-    validate_interface_name(interface)?;
-    let c_name = std::ffi::CString::new(interface).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid interface name '{interface}'"),
-        )
-    })?;
-    // SAFETY: c_name is a valid NUL-terminated C string.
-    let idx = unsafe { if_nametoindex(c_name.as_ptr().cast()) };
-    if idx == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("unknown network interface '{interface}'"),
-        ));
-    }
+    let idx = resolve_interface_index(interface)?;
     let raw = socket.as_raw_socket() as usize;
     let v4_val = idx.to_be();
     let mut applied = false;
@@ -484,7 +547,7 @@ pub fn bind_interface(
         )
     };
     if rc6 == 0 {
-        applied = true;
+        let _ = applied;
     } else {
         let err = unsafe { WSAGetLastError() };
         if !applied || !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {

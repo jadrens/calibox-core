@@ -1,15 +1,15 @@
 //! Standard UDP `PacketCarrier` backend (no Fake-TCP header; ideal for tests, loopback,
 //! netem weak-network simulation, and open UDP paths).
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
@@ -72,7 +72,6 @@ impl UdpCarrier {
         // Best-effort enlarged socket buffers for burst tolerance.
         calibox_transport::net::tune_udp_socket(&sock, 2 * 1024 * 1024);
 
-        #[cfg(unix)]
         calibox_transport::net::mark_with_bind(&sock, bind)?;
         if let Some(ref iface) = bind.interface {
             calibox_transport::net::bind_interface(&sock, iface)?;

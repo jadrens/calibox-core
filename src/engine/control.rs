@@ -269,11 +269,11 @@ impl Control for Engine {
 
         let tun_key_touched = key.is_none_or(|k| matches!(k, "tun" | "tun-enable" | "tun.enable"));
         if host_vpn && tun_key_touched {
-            let wanted = remaining_session
-                .tun_enable
-                .unwrap_or_else(|| base_cfg.proxy.tun.is_some());
             #[cfg(unix)]
             {
+                let wanted = remaining_session
+                    .tun_enable
+                    .unwrap_or_else(|| base_cfg.proxy.tun.is_some());
                 let _ = crate::android_bridge::request_host_vpn_tun(wanted);
             }
         }
