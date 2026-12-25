@@ -1,3 +1,3 @@
-type: adtp-ftcp-tun
+type: adtp-ftcp
 config:
   mode: fec

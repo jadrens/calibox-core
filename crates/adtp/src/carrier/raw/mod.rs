@@ -1,6 +1,6 @@
-//! Userspace Fake-TCP over raw sockets (`adtp-ftcp-raw`).
+//! Userspace Fake-TCP over raw sockets (`ftcp-mode: raw`).
 //!
-//! Same wire format as `adtp-ftcp-driver` and `adtp-ftcp-tun`, without eBPF, a TUN device or
+//! Same wire format as the other modes, without eBPF, a TUN device or
 //! NAT. The carrier builds whole IP packets for a header-included raw socket and reads the
 //! peer's segments from a raw TCP socket with a port filter. Three kernel objects belong to a
 //! carrier, all of them tied to its file descriptors:
@@ -133,12 +133,12 @@ impl RawCarrier {
             mtu_v4: mtu(use_v4, false),
             mtu_v6: mtu(use_v6, true),
         };
-        tracing::info!(
+        tracing::debug!(
             local_addr = %local_addr,
             is_server,
             mtu_v4 = endpoint.mtu_v4,
             mtu_v6 = endpoint.mtu_v6,
-            "opened adtp-ftcp-raw carrier"
+            "opened raw Fake-TCP carrier"
         );
         Ok(Self {
             _rst_guard: rst_guard,
@@ -162,7 +162,7 @@ impl RawCarrier {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!(
-                        "adtp-ftcp-raw carrier on {} cannot reach {dst}",
+                        "raw Fake-TCP carrier on {} cannot reach {dst}",
                         self.local_addr
                     ),
                 )
@@ -183,7 +183,7 @@ impl RawCarrier {
         if self.server.is_some_and(|s| s != dst) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "adtp-ftcp-raw client carrier serves one server only",
+                "raw Fake-TCP client carrier serves one server only",
             ));
         }
         let due = peers
@@ -198,7 +198,7 @@ impl RawCarrier {
                 flow.route_checked = now;
                 if flow.local_ip != ip {
                     // A new address is a new 4-tuple: middleboxes there want a handshake.
-                    tracing::debug!(old = %flow.local_ip, new = %ip, "adtp-ftcp-raw source changed");
+                    tracing::debug!(old = %flow.local_ip, new = %ip, "raw Fake-TCP source changed");
                     flow.local_ip = ip;
                     flow.restart();
                 }
@@ -211,7 +211,7 @@ impl RawCarrier {
         if len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "empty adtp-ftcp-raw inner packet",
+                "empty raw Fake-TCP inner packet",
             ));
         }
         if len + overhead(dst.is_ipv6()) > usize::from(u16::MAX) {
@@ -396,7 +396,7 @@ impl RawCarrier {
             if bad != 0 {
                 let total = self.bad_checksums.fetch_add(bad, Ordering::Relaxed) + bad;
                 if total.is_power_of_two() {
-                    tracing::warn!(total, "adtp-ftcp-raw dropped segments with a bad checksum");
+                    tracing::warn!(total, "raw Fake-TCP dropped segments with a bad checksum");
                 }
             }
             match next {

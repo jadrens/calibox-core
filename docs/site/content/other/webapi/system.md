@@ -64,7 +64,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | --- | --- |
 | `code` | 告警的固定标识，见下表 |
 | `severity` | 始终为 `warning` |
-| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc`、`adtp-ftcp-driver`、`adtp-ftcp-tun` 或 `adtp-ftcp-raw` |
+| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc` 或 `adtp-ftcp` |
 | `target` | 涉及的对象：`inbound:<name>`、`outbound:<name>`、`api`、`dns`，或 `proxy.tun` 等选项 |
 | `required-caps` | 可以解决问题的 Linux 能力，或 `/dev/net/tun`．可能为空 |
 | `action` | 核心采取的处理，如 `remap`、`skip`、`disable`、`ignore` 或 `fallback-udp` |
@@ -90,7 +90,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | --- | --- |
 | `net-bind-service`、`net-admin`、`net-raw`、`bpf` | 核心是否有这项 Linux 能力 |
 | `tun-device` | 是否可以使用 `/dev/net/tun` |
-| `linux-kernel-ebpf`、`linux-tcp-cc`、`linux-ftcp-tun` | 平台是否支持 eBPF、按连接设置拥塞控制和 `adtp-ftcp-tun` |
+| `linux-kernel-ebpf`、`linux-tcp-cc`、`linux-ftcp-tun` | 平台是否支持 eBPF、按连接设置拥塞控制和 `adtp-ftcp` 的 `raw`、`tun` |
 | `icmp-dgram` | 没有 `CAP_NET_RAW` 时是否能使用 ICMP |
 | `inherited-tun-fd` | TUN 设备是否由宿主系统提供 |
 

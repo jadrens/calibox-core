@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use calibox_transport::privilege::Capabilities;
 use serde_json::json;
 
 use crate::*;
@@ -533,7 +534,7 @@ fn adtp_inbounds_reserve_carrier_ports_and_resolve_ebpf_object() {
     let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
 
     // VLESS over adtp-udp shares port with TCP VLESS (UDP vs TCP);
-    // adtp-ftcp-driver resolves custom ebpf-object paths while preserving 'built-in'.
+    // adtp-ftcp resolves custom ebpf-object paths while preserving 'built-in'.
     let ok = parse(
         r#"
 inbounds:
@@ -547,15 +548,17 @@ inbounds:
     type: vless
     listen: '[::]:54447'
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
       config:
+        ftcp-mode: driver
         ebpf-object: ./bpf/adtp_mimic.o
   - name: vless-mimic-builtin
     type: vless
     listen: '[::]:54448'
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
       config:
+        ftcp-mode: driver
         ebpf-object: built-in
 route: ['MATCH,DIRECT']
 "#,
@@ -572,7 +575,7 @@ route: ['MATCH,DIRECT']
         "built-in"
     );
 
-    // SS2022 over adtp-udp shares port with TCP HTTP; adtp-ftcp-tun shares port with UDP HY2
+    // SS2022 over adtp-udp shares port with TCP HTTP; so does ftcp-mode tun with UDP HY2
     assert!(
         parse(
             r#"
@@ -586,14 +589,14 @@ inbounds:
   - name: ss-ftcp-tun
     type: ss2022
     listen: '127.0.0.1:54449'
-    transport: { type: adtp-ftcp-tun }
+    transport: { type: adtp-ftcp, config: { ftcp-mode: tun } }
 route: ['MATCH,DIRECT']
 "#
         )
         .is_ok()
     );
 
-    // adtp-ftcp-raw takes the TCP port only: HY2 may share it, HTTP may not
+    // ftcp-mode raw takes the TCP port only: HY2 may share it, HTTP may not
     for (other, ok) in [("hy2", true), ("http", false)] {
         let parsed = parse(&format!(
             r#"
@@ -602,11 +605,32 @@ inbounds:
   - name: ss-ftcp-raw
     type: ss2022
     listen: '127.0.0.1:54450'
-    transport: {{ type: adtp-ftcp-raw }}
+    transport: {{ type: adtp-ftcp, config: {{ ftcp-mode: raw }} }}
 route: ['MATCH,DIRECT']
 "#
         ));
         assert_eq!(parsed.is_ok(), ok, "{other}");
+    }
+
+    // A mode that has to work takes its ports. `auto` does without the driver instead.
+    for (modes, ok) in [
+        ("driver", false),
+        ("[raw, driver]", false),
+        ("[raw, tun]", true),
+        ("auto", true),
+    ] {
+        let parsed = parse(&format!(
+            r#"
+inbounds:
+  - {{ name: hy2-in, type: hy2, listen: '127.0.0.1:54450' }}
+  - name: ss-ftcp
+    type: ss2022
+    listen: '127.0.0.1:54450'
+    transport: {{ type: adtp-ftcp, config: {{ ftcp-mode: {modes} }} }}
+route: ['MATCH,DIRECT']
+"#
+        ));
+        assert_eq!(parsed.is_ok(), ok, "{modes}");
     }
 
     // adtp-udp-quic takes the UDP port only
@@ -861,8 +885,9 @@ route: ['MATCH,DIRECT']
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: calibox0
 "#,
         "",
@@ -881,8 +906,9 @@ route: ['MATCH,DIRECT']
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: calibox0
 "#,
     ))
@@ -898,8 +924,9 @@ route: ['MATCH,DIRECT']
     type: ss2022
     listen: '0.0.0.0:8444'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '172.19.0.1/30'
 "#,
         "",
@@ -918,8 +945,9 @@ route: ['MATCH,DIRECT']
     server: 198.51.100.2
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '100.127.40.1/30'
 "#,
     ))
@@ -936,8 +964,9 @@ route: ['MATCH,DIRECT']
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: adtps8443
         tun-ip: '100.127.50.1/30'
 "#,
@@ -947,14 +976,177 @@ route: ['MATCH,DIRECT']
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: adtpc1
         tun-ip: '100.127.51.1/30'
 "#,
         ))
         .is_ok()
     );
+}
+
+fn ftcp_modes(node: &Node) -> Vec<&'static str> {
+    let modes = node.ftcp_modes().unwrap().unwrap();
+    modes.candidates().iter().map(|m| m.name()).collect()
+}
+
+#[test]
+fn ftcp_modes_are_checked_with_their_settings() {
+    let parse = |config: &str| {
+        Config::parse(
+            Path::new("/etc/calibox/cfg.yaml"),
+            &format!(
+                r#"
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
+outbounds:
+  - name: out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport: {{ type: adtp-ftcp, config: {{ {config} }} }}
+route: ['MATCH,DIRECT']
+"#
+            ),
+        )
+    };
+    for (config, modes) in [
+        ("", &["raw", "driver", "tun"][..]),
+        (
+            "ftcp-mode: auto, tun-name: a, driver-iface: b",
+            &["raw", "driver", "tun"],
+        ),
+        ("ftcp-mode: [tun, raw], tun-name: a", &["tun", "raw"]),
+        ("ftcp-mode: driver, allow-udp-fallback: true", &["driver"]),
+    ] {
+        let parsed = parse(config).unwrap();
+        assert_eq!(ftcp_modes(&parsed.outbounds[0]), modes, "{config}");
+    }
+    for (config, expected) in [
+        ("ftcp-mode: []", "empty"),
+        ("ftcp-mode: [raw, raw]", "twice"),
+        ("ftcp-mode: [auto]", "cannot be in a list"),
+        ("ftcp-mode: tcp", "unknown ftcp-mode"),
+        ("ftcp-mode: raw, tun-ip: 100.127.1.1/30", "can be tun"),
+        ("ftcp-mode: [raw, tun], driver-type: ebpf", "can be driver"),
+        ("ftcp-mode: tun, ebpf-object: a.o", "can be driver"),
+        ("allow-udp-fallback: true", "needs ftcp-mode: driver"),
+        (
+            "ftcp-mode: [driver, raw], allow-udp-fallback: true",
+            "needs ftcp-mode: driver",
+        ),
+    ] {
+        let error = format!("{:#}", parse(config).err().expect(config));
+        assert!(
+            error.contains("outbound out") && error.contains(expected),
+            "{config}: {error}"
+        );
+    }
+}
+
+#[test]
+fn settling_ftcp_modes_respects_privileges_and_the_rest_of_the_config() {
+    let config = |port: u16, modes: &str, extra: &str| {
+        Config::parse(
+            Path::new("/etc/calibox/cfg.yaml"),
+            &format!(
+                r#"
+proxy:
+  tun: {{ inbound: local, device: calibox0, addresses: ['172.19.0.1/30'] }}
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
+  - {{ name: hy2-in, type: hy2, listen: '0.0.0.0:443' }}
+  - name: ftcp-in
+    type: vless
+    listen: '0.0.0.0:{port}'
+    transport: {{ type: adtp-ftcp, config: {{ ftcp-mode: {modes}{extra} }} }}
+route: ['MATCH,DIRECT']
+"#
+            ),
+        )
+        .unwrap()
+    };
+    let all = Capabilities::all();
+    let no_raw = Capabilities {
+        net_raw: false,
+        ..all
+    };
+    let only_driver = Capabilities {
+        tun_device: false,
+        ..no_raw
+    };
+
+    for (caps, port, modes, extra, expected) in [
+        (all, 8443, "auto", "", &["raw", "driver", "tun"][..]),
+        (no_raw, 8443, "auto", "", &["driver", "tun"]),
+        (no_raw, 8443, "[tun, raw]", "", &["tun"]),
+        // HY2 has UDP port 443.
+        (all, 443, "auto", "", &["raw", "tun"]),
+        // proxy.tun has the name and the subnet.
+        (
+            all,
+            8443,
+            "auto",
+            ", tun-name: calibox0",
+            &["raw", "driver"],
+        ),
+        (
+            all,
+            8443,
+            "auto",
+            ", tun-ip: 172.19.0.2/30",
+            &["raw", "driver"],
+        ),
+    ] {
+        let mut cfg = config(port, modes, extra);
+        let notes = cfg.settle_ftcp_modes(&caps).unwrap();
+        assert_eq!(
+            ftcp_modes(&cfg.inbounds[2].node),
+            expected,
+            "{modes}{extra}"
+        );
+        assert_eq!(notes.is_empty(), expected.len() == 3);
+        cfg.validate().unwrap();
+        // The settings of a mode go with it.
+        let left = cfg.inbounds[2].node.options["transport"]["config"].clone();
+        assert!(expected.contains(&"tun") || left.get("tun-name").is_none());
+        assert_eq!(cfg.settle_ftcp_modes(&caps).unwrap(), Vec::<String>::new());
+    }
+
+    let error = config(443, "auto", "").settle_ftcp_modes(&only_driver);
+    let error = error.unwrap_err().to_string();
+    for part in ["ftcp-in", "raw: needs", "driver: another listener", "tun: "] {
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+#[test]
+fn auto_gives_way_to_a_node_that_insists_on_its_tun() {
+    let mut cfg = Config::parse(
+        Path::new("/etc/calibox/cfg.yaml"),
+        r#"
+inbounds:
+  - { name: local, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - name: easy
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport: { type: adtp-ftcp, config: { tun-name: adtp0 } }
+  - name: strict
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    transport: { type: adtp-ftcp, config: { ftcp-mode: tun, tun-name: adtp0 } }
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    cfg.settle_ftcp_modes(&Capabilities::all()).unwrap();
+    assert_eq!(ftcp_modes(&cfg.outbounds[0]), ["raw", "driver"]);
+    assert_eq!(ftcp_modes(&cfg.outbounds[1]), ["tun"]);
 }
 
 // ---- H1 regression tests ----
@@ -969,7 +1161,7 @@ fn h1_node_server_port_and_host_if_missing() {
         "name": "adtp-only-addr",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-driver",
+            "type": "adtp-ftcp",
             "config": { "server-addr": "198.51.100.10:443" }
         }
     }));
@@ -1015,7 +1207,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         "name": "vless-adtp-inner-tls",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-driver",
+            "type": "adtp-ftcp",
             "config": { "tls": { "server-name": "example.com" }, "reality": true }
         }
     }));
@@ -1029,7 +1221,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         json!({"name": "c", "type": "vless", "transport": {"type": "reality-vision"}}),
         json!({"name": "d", "type": "vless", "transport": {"type": "dirtls-reality-vision"}}),
         json!({"name": "e", "type": "vless", "transport": {"type": "xhttp", "config": {"tls": {"server-name": "a.test"}}}}),
-        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-driver"}}),
+        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp"}}),
         json!({"name": "g", "type": "vless", "security": {"type": "reality"}}),
     ] {
         let n = node_from_json(val);
@@ -1060,7 +1252,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         "name": "vless-enc",
         "type": "vless",
         "encryption": "mlkem768x25519plus.native.0rtt.key",
-        "transport": { "type": "adtp-ftcp-tun" }
+        "transport": { "type": "adtp-ftcp" }
     }));
     assert!(!vless_enc.has_outer_tls_or_reality());
     assert!(vless_enc.has_transport_or_protocol_encryption());
@@ -1087,7 +1279,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
             "name": format!("{kind}-{cipher}"),
             "type": kind,
             "cipher": cipher,
-            "transport": { "type": "adtp-ftcp-driver" }
+            "transport": { "type": "adtp-ftcp" }
         }));
         assert_eq!(
             n.has_transport_or_protocol_encryption(),
@@ -1264,8 +1456,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: adtp-dup
 outbounds:
   - name: adtp-out
@@ -1273,8 +1466,9 @@ outbounds:
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: adtp-dup
 route: ['MATCH,DIRECT']
 "#,
@@ -1294,16 +1488,18 @@ outbounds:
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '100.127.60.1/30'
   - name: adtp-b
     type: vless
     server: 198.51.100.2
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '100.127.60.2/30'
 route: ['MATCH,DIRECT']
 "#,
@@ -1320,8 +1516,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: 'not-a-cidr'
 route: ['MATCH,DIRECT']
 "#,
@@ -1338,8 +1535,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: 12345
 route: ['MATCH,DIRECT']
 "#,
@@ -1356,8 +1554,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '100.127.70.1/30'
 outbounds:
   - name: adtp-out
@@ -1365,8 +1564,9 @@ outbounds:
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '::ffff:100.127.70.2/126'
 route: ['MATCH,DIRECT']
 "#,
@@ -1384,8 +1584,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '100.127.70.1/30'
 outbounds:
   - name: adtp-out
@@ -1393,8 +1594,9 @@ outbounds:
     server: 198.51.100.1
     port: 443
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-ip: '::ffff:100.127.71.1/126'
 route: ['MATCH,DIRECT']
 "#
@@ -1445,8 +1647,9 @@ inbounds:
     type: ss2022
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
       config:
+        ftcp-mode: driver
         perf:
           stream-window: 2097152
 route: ['MATCH,DIRECT']
@@ -1467,8 +1670,9 @@ inbounds:
     type: vless
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         perf: {bad_perf}
 route: ['MATCH,DIRECT']
 "#

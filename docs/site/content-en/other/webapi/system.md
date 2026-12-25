@@ -64,7 +64,7 @@ Lists functions that were turned off or changed because the core lacks a privile
 | --- | --- |
 | `code` | Fixed identifier of the warning, see below |
 | `severity` | Always `warning` |
-| `feature` | `privileged-port`, `tproxy`, `tun`, `system-proxy`, `socket-bind`, `icmp`, `tcp-cc`, `adtp-ftcp-driver`, `adtp-ftcp-tun` or `adtp-ftcp-raw` |
+| `feature` | `privileged-port`, `tproxy`, `tun`, `system-proxy`, `socket-bind`, `icmp`, `tcp-cc` or `adtp-ftcp` |
 | `target` | What it concerns: `inbound:<name>`, `outbound:<name>`, `api`, `dns` or an option such as `proxy.tun` |
 | `required-caps` | Linux capabilities that would solve it, or `/dev/net/tun`. Can be empty |
 | `action` | What the core did, such as `remap`, `skip`, `disable`, `ignore` or `fallback-udp` |
@@ -90,7 +90,7 @@ Lists functions that were turned off or changed because the core lacks a privile
 | --- | --- |
 | `net-bind-service`, `net-admin`, `net-raw`, `bpf` | Whether the core has this Linux capability |
 | `tun-device` | Whether `/dev/net/tun` can be used |
-| `linux-kernel-ebpf`, `linux-tcp-cc`, `linux-ftcp-tun` | Whether the platform supports eBPF, congestion control per connection, and `adtp-ftcp-tun` |
+| `linux-kernel-ebpf`, `linux-tcp-cc`, `linux-ftcp-tun` | Whether the platform supports eBPF, congestion control per connection, and the `raw` and `tun` modes of `adtp-ftcp` |
 | `icmp-dgram` | Whether ICMP works without `CAP_NET_RAW` |
 | `inherited-tun-fd` | Whether the TUN device comes from the host system |
 

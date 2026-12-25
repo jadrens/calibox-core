@@ -219,40 +219,61 @@ fn perf_profiles_match_spec() {
         ..Default::default()
     };
     assert!(wrong_scope.validate().is_err());
-    wrong_scope.carrier = CarrierKind::FtcpTun;
+    wrong_scope.carrier = CarrierKind::Ftcp;
     assert!(wrong_scope.validate().is_ok());
 
-    let mut bad_fallback = ServerConfig {
-        carrier: CarrierKind::Udp,
+    let mut fallback = ServerConfig {
         allow_udp_fallback: true,
         ..Default::default()
     };
-    assert!(bad_fallback.validate().is_err());
-    bad_fallback.carrier = CarrierKind::FtcpTun;
-    assert!(bad_fallback.validate().is_err());
-    bad_fallback.carrier = CarrierKind::FtcpDriver;
-    assert!(bad_fallback.validate().is_ok());
-
-    // adtp-ftcp-raw has no options of its own, but takes a plain interface-name.
-    bad_fallback.carrier = CarrierKind::FtcpRaw;
-    assert!(bad_fallback.validate().is_err());
-    let raw = ClientConfig {
-        carrier: CarrierKind::FtcpRaw,
-        ..Default::default()
-    };
-    assert!(raw.validate().is_ok());
-    assert!(raw.carrier.supports_interface_name());
-    for options in [
-        serde_json::json!({ "tun-name": "adtp0" }),
-        serde_json::json!({ "tun-ip": "100.127.250.1/30" }),
-        serde_json::json!({ "driver-type": "ebpf" }),
-        serde_json::json!({ "driver-iface": "eth0" }),
-        serde_json::json!({ "ebpf-object": "custom.o" }),
+    for (carrier, modes, ok) in [
+        (CarrierKind::Udp, FtcpModes::Auto, false),
+        (CarrierKind::Ftcp, FtcpModes::Auto, false),
+        (CarrierKind::Ftcp, FtcpMode::Raw.into(), false),
+        (CarrierKind::Ftcp, FtcpMode::Driver.into(), true),
+        (
+            CarrierKind::Ftcp,
+            FtcpModes::List(vec![FtcpMode::Driver, FtcpMode::Raw]),
+            false,
+        ),
     ] {
-        let mut wrong: ClientConfig = serde_json::from_value(options.clone()).unwrap();
-        wrong.carrier = CarrierKind::FtcpRaw;
-        assert!(wrong.validate().is_err(), "{options}");
+        (fallback.carrier, fallback.ftcp_mode) = (carrier, modes);
+        assert_eq!(fallback.validate().is_ok(), ok, "{fallback:?}");
     }
+}
+
+#[test]
+fn options_of_a_mode_need_that_mode() {
+    use serde_json::json;
+    for (options, mode) in [
+        (json!({ "tun-name": "adtp0" }), "tun"),
+        (json!({ "tun-ip": "100.127.250.1/30" }), "tun"),
+        (json!({ "driver-type": "ebpf" }), "driver"),
+        (json!({ "driver-iface": "eth0" }), "driver"),
+        (json!({ "ebpf-object": "custom.o" }), "driver"),
+    ] {
+        for (modes, ok) in [
+            (json!("auto"), true),
+            (json!(mode), true),
+            (json!(["raw", mode]), true),
+            (json!("raw"), false),
+        ] {
+            let mut options = options.clone();
+            options["ftcp-mode"] = modes;
+            let mut config: ClientConfig = serde_json::from_value(options.clone()).unwrap();
+            config.carrier = CarrierKind::Ftcp;
+            assert_eq!(config.validate().is_ok(), ok, "{options}");
+        }
+    }
+
+    let mut config: ClientConfig = serde_json::from_value(json!({ "ftcp-mode": "raw" })).unwrap();
+    assert!(config.validate().is_err(), "adtp-udp has no ftcp-mode");
+    config.carrier = CarrierKind::Ftcp;
+    assert!(config.supports_interface_name());
+    config.ftcp_mode = FtcpModes::Auto;
+    assert!(config.supports_interface_name());
+    config.ftcp_mode = FtcpModes::List(vec![FtcpMode::Driver, FtcpMode::Tun]);
+    assert!(!config.supports_interface_name());
 }
 
 #[test]
@@ -260,7 +281,7 @@ fn driver_type_is_default_or_ebpf() {
     let parse = |v| serde_json::from_value::<ClientConfig>(serde_json::json!({ "driver-type": v }));
     for (name, driver_type) in [("default", DriverType::Default), ("ebpf", DriverType::Ebpf)] {
         let mut config = parse(name).unwrap();
-        config.carrier = CarrierKind::FtcpDriver;
+        config.carrier = CarrierKind::Ftcp;
         assert_eq!(config.driver_type, driver_type);
         assert!(config.validate().is_ok());
     }
@@ -277,7 +298,7 @@ fn obfs_password_belongs_to_adtp_udp_obfs() {
         (CarrierKind::UdpObfs, Some(4096), true),
         (CarrierKind::UdpObfs, Some(4097), false),
         (CarrierKind::Udp, Some(16), false),
-        (CarrierKind::FtcpRaw, Some(16), false),
+        (CarrierKind::Ftcp, Some(16), false),
     ] {
         let obfs_password = password.map(|len| "x".repeat(len));
         let client = ClientConfig {
@@ -293,7 +314,6 @@ fn obfs_password_belongs_to_adtp_udp_obfs() {
         assert_eq!(client.validate().is_ok(), ok, "{carrier:?} {password:?}");
         assert_eq!(server.validate().is_ok(), ok, "{carrier:?} {password:?}");
     }
-    assert!(CarrierKind::UdpObfs.supports_interface_name());
 }
 
 #[test]
@@ -490,13 +510,7 @@ fn multi_socket_and_hop_ports_validation() {
     assert_eq!(ServerConfig::default().max_paths, 8);
 
     // Valid for both UDP and Fake-TCP carriers.
-    for carrier in [
-        CarrierKind::Udp,
-        CarrierKind::UdpObfs,
-        CarrierKind::FtcpRaw,
-        CarrierKind::FtcpDriver,
-        CarrierKind::FtcpTun,
-    ] {
+    for carrier in [CarrierKind::Udp, CarrierKind::UdpObfs, CarrierKind::Ftcp] {
         let cfg = ClientConfig {
             carrier,
             obfs_password: (carrier == CarrierKind::UdpObfs).then(|| "test password".into()),
@@ -527,7 +541,7 @@ fn multi_socket_and_hop_ports_validation() {
     assert!(c.validate().is_err());
     c.bind_addr = Some("127.0.0.1:0".parse().unwrap());
     assert!(c.validate().is_ok());
-    c.carrier = CarrierKind::FtcpTun;
+    c.carrier = CarrierKind::Ftcp;
     c.tun_name = Some("adtp0".into());
     assert!(c.validate().is_err());
 
@@ -543,9 +557,7 @@ fn multi_socket_and_hop_ports_validation() {
 #[test]
 fn fast_open_belongs_to_fake_tcp() {
     for (carrier, ok) in [
-        (CarrierKind::FtcpRaw, true),
-        (CarrierKind::FtcpTun, true),
-        (CarrierKind::FtcpDriver, true),
+        (CarrierKind::Ftcp, true),
         (CarrierKind::Udp, false),
         (CarrierKind::UdpObfs, false),
     ] {

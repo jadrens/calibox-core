@@ -66,9 +66,7 @@ tag: API
   "on-unprivileged": {
     "default": "error",
     "privileged-port": { "mode": "error" },
-    "adtp-ftcp-driver": { "action": "error" },
-    "adtp-ftcp-tun": { "action": "error" },
-    "adtp-ftcp-raw": { "action": "error" },
+    "adtp-ftcp": { "action": "error" },
     "tun": "error",
     "tproxy": "error",
     "socket-bind": "error",

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -26,13 +27,14 @@ use super::RawCarrier;
 use super::nft::{RstGuard, RstScope};
 use crate::config::{AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig};
 use crate::engine::{AdtpClientPool, AdtpListener};
+use crate::error::AdtpError;
 
 const INSIDE: &str = "CALIBOX_ADTP_RAW_NETNS";
 const PORT: u16 = 4433;
 
 /// Bypasses the test harness's output capture, so a skip shows up in every log.
 fn note(text: &str) {
-    let _ = writeln!(std::io::stderr(), "adtp-ftcp-raw: {text}");
+    let _ = writeln!(std::io::stderr(), "raw Fake-TCP: {text}");
 }
 
 /// Returns true in the namespace; outside, runs `test` there and returns false.
@@ -224,20 +226,29 @@ where
     })
 }
 
-fn server_cfg(kind: CarrierKind, listen: &str) -> ServerConfig {
-    ServerConfig {
-        listen_addr: listen.parse().unwrap(),
-        psks: vec![[7; 32]],
-        carrier: kind,
+fn raw_only() -> CarrierOptions {
+    CarrierOptions {
+        ftcp_mode: FtcpMode::Raw.into(),
         ..Default::default()
     }
 }
 
-fn client_cfg(kind: CarrierKind, server: &str, mode: AdtpMode) -> ClientConfig {
+fn server_cfg(mode: FtcpMode, listen: &str) -> ServerConfig {
+    ServerConfig {
+        listen_addr: listen.parse().unwrap(),
+        psks: vec![[7; 32]],
+        carrier: CarrierKind::Ftcp,
+        ftcp_mode: mode.into(),
+        ..Default::default()
+    }
+}
+
+fn client_cfg(ftcp: FtcpMode, server: &str, mode: AdtpMode) -> ClientConfig {
     ClientConfig {
         server_addr: server.parse().unwrap(),
         psk: Some([7; 32]),
-        carrier: kind,
+        carrier: CarrierKind::Ftcp,
+        ftcp_mode: ftcp.into(),
         mode,
         handshake_timeout_ms: 5_000,
         ..Default::default()
@@ -288,13 +299,13 @@ fn adtp_transfers_over_ipv4_and_ipv6_with_several_carriers() {
     joined(
         &wire,
         // Wildcard IPv6 is dual-stack: one carrier serves both families.
-        |ready| echo_server(server_cfg(CarrierKind::FtcpRaw, "[::]:4433"), ready),
+        |ready| echo_server(server_cfg(FtcpMode::Raw, "[::]:4433"), ready),
         async {
             let mut alive = Vec::new();
             for server in ["10.77.0.2:4433", "[fd77::2]:4433"] {
                 for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
-                    let pool = AdtpClientPool::new(client_cfg(CarrierKind::FtcpRaw, server, mode))
-                        .unwrap();
+                    let pool =
+                        AdtpClientPool::new(client_cfg(FtcpMode::Raw, server, mode)).unwrap();
                     echo(&pool, 3 << 20, 1).await;
                     alive.push(pool);
                 }
@@ -302,7 +313,7 @@ fn adtp_transfers_over_ipv4_and_ipv6_with_several_carriers() {
             // Independent carriers on their own ports, at the same time.
             let pools: Vec<_> = (0..4)
                 .map(|_| {
-                    let cfg = client_cfg(CarrierKind::FtcpRaw, "10.77.0.2:4433", AdtpMode::Fec);
+                    let cfg = client_cfg(FtcpMode::Raw, "10.77.0.2:4433", AdtpMode::Fec);
                     AdtpClientPool::new(cfg).unwrap()
                 })
                 .collect();
@@ -323,6 +334,42 @@ fn adtp_transfers_over_ipv4_and_ipv6_with_several_carriers() {
     assert!(wire.syn.load(Ordering::Relaxed) >= 8);
 }
 
+/// The only interfaces here are loopback and a TUN, so the driver cannot work.
+#[test]
+fn uses_the_next_mode_without_a_driver() {
+    if !namespaced("uses_the_next_mode_without_a_driver") {
+        return;
+    }
+    let modes = || FtcpModes::List(vec![FtcpMode::Driver, FtcpMode::Raw]);
+    let wire = Arc::new(Wire::default());
+    joined(
+        &wire,
+        move |ready| {
+            let mut cfg = server_cfg(FtcpMode::Raw, "0.0.0.0:4433");
+            cfg.ftcp_mode = modes();
+            echo_server(cfg, ready)
+        },
+        async {
+            let mut cfg = client_cfg(FtcpMode::Raw, "10.77.0.2:4433", AdtpMode::Fec);
+            cfg.ftcp_mode = modes();
+            let pool = AdtpClientPool::new(cfg).unwrap();
+            echo(&pool, 1 << 20, 5).await;
+            assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+
+            // A port in use is an error, not a reason to try TUN.
+            let _busy = std::net::TcpListener::bind("0.0.0.0:4433").unwrap();
+            let mut cfg = server_cfg(FtcpMode::Raw, "0.0.0.0:4433");
+            cfg.ftcp_mode = FtcpModes::List(vec![FtcpMode::Raw, FtcpMode::Tun]);
+            let error = AdtpListener::bind(cfg).await.err().unwrap();
+            assert!(
+                matches!(&error, AdtpError::Io(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+                "{error}"
+            );
+        },
+    );
+    assert!(wire.syn.load(Ordering::Relaxed) >= 1);
+}
+
 #[test]
 fn interoperates_with_the_tun_carrier() {
     if !namespaced("interoperates_with_the_tun_carrier") {
@@ -335,19 +382,16 @@ fn interoperates_with_the_tun_carrier() {
             // The raw server on its port, the TUN one on the next. The latter names its address
             // because a wildcard needs the nft_fib module.
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(echo_server(
-                server_cfg(CarrierKind::FtcpTun, "10.77.0.2:4434"),
-                tx,
-            ));
+            tokio::spawn(echo_server(server_cfg(FtcpMode::Tun, "10.77.0.2:4434"), tx));
             rx.await.unwrap();
-            echo_server(server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433"), ready).await;
+            echo_server(server_cfg(FtcpMode::Raw, "0.0.0.0:4433"), ready).await;
         },
         async {
             let mut alive = Vec::new();
             for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
                 for (client, server) in [
-                    (CarrierKind::FtcpTun, "10.77.0.2:4433"),
-                    (CarrierKind::FtcpRaw, "10.77.0.2:4434"),
+                    (FtcpMode::Tun, "10.77.0.2:4433"),
+                    (FtcpMode::Raw, "10.77.0.2:4434"),
                 ] {
                     let pool = AdtpClientPool::new(client_cfg(client, server, mode)).unwrap();
                     echo(&pool, 2 << 20, 3).await;
@@ -379,9 +423,9 @@ async fn packet_echo(ready: tokio::sync::oneshot::Sender<()>) {
     loop {
         // Back from a restart: the port was unprotected for a moment.
         let carrier = bind_carrier_for_server(
-            CarrierKind::FtcpRaw,
+            CarrierKind::Ftcp,
             SocketAddr::from(([0, 0, 0, 0], PORT)),
-            &CarrierOptions::default(),
+            &raw_only(),
         )
         .await
         .unwrap();
@@ -420,10 +464,10 @@ fn handshake_survives_loss_and_a_restarted_server() {
     joined(&wire, packet_echo, async move {
         let server: SocketAddr = "10.77.0.2:4433".parse().unwrap();
         let client = bind_carrier_for_client(
-            CarrierKind::FtcpRaw,
+            CarrierKind::Ftcp,
             "0.0.0.0:0".parse().unwrap(),
             server,
-            &CarrierOptions::default(),
+            &raw_only(),
         )
         .await
         .unwrap();
@@ -462,12 +506,9 @@ fn honours_interface_source_address_and_mark() {
         let server: SocketAddr = "10.77.0.2:4433".parse().unwrap();
         // The peer address seen by the server, or None if nothing came back.
         let whoami = |bind: BindOptions| async move {
-            let opts = CarrierOptions {
-                bind,
-                ..Default::default()
-            };
+            let opts = CarrierOptions { bind, ..raw_only() };
             let any = "0.0.0.0:0".parse().unwrap();
-            let client = bind_carrier_for_client(CarrierKind::FtcpRaw, any, server, &opts)
+            let client = bind_carrier_for_client(CarrierKind::Ftcp, any, server, &opts)
                 .await
                 .ok()?;
             client.send_inner(server, b"whoami").await.ok()?;
@@ -506,7 +547,7 @@ fn a_server_listens_on_one_interface() {
     let server = move |ready| async move {
         let listen = |listen, interface| ServerConfig {
             bind: on(interface),
-            ..server_cfg(CarrierKind::FtcpRaw, listen)
+            ..server_cfg(FtcpMode::Raw, listen)
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(echo_server(listen("0.0.0.0:4434", "lo"), tx));
@@ -519,7 +560,7 @@ fn a_server_listens_on_one_interface() {
             let syns = wire.syn.load(Ordering::Relaxed);
             let pool = AdtpClientPool::new(ClientConfig {
                 bind: on("path0"),
-                ..client_cfg(CarrierKind::FtcpRaw, server, AdtpMode::Fec)
+                ..client_cfg(FtcpMode::Raw, server, AdtpMode::Fec)
             })
             .unwrap();
             let echoed = tokio::time::timeout(Duration::from_secs(2), echo(&pool, 1 << 20, 5));
@@ -670,7 +711,7 @@ fn bench_against_udp_on_loopback() {
     const LEN: usize = 256 << 20;
     for round in 0..3 {
         for mode in [AdtpMode::Retransmit, AdtpMode::Fec] {
-            for (port, kind) in [(5000, CarrierKind::Udp), (6000, CarrierKind::FtcpRaw)] {
+            for (port, kind) in [(5000, CarrierKind::Udp), (6000, CarrierKind::Ftcp)] {
                 let port = port + round * 2 + u16::from(mode == AdtpMode::Fec);
                 let addr = format!("127.0.0.1:{port}");
                 let done = Arc::new(AtomicBool::new(false));
@@ -678,8 +719,11 @@ fn bench_against_udp_on_loopback() {
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 let sink = std::thread::spawn(move || {
                     runtime().block_on(async {
-                        let mut cfg = server_cfg(kind, &listen);
-                        cfg.mode = mode;
+                        let mut cfg = server_cfg(FtcpMode::Raw, &listen);
+                        (cfg.carrier, cfg.mode) = (kind, mode);
+                        if kind == CarrierKind::Udp {
+                            cfg.ftcp_mode = FtcpModes::Auto;
+                        }
                         let l = AdtpListener::bind(cfg).await.unwrap();
                         ready_tx.send(()).unwrap();
                         let conn = l.accept().await.unwrap();
@@ -697,7 +741,12 @@ fn bench_against_udp_on_loopback() {
                 });
                 ready_rx.recv().unwrap();
                 let (secs, cpu) = runtime().block_on(async {
-                    let pool = AdtpClientPool::new(client_cfg(kind, &addr, mode)).unwrap();
+                    let mut cfg = client_cfg(FtcpMode::Raw, &addr, mode);
+                    (cfg.carrier, cfg.mode) = (kind, mode);
+                    if kind == CarrierKind::Udp {
+                        cfg.ftcp_mode = FtcpModes::Auto;
+                    }
+                    let pool = AdtpClientPool::new(cfg).unwrap();
                     let mut s = pool.open_stream().await.unwrap();
                     let chunk = vec![0x5au8; 256 << 10];
                     let (t, c) = (Instant::now(), cpu_seconds());
@@ -730,7 +779,7 @@ fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
     joined(
         &seen,
         move |ready| async move {
-            let mut cfg = server_cfg(CarrierKind::FtcpRaw, "0.0.0.0:4433");
+            let mut cfg = server_cfg(FtcpMode::Raw, "0.0.0.0:4433");
             cfg.max_paths = 8;
             let listener = AdtpListener::bind(cfg).await.unwrap();
             let _ = ready.send(());
@@ -744,7 +793,7 @@ fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
             assert_eq!(seen_srv.rst.load(Ordering::Relaxed), 0);
         },
         async {
-            let mut cli = client_cfg(CarrierKind::FtcpRaw, &server.to_string(), AdtpMode::Fec);
+            let mut cli = client_cfg(FtcpMode::Raw, &server.to_string(), AdtpMode::Fec);
             cli.sockets = 3;
             let pool = AdtpClientPool::new(cli).unwrap();
             let conn = pool.connect().await.unwrap();
@@ -809,7 +858,7 @@ fn client_hello(len: usize) -> Vec<u8> {
     hello
 }
 
-fn fast_open_saves_a_round_trip(kind: CarrierKind) {
+fn fast_open_saves_a_round_trip(mode: FtcpMode) {
     const DELAY: Duration = Duration::from_millis(80);
     let wire = Arc::new(Wire {
         delay: DELAY,
@@ -821,7 +870,7 @@ fn fast_open_saves_a_round_trip(kind: CarrierKind) {
         let cfg = ServerConfig {
             enable_tfo: true,
             replay_window_ms: 1000,
-            ..server_cfg(kind, "0.0.0.0:4433")
+            ..server_cfg(mode, "0.0.0.0:4433")
         };
         echo_server(cfg, ready)
     };
@@ -831,7 +880,7 @@ fn fast_open_saves_a_round_trip(kind: CarrierKind) {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let cfg = ClientConfig {
             enable_tfo: true,
-            ..client_cfg(kind, "10.77.0.2:4433", AdtpMode::Fec)
+            ..client_cfg(mode, "10.77.0.2:4433", AdtpMode::Fec)
         };
         // Pools stay open, so that a closed port does not disturb the counters.
         let mut pools = Vec::new();
@@ -862,7 +911,7 @@ fn fast_open_saves_a_round_trip(kind: CarrierKind) {
             let took = took.as_secs_f64() / (2 * DELAY).as_secs_f64();
             let data = seen.syn_data.load(Ordering::Relaxed);
             note(&format!(
-                "{kind:?}, {what}: {data} bytes in the SYN, {took:.2} RTT"
+                "{mode}, {what}: {data} bytes in the SYN, {took:.2} RTT"
             ));
             assert!(in_syn.contains(&data), "{what}: {data} bytes in the SYN");
             assert!(
@@ -880,13 +929,13 @@ fn fast_open_saves_a_round_trip(kind: CarrierKind) {
 #[test]
 fn fast_open_saves_a_round_trip_with_raw() {
     if namespaced("fast_open_saves_a_round_trip_with_raw") {
-        fast_open_saves_a_round_trip(CarrierKind::FtcpRaw);
+        fast_open_saves_a_round_trip(FtcpMode::Raw);
     }
 }
 
 #[test]
 fn fast_open_saves_a_round_trip_with_tun() {
     if namespaced("fast_open_saves_a_round_trip_with_tun") {
-        fast_open_saves_a_round_trip(CarrierKind::FtcpTun);
+        fast_open_saves_a_round_trip(FtcpMode::Tun);
     }
 }

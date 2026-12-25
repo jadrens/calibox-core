@@ -2,6 +2,7 @@ mod dialer;
 pub use dialer::Dialer;
 mod flow;
 pub use flow::{Client, Flow, Origin};
+pub mod ftcp;
 pub mod icmp;
 mod ingress;
 pub use ingress::{Ingress, Tagged};

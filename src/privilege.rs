@@ -2,10 +2,11 @@
 
 use anyhow::{Result, bail};
 use calibox_config::{
-    AdtpFtcpAction, Config, IcmpPrivilegePolicy, Inbound, Node, PortConflictPolicy, Privilege,
+    AdtpFtcpAction, Config, IcmpPrivilegePolicy, Inbound, Node, PortConflictPolicy,
     PrivilegedPortPolicy, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy, TproxyPrivilegePolicy,
     TunPrivilegePolicy,
 };
+use calibox_transport::ftcp::FtcpMode;
 use calibox_transport::privilege::{Capabilities, RuntimeWarning};
 use calibox_tun::ForwardIcmp;
 use std::collections::HashSet;
@@ -131,11 +132,37 @@ fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Opt
     }
 }
 
-/// The privilege that the ADTP transport of a node needs and this process does not have.
-fn missing_privilege(node: &Node, caps: &Capabilities) -> Option<(String, &'static Privilege)> {
-    let transport = node.adtp_transport()?;
-    let privilege = transport.privilege.as_ref()?;
-    (!(privilege.available)(caps)).then(|| (transport.name.to_owned(), privilege))
+/// Why this process cannot use the Fake-TCP transport of a node.
+struct NoFakeTcp {
+    transport: &'static str,
+    /// Enough for the mode that is tried first.
+    needs: Vec<&'static str>,
+    reason: String,
+}
+
+fn no_fake_tcp(node: &Node, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
+    let (Some(transport), Some(modes)) = (node.adtp_transport(), node.ftcp_modes()?) else {
+        return Ok(None);
+    };
+    let modes = modes.candidates();
+    if modes.iter().any(|mode| mode.available(caps)) {
+        return Ok(None);
+    }
+    let transport = transport.name;
+    if !caps.linux_ftcp_tun {
+        return Ok(Some(NoFakeTcp {
+            transport,
+            needs: vec!["linux"],
+            reason: "is only supported on Linux".to_owned(),
+        }));
+    }
+    let needs = |mode: &FtcpMode| format!("{mode} needs {}", mode.needs().join(" and "));
+    let reasons: Vec<String> = modes.iter().map(needs).collect();
+    Ok(Some(NoFakeTcp {
+        transport,
+        needs: modes[0].needs().to_vec(),
+        reason: format!("lacks privileges ({})", reasons.join("; ")),
+    }))
 }
 
 fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
@@ -244,33 +271,31 @@ pub(crate) fn apply_unprivileged_policy(
         );
     }
     for ib in &cfg.inbounds {
-        if missing_privilege(&ib.node, caps).is_none()
+        if no_fake_tcp(&ib.node, caps)?.is_none()
             && (caps.net_bind_service || ib.listen.port() >= 1024)
         {
             occupied_ports.reserve_inbound(ib);
         }
     }
 
-    // 2. ADTP Fake-TCP carriers (`adtp-ftcp-driver` / `-tun` / `-raw`) on outbounds and inbounds.
+    // 2. Fake-TCP (`adtp-ftcp`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
-        let Some((transport, privilege)) = missing_privilege(node, caps) else {
+        let Some(missing) = no_fake_tcp(node, caps)? else {
             continue;
         };
-        let (req_caps, adtp_policy) = (privilege.needs, (privilege.policy)(&policy));
+        let (transport, req_caps) = (missing.transport, &missing.needs);
+        let (reason, adtp_policy) = (&missing.reason, &policy.adtp_ftcp);
         match adtp_policy.action {
             AdtpFtcpAction::Error => {
                 bail!(
-                    "outbound '{}' uses '{}' which requires {:?} (Linux kernel support); run with privilege or set config.on-unprivileged.{}: fallback-udp | fallback-tcp | disable",
-                    node.name,
-                    transport,
-                    req_caps,
-                    transport
+                    "outbound '{}' uses '{transport}', which {reason}; set config.on-unprivileged.adtp-ftcp to fallback-udp, fallback-tcp or disable",
+                    node.name
                 );
             }
             AdtpFtcpAction::FallbackUdp => {
                 mutated = true;
                 let mut port_note = String::new();
-                let mut from_desc = transport.clone();
+                let mut from_desc = transport.to_owned();
                 let mut to_desc = "adtp-udp".to_owned();
                 if let Some(formula) = &adtp_policy.port {
                     if let Some((old_addr, new_addr)) = node
@@ -298,7 +323,7 @@ pub(crate) fn apply_unprivileged_policy(
                 node.set_transport_adtp_udp();
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.fallback_udp",
-                    transport.clone(),
+                    transport,
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "fallback-udp",
@@ -319,18 +344,18 @@ pub(crate) fn apply_unprivileged_policy(
                     node.mark_disabled(reason.clone());
                     warnings.push(RuntimeWarning::privilege(
                         "priv.adtp_ftcp.fallback_tcp_blocked",
-                        transport.clone(),
+                        transport,
                         format!("outbound:{}", node.name),
                         req_caps.iter().copied(),
                         "disable",
-                        Some(transport),
+                        Some(transport.to_owned()),
                         Some("disabled".to_owned()),
                         format!("outbound '{}' disabled: {reason}", node.name),
                     ));
                     continue;
                 }
                 let mut port_note = String::new();
-                let mut from_desc = transport.clone();
+                let mut from_desc = transport.to_owned();
                 let mut to_desc = "tcp".to_owned();
                 let adtp_addr = node.adtp_server_addr();
                 let base_port = adtp_addr.map(|a| a.port()).or_else(|| node.server_port());
@@ -357,7 +382,7 @@ pub(crate) fn apply_unprivileged_policy(
                 node.set_transport_tcp();
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.fallback_tcp",
-                    transport.clone(),
+                    transport,
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "fallback-tcp",
@@ -371,18 +396,15 @@ pub(crate) fn apply_unprivileged_policy(
             }
             AdtpFtcpAction::Disable => {
                 mutated = true;
-                let reason = format!(
-                    "'{transport}' requires {:?} which is unavailable in this process",
-                    req_caps
-                );
+                let reason = format!("'{transport}' {reason}");
                 node.mark_disabled(reason.clone());
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.disable",
-                    transport.clone(),
+                    transport,
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "disable",
-                    Some(transport),
+                    Some(transport.to_owned()),
                     Some("disabled".to_owned()),
                     format!("outbound '{}' disabled: {reason}", node.name),
                 ));
@@ -392,19 +414,17 @@ pub(crate) fn apply_unprivileged_policy(
 
     let mut kept_inbounds = Vec::with_capacity(cfg.inbounds.len());
     for mut inbound in cfg.inbounds.drain(..) {
-        let Some((transport, privilege)) = missing_privilege(&inbound.node, caps) else {
+        let Some(missing) = no_fake_tcp(&inbound.node, caps)? else {
             kept_inbounds.push(inbound);
             continue;
         };
-        let (req_caps, adtp_policy) = (privilege.needs, (privilege.policy)(&policy));
+        let (transport, req_caps) = (missing.transport, &missing.needs);
+        let (reason, adtp_policy) = (&missing.reason, &policy.adtp_ftcp);
         match adtp_policy.action {
             AdtpFtcpAction::Error => {
                 bail!(
-                    "inbound '{}' uses '{}' which requires {:?} (Linux kernel support); run with privilege or set config.on-unprivileged.{}: fallback-udp | fallback-tcp | disable",
-                    inbound.node.name,
-                    transport,
-                    req_caps,
-                    transport
+                    "inbound '{}' uses '{transport}', which {reason}; set config.on-unprivileged.adtp-ftcp to fallback-udp, fallback-tcp or disable",
+                    inbound.node.name
                 );
             }
             AdtpFtcpAction::FallbackUdp | AdtpFtcpAction::FallbackTcp => {
@@ -414,7 +434,7 @@ pub(crate) fn apply_unprivileged_policy(
                     let name = inbound.node.name.clone();
                     warnings.push(RuntimeWarning::privilege(
                         "priv.adtp_ftcp.fallback_tcp_blocked",
-                        transport.clone(),
+                        transport,
                         format!("inbound:{name}"),
                         req_caps.iter().copied(),
                         "skip",
@@ -509,7 +529,7 @@ pub(crate) fn apply_unprivileged_policy(
                 };
                 warnings.push(RuntimeWarning::privilege(
                     code,
-                    transport.clone(),
+                    transport,
                     format!("inbound:{}", inbound.node.name),
                     req_caps.iter().copied(),
                     action,
@@ -527,16 +547,13 @@ pub(crate) fn apply_unprivileged_policy(
                 let name = inbound.node.name.clone();
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.disable",
-                    transport.clone(),
+                    transport,
                     format!("inbound:{name}"),
                     req_caps.iter().copied(),
                     "disable",
                     Some(format!("{transport} ({})", inbound.listen)),
                     Some("disabled".to_owned()),
-                    format!(
-                        "inbound '{name}' ({transport}) skipped because {:?} is unavailable",
-                        req_caps
-                    ),
+                    format!("inbound '{name}' skipped: '{transport}' {reason}"),
                 ));
             }
         }
@@ -1118,6 +1135,9 @@ pub(crate) fn apply_unprivileged_policy(
         }
         cfg.validate()?;
     }
+    for note in cfg.settle_ftcp_modes(caps)? {
+        tracing::info!("{note}");
+    }
 
     Ok(warnings)
 }
@@ -1145,14 +1165,19 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 route: ['MATCH,node-mimic']
 "#,
         );
         let err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("adtp-ftcp-driver"));
+        assert!(
+            err.contains("adtp-ftcp") && err.contains("CAP_BPF"),
+            "{err}"
+        );
         assert!(err.contains("on-unprivileged"));
 
         // Full caps passes with zero warnings.
@@ -1170,7 +1195,7 @@ route: ['MATCH,node-mimic']
 config:
   on-unprivileged:
     default: error
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-udp
       port: "x + 1000"
 inbounds:
@@ -1182,8 +1207,9 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
       config:
+        ftcp-mode: driver
         driver-iface: eth0
         ebpf-object: built-in
 route: ['MATCH,node-mimic']
@@ -1203,7 +1229,7 @@ route: ['MATCH,node-mimic']
             r#"
 config:
   on-unprivileged:
-    adtp-ftcp-tun:
+    adtp-ftcp:
       action: fallback-tcp
       port: "x + 2000"
 inbounds:
@@ -1216,8 +1242,9 @@ outbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-tun
+      type: adtp-ftcp
       config:
+        ftcp-mode: tun
         tun-name: adtp0
 route: ['MATCH,node-tun']
 "#,
@@ -1229,46 +1256,65 @@ route: ['MATCH,node-tun']
         assert_eq!(cfg_tcp.outbounds[0].transport_type(), Some("tcp"));
         assert_eq!(cfg_tcp.outbounds[0].server_port(), Some(2443));
 
-        // adtp-ftcp-raw has its own key and falls back to the common adtp-ftcp one.
-        let raw = |policy: &str| {
+        let with_modes = |modes: &str| {
             parse_cfg(&format!(
                 r#"
-config:
-  on-unprivileged:
-    {policy}
 inbounds:
   - {{ name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }}
 outbounds:
-  - name: node-raw
+  - name: node
     type: ss
     server: 1.2.3.4
     port: 443
     cipher: aes-128-gcm
     password: secret
-    transport: {{ type: adtp-ftcp-raw }}
-route: ['MATCH,node-raw']
+    transport: {{ type: adtp-ftcp, config: {{ ftcp-mode: {modes} }} }}
+route: ['MATCH,node']
 "#
             ))
         };
-        let caps = Capabilities::unprivileged(false);
-        for policy in ["adtp-ftcp-raw: fallback-udp", "adtp-ftcp: fallback-udp"] {
-            let mut cfg = raw(policy);
-            assert_eq!(apply_unprivileged_policy(&mut cfg, &caps).unwrap().len(), 1);
-            assert_eq!(
-                cfg.outbounds[0].adtp_transport().map(|t| t.name),
-                Some("adtp-udp")
-            );
+        let none = Capabilities {
+            linux_kernel_ebpf: true,
+            linux_ftcp_tun: true,
+            ..Capabilities::unprivileged(false)
+        };
+        let error = |modes, caps| {
+            let error = apply_unprivileged_policy(&mut with_modes(modes), caps).unwrap_err();
+            error.to_string()
+        };
+        // Every mode that the node may use is named with its needs.
+        let auto = error("auto", &none);
+        for need in ["raw needs CAP_NET_RAW", "driver needs CAP_BPF", "tun needs"] {
+            assert!(auto.contains(need), "{auto}");
         }
-        let mut cfg = raw("adtp-ftcp-raw: disable");
-        apply_unprivileged_policy(&mut cfg, &caps).unwrap();
-        assert!(cfg.outbounds[0].disabled_reason().is_some());
-        let err = apply_unprivileged_policy(&mut raw("adtp-ftcp-driver: disable"), &caps)
-            .unwrap_err()
-            .to_string();
+        let raw = error("raw", &none);
         assert!(
-            err.contains("adtp-ftcp-raw") && err.contains("CAP_NET_RAW"),
-            "{err}"
+            raw.contains("CAP_NET_RAW") && !raw.contains("CAP_BPF"),
+            "{raw}"
         );
+        // Another system: more privileges would not help.
+        let windows = Capabilities::from_windows_elevation(true, false);
+        let windows = error("auto", &windows);
+        assert!(
+            windows.contains("only supported on Linux") && !windows.contains("CAP_"),
+            "{windows}"
+        );
+
+        // One usable mode is enough.
+        let only_tun = Capabilities {
+            net_admin: true,
+            tun_device: true,
+            ..none
+        };
+        let mut cfg = with_modes("auto");
+        assert!(
+            apply_unprivileged_policy(&mut cfg, &only_tun)
+                .unwrap()
+                .is_empty()
+        );
+        let modes = cfg.outbounds[0].ftcp_modes().unwrap().unwrap();
+        assert_eq!(modes, FtcpMode::Tun.into());
+        assert!(apply_unprivileged_policy(&mut with_modes("[raw, driver]"), &only_tun).is_err());
 
         let mut cfg_dis = parse_cfg(
             r#"
@@ -1285,7 +1331,9 @@ outbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 route: ['MATCH,node-mimic']
 "#,
         );
@@ -1390,7 +1438,7 @@ route: ['MATCH,DIRECT']
             r#"
 config:
   on-unprivileged:
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-tcp
       port: "x + 1000"
 inbounds:
@@ -1401,7 +1449,9 @@ inbounds:
     users:
       - { name: u1, uuid: 11111111-1111-1111-1111-111111111111 }
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 outbounds:
   - name: plain-vless-out
     type: vless
@@ -1409,7 +1459,9 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 route: ['MATCH,plain-vless-out']
 "#,
         );
@@ -1441,7 +1493,7 @@ route: ['MATCH,plain-vless-out']
             r#"
 config:
   on-unprivileged:
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-tcp
       port: "x + 1000"
 inbounds:
@@ -1452,8 +1504,9 @@ outbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
       config:
+        ftcp-mode: driver
         server-addr: "198.51.100.7:8443"
 route: ['MATCH,ss-adtp']
 "#,
@@ -1481,7 +1534,7 @@ config:
   on-unprivileged:
     default: degrade
     privileged-port: "x + 10000"
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-udp
       port: "x + 1000"
 inbounds:
@@ -1492,7 +1545,9 @@ inbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 route: ['MATCH,DIRECT']
 "#,
         );
@@ -1524,7 +1579,7 @@ config:
     privileged-port:
       formula: "x + 10000"
       on-conflict: skip
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-udp
       port: "x + 7447"
 inbounds:
@@ -1535,7 +1590,9 @@ inbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-driver
+      type: adtp-ftcp
+      config:
+        ftcp-mode: driver
 route: ['MATCH,DIRECT']
 "#,
         );

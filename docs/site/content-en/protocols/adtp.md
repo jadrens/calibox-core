@@ -35,18 +35,18 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
-| `adtp-ftcp-driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
-| `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
-| `adtp-ftcp-raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
+| `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
+| `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
+| `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
 
 ## Handshake & Lifecycle
 
 ![ADTP handshake and dual-mode isolation](/diagrams/en/adtp-lifecycle.svg)
 
-1. `adtp-ftcp-*` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and carries the `CLIENT_HELLO`.
+1. `adtp-ftcp` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and carries the `CLIENT_HELLO`.
 2. The server checks for replays. It verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. After a replay, a clock difference or with a full nonce cache, it answers with a stateless `RETRY`, and the client tries again, which takes one more RTT. If a lost `CLIENT_HELLO` is sent again, the server repeats the same `SERVER_HELLO`.
 3. `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). An out-of-window RST triggers `PATH_CHALLENGE` or a rebuild of the outer 4-tuple. `conn_id` is preserved.
-4. Kernel state is cleaned up after a crash. `adtp-ftcp-driver` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` and `adtp-ftcp-raw` drop their tables through `NFT_TABLE_F_OWNER`.
+4. Kernel state is cleaned up after a crash. The `driver` mode detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). The `tun` mode and The `raw` mode drop their tables through `NFT_TABLE_F_OWNER`.
 
 ### Detecting a Dead Connection
 
@@ -58,7 +58,7 @@ A server that restarted does not know its old connections and silently drops the
 
 While the server cannot be reached at all, nothing is closed. An outage of a few seconds therefore does not affect open streams, until `idle-timeout-sec` ends them. When the network of the device changes, the client checks all connections at once.
 
-An `adtp-ftcp-tun` client with a fixed interface name or address can only have one connection. It closes that connection after 10 seconds without an answer.
+An `adtp-ftcp` client in `tun` mode with a fixed interface name or address can only have one connection. It closes that connection after 10 seconds without an answer.
 
 ### Data in the First Flight (0-RTT)
 
@@ -68,9 +68,9 @@ When a new connection is needed, a flow joins it before the handshake is complet
 | --- | :---: | :---: |
 | `adtp-udp`, `adtp-udp-obfs` | 2 RTT | 1 RTT |
 | `adtp-udp-quic` (early data is off by default, and the first connection never sends it) | 2 RTT | 1 RTT |
-| `adtp-ftcp-*` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
+| `adtp-ftcp` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
 
-[TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp-*`.
+[TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp`.
 
 Someone could record this data and send it again, so only the following goes out early, in at most 10 packets:
 
@@ -85,7 +85,7 @@ The client tells applications that they are connected before the handshake is co
 
 ### TCP Fast Open
 
-`adtp-ftcp-*` starts with a Fake-TCP handshake. With `enable-tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
+`adtp-ftcp` starts with a Fake-TCP handshake. With `enable-tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
 
 | First visit, until the first answer of the target | Default | `enable-tfo` |
 | --- | :---: | :---: |
@@ -130,11 +130,11 @@ Each datagram grows by 12B, and the usable MTU shrinks by the same amount.
 
 The format is not compatible with Salamander of Hysteria 2. Salamander repeats a 32B key inside a datagram, so equal parts of the content still show a pattern.
 
-**`adtp-ftcp-driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `adtp-ftcp-raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
+**`adtp-ftcp` with `driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
-**`adtp-ftcp-tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
+**`adtp-ftcp` with `tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
 
-**`adtp-ftcp-raw`** sends and receives complete TCP packets in userspace. It loads no eBPF program, creates no interface and changes no sysctl.
+**`adtp-ftcp` with `raw`** sends and receives complete TCP packets in userspace. It loads no eBPF program, creates no interface and changes no sysctl.
 
 - Packets are sent with `DF=1` through a raw socket that includes the IP header. They are received through a raw socket with a BPF port filter. Both directions are batched.
 - A TCP socket that does not listen reserves the local port.
@@ -144,11 +144,11 @@ The format is not compatible with Salamander of Hysteria 2. Salamander repeats a
 
 With `interface-name`, both directions are bound to that interface.
 
-All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun` and `adtp-ftcp-driver`.
+The three modes use the same wire format, and the two ends need not use the same one. `raw` is tested in both directions with `tun` and `driver`.
 
 **Unprivileged fallback** is configured on each side:
 
-- With `transport.config.allow-udp-fallback: true`, an `adtp-ftcp-driver` server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
+- With `transport.config.allow-udp-fallback: true`, an `adtp-ftcp` server in `driver` mode also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
 - Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged). A port formula is optional.
 
 ### The disguise of `adtp-udp-quic`
@@ -230,7 +230,7 @@ Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedb
 
 ### Optional Multi-Socket & Port Hopping
 
-Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic` and all `adtp-ftcp-*` (`driver`, `tun`, `raw`) carriers are supported:
+Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic` and `adtp-ftcp` are supported:
 
 - **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
 - **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), and only then carry data. A replaced 5-tuple is still accepted for 6 seconds, so packets in flight are not lost.
@@ -283,40 +283,16 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
       <!-- quote: adtp/yaml-udp-quic-server -->
 ```
 
-```yaml typical adtp-ftcp-raw
+```yaml typical adtp-ftcp
 <!-- quote: adtp/yaml-example-server -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+      <!-- quote: adtp/yaml-ftcp-server-typical -->
 ```
 
-```yaml full adtp-ftcp-raw
+```yaml full adtp-ftcp
 <!-- quote: adtp/yaml-example-server -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-server -->
-```
-
-```yaml typical adtp-ftcp-driver
-<!-- quote: adtp/yaml-example-server -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
-```
-
-```yaml full adtp-ftcp-driver
-<!-- quote: adtp/yaml-example-server -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-server -->
-```
-
-```yaml typical adtp-ftcp-tun
-<!-- quote: adtp/yaml-example-server -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
-```
-
-```yaml full adtp-ftcp-tun
-<!-- quote: adtp/yaml-example-server -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-server -->
+      <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
 **`transport.type`**: `string`
@@ -377,40 +353,16 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
       <!-- quote: adtp/yaml-udp-quic-client -->
 ```
 
-```yaml typical adtp-ftcp-raw
+```yaml typical adtp-ftcp
 <!-- quote: adtp/yaml-example-client -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+      <!-- quote: adtp/yaml-ftcp-client-typical -->
 ```
 
-```yaml full adtp-ftcp-raw
+```yaml full adtp-ftcp
 <!-- quote: adtp/yaml-example-client -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-client -->
-```
-
-```yaml typical adtp-ftcp-driver
-<!-- quote: adtp/yaml-example-client -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
-```
-
-```yaml full adtp-ftcp-driver
-<!-- quote: adtp/yaml-example-client -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-client -->
-```
-
-```yaml typical adtp-ftcp-tun
-<!-- quote: adtp/yaml-example-client -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
-```
-
-```yaml full adtp-ftcp-tun
-<!-- quote: adtp/yaml-example-client -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-client -->
+      <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
 ADTP outbounds support neither `dialer-proxy` nor `allowed-dialer-group`.

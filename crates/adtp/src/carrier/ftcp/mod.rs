@@ -1,4 +1,4 @@
-//! Fake-TCP as all `adtp-ftcp-*` carriers speak it.
+//! Fake-TCP as every `ftcp-mode` speaks it.
 //!
 //! The state machine, the segment format and the timers are here and depend on no platform. A
 //! carrier only moves segments between this and the network.

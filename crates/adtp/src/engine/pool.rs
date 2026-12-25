@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_client};
 use crate::cc::RateCap;
-use crate::config::{CarrierKind, ClientConfig};
+use crate::config::ClientConfig;
 use crate::error::{AdtpError, Result};
 use crate::mux::{AdtpStream, Lease, StreamMuxer};
 use crate::optimizer::PathProfileCache;
@@ -301,8 +301,8 @@ impl PoolInner {
     /// exist at a time.
     pub(super) fn has_fixed_carrier(&self) -> bool {
         self.custom_carrier.is_some()
-            || (self.config.carrier == CarrierKind::FtcpTun
-                && (self.config.tun_name.is_some() || self.config.tun_ip.is_some()))
+            || self.config.tun_name.is_some()
+            || self.config.tun_ip.is_some()
     }
 
     pub(super) async fn open_carrier(&self, server: SocketAddr) -> Result<Arc<dyn PacketCarrier>> {

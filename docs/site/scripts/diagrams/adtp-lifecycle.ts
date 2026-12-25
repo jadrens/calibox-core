@@ -22,7 +22,7 @@ const adtpLifecycle: Diagram = {
     const p1 = y - 22;
     y += msg(c, client.x, server.x, y, "SYN", { sub: { zh: "32B · MSS / SACK / WScale · 无 TS", en: "32B · MSS / SACK / WScale · no TS" } });
     y += msg(c, server.x, client.x, y, "SYN+ACK", { sub: { zh: "32B · 对称选项 · 无 TS", en: "32B · mirrored options · no TS" } });
-    phase(c, p1, y - 28, { zh: "Fake-TCP", en: "Fake-TCP" }, { zh: "仅 ftcp-*", en: "ftcp-* only" }, "amber");
+    phase(c, p1, y - 28, { zh: "Fake-TCP", en: "Fake-TCP" }, { zh: "仅 ftcp", en: "ftcp only" }, "amber");
 
     // 0-RTT
     const p2 = y - 22;

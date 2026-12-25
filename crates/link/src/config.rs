@@ -17,13 +17,11 @@ pub enum OrAdtp<T, A> {
 pub type ClientTransport = OrAdtp<StreamTransport<ClientTls>, ClientConfig>;
 pub type ServerTransport = OrAdtp<StreamTransport<ServerTls>, ServerConfig>;
 
-const CARRIERS: [(&str, CarrierKind); 6] = [
+const CARRIERS: [(&str, CarrierKind); 4] = [
     ("adtp-udp", CarrierKind::Udp),
     ("adtp-udp-obfs", CarrierKind::UdpObfs),
     ("adtp-udp-quic", CarrierKind::UdpQuic),
-    ("adtp-ftcp-driver", CarrierKind::FtcpDriver),
-    ("adtp-ftcp-tun", CarrierKind::FtcpTun),
-    ("adtp-ftcp-raw", CarrierKind::FtcpRaw),
+    ("adtp-ftcp", CarrierKind::Ftcp),
 ];
 
 pub trait AdtpSettings: DeserializeOwned + Default {

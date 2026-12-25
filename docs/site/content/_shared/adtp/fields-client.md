@@ -20,11 +20,11 @@
 
 **`sockets`**: `integer`
 
-单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．各套接字的五元组不同，可能走不同路由，每条路径单独做拥塞控制．同时支持 `adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic` 与 `adtp-ftcp-*`（`driver` / `tun` / `raw`）．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`（`adtp-ftcp-tun` 还要求自动分配 `tun-name` 与 `tun-ip`）．
+单个 ADTP 连接同时使用的本地载体套接字数，取值范围 `1–8`，默认为 `1`．各套接字的五元组不同，可能走不同路由，每条路径单独做拥塞控制．同时支持 `adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic` 与 `adtp-ftcp`．启用大于 `1` 时要求 `bind-addr` 省略端口或使用 `0`，且不能设置 `tun-name` 和 `tun-ip`．
 
 **`hop-interval-sec`**: `integer`
 
-端口跳跃轮换间隔（秒），`0` 表示关闭，或取值 `5–3600`．默认为 `0`．同时支持 `adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic` 与 `adtp-ftcp-*`．每次轮换先在后台建立并验证新路径（Fake-TCP 载体先完成三次握手与 `PathChallenge`/`PathResponse`），再切换过去，旧五元组继续接收 6 秒，实现零丢包切换．
+端口跳跃轮换间隔（秒），`0` 表示关闭，或取值 `5–3600`．默认为 `0`．同时支持 `adtp-udp`、`adtp-udp-obfs`、`adtp-udp-quic` 与 `adtp-ftcp`．每次轮换先在后台建立并验证新路径（Fake-TCP 载体先完成三次握手与 `PathChallenge`/`PathResponse`），再切换过去，旧五元组继续接收 6 秒，实现零丢包切换．
 
 **`hop-ports`**: `string`
 

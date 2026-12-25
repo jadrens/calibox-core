@@ -80,15 +80,14 @@ impl TunCarrier {
         {
             if bind_addr.is_ipv6() {
                 return Err(AdtpError::Unsupported(
-                    "adtp-ftcp-tun currently supports IPv4 carrier endpoints on Linux; use adtp-ftcp-driver for IPv6".into(),
+                    "ftcp-mode tun only supports IPv4; use raw or driver for IPv6".into(),
                 ));
             }
             if let Some(cidr) = opts.tun_ip
                 && cidr.addr.is_ipv6()
             {
-                return Err(AdtpError::Unsupported(
-                    "adtp-ftcp-tun tun-ip on Linux requires an IPv4 CIDR (e.g. '100.127.250.1/30')"
-                        .into(),
+                return Err(AdtpError::InvalidConfig(
+                    "tun-ip requires an IPv4 CIDR (e.g. '100.127.250.1/30')".into(),
                 ));
             }
             let snat_fallback_ip = if !is_server {
@@ -185,13 +184,13 @@ impl TunCarrier {
             let stack_addr = SocketAddr::new(IpAddr::V4(stack_peer_v4), effective_port);
             let reported_addr = SocketAddr::new(bind_addr.ip(), effective_port);
 
-            tracing::info!(
+            tracing::debug!(
                 tun = %tun_name,
                 tun_host = %tun_host_v4,
                 stack_addr = %stack_addr,
                 is_server,
                 table = %table_name,
-                "attached Phantun-style adtp-ftcp-tun carrier with kernel nf_tables NAT"
+                "attached TUN Fake-TCP carrier with kernel nf_tables NAT"
             );
 
             Ok(Self {
@@ -210,8 +209,7 @@ impl TunCarrier {
         {
             let _ = (bind_addr, is_server, peer_hint, opts);
             Err(AdtpError::Unsupported(
-                "adtp-ftcp-tun requires Linux kernel nf_tables NAT; use adtp-udp on this platform"
-                    .into(),
+                "ftcp-mode tun is only supported on Linux".into(),
             ))
         }
     }
@@ -248,7 +246,7 @@ impl TunCarrier {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid adtp-ftcp-tun inner packet length",
+                "invalid adtp-ftcp inner packet length",
             ));
         }
         while let [first, rest @ ..] = packets {

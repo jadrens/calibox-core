@@ -14,7 +14,7 @@
 <text x="438" y="148" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">32B · 对称选项 · 无 TS</text>
 <rect x="102" y="60" width="3" height="94" rx="1.5" fill="#b89466" stroke="none" stroke-width="1"/>
 <text x="0" y="105" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#dcbb8f">Fake-TCP</text>
-<text x="0" y="122" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">仅 ftcp-*</text>
+<text x="0" y="122" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">仅 ftcp</text>
 <line x1="196" y1="182" x2="680" y2="182" stroke="#7d9cc6" stroke-width="1.4" marker-end="url(#a1)"/>
 <text x="438" y="175" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#a9c3e6">ACK|PSH + CLIENT_HELLO</text>
 <text x="438" y="198" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">20B 头 · 0-RTT 早数据</text>

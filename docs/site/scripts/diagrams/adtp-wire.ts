@@ -17,7 +17,7 @@ const adtpWire: Diagram = {
 
     // 1. Outer encapsulation (Fake-TCP carriers)
     let y = 8;
-    rowLabel(c, y, h, { zh: "外层封装", en: "On the wire" }, { zh: "adtp-ftcp-*", en: "adtp-ftcp-*" });
+    rowLabel(c, y, h, { zh: "外层封装", en: "On the wire" }, { zh: "adtp-ftcp", en: "adtp-ftcp" });
     const outer = packetRow(c, x, y, w, h, [
       { name: "IPv4 / IPv6", sub: "20B / 40B", w: 2.1 },
       { name: "Fake-TCP", sub: { zh: "20B · 无 TS 选项", en: "20B · no TS option" }, w: 2.5, tone: "amber" },
@@ -79,7 +79,7 @@ const adtpWire: Diagram = {
 
     // 4. Carriers
     const y4 = noteY + 46;
-    rowLabel(c, y4, 40, { zh: "四种载体", en: "Carriers" }, { zh: "上层完全一致", en: "same inner packet" });
+    rowLabel(c, y4, 40, { zh: "载体", en: "Carriers" }, { zh: "上层完全一致", en: "same inner packet" });
     const carriers: { name: string; tone: Tone; a: L; b: L }[] = [
       {
         name: "adtp-udp",
@@ -88,19 +88,19 @@ const adtpWire: Diagram = {
         b: { zh: "跨平台 · 无需特权", en: "cross-platform · unprivileged" },
       },
       {
-        name: "adtp-ftcp-driver",
+        name: "adtp-ftcp driver",
         tone: "green",
         a: { zh: "eBPF TCX/XDP 原地改写头部", en: "eBPF TCX/XDP in-place rewrite" },
         b: { zh: "双栈 · CAP_BPF + NET_ADMIN", en: "dual-stack · CAP_BPF + NET_ADMIN" },
       },
       {
-        name: "adtp-ftcp-tun",
+        name: "adtp-ftcp tun",
         tone: "amber",
         a: { zh: "专用 /30 TUN + nftables NAT", en: "dedicated /30 TUN + nftables NAT" },
         b: { zh: "仅 IPv4 · CAP_NET_ADMIN", en: "IPv4 only · CAP_NET_ADMIN" },
       },
       {
-        name: "adtp-ftcp-raw",
+        name: "adtp-ftcp raw",
         tone: "violet",
         a: { zh: "原始套接字 + nftables 拦 RST", en: "raw sockets + nftables RST drop" },
         b: { zh: "双栈 · NET_RAW + NET_ADMIN", en: "dual-stack · NET_RAW + NET_ADMIN" },

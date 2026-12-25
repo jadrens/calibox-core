@@ -1,10 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
+use calibox_transport::{
+    ftcp::{FtcpMode, FtcpModes},
+    privilege::Capabilities,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Config, Inbound, Node, ResolvedPerf, Role, SimdMode, Tun};
+use crate::{Config, Inbound, Node, ResolvedPerf, Role, SimdMode};
 
 pub(crate) fn validate_interface_name(name: &str) -> Result<()> {
     ensure!(
@@ -62,29 +66,12 @@ impl Config {
             "inbounds and route required"
         );
         let mut names = HashSet::new();
-        let mut tcp_addresses: Vec<(Option<&str>, std::net::IpAddr, u16, u16)> = Vec::new();
-        let mut udp_addresses: Vec<(Option<&str>, std::net::IpAddr, u16, u16)> = Vec::new();
         self.dns.validate_mode()?;
         self.perf.validate()?;
         let global_perf = self.perf.resolve();
         self.sniffer.validate()?;
         self.mitm.validate()?;
         self.capture.validate()?;
-        if self.dns.enable {
-            ensure!(self.dns.listen.port() != 0, "DNS port must be nonzero");
-            tcp_addresses.push((
-                None,
-                self.dns.listen.ip(),
-                self.dns.listen.port(),
-                self.dns.listen.port(),
-            ));
-            udp_addresses.push((
-                None,
-                self.dns.listen.ip(),
-                self.dns.listen.port(),
-                self.dns.listen.port(),
-            ));
-        }
         for i in &self.inbounds {
             if let Some(iface) = &i.node.interface_name {
                 validate_interface_name(iface)?;
@@ -102,6 +89,80 @@ impl Config {
                 "conflicting listen address {}",
                 i.listen
             );
+            i.node
+                .validate_ftcp_modes()
+                .with_context(|| format!("inbound {}", i.node.name))?;
+        }
+        self.reserve_ports()?;
+        for o in &self.outbounds {
+            if let Some(iface) = &o.interface_name {
+                validate_interface_name(iface)?;
+            }
+            o.validate_ftcp_modes()
+                .with_context(|| format!("outbound {}", o.name))?;
+            if let Some(mark) = o.routing_mark {
+                ensure!(
+                    (1..=i32::MAX as u32).contains(&mark),
+                    "invalid outbound routing-mark {mark}"
+                );
+            }
+            if o.role() == Role::Reject {
+                ensure!(
+                    o.interface_name.is_none()
+                        && o.bind_address.is_none()
+                        && o.routing_mark.is_none(),
+                    "reject outbound {} cannot configure interface-name, bind-address, or routing-mark",
+                    o.name
+                );
+            }
+        }
+        if self.api.enable {
+            let api = self.api.listen;
+            ensure!(
+                api.ip().is_loopback()
+                    || self
+                        .api
+                        .secret
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                "non-loopback API requires secret"
+            );
+        }
+        if let Some(tun) = &self.proxy.tun {
+            self.inbound(&tun.inbound)?;
+        }
+        self.ftcp_tun_conflicts()?;
+        validate_adtp_node_perf(&global_perf, &self.inbounds, &self.outbounds)?;
+        if let Some(system) = &self.proxy.system_proxy {
+            let listener = self.inbound(&system.inbound)?;
+            ensure!(
+                matches!(listener.node.kind.as_str(), "http" | "socks5" | "mixed"),
+                "system-proxy requires HTTP, SOCKS5 or mixed"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails if two listeners need the same port. Returns the UDP ports in use.
+    fn reserve_ports(&self) -> Result<Vec<PortRange<'_>>> {
+        let mut tcp_addresses = Vec::new();
+        let mut udp_addresses = Vec::new();
+        if self.dns.enable {
+            ensure!(self.dns.listen.port() != 0, "DNS port must be nonzero");
+            tcp_addresses.push((
+                None,
+                self.dns.listen.ip(),
+                self.dns.listen.port(),
+                self.dns.listen.port(),
+            ));
+            udp_addresses.push((
+                None,
+                self.dns.listen.ip(),
+                self.dns.listen.port(),
+                self.dns.listen.port(),
+            ));
+        }
+        for i in &self.inbounds {
             let iface = i.node.interface_name.as_deref();
             let (uses_tcp, uses_udp) = i.node.listen_networks();
             if uses_tcp {
@@ -176,26 +237,6 @@ impl Config {
                 }
             }
         }
-        for o in &self.outbounds {
-            if let Some(iface) = &o.interface_name {
-                validate_interface_name(iface)?;
-            }
-            if let Some(mark) = o.routing_mark {
-                ensure!(
-                    (1..=i32::MAX as u32).contains(&mark),
-                    "invalid outbound routing-mark {mark}"
-                );
-            }
-            if o.role() == Role::Reject {
-                ensure!(
-                    o.interface_name.is_none()
-                        && o.bind_address.is_none()
-                        && o.routing_mark.is_none(),
-                    "reject outbound {} cannot configure interface-name, bind-address, or routing-mark",
-                    o.name
-                );
-            }
-        }
         if self.api.enable {
             let api = self.api.listen;
             ensure!(
@@ -209,29 +250,169 @@ impl Config {
                     ),
                 "invalid API listen address"
             );
+        }
+        Ok(udp_addresses)
+    }
+
+    /// Decides which modes every `adtp-ftcp` node may try with these privileges. `auto` also
+    /// leaves out what would get in the way of another part of the configuration. Returns what
+    /// was left out and why.
+    pub fn settle_ftcp_modes(&mut self, caps: &Capabilities) -> Result<Vec<String>> {
+        let tun_taken = self.ftcp_tun_conflicts()?;
+        let udp_ports = self.reserve_ports()?;
+        let mut settled = Vec::new();
+        let mut notes = Vec::new();
+        for (key, node) in self.nodes() {
+            if node.disabled_reason().is_some() {
+                continue;
+            }
+            let Some(modes) = node.ftcp_modes()? else {
+                continue;
+            };
+            let auto = modes == FtcpModes::Auto;
+            let udp_taken = match key {
+                NodeKey::Inbound(i) => {
+                    let inbound = &self.inbounds[i];
+                    let port = inbound.listen.port();
+                    let iface = node.interface_name.as_deref();
+                    let range = (iface, inbound.listen.ip(), port, port);
+                    udp_ports.iter().any(|other| ports_collide(other, &range))
+                }
+                NodeKey::Outbound(_) => false,
+            };
+            let mut skipped = Vec::new();
+            let kept: Vec<FtcpMode> = (modes.candidates().iter().copied())
+                .filter(|&mode| {
+                    let reason = if !mode.available(caps) {
+                        format!("needs {}", mode.needs().join(" and "))
+                    } else if auto && mode == FtcpMode::Driver && udp_taken {
+                        "another listener has the UDP port".to_owned()
+                    } else if auto && mode == FtcpMode::Tun && tun_taken.contains(&key) {
+                        "tun-name or tun-ip is already in use".to_owned()
+                    } else {
+                        return true;
+                    };
+                    skipped.push(format!("{mode}: {reason}"));
+                    false
+                })
+                .collect();
+            if skipped.is_empty() {
+                continue;
+            }
+            let (role, name, skipped) = (key.role(), &node.name, skipped.join("; "));
             ensure!(
-                api.ip().is_loopback()
-                    || self
-                        .api
-                        .secret
-                        .as_ref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                "non-loopback API requires secret"
+                !kept.is_empty(),
+                "{role} {name}: no ftcp-mode can be used here: {skipped}"
             );
+            notes.push(format!("{role} {name}: adtp-ftcp goes without {skipped}"));
+            settled.push((key, kept));
         }
-        if let Some(tun) = &self.proxy.tun {
-            self.inbound(&tun.inbound)?;
+        for (key, kept) in settled {
+            let node = match key {
+                NodeKey::Inbound(i) => &mut self.inbounds[i].node,
+                NodeKey::Outbound(i) => &mut self.outbounds[i],
+            };
+            node.keep_ftcp_modes(&kept);
         }
-        validate_adtp_ftcp_tun_conflicts(self.proxy.tun.as_ref(), &self.inbounds, &self.outbounds)?;
-        validate_adtp_node_perf(&global_perf, &self.inbounds, &self.outbounds)?;
-        if let Some(system) = &self.proxy.system_proxy {
-            let listener = self.inbound(&system.inbound)?;
-            ensure!(
-                matches!(listener.node.kind.as_str(), "http" | "socks5" | "mixed"),
-                "system-proxy requires HTTP, SOCKS5 or mixed"
-            );
+        Ok(notes)
+    }
+
+    /// Fails if the device or the subnet of an `adtp-ftcp` node belongs to somebody else.
+    /// Returns the nodes with `ftcp-mode: auto` for which that is so, as they can do without.
+    fn ftcp_tun_conflicts(&self) -> Result<Vec<NodeKey>> {
+        let device = self.proxy.tun.as_ref().map(|t| t.options.device.as_str());
+        let addresses = self.proxy.tun.iter().flat_map(|t| &t.options.addresses);
+        let mut names: Vec<(String, &str)> = Vec::new();
+        let mut subnets: Vec<(String, &str, Cidr)> = Vec::new();
+        names.extend(device.map(|name| ("proxy.tun".to_owned(), name)));
+        for raw in addresses {
+            if let Some(cidr) = parse_cidr(raw) {
+                subnets.push(("proxy.tun".to_owned(), raw, cidr));
+            }
         }
-        Ok(())
+
+        let mut nodes = Vec::new();
+        for (key, node) in self.nodes() {
+            if let Some(modes) = node.ftcp_modes()?
+                && modes.contains(FtcpMode::Tun)
+            {
+                nodes.push((key, node, modes == FtcpModes::Auto));
+            }
+        }
+        // Those that insist on their TUN device come first.
+        nodes.sort_by_key(|&(_, _, auto)| auto);
+
+        let mut giving_way = Vec::new();
+        for (key, node, auto) in nodes {
+            let owner = format!("{} {}", key.role(), node.name);
+            let text = |name: &str| -> Result<Option<&str>> {
+                match node
+                    .option("transport")
+                    .and_then(|t| t.get("config")?.get(name))
+                {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => {
+                        let text = value.as_str();
+                        text.map(Some)
+                            .with_context(|| format!("{owner}: {name} must be a string"))
+                    }
+                }
+            };
+            let name = text("tun-name")?.filter(|name| !name.is_empty());
+            let subnet = match text("tun-ip")? {
+                Some(raw) => {
+                    let cidr = parse_cidr(raw).with_context(|| {
+                        format!("{owner}: invalid tun-ip {raw:?} (expected 'IP/prefix' CIDR)")
+                    })?;
+                    Some((raw, cidr))
+                }
+                None => None,
+            };
+            let conflict = names
+                .iter()
+                .find(|(_, other)| Some(*other) == name)
+                .map(|(other, name)| format!("tun-name {name:?} conflicts with {other}"))
+                .or_else(|| {
+                    let (raw, cidr) = subnet?;
+                    let (other, other_raw, _) =
+                        (subnets.iter()).find(|(_, _, other)| cidrs_overlap(cidr, *other))?;
+                    Some(format!("tun-ip {raw:?} overlaps {other_raw:?} of {other}"))
+                });
+            match conflict {
+                Some(_) if auto => {
+                    giving_way.push(key);
+                    continue;
+                }
+                Some(conflict) => anyhow::bail!("{owner}: {conflict}"),
+                None => {}
+            }
+            names.extend(name.map(|name| (owner.clone(), name)));
+            subnets.extend(subnet.map(|(raw, cidr)| (owner.clone(), raw, cidr)));
+        }
+        Ok(giving_way)
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = (NodeKey, &Node)> {
+        let inbounds = self.inbounds.iter().enumerate();
+        let outbounds = self.outbounds.iter().enumerate();
+        inbounds
+            .map(|(i, inbound)| (NodeKey::Inbound(i), &inbound.node))
+            .chain(outbounds.map(|(i, node)| (NodeKey::Outbound(i), node)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeKey {
+    Inbound(usize),
+    Outbound(usize),
+}
+
+impl NodeKey {
+    fn role(self) -> &'static str {
+        match self {
+            Self::Inbound(_) => "inbound",
+            Self::Outbound(_) => "outbound",
+        }
     }
 }
 
@@ -357,7 +538,9 @@ fn validate_adtp_node_perf(
     Ok(())
 }
 
-fn parse_cidr(raw: &str) -> Option<(std::net::IpAddr, u8)> {
+type Cidr = (std::net::IpAddr, u8);
+
+fn parse_cidr(raw: &str) -> Option<Cidr> {
     let (addr_str, prefix_str) = raw.trim().split_once('/')?;
     let addr: std::net::IpAddr = addr_str.trim().parse().ok()?;
     let prefix: u8 = prefix_str.trim().parse().ok()?;
@@ -365,7 +548,7 @@ fn parse_cidr(raw: &str) -> Option<(std::net::IpAddr, u8)> {
     (prefix <= max).then_some((addr, prefix))
 }
 
-fn canonicalize_cidr(cidr: (std::net::IpAddr, u8)) -> (std::net::IpAddr, u8) {
+fn canonicalize_cidr(cidr: Cidr) -> Cidr {
     match cidr {
         (std::net::IpAddr::V6(v6), prefix) if prefix >= 96 => match v6.to_ipv4_mapped() {
             Some(v4) => (std::net::IpAddr::V4(v4), prefix - 96),
@@ -375,7 +558,7 @@ fn canonicalize_cidr(cidr: (std::net::IpAddr, u8)) -> (std::net::IpAddr, u8) {
     }
 }
 
-fn cidrs_overlap(a: (std::net::IpAddr, u8), b: (std::net::IpAddr, u8)) -> bool {
+fn cidrs_overlap(a: Cidr, b: Cidr) -> bool {
     let a = canonicalize_cidr(a);
     let b = canonicalize_cidr(b);
     match (a.0, b.0) {
@@ -397,105 +580,6 @@ fn cidrs_overlap(a: (std::net::IpAddr, u8), b: (std::net::IpAddr, u8)) -> bool {
         }
         _ => false,
     }
-}
-
-fn validate_adtp_ftcp_tun_conflicts(
-    tun: Option<&Tun>,
-    inbounds: &[Inbound],
-    outbounds: &[Node],
-) -> Result<()> {
-    let tun_cidrs: Vec<(&str, (std::net::IpAddr, u8))> = tun
-        .map(|t| {
-            t.options
-                .addresses
-                .iter()
-                .filter_map(|s| Some((s.as_str(), parse_cidr(s)?)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut seen_names: HashMap<&str, (&'static str, &str)> = HashMap::new();
-    let mut seen_cidrs: Vec<(&'static str, &str, &str, (std::net::IpAddr, u8))> = Vec::new();
-
-    let adtp_nodes = inbounds
-        .iter()
-        .map(|i| ("inbound", &i.node))
-        .chain(outbounds.iter().map(|o| ("outbound", o)));
-    for (role, node) in adtp_nodes {
-        if node
-            .adtp_transport()
-            .is_none_or(|t| t.name != "adtp-ftcp-tun")
-        {
-            continue;
-        }
-        let Some(tcfg) = node
-            .option("transport")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("config"))
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        if let Some(val) = tcfg.get("tun-name")
-            && !val.is_null()
-        {
-            let tun_name = val.as_str().with_context(|| {
-                format!(
-                    "{role} {}: adtp-ftcp-tun tun-name must be a string",
-                    node.name
-                )
-            })?;
-            if !tun_name.is_empty() {
-                if let Some(tun) = tun {
-                    ensure!(
-                        tun_name != tun.options.device,
-                        "{role} {}: adtp-ftcp-tun tun-name {tun_name:?} conflicts with proxy.tun device {:?}",
-                        node.name,
-                        tun.options.device
-                    );
-                }
-                if let Some((other_role, other_name)) =
-                    seen_names.insert(tun_name, (role, node.name.as_str()))
-                {
-                    anyhow::bail!(
-                        "{role} {}: adtp-ftcp-tun tun-name {tun_name:?} duplicates {other_role} {other_name}",
-                        node.name
-                    );
-                }
-            }
-        }
-        if let Some(val) = tcfg.get("tun-ip")
-            && !val.is_null()
-        {
-            let tun_ip_raw = val.as_str().with_context(|| {
-                format!(
-                    "{role} {}: adtp-ftcp-tun tun-ip must be a CIDR string",
-                    node.name
-                )
-            })?;
-            let adtp_cidr = parse_cidr(tun_ip_raw).with_context(|| {
-                format!(
-                    "{role} {}: invalid adtp-ftcp-tun tun-ip {tun_ip_raw:?} (expected 'IP/prefix' CIDR)",
-                    node.name
-                )
-            })?;
-            for &(tun_addr_raw, tun_cidr) in &tun_cidrs {
-                ensure!(
-                    !cidrs_overlap(adtp_cidr, tun_cidr),
-                    "{role} {}: adtp-ftcp-tun tun-ip {tun_ip_raw:?} overlaps proxy.tun address {tun_addr_raw:?}",
-                    node.name
-                );
-            }
-            for &(other_role, other_name, other_raw, other_cidr) in &seen_cidrs {
-                ensure!(
-                    !cidrs_overlap(adtp_cidr, other_cidr),
-                    "{role} {}: adtp-ftcp-tun tun-ip {tun_ip_raw:?} overlaps {other_role} {other_name} tun-ip {other_raw:?}",
-                    node.name
-                );
-            }
-            seen_cidrs.push((role, node.name.as_str(), tun_ip_raw, adtp_cidr));
-        }
-    }
-    Ok(())
 }
 
 fn ips_collide(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
@@ -523,25 +607,25 @@ fn interfaces_collide(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+/// The interface, the address, and the first and last port.
+type PortRange<'a> = (Option<&'a str>, std::net::IpAddr, u16, u16);
+
+fn ports_collide(a: &PortRange<'_>, b: &PortRange<'_>) -> bool {
+    a.2 <= b.3 && b.2 <= a.3 && interfaces_collide(a.0, b.0) && ips_collide(a.1, b.1)
+}
+
 fn reserve_port_range<'a>(
-    existing: &mut Vec<(Option<&'a str>, std::net::IpAddr, u16, u16)>,
+    existing: &mut Vec<PortRange<'a>>,
     iface: Option<&'a str>,
     ip: std::net::IpAddr,
     first: u16,
     last: u16,
 ) -> bool {
-    if existing
-        .iter()
-        .any(|&(other_iface, other_ip, other_first, other_last)| {
-            first <= other_last
-                && other_first <= last
-                && interfaces_collide(iface, other_iface)
-                && ips_collide(ip, other_ip)
-        })
-    {
+    let range = (iface, ip, first, last);
+    if existing.iter().any(|other| ports_collide(other, &range)) {
         return false;
     }
-    existing.push((iface, ip, first, last));
+    existing.push(range);
     true
 }
 

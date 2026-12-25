@@ -292,7 +292,7 @@ impl MimicCarrier {
 
             let attachment = attach_mimic_bpf(&iface, local_port, &opts.ebpf_object)?;
 
-            tracing::info!(
+            tracing::debug!(
                 iface = %iface,
                 iface_mtu = iface_mtu,
                 local_addr = %local_addr,
@@ -327,7 +327,7 @@ impl MimicCarrier {
         {
             let _ = (bind_addr, is_server, peer_hint, opts);
             Err(AdtpError::Unsupported(
-                "mimic eBPF backend is only supported on Linux".into(),
+                "ftcp-mode driver is only supported on Linux".into(),
             ))
         }
     }
@@ -478,8 +478,9 @@ fn resolve_mimic_interface(
             return Ok(fb);
         }
     }
-    Err(AdtpError::InvalidConfig(
-        "unable to auto-detect egress network interface for adtp-ftcp-driver; set transport.config.driver-iface".into(),
+    Err(AdtpError::Unsupported(
+        "unable to auto-detect the egress network interface; set transport.config.driver-iface"
+            .into(),
     ))
 }
 
@@ -749,15 +750,14 @@ fn attach_mimic_bpf(
     }
     if !has_ethernet_header(iface)? {
         return Err(AdtpError::Unsupported(format!(
-            "adtp-ftcp-driver needs an interface with Ethernet headers, which {iface} does not have; \
-             use adtp-ftcp-raw there"
+            "ftcp-mode driver needs an interface with Ethernet headers, which {iface} does not have"
         )));
     }
 
     let custom_elf_storage: Option<Vec<u8>> = match ebpf_object {
         EbpfObject::BuiltIn => None,
         EbpfObject::Path(path) => Some(std::fs::read(path).map_err(|e| {
-            AdtpError::Unsupported(format!(
+            AdtpError::InvalidConfig(format!(
                 "failed to read custom ebpf-object {}: {e}",
                 path.display()
             ))

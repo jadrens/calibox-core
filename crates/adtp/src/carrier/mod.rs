@@ -1,5 +1,5 @@
-//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`,
-//! `adtp-ftcp-tun`, `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
+//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`)
+//! exposing a 100% uniform ADTP inner packet byte stream.
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod ftcp;
@@ -8,6 +8,7 @@ pub mod obfs;
 pub mod quic;
 #[cfg(target_os = "linux")]
 pub mod raw;
+mod select;
 pub mod tun;
 #[cfg(target_os = "linux")]
 pub mod tun_nft;
@@ -21,8 +22,10 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use calibox_transport::ftcp::FtcpMode;
+
 use crate::config::{CarrierKind, CarrierOptions};
-use crate::error::Result;
+use crate::error::{AdtpError, Result};
 
 /// Boxed future type for dyn-compatible `PacketCarrier`.
 pub type CarrierFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
@@ -140,19 +143,41 @@ pub async fn bind_carrier_with_context(
             udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?,
             opts.obfs_password.as_deref().unwrap_or_default(),
         )?)),
-        CarrierKind::FtcpTun => Ok(Arc::new(
+        CarrierKind::Ftcp => {
+            select::first_working(opts.ftcp_mode.candidates(), |mode| {
+                bind_ftcp(mode, bind_addr, is_server, peer_hint, opts)
+            })
+            .await
+        }
+    }
+}
+
+async fn bind_ftcp(
+    mode: FtcpMode,
+    bind_addr: SocketAddr,
+    is_server: bool,
+    peer_hint: Option<SocketAddr>,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn PacketCarrier>> {
+    if mode != FtcpMode::Raw && opts.bind.interface.is_some() {
+        return Err(AdtpError::Unsupported(format!(
+            "interface-name does not apply to ftcp-mode {mode}"
+        )));
+    }
+    match mode {
+        FtcpMode::Tun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
-        CarrierKind::FtcpDriver => Ok(Arc::new(
+        FtcpMode::Driver => Ok(Arc::new(
             mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
         #[cfg(target_os = "linux")]
-        CarrierKind::FtcpRaw => Ok(Arc::new(raw::RawCarrier::bind_with_role(
+        FtcpMode::Raw => Ok(Arc::new(raw::RawCarrier::bind_with_role(
             bind_addr, is_server, peer_hint, opts,
         )?)),
         #[cfg(not(target_os = "linux"))]
-        CarrierKind::FtcpRaw => Err(crate::error::AdtpError::Unsupported(
-            "adtp-ftcp-raw is only supported on Linux".into(),
+        FtcpMode::Raw => Err(AdtpError::Unsupported(
+            "raw Fake-TCP is only supported on Linux".into(),
         )),
     }
 }

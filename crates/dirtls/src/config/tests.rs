@@ -1075,7 +1075,7 @@ fn enable_tfo_belongs_to_the_transport() {
         );
     }
     // The Fake-TCP carriers have their own, which does not depend on the kernel.
-    let raw = serde_json::json!({ "type": "adtp-ftcp-raw", "config": { "enable-tfo": true } });
+    let raw = serde_json::json!({ "type": "adtp-ftcp", "config": { "enable-tfo": true } });
     let raw = proxy(raw).unwrap().transport;
     assert!(!raw.tfo);
     assert!(matches!(

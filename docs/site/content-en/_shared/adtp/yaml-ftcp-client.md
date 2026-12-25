@@ -1,5 +1,9 @@
-type: adtp-ftcp-tun
+type: adtp-ftcp
 config:
+  ftcp-mode: auto                       # auto | raw | driver | tun, or a list tried in order. Default: auto
+  driver-type: default                  # default | ebpf. Default: default
+  # driver-iface: eth0                  # Default: found from the routes
+  ebpf-object: built-in                 # Default: built-in
   # tun-name: adtp0                     # Default: chosen automatically
   # tun-ip: '100.127.250.1/30'          # Default: a free 100.127.x.1/30
   enable-tfo: false                     # TCP Fast Open, needed on both ends. Default: false

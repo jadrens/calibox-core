@@ -153,7 +153,7 @@ impl RstGuard {
             };
             io::Error::new(
                 e.kind(),
-                format!("adtp-ftcp-raw: installing the nf_tables RST rule failed ({hint}): {e}"),
+                format!("raw Fake-TCP: installing the nf_tables RST rule failed ({hint}): {e}"),
             )
         })?;
         Ok(Self {

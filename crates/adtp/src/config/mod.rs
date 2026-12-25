@@ -9,6 +9,7 @@ mod tests;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
@@ -40,12 +41,14 @@ pub struct ClientConfig {
     pub sni: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
+    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    pub ftcp_mode: FtcpModes,
     pub driver_type: DriverType,
     pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
     pub enable_tfo: bool,
     pub enable_zero_rtt: Option<bool>,
     pub cipher: CipherSuite,
@@ -74,7 +77,7 @@ pub struct ClientConfig {
     pub algo_switch_caps: u8,
     pub max_pool_connections: usize,
     /// Concurrent local carrier sockets per connection (`1..=8`, default `1`).
-    /// Supported on both `adtp-udp` and `adtp-ftcp-*` carriers.
+    /// Supported on both `adtp-udp` and `adtp-ftcp` carriers.
     pub sockets: u8,
     /// Optional port-hopping rotation interval in seconds (`0` disables, or `5..=3600`).
     /// Opens and validates a fresh local socket (and destination port when `hop-ports` is set)
@@ -103,6 +106,7 @@ impl Default for ClientConfig {
             bind: calibox_transport::net::BindOptions::default(),
             sni: None,
             obfs_password: None,
+            ftcp_mode: FtcpModes::Auto,
             driver_type: DriverType::Default,
             driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
@@ -146,6 +150,11 @@ impl ClientConfig {
             .unwrap_or(self.carrier != CarrierKind::UdpQuic)
     }
 
+    /// Whether `interface-name` applies.
+    pub fn supports_interface_name(&self) -> bool {
+        supports_interface_name(self.carrier, &self.ftcp_mode)
+    }
+
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
             sni: self.sni.clone(),
@@ -153,6 +162,7 @@ impl ClientConfig {
             zero_rtt: self.zero_rtt(),
             psks: self.psk.into_iter().collect(),
             obfs_password: self.obfs_password.clone(),
+            ftcp_mode: self.ftcp_mode.clone(),
             driver_type: self.driver_type,
             driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
@@ -263,11 +273,10 @@ impl ClientConfig {
                     "sockets > 1 or hop_interval_sec > 0 requires an ephemeral bind_addr port (0 or omitted)".into(),
                 ));
             }
-            if self.carrier == CarrierKind::FtcpTun
-                && (self.tun_name.is_some() || self.tun_ip.is_some())
-            {
+            if self.tun_name.is_some() || self.tun_ip.is_some() {
                 return Err(AdtpError::InvalidConfig(
-                    "sockets > 1 or hop_interval_sec > 0 on adtp-ftcp-tun requires automatic tun-name and tun-ip".into(),
+                    "sockets > 1 or hop_interval_sec > 0 requires automatic tun-name and tun-ip"
+                        .into(),
                 ));
             }
         }
@@ -278,6 +287,11 @@ impl ClientConfig {
         }
         Ok(())
     }
+}
+
+/// The other modes of `adtp-ftcp` name their device in `driver-iface` and `tun-name`.
+fn supports_interface_name(carrier: CarrierKind, modes: &FtcpModes) -> bool {
+    carrier != CarrierKind::Ftcp || modes.contains(FtcpMode::Raw)
 }
 
 /// Below the 500 MB/s from which the sender no longer paces, or the ceiling would not hold.
@@ -308,14 +322,16 @@ pub struct ServerConfig {
     pub target: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
+    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    pub ftcp_mode: FtcpModes,
     pub driver_type: DriverType,
     pub driver_iface: Option<String>,
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
     pub enable_tfo: bool,
-    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-driver` on the same UDP port.
+    /// Accept plain `adtp-udp` packets alongside `ftcp-mode: driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
     pub replay_window_ms: u64,
@@ -358,6 +374,7 @@ impl Default for ServerConfig {
             bind: calibox_transport::net::BindOptions::default(),
             target: None,
             obfs_password: None,
+            ftcp_mode: FtcpModes::Auto,
             driver_type: DriverType::Default,
             driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
@@ -392,6 +409,11 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Whether `interface-name` applies.
+    pub fn supports_interface_name(&self) -> bool {
+        supports_interface_name(self.carrier, &self.ftcp_mode)
+    }
+
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
             sni: None,
@@ -399,6 +421,7 @@ impl ServerConfig {
             zero_rtt: false,
             psks: self.psks.clone(),
             obfs_password: self.obfs_password.clone(),
+            ftcp_mode: self.ftcp_mode.clone(),
             driver_type: self.driver_type,
             driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
