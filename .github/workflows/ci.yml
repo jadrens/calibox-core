@@ -75,6 +75,19 @@ jobs:
           fi
           printf '%s\n' "rust=$rust" "dashboard=$dashboard" "docs=$docs" | tee -a "$GITHUB_OUTPUT"
 
+  format:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt && rustup default "$RUST_VERSION"
+      - run: cargo fmt --all --check
+
   # Builds that no test covers: benches, examples and the optional feature.
   check:
     needs: changes
@@ -250,6 +263,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run lint
+      - run: bun run format:check
       - run: bun run build
 
   docs:

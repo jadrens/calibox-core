@@ -245,6 +245,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](rustfmt.toml)，CI 会检查。克隆后运行一次 `git config core.hooksPath .githooks`，提交时就会先在本地检查。
+
 本地反复调试优化版时用 `cargo build --profile release-fast --locked`，它关闭 LTO 并启用增量编译，改动后重编快得多。二进制略大，性能未做对比，发布和跑基准仍用 `--release`。产物在 `target/release-fast/calibox-core`。
 
 <picture>
