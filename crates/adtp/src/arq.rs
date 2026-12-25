@@ -469,6 +469,12 @@ impl ArqSender {
         self.in_flight.len()
     }
 
+    /// Whether an acknowledgement is missing, other than of an MTU probe, which may not arrive.
+    pub fn awaits_ack(&self) -> bool {
+        let mut sent = self.in_flight.values();
+        sent.any(|e| e.pkt.ack_eliciting && !e.pkt.is_pmtud_probe)
+    }
+
     pub fn on_packet_sent(&mut self, pkt: SentPacket) {
         if pkt.ack_eliciting {
             self.last_ack_eliciting_sent = Some(pkt.sent_at);

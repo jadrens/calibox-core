@@ -984,13 +984,13 @@ impl ConnDriver {
                             frames: vec![Frame::Ping],
                         });
                         self.pmtud_probe_pn = Some((pn, probe_mtu));
-                        self.last_send = now;
+                        // Not `last_send`: a probe may be too large to arrive, so it must not
+                        // replace the keepalive.
                         self.packets_sent += 1;
                     }
                     Err(e) => {
-                        // Nothing left the host: do not track the probe or refresh
-                        // `last_send`. `EMSGSIZE` is a definite local answer that this
-                        // size cannot be sent, so stop probing above the current MTU.
+                        // Nothing left the host: do not track the probe. `EMSGSIZE` is a
+                        // definite local answer that this size cannot be sent, so stop probing above the current MTU.
                         if is_msg_too_big(&e) {
                             self.max_mtu = self.current_mtu;
                         }
