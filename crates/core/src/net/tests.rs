@@ -312,6 +312,7 @@ mod net_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_udp_disables_connreset_and_tracks_local_ips() {
+        let _guard = PRESSURE_LOCK.lock().await;
         assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_local_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         // Reserve and drop a UDP port so sending to it triggers ICMP Port Unreachable.
