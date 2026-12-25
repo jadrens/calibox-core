@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* Exercise the actual model with synthetic packet rounds, without root. */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>

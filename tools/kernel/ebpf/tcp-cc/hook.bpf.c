@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * cgroup/setsockopt hook: per-socket parameters for cc.bpf.c.
  *
