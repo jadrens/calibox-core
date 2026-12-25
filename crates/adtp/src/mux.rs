@@ -1219,7 +1219,14 @@ impl StreamMuxer {
 
     /// Deficit Round-Robin (DRR) scheduler: pop the next `STREAM` frame up to `max_data_len`.
     /// Streams blocked on their own per-stream window are skipped without stalling other streams.
-    pub fn pop_next_stream_frame(&mut self, max_data_len: usize) -> Option<Frame> {
+    ///
+    /// `min_backlog` leaves streams alone that have fewer bytes waiting, all ready streams taken
+    /// to be alike (0 takes any): a slower path must not delay what a faster one sends soon.
+    pub fn pop_next_stream_frame(
+        &mut self,
+        max_data_len: usize,
+        min_backlog: usize,
+    ) -> Option<Frame> {
         self.ready.drain_into(&mut self.drr_queue);
         if max_data_len == 0 || self.drr_queue.is_empty() {
             return None;
@@ -1236,6 +1243,11 @@ impl StreamMuxer {
             };
             let mut st = st_arc.lock().unwrap();
             if st.reset_error.is_some() || st.conn_closed {
+                continue;
+            }
+            if st.send_buf.len().saturating_mul(count) < min_backlog {
+                drop(st);
+                self.drr_queue.push_back(id);
                 continue;
             }
 
@@ -1299,19 +1311,22 @@ impl StreamMuxer {
         })?;
         let id = self.drr_queue.remove(next)?;
         self.drr_queue.push_front(id);
-        self.pop_next_stream_frame(max_data_len)
+        self.pop_next_stream_frame(max_data_len, 0)
     }
 
-    /// True if any active or staged stream has sendable bytes or a pending FIN.
-    pub fn has_sendable_data(&self) -> bool {
+    /// True if any active or staged stream has sendable bytes or a pending FIN, and at least
+    /// `min_backlog` bytes waiting as in [`Self::pop_next_stream_frame`].
+    pub fn has_sendable_data(&self, min_backlog: usize) -> bool {
         let conn_avail = self
             .conn_send_max_offset
             .saturating_sub(self.conn_send_offset);
+        let count = self.drr_queue.len().max(1);
         let sendable = |id: &u64| {
             self.streams.get(id).is_some_and(|s| {
                 let st = s.lock().unwrap();
                 !st.conn_closed
                     && st.reset_error.is_none()
+                    && st.send_buf.len().saturating_mul(count) >= min_backlog
                     && ((conn_avail > 0 && st.sendable_bytes() > 0) || st.has_pending_fin())
             })
         };
@@ -1401,7 +1416,7 @@ mod tests {
                 .any(|f| matches!(f, Frame::WindowUpdate { stream_id: 0, .. }))
         );
         // Pop automatic FIN emitted by dropped stream, then GC reclaims it completely
-        let fin_frame = mux.pop_next_stream_frame(1200);
+        let fin_frame = mux.pop_next_stream_frame(1200, 0);
         assert!(matches!(
             fin_frame,
             Some(Frame::Stream {
@@ -1451,7 +1466,7 @@ mod tests {
         // The automatic FIN goes out; the peer has not finished, so the state must stay:
         // it is the only record of what the peer charged to the connection window.
         assert!(matches!(
-            mux.pop_next_stream_frame(1200),
+            mux.pop_next_stream_frame(1200, 0),
             Some(Frame::Stream {
                 stream_id: 2,
                 fin: true,
@@ -1482,18 +1497,18 @@ mod tests {
         a.write_all(b"a").await.unwrap();
         a.write_all(b"b").await.unwrap();
         b.write_all(b"x").await.unwrap();
-        assert!(mux.has_sendable_data());
+        assert!(mux.has_sendable_data(0));
         for id in [a.stream_id(), b.stream_id(), a.stream_id()] {
-            assert!(matches!(mux.pop_next_stream_frame(1),
+            assert!(matches!(mux.pop_next_stream_frame(1, 0),
                 Some(Frame::Stream { stream_id, .. }) if stream_id == id));
         }
         assert!(mux.drr_queue.is_empty());
-        assert!(!mux.has_sendable_data());
+        assert!(!mux.has_sendable_data(0));
         a.write_all(b"c").await.unwrap();
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
         assert!(matches!(
-            mux.pop_next_stream_frame(1),
+            mux.pop_next_stream_frame(1, 0),
             Some(Frame::Stream {
                 offset: 2,
                 fin: true,
@@ -1501,7 +1516,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            mux.pop_next_stream_frame(1),
+            mux.pop_next_stream_frame(1, 0),
             Some(Frame::Stream {
                 offset: 1,
                 fin: true,
@@ -1509,7 +1524,7 @@ mod tests {
             })
         ));
         assert!(mux.drr_queue.is_empty());
-        assert!(!mux.has_sendable_data());
+        assert!(!mux.has_sendable_data(0));
     }
 
     #[tokio::test]
@@ -1519,7 +1534,7 @@ mod tests {
         let id = s.stream_id();
         s.write_all(&[1u8; 3000]).await.unwrap();
         assert!(matches!(
-            mux.pop_next_stream_frame(1000),
+            mux.pop_next_stream_frame(1000, 0),
             Some(Frame::Stream { fin: false, .. })
         ));
         let sent = s.state.lock().unwrap().send_next_offset;
@@ -1532,7 +1547,7 @@ mod tests {
                 if *stream_id == id && *final_size == sent
         )));
         // Nothing more is emitted for the stream, and writers see the abort.
-        assert!(mux.pop_next_stream_frame(1000).is_none());
+        assert!(mux.pop_next_stream_frame(1000, 0).is_none());
         assert_eq!(s.state.lock().unwrap().send_stopped, Some(7));
     }
 

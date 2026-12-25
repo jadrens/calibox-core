@@ -686,12 +686,16 @@ impl EarlyReplayGuard {
 
 /// Reconstruct 64-bit packet number from truncated 32-bit wire PN (RFC 9000 Appendix A).
 pub fn decode_pn_u32(largest_pn: u64, truncated_pn: u32) -> u64 {
+    decode_pn(largest_pn, u64::from(truncated_pn), 32)
+}
+
+fn decode_pn(largest_pn: u64, truncated_pn: u64, bits: u32) -> u64 {
     let expected_pn = largest_pn.wrapping_add(1);
-    let pn_win: u64 = 1u64 << 32;
+    let pn_win: u64 = 1u64 << bits;
     let pn_hwin: u64 = pn_win / 2;
     let pn_mask: u64 = pn_win - 1;
 
-    let candidate = (expected_pn & !pn_mask) | u64::from(truncated_pn);
+    let candidate = (expected_pn & !pn_mask) | truncated_pn;
     if candidate + pn_hwin <= expected_pn && candidate < (1u64 << 62) - pn_win {
         candidate + pn_win
     } else if candidate > expected_pn + pn_hwin && candidate >= pn_win {
@@ -699,6 +703,33 @@ pub fn decode_pn_u32(largest_pn: u64, truncated_pn: u32) -> u64 {
     } else {
         candidate
     }
+}
+
+/// Low bits of the 32-bit wire packet number that count packets on a connection with several
+/// paths. The 3 bits above them name the path.
+const PATH_SEQ_BITS: u32 = 29;
+
+/// Full packet number of packet `seq` on `path`: every path counts for itself, and no two packets
+/// of a connection share a number (and so a nonce).
+pub fn path_pn(path: u8, seq: u64) -> u64 {
+    let low = seq & ((1 << PATH_SEQ_BITS) - 1);
+    ((seq >> PATH_SEQ_BITS) << 32) | (u64::from(path & 7) << PATH_SEQ_BITS) | low
+}
+
+/// `seq` of a number made by [`path_pn`].
+pub fn seq_of_path_pn(pn: u64) -> u64 {
+    ((pn >> 32) << PATH_SEQ_BITS) | (pn & ((1 << PATH_SEQ_BITS) - 1))
+}
+
+/// The path named by a wire packet number.
+pub fn path_of_wire_pn(wire_pn: u32) -> u8 {
+    (wire_pn >> PATH_SEQ_BITS) as u8
+}
+
+/// Packet `seq` on its path, from the wire packet number and the largest `seq` seen there.
+pub fn seq_of_wire_pn(largest_seq: u64, wire_pn: u32) -> u64 {
+    let low = u64::from(wire_pn) & ((1 << PATH_SEQ_BITS) - 1);
+    decode_pn(largest_seq, low, PATH_SEQ_BITS)
 }
 
 /// Sliding bitmap replay window for short-header 64-bit packet numbers (default 2048 packets).
@@ -1272,6 +1303,25 @@ mod tests {
         // Wraparound PN reconstruction
         let largest = (1u64 << 32) - 5;
         assert_eq!(decode_pn_u32(largest, 3), (1u64 << 32) + 3);
+    }
+
+    #[test]
+    fn path_packet_numbers_are_unique_and_round_trip() {
+        assert_eq!(path_pn(0, 77), 77);
+        let mut seen = std::collections::HashSet::new();
+        for path in 0..8u8 {
+            for base in [1u64, (1 << 29) - 2, 1 << 32, (5 << 32) - 1] {
+                for seq in base..base + 4 {
+                    let pn = path_pn(path, seq);
+                    assert!(seen.insert(pn));
+                    assert_eq!(path_of_wire_pn(pn as u32), path);
+                    assert_eq!(seq_of_path_pn(pn), seq);
+                    for largest in [seq - 1, seq + 1000, seq.saturating_sub(1000)] {
+                        assert_eq!(seq_of_wire_pn(largest, pn as u32), seq);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

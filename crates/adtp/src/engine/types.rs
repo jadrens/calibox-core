@@ -56,6 +56,25 @@ pub struct ConnectionStats {
     pub peer_addr: SocketAddr,
     pub active_paths: usize,
     pub path_switches: u64,
+    /// Every path of a connection with several, empty otherwise.
+    pub paths: Vec<PathStats>,
+}
+
+/// Snapshot of one path (5-tuple) of a connection with several.
+#[derive(Clone, Debug)]
+pub struct PathStats {
+    pub id: u8,
+    pub peer_addr: SocketAddr,
+    /// Proven to work, and answering.
+    pub usable: bool,
+    /// Leaves the data to another path, because both share a bottleneck, or finds that out.
+    pub resting: bool,
+    pub srtt_us: u64,
+    pub min_rtt_us: u64,
+    pub cwnd_bytes: u64,
+    pub pacing_rate_bps: u64,
+    pub packets_acked: u64,
+    pub packets_lost: u64,
 }
 
 impl Default for ConnectionStats {
@@ -94,6 +113,7 @@ impl Default for ConnectionStats {
             peer_addr: "0.0.0.0:0".parse().unwrap(),
             active_paths: 1,
             path_switches: 0,
+            paths: Vec::new(),
         }
     }
 }
