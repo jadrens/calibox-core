@@ -52,7 +52,7 @@ The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **
   - Sets `TCP_NODELAY` and splits the initial wire payload into multiple `write()` calls with optional delay.
   - Orthogonal to `tls-record-clienthello-split` (runs after TLS record splitting).
 - `tcp-oob`: `bool` or `{ enable (default true), position (default 1), byte (default 0x61 / 'a') }`
-  - Sets `TCP_NODELAY` and sends 1 urgent byte via `MSG_OOB` (Unix `libc::send`) once after writing the initial prefix up to `position` (aligning with ByeDPI `-o`).
+  - Sets `TCP_NODELAY` and sends 1 urgent byte via `MSG_OOB` (Unix `libc::send`, Windows Winsock `send`) once after writing the initial prefix up to `position` (aligning with ByeDPI `-o`).
   - Gracefully skipped with a debug log on non-Unix platforms or non-`TcpStream` transports.
 
 ### `syn-bait` (Linux eBPF & Windows WinDivert, Privileged)

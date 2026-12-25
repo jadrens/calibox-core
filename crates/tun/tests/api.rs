@@ -182,19 +182,33 @@ fn supported_stacks_and_validation() {
         let cfg: Config = serde_json::from_value(json!({ "forward-icmp": raw })).unwrap();
         assert_eq!(cfg.forward_icmp, expected);
     }
+    #[cfg(not(unix))]
+    for raw in ["以太网", "蓝牙网络连接", "Ethernet 2"] {
+        let cfg: Config = serde_json::from_value(json!({ "forward-icmp": raw })).unwrap();
+        assert_eq!(cfg.forward_icmp, ForwardIcmp::Device(raw.into()));
+    }
     let none_cfg: Config = serde_json::from_value(json!({ "forward-icmp": "none" })).unwrap();
     assert_eq!(
         serde_json::to_value(&none_cfg).unwrap()["forward-icmp"],
         json!("blackhole")
     );
+    let too_long = "a".repeat(256);
     for invalid in [
         "",
         "..",
         ".",
-        "bad iface",
+        " eth0",
         "dev/0",
-        "interface-name-way-too-long",
+        "bad\niface",
+        too_long.as_str(),
     ] {
+        assert!(
+            serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
+            "expected invalid forward-icmp {invalid:?} to fail"
+        );
+    }
+    #[cfg(unix)]
+    for invalid in ["bad iface", "interface-name-way-too-long"] {
         assert!(
             serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
             "expected invalid forward-icmp {invalid:?} to fail"

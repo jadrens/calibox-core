@@ -274,7 +274,7 @@ transport:
 
 **`enable-tfo`**: `boolean`
 
-是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
+是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
 
 ### `type: dirtls-reality-vision`
 

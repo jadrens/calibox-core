@@ -272,7 +272,7 @@ This field goes into the `config` of every type except `adtp-*`:
 
 **`enable-tfo`**: `boolean`
 
-Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
+Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
 
 ### `type: dirtls-reality-vision`
 

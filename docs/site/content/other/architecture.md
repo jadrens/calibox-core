@@ -85,7 +85,7 @@ WantedBy=multi-user.target
 
 | 功能 | Windows 行为 |
 | --- | --- |
-| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal、[`perf.win`](/docs/config/perf/#perf-win) | 无需管理员 |
+| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct` / `<网卡别名>`、`IN-INTERFACE`（按本地地址匹配网卡别名）、`direct-lab` `tcp-oob`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal、[`perf.win`](/docs/config/perf/#perf-win) | 无需管理员 |
 | `proxy.tun`（Wintun + `iphlpapi` + 动态 WFP 53 端口防泄漏）、其他用户/系统进程名 | 需要管理员（与 `wintun.dll`） |
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-qu-dong) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert 或 `ftcp-win.sys` |
 | `direct-lab` 的 [`syn-bait`](/docs/config/outbounds/direct-lab/#syn-bait) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert |

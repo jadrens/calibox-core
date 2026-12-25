@@ -5,7 +5,7 @@ pub use flow::{Client, Flow, Origin};
 pub mod ftcp;
 pub mod icmp;
 mod ingress;
-pub use ingress::{Ingress, Tagged};
+pub use ingress::{Ingress, Tagged, invalidate_ingress_cache};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use ingress::{interface_name, packet_info};
 pub mod net;

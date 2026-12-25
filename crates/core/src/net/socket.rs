@@ -174,6 +174,18 @@ pub fn set_outbound_interface(ifindex_v4: Option<u32>, ifindex_v6: Option<u32>) 
     OUTBOUND_IFINDEX_V6.store(ifindex_v6.unwrap_or(0), Ordering::Release);
 }
 
+#[cfg(windows)]
+pub(crate) fn outbound_interface_v4() -> Option<u32> {
+    let idx = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
+    (idx != 0).then_some(idx)
+}
+
+#[cfg(windows)]
+pub(crate) fn outbound_interface_v6() -> Option<u32> {
+    let idx = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
+    (idx != 0).then_some(idx)
+}
+
 pub fn set_routing_mark(mark: u32) -> io::Result<()> {
     MARK.store(mark, Ordering::Release);
     Ok(())

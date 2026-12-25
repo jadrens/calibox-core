@@ -93,7 +93,7 @@ impl Outbound {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn guards(&self) -> &Arc<Guards> {
         match &self.mode {
             OutboundMode::Reality(r) => &r.guards,
@@ -237,8 +237,8 @@ impl Outbound {
         Ok(self)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) async fn dial_tcp(&self) -> Result<TcpStream> {
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub(crate) async fn dial_tcp(&self) -> Result<tokio::net::TcpStream> {
         let (host, port) = (&self.server, self.port);
         Ok(self.upstream.connect_tcp(host, port, &self.options).await?)
     }

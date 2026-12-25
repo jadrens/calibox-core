@@ -15,6 +15,7 @@ mod monitor {
     pub(super) struct NetMonitor {
         local_ips: RwLock<HashSet<IpAddr>>,
         generation: AtomicU64,
+        addr_generation: AtomicU64,
         /// A hash of the network state at the start, random if it is unknown.
         network: u64,
         tx: watch::Sender<u64>,
@@ -30,6 +31,7 @@ mod monitor {
                 let monitor = Self {
                     local_ips: RwLock::new(initial_ips),
                     generation: AtomicU64::new(0),
+                    addr_generation: AtomicU64::new(1),
                     network: network.unwrap_or_else(|| RandomState::new().hash_one(0)),
                     tx,
                 };
@@ -49,6 +51,7 @@ mod monitor {
         #[cfg(any(target_os = "linux", target_os = "android", windows))]
         pub(super) fn replace_local_ips(&self, ips: HashSet<IpAddr>) {
             *self.local_ips.write().unwrap_or_else(|e| e.into_inner()) = ips;
+            self.addr_generation.fetch_add(1, Ordering::AcqRel);
         }
 
         pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
@@ -57,6 +60,11 @@ mod monitor {
 
         pub(super) fn generation(&self) -> u64 {
             self.generation.load(Ordering::Acquire)
+        }
+
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(super) fn addr_generation(&self) -> u64 {
+            self.addr_generation.load(Ordering::Acquire)
         }
 
         pub(super) fn network_key(&self) -> u64 {
@@ -78,6 +86,7 @@ mod monitor {
                 }
             }
             let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            self.addr_generation.fetch_add(1, Ordering::AcqRel);
             self.tx.send_replace(next);
             tracing::info!(
                 generation = next,
@@ -1187,6 +1196,12 @@ pub fn subscribe_network_changes() -> tokio::sync::watch::Receiver<u64> {
 /// Current monotonic physical network generation counter.
 pub fn network_generation() -> u64 {
     monitor::NetMonitor::get().generation()
+}
+
+/// Monotonic counter incremented on every interface/unicast-address or network change.
+#[cfg(windows)]
+pub(crate) fn address_generation() -> u64 {
+    monitor::NetMonitor::get().addr_generation()
 }
 
 /// Identifies the current network, also across restarts: the same after a restart on an unchanged

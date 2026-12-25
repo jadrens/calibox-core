@@ -340,6 +340,36 @@ fn send_tcp_oob(stream: &mut TcpStream, cx: &mut Context<'_>, byte: u8) -> Poll<
     }
 }
 
+#[cfg(windows)]
+fn send_tcp_oob(stream: &mut TcpStream, cx: &mut Context<'_>, byte: u8) -> Poll<io::Result<bool>> {
+    use std::os::windows::io::AsRawSocket;
+    use tokio::io::Interest;
+    use windows_sys::Win32::Networking::WinSock::{
+        MSG_OOB, SOCKET, SOCKET_ERROR, WSAGetLastError, send,
+    };
+
+    loop {
+        ready!(stream.poll_write_ready(cx))?;
+        let sock = stream.as_raw_socket() as SOCKET;
+        match stream.try_io(Interest::WRITABLE, || {
+            loop {
+                let rc = unsafe { send(sock, std::ptr::from_ref(&byte), 1, MSG_OOB) };
+                if rc != SOCKET_ERROR {
+                    return Ok(());
+                }
+                let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }) {
+            Ok(()) => return Poll::Ready(Ok(true)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Poll::Ready(Err(err)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetectMode {
     Initial,
@@ -448,14 +478,14 @@ impl<S> DirectLabTcpStream<S> {
 }
 
 impl DirectLabTcpStream<TcpStream> {
-    /// Wraps a `tokio::net::TcpStream` with `MSG_OOB` support enabled on Unix targets.
+    /// Wraps a `tokio::net::TcpStream` with `MSG_OOB` support enabled on Unix and Windows targets.
     pub fn for_tcp(inner: TcpStream, config: TcpPipelineConfig) -> Self {
         let stream = Self::new(inner, config);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             stream.with_oob_sender(send_tcp_oob)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             stream
         }
@@ -532,7 +562,7 @@ impl<S: AsyncWrite + Unpin> DirectLabTcpStream<S> {
                                 }
                             } else {
                                 tracing::debug!(
-                                    "direct-lab skipped tcp-oob (non-TcpStream or non-Unix)"
+                                    "direct-lab skipped tcp-oob (non-TcpStream or unsupported platform)"
                                 );
                             }
                             items.pop_front();

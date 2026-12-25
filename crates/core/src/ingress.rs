@@ -29,7 +29,19 @@ impl Ingress {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    pub fn of(stream: &TcpStream) -> Self {
+        let interface = stream
+            .local_addr()
+            .ok()
+            .and_then(|local| windows_ingress::interface_for_local_ip(local.ip()));
+        Self {
+            interface,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     pub fn of(_: &TcpStream) -> Self {
         Self::default()
     }
@@ -235,7 +247,232 @@ impl Handler for Tagged {
         self.handler.wants_ingress()
     }
     fn on_network_changed(&self) {
+        invalidate_ingress_cache();
         self.handler.on_network_changed();
+    }
+}
+
+/// Invalidates any cached local-address-to-interface mapping (Windows `IN-INTERFACE`).
+pub fn invalidate_ingress_cache() {
+    #[cfg(windows)]
+    windows_ingress::invalidate();
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Default)]
+struct LocalInterfaceMap {
+    by_ip: std::collections::HashMap<std::net::IpAddr, (Arc<str>, u8)>,
+    loopback_alias: Option<(Arc<str>, bool)>,
+}
+
+#[cfg(any(windows, test))]
+impl LocalInterfaceMap {
+    fn insert_adapter(
+        &mut self,
+        alias: &str,
+        is_up: bool,
+        is_loopback: bool,
+        ips: impl IntoIterator<Item = (std::net::IpAddr, bool)>,
+    ) {
+        if alias.is_empty() {
+            return;
+        }
+        let alias: Arc<str> = Arc::from(alias);
+        if is_loopback
+            && self
+                .loopback_alias
+                .as_ref()
+                .is_none_or(|(_, prev_up)| is_up && !*prev_up)
+        {
+            self.loopback_alias = Some((alias.clone(), is_up));
+        }
+        for (ip, preferred) in ips {
+            let ip = ip.to_canonical();
+            if ip.is_unspecified() {
+                continue;
+            }
+            let rank = (u8::from(is_up) << 1) | u8::from(preferred);
+            match self.by_ip.entry(ip) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((alias.clone(), rank));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if rank > slot.get().1 {
+                        slot.insert((alias.clone(), rank));
+                    }
+                }
+            }
+        }
+    }
+
+    fn lookup(&self, ip: std::net::IpAddr) -> Option<Arc<str>> {
+        let ip = ip.to_canonical();
+        if let Some((alias, _)) = self.by_ip.get(&ip) {
+            return Some(alias.clone());
+        }
+        if ip.is_loopback() {
+            return self.loopback_alias.as_ref().map(|(alias, _)| alias.clone());
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+mod windows_ingress {
+    use super::LocalInterfaceMap;
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
+        NetworkManagement::{
+            IpHelper::{
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+                GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+                IP_ADAPTER_UNICAST_ADDRESS_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, IpDadStateDeprecated, IpDadStatePreferred, SOCKADDR_IN,
+            SOCKADDR_IN6,
+        },
+    };
+
+    struct CachedInterfaces {
+        key: (u64, u64),
+        map: LocalInterfaceMap,
+    }
+
+    static MANUAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+    static CACHE: RwLock<Option<CachedInterfaces>> = RwLock::new(None);
+
+    pub(super) fn invalidate() {
+        MANUAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn current_key() -> (u64, u64) {
+        (
+            crate::net::address_generation(),
+            MANUAL_EPOCH.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_key() -> Option<(u64, u64)> {
+        CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_for_test() {
+        *CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        // SAFETY: Windows guarantees NUL-terminated UTF-16 strings in IP_ADAPTER_ADDRESSES_LH.
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf16_lossy(slice)
+    }
+
+    fn snapshot_interfaces() -> LocalInterfaceMap {
+        let mut map = LocalInterfaceMap::default();
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        for _ in 0..4 {
+            let mut aligned = vec![0u64; (size as usize).div_ceil(8)];
+            let ptr = aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            // SAFETY: `aligned` is 8-byte aligned and holds at least `size` writable bytes.
+            let status = unsafe {
+                GetAdaptersAddresses(AF_UNSPEC as u32, flags, std::ptr::null(), ptr, &mut size)
+            };
+            if status == NO_ERROR {
+                let mut cur = ptr as *const IP_ADAPTER_ADDRESSES_LH;
+                while !cur.is_null() {
+                    // SAFETY: `cur` points into `aligned`.
+                    let adapter = unsafe { &*cur };
+                    let alias = wide_ptr_to_string(adapter.FriendlyName);
+                    let is_up = adapter.OperStatus == IfOperStatusUp;
+                    let is_loopback = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+                    let mut ips = Vec::new();
+                    let mut ua: *const IP_ADAPTER_UNICAST_ADDRESS_LH = adapter.FirstUnicastAddress;
+                    while !ua.is_null() {
+                        // SAFETY: valid node in FirstUnicastAddress list.
+                        let node = unsafe { &*ua };
+                        let usable = node.DadState == IpDadStatePreferred
+                            || node.DadState == IpDadStateDeprecated;
+                        let preferred = node.DadState == IpDadStatePreferred;
+                        let sa = node.Address.lpSockaddr;
+                        if usable && !sa.is_null() {
+                            // SAFETY: `sa` points to a live SOCKADDR.
+                            let ip = match unsafe { (*sa).sa_family } {
+                                AF_INET => {
+                                    let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(unsafe {
+                                        sin.sin_addr.S_un.S_addr
+                                    }))))
+                                }
+                                AF_INET6 => {
+                                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                                    Some(
+                                        IpAddr::V6(Ipv6Addr::from(unsafe {
+                                            sin6.sin6_addr.u.Byte
+                                        }))
+                                        .to_canonical(),
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(ip) = ip {
+                                ips.push((ip, preferred));
+                            }
+                        }
+                        ua = node.Next;
+                    }
+                    map.insert_adapter(&alias, is_up, is_loopback, ips);
+                    cur = adapter.Next as *const _;
+                }
+                return map;
+            }
+            if status != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+        }
+        map
+    }
+
+    pub(super) fn interface_for_local_ip(ip: IpAddr) -> Option<Arc<str>> {
+        let key = current_key();
+        if let Some(cached) = CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && cached.key == key
+        {
+            return cached.map.lookup(ip);
+        }
+        let mut guard = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        let key = current_key();
+        if let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            return cached.map.lookup(ip);
+        }
+        let map = snapshot_interfaces();
+        let found = map.lookup(ip);
+        *guard = Some(CachedInterfaces { key, map });
+        found
     }
 }
 
@@ -278,5 +515,183 @@ mod tests {
             assert_eq!(ingress.dscp, Some(46), "{listen}");
             assert_eq!(ingress.mark, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn local_interface_map_resolves_canonical_ips_loopback_and_prefers_up_adapter() {
+        let mut map = LocalInterfaceMap::default();
+        map.insert_adapter(
+            "DownNic",
+            false,
+            false,
+            [(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), true)],
+        );
+        map.insert_adapter(
+            "以太网",
+            true,
+            false,
+            [
+                (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), true),
+                ("2001:db8::10".parse::<IpAddr>().unwrap(), true),
+            ],
+        );
+        map.insert_adapter(
+            "Loopback Pseudo-Interface 1",
+            true,
+            true,
+            [
+                (IpAddr::V4(Ipv4Addr::LOCALHOST), true),
+                (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
+            ],
+        );
+
+        assert_eq!(
+            map.lookup("192.168.1.10".parse().unwrap()).as_deref(),
+            Some("以太网")
+        );
+        // IPv4-mapped IPv6 local_addr from a dual-stack `[::]` listener resolves to the IPv4 NIC.
+        assert_eq!(
+            map.lookup("::ffff:192.168.1.10".parse().unwrap())
+                .as_deref(),
+            Some("以太网")
+        );
+        assert_eq!(
+            map.lookup("2001:db8::10".parse().unwrap()).as_deref(),
+            Some("以太网")
+        );
+        // Loopback fallback covers the whole 127.0.0.0/8 block.
+        assert_eq!(
+            map.lookup("127.0.0.2".parse().unwrap()).as_deref(),
+            Some("Loopback Pseudo-Interface 1")
+        );
+        assert_eq!(map.lookup("198.51.100.9".parse().unwrap()), None);
+        assert_eq!(map.lookup(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reads_accepted_interface_lazily_and_invalidates_on_network_change() {
+        use crate::{Origin, Target};
+        use std::sync::Mutex;
+        use tokio::net::{TcpListener, TcpStream};
+        use windows_sys::Win32::NetworkManagement::{
+            IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias},
+            Ndis::NET_LUID_LH,
+        };
+
+        struct ProbeHandler {
+            want: bool,
+            seen: Mutex<Option<Option<Arc<str>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for ProbeHandler {
+            async fn connect(&self, flow: Flow) -> Result<Stream> {
+                *self.seen.lock().unwrap() = Some(flow.origin.ingress.interface.clone());
+                anyhow::bail!("probe done")
+            }
+            fn wants_ingress(&self) -> bool {
+                self.want
+            }
+        }
+
+        let mut luid = NET_LUID_LH { Value: 0 };
+        let mut alias_buf = [0u16; 257];
+        assert_eq!(unsafe { ConvertInterfaceIndexToLuid(1, &mut luid) }, 0);
+        assert_eq!(
+            unsafe { ConvertInterfaceLuidToAlias(&luid, alias_buf.as_mut_ptr(), alias_buf.len()) },
+            0
+        );
+        let len = alias_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let loop_alias = String::from_utf16_lossy(&alias_buf[..len]);
+        assert!(!loop_alias.is_empty());
+
+        // 1. `wants_ingress() == false`: cache is not populated and interface is not looked up.
+        windows_ingress::clear_for_test();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let server_sock = accepted.unwrap().0;
+        let lazy_handler: Arc<dyn Handler> = Arc::new(ProbeHandler {
+            want: false,
+            seen: Mutex::new(None),
+        });
+        let wrapped_lazy = Tagged::accepted(&lazy_handler, &server_sock);
+        assert_eq!(windows_ingress::cached_key(), None);
+        let _ = wrapped_lazy
+            .connect(Flow::new(
+                Target::new("example.com", 80),
+                Origin::new("in", addr),
+            ))
+            .await;
+
+        // 2. `wants_ingress() == true`: populates cache and tags IPv4, IPv6, and dual-stack sockets.
+        let eager_probe = Arc::new(ProbeHandler {
+            want: true,
+            seen: Mutex::new(None),
+        });
+        let eager_handler: Arc<dyn Handler> = eager_probe.clone();
+        let wrapped_eager = Tagged::accepted(&eager_handler, &server_sock);
+        let key1 = windows_ingress::cached_key().expect("cache populated");
+        let _ = wrapped_eager
+            .connect(Flow::new(
+                Target::new("example.com", 80),
+                Origin::new("in", addr),
+            ))
+            .await;
+        assert_eq!(
+            eager_probe
+                .seen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|o| o.as_deref()),
+            Some(loop_alias.as_str())
+        );
+
+        let v6_listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let v6_addr = v6_listener.local_addr().unwrap();
+        let (_c6, s6) = tokio::join!(TcpStream::connect(v6_addr), v6_listener.accept());
+        assert_eq!(
+            Ingress::of(&s6.unwrap().0).interface.as_deref(),
+            Some(loop_alias.as_str())
+        );
+
+        // Dual-stack `[::]:0` listener accepting an IPv4 connection (`::ffff:127.0.0.1`).
+        let dual_sock =
+            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+        dual_sock.set_only_v6(false).unwrap();
+        dual_sock.set_nonblocking(true).unwrap();
+        dual_sock
+            .bind(&"[::]:0".parse::<std::net::SocketAddr>().unwrap().into())
+            .unwrap();
+        dual_sock.listen(16).unwrap();
+        let dual_listener = TcpListener::from_std(dual_sock.into()).unwrap();
+        let dual_port = dual_listener.local_addr().unwrap().port();
+        let (_cd, sd) = tokio::join!(
+            TcpStream::connect(("127.0.0.1", dual_port)),
+            dual_listener.accept()
+        );
+        assert_eq!(
+            Ingress::of(&sd.unwrap().0).interface.as_deref(),
+            Some(loop_alias.as_str())
+        );
+
+        // 3. Cache invalidates on `on_network_changed` and `notify_network_changed`.
+        wrapped_eager.on_network_changed();
+        let _ = Ingress::of(&server_sock);
+        let key2 = windows_ingress::cached_key().expect("cache repopulated");
+        assert_ne!(key1, key2);
+
+        crate::net::notify_network_changed();
+        let _ = Ingress::of(&server_sock);
+        let key3 = windows_ingress::cached_key().expect("cache repopulated after net change");
+        assert_ne!(key2, key3);
     }
 }

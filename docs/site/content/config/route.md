@@ -218,7 +218,7 @@ payload:
 
 ## 连接来源
 
-`IN-INTERFACE`、`DSCP` 和 `FWMARK` 支持 Linux 和 Android．未知的值不匹配任何规则．
+`IN-INTERFACE` 支持 Linux、Android 和 Windows；`DSCP` 和 `FWMARK` 支持 Linux 和 Android．未知的值不匹配任何规则．Windows 上普通入站按连接到达的本地地址查找所属网卡别名（如 `Ethernet`、`WLAN`、`以太网`）．
 
 | 入站 | `IN-INTERFACE` | `DSCP` | `FWMARK` |
 | --- | --- | --- | --- |

@@ -1596,6 +1596,115 @@ async fn tcp_oob_sends_urgent_byte_on_unix_loopback_without_corrupting_stream() 
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn tcp_oob_sends_urgent_byte_on_windows_loopback_without_corrupting_stream() {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        MSG_OOB, SO_OOBINLINE, SOCKET, SOL_SOCKET, recv, setsockopt,
+    };
+
+    let payload = b"GET /oob-test HTTP/1.1\r\nHost: example.org\r\n\r\n";
+    let cfg = TcpPipelineConfig {
+        tcp_oob: TcpOobOptions {
+            enable: true,
+            position: SplitPoint::Offset(1),
+            byte: 0x61,
+        },
+        ..Default::default()
+    };
+
+    // 1. Standard peer (SO_OOBINLINE off) receives exact payload intact without urgent byte inline.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_normal = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut normal = Vec::new();
+        sock.read_to_end(&mut normal).await.unwrap();
+        normal
+    });
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = tcp.set_nodelay(true);
+    let mut wrapped = DirectLabTcpStream::for_tcp(tcp, cfg.clone());
+    wrapped.write_all(payload).await.unwrap();
+    wrapped.shutdown().await.unwrap();
+    let normal = server_normal.await.unwrap();
+    assert_eq!(
+        normal, payload,
+        "OOB byte must not corrupt normal TCP byte stream"
+    );
+
+    // 2. OOB-aware peer reads out-of-band urgent byte 0x61 via recv(..., MSG_OOB).
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server_oob = tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        let mut first = [0u8; 64];
+        let n = sock.read(&mut first).await.unwrap();
+        let mut oob = None;
+        for _ in 0..50 {
+            let mut b = 0u8;
+            let rc = unsafe { recv(sock.as_raw_socket() as SOCKET, &mut b, 1, MSG_OOB) };
+            if rc == 1 {
+                oob = Some(b);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let mut full = first[..n].to_vec();
+        sock.read_to_end(&mut full).await.unwrap();
+        (full, oob)
+    });
+
+    let tcp2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let _ = tcp2.set_nodelay(true);
+    let mut wrapped2 = DirectLabTcpStream::for_tcp(tcp2, cfg.clone());
+    wrapped2.write_all(payload).await.unwrap();
+    wrapped2.shutdown().await.unwrap();
+
+    let (full, oob) = server_oob.await.unwrap();
+    assert_eq!(full, payload);
+    assert_eq!(
+        oob,
+        Some(0x61),
+        "expected peer to receive MSG_OOB byte 0x61"
+    );
+
+    // 3. SO_OOBINLINE peer sees urgent byte 0x61 spliced at offset 1.
+    let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let server_inline = tokio::spawn(async move {
+        let (mut sock, _) = listener3.accept().await.unwrap();
+        let on: i32 = 1;
+        let rc = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_OOBINLINE,
+                std::ptr::from_ref(&on).cast(),
+                size_of::<i32>() as i32,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        buf
+    });
+
+    let tcp3 = tokio::net::TcpStream::connect(addr3).await.unwrap();
+    let _ = tcp3.set_nodelay(true);
+    let mut wrapped3 = DirectLabTcpStream::for_tcp(tcp3, cfg);
+    wrapped3.write_all(payload).await.unwrap();
+    wrapped3.shutdown().await.unwrap();
+
+    let mut expected_inline = Vec::with_capacity(payload.len() + 1);
+    expected_inline.push(payload[0]);
+    expected_inline.push(0x61);
+    expected_inline.extend_from_slice(&payload[1..]);
+    assert_eq!(server_inline.await.unwrap(), expected_inline);
+}
+
 #[test]
 fn syn_bait_config_parsing_and_mutex_with_tfo() {
     use crate::{MAX_SYN_BAIT_LEN, SynBaitPayload};
@@ -1643,15 +1752,22 @@ fn syn_bait_config_parsing_and_mutex_with_tfo() {
     assert!(err.contains("mutually exclusive"), "unexpected err: {err}");
 
     // Validation rejections.
+    let too_long_iface = format!(r#"{{"syn-bait":{{"ebpf-iface":"{}"}}}}"#, "a".repeat(256));
     for bad_val in [
         r#"{"syn-bait":{"length":0}}"#,
         r#"{"syn-bait":{"length":65}}"#,
         r#"{"syn-bait":{"ebpf-iface":""}}"#,
         r#"{"syn-bait":{"ebpf-iface":"bad/iface"}}"#,
-        r#"{"syn-bait":{"ebpf-iface":"0123456789abcdef"}}"#,
+        too_long_iface.as_str(),
     ] {
         let parsed: DirectLabOptions = serde_json::from_str(bad_val).unwrap();
         assert!(parsed.validate().is_err(), "{bad_val}");
+    }
+    #[cfg(unix)]
+    {
+        let parsed: DirectLabOptions =
+            serde_json::from_str(r#"{"syn-bait":{"ebpf-iface":"0123456789abcdef"}}"#).unwrap();
+        assert!(parsed.validate().is_err());
     }
 
     // Deserialization rejections.
