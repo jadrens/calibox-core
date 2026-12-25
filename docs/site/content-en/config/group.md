@@ -88,26 +88,53 @@ How active connections through this group are handled when the selected outbound
 - `keep-conn`: keeps existing connections on the previous outbound. Only new connections use the new selection.
 - `trans-conn`: tries to migrate eligible connections to the new outbound, and resets those that cannot be migrated.
 
-**Common automatic-group options** (`url-test`, `fallback`, `load-balance`):
+## Health Check
 
-- **`url`**: `string`. Probe URL (`http://` or `https://`, without credentials). Default: `https://www.gstatic.com/generate_204`.
-- **`interval`**: `integer | string`. Probe interval in seconds or duration string (e.g. `30s`, `5m`, `1h`), from `1s` to `365d`. Default: `300`.
-- **`timeout`**: `integer`. Per-probe timeout in milliseconds (`1..=60000`). Default: `5000`.
-- **`enable-lazy`**: `boolean`. When `true`, periodic probes only run while traffic traverses this group; after `2 × interval` idle time, probing pauses until the next flow arrives. Default: `false`.
-- **`expected-status`**: `integer | string`. Accepted HTTP status code or range expression (e.g. `204`, `200-299/302`, `*`). Any status is accepted if omitted.
-- **`max-failed-times`**: `integer`. Consecutive real dial failures before marking a node dead and triggering re-selection / health-check wakeup (`1..=1000`). Default: `5`.
+These options apply to `url-test`, `fallback`, and `load-balance` groups (`tolerance` is for `url-test` only).
 
-**`url-test` options**:
+**`url`**: `string`
 
-- **`tolerance`**: `integer`. Tolerance in milliseconds (`0..=65535`). Default: `0`. Switches away from the current member only when another member is faster by more than `tolerance`.
+Probe URL (`http://` or `https://`, without credentials). Default: `https://www.gstatic.com/generate_204`.
 
-**`load-balance` options**:
+**`interval`**: `integer | string`
 
-- **`strategy`**: `string`. Distribution strategy. Default: `round-robin`.
-  - `round-robin`: rotates across alive members.
-  - `consistent-hashing`: Jump Consistent Hash over the target registrable domain (or IP), minimizing remapping when membership changes.
-  - `sticky-sessions`: pins `(source_ip, registrable_domain)` pairs for 10 minutes (bounded to 4096 entries).
-- **`hash-key`**: `string`. Supports `in-user` (`consistent-hashing` and `sticky-sessions` only): hashes the authenticated inbound username instead of the default key; unauthenticated flows fall back to the default key.
+Probe interval in seconds or duration string (e.g. `30s`, `5m`, `1h`), from `1s` to `365d`. Default: `300`.
+
+**`timeout`**: `integer`
+
+Per-probe timeout in milliseconds (`1..=60000`). Default: `5000`.
+
+**`enable-lazy`**: `boolean`
+
+When `true`, periodic probes only run while traffic traverses this group; after `2 × interval` idle time, probing pauses until the next flow arrives. Default: `false`.
+
+**`expected-status`**: `integer | string`
+
+Accepted HTTP status code or range expression (e.g. `204`, `200-299/302`, `*`). Any status is accepted if omitted.
+
+**`max-failed-times`**: `integer`
+
+Consecutive real dial failures before marking a node dead and triggering re-selection / health-check wakeup (`1..=1000`). Default: `5`.
+
+**`tolerance`**: `integer`
+
+For `url-test` groups only. Tolerance in milliseconds (`0..=65535`). Default: `0`. Switches away from the current member only when another member is faster by more than `tolerance`.
+
+## Load Balancing
+
+These options apply to `load-balance` groups only.
+
+**`strategy`**: `string`
+
+Distribution strategy. Default: `round-robin`.
+
+- `round-robin`: rotates across alive members.
+- `consistent-hashing`: Jump Consistent Hash over the target registrable domain (or IP), minimizing remapping when membership changes.
+- `sticky-sessions`: pins `(source_ip, registrable_domain)` pairs for 10 minutes (bounded to 4096 entries).
+
+**`hash-key`**: `string`
+
+Supports `in-user` (`consistent-hashing` and `sticky-sessions` only): hashes the authenticated inbound username instead of the default key; unauthenticated flows fall back to the default key.
 
 ## `dialer-proxy` & `allowed-dialer-group`
 

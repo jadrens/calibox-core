@@ -88,26 +88,53 @@ groups:
 - `keep-conn`：已有的活跃连接继续使用旧节点，新建的连接使用新节点．
 - `trans-conn`：对支持平滑切换的连接，尝试在后台迁移到新节点．无法迁移的连接会断开重建．
 
-**自动测速通用字段**（适用于 `url-test`、`fallback`、`load-balance`）：
+## 健康检查
 
-- **`url`**: `string`．探针地址（`http://` 或 `https://`，不能包含用户名和密码），默认 `https://www.gstatic.com/generate_204`．
-- **`interval`**: `integer | string`．测速周期，正整数秒或时长字符串（如 `30s`、`5m`、`1h`），范围 `1` 秒至 `365` 天，默认 `300`．
-- **`timeout`**: `integer`．单次探针超时（毫秒），范围 `1..=60000`，默认 `5000`．
-- **`enable-lazy`**: `boolean`．设为 `true` 时仅在有流量经过该组时执行定期健康检查；超过 `2 × interval` 无流量则暂停直到下次命中．默认 `false`．
-- **`expected-status`**: `integer | string`．可接受的 HTTP 状态码或范围（如 `204`、`200-299/302`、`*`），省略时接受任意状态码．
-- **`max-failed-times`**: `integer`．连续实际拨号失败达到此次数后标记节点不可用并触发重新选路/唤醒健康检查，范围 `1..=1000`，默认 `5`．
+以下字段适用于 `url-test`、`fallback` 和 `load-balance` 组（`tolerance` 仅用于 `url-test`）．
 
-**`url-test` 专用字段**：
+**`url`**: `string`
 
-- **`tolerance`**: `integer`．容差（毫秒，`0..=65535`），默认 `0`．仅当新最优节点的延迟低于当前节点超过 `tolerance` 时才切换．
+探针地址（`http://` 或 `https://`，不能包含用户名和密码）．默认 `https://www.gstatic.com/generate_204`．
 
-**`load-balance` 专用字段**：
+**`interval`**: `integer | string`
 
-- **`strategy`**: `string`．分发策略，默认为 `round-robin`．
-  - `round-robin`：按可用成员顺序轮询．
-  - `consistent-hashing`：按目标可注册域名（或 IP）一致性哈希（Jump Consistent Hash），尽量减少成员变化时的映射抖动．
-  - `sticky-sessions`：按源 IP + 目标可注册域名保持粘性映射，TTL 为 10 分钟（容量上限 4096 项）．
-- **`hash-key`**: `string`．目前支持 `in-user`（仅在 `consistent-hashing` 或 `sticky-sessions` 策略下可用）：优先使用入站认证用户名作为哈希键，未认证连接回退到默认键．
+测速周期，正整数秒或时长字符串（如 `30s`、`5m`、`1h`），范围 `1` 秒至 `365` 天．默认 `300`．
+
+**`timeout`**: `integer`
+
+单次探针超时（毫秒），范围 `1..=60000`．默认 `5000`．
+
+**`enable-lazy`**: `boolean`
+
+设为 `true` 时仅在有流量经过该组时执行定期健康检查；超过 `2 × interval` 无流量则暂停直到下次命中．默认 `false`．
+
+**`expected-status`**: `integer | string`
+
+可接受的 HTTP 状态码或范围（如 `204`、`200-299/302`、`*`）．省略时接受任意状态码．
+
+**`max-failed-times`**: `integer`
+
+连续实际拨号失败达到此次数后标记节点不可用并触发重新选路/唤醒健康检查，范围 `1..=1000`．默认 `5`．
+
+**`tolerance`**: `integer`
+
+仅 `url-test` 组支持．容差（毫秒，`0..=65535`），默认 `0`．仅当新最优节点的延迟低于当前节点超过 `tolerance` 时才切换．
+
+## 负载均衡
+
+以下字段仅适用于 `load-balance` 组．
+
+**`strategy`**: `string`
+
+分发策略．默认为 `round-robin`．
+
+- `round-robin`：按可用成员顺序轮询．
+- `consistent-hashing`：按目标可注册域名（或 IP）一致性哈希（Jump Consistent Hash），尽量减少成员变化时的映射抖动．
+- `sticky-sessions`：按源 IP + 目标可注册域名保持粘性映射，TTL 为 10 分钟（容量上限 4096 项）．
+
+**`hash-key`**: `string`
+
+目前支持 `in-user`（仅在 `consistent-hashing` 或 `sticky-sessions` 策略下可用）：优先使用入站认证用户名作为哈希键，未认证连接回退到默认键．
 
 ## `dialer-proxy` 与 `allowed-dialer-group`
 

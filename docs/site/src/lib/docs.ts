@@ -160,7 +160,7 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     category: "config",
     order: 10,
     title: "groups / 组",
-    description: "选择组，以及用于链式代理的拨号组．",
+    description: "选择、自动测速、故障转移、负载均衡，以及链式代理的拨号组．",
     tag: "groups",
   },
   "config/sniffer": {
@@ -331,7 +331,7 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     category: "config",
     order: 10,
     title: "Groups",
-    description: "Select groups, and dialer groups for proxy chaining.",
+    description: "Manual selection, latency test, fallback, load balancing, and dialer groups.",
     tag: "groups",
   },
   "config/sniffer": {
