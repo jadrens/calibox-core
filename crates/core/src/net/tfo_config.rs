@@ -3,7 +3,8 @@ use serde_json::{Map, Value};
 
 /// A `transport` setting whose `config` also takes `enable-tfo`.
 ///
-/// ADTP and external plugins do not get it, because their connections are not made here.
+/// ADTP and external plugins do not get it, because their connections are not made here. The
+/// Fake-TCP carriers of ADTP have an option of the same name in their own configuration.
 #[derive(Clone, Debug, Default)]
 pub struct WithTfo<T> {
     pub tfo: bool,

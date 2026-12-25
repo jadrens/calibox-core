@@ -13,17 +13,17 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::super::ftcp::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
 use super::RawCarrier;
 use super::nft::{RstGuard, RstScope};
-use super::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use crate::config::{AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig};
 use crate::engine::{AdtpClientPool, AdtpListener};
 
@@ -118,6 +118,13 @@ struct Wire {
     syn: AtomicUsize,
     drop_syn: AtomicUsize,
     drop_syn_ack: AtomicUsize,
+    /// How long a packet travels.
+    delay: Duration,
+    /// When the first SYN since the last look passed, and the payload of the first and any later
+    /// ones.
+    opened: Mutex<Option<Instant>>,
+    syn_data: AtomicUsize,
+    drop_syn_data: AtomicBool,
 }
 
 impl Wire {
@@ -139,6 +146,12 @@ impl Wire {
         let drops = match tcp.flags & (SYN | ACK) {
             SYN => {
                 self.syn.fetch_add(1, Ordering::Relaxed);
+                self.opened.lock().unwrap().get_or_insert_with(Instant::now);
+                let data = pkt.len() - at - tcp.header_len;
+                self.syn_data.fetch_add(data, Ordering::Relaxed);
+                if data > 0 && self.drop_syn_data.load(Ordering::Relaxed) {
+                    return false;
+                }
                 &self.drop_syn
             }
             f if f == SYN | ACK => &self.drop_syn_ack,
@@ -151,13 +164,22 @@ impl Wire {
 }
 
 fn pump(from: File, to: File, wire: Arc<Wire>) {
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+    let delay = wire.delay;
     std::thread::spawn(move || {
-        let (mut from, mut to) = (from, to);
+        let mut from = from;
         let mut buf = vec![0u8; 65_536];
         while let Ok(n) = from.read(&mut buf) {
             if wire.passes(&buf[..n]) {
-                let _ = to.write_all(&buf[..n]);
+                let _ = tx.send((Instant::now() + delay, buf[..n].to_vec()));
             }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut to = to;
+        for (due, pkt) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let _ = to.write_all(&pkt);
         }
     });
 }
@@ -474,6 +496,39 @@ fn honours_interface_source_address_and_mark() {
     });
 }
 
+/// `interface-name` of an inbound: Fake-TCP on that interface, and nothing on the others.
+#[test]
+fn a_server_listens_on_one_interface() {
+    if !namespaced("a_server_listens_on_one_interface") {
+        return;
+    }
+    let on = |interface| BindOptions::default().with_interface(Some(interface));
+    let server = move |ready| async move {
+        let listen = |listen, interface| ServerConfig {
+            bind: on(interface),
+            ..server_cfg(CarrierKind::FtcpRaw, listen)
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(echo_server(listen("0.0.0.0:4434", "lo"), tx));
+        rx.await.unwrap();
+        echo_server(listen("0.0.0.0:4433", "path0"), ready).await;
+    };
+    let wire = Arc::new(Wire::default());
+    joined(&wire, server, async {
+        for (server, heard) in [("10.77.0.2:4433", true), ("10.77.0.2:4434", false)] {
+            let syns = wire.syn.load(Ordering::Relaxed);
+            let pool = AdtpClientPool::new(ClientConfig {
+                bind: on("path0"),
+                ..client_cfg(CarrierKind::FtcpRaw, server, AdtpMode::Fec)
+            })
+            .unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(2), echo(&pool, 1 << 20, 5));
+            assert_eq!(echoed.await.is_ok(), heard, "{server}");
+            assert!(wire.syn.load(Ordering::Relaxed) > syns, "not Fake-TCP");
+        }
+    });
+}
+
 fn connect(port: u16) -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
@@ -718,4 +773,120 @@ fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
             conn.close(0, "done");
         },
     );
+}
+
+/// Drop whatever connection tracking takes for invalid, like many firewalls do.
+fn strict_firewall() {
+    let hooks = ["input", "forward", "output"].map(|hook| {
+        format!(
+            "chain {hook} {{ type filter hook {hook} priority 0; ct state invalid counter drop; }}\n"
+        )
+    });
+    let rules = format!("table inet strict {{ {} }}", hooks.concat());
+    let out = Command::new("nft").arg(rules).output();
+    let out = out.expect("nft is missing");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn dropped_as_invalid() -> bool {
+    let out = Command::new("nft")
+        .args(["list", "table", "inet", "strict"])
+        .output()
+        .unwrap();
+    let rules = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(rules.matches("counter packets").count(), 3);
+    rules.matches("counter packets 0 ").count() != 3
+}
+
+/// The start of a `ClientHello`, which may go out early.
+fn client_hello(len: usize) -> Vec<u8> {
+    let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
+    hello.extend((hello.len()..len).map(|i| i as u8));
+    hello
+}
+
+fn fast_open_saves_a_round_trip(kind: CarrierKind) {
+    const DELAY: Duration = Duration::from_millis(80);
+    let wire = Arc::new(Wire {
+        delay: DELAY,
+        ..Default::default()
+    });
+    let seen = Arc::clone(&wire);
+    let server = move |ready| {
+        strict_firewall();
+        let cfg = ServerConfig {
+            enable_tfo: true,
+            replay_window_ms: 1000,
+            ..server_cfg(kind, "0.0.0.0:4433")
+        };
+        echo_server(cfg, ready)
+    };
+    joined(&wire, server, async move {
+        strict_firewall();
+        // A server does not take early data when it has just started.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let cfg = ClientConfig {
+            enable_tfo: true,
+            ..client_cfg(kind, "10.77.0.2:4433", AdtpMode::Fec)
+        };
+        // Pools stay open, so that a closed port does not disturb the counters.
+        let mut pools = Vec::new();
+        for (what, len, lossy, moved, in_syn, round_trips) in [
+            ("no cookie yet", 517, false, false, 0..1, 2.0),
+            ("fits into the SYN", 517, false, false, 517..1400, 1.0),
+            ("does not fit", 1792, false, false, 1200..1440, 2.0),
+            ("SYNs with data get lost", 517, true, false, 517..1400, 3.0),
+            ("remembered", 517, false, false, 0..1, 2.0),
+            ("another network", 517, false, true, 517..1400, 1.0),
+        ] {
+            seen.drop_syn_data.store(lossy, Ordering::Relaxed);
+            let pool = AdtpClientPool::new(cfg.clone()).unwrap();
+            if moved {
+                pool.on_network_changed();
+            }
+            *seen.opened.lock().unwrap() = None;
+            seen.syn_data.store(0, Ordering::Relaxed);
+            let hello = client_hello(len);
+            let stream = pool.open_stream().await.unwrap();
+            let mut stream = stream.early_gate().watch(stream);
+            stream.write_all(&hello).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut back = vec![0; len];
+            stream.read_exact(&mut back).await.unwrap();
+            assert!(back == hello);
+            let took = seen.opened.lock().unwrap().unwrap().elapsed();
+            let took = took.as_secs_f64() / (2 * DELAY).as_secs_f64();
+            let data = seen.syn_data.load(Ordering::Relaxed);
+            note(&format!(
+                "{kind:?}, {what}: {data} bytes in the SYN, {took:.2} RTT"
+            ));
+            assert!(in_syn.contains(&data), "{what}: {data} bytes in the SYN");
+            assert!(
+                took > round_trips - 0.1 && took < round_trips + 0.6,
+                "{what}: {took:.2} RTT"
+            );
+            pools.push(pool);
+        }
+        echo(&pools[1], 1 << 20, 3).await;
+        echo(&pools[3], 1 << 20, 4).await;
+        assert!(!dropped_as_invalid());
+    });
+}
+
+#[test]
+fn fast_open_saves_a_round_trip_with_raw() {
+    if namespaced("fast_open_saves_a_round_trip_with_raw") {
+        fast_open_saves_a_round_trip(CarrierKind::FtcpRaw);
+    }
+}
+
+#[test]
+fn fast_open_saves_a_round_trip_with_tun() {
+    if namespaced("fast_open_saves_a_round_trip_with_tun") {
+        fast_open_saves_a_round_trip(CarrierKind::FtcpTun);
+    }
 }

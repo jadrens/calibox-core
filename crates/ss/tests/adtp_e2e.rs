@@ -5,7 +5,9 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine as _;
-use calibox_ss::{Inbound, Proxy, outbound_with_perf, prepare_with_perf, validate};
+use calibox_ss::{
+    Inbound, Proxy, outbound_with_perf, prepare_with_options, prepare_with_perf, validate,
+};
 use calibox_transport::{Flow, Handler, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -744,5 +746,61 @@ async fn ss_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
         .await?;
         serving.abort();
     }
+    Ok(())
+}
+
+/// `interface-name` changes where the server listens, not what it speaks there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let key = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+    let psk = "77".repeat(32);
+    let listen = pick_free_udp_addr().await?;
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": key,
+        "transport": { "type": "adtp-udp-quic", "config": { "cipher": "auto", "psks": [psk] } }
+    }))?;
+    let serve = prepare_with_options(
+        listen,
+        "ss2022-adtp-in".into(),
+        "ss2022",
+        inbound,
+        Some("lo"),
+        Arc::new(DirectLoopback),
+        None,
+    )
+    .await?;
+    let serve_task = tokio::spawn(async move {
+        let _ = serve.await;
+    });
+    let proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": listen.port(),
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": key,
+        "transport": {
+            "type": "adtp-udp-quic",
+            "config": { "cipher": "auto", "psk": psk, "sni": "www.example.com" }
+        }
+    }))?;
+    let outbound = outbound_with_perf("ss2022", proxy, None, None, None)?;
+    let connect = outbound.connect(Flow {
+        user: Some(0),
+        inbound: "test".into(),
+        host: echo_addr.ip().to_string(),
+        port: echo_addr.port(),
+        source: "127.0.0.1:20000".parse()?,
+        ingress: Default::default(),
+    });
+    let mut stream = timeout(Duration::from_secs(10), connect).await??;
+    stream.write_all(b"hello").await?;
+    stream.shutdown().await?;
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(10), stream.read_to_end(&mut got)).await??;
+    assert_eq!(got, b"SS2022:hello");
+    serve_task.abort();
+    echo_task.abort();
     Ok(())
 }

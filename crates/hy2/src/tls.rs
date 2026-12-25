@@ -382,8 +382,10 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     if chrome {
         client.initial_dst_cid_provider(Arc::new(|| {
             use quinn::ConnectionIdGenerator;
-            quinn_proto::RandomConnectionIdGenerator::new(crate::chrome::INITIAL_CONNECTION_ID_LEN)
-                .generate_cid()
+            quinn_proto::RandomConnectionIdGenerator::new(
+                calibox_chrome_quic::INITIAL_CONNECTION_ID_LEN,
+            )
+            .generate_cid()
         }));
     }
     client.transport_config(config.quic.transport(

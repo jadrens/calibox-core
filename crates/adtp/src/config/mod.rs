@@ -21,6 +21,7 @@ pub use protocol::{
 };
 pub use startup::{Startup, StartupOverrides};
 
+use carrier::validate_quic_cipher;
 use psk::{deserialize_opt_psk, deserialize_psks};
 
 /// ADTP client configuration.
@@ -35,6 +36,8 @@ pub struct ClientConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
+    /// Server name an observer sees in the ClientHello of `adtp-udp-quic`.
+    pub sni: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     pub driver_type: DriverType,
@@ -42,7 +45,9 @@ pub struct ClientConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
-    pub enable_zero_rtt: bool,
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
+    pub enable_zero_rtt: Option<bool>,
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
     pub mode: AdtpMode,
@@ -96,13 +101,15 @@ impl Default for ClientConfig {
             psk: None,
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
+            sni: None,
             obfs_password: None,
             driver_type: DriverType::Default,
             driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
-            enable_zero_rtt: true,
+            enable_tfo: false,
+            enable_zero_rtt: None,
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
@@ -132,14 +139,26 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Whether early data is on. On `adtp-udp-quic` it changes what the connection looks like, so
+    /// it is off there unless asked for.
+    pub fn zero_rtt(&self) -> bool {
+        self.enable_zero_rtt
+            .unwrap_or(self.carrier != CarrierKind::UdpQuic)
+    }
+
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
+            sni: self.sni.clone(),
+            target: None,
+            zero_rtt: self.zero_rtt(),
+            psks: self.psk.into_iter().collect(),
             obfs_password: self.obfs_password.clone(),
             driver_type: self.driver_type,
             driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: false,
             bind: self.bind.clone(),
         }
@@ -159,6 +178,12 @@ impl ClientConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
+        validate_quic_cipher(self.carrier, self.cipher)?;
+        if self.carrier == CarrierKind::UdpQuic && self.sni.is_none() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-udp-quic transport requires sni".into(),
+            ));
+        }
         if let Some(psk) = self.psk {
             if psk == [0u8; 32] {
                 return Err(AdtpError::InvalidConfig("psk must not be all zeros".into()));
@@ -278,6 +303,9 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
+    /// HTTP/3 site that `adtp-udp-quic` shows to everyone who is not one of our clients, as
+    /// `host:port` or a local port. Without it they get no answer.
+    pub target: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     pub driver_type: DriverType,
@@ -285,6 +313,8 @@ pub struct ServerConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
     /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
@@ -326,12 +356,14 @@ impl Default for ServerConfig {
             psks: Vec::new(),
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
+            target: None,
             obfs_password: None,
             driver_type: DriverType::Default,
             driver_iface: None,
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
+            enable_tfo: false,
             allow_udp_fallback: false,
             allow_zero_rtt: true,
             replay_window_ms: 30_000,
@@ -362,12 +394,17 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn carrier_options(&self) -> CarrierOptions {
         CarrierOptions {
+            sni: None,
+            target: self.target.clone(),
+            zero_rtt: false,
+            psks: self.psks.clone(),
             obfs_password: self.obfs_password.clone(),
             driver_type: self.driver_type,
             driver_iface: self.driver_iface.clone(),
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: self.allow_udp_fallback,
             bind: self.bind.clone(),
         }
@@ -383,6 +420,7 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
+        validate_quic_cipher(self.carrier, self.cipher)?;
         if !self.cipher.is_none() && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "server requires at least one PSK for encrypted cipher".into(),

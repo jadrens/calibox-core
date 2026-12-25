@@ -10,7 +10,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
-use super::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_ipv4, parse_tcp};
+use super::super::ftcp::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_ipv4, parse_tcp};
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Messages per `sendmmsg` / `recvmmsg`.
@@ -605,16 +605,17 @@ mod tests {
         ] {
             let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
             let v6 = src.is_ipv6();
-            let head = super::super::segment::encode(
-                &super::super::segment::Header {
+            let head = super::super::super::ftcp::segment::encode(
+                &super::super::super::ftcp::segment::Header {
                     src,
                     dst,
                     seq: 1,
                     ack: 1,
-                    flags: super::super::segment::ACK,
+                    flags: super::super::super::ftcp::segment::ACK,
                     ip_id: 0,
                     flow_label: 0,
                     mss: 0,
+                    tfo: Default::default(),
                 },
                 b"",
             );

@@ -77,7 +77,7 @@ async fn a_cold_client_hello_takes_one_round_trip() {
             (true, b"GET / HTTP/1.1\r\n\r\n".to_vec(), 2.0),
         ] {
             let client = ClientConfig {
-                enable_zero_rtt: early,
+                enable_zero_rtt: Some(early),
                 ..client.clone()
             };
             let pool = pool(&net, client);
@@ -94,6 +94,44 @@ async fn a_cold_client_hello_takes_one_round_trip() {
             visit(&pool, &data).await.unwrap();
             assert!(round_trips(start) < 1.15);
         }
+    }
+}
+
+/// A proxy protocol writes its header first, and the application follows a moment later.
+#[tokio::test(start_paused = true)]
+async fn a_syn_waits_for_the_client_hello_behind_a_header() {
+    let (server, client) = configs(AdtpMode::Fec, CipherSuite::ChaCha20Poly1305, true);
+    let net = warm_net(server).await;
+    *net.syn_room.lock().unwrap() = Some(1380);
+    let hello = client_hello()[..517].to_vec();
+    let request = b"GET / HTTP/1.1\r\n\r\n".to_vec();
+    for (data, pause, sent_after, packets) in [
+        (&hello, 0, 0, 2),
+        (&hello, 5, 5, 2),
+        (&hello, 30, 10, 1),
+        (&request, 5, 10, 1),
+    ] {
+        net.syns.lock().unwrap().clear();
+        let pool = pool(&net, client.clone());
+        let start = Instant::now();
+        let mut stream = pool.open_stream().await.unwrap();
+        let gate = stream.early_gate();
+        stream.write_all(&[7; 26]).await.unwrap();
+        sleep(Duration::from_millis(pause)).await;
+        let mut stream = gate.watch(stream);
+        stream.write_all(data).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = vec![0; 26 + data.len()];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!((&reply[..26], &reply[26..]), (&[7; 26][..], &data[..]));
+        let (at, count) = net.syns.lock().unwrap()[0];
+        let what = format!("{} bytes after {pause} ms", data.len());
+        assert_eq!(count, packets, "{what}");
+        let waited = (at - start).as_millis();
+        assert!(
+            (sent_after..=sent_after + 2).contains(&waited),
+            "{what}: {waited} ms"
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 **`cipher`**: `string`
 
-The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
+The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. `adtp-udp-quic` does not accept `none`. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
 
 **`obfs-password`**: `string`
 
@@ -88,6 +88,10 @@ The interface to attach to and the eBPF object to load. Optional. These options 
 **`tun-name` / `tun-ip`**: `string`
 
 The name of the dedicated TUN interface and its point-to-point CIDR. Optional. These options are only valid for `adtp-ftcp-tun`. If not specified, `100.127.x.1/30` is assigned automatically.
+
+**`enable-tfo`**: `boolean`
+
+Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp-*`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`.
 
 **`max-streams`**: `integer`
 

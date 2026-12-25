@@ -169,6 +169,9 @@ jobs:
       # The ICMP tests open unprivileged ping sockets, which the runner image disables.
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      # The tests of the Fake-TCP carriers bring their own network, which the image forbids too.
+      - name: Allow unprivileged namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build
         run: cargo test ${{ matrix.packages }} --locked --no-run
       - name: Test

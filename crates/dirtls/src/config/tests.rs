@@ -1074,10 +1074,17 @@ fn enable_tfo_belongs_to_the_transport() {
                 .tfo
         );
     }
+    // The Fake-TCP carriers have their own, which does not depend on the kernel.
+    let raw = serde_json::json!({ "type": "adtp-ftcp-raw", "config": { "enable-tfo": true } });
+    let raw = proxy(raw).unwrap().transport;
+    assert!(!raw.tfo);
+    assert!(matches!(
+        raw.kind,
+        OutboundTransport::AdtpFtcpRaw { config } if config.enable_tfo
+    ));
     let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
     assert!(!proxy(ws).unwrap().transport.tfo);
     for bad in [
-        serde_json::json!({ "type": "adtp-udp", "config": { "enable-tfo": true } }),
         serde_json::json!({ "type": "tcp", "config": { "enable-tfo": "yes" } }),
         serde_json::json!({ "type": "tcp", "enable-tfo": true }),
         serde_json::json!({ "type": "wss", "config": { "tls": { "enable-tfo": true } } }),

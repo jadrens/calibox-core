@@ -40,6 +40,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
     match inbound.node.adtp_transport_type() {
         Some("adtp-udp") => return (false, true),
         Some("adtp-udp-obfs") => return (false, true),
+        Some("adtp-udp-quic") => return (false, true),
         Some("adtp-ftcp-driver") => return (true, true),
         Some("adtp-ftcp-tun" | "adtp-ftcp-raw") => return (true, false),
         _ => {}

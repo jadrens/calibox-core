@@ -1,6 +1,6 @@
 **`cipher`**: `string`
 
-ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密．
+ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密．`adtp-udp-quic` 不能使用 `none`．
 
 可选值为 `none`、`auto`、`auto-fast`、`chacha20-poly1305`、`aes-128-gcm`、`chacha8-poly1305`、`chacha12-poly1305` 和 `chacha8-lite`．
 
@@ -114,6 +114,10 @@ ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`i
 **`tun-name` / `tun-ip`**: `string`
 
 专用 TUN 的网卡名与点对点 CIDR．可选．仅用于 `adtp-ftcp-tun`．省略时自动分配 `100.127.x.1/30`．
+
+**`enable-tfo`**: `boolean`
+
+是否把握手和首包数据放进 `SYN`，使新连接少用一个 RTT．仅用于 `adtp-ftcp-*`，两端都要开启．原理与限制见 [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open)．默认为 `false`．
 
 **`max-streams`**: `integer`
 
