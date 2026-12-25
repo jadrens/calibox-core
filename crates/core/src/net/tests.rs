@@ -160,7 +160,9 @@ mod net_tests {
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
         // ECONNREFUSED launches next attempt immediately without waiting 5s try_delay.
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Windows only reports it after about 2s, because it sends the SYN again first.
+        let limit = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+        assert!(started.elapsed() < limit);
     }
 
     #[test]

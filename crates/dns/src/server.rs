@@ -1313,7 +1313,8 @@ mod tests {
         };
         assert!(Resolver::new(ok, "").is_ok());
 
-        for bad in ["", "eth/0", "0123456789abcdef"] {
+        let too_long = "x".repeat(if cfg!(windows) { 256 } else { 16 });
+        for bad in ["", "eth/0", &too_long] {
             let cfg = Config {
                 enable: false,
                 interface_name: Some(bad.into()),
