@@ -18,13 +18,14 @@ MODEL_FLAGS := -Wno-type-limits -Wno-unknown-pragmas -Wno-sign-compare \
                -Ishim -I$(EBPF_DIR)
 
 KLDFLAGS  := -nostdlib -Wl,--subsystem,native \
-             -Wl,--entry,DriverEntry -Wl,--dynamicbase -Wl,--nxcompat
+             -Wl,--entry,DriverEntry -Wl,--dynamicbase -Wl,--nxcompat \
+             -s -Wl,--no-insert-timestamp
 
 UCFLAGS   := -O2 -Wall -Wextra -Wno-unused-parameter -I$(EBPF_DIR)
 
 .PHONY: all clean test
 
-all: $(BUILD)/calibox_cc.sys $(BUILD)/cbcc_ctl.exe $(BUILD)/cbcc_bench.exe $(BUILD)/model_win_test.exe
+all: $(BUILD)/tcp-cc-win.sys $(BUILD)/cbcc_ctl.exe $(BUILD)/cbcc_bench.exe $(BUILD)/model_win_test.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -38,7 +39,7 @@ $(BUILD)/cbcc_model_k.o: cbcc_model.c cbcc_model.h shim/vmlinux.h shim/bpf/bpf_h
 $(BUILD)/calibox_cc.o: calibox_cc.c wfp_shim.h cbcc_pkt.h cbcc_model.h include/cbcc_win_ioctl.h | $(BUILD)
 	$(CC) $(KCFLAGS) -I$(EBPF_DIR) -c -o $@ calibox_cc.c
 
-$(BUILD)/calibox_cc.sys: $(BUILD)/calibox_cc.o $(BUILD)/cbcc_model_k.o $(BUILD)/libfwpkclnt.a
+$(BUILD)/tcp-cc-win.sys: $(BUILD)/calibox_cc.o $(BUILD)/cbcc_model_k.o $(BUILD)/libfwpkclnt.a
 	$(CC) $(KLDFLAGS) -o $@ $(BUILD)/calibox_cc.o $(BUILD)/cbcc_model_k.o $(BUILD)/libfwpkclnt.a -lndis -lntoskrnl -lhal
 
 $(BUILD)/cbcc_ctl.exe: cbcc_ctl.c include/cbcc_win_ioctl.h $(EBPF_DIR)/cbcc.h | $(BUILD)

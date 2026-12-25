@@ -2,7 +2,7 @@
 
 Standalone 64-bit (`x86_64`) Windows Filtering Platform (WFP) kernel callout driver, companion control CLI (`ftcp_ctl.exe`), and verification test suite (`ftcp_test.exe`) implementing the Calibox ADTP Mimic Fake-TCP wire contract.
 
-`calibox-core` uses this driver for `adtp-ftcp` when `ftcp-win.sys` lies next to `calibox-core.exe`: it creates and starts the service `CaliboxFtcp` by itself, and falls back to WinDivert if Windows does not load the driver. The driver has no signature from Microsoft, so it needs test signing and is not part of the release packages.
+`calibox-core` uses this driver for `adtp-ftcp` when `ftcp-win.sys` lies next to `calibox-core.exe` and WinDivert does not work: it creates and starts the service `CaliboxFtcp` by itself. See [`../README.md`](../README.md) for building, hashes and signing.
 
 ## Protocol Contract
 

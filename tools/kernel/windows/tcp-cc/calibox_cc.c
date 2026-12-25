@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * calibox_cc.sys — Standalone Windows x64 WFP multi-option TCP congestion
+ * tcp-cc-win.sys — Standalone Windows x64 WFP multi-option TCP congestion
  * control kernel driver (BBRv3 4 profiles + 24 tunables + 136B cbcc_opt_v2
  * overrides + warm-start + ECN + Brutal).
  *
@@ -2057,7 +2057,32 @@ static VOID cbcc_release_all_flows(VOID)
 	InterlockedExchange(&g_releasing, 0);
 }
 
-static NTSTATUS NTAPI cbcc_dispatch_create_close(PDEVICE_OBJECT dev, PIRP irp)
+/* Whoever may shape the TCP connections of the whole system has to be an administrator. The
+ * default security descriptor of the device lets every user open it. */
+static NTSTATUS NTAPI cbcc_dispatch_create(PDEVICE_OBJECT dev, PIRP irp)
+{
+	UNREFERENCED_PARAMETER(dev);
+	PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+	PIO_SECURITY_CONTEXT security = sp->Parameters.Create.SecurityContext;
+	BOOLEAN admin = FALSE;
+
+	if (security != NULL && security->AccessState != NULL) {
+		PSECURITY_SUBJECT_CONTEXT subject =
+			&security->AccessState->SubjectSecurityContext;
+		SeLockSubjectContext(subject);
+		PACCESS_TOKEN token = subject->ClientToken != NULL ? subject->ClientToken
+								   : subject->PrimaryToken;
+		admin = token != NULL && SeTokenIsAdmin(token);
+		SeUnlockSubjectContext(subject);
+	}
+	NTSTATUS status = admin ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+	irp->IoStatus.Status = status;
+	irp->IoStatus.Information = 0;
+	IoCompleteRequest(irp, IO_NO_INCREMENT);
+	return status;
+}
+
+static NTSTATUS NTAPI cbcc_dispatch_close(PDEVICE_OBJECT dev, PIRP irp)
 {
 	UNREFERENCED_PARAMETER(dev);
 	irp->IoStatus.Status = STATUS_SUCCESS;
@@ -2533,8 +2558,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driverObject, PUNICODE_STRING registry
 		return st;
 	}
 
-	driverObject->MajorFunction[IRP_MJ_CREATE] = cbcc_dispatch_create_close;
-	driverObject->MajorFunction[IRP_MJ_CLOSE] = cbcc_dispatch_create_close;
+	driverObject->MajorFunction[IRP_MJ_CREATE] = cbcc_dispatch_create;
+	driverObject->MajorFunction[IRP_MJ_CLOSE] = cbcc_dispatch_close;
 	driverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = cbcc_dispatch_ioctl;
 	driverObject->DriverUnload = cbcc_driver_unload;
 

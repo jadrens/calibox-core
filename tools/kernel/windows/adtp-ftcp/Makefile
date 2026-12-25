@@ -9,6 +9,7 @@ KCFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
            -Iinclude -I/usr/x86_64-w64-mingw32/include/ddk
 
 KLDFLAGS := -nostdlib -Wl,--subsystem,native \
+            -s -Wl,--no-insert-timestamp \
             -Wl,--entry,DriverEntry -Wl,--dynamicbase -Wl,--nxcompat \
             -Wl,--file-alignment,0x200 -Wl,--section-alignment,0x1000
 

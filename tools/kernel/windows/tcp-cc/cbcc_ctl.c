@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * cbcc_ctl.exe — Control CLI for standalone Windows WFP driver calibox_cc.sys.
+ * cbcc_ctl.exe — Control CLI for standalone Windows WFP driver tcp-cc-win.sys.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>

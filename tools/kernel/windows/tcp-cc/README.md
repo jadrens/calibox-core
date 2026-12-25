@@ -1,4 +1,4 @@
-# Windows WFP Multi-Option TCP Congestion Control Driver (`calibox_cc.sys`)
+# Windows WFP Multi-Option TCP Congestion Control Driver (`tcp-cc-win.sys`)
 
 Standalone 64-bit (`x86_64`) Windows Filtering Platform (WFP) Ring-0 kernel driver providing BBRv3 (4 profiles, 24 runtime tunables, 136-byte `cbcc_opt_v2` per-socket overrides, per-path warm-start, ECN) and `cb_brutal` fixed-rate loss-compensated congestion control.
 
@@ -28,7 +28,7 @@ make test
 ```
 
 Outputs in `build/`:
-- `calibox_cc.sys` — x86_64 Windows kernel driver (must be test-signed with `Set-AuthenticodeSignature` or `signtool` before loading on test-signing Windows).
+- `tcp-cc-win.sys` — x86_64 Windows kernel driver (must be test-signed with `Set-AuthenticodeSignature` or `signtool` before loading on test-signing Windows).
 - `cbcc_ctl.exe` — control CLI.
 - `cbcc_bench.exe` — SHA-256 benchmark client.
 - `model_win_test.exe` — Windows LLP64 unit test for `shim/` + unmodified `cc.bpf.c`.
@@ -37,10 +37,10 @@ Outputs in `build/`:
 
 ```powershell
 # Sign with local test certificate (also updates PE CheckSum)
-Set-AuthenticodeSignature -FilePath C:\calibox-test\tcp-cc\calibox_cc.sys -Certificate $cert -HashAlgorithm SHA256
+Set-AuthenticodeSignature -FilePath C:\calibox-test\tcp-cc\tcp-cc-win.sys -Certificate $cert -HashAlgorithm SHA256
 
 # Load
-sc.exe create CaliboxCc type= kernel binPath= C:\calibox-test\tcp-cc\calibox_cc.sys
+sc.exe create CaliboxCc type= kernel binPath= C:\calibox-test\tcp-cc\tcp-cc-win.sys
 sc.exe start CaliboxCc
 
 # Inspect & tune

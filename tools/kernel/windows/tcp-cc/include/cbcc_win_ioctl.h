@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Shared user/kernel IOCTL ABI for the standalone Windows WFP TCP congestion
- * control driver (calibox_cc.sys) on \\.\CaliboxCc.
+ * control driver (tcp-cc-win.sys) on \\.\CaliboxCc.
  */
 #ifndef CBCC_WIN_IOCTL_H
 #define CBCC_WIN_IOCTL_H

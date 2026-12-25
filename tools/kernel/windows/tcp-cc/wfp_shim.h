@@ -110,6 +110,8 @@ _Static_assert(__builtin_offsetof(NET_BUFFER_LIST, NetBufferListData.FirstNetBuf
 #define NET_BUFFER_CURRENT_MDL(nb)          ((nb)->NetBufferData.CurrentMdl)
 #define NET_BUFFER_CURRENT_MDL_OFFSET(nb)   ((nb)->NetBufferData.CurrentMdlOffset)
 
+NTKERNELAPI BOOLEAN NTAPI SeTokenIsAdmin(PACCESS_TOKEN Token);
+
 DECLSPEC_IMPORT NDIS_HANDLE NTAPI NdisAllocateNetBufferListPool(
 	NDIS_HANDLE NdisHandle,
 	PNET_BUFFER_LIST_POOL_PARAMETERS Parameters);

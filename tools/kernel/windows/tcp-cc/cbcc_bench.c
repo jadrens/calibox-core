@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * cbcc_bench.exe — Standalone TCP benchmark & SHA-256 integrity verifier for
- * calibox_cc.sys (stock Windows vs cb_bbr/cons/aggr/insane vs max_pacing_rate
+ * tcp-cc-win.sys (stock Windows vs cb_bbr/cons/aggr/insane vs max_pacing_rate
  * vs cb_brutal vs per-socket cbcc_opt_v2 bbr-overrides vs warm-start).
  */
 #define WIN32_LEAN_AND_MEAN
