@@ -10,6 +10,7 @@ mod tcp_cc_config;
 #[cfg(test)]
 mod tests;
 mod tfo_config;
+mod udp_batch;
 
 /// Held by tests that connect, because one test makes new connections fail for a moment.
 #[cfg(test)]
@@ -41,3 +42,4 @@ pub use tcp_cc::{
 };
 pub use tcp_cc_config::TcpCongestionConfig;
 pub use tfo_config::WithTfo;
+pub use udp_batch::{UdpBatch, configure_udp_batch};
