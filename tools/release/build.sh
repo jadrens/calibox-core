@@ -15,6 +15,7 @@ esac
 version=$(cat VERSION)
 number=${version#*-}
 channel=${version%"$number"} channel=${channel%-}
+number=${number#v}
 grep -qxF "version = \"$number\"" Cargo.toml || { echo "VERSION $version does not match Cargo.toml" >&2; exit 1; }
 name=calibox-core-$version-$target
 output=${CARGO_TARGET_DIR:-target}

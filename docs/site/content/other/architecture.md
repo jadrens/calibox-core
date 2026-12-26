@@ -90,7 +90,7 @@ WantedBy=multi-user.target
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-qu-dong) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert 或 `ftcp-win.sys` |
 | `direct-lab` 的 [`syn-bait`](/docs/config/outbounds/direct-lab/#syn-bait) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert |
 | 出站的 [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) | 需要管理员，以及 `calibox-core.exe` 同目录下的 `tcp-cc-win.sys` |
-| 入站的 `tcp-congestion`、`tproxy`、`enable-auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级 |
+| 入站的 `tcp-congestion`、`tproxy`、`auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级 |
 
 Windows Service（SCM）示例：
 
@@ -104,7 +104,7 @@ sc.exe control calibox-core paramchange   # 热重载配置（等价 SIGHUP）
 
 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．本地测试可以用 `--profile release-fast`，它不做 LTO，编译更快．
 
-发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-0.1.0`）会构建、测试并发布全部目标．下面的命令用于手动构建．
+发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-v0.1.0`）会构建、测试并发布全部目标．下面的命令用于手动构建．
 
 ```sh
 # 静态 Linux x86-64 musl，不依赖 glibc

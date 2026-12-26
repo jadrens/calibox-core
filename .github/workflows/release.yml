@@ -1,6 +1,6 @@
 name: Release
 
-# A tag like alpha-0.1.0 builds, tests and publishes a release. It must match VERSION, and CI must
+# A tag like alpha-v0.1.0 builds, tests and publishes a release. It must match VERSION, and CI must
 # have passed for its commit. Runs without a tag stop before publishing.
 # When only install tests failed, and not because of the packages, repeat these and publish without
 # building again:
