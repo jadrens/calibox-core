@@ -278,7 +278,7 @@ jobs:
           failed=0
           while read -r test; do
             for name in $("$test" --ignored --list --format terse | sed -n 's/: test$//p'); do
-              sudo unshare --net sh -c 'ip link set lo up && exec "$@"' sh "$test" --ignored --exact "$name" || failed=1
+              sudo unshare --net sh -c 'ip link set lo up && exec "$@"' sh "$test" --ignored --exact "$name" --show-output || failed=1
             done
           done < tests.txt
           exit $failed

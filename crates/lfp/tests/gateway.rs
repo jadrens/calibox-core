@@ -143,7 +143,7 @@ fn serve(mut stream: std::net::TcpStream) -> std::io::Result<()> {
 }
 
 fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 31 >> 7) as u8 ^ i as u8).collect()
+    (0..len).map(|i| ((i * 31) >> 7) as u8 ^ i as u8).collect()
 }
 
 /// A slow line to the server. A message on the channel cuts all connections.
@@ -347,7 +347,10 @@ async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
     );
     assert!(private.is_err() && server.is_err() && reached.is_err());
 
-    let is_open = || std::path::Path::new("/sys/class/net/lfp0").exists();
+    let is_open = || {
+        let interfaces = std::fs::read_to_string("/proc/self/net/dev").unwrap();
+        interfaces.contains("lfp0:")
+    };
     let forwards = || {
         let setting = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap();
         setting.starts_with('1')

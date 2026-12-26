@@ -16,13 +16,14 @@ use calibox_transport::{
 use calibox_wireguard::{Names, Stack, Target};
 use parking_lot::Mutex;
 use std::{
+    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncRead,
-    sync::{Notify, watch},
+    sync::{Notify, mpsc::error::TrySendError, watch},
     time::{MissedTickBehavior, timeout},
 };
 
@@ -365,13 +366,23 @@ impl Driver {
         let mut timers = Timers::new();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut waiting = VecDeque::new();
+        let mut delay = None;
         loop {
-            let (packets, delay) = self.stack.poll();
-            for packet in packets {
-                timers.sent();
-                let _ = queue.try_send(Out::packet(packet));
+            // Our own TCP can wait for space in the queue, so nothing has to be dropped here.
+            if waiting.is_empty() {
+                let (packets, next) = self.stack.poll();
+                waiting.extend(packets.into_iter().map(Out::packet));
+                delay = next;
             }
-            if self.detached.is_cancelled() && self.stack.is_idle() {
+            while let Some(packet) = waiting.pop_front() {
+                timers.sent();
+                if let Err(TrySendError::Full(packet)) = queue.try_send(packet) {
+                    waiting.push_front(packet);
+                    break;
+                }
+            }
+            if self.detached.is_cancelled() && self.stack.is_idle() && waiting.is_empty() {
                 let _ = queue.try_send(Out::Frame(Kind::Close, Addons::default()));
                 return Ok(End::Idle);
             }
@@ -392,8 +403,9 @@ impl Driver {
                         return Ok(end);
                     }
                 }
-                () = self.stack.work() => {}
-                () = tokio::time::sleep(delay.unwrap_or(TICK)), if delay.is_some() => {}
+                Ok(_) = queue.reserve(), if !waiting.is_empty() => {}
+                () = self.stack.work(), if waiting.is_empty() => {}
+                () = tokio::time::sleep(delay.unwrap_or(TICK)), if waiting.is_empty() && delay.is_some() => {}
                 () = self.detached.cancelled(), if !self.detached.is_cancelled() => {}
                 () = self.redial.notified() => bail!("the network has changed"),
                 _ = tick.tick() => match timers.next(self.stack.is_idle()) {

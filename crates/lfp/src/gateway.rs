@@ -12,9 +12,8 @@ use calibox_transport::CancellationToken;
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::Path,
     sync::{Arc, Weak},
 };
 use tokio::task::AbortHandle;
@@ -168,9 +167,15 @@ pub(crate) struct Gateway {
 static GATEWAYS: Mutex<Vec<(Vec<IpNet>, Weak<Gateway>)>> = Mutex::new(Vec::new());
 
 fn free_name() -> Result<String> {
+    // Unlike /sys, this always shows the network namespace of the program itself.
+    let interfaces = std::fs::read_to_string("/proc/self/net/dev")?;
+    let names: HashSet<_> = interfaces
+        .lines()
+        .filter_map(|line| Some(line.split_once(':')?.0.trim()))
+        .collect();
     (0..1000)
         .map(|n| format!("lfp{n}"))
-        .find(|name| !Path::new("/sys/class/net").join(name).exists())
+        .find(|name| !names.contains(name.as_str()))
         .context("no free name for a network interface")
 }
 
