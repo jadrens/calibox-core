@@ -3,10 +3,7 @@
 //! directly in the Linux kernel without calling `nft`, `iptables`, or `ip6tables` binaries.
 //! Uses `NFT_TABLE_F_OWNER` when supported so `SIGKILL` / crashes leave zero orphan firewall tables.
 
-use std::{
-    io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-};
+use std::{io, os::fd::OwnedFd};
 
 use calibox_transport::nft::{
     NF_INET_LOCAL_OUT, NF_INET_PRE_ROUTING, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET,
@@ -17,7 +14,8 @@ use calibox_transport::nft::{
     NFTA_BITWISE_XOR, NFTA_DATA_VALUE, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_ACK, NLM_F_CREATE,
     NLM_F_REQUEST, add_chain, add_rule, attr, attr_str, attr_u32_be, build_delete_batch, expr,
     expr_cmp, expr_fib_daddr_type, expr_immediate_bytes, expr_meta_load, expr_payload_load,
-    expr_verdict, ifname_padded, nested, next_seq, push_batch_marker, push_nlmsg, send_batch,
+    expr_verdict, ifname_padded, nested, next_seq, open_socket, push_batch_marker, push_nlmsg,
+    send_batch,
 };
 use ipnet::IpNet;
 
@@ -324,61 +322,6 @@ pub(crate) struct NftSession {
 }
 
 impl NftSession {
-    fn open_socket() -> io::Result<OwnedFd> {
-        // SAFETY: AF_NETLINK NETLINK_NETFILTER raw socket.
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_NETFILTER,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: raw is newly opened and owned uniquely here.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-        let tv = libc::timeval {
-            tv_sec: 2,
-            tv_usec: 0,
-        };
-        let sndbuf: libc::c_int = 512 * 1024;
-        // SAFETY: valid sockopt arguments on live fd.
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&tv as *const libc::timeval).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&sndbuf as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-
-        // SAFETY: sockaddr_nl zero init.
-        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        // SAFETY: bind kernel-assigned port id (required for NFT_TABLE_F_OWNER).
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&local as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(fd)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn install(
         table_name: &str,
@@ -391,7 +334,7 @@ impl NftSession {
         excluded_without_fib: &[IpNet],
         uid_ranges: &[(u32, u32)],
     ) -> io::Result<Self> {
-        let fd = Self::open_socket()?;
+        let fd = open_socket()?;
 
         // Best-effort clear any stale non-owned table from an older run.
         let del = build_delete_batch(NFPROTO_INET, table_name);

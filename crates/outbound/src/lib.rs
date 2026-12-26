@@ -161,6 +161,7 @@ pub fn build_with_perf(
         "http" | "https" | "socks5" => proxy(node, upstream),
         "ss" | "ss2022" => shadowsocks(node, upstream, perf),
         "vless" => vless(node, upstream, perf),
+        "lfp" => lfp(node, upstream, perf),
         "hy2" => hy2(node, upstream, perf),
         "tuic" => tuic(node, upstream),
         "anytls" => anytls(node, upstream),
@@ -187,6 +188,14 @@ fn vless(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn 
     let perf = calibox_link::adtp::perf(perf);
     let outbound = calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(perf))?;
     let outbound = outbound.with_name(&node.name).with_upstream(upstream)?;
+    Ok(Arc::new(outbound))
+}
+
+fn lfp(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
+    let perf = calibox_link::adtp::perf(perf);
+    let config = node.decode()?;
+    let outbound = calibox_lfp::Outbound::new(&node.name, config, upstream, buffer, Some(perf))?;
     Ok(Arc::new(outbound))
 }
 

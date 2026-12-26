@@ -39,6 +39,7 @@ fn prepare(node: &Node, perf: ResolvedPerf) -> Result<Start> {
         "tproxy" => transparent(node),
         "ss" | "ss2022" => shadowsocks(node, perf),
         "vless" => vless(node, perf),
+        "lfp" => lfp(node, perf),
         "hy2" => hy2(node, perf),
         "tuic" => tuic(node),
         "anytls" => anytls(node),
@@ -104,6 +105,21 @@ fn vless(node: &Node, perf: ResolvedPerf) -> Result<Start> {
         let listener = server.bind_with_interface(bind.addr, interface).await?;
         Ok(server.serve(listener, bind.name, handler))
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn lfp(node: &Node, perf: ResolvedPerf) -> Result<Start> {
+    let perf = calibox_link::adtp::perf(perf);
+    let server = calibox_lfp::Server::new(&node.name, node.decode()?, Some(perf))?;
+    Ok(start(async move |bind: Bind, _| {
+        server.start(bind.addr, bind.interface.as_deref()).await
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lfp(node: &Node, _: ResolvedPerf) -> Result<Start> {
+    node.decode::<calibox_lfp::InboundConfig>()?.check()?;
+    bail!("lfp inbounds need Linux")
 }
 
 fn hy2(node: &Node, perf: ResolvedPerf) -> Result<Start> {

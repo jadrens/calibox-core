@@ -1,0 +1,290 @@
+//! Replaces one address of a packet and corrects the checksums. They are changed by the
+//! difference (RFC 1624), so a packet that arrived damaged stays damaged.
+use std::net::IpAddr;
+
+const ICMP: u8 = 1;
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+const ICMPV6: u8 = 58;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Source,
+    Destination,
+}
+
+impl Side {
+    fn other(self) -> Self {
+        match self {
+            Self::Source => Self::Destination,
+            Self::Destination => Self::Source,
+        }
+    }
+}
+
+pub(crate) fn address(packet: &[u8], side: Side) -> Option<IpAddr> {
+    let v6 = match packet.first()? >> 4 {
+        4 => false,
+        6 => true,
+        _ => return None,
+    };
+    let at = offset(v6, side);
+    Some(if v6 {
+        IpAddr::from(*packet.get(at..)?.first_chunk::<16>()?)
+    } else {
+        IpAddr::from(*packet.get(at..)?.first_chunk::<4>()?)
+    })
+}
+
+const fn offset(v6: bool, side: Side) -> usize {
+    match (v6, side) {
+        (false, Side::Source) => 12,
+        (false, Side::Destination) => 16,
+        (true, Side::Source) => 8,
+        (true, Side::Destination) => 24,
+    }
+}
+
+/// The sum of 16-bit words, folded to 16 bits.
+fn sum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for word in data.chunks(2) {
+        sum += u32::from(word[0]) << 8 | word.get(1).map_or(0, |b| u32::from(*b));
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// Corrects the checksum at `at` after data with the sum `old` was changed to have the sum `new`.
+fn correct(packet: &mut [u8], at: usize, old: u16, new: u16) {
+    let Some(field) = packet.get_mut(at..at + 2) else {
+        return;
+    };
+    let value = u16::from_be_bytes([field[0], field[1]]);
+    let sum = u32::from(!value) + u32::from(!old) + u32::from(new);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    field.copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
+/// The transport protocol and where its header starts. `None` in a later fragment.
+fn transport(packet: &[u8]) -> Option<(u8, usize)> {
+    if packet.first()? >> 4 == 4 {
+        let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
+        let header = usize::from(packet[0] & 0xf) * 4;
+        return (fragment & 0x1fff == 0).then_some((*packet.get(9)?, header));
+    }
+    let mut next = *packet.get(6)?;
+    let mut at = 40;
+    loop {
+        match next {
+            // Hop-by-hop options, routing and destination options.
+            0 | 43 | 60 => {
+                next = *packet.get(at)?;
+                at += (usize::from(*packet.get(at + 1)?) + 1) * 8;
+            }
+            44 => {
+                let fragment = u16::from_be_bytes([*packet.get(at + 2)?, *packet.get(at + 3)?]);
+                if fragment & 0xfff8 != 0 {
+                    return None;
+                }
+                next = *packet.get(at)?;
+                at += 8;
+            }
+            _ => return Some((next, at)),
+        }
+    }
+}
+
+/// Puts `to` in place of `from`, which has to be the address on that side. Returns whether it was.
+pub(crate) fn rewrite(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr) -> bool {
+    rewrite_from(packet, side, from, to, true)
+}
+
+fn rewrite_from(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr, may_quote: bool) -> bool {
+    if address(packet, side) != Some(from) || from.is_ipv4() != to.is_ipv4() {
+        return false;
+    }
+    let v6 = to.is_ipv6();
+    let at = offset(v6, side);
+    let (old, new) = match to {
+        IpAddr::V4(ip) => {
+            let old = sum(&packet[at..at + 4]);
+            packet[at..at + 4].copy_from_slice(&ip.octets());
+            (old, sum(&ip.octets()))
+        }
+        IpAddr::V6(ip) => {
+            let old = sum(&packet[at..at + 16]);
+            packet[at..at + 16].copy_from_slice(&ip.octets());
+            (old, sum(&ip.octets()))
+        }
+    };
+    if !v6 {
+        correct(packet, 10, old, new);
+    }
+    let Some((protocol, start)) = transport(packet) else {
+        return true;
+    };
+    match protocol {
+        TCP => correct(packet, start + 16, old, new),
+        // Over IPv4 a UDP packet may have no checksum.
+        UDP if v6 || packet.get(start + 6..start + 8) != Some(&[0, 0]) => {
+            correct(packet, start + 6, old, new);
+            // Zero would mean that there is none.
+            if let Some(field) = packet.get_mut(start + 6..start + 8)
+                && field == [0, 0]
+            {
+                field.fill(0xff);
+            }
+        }
+        ICMPV6 if v6 => correct(packet, start + 2, old, new),
+        _ => {}
+    }
+    let error = match (protocol, packet.get(start)) {
+        (ICMP, Some(3 | 4 | 5 | 11 | 12)) => !v6,
+        (ICMPV6, Some(1..=4)) => v6,
+        _ => false,
+    };
+    // An error quotes the packet that caused it, which went the other way.
+    if error
+        && may_quote
+        && let Some(quote) = packet.get_mut(start + 8..)
+    {
+        let old = sum(quote);
+        if rewrite_from(quote, side.other(), from, to, false) {
+            let new = sum(quote);
+            correct(packet, start + 2, old, new);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V4: [&str; 3] = ["192.0.0.2", "10.213.7.9", "93.184.216.34"];
+    const V6: [&str; 3] = ["fd6c:6670::2", "fd00:1::79", "2001:db8::1"];
+
+    fn bytes(ip: IpAddr) -> Vec<u8> {
+        match ip {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        }
+    }
+
+    /// A packet with correct checksums.
+    fn packet(source: IpAddr, destination: IpAddr, protocol: u8, body: &[u8]) -> Vec<u8> {
+        let mut packet;
+        if source.is_ipv4() {
+            packet = vec![0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, protocol, 0, 0];
+            packet.extend(bytes(source));
+            packet.extend(bytes(destination));
+            packet[2..4].copy_from_slice(&(20 + body.len() as u16).to_be_bytes());
+            let check = !sum(&packet);
+            packet[10..12].copy_from_slice(&check.to_be_bytes());
+        } else {
+            packet = vec![0x60, 0, 0, 0, 0, body.len() as u8, protocol, 64];
+            packet.extend(bytes(source));
+            packet.extend(bytes(destination));
+        }
+        let start = packet.len();
+        packet.extend_from_slice(body);
+        let field = match protocol {
+            TCP => 16,
+            UDP => 6,
+            _ => 2,
+        };
+        let check = !check_sum(&packet, start, protocol);
+        packet[start + field..start + field + 2].copy_from_slice(&check.to_be_bytes());
+        packet
+    }
+
+    /// 0xffff if the checksum of the transport header is right.
+    fn check_sum(packet: &[u8], start: usize, protocol: u8) -> u16 {
+        let mut data = vec![];
+        if protocol != ICMP {
+            let addresses = if packet[0] >> 4 == 4 { 12..20 } else { 8..40 };
+            data.extend_from_slice(&packet[addresses]);
+            data.extend([0, protocol]);
+            data.extend(((packet.len() - start) as u16).to_be_bytes());
+        }
+        data.extend_from_slice(&packet[start..]);
+        sum(&data)
+    }
+
+    fn body(protocol: u8) -> Vec<u8> {
+        let mut body: Vec<u8> = (1..=41).collect();
+        match protocol {
+            TCP => body[16..18].fill(0),
+            UDP => body[6..8].fill(0),
+            _ => {
+                body[0] = 8;
+                body[2..4].fill(0);
+            }
+        }
+        body
+    }
+
+    #[test]
+    fn gives_the_packet_that_the_new_address_would_have_sent() {
+        for (ips, protocols) in [(V4, [TCP, UDP, ICMP]), (V6, [TCP, UDP, ICMPV6])] {
+            let [client, pool, remote] = ips.map(|ip| ip.parse::<IpAddr>().unwrap());
+            for protocol in protocols {
+                let body = body(protocol);
+                let mut out = packet(client, remote, protocol, &body);
+                assert!(rewrite(&mut out, Side::Source, client, pool));
+                assert_eq!(out, packet(pool, remote, protocol, &body));
+                let mut back = packet(remote, pool, protocol, &body);
+                assert!(rewrite(&mut back, Side::Destination, pool, client));
+                assert_eq!(back, packet(remote, client, protocol, &body));
+                assert!(!rewrite(&mut back, Side::Destination, pool, client));
+            }
+        }
+    }
+
+    #[test]
+    fn changes_the_packet_that_an_icmp_error_quotes() {
+        for (ips, icmp, kind) in [(V4, ICMP, 3), (V6, ICMPV6, 2)] {
+            let [client, pool, remote] = ips.map(|ip| ip.parse::<IpAddr>().unwrap());
+            let error = |inner: IpAddr| {
+                let mut body = vec![kind, 4, 0, 0, 0, 0, 5, 120];
+                // Only the start of the packet is quoted, without the checksum of TCP.
+                let quoted = packet(inner, remote, TCP, &self::body(TCP));
+                body.extend_from_slice(&quoted[..quoted.len() - 33]);
+                packet(remote, inner, icmp, &body)
+            };
+            let mut back = error(pool);
+            assert!(rewrite(&mut back, Side::Destination, pool, client));
+            assert_eq!(back, error(client));
+        }
+    }
+
+    #[test]
+    fn leaves_later_fragments_and_missing_checksums_alone() {
+        let [client, pool, remote] = V4.map(|ip| ip.parse::<IpAddr>().unwrap());
+        let mut fragment = packet(client, remote, TCP, &body(TCP));
+        fragment[7] = 5;
+        let before = fragment.clone();
+        assert!(rewrite(&mut fragment, Side::Source, client, pool));
+        assert_eq!(fragment[20..], before[20..]);
+
+        let mut udp = packet(client, remote, UDP, &body(UDP));
+        udp[26..28].fill(0);
+        assert!(rewrite(&mut udp, Side::Source, client, pool));
+        assert_eq!(udp[26..28], [0, 0]);
+    }
+
+    #[test]
+    fn survives_short_packets() {
+        for ips in [V4, V6] {
+            let [client, pool, remote] = ips.map(|ip| ip.parse::<IpAddr>().unwrap());
+            for protocol in [ICMP, TCP, UDP, ICMPV6, 0, 43, 44, 60] {
+                let full = packet(client, remote, protocol, &[3; 48]);
+                for len in 0..full.len() {
+                    let _ = rewrite(&mut full[..len].to_vec(), Side::Source, client, pool);
+                }
+            }
+        }
+    }
+}

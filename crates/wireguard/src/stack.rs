@@ -205,7 +205,7 @@ impl Stack {
         self.state.lock().sockets.iter().next().is_none()
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
 

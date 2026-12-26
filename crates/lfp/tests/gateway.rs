@@ -1,0 +1,493 @@
+//! The server needs root and changes the network, so each test runs in a network namespace of its
+//! own (`unshare --net`). A second namespace is the internet, with one website in it.
+#![cfg(target_os = "linux")]
+
+use anyhow::{Context, Result, ensure};
+use calibox_lfp::{Outbound, Server};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target, Upstream};
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, UdpSocket},
+    os::fd::AsRawFd,
+    process::Command,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::broadcast,
+    task::JoinHandle,
+    time::timeout,
+};
+
+const SITE: &str = "203.0.113.2";
+const SITE_V6: &str = "2001:db8::2";
+const OWN: &str = "203.0.113.1";
+/// Behind the same interface, but private.
+const PRIVATE: &str = "10.99.0.2";
+const PORT: u16 = 8080;
+const USER: &str = "00000000-0000-4000-8000-000000000001";
+const STRANGER: &str = "00000000-0000-4000-8000-000000000002";
+const DOWNLOAD: usize = 8 << 20;
+const UPLOAD: usize = 2 << 20;
+/// Between the client and the server, in each direction.
+const DELAY: Duration = Duration::from_millis(20);
+
+fn run(command: &str) {
+    let mut words = command.split(' ');
+    let output = Command::new(words.next().unwrap())
+        .args(words)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{command}: {error}");
+}
+
+/// Starts the website. Its thread never leaves the other namespace.
+fn internet() {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: no pointers are involved.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        // SAFETY: as above.
+        let id = unsafe { libc::syscall(libc::SYS_gettid) };
+        let (ready, wait) = mpsc::channel();
+        send.send((id, ready)).unwrap();
+        wait.recv().unwrap();
+        run("ip link set lo up");
+        run("ip link set site mtu 1400 up");
+        run(&format!("ip addr add {SITE}/24 dev site"));
+        run(&format!("ip addr add {PRIVATE}/24 dev site"));
+        run(&format!("ip addr add {SITE_V6}/64 dev site nodad"));
+        let udp = UdpSocket::bind(("::", PORT)).unwrap();
+        let tcp = std::net::TcpListener::bind(("::", PORT)).unwrap();
+        send.send((0, mpsc::channel().0)).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0; 2048];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf) {
+                let _ = udp.send_to(&buf[..len], peer);
+            }
+        });
+        for stream in tcp.incoming().flatten() {
+            let _ = std::thread::Builder::new().spawn(move || serve(stream));
+        }
+    });
+    // A new namespace takes this over from the machine.
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "0").unwrap();
+    run("ip link add outside type veth peer name site");
+    let (id, ready) = receive.recv().unwrap();
+    run(&format!("ip link set site netns {id}"));
+    // Smaller than the packets in the tunnel, as at some cloud providers.
+    run("ip link set outside mtu 1400 up");
+    run(&format!("ip addr add {OWN}/24 dev outside"));
+    run("ip addr add 10.99.0.1/24 dev outside");
+    run("ip addr add 2001:db8::1/64 dev outside nodad");
+    ready.send(()).unwrap();
+    receive.recv().unwrap();
+}
+
+/// The round trip that the kernel has measured, in microseconds.
+fn tcp_round_trip(stream: &std::net::TcpStream) -> u32 {
+    // SAFETY: the structure consists of numbers.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the pointers are valid, and `len` is the size of the structure.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(result, 0);
+    info.tcpi_rtt
+}
+
+/// The first byte says what the client wants.
+fn serve(mut stream: std::net::TcpStream) -> std::io::Result<()> {
+    let tcp = tcp_round_trip(&stream);
+    stream.set_nodelay(true)?;
+    let mut order = [0];
+    stream.read_exact(&mut order)?;
+    match order[0] {
+        // How long the client takes to answer, as in a TLS handshake.
+        b'r' => {
+            let mut best = u32::MAX;
+            for _ in 0..5 {
+                let start = Instant::now();
+                stream.write_all(b"?")?;
+                stream.read_exact(&mut order)?;
+                best = best.min(start.elapsed().as_micros() as u32);
+            }
+            stream.write_all(&tcp.to_be_bytes())?;
+            stream.write_all(&best.to_be_bytes())
+        }
+        b'd' => stream.write_all(&pattern(DOWNLOAD)),
+        b'u' => {
+            let mut data = vec![0; UPLOAD];
+            stream.read_exact(&mut data)?;
+            stream.write_all(&[u8::from(data == pattern(UPLOAD))])
+        }
+        b'p' => write!(stream, "{}", stream.peer_addr()?.ip().to_canonical()),
+        _ => {
+            while stream.read(&mut order)? > 0 {
+                stream.write_all(&order)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 >> 7) as u8 ^ i as u8).collect()
+}
+
+/// A slow line to the server. A message on the channel cuts all connections.
+struct Line {
+    address: SocketAddr,
+    cut: broadcast::Sender<()>,
+}
+
+impl Line {
+    async fn new(server: SocketAddr) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let cut = broadcast::channel(4).0;
+        let cuts = cut.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let mut cut = cuts.subscribe();
+                tokio::spawn(async move {
+                    let server = TcpStream::connect(server).await?;
+                    client.set_nodelay(true)?;
+                    server.set_nodelay(true)?;
+                    let (client_read, client_write) = client.into_split();
+                    let (server_read, server_write) = server.into_split();
+                    tokio::select! {
+                        result = delayed(client_read, server_write) => result,
+                        result = delayed(server_read, client_write) => result,
+                        _ = cut.recv() => Ok(()),
+                    }
+                });
+            }
+        });
+        Ok(Self { address, cut })
+    }
+}
+
+async fn delayed(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+) -> std::io::Result<()> {
+    let (send, mut receive) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(4096);
+    let read = async move {
+        loop {
+            let mut data = vec![0; 16384];
+            let len = from.read(&mut data).await?;
+            data.truncate(len);
+            if len == 0 || send.send((Instant::now() + DELAY, data)).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let write = async move {
+        while let Some((due, data)) = receive.recv().await {
+            tokio::time::sleep_until(due.into()).await;
+            to.write_all(&data).await?;
+        }
+        Ok(())
+    };
+    tokio::try_join!(read, write).map(|_| ())
+}
+
+async fn free_address() -> Result<SocketAddr> {
+    Ok(TcpListener::bind("127.0.0.1:0").await?.local_addr()?)
+}
+
+async fn server(transport: Value, more: Value) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
+    let mut config = json!({ "users": [{ "uuid": USER }], "transport": transport });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    let address = free_address().await?;
+    let server = Server::new("in", serde_json::from_value(config)?, None)?;
+    let serving = server.start(address, None).await?;
+    Ok((address, tokio::spawn(serving)))
+}
+
+fn client(server: SocketAddr, transport: Value, uuid: &str) -> Result<Outbound> {
+    let config = json!({
+        "server": server.ip().to_string(), "port": server.port(), "uuid": uuid,
+        "transport": transport,
+    });
+    let config = serde_json::from_value(config)?;
+    Outbound::new("out", config, Upstream::default(), 1 << 20, None)
+}
+
+fn flow(host: &str) -> Flow {
+    let origin = Origin::new("test", ([127, 0, 0, 1], 1).into());
+    Flow::new(Target::new(host, PORT), origin)
+}
+
+async fn open(client: &dyn Handler, host: &str, order: u8) -> Result<Stream> {
+    let mut stream = timeout(Duration::from_secs(5), client.connect(flow(host))).await??;
+    stream.write_all(&[order]).await?;
+    Ok(stream)
+}
+
+/// What the website measures with TCP and with the application, in milliseconds.
+async fn round_trips(client: &dyn Handler) -> Result<(f64, f64)> {
+    let mut stream = open(client, SITE, b'r').await?;
+    for _ in 0..5 {
+        stream.read_u8().await?;
+        stream.write_all(b"!").await?;
+    }
+    let tcp = stream.read_u32().await?;
+    let application = stream.read_u32().await?;
+    Ok((f64::from(tcp) / 1000., f64::from(application) / 1000.))
+}
+
+struct Direct;
+
+#[async_trait::async_trait]
+impl Handler for Direct {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let address = format!("{}:{}", flow.target.host, flow.target.port);
+        Ok(Box::new(TcpStream::connect(address).await?))
+    }
+}
+
+async fn vless() -> Result<(calibox_dirtls::Outbound, Line)> {
+    let config = json!({ "users": [{ "uuid": USER }], "transport": { "type": "tcp" } });
+    let server = calibox_dirtls::Server::new(serde_json::from_value(config)?)?;
+    let listener = server.bind("127.0.0.1:0".parse()?).await?;
+    let line = Line::new(listener.local_addr()?).await?;
+    tokio::spawn(server.serve(listener, "in".into(), Arc::new(Direct)));
+    let config = json!({
+        "server": "127.0.0.1", "port": line.address.port(), "uuid": USER,
+        "transport": { "type": "tcp" },
+    });
+    let client = calibox_dirtls::Outbound::new(serde_json::from_value(config)?)?;
+    Ok((client, line))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn website_measures_the_same_round_trip_with_tcp_and_tls() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let (address, _server) = server(tcp.clone(), json!({})).await?;
+    let line = Line::new(address).await?;
+    let lfp = client(line.address, tcp, USER)?;
+    let (vless, _line) = vless().await?;
+    let distance = DELAY.as_secs_f64() * 2000.;
+
+    let (tcp, application) = round_trips(&vless).await?;
+    println!("VLESS: TCP {tcp:.1} ms, application {application:.1} ms");
+    assert!(tcp < distance / 4. && application >= distance);
+
+    let (tcp, application) = round_trips(&lfp).await?;
+    println!("LFP: TCP {tcp:.1} ms, application {application:.1} ms");
+    assert!(tcp >= distance && application >= distance);
+    assert!((tcp - application).abs() < distance / 4.);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let pool = json!({ "pool": ["10.213.0.0/16", "fd6c:6670:1::/64"] });
+    let (address, serving) = server(tcp.clone(), pool).await?;
+    let client = client(address, tcp, USER)?;
+
+    let mut text = String::new();
+    let mut stream = open(&client, SITE, b'p').await?;
+    stream.read_to_string(&mut text).await?;
+    assert_eq!(text, OWN);
+    let mut stream = open(&client, SITE_V6, b'p').await?;
+    text.clear();
+    stream.read_to_string(&mut text).await?;
+    assert_eq!(text, "2001:db8::1");
+
+    let start = Instant::now();
+    let mut data = Vec::new();
+    let mut stream = open(&client, SITE, b'd').await?;
+    stream.read_to_end(&mut data).await?;
+    ensure!(data == pattern(DOWNLOAD), "the download is damaged");
+    println!("download: {:?}", start.elapsed());
+    let start = Instant::now();
+    let mut stream = open(&client, SITE, b'u').await?;
+    stream.write_all(&pattern(UPLOAD)).await?;
+    ensure!(stream.read_u8().await? == 1, "the upload is damaged");
+    println!("upload: {:?}", start.elapsed());
+
+    for host in [SITE, SITE_V6] {
+        let mut udp = client.associate(flow(host)).await?.context("no UDP")?;
+        for len in [1, 600, 1200] {
+            udp.send(pattern(len)).await?;
+            let answer = timeout(Duration::from_secs(5), udp.recv()).await??;
+            assert_eq!(answer, pattern(len));
+        }
+    }
+
+    // The website listens on this address too, and the server on all of its own.
+    let own = TcpListener::bind((OWN, PORT)).await?;
+    let wait = Duration::from_secs(2);
+    let (private, server, reached) = tokio::join!(
+        timeout(wait, client.connect(flow(PRIVATE))),
+        timeout(wait, client.connect(flow(OWN))),
+        timeout(wait, own.accept()),
+    );
+    assert!(private.is_err() && server.is_err() && reached.is_err());
+
+    let is_open = || std::path::Path::new("/sys/class/net/lfp0").exists();
+    let forwards = || {
+        let setting = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap();
+        setting.starts_with('1')
+    };
+    assert!(is_open() && forwards());
+    // The client closes the tunnel, so nothing keeps the gateway once the server stops.
+    drop((stream, client));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    serving.abort();
+    let _ = serving.await;
+    timeout(Duration::from_secs(15), async {
+        while is_open() || forwards() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("the gateway was left behind")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn connections_survive_a_new_connection_to_the_server() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let (address, serving) = server(tcp.clone(), json!({ "allow-private": true })).await?;
+    let line = Line::new(address).await?;
+    let client = client(line.address, tcp.clone(), USER)?;
+    let mut stream = open(&client, PRIVATE, b'e').await?;
+    let mut echo = async |byte: u8| -> Result<()> {
+        stream.write_u8(byte).await?;
+        let answer = timeout(Duration::from_secs(10), stream.read_u8()).await??;
+        ensure!(answer == byte, "wrong answer");
+        Ok(())
+    };
+    echo(1).await?;
+    line.cut.send(())?;
+    echo(2).await?;
+    client.on_network_changed();
+    echo(3).await?;
+
+    // As a reload does: the new server takes over the interface.
+    serving.abort();
+    let _ = serving.await;
+    let config = json!({
+        "users": [{ "uuid": USER }], "transport": tcp, "allow-private": true,
+    });
+    let again = Server::new("in", serde_json::from_value(config)?, None)?;
+    tokio::spawn(again.start(address, None).await?);
+    echo(4).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn only_reality_with_fallbacks_hides_that_a_user_is_unknown() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let (address, _server) = server(tcp.clone(), json!({})).await?;
+    let stranger = client(address, tcp, STRANGER)?;
+    let error = stranger.connect(flow(SITE)).await.err().context("let in")?;
+    assert!(format!("{error:#}").contains("does not know"), "{error:#}");
+    // Something else than LFP gets no answer.
+    let mut probe = TcpStream::connect(address).await?;
+    probe.write_all(b"GET / HTTP/1.1\r\n\r\n").await?;
+    let mut answer = Vec::new();
+    let _ = probe.read_to_end(&mut answer).await;
+    assert!(answer.is_empty());
+
+    let cover = cover().await?;
+    let hidden = TcpListener::bind("127.0.0.1:0").await?;
+    let private = StaticSecret::from([7; 32]);
+    let public = PublicKey::from(&private).to_bytes();
+    let reality = |fallbacks: Value| {
+        json!({ "type": "reality", "config": {
+            "private-key": URL_SAFE_NO_PAD.encode(private.to_bytes()),
+            "server-name": "cover.example",
+            "target": cover.to_string(),
+            "fallbacks": fallbacks,
+        }})
+    };
+    let outside = json!({ "type": "reality", "config": {
+        "public-key": URL_SAFE_NO_PAD.encode(public), "server-name": "cover.example",
+    }});
+
+    let (address, _server) = server(reality(json!([])), json!({})).await?;
+    let user = client(address, outside.clone(), USER)?;
+    let mut text = String::new();
+    let mut stream = open(&user, SITE, b'p').await?;
+    stream.read_to_string(&mut text).await?;
+    assert_eq!(text, OWN);
+    let stranger = client(address, outside.clone(), STRANGER)?;
+    let error = stranger.connect(flow(SITE)).await.err().context("let in")?;
+    assert!(format!("{error:#}").contains("does not know"), "{error:#}");
+
+    let fallbacks = json!([{ "dest": hidden.local_addr()?.to_string() }]);
+    let (address, _server) = server(reality(fallbacks), json!({})).await?;
+    let user = client(address, outside.clone(), USER)?;
+    text.clear();
+    let mut stream = open(&user, SITE, b'p').await?;
+    stream.read_to_string(&mut text).await?;
+    assert_eq!(text, OWN);
+    let stranger = client(address, outside, STRANGER)?;
+    let wait = Duration::from_secs(5);
+    let (connected, reached) = tokio::join!(
+        timeout(wait, stranger.connect(flow(SITE))),
+        timeout(wait, hidden.accept()),
+    );
+    assert!(!matches!(connected, Ok(Ok(_))));
+    let (mut hidden, _) = reached??;
+    // The fallback sees all that the client has sent.
+    assert_eq!(hidden.read_u8().await?, 0x11);
+    Ok(())
+}
+
+/// The website that REALITY pretends to be.
+async fn cover() -> Result<SocketAddr> {
+    let certified = rcgen::generate_simple_self_signed(vec!["cover.example".to_owned()])?;
+    let key = rustls::pki_types::PrivateKeyDer::try_from(certified.key_pair.serialize_der())
+        .map_err(anyhow::Error::msg)?;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let config = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut stream) = acceptor.accept(stream).await {
+                    let _ = stream.read(&mut [0; 1024]).await;
+                }
+            });
+        }
+    });
+    Ok(address)
+}

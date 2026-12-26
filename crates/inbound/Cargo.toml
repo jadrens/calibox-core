@@ -23,6 +23,7 @@ calibox-anytls = { path = "../anytls" }
 calibox-tsubasa = { path = "../tsubasa", optional = true }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
+calibox-lfp = { path = "../lfp" }
 calibox-link = { path = "../link" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]

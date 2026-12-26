@@ -268,10 +268,10 @@ jobs:
           save-if: ${{ github.ref_name == 'main' }}
       - name: Build
         run: |
-          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound -p calibox-ss --test tcp_congestion --locked --no-run --message-format=json |
+          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound -p calibox-ss --test tcp_congestion -p calibox-lfp --test gateway --locked --no-run --message-format=json |
             jq -r 'select(.executable != null) | .executable' > tests.txt
           cat tests.txt
-          [ "$(wc -l < tests.txt)" = 3 ]
+          [ "$(wc -l < tests.txt)" = 4 ]
       - name: Test
         run: |
           sudo modprobe tcp_bbr

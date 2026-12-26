@@ -143,6 +143,12 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("vless", "VLESS")
     },
     Protocol {
+        adtp: true,
+        login: Some(Login::Vless),
+        resolve_paths: paths::vless,
+        ..proxy("lfp", "LFP")
+    },
+    Protocol {
         network: Network::Udp,
         login: Some(Login::Hy2),
         encrypts: |_| true,

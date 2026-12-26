@@ -27,6 +27,7 @@ calibox-tsubasa = { path = "../tsubasa", optional = true }
 calibox-tailscale = { path = "../tailscale" }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
+calibox-lfp = { path = "../lfp" }
 calibox-link = { path = "../link" }
 
 [dev-dependencies]

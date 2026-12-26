@@ -772,6 +772,7 @@ dependencies = [
  "calibox-config",
  "calibox-dirtls",
  "calibox-hy2",
+ "calibox-lfp",
  "calibox-link",
  "calibox-proxy",
  "calibox-ss",
@@ -794,6 +795,36 @@ dependencies = [
  "anyhow",
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "calibox-lfp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "calibox-adtp",
+ "calibox-dirtls",
+ "calibox-dns",
+ "calibox-link",
+ "calibox-transport",
+ "calibox-wireguard",
+ "ipnet",
+ "libc",
+ "parking_lot",
+ "rand 0.8.8",
+ "rcgen 0.13.2",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tun-rs",
+ "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -871,6 +902,7 @@ dependencies = [
  "calibox-dirtls",
  "calibox-dns",
  "calibox-hy2",
+ "calibox-lfp",
  "calibox-link",
  "calibox-proxy",
  "calibox-ss",
@@ -4278,6 +4310,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
