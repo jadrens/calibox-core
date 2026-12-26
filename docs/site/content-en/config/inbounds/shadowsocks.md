@@ -21,6 +21,9 @@ tag: inbounds
       type: tcp
       config:
         enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-obfs
@@ -39,6 +42,9 @@ tag: inbounds
       config:
         mode: http                            # http | tls. Default: http
         # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical ws-plug-v2ray
@@ -67,6 +73,9 @@ tag: inbounds
         # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
         # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
         # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-sip003
@@ -192,6 +201,10 @@ Whether to enable UDP. Default value is `true`. When enabled, the inbound listen
 
 The transport or plugin. Optional. If not specified, the default is `tcp`.
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+Congestion control for accepted TCP connections. Optional. If not specified, the OS default is kept. It affects the server → client direction, which is client downloads, including UoT connections, and leaves native UDP unchanged. Supported with `tcp`, `tcp-plug-obfs` and `ws-plug-v2ray`; combining it with `tcp-plug-sip003` or `adtp-*` is an error. Only supported on Linux and Android; other platforms follow [`config.on-unprivileged.tcp-cc`](/docs/config/config/#config-on-unprivileged).
+
 ## `transport`
 
 ```yaml
@@ -302,6 +315,12 @@ The plugin executable. Required.
 
 The plugin options, passed through `SS_PLUGIN_OPTIONS`. Optional.
 
-> Note: This transport does not support `interface-name`.
+> Note: This transport does not support `interface-name` or `tcp-congestion`.
 
 <!-- quote: adtp/sections-server -->
+
+## `tcp-congestion`
+
+On a Shadowsocks inbound, this field is set at the top level of the node and applies to the accepted outer TCP socket (`tcp`, `tcp-plug-obfs` and `ws-plug-v2ray`, including UoT). Native UDP is unchanged. External `tcp-plug-sip003` processes only connect to calibox over local loopback and `adtp-*` does not use ordinary kernel TCP sockets, so combining either with `tcp-congestion` is rejected.
+
+<!-- quote: tcp-congestion -->

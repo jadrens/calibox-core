@@ -21,6 +21,9 @@ tag: outbounds
       type: tcp
       config:
         enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-obfs
@@ -43,6 +46,9 @@ tag: outbounds
         host: cover.example.org               # 伪装的域名．默认：server
         uri: /                                # 用于 http 的路径．默认：/
         # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical ws-plug-v2ray
@@ -69,6 +75,9 @@ tag: outbounds
         disable-cert-verify: false            # 接受任何证书．默认：false
         # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
         # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-sip003
@@ -224,6 +233,10 @@ UoT 版本，优先于 `udp-over-tcp` 中的版本．未启用 UoT 时不生效�
 
 传输方式与插件．可选，省略时为 `tcp`．
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+出站 TCP 连接的拥塞控制．可选，省略时保留系统默认值．仅影响本机 → 服务器方向，即上传，包含 UoT 连接，不影响原生 UDP．可用于 `tcp`、`tcp-plug-obfs` 和 `ws-plug-v2ray`，与 `tcp-plug-sip003` 或 `adtp-*` 同时配置会报错．通过 `dialer-proxy` 经其他出站拨号时，对外的物理 TCP 套接字由前置出站建立．
+
 ## `transport`
 
 ```yaml
@@ -344,6 +357,12 @@ transport:
 
 插件参数，通过 `SS_PLUGIN_OPTIONS` 传给插件．可选．
 
-> 注意：该传输不支持 `interface-name`、`bind-address`、`routing-mark` 和 `dialer-proxy`．
+> 注意：该传输不支持 `interface-name`、`bind-address`、`routing-mark`、`dialer-proxy` 和 `tcp-congestion`．
 
 <!-- quote: adtp/sections-client -->
+
+## `tcp-congestion`
+
+在 Shadowsocks 出站中，该字段直接写在节点顶层，作用于本机发起的对外 TCP 套接字（`tcp`、`tcp-plug-obfs` 和 `ws-plug-v2ray`，含 UoT）．原生 UDP 不受影响．外部 `tcp-plug-sip003` 子进程与本机只走回环连接，`adtp-*` 不使用普通内核 TCP 套接字，因此均不能与 `tcp-congestion` 同时配置．
+
+<!-- quote: tcp-congestion -->

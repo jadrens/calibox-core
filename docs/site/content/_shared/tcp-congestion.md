@@ -25,9 +25,9 @@ tcp-congestion:
 
 | 发送方向 | 配置位置 |
 | --- | --- |
-| 客户端 → 代理服务器 | 客户端的 VLESS 出站 |
-| 代理服务器 → 客户端 | 服务器的 VLESS 入站 |
-| 中转 → 下一跳 | 中转的 VLESS 出站 |
+| 客户端 → 代理服务器 | 客户端的 VLESS 或 Shadowsocks 出站 |
+| 代理服务器 → 客户端 | 服务器的 VLESS 或 Shadowsocks 入站 |
+| 中转 → 下一跳 | 中转的 VLESS 或 Shadowsocks 出站 |
 | 代理服务器 → 目标网站 | 服务器的 [Direct 出站](/docs/config/outbounds/direct/#tcp-congestion) |
 
 目标网站 → 代理服务器方向由目标网站决定，本机无法控制．

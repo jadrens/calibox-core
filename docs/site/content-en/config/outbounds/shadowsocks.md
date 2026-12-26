@@ -21,6 +21,9 @@ tag: outbounds
       type: tcp
       config:
         enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-obfs
@@ -43,6 +46,9 @@ tag: outbounds
         host: cover.example.org               # Domain to show. Default: server
         uri: /                                # Path for http. Default: /
         # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical ws-plug-v2ray
@@ -69,6 +75,9 @@ tag: outbounds
         disable-cert-verify: false            # Accept any certificate. Default: false
         # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
         # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+
+    # tcp-congestion:                         # Default: the OS setting
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-sip003
@@ -222,6 +231,10 @@ The UoT version. Takes precedence over the version in `udp-over-tcp`. Has no eff
 
 The transport or plugin. Optional. If not specified, the default is `tcp`.
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+Congestion control for outbound TCP connections. Optional. If not specified, the OS default is kept. It affects the local host → server direction, which is uploads, including UoT connections, and leaves native UDP unchanged. Supported with `tcp`, `tcp-plug-obfs` and `ws-plug-v2ray`; combining it with `tcp-plug-sip003` or `adtp-*` is an error. When `dialer-proxy` routes through another outbound, the outer TCP socket is opened by that dialer outbound instead.
+
 ## `transport`
 
 ```yaml
@@ -342,6 +355,12 @@ The plugin executable. Required.
 
 The plugin options, passed through `SS_PLUGIN_OPTIONS`. Optional.
 
-> Note: This transport does not support `interface-name`, `bind-address`, `routing-mark` or `dialer-proxy`.
+> Note: This transport does not support `interface-name`, `bind-address`, `routing-mark`, `dialer-proxy` or `tcp-congestion`.
 
 <!-- quote: adtp/sections-client -->
+
+## `tcp-congestion`
+
+On a Shadowsocks outbound, this field is set at the top level of the node and applies to the outer TCP socket opened to the server (`tcp`, `tcp-plug-obfs` and `ws-plug-v2ray`, including UoT). Native UDP is unchanged. External `tcp-plug-sip003` processes only connect to calibox over local loopback and `adtp-*` does not use ordinary kernel TCP sockets, so combining either with `tcp-congestion` is rejected.
+
+<!-- quote: tcp-congestion -->

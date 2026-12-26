@@ -21,6 +21,9 @@ tag: inbounds
       type: tcp
       config:
         enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-obfs
@@ -39,6 +42,9 @@ tag: inbounds
       config:
         mode: http                            # http | tls．默认：http
         # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical ws-plug-v2ray
@@ -67,6 +73,9 @@ tag: inbounds
         # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
         # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
         # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
+
+    # tcp-congestion:                         # 默认：系统设置
+    #   <!-- quote: yaml-tcp-congestion -->
 ```
 
 ```yaml typical tcp-plug-sip003
@@ -193,6 +202,10 @@ openssl rand -base64 16
 
 传输方式与插件．可选，省略时为 `tcp`．
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+已接受 TCP 连接的拥塞控制．可选，省略时保留系统默认值．仅影响服务端 → 客户端方向，即客户端下载，包含 UoT 连接，不影响原生 UDP．可用于 `tcp`、`tcp-plug-obfs` 和 `ws-plug-v2ray`，与 `tcp-plug-sip003` 或 `adtp-*` 同时配置会报错．仅支持 Linux 和 Android，其他平台按 [`config.on-unprivileged.tcp-cc`](/docs/config/config/#config-on-unprivileged) 处理．
+
 ## `transport`
 
 ```yaml
@@ -303,6 +316,12 @@ transport:
 
 插件参数，通过 `SS_PLUGIN_OPTIONS` 传给插件．可选．
 
-> 注意：该传输不支持 `interface-name`．
+> 注意：该传输不支持 `interface-name` 和 `tcp-congestion`．
 
 <!-- quote: adtp/sections-server -->
+
+## `tcp-congestion`
+
+在 Shadowsocks 入站中，该字段直接写在节点顶层，作用于已接受的对外 TCP 套接字（`tcp`、`tcp-plug-obfs` 和 `ws-plug-v2ray`，含 UoT）．原生 UDP 不受影响．外部 `tcp-plug-sip003` 子进程与本机只走回环连接，`adtp-*` 不使用普通内核 TCP 套接字，因此均不能与 `tcp-congestion` 同时配置．
+
+<!-- quote: tcp-congestion -->

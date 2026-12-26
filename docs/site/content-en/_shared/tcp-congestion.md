@@ -25,9 +25,9 @@ Congestion control only affects data that the local host sends. Each leg is conf
 
 | Direction | Where to configure |
 | --- | --- |
-| Client → proxy server | VLESS outbound on the client |
-| Proxy server → client | VLESS inbound on the server |
-| Relay → next hop | VLESS outbound on the relay |
+| Client → proxy server | VLESS or Shadowsocks outbound on the client |
+| Proxy server → client | VLESS or Shadowsocks inbound on the server |
+| Relay → next hop | VLESS or Shadowsocks outbound on the relay |
 | Proxy server → target website | [Direct outbound](/docs/config/outbounds/direct/#tcp-congestion) on the server |
 
 The target website → proxy server direction is decided by the website and cannot be controlled locally.

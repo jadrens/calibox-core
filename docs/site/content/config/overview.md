@@ -282,6 +282,8 @@ inbounds:                                       # 入站监听器列表（至少
     password: 'passwd'                          # 预共享口令（none/plain 可留空；与 user 引用二选一）
     # user: alice                               # [变体] 引用全局 users 中的用户口令（须删除上方 password）
     enable-udp: true                            # 是否同时启用原生 UDP 监听与 UoT（UDP-over-TCP）支持（默认 true）
+    # tcp-congestion:                           # [可选] 已接受 TCP 连接拥塞控制（支持 tcp / tcp-plug-obfs / ws-plug-v2ray 含 UoT，仅 Linux/Android，省略保留系统默认；字段同 direct.tcp-congestion，不可与 tcp-plug-sip003 或 adtp-* 同用）
+    #   algorithm: bbr                          # 拥塞算法：bbr（默认）| brutal | system
     # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp）
     #   type: tcp                               # [变体 1] 原生 TCP（默认；enable-udp: true 时同时监听同端口原生 UDP）
     #   config:
@@ -302,7 +304,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     certificate: ./certs/site.pem         # tls: true 时的服务端 PEM 证书路径或内联 PEM
     #     private-key: ./certs/site.key         # tls: true 时的服务端 PEM 私钥路径或内联 PEM
     # transport:                                # [变体 4] 外部独立进程 SIP003 插件传输
-    #   type: tcp-plug-sip003                   # 传输类型：tcp-plug-sip003（不支持 interface-name）
+    #   type: tcp-plug-sip003                   # 传输类型：tcp-plug-sip003（不支持 interface-name 与 tcp-congestion）
     #   config:                                 # 外部 SIP003 插件配置
     #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
     #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
@@ -720,6 +722,8 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
   #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认；adtp-* 走原生 ADTP Datagram）| true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
+  #   # tcp-congestion:                         # [可选] 出站 TCP 连接拥塞控制（支持 tcp / tcp-plug-obfs / ws-plug-v2ray 含 UoT，省略保留系统默认；字段同 direct.tcp-congestion，不可与 tcp-plug-sip003 或 adtp-* 同用）
+  #   #   algorithm: bbr                        # 拥塞算法：bbr（默认）| brutal | system
   #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp）
   #   #   type: tcp-plug-obfs                   # [变体] 内置 simple-obfs 客户端混淆传输
   #   #   config: { mode: http, host: cover.example.org, uri: / } # simple-obfs 客户端参数（mode 可选 http | tls）
@@ -733,10 +737,10 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     headers: {}                         # 自定义附加 HTTP 请求头映射
   #   #     disable-cert-verify: false          # 是否跳过服务端证书校验（默认 false）
   #   #     mux: false                          # 是否启用插件 mux（内置实现仅支持并默认 false）
-  #   # transport:                              # [变体] 外部独立进程 SIP003 客户端插件传输（与 dialer-proxy、bind-address/interface-name 互斥）
+  #   # transport:                              # [变体] 外部独立进程 SIP003 客户端插件传输（与 dialer-proxy、bind-address/interface-name、tcp-congestion 互斥）
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
-  #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy 互斥）
+  #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy、tcp-congestion 互斥）
   #   #   type: adtp-udp                        # 传输类型四选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC，必须设置 sni、psk 且 cipher 不为 none）| adtp-ftcp（Fake-TCP，仅支持 Linux，方式由 ftcp-mode 选择）[需 root 或 ftcp-mode 所列权限]
   #   #   config:                               # ADTP 客户端配置
   #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite

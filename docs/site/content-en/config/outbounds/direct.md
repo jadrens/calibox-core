@@ -100,6 +100,6 @@ The maximum number of concurrent connection attempts. Default value is `4`. The 
 
 On a `direct` outbound, this field is set on the node itself, without `transport`.
 
-All nodes share one warm start history table, which holds `128` entries by default. Direct connections reach many target IPs, so `warm-start` here can evict the history of VLESS connections. When both are in use, set `warm-start: false` here, or build the eBPF module with a larger `CAPACITY`.
+All nodes share one warm start history table, which holds `128` entries by default. Direct connections reach many target IPs, so `warm-start` here can evict the history of VLESS or Shadowsocks connections. When both are in use, set `warm-start: false` here, or build the eBPF module with a larger `CAPACITY`.
 
 <!-- quote: tcp-congestion -->

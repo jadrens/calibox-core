@@ -280,6 +280,8 @@ inbounds:                                       # Inbound listener list (at leas
     password: 'passwd'                          # Pre-shared password (may be empty for none/plain; mutually exclusive with user reference)
     # user: alice                               # [variant] Reference a global users password (remove password above)
     enable-udp: true                            # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
+    # tcp-congestion:                           # [optional] Congestion control for accepted TCP connections (tcp / tcp-plug-obfs / ws-plug-v2ray including UoT, Linux/Android only, omitted = system default; same fields as direct.tcp-congestion, incompatible with tcp-plug-sip003 and adtp-*)
+    #   algorithm: bbr                          # Congestion algorithm: bbr (default) | brutal | system
     # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
     #   type: tcp                               # [variant 1] Native TCP (default; with enable-udp: true also listens on native UDP on the same port)
     #   config:
@@ -300,7 +302,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     certificate: ./certs/site.pem         # Server PEM certificate path or inline PEM when tls: true
     #     private-key: ./certs/site.key         # Server PEM private key path or inline PEM when tls: true
     # transport:                                # [variant 4] External standalone-process SIP003 plugin transport
-    #   type: tcp-plug-sip003                   # Transport type: tcp-plug-sip003 (interface-name not supported)
+    #   type: tcp-plug-sip003                   # Transport type: tcp-plug-sip003 (interface-name and tcp-congestion not supported)
     #   config:                                 # External SIP003 plugin config
     #     plugin: /usr/local/bin/custom-sip003  # External SIP003 executable name or path
     #     opts: 'server;mode=custom'            # Semicolon string or key-value object passed to SS_PLUGIN_OPTIONS (optional)
@@ -718,6 +720,8 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   enable-udp: true                          # Enable UDP forwarding (default true)
   #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default; native ADTP datagrams on adtp-*) | true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
+  #   # tcp-congestion:                         # [optional] Outbound TCP congestion control (tcp / tcp-plug-obfs / ws-plug-v2ray including UoT, omitted = system default; same fields as direct.tcp-congestion, incompatible with tcp-plug-sip003 and adtp-*)
+  #   #   algorithm: bbr                        # Congestion algorithm: bbr (default) | brutal | system
   #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
   #   #   type: tcp-plug-obfs                   # [variant] Built-in simple-obfs client obfuscation transport
   #   #   config: { mode: http, host: cover.example.org, uri: / } # simple-obfs client parameters (mode: http | tls)
@@ -731,10 +735,10 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     headers: {}                         # Map of extra custom HTTP request headers
   #   #     disable-cert-verify: false          # Skip server certificate verification (default false)
   #   #     mux: false                          # Enable plugin mux (built-in implementation supports only false, the default)
-  #   # transport:                              # [variant] External standalone-process SIP003 client plugin transport (mutually exclusive with dialer-proxy, bind-address/interface-name)
+  #   # transport:                              # [variant] External standalone-process SIP003 client plugin transport (mutually exclusive with dialer-proxy, bind-address/interface-name and tcp-congestion)
   #   #   type: tcp-plug-sip003                 # Transport type: tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
-  #   # transport:                              # [variant] Carried over the ADTP client transport (mutually exclusive with dialer-proxy)
+  #   # transport:                              # [variant] Carried over the ADTP client transport (mutually exclusive with dialer-proxy and tcp-congestion)
   #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (looks like QUIC, requires sni, psk and a cipher other than none) | adtp-ftcp (Fake-TCP, Linux only, see ftcp-mode) [requires root or the capabilities listed at ftcp-mode]
   #   #   config:                               # ADTP client configuration
   #   #     cipher: none                        # Data-plane cipher: none (default) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite

@@ -41,7 +41,7 @@ sidebar_position: 4
 ![Shadowsocks 统一 transport 与 UoT](/diagrams/ss-transport-uot.svg)
 
 1. 建立传输层．按 `transport.type` 建立原生 TCP、内置 `simple-obfs`（HTTP/TLS）、内置 `v2ray-plugin`（WS/WSS）、外部 `SIP003` 子进程或 `adtp-*` 多路复用流．
-2. 转发 TCP．支持服务端先发数据与半关闭．启用 `transport.config.enable-tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`．
+2. 转发 TCP．支持服务端先发数据与半关闭．启用 `transport.config.enable-tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`；设置顶层 `tcp-congestion` 时，为对外 TCP 套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT）按连接选择拥塞控制．
 3. 转发 UDP，按配置使用原生 UDP 或 UoT v1/v2：
    - `transport.type: tcp` 且未启用 UoT 时，使用原生 UDP 套接字．
    - UoT 在 TCP 或插件通道内复用 UDP．v1 的魔术地址为 `sp.udp-over-tcp.arpa:0`．v2 的魔术地址为 `sp.v2.udp-over-tcp.arpa:0`，含 `is_connect` 标志与带长度前缀的数据报．
@@ -63,9 +63,13 @@ SS2022 校验握手时间戳（`±30s`），并为每个发送端会话维护大
 | 握手 / 建连 / UDP 发送 / 单次交换超时 | `10s` |
 | 空闲回收 | TCP `600s` / UDP `120s` |
 
+### 逐连接 TCP 拥塞控制
+
+入站与出站均可在节点顶层配置 `tcp-congestion`，只作用于当前对外 TCP 连接的套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT），不修改全局 `sysctl`，也不影响原生 UDP．省略该字段时保留系统默认值．字段写法与 `direct` 出站一致，支持四档 eBPF / 内核 BBR（含按节点名隔离的热启动与 `bbr-overrides`）及固定速率 Brutal；完整参数见 [Shadowsocks 入站](/docs/config/inbounds/shadowsocks/#tcp-congestion) 与 [Shadowsocks 出站](/docs/config/outbounds/shadowsocks/#tcp-congestion)．外部 `tcp-plug-sip003` 与本机仅走回环连接，`adtp-*` 不使用普通内核 TCP 套接字，与 `tcp-congestion` 同时出现时会直接报错．
+
 ### 互通边界
 
 - 标准套件 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 和 `2022-blake3-{aes-128-gcm,aes-256-gcm,chacha20-poly1305}` 已通过与 `shadowsocks-rust` 1.24.0 的互通验证．
-- 外部 `tcp-plug-sip003` 不支持 `interface-name`、`bind-address`、`routing-mark` 与 `dialer-proxy`．
+- 外部 `tcp-plug-sip003` 不支持 `interface-name`、`bind-address`、`routing-mark`、`dialer-proxy` 与 `tcp-congestion`．
 
 完整 YAML 参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)．

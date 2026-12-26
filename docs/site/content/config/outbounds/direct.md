@@ -100,6 +100,6 @@ happy-eyeballs:
 
 在 `direct` 出站中，该字段直接写在节点下，不需要 `transport`．
 
-热启动历史表由所有节点共用，默认只有 `128` 条．直连的目标 IP 很多，开启 `warm-start` 可能挤掉 VLESS 连接的历史．同时使用两者时，建议在此设置 `warm-start: false`，或在构建 eBPF 模块时调大 `CAPACITY`．
+热启动历史表由所有节点共用，默认只有 `128` 条．直连的目标 IP 很多，开启 `warm-start` 可能挤掉 VLESS 或 Shadowsocks 连接的历史．同时使用两者时，建议在此设置 `warm-start: false`，或在构建 eBPF 模块时调大 `CAPACITY`．
 
 <!-- quote: tcp-congestion -->
