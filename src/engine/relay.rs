@@ -604,6 +604,45 @@ impl Handler for Engine {
 
         let mut upstream: Option<Stream> = None;
         for stage in pipe.tcp_transport {
+            if !matches!(stage, TcpTransportStage::DirectRelay) && upstream.is_none() {
+                let c = client.as_mut().expect("client available");
+                let f = flow.take().expect("flow available");
+                let n = node.take().expect("node available");
+                let Some(connect_res) = close
+                    .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
+                    .await
+                else {
+                    return Ok(());
+                };
+                let mut connected = match connect_res {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        if !pending_reply.err.is_empty() {
+                            let _ = c.write_all(pending_reply.err).await;
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        if !pending_reply.err.is_empty() {
+                            let _ = c.write_all(pending_reply.err).await;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                if !pending_reply.ok.is_empty() {
+                    c.write_all(pending_reply.ok).await?;
+                    pending_reply = calibox_transport::TcpReply::default();
+                }
+                if !prefix.is_empty() {
+                    connected.write_all(&prefix).await?;
+                    connected.flush().await?;
+                    if let Some(m) = meter.as_ref() {
+                        m.upload(prefix.len());
+                    }
+                    prefix.clear();
+                }
+                upstream = Some(connected);
+            }
             let outcome = match stage {
                 TcpTransportStage::DirectRelay => {
                     // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
@@ -636,46 +675,7 @@ impl Handler for Engine {
                 TcpTransportStage::DirectSplice => {
                     // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
                     let c = client.as_mut().expect("client available");
-                    let up = if let Some(up) = upstream.as_mut() {
-                        up
-                    } else {
-                        let f = flow.take().expect("flow available");
-                        let n = node.take().expect("node available");
-                        let Some(connect_res) = close
-                            .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
-                            .await
-                        else {
-                            return Ok(());
-                        };
-                        let mut connected = match connect_res {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(error)) => {
-                                if !pending_reply.err.is_empty() {
-                                    let _ = c.write_all(pending_reply.err).await;
-                                }
-                                return Err(error);
-                            }
-                            Err(error) => {
-                                if !pending_reply.err.is_empty() {
-                                    let _ = c.write_all(pending_reply.err).await;
-                                }
-                                return Err(error.into());
-                            }
-                        };
-                        if !pending_reply.ok.is_empty() {
-                            c.write_all(pending_reply.ok).await?;
-                            pending_reply = calibox_transport::TcpReply::default();
-                        }
-                        if !prefix.is_empty() {
-                            connected.write_all(&prefix).await?;
-                            connected.flush().await?;
-                            if let Some(m) = meter.as_ref() {
-                                m.upload(prefix.len());
-                            }
-                            prefix.clear();
-                        }
-                        upstream.insert(connected)
-                    };
+                    let up = upstream.as_mut().expect("upstream connected");
                     if is_direct
                         && let Some(raw_up) = ((*up).as_mut() as &mut dyn std::any::Any)
                             .downcast_mut::<tokio::net::TcpStream>()
@@ -719,45 +719,7 @@ impl Handler for Engine {
                 TcpTransportStage::CopyBidirectional => {
                     // Fallback: user-space copy_bidirectional with stats meter.
                     let mut c = client.take().expect("client available");
-                    let up = match upstream.take() {
-                        Some(up) => up,
-                        None => {
-                            let f = flow.take().expect("flow available");
-                            let n = node.take().expect("node available");
-                            let Some(connect_res) = close
-                                .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
-                                .await
-                            else {
-                                return Ok(());
-                            };
-                            let mut connected = match connect_res {
-                                Ok(Ok(stream)) => stream,
-                                Ok(Err(error)) => {
-                                    if !pending_reply.err.is_empty() {
-                                        let _ = c.write_all(pending_reply.err).await;
-                                    }
-                                    return Err(error);
-                                }
-                                Err(error) => {
-                                    if !pending_reply.err.is_empty() {
-                                        let _ = c.write_all(pending_reply.err).await;
-                                    }
-                                    return Err(error.into());
-                                }
-                            };
-                            if !pending_reply.ok.is_empty() {
-                                c.write_all(pending_reply.ok).await?;
-                            }
-                            if !prefix.is_empty() {
-                                connected.write_all(&prefix).await?;
-                                connected.flush().await?;
-                                if let Some(m) = meter.as_ref() {
-                                    m.upload(prefix.len());
-                                }
-                            }
-                            connected
-                        }
-                    };
+                    let up = upstream.take().expect("upstream connected");
                     let mut tracked = match meter.take() {
                         Some(m) => self.stats.wrap_with_meter(up, m),
                         None => up,
