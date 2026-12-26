@@ -649,6 +649,7 @@ fn convert_one_proxy(
         }
         "vless" => convert_vless_proxy(name, src, warnings),
         "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
+        "anytls" => convert_anytls_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
         _ => {
@@ -1205,6 +1206,193 @@ fn convert_hy2_proxy(
     }
     if !quic.is_empty() {
         dst.insert("quic".to_owned(), Value::Object(quic));
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn extract_mihomo_ech(src: &Map<String, Value>, name: &str, warnings: &Warnings) -> Option<String> {
+    if let Some(raw) = src
+        .get("ech-config")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw.to_owned());
+    }
+    let ech_opts = src.get("ech-opts").and_then(Value::as_object)?;
+    if yaml_bool(ech_opts.get("enable")) != Some(true) {
+        return None;
+    }
+    let config: String = ech_opts
+        .get("config")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("-----"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if config.is_empty() {
+        warnings.push(format!(
+            "proxy {name:?}: ignored ECH, which has no inline configuration"
+        ));
+        None
+    } else {
+        Some(config)
+    }
+}
+
+fn insert_pem_or_path(tls: &mut Map<String, Value>, raw: &str, pem_key: &str, file_key: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with("-----BEGIN") {
+        let lines: Vec<Value> = trimmed.lines().map(|l| json!(l)).collect();
+        tls.insert(pem_key.to_owned(), Value::Array(lines));
+    } else {
+        tls.insert(file_key.to_owned(), json!(trimmed));
+    }
+}
+
+fn convert_anytls_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let password = src
+        .get("password")
+        .and_then(scalar_as_string)
+        .filter(|s| !s.is_empty())?;
+
+    for (opt_key, label) in [
+        ("shadow-tls-opts", "ShadowTLS"),
+        ("restls-opts", "Restls"),
+        ("jls-opts", "JLS"),
+    ] {
+        if let Some(obj) = src.get(opt_key).and_then(Value::as_object)
+            && !obj.is_empty()
+            && yaml_bool(obj.get("enable")).unwrap_or(true)
+        {
+            warnings.push(format!(
+                "proxy {name:?} skipped: AnyTLS with {label} is not supported"
+            ));
+            return None;
+        }
+    }
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("anytls"));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("password".to_owned(), json!(password));
+
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("enable-udp".to_owned(), json!(udp));
+    }
+    if yaml_bool(src.get("tfo")) == Some(true) {
+        warnings.push(format!(
+            "proxy {name:?}: ignored tfo; AnyTLS does not support TCP Fast Open"
+        ));
+    }
+    if let Some(meta) = src
+        .get("client-metadata")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dst.insert("client-metadata".to_owned(), json!(meta));
+    }
+    for key in ["idle-session-check-interval", "idle-session-timeout"] {
+        match src.get(key) {
+            Some(Value::Number(n)) if n.as_u64().is_some() => {
+                dst.insert(key.to_owned(), json!(n.as_u64().unwrap()));
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                dst.insert(key.to_owned(), json!(s.trim()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(min_idle) = src.get("min-idle-session").and_then(Value::as_u64) {
+        dst.insert("min-idle-session".to_owned(), json!(min_idle));
+    }
+    if let Some(disable_reuse) = yaml_bool(src.get("disable-reuse")) {
+        dst.insert("disable-reuse".to_owned(), json!(disable_reuse));
+    }
+
+    let mut tls = Map::new();
+    if let Some(Value::Object(own_tls)) = src.get("tls") {
+        tls = own_tls.clone();
+    } else {
+        if let Some(sni) = src
+            .get("sni")
+            .or_else(|| src.get("servername"))
+            .and_then(scalar_as_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("server-name".to_owned(), json!(sni));
+        }
+        let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+        if let Some(skip) = skip_cert {
+            tls.insert("disable-cert-verify".to_owned(), json!(skip));
+        }
+        if skip_cert != Some(true)
+            && let Some(ca) = src
+                .get("ca")
+                .or_else(|| src.get("ca-file"))
+                .and_then(scalar_as_string)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        {
+            tls.insert("ca-file".to_owned(), json!(ca));
+        }
+        if let Some(raw_pin) = src
+            .get("pin-sha256")
+            .or_else(|| src.get("fingerprint"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(pin) = normalize_hy2_pin(raw_pin) {
+                tls.insert("pin-sha256".to_owned(), json!(pin));
+            } else {
+                warnings.push(format!(
+                    "proxy {name:?}: ignored a certificate pin that is not SHA-256"
+                ));
+            }
+        }
+        if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
+            let items: Vec<Value> = alpn
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| json!(s)))
+                .collect();
+            if !items.is_empty() {
+                tls.insert("alpn".to_owned(), Value::Array(items));
+            }
+        }
+        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
+            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
+        }
+        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
+            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
+        }
+        if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
+            tls.insert("ech-config".to_owned(), json!(ech));
+        }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
     }
 
     copy_common_dialer(src, &mut dst);
@@ -2449,5 +2637,74 @@ mod tests {
                 Some(own)
             );
         }
+    }
+
+    #[test]
+    fn converts_singbox_and_clash_anytls_outbounds() {
+        let sb = r#"{
+            "outbounds": [
+                {
+                    "type": "anytls",
+                    "tag": "anytls-out",
+                    "server": "edge.example.com",
+                    "server_port": 443,
+                    "password": "test-secret-password",
+                    "idle_session_check_interval": "45s",
+                    "idle_session_timeout": "1m",
+                    "min_idle_session": 2,
+                    "client_metadata": "custom/1.0",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "sni.example.com",
+                        "alpn": ["h2", "http/1.1"],
+                        "insecure": true
+                    }
+                }
+            ]
+        }"#;
+        let converted = crate::convert(sb, None, &Options::default()).unwrap();
+        assert_eq!(converted.format, crate::Format::SingBox);
+        let out = &converted.config["outbounds"][0];
+        assert_eq!(out["type"], json!("anytls"));
+        assert_eq!(out["server"], json!("edge.example.com"));
+        assert_eq!(out["port"], json!(443));
+        assert_eq!(out["password"], json!("test-secret-password"));
+        assert_eq!(out["idle-session-check-interval"], json!(45));
+        assert_eq!(out["idle-session-timeout"], json!(60));
+        assert_eq!(out["min-idle-session"], json!(2));
+        assert_eq!(out["client-metadata"], json!("custom/1.0"));
+        assert_eq!(out["tls"]["server-name"], json!("sni.example.com"));
+        assert_eq!(out["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(out["tls"]["disable-cert-verify"], json!(true));
+
+        let clash_yaml = r#"
+proxies:
+  - name: anytls-clash
+    type: anytls
+    server: 198.51.100.10
+    port: 8443
+    password: test-clash-secret
+    sni: cover.example.com
+    alpn: [h2]
+    skip-cert-verify: false
+    fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    udp: true
+    min-idle-session: 3
+    idle-session-timeout: 40
+    disable-reuse: true
+"#;
+        let clash_conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
+        assert_eq!(clash_conv.format, crate::Format::Clash);
+        let node = &clash_conv.config["outbounds"][0];
+        assert_eq!(node["type"], json!("anytls"));
+        assert_eq!(node["enable-udp"], json!(true));
+        assert_eq!(node["min-idle-session"], json!(3));
+        assert_eq!(node["idle-session-timeout"], json!(40));
+        assert_eq!(node["disable-reuse"], json!(true));
+        assert_eq!(node["tls"]["server-name"], json!("cover.example.com"));
+        assert_eq!(
+            node["tls"]["pin-sha256"],
+            json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
     }
 }

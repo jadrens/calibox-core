@@ -1,0 +1,31 @@
+[package]
+name = "calibox-anytls"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+calibox-transport = { path = "../core" }
+md-5 = "0.10"
+parking_lot = "0.12"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-util = "0.7"
+tracing = "0.1"
+webpki-roots = "1"
+x509-parser = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+rcgen = "0.13"
+serde_json = "1"
+tempfile = "3"

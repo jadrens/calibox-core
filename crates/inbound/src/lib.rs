@@ -40,6 +40,7 @@ fn prepare(node: &Node, perf: ResolvedPerf) -> Result<Start> {
         "ss" | "ss2022" => shadowsocks(node, perf),
         "vless" => vless(node, perf),
         "hy2" => hy2(node, perf),
+        "anytls" => anytls(node),
         #[cfg(feature = "tsubasa")]
         "tsubasa" => tsubasa(node),
         "wireguard" => wireguard(node, perf),
@@ -111,6 +112,16 @@ fn hy2(node: &Node, perf: ResolvedPerf) -> Result<Start> {
     Ok(start(async move |bind: Bind, handler| {
         let interface = bind.interface.as_deref();
         calibox_hy2::prepare_with_interface(bind.addr, bind.name, config, interface, handler)
+    }))
+}
+
+fn anytls(node: &Node) -> Result<Start> {
+    let config: calibox_anytls::Inbound = node.decode()?;
+    config.check()?;
+    Ok(start(async move |bind: Bind, handler| {
+        let interface = bind.interface.as_deref();
+        calibox_anytls::prepare_with_interface(bind.addr, bind.name, config, interface, handler)
+            .await
     }))
 }
 

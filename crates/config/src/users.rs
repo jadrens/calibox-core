@@ -344,6 +344,7 @@ pub(crate) enum Login {
     Shadowsocks,
     Hy2,
     Vless,
+    Anytls,
 }
 
 impl Login {
@@ -371,6 +372,10 @@ impl Login {
                 let key = if in_list { "auth" } else { "password" };
                 fields.insert(key.into(), json!(password));
             }
+            Self::Anytls => {
+                let password = user.password.as_ref().context("user requires a password")?;
+                fields.insert("password".into(), json!(password));
+            }
             Self::Vless => {
                 let uuid = user.uuid.as_ref().context("user requires a uuid")?;
                 fields.insert("uuid".into(), json!(uuid));
@@ -386,6 +391,7 @@ impl Login {
         enum Identity<'a> {
             Basic(&'a str, &'a str),
             Hy2(&'a str),
+            Anytls(&'a str),
             Vless(Uuid),
         }
         let mut seen = HashSet::new();
@@ -400,6 +406,7 @@ impl Login {
             let identity = match self {
                 Self::Basic => Identity::Basic(required("username")?, required("password")?),
                 Self::Hy2 => Identity::Hy2(required("auth")?),
+                Self::Anytls => Identity::Anytls(required("password")?),
                 Self::Vless => {
                     ensure!(
                         entry.get("short-id").is_none() && entry.get("short-ids").is_none(),
@@ -708,7 +715,9 @@ mod tests {
     fn single_user_mappings_and_selectors() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        for kind in ["http", "https", "socks5", "ss", "ss2022", "hy2", "vless"] {
+        for kind in [
+            "http", "https", "socks5", "ss", "ss2022", "hy2", "anytls", "vless",
+        ] {
             for reference in [
                 json!("a"),
                 json!({"name":"a"}),
@@ -741,7 +750,7 @@ mod tests {
                 assert!(node == json!({"password":"test-long","port":1000}));
             }
         }
-        for kind in ["http", "https", "socks5", "mixed", "hy2", "vless"] {
+        for kind in ["http", "https", "socks5", "mixed", "hy2", "anytls", "vless"] {
             rejected(&dir, kind, true, json!({"user":"a","port":1000}));
         }
         Ok(())
@@ -751,9 +760,11 @@ mod tests {
     fn mixed_inbound_order_and_password_fallback() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        for kind in ["http", "https", "socks5", "mixed", "hy2"] {
+        for kind in ["http", "https", "socks5", "mixed", "hy2", "anytls"] {
             let inline = if kind == "hy2" {
                 json!({"auth":"test-inline"})
+            } else if kind == "anytls" {
+                json!({"password":"test-inline"})
             } else {
                 json!({"username":"local","password":"test-inline"})
             };
@@ -762,6 +773,8 @@ mod tests {
             assert_eq!(names, [Some(Arc::from("b")), None, Some(Arc::from("a"))]);
             let expected = if kind == "hy2" {
                 json!([{"auth":"test-fallback"},inline,{"auth":"test-long"}])
+            } else if kind == "anytls" {
+                json!([{"password":"test-fallback"},inline,{"password":"test-long"}])
             } else {
                 json!([{"username":"b","password":"test-fallback"},inline,
                        {"username":"login","password":"test-short"}])

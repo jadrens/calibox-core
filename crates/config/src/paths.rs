@@ -108,6 +108,13 @@ pub(crate) fn hy2(base: &Path, options: &mut Options) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn tls_node(base: &Path, options: &mut Options) -> Result<()> {
+    if let Some(tls) = options.get_mut("tls").and_then(Value::as_object_mut) {
+        resolve_tls_paths(base, tls)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn dns(base: &Path, options: &mut Options) -> Result<()> {
     if let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut) {
         for server in servers {

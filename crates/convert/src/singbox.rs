@@ -147,6 +147,7 @@ fn convert_outbound(
         "vless" => "vless",
         "shadowsocks" => "ss",
         "hysteria2" => "hysteria2",
+        "anytls" => "anytls",
         "socks" => "socks5",
         "http" => "http",
         other => return Err(format!("unsupported type {other}")),
@@ -173,11 +174,13 @@ fn convert_outbound(
     if networks.iter().any(|n| n == "udp") && !networks.iter().any(|n| n == "tcp") {
         return Err("UDP-only nodes are not supported".to_owned());
     }
-    if matches!(kind, "vless" | "shadowsocks" | "hysteria2") && networks == ["tcp"] {
+    if matches!(kind, "vless" | "shadowsocks" | "hysteria2" | "anytls") && networks == ["tcp"] {
         p.insert("udp".to_owned(), json!(false));
     }
     if matches!(kind, "vless" | "shadowsocks") {
         copy(src, "tcp_fast_open", &mut p, "tfo");
+    } else if kind == "anytls" && yaml_bool(src.get("tcp_fast_open")) == Some(true) {
+        return Err("tcp_fast_open is not supported with anytls outbound".to_owned());
     }
     if object(src, "multiplex").is_some_and(|m| {
         yaml_bool(m.get("enabled")) == Some(true) && yaml_bool(m.get("padding")) == Some(true)
@@ -243,6 +246,26 @@ fn convert_outbound(
             {
                 p.insert("obfs".to_owned(), json!(kind));
                 copy(obfs, "password", &mut p, "obfs-password");
+            }
+            tls_options(tls.ok_or("TLS is not enabled")?, "ca", &mut p, tag, b);
+        }
+        "anytls" => {
+            copy(src, "password", &mut p, "password");
+            copy(src, "client_metadata", &mut p, "client-metadata");
+            copy(src, "min_idle_session", &mut p, "min-idle-session");
+            for (from, to) in [
+                ("idle_session_check_interval", "idle-session-check-interval"),
+                ("idle_session_timeout", "idle-session-timeout"),
+            ] {
+                if let Some(raw) = text(src, from) {
+                    if let Some(secs) = seconds(raw) {
+                        p.insert(to.to_owned(), json!(secs));
+                    } else if !raw.trim().is_empty() {
+                        p.insert(to.to_owned(), json!(raw.trim()));
+                    }
+                } else {
+                    copy(src, from, &mut p, to);
+                }
             }
             tls_options(tls.ok_or("TLS is not enabled")?, "ca", &mut p, tag, b);
         }

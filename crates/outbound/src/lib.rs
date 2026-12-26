@@ -162,6 +162,7 @@ pub fn build_with_perf(
         "ss" | "ss2022" => shadowsocks(node, upstream, perf),
         "vless" => vless(node, upstream, perf),
         "hy2" => hy2(node, upstream, perf),
+        "anytls" => anytls(node, upstream),
         #[cfg(feature = "tsubasa")]
         "tsubasa" => tsubasa(node, upstream),
         "wireguard" => wireguard(node, upstream, perf),
@@ -193,6 +194,13 @@ fn hy2(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Ha
     let config = config.with_salamander_simd(perf.salamander_xor == ResolvedSimd::Simd);
     let outbound = calibox_hy2::Outbound::new(config)?;
     Ok(Arc::new(outbound.with_upstream(upstream)?))
+}
+
+fn anytls(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
+    let outbound = calibox_anytls::Outbound::new(node.decode()?)?
+        .with_name(&node.name)
+        .with_upstream(upstream)?;
+    Ok(Arc::new(outbound))
 }
 
 #[cfg(feature = "tsubasa")]
