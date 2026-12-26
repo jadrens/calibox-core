@@ -14,28 +14,22 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::super::ftcp::segment::RST;
-use super::super::tun_nft::{
-    NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFT_CMP_EQ, NFT_CMP_NEQ,
-    NFT_META_L4PROTO, NFT_MSG_DELTABLE, NFT_MSG_NEWTABLE, NFT_PAYLOAD_NETWORK_HEADER,
-    NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_REG_VERDICT, NFT_TABLE_F_OWNER, NFTA_DATA_VALUE,
-    NFTA_DATA_VERDICT, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME,
-    NFTA_VERDICT_CODE, NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST, TUN_NFT_SEQ, TunNftGuard, add_chain,
-    add_rule, attr, attr_i32_be, attr_str, attr_u32_be, expr, expr_cmp, expr_meta_load,
-    expr_payload_load, nested, push_batch_marker, push_nlmsg,
+use calibox_transport::nft::{
+    NF_INET_LOCAL_OUT, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFPROTO_IPV6,
+    NFT_CMP_EQ, NFT_CMP_NEQ, NFT_META_L4PROTO, NFT_MSG_DELTABLE, NFT_MSG_NEWTABLE,
+    NFT_PAYLOAD_NETWORK_HEADER, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_TABLE_F_OWNER,
+    NFTA_BITWISE_DREG, NFTA_BITWISE_LEN, NFTA_BITWISE_MASK, NFTA_BITWISE_SREG, NFTA_BITWISE_XOR,
+    NFTA_DATA_VALUE, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST,
+    add_chain, add_rule, attr, attr_str, attr_u32_be, expr, expr_cmp, expr_meta_load,
+    expr_payload_load, expr_verdict, nested, next_seq, push_batch_marker, push_nlmsg, send_batch,
 };
 
-const NFPROTO_IPV6: u8 = 10;
-const NF_INET_LOCAL_OUT: u32 = 3;
+use super::super::ftcp::segment::RST;
+use super::super::tun_nft::TunNftGuard;
+
 const NF_DROP: i32 = 0;
 /// `NF_IP_PRI_RAW`: before conntrack.
 const PRIORITY: i32 = -300;
-
-const NFTA_BITWISE_SREG: u16 = 1;
-const NFTA_BITWISE_DREG: u16 = 2;
-const NFTA_BITWISE_LEN: u16 = 3;
-const NFTA_BITWISE_MASK: u16 = 4;
-const NFTA_BITWISE_XOR: u16 = 5;
 
 static TABLE_SEQ: AtomicU32 = AtomicU32::new(1);
 
@@ -77,7 +71,7 @@ fn build_install_batch(table: &str, scope: &RstScope) -> Vec<u8> {
             &mut batch,
             NFT_MSG_NEWTABLE,
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
-            TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+            next_seq(),
             family,
             0,
             |b| {
@@ -116,14 +110,7 @@ fn build_install_batch(table: &str, scope: &RstScope) -> Vec<u8> {
                 nested(d, NFTA_BITWISE_XOR, |x| attr(x, NFTA_DATA_VALUE, &[0]));
             });
             expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &[0]);
-            expr(e, "immediate", |d| {
-                attr_u32_be(d, NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
-                nested(d, NFTA_IMMEDIATE_DATA, |data| {
-                    nested(data, NFTA_DATA_VERDICT, |v| {
-                        attr_i32_be(v, NFTA_VERDICT_CODE, NF_DROP)
-                    });
-                });
-            });
+            expr_verdict(e, NF_DROP);
         });
     }
     push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
@@ -146,7 +133,7 @@ impl RstGuard {
             scope.local_port,
             TABLE_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        TunNftGuard::send_batch(&fd, &build_install_batch(&table, scope)).map_err(|e| {
+        send_batch(&fd, &build_install_batch(&table, scope)).map_err(|e| {
             let hint = match e.raw_os_error() {
                 Some(libc::EPERM | libc::EACCES) => "needs CAP_NET_ADMIN",
                 _ => "needs Linux 5.12+ with nf_tables",
@@ -175,13 +162,13 @@ impl Drop for RstGuard {
                 &mut batch,
                 NFT_MSG_DELTABLE,
                 NLM_F_REQUEST | NLM_F_ACK,
-                TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+                next_seq(),
                 family,
                 0,
                 |b| attr_str(b, NFTA_TABLE_NAME, &self.table),
             );
         }
         push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
-        let _ = TunNftGuard::send_batch(&self.fd, &batch);
+        let _ = send_batch(&self.fd, &batch);
     }
 }
