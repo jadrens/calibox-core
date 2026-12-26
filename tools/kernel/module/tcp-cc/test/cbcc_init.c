@@ -11,6 +11,7 @@
 #include <linux/types.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,8 +181,16 @@ static double pump(int c, int s, double secs, double skip)
 		double first = 0, last = 0, bytes = 0;
 		long n;
 
+		/* The writer can stop just before the deadline with no data left
+		 * in flight. It keeps c open to inspect CC state after the test. */
+		struct pollfd rx = { .fd = s, .events = POLLIN };
 		close(c);
-		while ((n = read(s, buf, sizeof(buf))) > 0) {
+		while (now() < t0 + secs && poll(&rx, 1, 250) >= 0) {
+			if (!rx.revents)
+				continue;
+			n = read(s, buf, sizeof(buf));
+			if (n <= 0)
+				break;
 			double t = now();
 
 			if (t - t0 < skip)

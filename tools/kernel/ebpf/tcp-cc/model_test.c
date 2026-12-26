@@ -103,7 +103,10 @@ static void check_ecn(void)
 	/* Classic ECN: one 15% cut per event, the echo round is not a second one. */
 	ROUND(0);
 	assert(b.inflight_lo == ~0U);
+	b.loss_pct = 25;
+	tp.srtt_us = b.min_rtt_us << 3;
 	ROUND(60);
+	assert(!b.loss_pct);
 	assert(b.inflight_lo == 200 * 218 >> 8 && b.bw_lo == ~0U);
 	ROUND(40);
 	assert(b.inflight_lo == 170);
@@ -139,8 +142,10 @@ static void check_ecn(void)
 	assert(full_bw_reached(&b));
 	b.mode = BBR_PROBE_BW;
 	b.cycle_idx = PROBE_UP;
-	ROUND(40); /* below the threshold, keep probing */
-	assert(b.cycle_idx == PROBE_UP);
+	tp.srtt_us = b.min_rtt_us << 3;
+	b.loss_pct = 25;
+	ROUND(40); /* below the threshold, keep probing without compensation */
+	assert(b.cycle_idx == PROBE_UP && !b.loss_pct);
 	b.cycle_idx = PROBE_CRUISE;
 	e->ecn_alpha = 0;
 	tp.snd_cwnd = 200;
@@ -163,10 +168,45 @@ static void check_ecn(void)
 #undef ROUND
 }
 
+static void check_loss_recovery(void)
+{
+	struct tcp_sock tp = {};
+	struct sock *sk = (struct sock *)&tp;
+	const struct cbcc_profile *p = &cbcc_profiles[CBCC_PROFILE_AGGRESSIVE];
+	struct cbbr b = {
+		.mode = BBR_PROBE_BW, .cycle_idx = PROBE_CRUISE, .flags = F_FULL_BW_REACHED,
+		.bw_cur = BW_UNIT / 1024, .min_rtt_us = 60000,
+		.bw_lo = ~0U, .inflight_lo = ~0U, .inflight_hi = ~0U,
+	};
+	tp.snd_cwnd = 100;
+	tp.srtt_us = b.min_rtt_us << 3;
+	/* A single bad round still cuts the short-term bound. */
+	tp.lost = 25;
+	tp.delivered = 75;
+	finish_round(sk, &b, p);
+	assert(b.inflight_lo == 70);
+	b.cycle_idx = PROBE_UP;
+	for (int i = 0; i < 8; i++) {
+		tp.lost += 25;
+		tp.delivered += 75;
+		finish_round(sk, &b, p);
+	}
+	update_gains(&b, p);
+	assert(b.cycle_idx == PROBE_UP && b.inflight_hi == ~0U);
+	assert(b.pacing_gain > p->probe_up_gain && b.pacing_gain <= p->probe_up_gain * 3 / 2);
+	/* Queue growth immediately restores the normal probe exit. */
+	tp.srtt_us = 80000 << 3;
+	tp.lost += 25;
+	tp.delivered += 75;
+	finish_round(sk, &b, p);
+	assert(!b.loss_pct && b.cycle_idx == PROBE_DOWN && b.inflight_hi < 100);
+}
+
 int main(void)
 {
 	check_overrides();
 	check_ecn();
+	check_loss_recovery();
 	memset(ext_mem, 0, sizeof(ext_mem));
 #ifdef CBCC_NO_CC
 	((struct cbcc_ext *)ext_mem)->user_max = ~0ULL;
