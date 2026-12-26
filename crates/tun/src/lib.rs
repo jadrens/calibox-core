@@ -447,6 +447,55 @@ pub async fn serve(config: Config, inbound: String, handler: Arc<dyn Handler>) -
 
 pub type Service = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+#[cfg(target_os = "linux")]
+type LinuxDevice = Arc<tun_rs::AsyncDevice>;
+#[cfg(target_os = "android")]
+type LinuxDevice = inherited::Device;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn prepare_linux_device(
+    device: LinuxDevice,
+    config: Config,
+    inbound: String,
+    handler: Arc<dyn Handler>,
+) -> Result<Service> {
+    if config.auto_route || config.auto_redirect {
+        anyhow::ensure!(
+            calibox_transport::net::routing_mark() == config.routing_mark,
+            "missing egress routing mark"
+        );
+    }
+    let routes = routes::Routes::install(&config)?;
+    let redirect = redirect::Redirect::install(&config)?;
+    tracing::info!(
+        device = %config.device,
+        mtu = config.mtu,
+        stack = ?config.stack,
+        auto_route = config.auto_route,
+        auto_redirect = redirect.is_some(),
+        strict_route = config.strict_route,
+        auto_route_lan = config.auto_route_lan,
+        endpoint_independent_nat = config.endpoint_independent_nat,
+        "TUN started"
+    );
+    let dispatcher = Arc::new(
+        stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
+            .with_relay_buffer_size(config.relay_buffer_size)
+            .with_icmp_concurrency(config.icmp_concurrency),
+    );
+    Ok(Box::pin(async move {
+        let _routes_guard = routes;
+        if let Some(redirect) = redirect {
+            tokio::select! {
+                r = stack::run_with_dispatcher(device, config, dispatcher.clone()) => r,
+                r = redirect.serve(dispatcher) => r,
+            }
+        } else {
+            stack::run_with_dispatcher(device, config, dispatcher).await
+        }
+    }))
+}
+
 pub async fn prepare_cached(
     config: Config,
     inbound: String,
@@ -456,41 +505,7 @@ pub async fn prepare_cached(
     #[cfg(target_os = "linux")]
     if let Some(cache) = cache {
         let device = linux::open_or_reuse(&config, &cache.inner).await?;
-        if config.auto_route || config.auto_redirect {
-            anyhow::ensure!(
-                calibox_transport::net::routing_mark() == config.routing_mark,
-                "missing egress routing mark"
-            );
-        }
-        let routes = routes::Routes::install(&config)?;
-        let redirect = redirect::Redirect::install(&config)?;
-        tracing::info!(
-            device = %config.device,
-            mtu = config.mtu,
-            stack = ?config.stack,
-            auto_route = config.auto_route,
-            auto_redirect = redirect.is_some(),
-            strict_route = config.strict_route,
-            auto_route_lan = config.auto_route_lan,
-            endpoint_independent_nat = config.endpoint_independent_nat,
-            "TUN started"
-        );
-        let dispatcher = Arc::new(
-            stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-                .with_relay_buffer_size(config.relay_buffer_size)
-                .with_icmp_concurrency(config.icmp_concurrency),
-        );
-        return Ok(Box::pin(async move {
-            let _routes_guard = routes;
-            if let Some(redirect) = redirect {
-                tokio::select! {
-                    r = stack::run_with_dispatcher(device, config, dispatcher.clone()) => r,
-                    r = redirect.serve(dispatcher) => r,
-                }
-            } else {
-                stack::run_with_dispatcher(device, config, dispatcher).await
-            }
-        }));
+        return prepare_linux_device(device, config, inbound, handler);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cache;
@@ -502,44 +517,15 @@ pub async fn prepare(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    {
+        let device = Arc::new(linux::open(&config).await?);
+        prepare_linux_device(device, config, inbound, handler)
+    }
+    #[cfg(target_os = "android")]
     {
         let device = linux::open(&config).await?;
-        if config.auto_route || config.auto_redirect {
-            anyhow::ensure!(
-                calibox_transport::net::routing_mark() == config.routing_mark,
-                "missing egress routing mark"
-            );
-        }
-        let routes = routes::Routes::install(&config)?;
-        let redirect = redirect::Redirect::install(&config)?;
-        tracing::info!(
-            device = %config.device,
-            mtu = config.mtu,
-            stack = ?config.stack,
-            auto_route = config.auto_route,
-            auto_redirect = redirect.is_some(),
-            strict_route = config.strict_route,
-            auto_route_lan = config.auto_route_lan,
-            endpoint_independent_nat = config.endpoint_independent_nat,
-            "TUN started"
-        );
-        let dispatcher = Arc::new(
-            stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-                .with_relay_buffer_size(config.relay_buffer_size)
-                .with_icmp_concurrency(config.icmp_concurrency),
-        );
-        Ok(Box::pin(async move {
-            let _routes_guard = routes;
-            if let Some(redirect) = redirect {
-                tokio::select! {
-                    r = stack::run_with_dispatcher(&device, config, dispatcher.clone()) => r,
-                    r = redirect.serve(dispatcher) => r,
-                }
-            } else {
-                stack::run_with_dispatcher(&device, config, dispatcher).await
-            }
-        }))
+        prepare_linux_device(device, config, inbound, handler)
     }
     #[cfg(target_os = "macos")]
     {

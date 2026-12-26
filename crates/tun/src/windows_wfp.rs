@@ -133,6 +133,88 @@ fn make_u32_cond(field: GUID, val: u32) -> FWPM_FILTER_CONDITION0 {
     make_u32_match_cond(field, FWP_MATCH_EQUAL, val)
 }
 
+fn make_blob_cond(field: GUID, blob: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_BYTE_BLOB_TYPE,
+            Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+        },
+    }
+}
+
+fn make_addr_cond(field: GUID, val: FWP_CONDITION_VALUE0) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: val,
+    }
+}
+
+fn open_dynamic_engine(title: &str) -> std::result::Result<WfpGuard, u32> {
+    let mut session_name = to_wide_nul(title);
+    let session = FWPM_SESSION0 {
+        sessionKey: GUID::from_u128(0),
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: session_name.as_mut_ptr(),
+            description: std::ptr::null_mut(),
+        },
+        flags: FWPM_SESSION_FLAG_DYNAMIC,
+        txnWaitTimeoutInMSec: 0,
+        processId: 0,
+        sid: std::ptr::null_mut(),
+        username: std::ptr::null_mut(),
+        kernelMode: 0,
+    };
+    let mut engine: HANDLE = std::ptr::null_mut();
+    // SAFETY: opens a dynamic WFP engine session; kernel destroys rules on close or crash.
+    let rc = unsafe {
+        FwpmEngineOpen0(
+            std::ptr::null(),
+            RPC_C_AUTHN_WINNT,
+            std::ptr::null(),
+            &session,
+            &mut engine,
+        )
+    };
+    if rc != 0 || engine.is_null() {
+        return Err(rc);
+    }
+    Ok(WfpGuard { engine })
+}
+
+fn register_sublayer(engine: HANDLE, key: GUID, title: &str) -> u32 {
+    let mut sublayer_name = to_wide_nul(title);
+    let sublayer = FWPM_SUBLAYER0 {
+        subLayerKey: key,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: sublayer_name.as_mut_ptr(),
+            description: std::ptr::null_mut(),
+        },
+        flags: 0,
+        providerKey: std::ptr::null_mut(),
+        providerData: FWP_BYTE_BLOB {
+            size: 0,
+            data: std::ptr::null_mut(),
+        },
+        weight: 0x7fff,
+    };
+    // SAFETY: `engine` is open and `sublayer` is initialized.
+    unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) }
+}
+
+fn exe_app_id(exe_path: &Path) -> std::result::Result<AppIdBlob, u32> {
+    let wide_exe = path_to_wide_nul(exe_path);
+    let mut app_id_raw: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+    // SAFETY: `wide_exe` is NUL-terminated UTF-16.
+    let rc = unsafe { FwpmGetAppIdFromFileName0(wide_exe.as_ptr(), &mut app_id_raw) };
+    if rc != 0 || app_id_raw.is_null() {
+        return Err(rc);
+    }
+    Ok(AppIdBlob(app_id_raw))
+}
+
 unsafe fn add_filter_in_sublayer(
     engine: HANDLE,
     sublayer: GUID,
@@ -198,57 +280,18 @@ pub(crate) fn install_dns_leak_guard(tun_if_index: u32) -> Option<WfpGuard> {
             return None;
         }
     };
-    let mut session_name = to_wide_nul("calibox-core DNS Leak Guard");
-    let session = FWPM_SESSION0 {
-        sessionKey: GUID::from_u128(0),
-        displayData: FWPM_DISPLAY_DATA0 {
-            name: session_name.as_mut_ptr(),
-            description: std::ptr::null_mut(),
-        },
-        flags: FWPM_SESSION_FLAG_DYNAMIC,
-        txnWaitTimeoutInMSec: 0,
-        processId: 0,
-        sid: std::ptr::null_mut(),
-        username: std::ptr::null_mut(),
-        kernelMode: 0,
+    let guard = match open_dynamic_engine("calibox-core DNS Leak Guard") {
+        Ok(g) => g,
+        Err(rc) => {
+            tracing::warn!(
+                win32 = rc,
+                "WFP engine unavailable; continuing without SMHNR port-53 leak guard"
+            );
+            return None;
+        }
     };
-    let mut engine: HANDLE = std::ptr::null_mut();
-    // SAFETY: opens a dynamic WFP engine session; kernel destroys rules on close/crash.
-    let rc = unsafe {
-        FwpmEngineOpen0(
-            std::ptr::null(),
-            RPC_C_AUTHN_WINNT,
-            std::ptr::null(),
-            &session,
-            &mut engine,
-        )
-    };
-    if rc != 0 || engine.is_null() {
-        tracing::warn!(
-            win32 = rc,
-            "WFP engine unavailable; continuing without SMHNR port-53 leak guard"
-        );
-        return None;
-    }
-    let guard = WfpGuard { engine };
 
-    let mut sublayer_name = to_wide_nul("calibox-core DNS Sublayer");
-    let sublayer = FWPM_SUBLAYER0 {
-        subLayerKey: SUBLAYER_GUID,
-        displayData: FWPM_DISPLAY_DATA0 {
-            name: sublayer_name.as_mut_ptr(),
-            description: std::ptr::null_mut(),
-        },
-        flags: 0,
-        providerKey: std::ptr::null_mut(),
-        providerData: FWP_BYTE_BLOB {
-            size: 0,
-            data: std::ptr::null_mut(),
-        },
-        weight: 0x7fff,
-    };
-    // SAFETY: `guard.engine` is open and `sublayer` is initialized.
-    let sl_rc = unsafe { FwpmSubLayerAdd0(guard.engine, &sublayer, std::ptr::null_mut()) };
+    let sl_rc = register_sublayer(guard.engine, SUBLAYER_GUID, "calibox-core DNS Sublayer");
     if sl_rc != 0 {
         tracing::warn!(
             win32 = sl_rc,
@@ -257,18 +300,16 @@ pub(crate) fn install_dns_leak_guard(tun_if_index: u32) -> Option<WfpGuard> {
         return None;
     }
 
-    let wide_exe = path_to_wide_nul(&exe_path);
-    let mut app_id_raw: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-    // SAFETY: `wide_exe` is NUL-terminated UTF-16.
-    let app_rc = unsafe { FwpmGetAppIdFromFileName0(wide_exe.as_ptr(), &mut app_id_raw) };
-    if app_rc != 0 || app_id_raw.is_null() {
-        tracing::warn!(
-            win32 = app_rc,
-            "FwpmGetAppIdFromFileName0 failed; skipping WFP DNS leak guard to avoid blocking self"
-        );
-        return None;
-    }
-    let app_id = AppIdBlob(app_id_raw);
+    let app_id = match exe_app_id(&exe_path) {
+        Ok(id) => id,
+        Err(app_rc) => {
+            tracing::warn!(
+                win32 = app_rc,
+                "FwpmGetAppIdFromFileName0 failed; skipping WFP DNS leak guard to avoid blocking self"
+            );
+            return None;
+        }
+    };
 
     let name_self = to_wide_nul("calibox-core allow self DNS");
     let name_tun = to_wide_nul("calibox-core allow Wintun DNS");
@@ -293,14 +334,7 @@ pub(crate) fn install_dns_leak_guard(tun_if_index: u32) -> Option<WfpGuard> {
             let mut self_conds = [
                 make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
                 make_u16_cond(FWPM_CONDITION_IP_REMOTE_PORT, 53),
-                FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_BYTE_BLOB_TYPE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id.0 },
-                    },
-                },
+                make_blob_cond(FWPM_CONDITION_ALE_APP_ID, app_id.0),
             ];
             let rc1 = unsafe {
                 add_filter(
@@ -347,11 +381,7 @@ pub(crate) fn install_dns_leak_guard(tun_if_index: u32) -> Option<WfpGuard> {
             let mut lo_conds = [
                 make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
                 make_u16_cond(FWPM_CONDITION_IP_REMOTE_PORT, 53),
-                FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: lo_val,
-                },
+                make_addr_cond(FWPM_CONDITION_IP_REMOTE_ADDRESS, lo_val),
             ];
             let rc3 = unsafe {
                 add_filter(
@@ -417,68 +447,25 @@ pub(crate) fn install_relay_guard(
     endpoints: &[RelayEndpoint],
 ) -> Result<WfpGuard> {
     let exe_path = std::env::current_exe()?;
-    let mut session_name = to_wide_nul("calibox-core TUN Relay Guard");
-    let session = FWPM_SESSION0 {
-        sessionKey: GUID::from_u128(0),
-        displayData: FWPM_DISPLAY_DATA0 {
-            name: session_name.as_mut_ptr(),
-            description: std::ptr::null_mut(),
-        },
-        flags: FWPM_SESSION_FLAG_DYNAMIC,
-        txnWaitTimeoutInMSec: 0,
-        processId: 0,
-        sid: std::ptr::null_mut(),
-        username: std::ptr::null_mut(),
-        kernelMode: 0,
-    };
-    let mut engine: HANDLE = std::ptr::null_mut();
-    // SAFETY: opens a dynamic WFP engine session; kernel destroys rules on close or crash.
-    let rc = unsafe {
-        FwpmEngineOpen0(
-            std::ptr::null(),
-            RPC_C_AUTHN_WINNT,
-            std::ptr::null(),
-            &session,
-            &mut engine,
-        )
-    };
-    ensure!(
-        rc == 0 && !engine.is_null(),
-        "open dynamic WFP session for TUN relay failed (win32=0x{rc:08x})"
-    );
-    let guard = WfpGuard { engine };
+    let guard = open_dynamic_engine("calibox-core TUN Relay Guard").map_err(|rc| {
+        anyhow::anyhow!("open dynamic WFP session for TUN relay failed (win32=0x{rc:08x})")
+    })?;
 
-    let mut sublayer_name = to_wide_nul("calibox-core TUN Relay Sublayer");
-    let sublayer = FWPM_SUBLAYER0 {
-        subLayerKey: RELAY_SUBLAYER_GUID,
-        displayData: FWPM_DISPLAY_DATA0 {
-            name: sublayer_name.as_mut_ptr(),
-            description: std::ptr::null_mut(),
-        },
-        flags: 0,
-        providerKey: std::ptr::null_mut(),
-        providerData: FWP_BYTE_BLOB {
-            size: 0,
-            data: std::ptr::null_mut(),
-        },
-        weight: 0x7fff,
-    };
-    // SAFETY: `guard.engine` is open and `sublayer` is initialized.
-    let sl_rc = unsafe { FwpmSubLayerAdd0(guard.engine, &sublayer, std::ptr::null_mut()) };
+    let sl_rc = register_sublayer(
+        guard.engine,
+        RELAY_SUBLAYER_GUID,
+        "calibox-core TUN Relay Sublayer",
+    );
     ensure!(
         sl_rc == 0,
         "register WFP TUN relay sublayer failed (win32=0x{sl_rc:08x})"
     );
 
-    let wide_exe = path_to_wide_nul(&exe_path);
-    let mut app_id_raw: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-    // SAFETY: `wide_exe` is NUL-terminated UTF-16.
-    let app_rc = unsafe { FwpmGetAppIdFromFileName0(wide_exe.as_ptr(), &mut app_id_raw) };
-    ensure!(
-        app_rc == 0 && !app_id_raw.is_null(),
-        "FwpmGetAppIdFromFileName0 failed for TUN relay guard (win32=0x{app_rc:08x})"
-    );
-    let app_id = AppIdBlob(app_id_raw);
+    let app_id = exe_app_id(&exe_path).map_err(|app_rc| {
+        anyhow::anyhow!(
+            "FwpmGetAppIdFromFileName0 failed for TUN relay guard (win32=0x{app_rc:08x})"
+        )
+    })?;
 
     let allow_name = to_wide_nul("calibox-core allow Wintun relay");
     let block_name = to_wide_nul("calibox-core block non-Wintun relay");
@@ -491,224 +478,127 @@ pub(crate) fn install_relay_guard(
         } else {
             1
         };
-        match (ep.tcp_local.ip(), ep.peer_ip) {
+        let (mut v4_local, mut v4_peer);
+        let (mut v6_local, mut v6_peer);
+        let (layer, local_val, peer_val, wf_label, family) = match (ep.tcp_local.ip(), ep.peer_ip) {
             (IpAddr::V4(local_v4), IpAddr::V4(peer_v4)) => {
-                let mut local_mask = FWP_V4_ADDR_AND_MASK {
+                v4_local = FWP_V4_ADDR_AND_MASK {
                     addr: u32::from_be_bytes(local_v4.octets()),
                     mask: u32::MAX,
                 };
-                let mut peer_mask = FWP_V4_ADDR_AND_MASK {
+                v4_peer = FWP_V4_ADDR_AND_MASK {
                     addr: u32::from_be_bytes(peer_v4.octets()),
                     mask: u32::MAX,
                 };
-                for &(proto, port) in &ports[..count] {
-                    let local_cond = FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_V4_ADDR_MASK,
-                            Anonymous: FWP_CONDITION_VALUE0_0 {
-                                v4AddrMask: &mut local_mask,
-                            },
+                (
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4_local,
                         },
-                    };
-                    let peer_cond = FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_V4_ADDR_MASK,
-                            Anonymous: FWP_CONDITION_VALUE0_0 {
-                                v4AddrMask: &mut peer_mask,
-                            },
+                    },
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4_peer,
                         },
-                    };
-                    let mut allow_conds = [
-                        FWPM_FILTER_CONDITION0 {
-                            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                            matchType: FWP_MATCH_EQUAL,
-                            conditionValue: FWP_CONDITION_VALUE0 {
-                                r#type: FWP_BYTE_BLOB_TYPE,
-                                Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id.0 },
-                            },
-                        },
-                        make_u32_cond(FWPM_CONDITION_INTERFACE_INDEX, tun_if_index),
-                        make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
-                        local_cond,
-                        make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
-                        peer_cond,
-                        make_u32_match_cond(
-                            FWPM_CONDITION_FLAGS,
-                            FWP_MATCH_FLAGS_NONE_SET,
-                            FWP_CONDITION_FLAG_IS_LOOPBACK,
-                        ),
-                    ];
-                    // SAFETY: `guard.engine` is open and condition pointees outlive each call.
-                    let rc_wf = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            MPSSVC_WF_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                            &allow_name,
-                            15,
-                            FWP_ACTION_PERMIT,
-                            &mut allow_conds,
-                        )
-                    };
-                    ensure!(
-                        rc_wf == 0 || rc_wf == FWP_E_SUBLAYER_DOES_NOT_EXIST,
-                        "add WFP firewall relay permit filter failed (win32=0x{rc_wf:08x})"
-                    );
-                    let rc_allow = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            RELAY_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                            &allow_name,
-                            15,
-                            FWP_ACTION_PERMIT,
-                            &mut allow_conds,
-                        )
-                    };
-                    let mut block_conds = [
-                        make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
-                        FWPM_FILTER_CONDITION0 {
-                            fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                            matchType: FWP_MATCH_EQUAL,
-                            conditionValue: FWP_CONDITION_VALUE0 {
-                                r#type: FWP_V4_ADDR_MASK,
-                                Anonymous: FWP_CONDITION_VALUE0_0 {
-                                    v4AddrMask: &mut local_mask,
-                                },
-                            },
-                        },
-                        make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
-                    ];
-                    let rc_block = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            RELAY_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                            &block_name,
-                            14,
-                            FWP_ACTION_BLOCK,
-                            &mut block_conds,
-                        )
-                    };
-                    ensure!(
-                        rc_allow == 0 && rc_block == 0,
-                        "add WFP IPv4 relay isolation filters failed (allow=0x{rc_allow:08x}, block=0x{rc_block:08x})"
-                    );
-                }
+                    },
+                    "firewall ",
+                    "IPv4",
+                )
             }
             (IpAddr::V6(local_v6), IpAddr::V6(peer_v6)) => {
-                let mut local_mask = FWP_V6_ADDR_AND_MASK {
+                v6_local = FWP_V6_ADDR_AND_MASK {
                     addr: local_v6.octets(),
                     prefixLength: 128,
                 };
-                let mut peer_mask = FWP_V6_ADDR_AND_MASK {
+                v6_peer = FWP_V6_ADDR_AND_MASK {
                     addr: peer_v6.octets(),
                     prefixLength: 128,
                 };
-                for &(proto, port) in &ports[..count] {
-                    let local_cond = FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_V6_ADDR_MASK,
-                            Anonymous: FWP_CONDITION_VALUE0_0 {
-                                v6AddrMask: &mut local_mask,
-                            },
+                (
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6_local,
                         },
-                    };
-                    let peer_cond = FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_V6_ADDR_MASK,
-                            Anonymous: FWP_CONDITION_VALUE0_0 {
-                                v6AddrMask: &mut peer_mask,
-                            },
+                    },
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6_peer,
                         },
-                    };
-                    let mut allow_conds = [
-                        FWPM_FILTER_CONDITION0 {
-                            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                            matchType: FWP_MATCH_EQUAL,
-                            conditionValue: FWP_CONDITION_VALUE0 {
-                                r#type: FWP_BYTE_BLOB_TYPE,
-                                Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id.0 },
-                            },
-                        },
-                        make_u32_cond(FWPM_CONDITION_INTERFACE_INDEX, tun_if_index),
-                        make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
-                        local_cond,
-                        make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
-                        peer_cond,
-                        make_u32_match_cond(
-                            FWPM_CONDITION_FLAGS,
-                            FWP_MATCH_FLAGS_NONE_SET,
-                            FWP_CONDITION_FLAG_IS_LOOPBACK,
-                        ),
-                    ];
-                    // SAFETY: `guard.engine` is open and condition pointees outlive each call.
-                    let rc_wf = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            MPSSVC_WF_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-                            &allow_name,
-                            15,
-                            FWP_ACTION_PERMIT,
-                            &mut allow_conds,
-                        )
-                    };
-                    ensure!(
-                        rc_wf == 0 || rc_wf == FWP_E_SUBLAYER_DOES_NOT_EXIST,
-                        "add WFP IPv6 firewall relay permit filter failed (win32=0x{rc_wf:08x})"
-                    );
-                    let rc_allow = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            RELAY_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-                            &allow_name,
-                            15,
-                            FWP_ACTION_PERMIT,
-                            &mut allow_conds,
-                        )
-                    };
-                    let mut block_conds = [
-                        make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
-                        FWPM_FILTER_CONDITION0 {
-                            fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                            matchType: FWP_MATCH_EQUAL,
-                            conditionValue: FWP_CONDITION_VALUE0 {
-                                r#type: FWP_V6_ADDR_MASK,
-                                Anonymous: FWP_CONDITION_VALUE0_0 {
-                                    v6AddrMask: &mut local_mask,
-                                },
-                            },
-                        },
-                        make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
-                    ];
-                    let rc_block = unsafe {
-                        add_filter_in_sublayer(
-                            guard.engine,
-                            RELAY_SUBLAYER_GUID,
-                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-                            &block_name,
-                            14,
-                            FWP_ACTION_BLOCK,
-                            &mut block_conds,
-                        )
-                    };
-                    ensure!(
-                        rc_allow == 0 && rc_block == 0,
-                        "add WFP IPv6 relay isolation filters failed (allow=0x{rc_allow:08x}, block=0x{rc_block:08x})"
-                    );
-                }
+                    },
+                    "IPv6 firewall ",
+                    "IPv6",
+                )
             }
             _ => bail!("mixed IP families in TUN relay WFP guard"),
+        };
+
+        for &(proto, port) in &ports[..count] {
+            let mut allow_conds = [
+                make_blob_cond(FWPM_CONDITION_ALE_APP_ID, app_id.0),
+                make_u32_cond(FWPM_CONDITION_INTERFACE_INDEX, tun_if_index),
+                make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
+                make_addr_cond(FWPM_CONDITION_IP_LOCAL_ADDRESS, local_val),
+                make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
+                make_addr_cond(FWPM_CONDITION_IP_REMOTE_ADDRESS, peer_val),
+                make_u32_match_cond(
+                    FWPM_CONDITION_FLAGS,
+                    FWP_MATCH_FLAGS_NONE_SET,
+                    FWP_CONDITION_FLAG_IS_LOOPBACK,
+                ),
+            ];
+            // SAFETY: `guard.engine` is open and condition pointees outlive each call.
+            let rc_wf = unsafe {
+                add_filter_in_sublayer(
+                    guard.engine,
+                    MPSSVC_WF_SUBLAYER_GUID,
+                    layer,
+                    &allow_name,
+                    15,
+                    FWP_ACTION_PERMIT,
+                    &mut allow_conds,
+                )
+            };
+            ensure!(
+                rc_wf == 0 || rc_wf == FWP_E_SUBLAYER_DOES_NOT_EXIST,
+                "add WFP {wf_label}relay permit filter failed (win32=0x{rc_wf:08x})"
+            );
+            let rc_allow = unsafe {
+                add_filter_in_sublayer(
+                    guard.engine,
+                    RELAY_SUBLAYER_GUID,
+                    layer,
+                    &allow_name,
+                    15,
+                    FWP_ACTION_PERMIT,
+                    &mut allow_conds,
+                )
+            };
+            let mut block_conds = [
+                make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, proto),
+                make_addr_cond(FWPM_CONDITION_IP_LOCAL_ADDRESS, local_val),
+                make_u16_cond(FWPM_CONDITION_IP_LOCAL_PORT, port),
+            ];
+            let rc_block = unsafe {
+                add_filter_in_sublayer(
+                    guard.engine,
+                    RELAY_SUBLAYER_GUID,
+                    layer,
+                    &block_name,
+                    14,
+                    FWP_ACTION_BLOCK,
+                    &mut block_conds,
+                )
+            };
+            ensure!(
+                rc_allow == 0 && rc_block == 0,
+                "add WFP {family} relay isolation filters failed (allow=0x{rc_allow:08x}, block=0x{rc_block:08x})"
+            );
         }
     }
 
