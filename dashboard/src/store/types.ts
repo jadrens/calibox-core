@@ -79,6 +79,7 @@ export type CaliboxDnsConfig = {
 
 export type CaliboxStatsConfig = {
   persist: boolean;
+  history: boolean;
   users: boolean;
   connections: boolean;
   apps: boolean;

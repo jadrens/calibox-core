@@ -112,8 +112,18 @@ function buckets(keyOf: (c: ConnectionItem) => string): StatsBucket[] {
   return [...map.values()].sort((a, b) => b.download - a.download);
 }
 
+const startedAt = Date.now() - 3 * 86_400_000;
+const isoLocal = (ms: number) => {
+  const offset = -new Date(ms).getTimezoneOffset();
+  const abs = Math.abs(offset);
+  const two = (n: number) => String(n).padStart(2, '0');
+  const zone = `${offset < 0 ? '-' : '+'}${two(Math.floor(abs / 60))}:${two(abs % 60)}`;
+  return new Date(ms + offset * 60_000).toISOString().slice(0, 19) + zone;
+};
+
 const statsPayload = () => ({
   config: configs.stats,
+  startedAt: isoLocal(startedAt),
   uploadTotal: totals.up,
   downloadTotal: totals.down,
   up: speed.up,
@@ -133,6 +143,89 @@ const statsPayload = () => ({
   })),
   domains: buckets((c) => c.metadata.host),
 });
+
+/* 流量历史：按时间算出固定的伪随机数，刷新后形状不变 */
+const historyFrom = Date.now() - 200 * 86_400_000;
+const noise = (n: number) => {
+  const x = Math.sin(n * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+};
+const shape = (text: string) => [...text].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 997, 7);
+
+function hourTraffic(ms: number, share: number) {
+  const hour = new Date(ms).getHours();
+  const busy = hour < 7 ? 0.04 : hour < 18 ? 0.4 : 1;
+  const day = 0.2 + 1.6 * noise(Math.floor(ms / 86_400_000)) ** 2;
+  const spike = noise(ms / 3_600_000) ** 3;
+  if (noise(ms / 3_600_000 + 5) < (hour < 7 ? 0.6 : 0.12)) return 0;
+  return 1.6e9 * busy * day * spike * share;
+}
+
+function historyPayload(q: URLSearchParams) {
+  const step = (q.get('step') ?? '1d') as '5m' | '1h' | '1d';
+  const size = step === '1d' ? 0 : step === '1h' ? 3_600_000 : 300_000;
+  const time = (raw: string | null, end: boolean, fallback: number) => {
+    if (!raw) return fallback;
+    if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+    const [y, m, d] = raw.split('-').map(Number);
+    return new Date(y, m - 1, d + (end ? 1 : 0)).getTime();
+  };
+  const to = time(q.get('to'), true, Date.now());
+  let from = time(q.get('from'), false, to - 7 * 86_400_000);
+  if (q.get('scope') === 'runtime') from = Math.max(from, startedAt);
+  const oldest = step === '5m' ? 2 : step === '1h' ? 90 : 200;
+  const first = Math.max(historyFrom, Date.now() - oldest * 86_400_000);
+  const key = q.get('key');
+  const share = key ? 0.05 + (shape(key) % 30) / 100 : 1;
+  const points = new Map<string, { upload: number; download: number; connections: number }>();
+  const tick = step === '5m' ? 300_000 : 3_600_000;
+  for (
+    let ms = Math.ceil(Math.max(from, first) / tick) * tick;
+    ms < Math.min(to, Date.now());
+    ms += tick
+  ) {
+    const scale = step === '5m' ? noise(ms / 300_000) / 6 : 1;
+    const download = Math.round(hourTraffic(Math.floor(ms / 3_600_000) * 3_600_000, share) * scale);
+    if (!download) continue;
+    const start = size
+      ? isoLocal(ms)
+      : `${isoLocal(ms).slice(0, 11)}00:00:00${isoLocal(ms).slice(19)}`;
+    const p = points.get(start) ?? { upload: 0, download: 0, connections: 0 };
+    p.download += download;
+    p.upload += Math.round(download * (0.04 + 0.1 * noise(ms)));
+    p.connections += Math.round(20 * noise(ms + 1)) + 1;
+    points.set(start, p);
+  }
+  const list = [...points].map(([start, p]) => ({ start, ...p }));
+  const sum = (k: 'upload' | 'download' | 'connections') => list.reduce((n, p) => n + p[k], 0);
+  const by = q.get('by') as 'domains' | 'apps' | 'outbounds' | 'inbounds' | 'users' | null;
+  const all = { upload: sum('upload'), download: sum('download'), connections: sum('connections') };
+  const names = by ? statsPayload()[by].map((b) => b.key) : [];
+  const weights = names.map((n) => 1 + ((shape(n) + Math.floor(from / 3_600_000)) % 40));
+  const weight = weights.reduce((a, b) => a + b, 0);
+  return {
+    enabled: configs.stats?.history,
+    persist: configs.stats?.persist,
+    step,
+    from: isoLocal(from),
+    to: isoLocal(to),
+    first: isoLocal(first),
+    startedAt: isoLocal(startedAt),
+    ...all,
+    points: list,
+    keys:
+      by && !key
+        ? names
+            .map((name, i) => ({
+              key: name,
+              upload: Math.round((all.upload * weights[i]) / weight),
+              download: Math.round((all.download * weights[i]) / weight),
+              connections: Math.round((all.connections * weights[i]) / weight),
+            }))
+            .sort((a, b) => b.download - a.download)
+        : undefined,
+  };
+}
 
 const usersPayload = () => ({
   users: Object.fromEntries(
@@ -243,8 +336,10 @@ async function handle(url: URL, method: string, body: Record<string, unknown>): 
     case 'GET /users':
       return json(usersPayload());
     case 'GET /stats':
+      if (second === 'history') return json(historyPayload(url.searchParams));
       return json(statsPayload());
     case 'DELETE /stats':
+      if (second === 'history') return noContent();
       totals.up = 0;
       totals.down = 0;
       closedConnections = 0;

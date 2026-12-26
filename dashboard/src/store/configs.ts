@@ -94,6 +94,7 @@ export function updateStatsConfig(apiConfig: ClashAPIConfig, patch: Partial<Cali
     dispatch('storeConfigsOptimisticUpdateStats', (s) => {
       const prev = s.configs.configs.stats ?? {
         persist: false,
+        history: false,
         users: false,
         connections: true,
         apps: true,

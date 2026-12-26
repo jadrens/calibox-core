@@ -10,12 +10,14 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  History,
   Link as LinkIcon,
   Pause,
   Play,
   RefreshCw,
   SwapVert,
   Trash2,
+  X,
 } from '~/components/shared/FeatherIcons';
 import {
   HeaderActions,
@@ -27,6 +29,7 @@ import {
   HeaderTitle,
   PageHeader,
 } from '~/components/shared/PageHeader';
+import { SegmentedControl } from '~/components/shared/SegmentedControl';
 import { TextFilter } from '~/components/shared/TextFilter';
 import { t } from '~/misc/i18n';
 import {
@@ -48,6 +51,7 @@ import {
   StatDimension,
   statDimensionAtom,
   statFilterTextAtom,
+  statScopeAtom,
   statSortAtom,
   StatSortKey,
 } from '~/store/stats';
@@ -56,6 +60,7 @@ import { ClashAPIConfig } from '~/types';
 
 import s from './Stats.module.scss';
 import { TrafficChart } from './TrafficChart';
+import { TrafficHistory, type HistoryRanking } from './TrafficHistory';
 
 type Props = {
   apiConfig: ClashAPIConfig;
@@ -121,9 +126,20 @@ export default function Stats({ apiConfig }: Props) {
   const [sort, setSort] = useAtom(statSortAtom);
   const filterText = useAtomValue(statFilterTextAtom);
 
-  const statsQuery = useStatsQuery(apiConfig, autoRefresh);
+  const [scopeChoice, setScope] = useAtom(statScopeAtom);
+  const [persist, setPersist] = React.useState(true);
+  const scope = scopeChoice ?? (persist ? 'all' : 'runtime');
+  const [entry, setEntry] = React.useState<{ dimension: StatDimension; key: string } | null>(null);
+  const [ranking, setRanking] = React.useState<HistoryRanking | null>(null);
+
+  const statsQuery = useStatsQuery(apiConfig, scope, autoRefresh);
   const supported = statsQuery.data ? statsQuery.data.supported : true;
   const stats = statsQuery.data?.supported ? statsQuery.data.data : null;
+
+  const corePersist = stats?.config.persist;
+  React.useEffect(() => {
+    if (corePersist !== undefined) setPersist(corePersist);
+  }, [corePersist]);
 
   const traffic = useTrafficHistory(apiConfig, autoRefresh && supported, 60);
   const memory = useMemoryStream(apiConfig, autoRefresh && supported);
@@ -137,9 +153,10 @@ export default function Stats({ apiConfig }: Props) {
   }, [activeDim, filterText]);
 
   const activeBuckets = React.useMemo(() => {
+    if (ranking) return ranking.rows;
     if (!stats) return [];
     return stats[activeDim] ?? [];
-  }, [stats, activeDim]);
+  }, [ranking, stats, activeDim]);
 
   const { rows, filteredUpload, filteredDownload, maxRowTraffic } =
     useFilteredStatRows(activeBuckets);
@@ -243,6 +260,24 @@ export default function Stats({ apiConfig }: Props) {
           </div>
         ) : (
           <>
+            <div className={s.scopeRow}>
+              <SegmentedControl
+                label={t('scope_label')}
+                value={scope}
+                onChange={setScope}
+                className={s.scope}
+                options={[
+                  { value: 'all', label: t('scope_all'), title: t('scope_all_hint') },
+                  { value: 'runtime', label: t('scope_runtime'), title: t('scope_runtime_hint') },
+                ]}
+              />
+              {stats?.startedAt ? (
+                <span className={s.started}>
+                  {t('scope_started', { time: stats.startedAt.slice(0, 16).replace('T', ' ') })}
+                </span>
+              ) : null}
+            </div>
+
             <div className={s.kpiGrid}>
               <div className={s.kpiCard}>
                 <span className={s.kpiLabel}>
@@ -324,6 +359,19 @@ export default function Stats({ apiConfig }: Props) {
             />
 
             {stats ? (
+              <TrafficHistory
+                apiConfig={apiConfig}
+                scope={scope}
+                dimension={activeDim}
+                entry={entry}
+                startedAt={stats.startedAt}
+                autoRefresh={autoRefresh}
+                onClearEntry={() => setEntry(null)}
+                onRanking={setRanking}
+              />
+            ) : null}
+
+            {stats ? (
               <div className={s.collectorBar}>
                 <div className={s.collectorChips}>
                   <span className={s.collectorTitle}>{t('stats_collectors')}</span>
@@ -343,6 +391,10 @@ export default function Stats({ apiConfig }: Props) {
                     <span className={s.chipDot} aria-hidden />
                     {t('stats_persist')}: {stats.config.persist ? t('on') : t('off')}
                   </span>
+                  <span className={cx(s.chip, stats.config.history && s.chipOn)}>
+                    <span className={s.chipDot} aria-hidden />
+                    {t('stats_history')}: {stats.config.history ? t('on') : t('off')}
+                  </span>
                 </div>
                 <Link to="/configs" className={s.configLink}>
                   {t('stats_manage_in_config')}
@@ -358,6 +410,13 @@ export default function Stats({ apiConfig }: Props) {
                     {t('stats_manage_in_config')}
                   </Link>
                 </div>
+              ) : null}
+
+              {ranking ? (
+                <button type="button" className={s.rankingChip} onClick={ranking.clear}>
+                  {t('history_ranking_for', { time: ranking.label })}
+                  <X size={14} aria-label={t('history_clear_selection')} />
+                </button>
               ) : null}
 
               <div className={s.tableScroll}>
@@ -427,6 +486,17 @@ export default function Stats({ apiConfig }: Props) {
                             >
                               {row.key}
                             </button>
+                            {stats?.config.history ? (
+                              <button
+                                type="button"
+                                className={s.historyButton}
+                                title={t('history_only')}
+                                aria-label={`${t('history_only')}: ${row.key}`}
+                                onClick={() => setEntry({ dimension: activeDim, key: row.key })}
+                              >
+                                <History size={15} />
+                              </button>
+                            ) : null}
                             {showUid ? <span className={s.uidBadge}>UID {row.uid}</span> : null}
                           </div>
 

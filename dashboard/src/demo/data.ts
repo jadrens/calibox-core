@@ -150,7 +150,7 @@ export const configs: ClashGeneralConfig = {
     hosts: { enable: true, 'use-system': true, 'use-config': true },
     'fake-ip': { 'ipv4-range': ['198.18.0.0/15'], mode: 'sequential' },
   },
-  stats: { persist: true, users: true, connections: true, apps: true },
+  stats: { persist: true, history: true, users: true, connections: true, apps: true },
 };
 
 /** 新连接从这里随机取 */

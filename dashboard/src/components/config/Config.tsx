@@ -28,6 +28,7 @@ import ConfirmModal from '~/components/shared/ConfirmModal';
 import {
   Cpu,
   DownloadCloud,
+  History,
   LogOut,
   Monitor,
   RefreshCw,
@@ -701,6 +702,16 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                 overriddenMap={overriddenMap}
                 onResetOverride={(k) => void handleResetOverride(k)}
                 onChange={(value) => handlePatchStats('persist', value)}
+              />
+              <ToggleItem
+                icon={<History size={18} />}
+                label={t('stats_history')}
+                name="stats-history"
+                checked={Boolean(configState.stats?.history)}
+                overrideKey="stats.history"
+                overriddenMap={overriddenMap}
+                onResetOverride={(k) => void handleResetOverride(k)}
+                onChange={(value) => handlePatchStats('history', value)}
               />
               <ToggleItem
                 icon={<MdAltRoute size={18} aria-hidden />}

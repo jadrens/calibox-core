@@ -185,6 +185,7 @@ export function useConfigPage({
     (key: keyof CaliboxStatsConfig, value: boolean) => {
       const prevStats = configState.stats ?? {
         persist: false,
+        history: false,
         users: false,
         connections: true,
         apps: true,

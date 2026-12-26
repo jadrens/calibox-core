@@ -3,7 +3,9 @@ import { useAtomValue } from 'jotai';
 import * as React from 'react';
 
 import * as statsAPI from '~/api/stats';
-import type { MemorySample, StatsBucket, TrafficSample } from '~/api/stats';
+import type { MemorySample, StatsBucket, StatsScope, TrafficSample } from '~/api/stats';
+import * as historyAPI from '~/api/statsHistory';
+import type { HistoryQuery } from '~/api/statsHistory';
 import { t } from '~/misc/i18n';
 import { statFilterTextAtom, statSortAtom } from '~/store/stats';
 import { toast } from '~/store/toast';
@@ -18,13 +20,54 @@ export type TrafficPoint = {
   down: number;
 };
 
-export function useStatsQuery(apiConfig: ClashAPIConfig, autoRefresh: boolean) {
+export function useStatsQuery(apiConfig: ClashAPIConfig, scope: StatsScope, autoRefresh: boolean) {
   return useQuery({
-    queryKey: [STATS_QUERY_KEY, apiConfig],
-    queryFn: ({ signal }) => statsAPI.fetchStats(apiConfig, signal),
+    queryKey: [STATS_QUERY_KEY, apiConfig, scope],
+    queryFn: ({ signal }) => statsAPI.fetchStats(apiConfig, scope, signal),
     placeholderData: keepPreviousData,
     refetchInterval: autoRefresh ? 2000 : false,
   });
+}
+
+const HISTORY_QUERY_KEY = '/stats/history';
+
+export function useHistoryQuery(
+  apiConfig: ClashAPIConfig,
+  query: HistoryQuery | null,
+  autoRefresh: boolean,
+) {
+  return useQuery({
+    queryKey: [HISTORY_QUERY_KEY, apiConfig, query],
+    queryFn: ({ signal }) =>
+      query ? historyAPI.fetchStatsHistory(apiConfig, query, signal) : null,
+    enabled: query !== null,
+    placeholderData: keepPreviousData,
+    refetchInterval: autoRefresh ? 15_000 : false,
+  });
+}
+
+export function useHistoryActions(apiConfig: ClashAPIConfig) {
+  const queryClient = useQueryClient();
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: [HISTORY_QUERY_KEY, apiConfig] });
+    void queryClient.invalidateQueries({ queryKey: [STATS_QUERY_KEY, apiConfig] });
+  };
+  const onError = (err: unknown) =>
+    toast('error', err instanceof Error ? err.message : String(err));
+  const enable = useMutation({
+    mutationFn: (persist: boolean) => historyAPI.enableStatsHistory(apiConfig, persist),
+    onSuccess: refresh,
+    onError,
+  });
+  const clear = useMutation({
+    mutationFn: () => historyAPI.clearStatsHistory(apiConfig),
+    onSuccess: () => {
+      toast('success', t('history_deleted'));
+      refresh();
+    },
+    onError,
+  });
+  return { enable, clear };
 }
 
 export function useResetStats(apiConfig: ClashAPIConfig, onResetLocal?: () => void) {

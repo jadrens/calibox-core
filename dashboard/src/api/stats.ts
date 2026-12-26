@@ -5,8 +5,12 @@ const statsEndpoint = '/stats';
 const trafficEndpoint = '/traffic';
 const memoryEndpoint = '/memory';
 
+/** all 含 stat.db 中保存的流量，runtime 只算内核本次启动以来 */
+export type StatsScope = 'all' | 'runtime';
+
 export type StatsConfigFlags = {
   persist: boolean;
+  history: boolean;
   users: boolean;
   connections: boolean;
   apps: boolean;
@@ -24,6 +28,7 @@ export type StatsBucket = {
 
 export type StatsResponse = {
   config: StatsConfigFlags;
+  startedAt?: string;
   uploadTotal: number;
   downloadTotal: number;
   up: number;
@@ -93,10 +98,12 @@ function normalizeStats(raw: unknown): StatsResponse {
   return {
     config: {
       persist: Boolean(cfgRaw.persist),
+      history: Boolean(cfgRaw.history),
       users: Boolean(cfgRaw.users),
       connections: Boolean(cfgRaw.connections),
       apps: Boolean(cfgRaw.apps),
     },
+    startedAt: typeof obj.startedAt === 'string' ? obj.startedAt : undefined,
     uploadTotal: toFiniteNumber(obj.uploadTotal),
     downloadTotal: toFiniteNumber(obj.downloadTotal),
     up: toFiniteNumber(obj.up),
@@ -114,10 +121,11 @@ function normalizeStats(raw: unknown): StatsResponse {
 
 export async function fetchStats(
   apiConfig: ClashAPIConfig,
+  scope: StatsScope,
   signal?: AbortSignal,
 ): Promise<StatsFetchResult> {
   const { url, init } = getURLAndInit(apiConfig);
-  const res = await fetch(url + statsEndpoint, { ...init, signal });
+  const res = await fetch(`${url}${statsEndpoint}?scope=${scope}`, { ...init, signal });
   if (res.status === 404 || res.status === 501) {
     return { supported: false, data: null };
   }

@@ -143,6 +143,7 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'unified-delay': 'unified_delay',
   'allow-lan': 'allow_lan',
   'stats.persist': 'stats_persist',
+  'stats.history': 'stats_history',
   'stats.connections': 'stats_connections',
   'stats.apps': 'stats_apps',
   'stats.users': 'stats_users',
