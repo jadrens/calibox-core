@@ -240,6 +240,14 @@ async fn open(client: &dyn Handler, host: &str, order: u8) -> Result<Stream> {
     Ok(stream)
 }
 
+/// All that the website sends. The connection is closed afterwards.
+async fn fetch(client: &dyn Handler, host: &str, order: u8) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut stream = open(client, host, order).await?;
+    stream.read_to_end(&mut data).await?;
+    Ok(data)
+}
+
 /// What the website measures with TCP and with the application, in milliseconds.
 async fn round_trips(client: &dyn Handler) -> Result<(f64, f64)> {
     let mut stream = open(client, SITE, b'r').await?;
@@ -307,19 +315,11 @@ async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
     let (address, serving) = server(tcp.clone(), pool).await?;
     let client = client(address, tcp, USER)?;
 
-    let mut text = String::new();
-    let mut stream = open(&client, SITE, b'p').await?;
-    stream.read_to_string(&mut text).await?;
-    assert_eq!(text, OWN);
-    let mut stream = open(&client, SITE_V6, b'p').await?;
-    text.clear();
-    stream.read_to_string(&mut text).await?;
-    assert_eq!(text, "2001:db8::1");
+    assert_eq!(fetch(&client, SITE, b'p').await?, OWN.as_bytes());
+    assert_eq!(fetch(&client, SITE_V6, b'p').await?, b"2001:db8::1");
 
     let start = Instant::now();
-    let mut data = Vec::new();
-    let mut stream = open(&client, SITE, b'd').await?;
-    stream.read_to_end(&mut data).await?;
+    let data = fetch(&client, SITE, b'd').await?;
     ensure!(data == pattern(DOWNLOAD), "the download is damaged");
     println!("download: {:?}", start.elapsed());
     let start = Instant::now();
