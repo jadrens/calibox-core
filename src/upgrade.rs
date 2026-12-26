@@ -12,7 +12,8 @@ use tempfile::{Builder, NamedTempFile};
 use zip::ZipArchive;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const PREFLIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 const MAX_CORE_BYTES: u64 = 128 * 1024 * 1024;
@@ -80,18 +81,28 @@ const GEO_FILES: [(&str, &str, GeoFileKind); 3] = [
     ("asn", "ASN.mmdb", GeoFileKind::Asn),
 ];
 
-const DEFAULT_GEO_URLS: [(&str, &str); 3] = [
+/// The second address is for networks that block the first one.
+const DEFAULT_GEO_URLS: [(&str, [&str; 2]); 3] = [
     (
         "geoip",
-        "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+        [
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+        ],
     ),
     (
         "geosite",
-        "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+        [
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+        ],
     ),
     (
         "asn",
-        "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/GeoLite2-ASN.mmdb",
+        [
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/GeoLite2-ASN.mmdb",
+            "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/GeoLite2-ASN.mmdb",
+        ],
     ),
 ];
 
@@ -132,38 +143,83 @@ fn fetch_missing_geo(
     updates: &Updates,
     resolver: Option<&calibox_dns::Resolver>,
 ) -> Result<()> {
-    let (kind, ..) = GEO_FILES
+    let (kind, file, format) = GEO_FILES
         .into_iter()
         .find(|(_, file, _)| *file == missing.name)
         .context("unknown database")?;
-    let mut sources = updates.clone();
-    let source = match kind {
-        "geoip" => &mut sources.geoip,
-        "geosite" => &mut sources.geosite,
-        _ => &mut sources.asn,
-    };
-    source.get_or_insert_with(|| Artifact {
-        url: DEFAULT_GEO_URLS
+    let own = updates.sources().find(|(name, _)| *name == kind);
+    let sources: Vec<Artifact> = match own {
+        Some((_, source)) => vec![source.clone()],
+        None => DEFAULT_GEO_URLS
             .into_iter()
-            .find_map(|(name, url)| (name == kind).then(|| url.to_owned()))
-            .unwrap_or_default(),
-        ..Default::default()
-    });
-    tracing::info!(file = missing.name, "downloading a missing database");
+            .filter(|(name, _)| *name == kind)
+            .flat_map(|(_, urls)| urls)
+            .map(|url| Artifact {
+                url: url.to_owned(),
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let fetch = async |resolver| {
+        fs::create_dir_all(&missing.dir)?;
+        let client = build_client(resolver)?;
+        let mut result = Err(anyhow!("no source"));
+        for source in &sources {
+            log_progress(file, 0, 0);
+            result = fetch_geo(&client, source, file, format, &missing.dir, true).await;
+            match &result {
+                Ok(_) => break,
+                Err(error) => tracing::warn!(
+                    file,
+                    error = %format!("{error:#}"),
+                    "database download failed"
+                ),
+            }
+        }
+        result?.persist(geo_destination(&missing.dir, file)?)?;
+        tracing::info!(file, "database installed");
+        Ok(())
+    };
     let handle = resolver.and_then(|_| tokio::runtime::Handle::try_current().ok());
     std::thread::scope(|scope| {
         scope
             .spawn(|| match handle {
-                Some(handle) => handle.block_on(sources.apply_geo(kind, &missing.dir, resolver)),
+                Some(handle) => handle.block_on(fetch(resolver)),
                 None => tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(sources.apply_geo(kind, &missing.dir, None)),
+                    .block_on(fetch(None)),
             })
             .join()
             .map_err(|_| anyhow!("database download panicked"))?
     })
-    .map(|_| ())
+}
+
+/// The apps look for this line to show the progress. `total` is 0 if it is not known.
+fn log_progress(file: &str, received: u64, total: u64) {
+    tracing::info!(file, received, total, "downloading a missing database");
+}
+
+/// Downloads a database next to its destination and checks it.
+async fn fetch_geo(
+    client: &Client,
+    source: &Artifact,
+    file: &'static str,
+    format: GeoFileKind,
+    data_dir: &Path,
+    progress: bool,
+) -> Result<NamedTempFile> {
+    let progress = progress.then_some(file);
+    let tmp = download(client, source, MAX_GEO_BYTES, data_dir, progress).await?;
+    // A 200 response is not proof of geo data (mirror error pages, truncated bodies). Decode
+    // every candidate before it can replace the installed file.
+    tokio::task::spawn_blocking(move || {
+        calibox_route::validate_geo_file(tmp.path(), format)
+            .with_context(|| format!("downloaded {file} is not valid"))?;
+        Ok(tmp)
+    })
+    .await
+    .context("geo validation task failed")?
 }
 
 /// Whether an update changes what the router has loaded. `geo` stands for all databases.
@@ -263,7 +319,7 @@ impl Upgrade for Updates {
             .filter(|p| !p.as_os_str().is_empty())
             .context("core executable has no parent directory")?;
         let client = build_client(resolver)?;
-        let tmp = download(&client, artifact, MAX_CORE_BYTES, parent).await?;
+        let tmp = download(&client, artifact, MAX_CORE_BYTES, parent, None).await?;
         verify_platform_binary(tmp.path())?;
         if files_identical(tmp.path(), target_exe) && has_executable_permissions(target_exe) {
             return Ok(false);
@@ -300,16 +356,8 @@ impl Upgrade for Updates {
         let downloads = files.into_iter().map(|(artifact, file, format)| {
             let client = &client;
             async move {
-                let tmp = download(client, artifact, MAX_GEO_BYTES, data_dir).await?;
-                // A 200 response is not proof of geo data (mirror error pages, truncated
-                // bodies). Decode every candidate before it can replace the installed file.
-                tokio::task::spawn_blocking(move || {
-                    calibox_route::validate_geo_file(tmp.path(), format)
-                        .with_context(|| format!("downloaded {file} is not valid"))?;
-                    anyhow::Ok((tmp, file))
-                })
-                .await
-                .context("geo validation task failed")?
+                let tmp = fetch_geo(client, artifact, file, format, data_dir, false).await?;
+                anyhow::Ok((tmp, file))
             }
         });
         let mut changed = Vec::new();
@@ -346,7 +394,7 @@ impl Upgrade for Updates {
             .with_context(|| format!("create ui parent dir {}", parent.display()))?;
 
         let client = build_client(resolver)?;
-        let zip_tmp = download(&client, artifact, MAX_UI_ZIP_BYTES, &parent).await?;
+        let zip_tmp = download(&client, artifact, MAX_UI_ZIP_BYTES, &parent, None).await?;
         let staging = Builder::new()
             .prefix(".ui-staging-")
             .tempdir_in(&parent)
@@ -503,6 +551,7 @@ fn build_client(resolver: Option<&calibox_dns::Resolver>) -> Result<Client> {
             attempt.follow()
         }))
         .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .timeout(REQUEST_TIMEOUT);
     if let Some(resolver) = resolver {
         builder = builder.dns_resolver(Arc::new(UpdateDnsResolver(resolver.clone())));
@@ -544,6 +593,7 @@ async fn download(
     artifact: &Artifact,
     max_bytes: u64,
     temp_dir: &Path,
+    progress: Option<&str>,
 ) -> Result<NamedTempFile> {
     let url = validate_url(&artifact.url)?;
 
@@ -563,7 +613,9 @@ async fn download(
     }
 
     let mut tmp = NamedTempFile::new_in(temp_dir).context("create temp file")?;
+    let size = resp.content_length().unwrap_or(0);
     let mut total: u64 = 0;
+    let mut logged = std::time::Instant::now();
 
     while let Some(chunk) = resp.chunk().await.context("read download chunk")? {
         total = total
@@ -575,6 +627,12 @@ async fn download(
         tmp.as_file_mut()
             .write_all(&chunk)
             .context("write temp file")?;
+        if let Some(file) = progress
+            && logged.elapsed() >= Duration::from_secs(1)
+        {
+            logged = std::time::Instant::now();
+            log_progress(file, total, size);
+        }
     }
 
     if total == 0 {
@@ -1157,7 +1215,9 @@ mod tests {
             url: format!("{base}/redirect"),
             ..Default::default()
         };
-        let downloaded = download(&client, &redir, 1024, dir.path()).await.unwrap();
+        let downloaded = download(&client, &redir, 1024, dir.path(), None)
+            .await
+            .unwrap();
         assert_eq!(fs::read(downloaded.path()).unwrap(), b"hello");
 
         let bad_redir = Artifact {
@@ -1165,7 +1225,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            download(&client, &bad_redir, 1024, dir.path())
+            download(&client, &bad_redir, 1024, dir.path(), None)
                 .await
                 .is_err()
         );
@@ -1174,7 +1234,11 @@ mod tests {
             url: format!("{base}/real"),
             ..Default::default()
         };
-        assert!(download(&client, &too_big, 4, dir.path()).await.is_err());
+        assert!(
+            download(&client, &too_big, 4, dir.path(), None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -1737,7 +1801,6 @@ mod tests {
             Some(Artifact {
                 url: url.into(),
                 interval: UpdateInterval::from_secs(secs).unwrap(),
-                ..Default::default()
             })
         };
         let ok = Updates {
@@ -1840,7 +1903,7 @@ mod tests {
 
         let dns_cfg: calibox_dns::Config = serde_json::from_value(serde_json::json!({
             "enable": false,
-            "enable-ipv6": false,
+            "ipv6": false,
             "update-ns": [format!("udp://{dns_addr}")]
         }))
         .unwrap();
