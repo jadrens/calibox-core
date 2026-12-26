@@ -868,7 +868,8 @@ fn poly1305_tag_aad(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; AEAD_
 }
 
 /// Constant-time 64-bit `u128` radix-2^44 RFC 8439 Poly1305 AEAD construction.
-fn poly1305_donna64_aad(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; AEAD_TAG_LEN] {
+#[inline]
+pub fn poly1305_donna64_aad(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; AEAD_TAG_LEN] {
     const MASK44: u64 = (1u64 << 44) - 1;
     const MASK42: u64 = (1u64 << 42) - 1;
 
@@ -984,7 +985,7 @@ fn poly1305_donna64_aad(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; A
 }
 
 #[inline(always)]
-fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+pub fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v0 = v0.wrapping_add(*v1);
     *v1 = v1.rotate_left(13);
     *v1 ^= *v0;

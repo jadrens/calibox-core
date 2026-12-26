@@ -24,6 +24,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use calibox_adtp::crypto::{poly1305_donna64_aad, sipround};
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use bytes::{BufMut, BytesMut};
@@ -251,138 +253,7 @@ fn increment_nonce(nonce: &mut [u8; NONCE_LEN]) {
 
 #[inline]
 fn poly1305_tag(otk: &[u8; 32], ciphertext: &[u8]) -> [u8; TAG_LEN] {
-    poly1305_donna64(otk, ciphertext)
-}
-
-/// Constant-time 64-bit `u128` radix-2^44 RFC 8439 Poly1305 (empty AAD) for non-AVX2 CPUs.
-fn poly1305_donna64(otk: &[u8; 32], ciphertext: &[u8]) -> [u8; TAG_LEN] {
-    const MASK44: u64 = (1u64 << 44) - 1;
-    const MASK42: u64 = (1u64 << 42) - 1;
-
-    let t0 = u64::from_le_bytes(otk[0..8].try_into().unwrap()) & 0x0fff_fffc_0fff_ffff;
-    let t1 = u64::from_le_bytes(otk[8..16].try_into().unwrap()) & 0x0fff_fffc_0fff_fffc;
-
-    let r0 = t0 & MASK44;
-    let r1 = ((t0 >> 44) | (t1 << 20)) & MASK44;
-    let r2 = (t1 >> 24) & MASK42;
-    let s1 = r1 * 20;
-    let s2 = r2 * 20;
-
-    let mut h0 = 0u64;
-    let mut h1 = 0u64;
-    let mut h2 = 0u64;
-
-    #[inline(always)]
-    fn absorb_block(
-        blk: &[u8; 16],
-        h0: &mut u64,
-        h1: &mut u64,
-        h2: &mut u64,
-        r: (u64, u64, u64, u64, u64),
-    ) {
-        let (r0, r1, r2, s1, s2) = r;
-        let m0 = u64::from_le_bytes(blk[0..8].try_into().unwrap());
-        let m1 = u64::from_le_bytes(blk[8..16].try_into().unwrap());
-        *h0 += m0 & MASK44;
-        *h1 += ((m0 >> 44) | (m1 << 20)) & MASK44;
-        *h2 += ((m1 >> 24) & MASK42) | (1u64 << 40);
-
-        let d0 = u128::from(*h0) * u128::from(r0)
-            + u128::from(*h1) * u128::from(s2)
-            + u128::from(*h2) * u128::from(s1);
-        let mut d1 = u128::from(*h0) * u128::from(r1)
-            + u128::from(*h1) * u128::from(r0)
-            + u128::from(*h2) * u128::from(s2);
-        let mut d2 = u128::from(*h0) * u128::from(r2)
-            + u128::from(*h1) * u128::from(r1)
-            + u128::from(*h2) * u128::from(r0);
-
-        let mut c = (d0 >> 44) as u64;
-        *h0 = (d0 as u64) & MASK44;
-        d1 += u128::from(c);
-        c = (d1 >> 44) as u64;
-        *h1 = (d1 as u64) & MASK44;
-        d2 += u128::from(c);
-        c = (d2 >> 42) as u64;
-        *h2 = (d2 as u64) & MASK42;
-        *h0 += c * 5;
-        c = *h0 >> 44;
-        *h0 &= MASK44;
-        *h1 += c;
-    }
-
-    let r_tuple = (r0, r1, r2, s1, s2);
-    let mut chunks = ciphertext.chunks_exact(16);
-    for chunk in &mut chunks {
-        let blk: &[u8; 16] = chunk.try_into().unwrap();
-        absorb_block(blk, &mut h0, &mut h1, &mut h2, r_tuple);
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut padded = [0u8; 16];
-        padded[..rem.len()].copy_from_slice(rem);
-        absorb_block(&padded, &mut h0, &mut h1, &mut h2, r_tuple);
-    }
-
-    let mut lens = [0u8; 16];
-    lens[8..16].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
-    absorb_block(&lens, &mut h0, &mut h1, &mut h2, r_tuple);
-
-    let mut c = h1 >> 44;
-    h1 &= MASK44;
-    h2 += c;
-    c = h2 >> 42;
-    h2 &= MASK42;
-    h0 += c * 5;
-    c = h0 >> 44;
-    h0 &= MASK44;
-    h1 += c;
-    c = h1 >> 44;
-    h1 &= MASK44;
-    h2 += c;
-    c = h2 >> 42;
-    h2 &= MASK42;
-    h0 += c * 5;
-    c = h0 >> 44;
-    h0 &= MASK44;
-    h1 += c;
-
-    let mut g0 = h0.wrapping_add(5);
-    c = g0 >> 44;
-    g0 &= MASK44;
-    let mut g1 = h1.wrapping_add(c);
-    c = g1 >> 44;
-    g1 &= MASK44;
-    let g2 = h2.wrapping_add(c).wrapping_sub(1u64 << 42);
-
-    let mask = (g2 >> 63).wrapping_sub(1);
-    h0 = (h0 & !mask) | (g0 & mask);
-    h1 = (h1 & !mask) | (g1 & mask);
-    h2 = (h2 & !mask) | ((g2 & MASK42) & mask);
-
-    let h_lo = h0 | (h1 << 44);
-    let h_hi = (h1 >> 20) | (h2 << 24);
-    let acc = (u128::from(h_hi) << 64) | u128::from(h_lo);
-    let pad_s = u128::from_le_bytes(otk[16..32].try_into().unwrap());
-    acc.wrapping_add(pad_s).to_le_bytes()
-}
-
-#[inline(always)]
-fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
-    *v0 = v0.wrapping_add(*v1);
-    *v1 = v1.rotate_left(13);
-    *v1 ^= *v0;
-    *v0 = v0.rotate_left(32);
-    *v2 = v2.wrapping_add(*v3);
-    *v3 = v3.rotate_left(16);
-    *v3 ^= *v2;
-    *v0 = v0.wrapping_add(*v3);
-    *v3 = v3.rotate_left(21);
-    *v3 ^= *v0;
-    *v2 = v2.wrapping_add(*v1);
-    *v1 = v1.rotate_left(17);
-    *v1 ^= *v2;
-    *v2 = v2.rotate_left(32);
+    poly1305_donna64_aad(otk, &[], ciphertext)
 }
 
 /// 64-bit SipHash-1-3 frame authenticator over `(seq_u64 || prefix || ciphertext)`.
