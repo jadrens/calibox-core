@@ -66,6 +66,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
         | "bind-address"
         | "find-process"
         | "external-controller" => value.is_string(),
+        "mode-switch-behavior" => matches!(value.as_str(), Some("reset-conn" | "keep-conn")),
         "mode-list" => strings(value),
         "dns" => {
             let Some(dns) = value.as_object_mut() else {
@@ -301,5 +302,17 @@ mod tests {
         assert!(out["perf"].get("list").is_none());
         assert!(out["perf"].get("empty").is_none());
         assert!(out.get("secret").is_none());
+    }
+
+    #[test]
+    fn configs_whitelist_preserves_valid_mode_switch_behavior() {
+        for valid in ["reset-conn", "keep-conn"] {
+            let out = configs(json!({ "mode-switch-behavior": valid })).unwrap();
+            assert_eq!(out["mode-switch-behavior"], valid);
+        }
+        for invalid in [json!("trans-conn"), json!("bogus"), json!(123)] {
+            let out = configs(json!({ "mode-switch-behavior": invalid })).unwrap();
+            assert!(out.get("mode-switch-behavior").is_none());
+        }
     }
 }

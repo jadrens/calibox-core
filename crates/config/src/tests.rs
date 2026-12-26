@@ -26,6 +26,10 @@ route:
 
     let minimal = Config::parse(Path::new("cfg.yaml"), &base("")).unwrap();
     assert_eq!(minimal.config.mode, Mode::Rule);
+    assert_eq!(
+        minimal.config.mode_switch_behavior,
+        ModeSwitchBehavior::ResetConn
+    );
     assert!(!minimal.config.persist.runtime_config);
     assert!(!minimal.config.persist.test_history);
     assert!(minimal.config.persist.route && minimal.mitm.persist && minimal.capture.persist);
@@ -41,6 +45,7 @@ route:
 config:
   data-dir: ./state
   mode: global
+  mode-switch-behavior: keep-conn
   persist:
     test-history: true
     runtime-config: true
@@ -61,6 +66,30 @@ api:
     assert_eq!(full.api.secret.as_deref(), Some("test-secret"));
     assert_eq!(full.api.ui, Some(PathBuf::from("dir/./dashboard")));
     assert_eq!(full.config.mode, Mode::Global);
+    assert_eq!(
+        full.config.mode_switch_behavior,
+        ModeSwitchBehavior::KeepConn
+    );
+    assert_eq!(
+        Config::parse(
+            Path::new("cfg.yaml"),
+            &base("config:\n  mode-switch-behavior: reset-conn")
+        )
+        .unwrap()
+        .config
+        .mode_switch_behavior,
+        ModeSwitchBehavior::ResetConn
+    );
+    for invalid in ["trans-conn", "bogus"] {
+        assert!(
+            Config::parse(
+                Path::new("cfg.yaml"),
+                &base(&format!("config:\n  mode-switch-behavior: {invalid}"))
+            )
+            .is_err(),
+            "expected invalid mode-switch-behavior {invalid:?} to fail"
+        );
+    }
     assert!(full.config.persist.runtime_config);
     assert!(full.config.persist.test_history);
     assert!(full.config.updates.core.is_some());

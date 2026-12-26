@@ -16,6 +16,7 @@ config:
 config:
   data-dir: .                                    # Directory for databases, Geo data, rule files and scripts. Default: .
   mode: rule                                     # rule | global | direct. Default: rule
+  mode-switch-behavior: reset-conn               # reset-conn | keep-conn. Default: reset-conn
   log-level: info                                # debug | info | warning | error | silent. Default: info
   # enable-unified-delay: false                  # Delay tests leave out the handshakes. Default: false
   # persist:
@@ -64,6 +65,13 @@ The routing mode. Default value is `rule`. Available values:
 - `rule`: follows the routing rules.
 - `global`: sends all traffic to the `GLOBAL` group.
 - `direct`: connects directly.
+
+**`mode-switch-behavior`**: `string`
+
+How existing TCP/UDP connections are handled when `mode` (`rule`, `global`, `direct`) changes. Default value is `reset-conn`. Available values:
+
+- `reset-conn`: disconnects existing connections so applications reconnect using the new mode.
+- `keep-conn`: keeps existing connections on their original outbounds; only new connections use the new mode.
 
 **`log-level`**: `string`
 

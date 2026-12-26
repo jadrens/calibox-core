@@ -808,6 +808,9 @@ impl Dispatcher {
         let pipe = self.pipeline.load();
         let original_v4 = pre.original.map(|s| s.is_ipv4());
         let is_fake_ip = pre.is_fake_ip;
+        // Acquire close token before dispatch so a concurrent mode switch cannot race
+        // an old-mode decision onto the post-switch cancellation token.
+        let close = self.flow_close_token();
         let decision = self
             .dispatch(&mut flow, pre, "udp", sniffed, detection)
             .await?;
@@ -815,7 +818,6 @@ impl Dispatcher {
         let relookup = decision.relookup.clone();
         // Only matters for DIRECT, which gets the address if there is a choice.
         let preserve_dest = is_fake_ip || (relookup.is_none() && flow.target.host.ip().is_none());
-        let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
             &decision.chains,
             self.dialers.entry_id(&decision.chains[0]),
@@ -842,6 +844,7 @@ impl Dispatcher {
         let mut decision = Some(decision);
         let mut mappings = mappings;
         let mut meter: Option<crate::stats::Meter> = None;
+        let mut cancel_aware = false;
         for stage in pipe.udp_session_layers {
             match stage {
                 crate::pipeline::UdpLayerStage::SwitchUdp => {
@@ -878,6 +881,7 @@ impl Dispatcher {
                             meter = Some(m);
                         }
                         session = Box::new(switch_udp);
+                        cancel_aware = true;
                     }
                 }
                 crate::pipeline::UdpLayerStage::AccountLimit => {
@@ -901,9 +905,16 @@ impl Dispatcher {
                             )
                         }
                     };
-                    session = self.stats.wrap_udp_with_meter(session, m);
+                    let (wrapped_session, wrapped) = self.stats.wrap_udp_with_meter(session, m);
+                    session = wrapped_session;
+                    if wrapped {
+                        cancel_aware = true;
+                    }
                 }
             }
+        }
+        if !cancel_aware {
+            session = Box::new(crate::switch::CancelAwareUdp::new(session, close));
         }
         // Outermost, so datagrams dropped by the shaper are neither metered nor billed.
         if let Some(qos) = qos {

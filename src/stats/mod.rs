@@ -710,15 +710,15 @@ impl Stats {
         (self.ops().wrap_meter_tcp)(stream, meter)
     }
 
-    pub fn wrap_udp_with_meter(&self, session: Association, meter: Meter) -> Association {
+    pub fn wrap_udp_with_meter(&self, session: Association, meter: Meter) -> (Association, bool) {
         let flags = self.flags();
         if (!flags.connections && !flags.apps && !flags.users)
             || matches!(meter.inner, MeterInner::None)
         {
             drop(meter);
-            return session;
+            return (session, false);
         }
-        Box::new(MeteredUdp::new(session, meter))
+        (Box::new(MeteredUdp::new(session, meter)), true)
     }
 }
 

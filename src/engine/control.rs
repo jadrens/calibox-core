@@ -134,6 +134,7 @@ impl Control for Engine {
         let routing = self.routing.load();
         let mut config = self.public_config.clone();
         config["mode"] = json!(routing.mode);
+        config["mode-switch-behavior"] = json!(routing.mode_switch_behavior);
         config["log-level"] = json!(routing.log_level);
         config["find-process"] = json!(routing.process);
         config["sniffing"] = json!(routing.sniffing);
@@ -909,6 +910,16 @@ pub(super) fn parse_config_patch(
                     .map_err(|_| ControlError::Invalid)?;
                 next.mode = mode;
                 saved.mode = Some(mode);
+            }
+            "mode-switch-behavior" => {
+                let value = value
+                    .as_str()
+                    .ok_or(ControlError::Invalid)?
+                    .to_ascii_lowercase();
+                let behavior = serde_json::from_value(Value::String(value))
+                    .map_err(|_| ControlError::Invalid)?;
+                next.mode_switch_behavior = behavior;
+                saved.mode_switch_behavior = Some(behavior);
             }
             "log-level" => {
                 let value = value

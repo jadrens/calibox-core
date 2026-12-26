@@ -16,6 +16,7 @@ config:
 config:
   data-dir: .                                    # 存放数据库、Geo 数据、规则文件和脚本的目录．默认：.
   mode: rule                                     # rule | global | direct．默认：rule
+  mode-switch-behavior: reset-conn               # reset-conn | keep-conn．默认：reset-conn
   log-level: info                                # debug | info | warning | error | silent．默认：info
   # enable-unified-delay: false                  # 测速时不计握手耗时．默认：false
   # persist:
@@ -64,6 +65,13 @@ config:
 - `rule`：按 `route` 匹配．
 - `global`：全部流量走 `GLOBAL` 组．
 - `direct`：全部流量直连．
+
+**`mode-switch-behavior`**: `string`
+
+切换 `mode`（`rule`、`global`、`direct`）时，如何处理已有的 TCP/UDP 连接．默认为 `reset-conn`．
+
+- `reset-conn`：断开已有连接，由应用重新连接并按新模式路由．
+- `keep-conn`：已有连接继续使用旧出站，新连接按新模式路由．
 
 **`log-level`**: `string`
 

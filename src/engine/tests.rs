@@ -391,6 +391,7 @@ mod patch_tests {
     fn default_routing() -> Routing {
         Routing {
             mode: calibox_config::Mode::Rule,
+            mode_switch_behavior: calibox_config::ModeSwitchBehavior::ResetConn,
             log_level: LogLevel::Info,
             process: FindMode::OnDemand,
             sniffing: true,
@@ -446,6 +447,39 @@ mod patch_tests {
             Some(calibox_dns::AllocationMode::Sequential)
         );
 
+        let (next, saved, _) =
+            parse_config_patch(&json!({"mode-switch-behavior": "keep-conn"}), base).unwrap();
+        assert_eq!(
+            next.mode_switch_behavior,
+            calibox_config::ModeSwitchBehavior::KeepConn
+        );
+        assert_eq!(
+            saved.mode_switch_behavior,
+            Some(calibox_config::ModeSwitchBehavior::KeepConn)
+        );
+
+        let (next, saved, _) =
+            parse_config_patch(&json!({"mode-switch-behavior": "KEEP-CONN"}), base).unwrap();
+        assert_eq!(
+            next.mode_switch_behavior,
+            calibox_config::ModeSwitchBehavior::KeepConn
+        );
+        assert_eq!(
+            saved.mode_switch_behavior,
+            Some(calibox_config::ModeSwitchBehavior::KeepConn)
+        );
+
+        let (next, saved, _) =
+            parse_config_patch(&json!({"mode-switch-behavior": "reset-conn"}), next).unwrap();
+        assert_eq!(
+            next.mode_switch_behavior,
+            calibox_config::ModeSwitchBehavior::ResetConn
+        );
+        assert_eq!(
+            saved.mode_switch_behavior,
+            Some(calibox_config::ModeSwitchBehavior::ResetConn)
+        );
+
         let (_, saved, _) = parse_config_patch(
             &json!({"stats": {"persist": true, "users": false, "connections": true, "apps": false}, "persist-runtime-config": true}),
             base,
@@ -459,6 +493,9 @@ mod patch_tests {
 
         for bad in [
             json!({}),
+            json!({"mode-switch-behavior": "trans-conn"}),
+            json!({"mode-switch-behavior": "bogus"}),
+            json!({"mode-switch-behavior": true}),
             json!({"persist-runtime-config": "true"}),
             json!({"tun": true}),
             json!({"tun": {}}),
@@ -1438,6 +1475,357 @@ route:
         assert!(
             close.is_cancelled(),
             "transitive dependents must be reset on a dialer switch"
+        );
+        Ok(())
+    }
+
+    fn apply_patch(engine: &Engine, patch: Value) -> Result<(), ControlError> {
+        let (next, saved, _) = parse_config_patch(&patch, engine.routing.load())?;
+        engine.apply_config_switches(next, &saved, true)
+    }
+
+    async fn spawn_tcp_echo() -> Result<u16> {
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(tcp_port)
+    }
+
+    async fn spawn_udp_echo() -> Result<u16> {
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp_srv.local_addr()?.port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+        Ok(udp_port)
+    }
+
+    async fn spawn_tag_tcp_server(tag: &'static [u8]) -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.write_all(tag).await;
+            }
+        });
+        Ok(port)
+    }
+
+    #[tokio::test]
+    async fn configs_snapshot_exposes_mode_switch_behavior_and_reflects_patches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let make_cfg = |extra: &str| -> Result<Config> {
+            let yaml = format!(
+                r#"config:
+  data-dir: '{}'
+{extra}inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:1080'
+dns:
+  enable: false
+route:
+  - MATCH,DIRECT
+"#,
+                dir.path().display()
+            );
+            Config::parse(&dir.path().join("cfg.yaml"), &yaml)
+        };
+
+        let def_engine = Engine::build(&make_cfg("")?, Arc::new(Native), false, None)?;
+        assert_eq!(
+            Control::configs(&def_engine)["mode-switch-behavior"],
+            "reset-conn"
+        );
+        apply_patch(&def_engine, json!({"mode-switch-behavior": "keep-conn"})).unwrap();
+        assert_eq!(
+            Control::configs(&def_engine)["mode-switch-behavior"],
+            "keep-conn"
+        );
+
+        let keep_engine = Engine::build(
+            &make_cfg("  mode-switch-behavior: keep-conn\n")?,
+            Arc::new(Native),
+            false,
+            None,
+        )?;
+        assert_eq!(
+            Control::configs(&keep_engine)["mode-switch-behavior"],
+            "keep-conn"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mode_switch_reset_conn_cancels_active_and_inflight_flows_and_routes_new_mode()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let slow_port = slow_listener.local_addr()?.port();
+        let _slow_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = slow_listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let tcp_port = spawn_tcp_echo().await?;
+        let udp_port = spawn_udp_echo().await?;
+        let tag_direct_port = spawn_tag_tcp_server(b"DIRECT").await?;
+        let client_port = free_port().await?;
+
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+  mode: rule
+stats:
+  persist: false
+  users: false
+  connections: false
+  apps: false
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-slow
+    type: socks5
+    server: 127.0.0.1
+    port: {slow_port}
+groups:
+  - name: GLOBAL
+    type: select
+    proxies: [node-a, node-slow, DIRECT]
+dns:
+  enable: false
+route:
+  - DST-PORT,{tag_direct_port},REJECT
+  - MATCH,node-a
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. rule -> direct cancels active Handler::connect, relay_tcp, and proxied UDP.
+        let mut conn_stream = Handler::connect(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        conn_stream.write_all(b"ping").await?;
+        let mut pong = [0u8; 4];
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"ping");
+
+        let mut udp_assoc = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .expect("UDP association");
+        udp_assoc.send(b"u1".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u1");
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let relay_handle = {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let mut relay_client = TcpStream::connect(l.local_addr()?).await?;
+            let (sock, _) = l.accept().await?;
+            let eng = engine.clone();
+            let task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    sock,
+                    test_flow("127.0.0.1", tcp_port),
+                    calibox_transport::TcpReply::default(),
+                )
+                .await
+            });
+            relay_client.write_all(b"rel!").await?;
+            let mut out = [0u8; 4];
+            relay_client.read_exact(&mut out).await?;
+            assert_eq!(&out, b"rel!");
+            (relay_client, task)
+        };
+
+        // No-op switch (rule -> rule) must NOT disconnect active flows.
+        apply_patch(&engine, json!({"mode": "rule"})).unwrap();
+        conn_stream.write_all(b"noop").await?;
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"noop");
+        udp_assoc.send(b"u2".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u2");
+
+        let blocked_tcp = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            conn_stream.read(&mut buf).await
+        });
+        let blocked_udp = tokio::spawn(async move { udp_assoc.recv().await });
+        tokio::task::yield_now().await;
+
+        apply_patch(&engine, json!({"mode": "direct"})).unwrap();
+        assert!(timeout(Duration::from_secs(1), blocked_tcp).await??.is_err());
+        assert!(timeout(Duration::from_secs(1), blocked_udp).await??.is_err());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (mut relay_client, relay_task) = relay_handle;
+            let mut buf = [0u8; 16];
+            let n = timeout(Duration::from_secs(1), relay_client.read(&mut buf)).await??;
+            assert_eq!(n, 0, "relay_tcp must close on mode switch reset-conn");
+            assert!(timeout(Duration::from_secs(1), relay_task).await??.is_ok());
+        }
+
+        // New connection immediately routes under direct (bypasses REJECT rule).
+        let mut s = Handler::connect(&*engine, test_flow("127.0.0.1", tag_direct_port)).await?;
+        let mut tag = [0u8; 6];
+        s.read_exact(&mut tag).await?;
+        assert_eq!(&tag, b"DIRECT");
+        drop(s);
+
+        // 2. direct -> global cancels active DIRECT UDP even with stats.connections: false (CancelAwareUdp).
+        let mut direct_udp = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .expect("DIRECT UDP association");
+        direct_udp.send(b"d1".to_vec()).await?;
+        assert_eq!(direct_udp.recv().await?, b"d1");
+        let blocked_direct_udp = tokio::spawn(async move { direct_udp.recv().await });
+        tokio::task::yield_now().await;
+
+        apply_patch(&engine, json!({"mode": "global"})).unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), blocked_direct_udp)
+                .await??
+                .is_err(),
+            "DIRECT UDP must abort on mode switch reset-conn even without stats"
+        );
+
+        // 3. global -> rule cancels in-flight slow handshake immediately.
+        Control::select(&*engine, "GLOBAL", "node-slow").unwrap();
+        let eng_clone = engine.clone();
+        let inflight = tokio::spawn(async move {
+            Handler::open_tcp(&*eng_clone, test_flow("127.0.0.1", tcp_port)).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        apply_patch(&engine, json!({"mode": "rule"})).unwrap();
+        let inflight_res = timeout(Duration::from_millis(500), inflight).await??;
+        assert!(
+            inflight_res.is_err(),
+            "in-flight slow dial must abort on mode switch reset-conn"
+        );
+        // Rule REJECT is active again.
+        assert!(
+            Handler::connect(&*engine, test_flow("127.0.0.1", tag_direct_port))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mode_switch_keep_conn_preserves_existing_flows_and_routes_new_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let tcp_port = spawn_tcp_echo().await?;
+        let udp_port = spawn_udp_echo().await?;
+        let tag_direct_port = spawn_tag_tcp_server(b"DIRECT").await?;
+        let client_port = free_port().await?;
+
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+  mode: rule
+stats:
+  connections: false
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+dns:
+  enable: false
+route:
+  - DST-PORT,{tag_direct_port},REJECT
+  - MATCH,node-a
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // Open flows under rule mode (default mode-switch-behavior is reset-conn).
+        let (mut tcp, close) = Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        let mut udp = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .expect("UDP association");
+        tcp.write_all(b"keep").await?;
+        let mut buf = [0u8; 4];
+        tcp.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"keep");
+        udp.send(b"u1".to_vec()).await?;
+        assert_eq!(udp.recv().await?, b"u1");
+
+        // Atomic PATCH switching mode AND mode-switch-behavior to keep-conn must keep flows alive.
+        apply_patch(
+            &engine,
+            json!({"mode": "direct", "mode-switch-behavior": "keep-conn"}),
+        )
+        .unwrap();
+        assert!(!close.is_cancelled());
+        tcp.write_all(b"live").await?;
+        tcp.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"live");
+        udp.send(b"u2".to_vec()).await?;
+        assert_eq!(udp.recv().await?, b"u2");
+
+        // New connections use direct mode immediately.
+        let mut s = Handler::connect(&*engine, test_flow("127.0.0.1", tag_direct_port)).await?;
+        let mut tag = [0u8; 6];
+        s.read_exact(&mut tag).await?;
+        assert_eq!(&tag, b"DIRECT");
+
+        // Reverting mode override under keep-conn preserves existing flows.
+        let keep_remaining = crate::state::SavedRuntimeConfig {
+            mode_switch_behavior: Some(calibox_config::ModeSwitchBehavior::KeepConn),
+            ..Default::default()
+        };
+        engine
+            .apply_reverted_in_memory_state(&cfg, &keep_remaining)
+            .unwrap();
+        assert_eq!(engine.routing.load().mode, Mode::Rule);
+        assert!(!close.is_cancelled());
+
+        // Switching to global and reverting under reset-conn cancels existing flows.
+        apply_patch(&engine, json!({"mode": "global"})).unwrap();
+        assert!(!close.is_cancelled());
+        let reset_remaining = crate::state::SavedRuntimeConfig::default();
+        engine
+            .apply_reverted_in_memory_state(&cfg, &reset_remaining)
+            .unwrap();
+        assert_eq!(engine.routing.load().mode, Mode::Rule);
+        assert_eq!(
+            engine.routing.load().mode_switch_behavior,
+            calibox_config::ModeSwitchBehavior::ResetConn
+        );
+        assert!(
+            close.is_cancelled(),
+            "reverting mode override under reset-conn must cancel active flows"
         );
         Ok(())
     }

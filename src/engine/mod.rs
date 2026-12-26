@@ -10,7 +10,7 @@ mod tests;
 use crate::accounting::Account;
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
-use calibox_config::{Config, FindMode, LogLevel, Mode};
+use calibox_config::{Config, FindMode, LogLevel, Mode, ModeSwitchBehavior};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -33,6 +33,7 @@ type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
 #[derive(Clone, Copy)]
 struct Routing {
     mode: Mode,
+    mode_switch_behavior: ModeSwitchBehavior,
     log_level: LogLevel,
     process: FindMode,
     sniffing: bool,
@@ -63,6 +64,7 @@ impl Routing {
             | (process << 5)
             | (u32::from(self.sniffing) << 7)
             | (u32::from(self.unified_delay) << 8)
+            | (u32::from(self.mode_switch_behavior == ModeSwitchBehavior::KeepConn) << 9)
     }
 
     #[inline]
@@ -84,8 +86,14 @@ impl Routing {
             2 => FindMode::Off,
             _ => FindMode::OnDemand,
         };
+        let mode_switch_behavior = if ((bits >> 9) & 1) != 0 {
+            ModeSwitchBehavior::KeepConn
+        } else {
+            ModeSwitchBehavior::ResetConn
+        };
         Self {
             mode,
+            mode_switch_behavior,
             log_level,
             process,
             sniffing: ((bits >> 7) & 1) != 0,
@@ -94,9 +102,9 @@ impl Routing {
     }
 }
 
-/// Lock-free atomic snapshot of runtime routing flags (`mode`, `log_level`, `process`,
-/// `sniffing`, `unified_delay`). Eliminates per-connection `RwLock` read contention on
-/// hot TCP/UDP paths when sniffing/capture/MITM are disabled.
+/// Lock-free atomic snapshot of runtime routing flags (`mode`, `mode_switch_behavior`,
+/// `log_level`, `process`, `sniffing`, `unified_delay`). Eliminates per-connection `RwLock`
+/// read contention on hot TCP/UDP paths when sniffing/capture/MITM are disabled.
 struct AtomicRouting(AtomicU32);
 
 impl AtomicRouting {
@@ -167,9 +175,16 @@ pub(crate) struct Dispatcher {
     dialers: Arc<crate::dialer::Dialers>,
     switches: crate::switch::SwitchRegistry,
     routing: Arc<AtomicRouting>,
+    mode_cancel: Arc<parking_lot::RwLock<calibox_transport::CancellationToken>>,
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
     relay_buffer_size: usize,
+}
+
+impl Dispatcher {
+    pub(crate) fn flow_close_token(&self) -> calibox_transport::CancellationToken {
+        self.mode_cancel.read().child_token()
+    }
 }
 
 /// Compiles the rules of `dns.fake-ip-filter` and `dns.dns-filter`.
@@ -230,6 +245,7 @@ pub struct Engine {
     probes: tokio::sync::Semaphore,
     hc_wake: Arc<tokio::sync::Notify>,
     routing: Arc<AtomicRouting>,
+    mode_cancel: Arc<parking_lot::RwLock<calibox_transport::CancellationToken>>,
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
     mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
@@ -262,6 +278,16 @@ impl Engine {
     }
     pub(crate) fn has_auto_groups(&self) -> bool {
         self.groups.has_auto_groups()
+    }
+    pub(crate) fn flow_close_token(&self) -> calibox_transport::CancellationToken {
+        self.mode_cancel.read().child_token()
+    }
+    fn reset_mode_connections(&self) {
+        let prev = std::mem::replace(
+            &mut *self.mode_cancel.write(),
+            self.stats.retired.child_token(),
+        );
+        prev.cancel();
     }
     pub fn on_network_changed(&self) {
         calibox_transport::invalidate_ingress_cache();
@@ -660,7 +686,11 @@ impl Engine {
                 self.flush_stats_sync();
             }
         }
+        let prev_mode = self.routing.load().mode;
         self.routing.store(next);
+        if next.mode != prev_mode && next.mode_switch_behavior == ModeSwitchBehavior::ResetConn {
+            self.reset_mode_connections();
+        }
         self.pipeline.set_sniffing(next.sniffing);
         if let Some(level) = saved.log_level {
             calibox_webapi::monitor::set_log_level(level.as_str());
@@ -768,6 +798,7 @@ impl Engine {
             .unwrap_or_default();
         match key {
             "mode" => serde_json::to_value(cfg.config.mode).ok(),
+            "mode-switch-behavior" => serde_json::to_value(cfg.config.mode_switch_behavior).ok(),
             "log-level" => Some(json!(cfg.config.log_level.as_str())),
             "find-process" => serde_json::to_value(cfg.perf.route.find_process).ok(),
             "sniffing" => Some(json!(cfg.sniffer.enable)),
@@ -875,6 +906,9 @@ impl Engine {
 
         let next_routing = Routing {
             mode: remaining.mode.unwrap_or(base_cfg.config.mode),
+            mode_switch_behavior: remaining
+                .mode_switch_behavior
+                .unwrap_or(base_cfg.config.mode_switch_behavior),
             log_level: remaining.log_level.unwrap_or(base_cfg.config.log_level),
             process: remaining
                 .find_process
@@ -884,10 +918,15 @@ impl Engine {
                 .unified_delay
                 .unwrap_or(base_cfg.config.unified_delay),
         };
-        let prev_level = self.routing.load().log_level;
+        let prev = self.routing.load();
         self.routing.store(next_routing);
+        if next_routing.mode != prev.mode
+            && next_routing.mode_switch_behavior == ModeSwitchBehavior::ResetConn
+        {
+            self.reset_mode_connections();
+        }
         self.pipeline.set_sniffing(next_routing.sniffing);
-        if next_routing.log_level != prev_level {
+        if next_routing.log_level != prev.log_level {
             calibox_webapi::monitor::set_log_level(next_routing.log_level.as_str());
         }
         *self.session_overrides.lock() = remaining.clone();
@@ -1024,6 +1063,7 @@ impl Engine {
             dialers: self.dialers.clone(),
             switches: self.switches.clone(),
             routing: self.routing.clone(),
+            mode_cancel: self.mode_cancel.clone(),
             pipeline: self.pipeline.clone(),
             sniffer: self.sniffer.clone(),
             relay_buffer_size: self.relay_buffer_size,

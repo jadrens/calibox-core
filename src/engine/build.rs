@@ -562,6 +562,9 @@ impl Engine {
         ));
         let routing = Arc::new(AtomicRouting::new(Routing {
             mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+            mode_switch_behavior: saved_runtime
+                .mode_switch_behavior
+                .unwrap_or(cfg.config.mode_switch_behavior),
             log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
             process,
             sniffing: initial_sniffing,
@@ -620,6 +623,7 @@ impl Engine {
             let route = weak.upgrade().ok_or(calibox_dns::Retired)?;
             route.nodes.get(name).cloned().context("unknown outbound")
         }));
+        let mode_cancel = Arc::new(parking_lot::RwLock::new(stats.retired.child_token()));
         let engine = Self {
             runtime: None,
             udp_endpoints: crate::fullcone::Mappings::with_tuning(
@@ -679,6 +683,7 @@ impl Engine {
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
             hc_wake,
             routing,
+            mode_cancel,
             pipeline,
             sniffer,
             mitm,

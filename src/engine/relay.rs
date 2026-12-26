@@ -233,7 +233,7 @@ impl Handler for Engine {
         }
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
-        let close = self.stats.retired.child_token();
+        let close = self.flow_close_token();
         // When MITM or HTTP capture is active, run inspection over an in-memory duplex
         // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
         // accounts, and non-Linux platforms all receive full MITM/capture support.
@@ -354,7 +354,7 @@ impl Handler for Engine {
                 return Err(error);
             }
         };
-        let close = self.stats.retired.child_token();
+        let close = self.flow_close_token();
         let mut reply_sent = false;
         let mut prefix = Vec::new();
         let mut sniffed = None;

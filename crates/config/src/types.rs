@@ -301,6 +301,23 @@ pub enum Mode {
 }
 
 #[derive(Default, Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeSwitchBehavior {
+    #[default]
+    ResetConn,
+    KeepConn,
+}
+
+impl ModeSwitchBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ResetConn => "reset-conn",
+            Self::KeepConn => "keep-conn",
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Debug,
@@ -329,6 +346,7 @@ impl LogLevel {
 pub struct CoreConfig {
     pub data_dir: Option<PathBuf>,
     pub mode: Mode,
+    pub mode_switch_behavior: ModeSwitchBehavior,
     pub log_level: LogLevel,
     pub persist: PersistConfig,
     #[serde(rename = "enable-unified-delay")]
