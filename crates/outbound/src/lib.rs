@@ -177,7 +177,8 @@ fn proxy(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
 
 fn shadowsocks(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
     let perf = calibox_link::adtp::perf(perf);
-    calibox_ss::outbound_with(&node.kind, node.decode()?, upstream, Some(perf))
+    let config = node.decode::<calibox_ss::Proxy>()?.with_name(&node.name);
+    calibox_ss::outbound_with(&node.kind, config, upstream, Some(perf))
 }
 
 fn vless(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {

@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use calibox_link::{OrAdtp, adtp};
-use calibox_transport::net::WithTfo;
+use calibox_transport::net::{Congestion, WithTfo, deserialize_congestion};
 use calibox_transport::{
     ConnectOptions, Flow, Handler, Host, Origin, Stream, Target, Upstream, udp::Association,
 };
@@ -131,6 +131,8 @@ pub struct Inbound {
     pub udp: bool,
     #[serde(default)]
     pub transport: WithTfo<OrAdtp<SsTransport, calibox_adtp::ServerConfig>>,
+    #[serde(default, deserialize_with = "deserialize_congestion")]
+    pub tcp_congestion: Option<Congestion>,
 }
 
 impl Inbound {
@@ -157,6 +159,15 @@ pub struct Proxy {
     pub udp_over_tcp: UdpOverTcp,
     #[serde(default)]
     pub udp_over_tcp_version: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_congestion")]
+    pub tcp_congestion: Option<Congestion>,
+}
+
+impl Proxy {
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.tcp_congestion = self.tcp_congestion.map(|c| c.with_name("outbound", name));
+        self
+    }
 }
 
 type ResolvedServerConfig = (
@@ -211,7 +222,21 @@ fn server_config(
     Ok((cfg, None))
 }
 
+fn check_congestion<A>(
+    transport: &OrAdtp<SsTransport, A>,
+    congestion: &Option<Congestion>,
+) -> Result<()> {
+    let transport = match transport {
+        _ if congestion.is_none() => return Ok(()),
+        OrAdtp::Adtp(_) => "ADTP transport",
+        OrAdtp::Other(SsTransport::TcpPlugSip003 { .. }) => "external SIP003 plugin",
+        OrAdtp::Other(_) => return Ok(()),
+    };
+    bail!("{transport} does not support tcp-congestion")
+}
+
 pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
+    check_congestion(&config.transport.kind, &config.tcp_congestion)?;
     let placeholder = SocketAddr::from(([127, 0, 0, 1], 0));
     server_config(
         kind,
@@ -344,6 +369,7 @@ pub async fn prepare_with_options(
     handler: Arc<dyn Handler>,
     adtp_perf: Option<calibox_adtp::AdtpPerf>,
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
+    check_congestion(&config.transport.kind, &config.tcp_congestion)?;
     let (server, custom_cipher) =
         server_config(kind, listen.into(), &config.cipher, &config.password, false)?;
     let (server_plugin, adtp_inbound_cfg) = match config.transport.kind {
@@ -371,7 +397,9 @@ pub async fn prepare_with_options(
         !server_plugin.is_external() || interface.is_none(),
         "external SIP003 plugin does not support interface-name"
     );
-    let endpoint = Arc::new(Endpoint::new(ServerType::Server, server, custom_cipher));
+    let mut endpoint = Endpoint::new(ServerType::Server, server, custom_cipher);
+    endpoint.options.congestion = config.tcp_congestion.map(|c| c.with_name("inbound", &name));
+    let endpoint = Arc::new(endpoint);
 
     let (listener, udp, external_guard) = match adtp_inbound_cfg {
         Some(adtp_cfg) => {
@@ -451,6 +479,7 @@ fn build_client(
     let bind = &upstream.bind;
     check_target(&config.server, config.port)?;
     let uses_adtp = matches!(config.transport.kind, OrAdtp::Adtp(_));
+    check_congestion(&config.transport.kind, &config.tcp_congestion)?;
     let uot_version = if uses_adtp && config.udp {
         match &config.udp_over_tcp {
             UdpOverTcp::Disabled => {
@@ -509,6 +538,7 @@ fn build_client(
         endpoint: Arc::new(Endpoint {
             options: ConnectOptions {
                 tfo: config.transport.tfo,
+                congestion: config.tcp_congestion,
                 udp_buffer: udp::UDP_BUF_SIZE,
                 ..Default::default()
             },

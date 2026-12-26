@@ -92,7 +92,7 @@ cat /proc/sys/net/ipv4/tcp_available_congestion_control
 
 ## calibox 配置
 
-DirTLS 两端分别在 `transport.config.tcp-congestion` 中配置，互不依赖。`direct` 出站在节点顶层的 `tcp-congestion` 中配置，字段相同，省略时保留系统默认。直连目标 IP 多，会占用共用的热启动历史表，可设 `warm-start: false` 或调大 `CAPACITY`。
+DirTLS 两端分别在 `transport.config.tcp-congestion` 中配置，互不依赖。Shadowsocks 入站与出站（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT）以及 `direct` / `direct-lab` 出站在节点顶层的 `tcp-congestion` 中配置，字段相同，省略时保留系统默认。直连目标 IP 多，会占用共用的热启动历史表，可设 `warm-start: false` 或调大 `CAPACITY`。
 
 ```yaml
 tcp-congestion:

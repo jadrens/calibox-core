@@ -2041,5 +2041,72 @@ route: ['MATCH,lab']
                 && w.message.contains("administrator rights")
                 && w.message.contains("WinDivert.dll")
         }));
+
+        // Shadowsocks inbound & outbound tcp-congestion: Windows supports outbounds with driver,
+        // while inbounds require Linux or Android (same error/degrade behavior as VLESS inbounds).
+        let ss_cc_yaml = r#"
+inbounds:
+  - name: ss-in
+    type: ss
+    listen: 127.0.0.1:18388
+    cipher: aes-128-gcm
+    password: secret
+    tcp-congestion: { algorithm: bbr }
+outbounds:
+  - name: ss-out
+    type: ss
+    server: 127.0.0.1
+    port: 18388
+    cipher: aes-128-gcm
+    password: secret
+    tcp-congestion: { algorithm: bbr, bbr-profile: aggressive }
+route: ['MATCH,ss-out']
+"#;
+        let mut android_caps = Capabilities::all();
+        android_caps.linux_kernel_ebpf = false;
+        let mut ss_android = parse_cfg(ss_cc_yaml);
+        assert!(
+            apply_unprivileged_policy(&mut ss_android, &android_caps)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ss_android.inbounds[0].node.has_tcp_congestion());
+        assert!(ss_android.outbounds[0].has_tcp_congestion());
+
+        let win_in_err =
+            apply_unprivileged_policy(&mut parse_cfg(ss_cc_yaml), &win_admin).unwrap_err();
+        assert!(
+            win_in_err.to_string().contains(
+                "inbound 'ss-in' configures tcp-congestion, which needs Linux or Android, as Windows supports it on outbounds only"
+            ),
+            "{win_in_err}"
+        );
+
+        let ss_cc_degrade_yaml =
+            format!("config: {{ on-unprivileged: {{ tcp-cc: kernel-default }} }}\n{ss_cc_yaml}");
+        let mut ss_win_admin_ok = parse_cfg(&ss_cc_degrade_yaml);
+        let ss_admin_warns = apply_unprivileged_policy(&mut ss_win_admin_ok, &win_admin).unwrap();
+        assert!(!ss_win_admin_ok.inbounds[0].node.has_tcp_congestion());
+        assert!(ss_win_admin_ok.outbounds[0].has_tcp_congestion());
+        assert_eq!(
+            ss_admin_warns
+                .iter()
+                .filter(|w| w.code == "priv.tcp_cc.kernel_default")
+                .map(|w| w.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inbound:ss-in"]
+        );
+
+        let mut ss_win_nodrv_ok = parse_cfg(&ss_cc_degrade_yaml);
+        let ss_nodrv_warns = apply_unprivileged_policy(&mut ss_win_nodrv_ok, &no_driver).unwrap();
+        assert!(!ss_win_nodrv_ok.inbounds[0].node.has_tcp_congestion());
+        assert!(!ss_win_nodrv_ok.outbounds[0].has_tcp_congestion());
+        assert_eq!(
+            ss_nodrv_warns
+                .iter()
+                .filter(|w| w.code == "priv.tcp_cc.kernel_default")
+                .count(),
+            2
+        );
     }
 }

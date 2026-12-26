@@ -231,7 +231,7 @@ jobs:
         if: ${{ !cancelled() && matrix.serial }}
         run: cargo test ${{ matrix.packages }} --test '*' --locked --no-fail-fast -- --test-threads=1
 
-  # Ignored tests that need root and their own network: TUN routes, nftables and TPROXY.
+  # Ignored tests that need root and their own network: TUN routes, nftables, TPROXY and TCP congestion control.
   netns:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -248,12 +248,13 @@ jobs:
           save-if: ${{ github.ref_name == 'main' }}
       - name: Build
         run: |
-          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound --locked --no-run --message-format=json |
+          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound -p calibox-ss --test tcp_congestion --locked --no-run --message-format=json |
             jq -r 'select(.executable != null) | .executable' > tests.txt
           cat tests.txt
-          [ "$(wc -l < tests.txt)" = 2 ]
+          [ "$(wc -l < tests.txt)" = 3 ]
       - name: Test
         run: |
+          sudo modprobe tcp_bbr
           failed=0
           while read -r test; do
             for name in $("$test" --ignored --list --format terse | sed -n 's/: test$//p'); do

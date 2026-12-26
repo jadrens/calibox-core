@@ -59,6 +59,7 @@ fn configs(cipher: &str, len: usize) -> (Inbound, Proxy) {
         password: password.clone(),
         udp: true,
         transport: Default::default(),
+        tcp_congestion: None,
     };
     let proxy = Proxy {
         server: "127.0.0.1".into(),
@@ -69,6 +70,7 @@ fn configs(cipher: &str, len: usize) -> (Inbound, Proxy) {
         transport: Default::default(),
         udp_over_tcp: UdpOverTcp::Disabled,
         udp_over_tcp_version: None,
+        tcp_congestion: None,
     };
     (inbound, proxy)
 }

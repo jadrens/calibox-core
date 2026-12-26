@@ -1878,3 +1878,82 @@ fn app_statistics_are_on_by_default_only_if_every_process_is_found() {
         }
     }
 }
+
+#[test]
+fn ss_tcp_congestion_node_helpers() {
+    let ss_key = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
+    for kind in ["ss", "ss2022"] {
+        let mut active = node_from_json(json!({
+            "name": "ss-bbr",
+            "type": kind,
+            "tcp-congestion": { "bbr-profile": "aggressive" }
+        }));
+        assert!(active.has_tcp_congestion());
+        assert!(active.tcp_congestion_requires_ebpf());
+        assert!(active.uses_ebpf_congestion());
+        assert!(active.clear_tcp_congestion());
+        assert!(!active.has_tcp_congestion());
+        assert!(!active.tcp_congestion_requires_ebpf());
+        assert!(!active.uses_ebpf_congestion());
+        assert!(!active.clear_tcp_congestion());
+
+        let kernel_only = node_from_json(json!({
+            "name": "ss-kernel",
+            "type": kind,
+            "tcp-congestion": { "algorithm": "bbr", "prefer": "kernel" }
+        }));
+        assert!(kernel_only.has_tcp_congestion());
+        assert!(!kernel_only.tcp_congestion_requires_ebpf());
+        assert!(!kernel_only.uses_ebpf_congestion());
+
+        let system = node_from_json(json!({
+            "name": "ss-sys",
+            "type": kind,
+            "tcp-congestion": { "algorithm": "system" }
+        }));
+        assert!(!system.has_tcp_congestion());
+        assert!(!system.uses_ebpf_congestion());
+    }
+
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    for transport in [
+        "",
+        "transport: { type: tcp }",
+        "transport: { type: tcp-plug-obfs, config: { mode: http } }",
+        "transport: { type: ws-plug-v2ray, config: { path: /ws } }",
+    ] {
+        let ok_yaml = format!(
+            r#"
+inbounds:
+  - name: ss-in
+    type: ss2022
+    listen: 127.0.0.1:18388
+    cipher: 2022-blake3-aes-128-gcm
+    password: '{ss_key}'
+    tcp-congestion:
+      algorithm: bbr
+      bbr-profile: standard
+    {transport}
+outbounds:
+  - name: ss-out
+    type: ss2022
+    server: 127.0.0.1
+    port: 18388
+    cipher: 2022-blake3-aes-128-gcm
+    password: '{ss_key}'
+    tcp-congestion:
+      algorithm: brutal
+      brutal-rate: 50 Mbps
+    {transport}
+route:
+  - MATCH,ss-out
+"#
+        );
+        let cfg = parse(&ok_yaml).expect(transport);
+        assert!(cfg.inbounds[0].node.has_tcp_congestion());
+        assert!(cfg.inbounds[0].node.uses_ebpf_congestion());
+        assert!(cfg.outbounds[0].has_tcp_congestion());
+        assert!(cfg.outbounds[0].uses_ebpf_congestion());
+    }
+}

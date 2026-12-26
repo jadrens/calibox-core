@@ -242,6 +242,9 @@ pub(super) async fn serve(
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                     accepted = calibox_transport::net::accept(&listener), if tasks.len() < MAX_CONNECTIONS => {
                         let (socket, source) = accepted?;
+                        if let Some(congestion) = &endpoint.options.congestion {
+                            congestion.apply(&socket);
+                        }
                         let endpoint = endpoint.clone();
                         let plugin = plugin.clone();
                         let handler = calibox_transport::Tagged::accepted(&handler, &socket);

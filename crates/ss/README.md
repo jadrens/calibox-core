@@ -38,8 +38,8 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 - `tcp`（默认）：原生 TCP（`enable-udp: true` 时入站同时监听同端口原生 UDP）。
 - `tcp-plug-obfs`：进程内 `simple-obfs` 混淆传输，`transport.config` 支持对象或 SIP003 字符串（`mode`/`obfs`: `http` | `tls`，默认 `http`；`host`/`obfs-host`；`uri`/`obfs-uri`，默认 `/`）。
 - `ws-plug-v2ray`：进程内 `v2ray-plugin` WebSocket / WSS 传输，`transport.config` 支持 `mode`（固定 `websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`disable-cert-verify`（布尔值）；服务端开启 `tls` 时提供 `certificate` 与 `private-key`（PEM 路径或内联 PEM）。
-- `tcp-plug-sip003`：通用外部独立进程 SIP003 插件，`transport.config` 为 `{ "plugin": "<可执行程序>", "opts": "<可选参数或对象>" }`，传递标准 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`（不支持 `interface-name`、`bind-address` 或 `dialer-proxy`）。
-- `adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`：承载在 ADTP（Adaptive Datagram Transport Protocol）多流抗丢包传输层之上（出站不可与 `dialer-proxy` 同时使用）：
+- `tcp-plug-sip003`：通用外部独立进程 SIP003 插件，`transport.config` 为 `{ "plugin": "<可执行程序>", "opts": "<可选参数或对象>" }`，传递标准 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`（不支持 `interface-name`、`bind-address`、`dialer-proxy` 或 `tcp-congestion`）。
+- `adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`：承载在 ADTP（Adaptive Datagram Transport Protocol）多流抗丢包传输层之上（出站不可与 `dialer-proxy` 同时使用，出入站均不可与 `tcp-congestion` 同时使用）：
   - **外层封装变体**：`adtp-udp`（标准 UDP 封装，跨平台免特权）、`adtp-udp-quic`（外形为 QUIC v1 的 UDP，免特权，出站必须设置 `sni`，`cipher` 不能为 `none`）、`adtp-ftcp`（Fake-TCP，仅支持 Linux，由 `ftcp-mode` 选择收发方式，默认 `auto`：`driver` 为 Linux 内置 eBPF TCX/XDP 零拷贝 Fake-TCP，可选 `driver-iface` 与 `ebpf-object: built-in | <自定义.o路径>`；`tun` 为 Linux 内置点对点 TUN + Netlink `nf_tables` NAT Fake-TCP，可选 `tun-name` 与 `tun-ip: IP/prefix` CIDR；`raw` 为 Linux 5.12+ 原始套接字用户态 Fake-TCP，无专用选项）。
   - **ADTP 加密（`cipher`）**：默认 `none`（避免与 SS/SS2022 双重加密，零 AEAD/16B Tag 开销）；可选标准 `auto` / `chacha20-poly1305` / `aes-128-gcm`，以及面向弱 CPU 的轻量套件 `auto-fast` / `chacha8-poly1305` / `chacha12-poly1305` / `chacha8-lite`（开启加密时必须配置 `psk`/`psks`）。
   - **传输模式（`mode`）与旋钮（`dial`）**：`fec`（默认，纠错模式，`dial` 范围 `-100..=100` 默认 `0`）或 `retransmit`（纯重传模式，零 FEC 内存开销，可配置 `congestion.algo`: `auto` / `bbr3` / `copa` / `brutal` / `brutal-guarded`）。
@@ -49,6 +49,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 ### 其他可选扩展字段
 
 - `transport.config.enable-tfo`（布尔值，默认 `false`）：开启 TCP Fast Open，`adtp-*` 和 `tcp-plug-sip003` 不支持。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
+- `tcp-congestion`（对象，省略时保留系统默认）：出入站顶层逐连接 TCP 拥塞控制，写法与校验同 `direct` 出站（`calibox_transport::net::deserialize_congestion`）。仅影响对外 TCP 套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT），不影响原生 UDP；与 `tcp-plug-sip003` 或 `adtp-*` 同时配置会报错。
 
 出站 `Proxy` 另支持 UDP-over-TCP（SagerNet UoT v1/v2）：
 
