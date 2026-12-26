@@ -1023,39 +1023,6 @@ pub async fn prepare(
     Ok(run(resolver, udp, tcp))
 }
 
-fn is_transient_udp_error(error: &std::io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::Interrupted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::InvalidData
-            | std::io::ErrorKind::OutOfMemory
-            | std::io::ErrorKind::HostUnreachable
-            | std::io::ErrorKind::NetworkUnreachable
-    ) {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if matches!(error.raw_os_error(), Some(90 | 105)) {
-        // EMSGSIZE | ENOBUFS
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if matches!(error.raw_os_error(), Some(40 | 55)) {
-        // EMSGSIZE | ENOBUFS
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10040 | 10052 | 10054 | 10055)) {
-        // WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET | WSAENOBUFS
-        return true;
-    }
-    false
-}
-
 async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Result<()> {
     let mut buf = [0; 4096];
     loop {
@@ -1064,7 +1031,7 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
             result = udp.recv_from(&mut buf) => {
                 let (n, addr) = match result {
                     Ok(packet) => packet,
-                    Err(error) if is_transient_udp_error(&error) => {
+                    Err(error) if calibox_transport::net::is_transient_udp_error(&error) => {
                         tracing::debug!(%error, "ignoring transient DNS UDP recv error");
                         continue;
                     }

@@ -23,7 +23,7 @@ pub use bind::{
 pub use io::{
     accept, bind_udp, bind_udp_with_interface, check_capacity, connect, connect_addresses,
     connect_addresses_with_bind, connect_addresses_with_congestion, connect_with_tfo,
-    connect_with_tfo_and_bind, listen_tcp_with_interface, listen_tfo,
+    connect_with_tfo_and_bind, is_transient_udp_error, listen_tcp_with_interface, listen_tfo,
     std_udp_listener_with_interface, tune_udp_socket, udp_socket, udp_socket_with_bind,
 };
 #[cfg(windows)]

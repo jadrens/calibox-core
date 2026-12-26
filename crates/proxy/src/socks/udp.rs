@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
-use calibox_transport::{AddressFormat, ConnectOptions, Flow, Host, Stream, Target};
+use calibox_transport::{
+    AddressFormat, ConnectOptions, Flow, Host, Stream, Target, net::is_transient_udp_error,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{io::AsyncReadExt, net::TcpStream};
 
@@ -8,39 +10,6 @@ use crate::{Outbound, Session};
 
 const MAX_DATAGRAM: usize = 65535;
 const MAX_PENDING: usize = 64;
-
-fn is_transient_udp_error(error: &std::io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::Interrupted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::InvalidData
-            | std::io::ErrorKind::OutOfMemory
-            | std::io::ErrorKind::HostUnreachable
-            | std::io::ErrorKind::NetworkUnreachable
-    ) {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if matches!(error.raw_os_error(), Some(90 | 105)) {
-        // EMSGSIZE | ENOBUFS
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if matches!(error.raw_os_error(), Some(40 | 55)) {
-        // EMSGSIZE | ENOBUFS
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10040 | 10052 | 10054 | 10055)) {
-        // WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET | WSAENOBUFS
-        return true;
-    }
-    false
-}
 
 async fn unpack(mut packet: &[u8]) -> Result<(Target, &[u8])> {
     ensure!(

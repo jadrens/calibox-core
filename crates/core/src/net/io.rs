@@ -596,3 +596,36 @@ pub fn bind_udp_with_interface(
     let std_sock = std_udp_listener_with_interface(address, false, interface)?;
     tokio::net::UdpSocket::from_std(std_sock)
 }
+
+pub fn is_transient_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::OutOfMemory
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(error.raw_os_error(), Some(90 | 105)) {
+        // EMSGSIZE | ENOBUFS
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(error.raw_os_error(), Some(40 | 55)) {
+        // EMSGSIZE | ENOBUFS
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10040 | 10052 | 10054 | 10055)) {
+        // WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET | WSAENOBUFS
+        return true;
+    }
+    false
+}
