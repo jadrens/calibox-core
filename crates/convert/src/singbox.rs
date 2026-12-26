@@ -267,7 +267,9 @@ fn convert_outbound(
                     copy(src, from, &mut p, to);
                 }
             }
-            tls_options(tls.ok_or("TLS is not enabled")?, "ca", &mut p, tag, b);
+            let tls_src = tls.ok_or("TLS is not enabled")?;
+            tls_options(tls_src, "ca", &mut p, tag, b);
+            copy(tls_src, "disable_sni", &mut p, "disable-sni");
         }
         _ => {
             if kind == "socks" && text(src, "version").is_some_and(|v| v != "5") {
@@ -331,6 +333,9 @@ fn tls_options(tls: &Object, ca_key: &str, p: &mut Object, tag: &str, b: &Builde
         "client_certificate_path",
         "disable_sni",
     ] {
+        if key == "disable_sni" && text(p, "type") == Some("anytls") {
+            continue;
+        }
         if tls.get(key).is_some_and(is_set) {
             b.warn(format!("proxy {tag:?}: ignored TLS option {key}"));
         }

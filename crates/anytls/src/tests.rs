@@ -136,6 +136,12 @@ fn padding_default_parse_and_md5() {
     let p2 = factory.generate_record_payload_sizes(2);
     assert!(p2.contains(&CHECK_MARK));
     assert_eq!(p2.iter().filter(|&&x| x == CHECK_MARK).count(), 4);
+
+    let with_comments = b"# mihomo yaml comment\nmeta=v2\nstop=3\n0=12-12\n1=100-200\n2=200-300\n";
+    let parsed = PaddingFactory::parse(with_comments).unwrap();
+    assert_eq!(parsed.stop(), 3);
+    assert_eq!(parsed.generate_padding0_len(), 12);
+    assert_eq!(parsed.md5_hex(), md5_lower_hex(with_comments));
 }
 
 #[test]
@@ -349,4 +355,36 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
     probe.read_exact(&mut resp).await.unwrap();
     assert!(resp.starts_with(b"FB:"));
     assert_eq!(&resp[3..], probe_msg);
+
+    // 6. `disable-sni` deserialization + TLS handshake without SNI or CA
+    let decoded_tls: ClientTls =
+        serde_json::from_value(serde_json::json!({ "disable-sni": true, "alpn": ["h2"] })).unwrap();
+    assert!(decoded_tls.disable_sni);
+    let out_nosni = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port: listen_addr.port(),
+        password: "pw-alice".into(),
+        tls: decoded_tls,
+        idle_session_check_interval: None,
+        idle_session_timeout: None,
+        min_idle_session: 0,
+        client_metadata: None,
+        disable_reuse: true,
+        enable_udp: false,
+        tfo: false,
+        happy_eyeballs: Default::default(),
+        congestion: None,
+    })
+    .unwrap();
+    let mut s_nosni = out_nosni
+        .connect(Flow::new(
+            Target::from(echo),
+            Origin::new("test", "127.0.0.1:1009".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    s_nosni.write_all(b"nosni-ok").await.unwrap();
+    let mut b_nosni = [0u8; 8];
+    s_nosni.read_exact(&mut b_nosni).await.unwrap();
+    assert_eq!(&b_nosni, b"nosni-ok");
 }

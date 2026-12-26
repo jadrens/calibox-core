@@ -59,8 +59,9 @@ impl PaddingFactory {
             if line.is_empty() {
                 continue;
             }
+            // Match `sing-anytls` / `mihomo` `StringMapFromBytes`: ignore lines without `=`.
             let Some((k, v)) = line.split_once('=') else {
-                bail!("anytls padding scheme line {}: missing '='", line_idx + 1);
+                continue;
             };
             let key = k.trim();
             let val = v.trim();
@@ -73,12 +74,9 @@ impl PaddingFactory {
                 })?);
                 continue;
             }
-            let pkt = key.parse::<u32>().map_err(|e| {
-                anyhow::anyhow!(
-                    "anytls padding scheme line {}: invalid packet index '{key}': {e}",
-                    line_idx + 1
-                )
-            })?;
+            let Ok(pkt) = key.parse::<u32>() else {
+                continue;
+            };
             let mut entries = Vec::new();
             for part in val.split(',') {
                 let token = part.trim();

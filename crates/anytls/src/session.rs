@@ -140,7 +140,7 @@ pub struct Session {
     idle_since: Mutex<Option<Instant>>,
     streams: Mutex<HashMap<u32, StreamState>>,
     syn_watcher: Mutex<Option<AbortHandle>>,
-    writer: AsyncMutex<SessionWriter>,
+    writer: Arc<AsyncMutex<SessionWriter>>,
     shared_padding: SharedPadding,
 }
 
@@ -233,7 +233,7 @@ impl Session {
             idle_since: Mutex::new(Some(Instant::now())),
             streams: Mutex::new(HashMap::new()),
             syn_watcher: Mutex::new(None),
-            writer: AsyncMutex::new(SessionWriter {
+            writer: Arc::new(AsyncMutex::new(SessionWriter {
                 writer,
                 shared_padding: shared_padding.clone(),
                 pkt_index: 1,
@@ -241,7 +241,7 @@ impl Session {
                 buffering: true,
                 buffer: buffered_settings,
                 is_client: true,
-            }),
+            })),
             shared_padding,
         });
 
@@ -304,8 +304,13 @@ impl Session {
                     let sid = frame.stream_id;
                     let sess = Arc::clone(self);
                     tokio::spawn(async move {
-                        let mut w = sess.writer.lock().await;
-                        let _ = w.send_frame(CMD_HEART_RESPONSE, sid, &[]).await;
+                        let res = {
+                            let mut w = sess.writer.lock().await;
+                            w.send_frame(CMD_HEART_RESPONSE, sid, &[]).await
+                        };
+                        if res.is_err() {
+                            sess.close().await;
+                        }
                     });
                 }
                 CMD_HEART_RESPONSE => {}
@@ -335,8 +340,14 @@ impl Session {
     }
 
     pub async fn send_heartbeat(&self, stream_id: u32) -> io::Result<()> {
-        let mut w = self.writer.lock().await;
-        w.send_frame(CMD_HEART_REQUEST, stream_id, &[]).await
+        let res = {
+            let mut w = self.writer.lock().await;
+            w.send_frame(CMD_HEART_REQUEST, stream_id, &[]).await
+        };
+        if res.is_err() {
+            self.close().await;
+        }
+        res
     }
 
     /// Open a logical client stream to `target` without adding a 1-RTT block.
@@ -378,20 +389,22 @@ impl Session {
             }
         }
 
-        {
+        let open_res: io::Result<()> = {
             let mut w = self.writer.lock().await;
             // Write `cmdSYN` (buffered if `stream_id == 1`), clear `buffering`, and flush with `cmdPSH(addr)`!
-            if let Err(e) = w.send_frame(CMD_SYN, stream_id, &[]).await {
-                self.streams.lock().remove(&stream_id);
-                self.cancel_syn_watcher();
-                return Err(e.into());
+            match w.send_frame(CMD_SYN, stream_id, &[]).await {
+                Ok(()) => {
+                    w.buffering = false;
+                    w.send_frame(CMD_PSH, stream_id, &addr_buf).await
+                }
+                Err(e) => Err(e),
             }
-            w.buffering = false;
-            if let Err(e) = w.send_frame(CMD_PSH, stream_id, &addr_buf).await {
-                self.streams.lock().remove(&stream_id);
-                self.cancel_syn_watcher();
-                return Err(e.into());
-            }
+        };
+        if let Err(e) = open_res {
+            self.streams.lock().remove(&stream_id);
+            self.cancel_syn_watcher();
+            self.close().await;
+            return Err(e.into());
         }
 
         if self.is_closed() {
@@ -425,7 +438,7 @@ impl Session {
             idle_since: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
             syn_watcher: Mutex::new(None),
-            writer: AsyncMutex::new(SessionWriter {
+            writer: Arc::new(AsyncMutex::new(SessionWriter {
                 writer,
                 shared_padding: shared_padding.clone(),
                 pkt_index: 0,
@@ -433,7 +446,7 @@ impl Session {
                 buffering: false,
                 buffer: Vec::new(),
                 is_client: false,
-            }),
+            })),
             shared_padding,
         });
 
@@ -667,23 +680,35 @@ impl Drop for AnyTlsStream {
         let sid = self.stream_id;
         sess.streams.lock().remove(&sid);
         let close_sess = self.close_session_on_drop;
-        if (!self.fin_sent || close_sess) && !sess.is_closed() {
+        let send_fin = !self.fin_sent;
+        let pool = if close_sess { None } else { self.pool.take() };
+
+        if (send_fin || close_sess) && !sess.is_closed() {
+            // Acquire `try_lock_owned` synchronously when uncontended so `CMD_FIN` is strictly
+            // serialized ahead of any subsequent stream popping this session from `idle_pool`.
+            let try_guard = Arc::clone(&sess.writer).try_lock_owned().ok();
             let sess_fin = Arc::clone(&sess);
-            let send_fin = !self.fin_sent;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
+                    let mut write_failed = false;
                     if send_fin {
-                        let mut w = sess_fin.writer.lock().await;
-                        let _ = w.send_frame(CMD_FIN, sid, &[]).await;
+                        let mut w = match try_guard {
+                            Some(g) => g,
+                            None => Arc::clone(&sess_fin.writer).lock_owned().await,
+                        };
+                        if w.send_frame(CMD_FIN, sid, &[]).await.is_err() {
+                            write_failed = true;
+                        }
+                    } else {
+                        drop(try_guard);
                     }
-                    if close_sess {
+                    if close_sess || write_failed {
                         sess_fin.close().await;
                     }
                 });
             }
         }
-        if !close_sess
-            && let Some(weak) = self.pool.take()
+        if let Some(weak) = pool
             && let Some(client) = weak.upgrade()
         {
             client.return_idle(sess);
@@ -759,8 +784,14 @@ impl AsyncWrite for AnyTlsStream {
         let sid = self.stream_id;
         let mut fut: Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> =
             Box::pin(async move {
-                let mut w = sess.writer.lock().await;
-                w.send_frame(CMD_PSH, sid, &data).await
+                let res = {
+                    let mut w = sess.writer.lock().await;
+                    w.send_frame(CMD_PSH, sid, &data).await
+                };
+                if res.is_err() {
+                    sess.close().await;
+                }
+                res
             });
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
@@ -804,8 +835,14 @@ impl AsyncWrite for AnyTlsStream {
         let sid = self.stream_id;
         let mut fut: Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> =
             Box::pin(async move {
-                let mut w = sess.writer.lock().await;
-                w.send_frame(CMD_FIN, sid, &[]).await
+                let res = {
+                    let mut w = sess.writer.lock().await;
+                    w.send_frame(CMD_FIN, sid, &[]).await
+                };
+                if res.is_err() {
+                    sess.close().await;
+                }
+                res
             });
         match fut.as_mut().poll(cx) {
             Poll::Ready(res) => Poll::Ready(res),

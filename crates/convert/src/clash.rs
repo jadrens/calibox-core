@@ -1315,7 +1315,7 @@ fn convert_anytls_proxy(
     }
     for key in ["idle-session-check-interval", "idle-session-timeout"] {
         match src.get(key) {
-            Some(Value::Number(n)) if n.as_u64().is_some() => {
+            Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => {
                 dst.insert(key.to_owned(), json!(n.as_u64().unwrap()));
             }
             Some(Value::String(s)) if !s.trim().is_empty() => {
@@ -1343,6 +1343,9 @@ fn convert_anytls_proxy(
             .filter(|s| !s.is_empty())
         {
             tls.insert("server-name".to_owned(), json!(sni));
+        }
+        if let Some(disable_sni) = yaml_bool(src.get("disable-sni")) {
+            tls.insert("disable-sni".to_owned(), json!(disable_sni));
         }
         let skip_cert = yaml_bool(src.get("skip-cert-verify"));
         if let Some(skip) = skip_cert {

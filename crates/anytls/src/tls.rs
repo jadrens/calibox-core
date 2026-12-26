@@ -34,6 +34,8 @@ pub struct ClientTls {
         alias = "insecure"
     )]
     pub disable_cert_verify: bool,
+    #[serde(default, alias = "disable_sni")]
+    pub disable_sni: bool,
     #[serde(default, alias = "ca_file")]
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
@@ -72,7 +74,8 @@ pub fn build_client_config(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client_auth = load_optional_client_auth(tls)?;
 
-    let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
+    let skip_verify = tls.disable_cert_verify || tls.disable_sni;
+    let inner_verifier: Arc<dyn ServerCertVerifier> = if skip_verify {
         Arc::new(InsecureCertVerifier(Arc::clone(&provider)))
     } else {
         let mut roots = RootCertStore::empty();
@@ -141,6 +144,9 @@ pub fn build_client_config(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
 
     if let Some(alpn) = &tls.alpn {
         cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    }
+    if tls.disable_sni {
+        cfg.enable_sni = false;
     }
     Ok(Arc::new(cfg))
 }
