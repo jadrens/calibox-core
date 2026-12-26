@@ -12,8 +12,8 @@ users:
     # traffic-limit: 10GiB                # 配额，字节数或带单位：B-PB、KiB-PiB．默认：不限
     # username: alice-basic               # 用于 HTTP(S)、SOCKS5 和 Mixed．默认：同 name
     # short-password: '<short-password>'  # 用于 HTTP(S)、SOCKS5 和 Mixed．默认：同 password
-    password: '<password>'                # 用于 HY2、SS 和 SS2022．默认：无
-    # uuid: '<vless-uuid>'                # 用于 VLESS．默认：无
+    password: '<password>'                # 用于 HY2、TUIC、AnyTLS、SS 和 SS2022．默认：无
+    # uuid: '<vless-uuid>'                # 用于 VLESS 和 TUIC．默认：无
     # short-id: 'a1b2'                    # 用于 VLESS，0-16 位十六进制，位数为偶数．需要 uuid．默认：无
 ```
 
@@ -41,11 +41,11 @@ HTTP(S)、SOCKS5 和 Mixed 的密码．可选，省略时使用 `password`．
 
 **`password`**: `string`
 
-HY2、SS 和 SS2022 使用的密码，其中 SS2022 须填写 Base64 密钥．可选．未设置 `short-password` 时，也用于 Basic 和 SOCKS5 认证．
+HY2、TUIC、AnyTLS、SS 和 SS2022 使用的密码，其中 SS2022 须填写 Base64 密钥．可选．未设置 `short-password` 时，也用于 Basic 和 SOCKS5 认证．
 
 **`uuid`**: `string`
 
-VLESS 用户的 UUID．可选．
+VLESS 和 TUIC 用户的 UUID．可选．
 
 **`short-id`**: `string`
 
@@ -55,7 +55,7 @@ VLESS 用户的短标识．可选，必须与 `uuid` 同时使用．由偶数位
 
 ## 引用与共享配额
 
-- 多用户入站（`http`、`https`、`socks5`、`mixed`、`hy2` 和 `vless`）使用 `users: [{ user: alice }]`．
+- 多用户入站（`http`、`https`、`socks5`、`mixed`、`hy2`、`tuic`、`vless` 和 `anytls`）使用 `users: [{ user: alice }]`．
 - 出站和单账号入站（`ss` 和 `ss2022`）使用 `user: alice`，不能与内联凭据同时使用．
 - 多个入站引用同一用户时，共享同一份 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．
 - 出站引用只用于认证，不扣减配额．

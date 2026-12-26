@@ -27,7 +27,9 @@ A list of inbound listeners. Required. Must not be empty. Unknown fields are rej
 | `tproxy` | [TPROXY](/docs/config/inbounds/tproxy/) |
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/inbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
+| `tuic` | [TUIC](/docs/config/inbounds/tuic/) |
 | `vless` | [VLESS](/docs/config/inbounds/vless/) |
+| `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
 
 ## Several Ports

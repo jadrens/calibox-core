@@ -26,6 +26,8 @@ A list of outbound nodes. `DIRECT` and `REJECT` are built in and always availabl
 | `socks5` | [SOCKS5](/docs/config/outbounds/socks5/) |
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/outbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/outbounds/hysteria2/) |
+| `tuic` | [TUIC](/docs/config/outbounds/tuic/) |
 | `vless` | [VLESS](/docs/config/outbounds/vless/) |
+| `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
 | `wireguard` | [WireGuard](/docs/config/outbounds/wireguard/) |
 | `tailscale` | [Tailscale](/docs/config/outbounds/tailscale/) |

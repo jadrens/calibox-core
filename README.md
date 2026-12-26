@@ -42,7 +42,7 @@ flowchart LR
 | | |
 | --- | --- |
 | **接管流量** | HTTP、HTTPS、SOCKS5、Mixed、TPROXY、[TUN](https://jadrens.github.io/calibox-core/zh/docs/config/tun/) |
-| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/wireguard/) |
+| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[TUIC v5](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tuic/)、[VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、[AnyTLS](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/anytls/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/wireguard/) |
 | **组网**（仅出站） | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/) |
 | **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
 | **[策略组](https://jadrens.github.io/calibox-core/zh/docs/config/group/)** | `select`、`url-test`（自动测速）、`fallback`（故障转移）、`load-balance`（轮询 / 一致性哈希 / 粘性会话）、链式 `dialer` |

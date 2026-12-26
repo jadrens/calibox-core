@@ -12,8 +12,8 @@ users:
     # traffic-limit: 10GiB                # Quota in bytes or with a unit, B-PB or KiB-PiB. Default: unlimited
     # username: alice-basic               # For HTTP(S), SOCKS5 and Mixed. Default: same as name
     # short-password: '<short-password>'  # For HTTP(S), SOCKS5 and Mixed. Default: same as password
-    password: '<password>'                # For HY2, SS and SS2022. Default: none
-    # uuid: '<vless-uuid>'                # For VLESS. Default: none
+    password: '<password>'                # For HY2, TUIC, AnyTLS, SS and SS2022. Default: none
+    # uuid: '<vless-uuid>'                # For VLESS and TUIC. Default: none
     # short-id: 'a1b2'                    # For VLESS, 0-16 hex digits, even length. Needs uuid. Default: none
 ```
 
@@ -41,11 +41,11 @@ The password for HTTP(S), SOCKS5 and Mixed. If not specified, `password` is used
 
 **`password`**: `string`
 
-The password for HY2, SS and SS2022. For SS2022 it must be a Base64 key. It is also used for Basic and SOCKS5 authentication when `short-password` is not set. Optional.
+The password for HY2, TUIC, AnyTLS, SS and SS2022. For SS2022 it must be a Base64 key. It is also used for Basic and SOCKS5 authentication when `short-password` is not set. Optional.
 
 **`uuid`**: `string`
 
-The VLESS UUID. Optional.
+The UUID for VLESS and TUIC. Optional.
 
 **`short-id`**: `string`
 
@@ -55,7 +55,7 @@ Each user must set at least one of `password`, `short-password` and `uuid`.
 
 ## Reuse & Quotas
 
-- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `vless`) use `users: [{ user: alice }]`.
+- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `anytls`) use `users: [{ user: alice }]`.
 - Outbounds and inbounds with a single key (`ss`, `ss2022`) use `user: alice`. It cannot be combined with inline credentials.
 - When several inbounds reference the same user, their TCP and UDP traffic counts towards one `traffic-limit`. Traffic of outbounds that reference the user is not counted.
 - An in-process reload keeps the counters if `name`, `id` and `traffic-limit` have not changed.
