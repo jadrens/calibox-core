@@ -61,6 +61,8 @@ case $system in
     ;;
   windows)
     triple=$cpu-pc-windows-msvc
+    # The link of Git Bash hides the one of MSVC.
+    if cl=$(command -v cl.exe); then PATH=$(dirname "$cl"):$PATH; fi
     cargo build --release --locked --target "$triple" --bin calibox-core
     python tools/package-windows.py --arch "$arch" "$output/$triple/release/calibox-core.exe" "dist/$name.zip"
     ;;
