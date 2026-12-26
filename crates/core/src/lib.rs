@@ -127,8 +127,13 @@ pub trait Handler: Send + Sync {
     async fn query_dns(&self, _query: Vec<u8>, _any: bool, _wait: bool) -> Result<Option<Vec<u8>>> {
         anyhow::bail!("this outbound has no DNS of its own")
     }
-    async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
-        anyhow::bail!("ICMP forwarding unavailable")
+    /// Sends a ping and waits for the answer. The ports of the flow are 0.
+    async fn ping_icmp(
+        &self,
+        _flow: Flow,
+        _echo: icmp::IcmpEchoRequest,
+    ) -> Result<icmp::IcmpEchoReply> {
+        anyhow::bail!("this outbound cannot carry ICMP")
     }
     /// Whether the interface, the DSCP and the mark in [`Origin::ingress`] are of use.
     fn wants_ingress(&self) -> bool {

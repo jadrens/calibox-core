@@ -1,6 +1,10 @@
 use super::{Dialers, Entry};
 use anyhow::Result;
-use calibox_transport::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::{
+    Flow, Handler, Stream,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
+    udp::Association,
+};
 use std::sync::Arc;
 
 pub(super) struct DisabledHandler {
@@ -19,6 +23,14 @@ impl Handler for DisabledHandler {
     }
 
     async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
+        anyhow::bail!(
+            "outbound '{}' disabled (unprivileged): {}",
+            self.name,
+            self.reason
+        )
+    }
+
+    async fn ping_icmp(&self, _: Flow, _: IcmpEchoRequest) -> Result<IcmpEchoReply> {
         anyhow::bail!(
             "outbound '{}' disabled (unprivileged): {}",
             self.name,
@@ -45,6 +57,9 @@ impl Handler for Outbound {
     }
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         self.current().handler.associate(flow).await
+    }
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        self.current().handler.ping_icmp(flow, echo).await
     }
     async fn query_dns(&self, query: Vec<u8>, any: bool, wait: bool) -> Result<Option<Vec<u8>>> {
         self.current().handler.query_dns(query, any, wait).await

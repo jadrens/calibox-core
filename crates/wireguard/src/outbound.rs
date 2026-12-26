@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use calibox_dns::QueryNode;
 use calibox_transport::{
     Flow, Handler, Stream, Upstream,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
     net::HostResolver,
     udp::{Association, Connected},
 };
@@ -179,6 +180,18 @@ pub async fn connect(stack: &Arc<Stack>, targets: Vec<Target>) -> Result<Stream>
     Err(last.expect("there is at least one target"))
 }
 
+/// Pings the first target, if possible one of the family that the client used.
+pub async fn ping(
+    stack: &Stack,
+    targets: &[Target],
+    echo: &IcmpEchoRequest,
+) -> Result<IcmpEchoReply> {
+    let same_family = |(_, target): &&Target| target.is_ipv6() == echo.ipv6;
+    let target = targets.iter().find(same_family).or(targets.first());
+    let (source, target) = target.context("the target has no address")?;
+    stack.ping(*source, target.ip(), echo).await
+}
+
 #[async_trait::async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
@@ -194,6 +207,12 @@ impl Handler for Outbound {
         let open = self.tunnel().await?;
         let (source, target) = self.targets(&open, &flow).await?[0];
         Ok(Some(Box::new(open.tunnel.stack.bind_udp(source, target)?)))
+    }
+
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        let open = self.tunnel().await?;
+        let targets = self.targets(&open, &flow).await?;
+        ping(&open.tunnel.stack, &targets, &echo).await
     }
 
     fn on_network_changed(&self) {

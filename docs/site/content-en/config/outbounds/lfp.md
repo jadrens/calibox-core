@@ -44,7 +44,7 @@ outbounds:
         short-id: '<short id>'
 ```
 
-An LFP client. Websites measure the same delay with TCP and with TLS, so they cannot tell from it that there is a proxy. It has its own TCP/IP stack, so it needs no root and no network interface, and works on all platforms. It supports TCP and UDP, but not ping. See [LFP](/docs/protocols/lfp/) for how it works.
+An LFP client. Websites measure the same delay with TCP and with TLS, so they cannot tell from it that there is a proxy. It has its own TCP/IP stack, so it needs no root and no network interface, and works on all platforms. It supports TCP, UDP and pings. See [LFP](/docs/protocols/lfp/) for how it works.
 
 There are no tunnel addresses to set: the server takes care of them. After a change of network or a lost connection it connects again, and connections in the tunnel can go on for up to `60` seconds.
 
@@ -82,7 +82,7 @@ Without it, `dns.proxy-ns` resolves all domains outside the tunnel. The answers 
 
 **`enable-udp`**: `boolean`
 
-Whether to allow UDP. Defaults to `true`.
+Whether to allow UDP. Defaults to `true`. With `false`, it does not carry pings either.
 
 **`transport`**: `object`
 

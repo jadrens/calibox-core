@@ -56,7 +56,7 @@ Joins a network of [Tailscale](https://tailscale.com) or [Headscale](https://hea
 | Login with an auth key or in the browser | Yes |
 | Connections from other devices to this one | No |
 | Being an exit node or subnet router | No |
-| Ping | No |
+| Ping | Yes |
 | Tailnet Lock | No. The signatures of other devices are not checked, and this device must be signed by hand |
 | Peer relays | No, DERP is used instead |
 
@@ -132,7 +132,7 @@ A PEM file with an additional CA for `control-url` and its relays, relative to t
 
 **`enable-udp`**: `boolean`
 
-Whether to enable UDP. Default value is `true`.
+Whether to enable UDP. Default value is `true`. With `false`, it does not carry pings either.
 
 **`interface-name`**: `string`
 

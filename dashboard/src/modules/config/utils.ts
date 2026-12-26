@@ -27,7 +27,7 @@ export const LOG_LEVEL_OPTIONS: SelectOption[] = [
 export const MODE_OPTIONS: SelectOption[] = [
   ['rule', 'Rule'],
   ['global', 'Global'],
-  ['direct', 'Direct'],
+  ['route', 'Route'],
 ];
 
 export const FIND_PROCESS_OPTIONS: SelectOption[] = [
@@ -68,7 +68,7 @@ export const TUN_STACK_OPTIONS: SelectOption[] = [
 export const TUN_FORWARD_ICMP_PRESETS: SelectOption[] = [
   ['blackhole', 'Blackhole'],
   ['local', 'Local'],
-  ['direct', 'Direct'],
+  ['route', 'Route'],
 ];
 
 export function parseListInput(raw: string): string[] {

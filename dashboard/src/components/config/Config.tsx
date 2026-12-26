@@ -807,23 +807,8 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                     </div>
                     <SegmentedControl
                       className={s0.segmentFit}
-                      options={toSegments(
-                        TUN_FORWARD_ICMP_PRESETS.some(
-                          ([v]) => v === (tun['forward-icmp'] ?? 'blackhole').toLowerCase(),
-                        )
-                          ? TUN_FORWARD_ICMP_PRESETS
-                          : [
-                              ...TUN_FORWARD_ICMP_PRESETS,
-                              [tun['forward-icmp'] ?? 'custom', tun['forward-icmp'] ?? 'custom'],
-                            ],
-                      )}
-                      value={
-                        TUN_FORWARD_ICMP_PRESETS.some(
-                          ([v]) => v === (tun['forward-icmp'] ?? 'blackhole').toLowerCase(),
-                        )
-                          ? (tun['forward-icmp'] ?? 'blackhole').toLowerCase()
-                          : (tun['forward-icmp'] ?? 'blackhole')
-                      }
+                      options={toSegments(TUN_FORWARD_ICMP_PRESETS)}
+                      value={tun['forward-icmp'] ?? 'blackhole'}
                       onChange={(value) => void handlePatchTun({ 'forward-icmp': value })}
                       label={t('tun_forward_icmp')}
                     />
@@ -888,16 +873,6 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                       if (!Number.isFinite(mtu) || mtu < 576 || mtu > 65535) return false;
                       return handlePatchTun({ mtu });
                     }}
-                  />
-                  <EditableTextField
-                    label={t('tun_forward_icmp_input')}
-                    value={tun['forward-icmp'] ?? 'blackhole'}
-                    placeholder="blackhole | local | proxy | direct | eth0"
-                    disabled={isPatchingTun || isTogglingTun}
-                    overrideKey="tun.forward-icmp"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) => handlePatchTun({ 'forward-icmp': draft })}
                   />
                 </div>
               </div>

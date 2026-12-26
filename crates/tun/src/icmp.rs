@@ -1,7 +1,9 @@
-//! In-stack ICMPv4 and ICMPv6 Echo Request responder.
+//! Reads and builds ICMPv4 and ICMPv6 Echo packets.
 use std::net::IpAddr;
 
-use etherparse::{Icmpv4Slice, Icmpv4Type, Icmpv6Slice, Icmpv6Type, PacketBuilder};
+use calibox_transport::icmp::IcmpEchoReply;
+
+use etherparse::{Icmpv4Slice, Icmpv4Type, Icmpv6Slice, Icmpv6Type, IpSlice, PacketBuilder};
 
 /// Parses an incoming ICMPv4/ICMPv6 Echo Request into `(id, seq, payload)`.
 pub(crate) fn parse_echo_request(is_v4: bool, payload: &[u8]) -> Option<(u16, u16, &[u8])> {
@@ -56,10 +58,71 @@ pub(crate) fn echo_reply(source: IpAddr, target: IpAddr, payload: &[u8]) -> Opti
     build_echo_reply(source, target, id, seq, 64, echo_payload)
 }
 
+/// Builds an IPv4/IPv6 ICMP Echo Request packet.
+pub fn build_echo_request(
+    source: IpAddr,
+    target: IpAddr,
+    id: u16,
+    seq: u16,
+    echo_payload: &[u8],
+) -> Option<Vec<u8>> {
+    let mut packet = Vec::with_capacity(48 + echo_payload.len());
+    match (source, target) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+            .icmpv4_echo_request(id, seq)
+            .write(&mut packet, echo_payload),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+            .icmpv6_echo_request(id, seq)
+            .write(&mut packet, echo_payload),
+        _ => return None,
+    }
+    .ok()?;
+    Some(packet)
+}
+
+/// Who answers a ping, and the answer. `None` for all other packets.
+pub fn parse_echo_reply(packet: &[u8]) -> Option<(IpAddr, IcmpEchoReply)> {
+    // Most packets are not ICMP, and need no closer look.
+    let protocol = match packet.first()? >> 4 {
+        4 => packet.get(9)?,
+        _ => packet.get(6)?,
+    };
+    if !matches!(protocol, 1 | 58) {
+        return None;
+    }
+    let ip = IpSlice::from_slice(packet).ok()?;
+    if ip.is_fragmenting_payload() {
+        return None;
+    }
+    let message = ip.payload().payload;
+    let (ttl, echo, payload) = match &ip {
+        IpSlice::Ipv4(ip) => {
+            let icmp = Icmpv4Slice::from_slice(message).ok()?;
+            let Icmpv4Type::EchoReply(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            (ip.header().ttl(), echo, icmp.payload().to_vec())
+        }
+        IpSlice::Ipv6(ip) => {
+            let icmp = Icmpv6Slice::from_slice(message).ok()?;
+            let Icmpv6Type::EchoReply(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            (ip.header().hop_limit(), echo, icmp.payload().to_vec())
+        }
+    };
+    let reply = IcmpEchoReply {
+        id: echo.id,
+        seq: echo.seq,
+        ttl,
+        payload,
+    };
+    Some((ip.source_addr(), reply))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use etherparse::IpSlice;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -115,5 +178,31 @@ mod tests {
             Icmpv6Type::EchoReply(e) if e.id == 0x4321 && e.seq == 9
         ));
         assert_eq!(rep_icmp6.payload(), b"ping-v6");
+    }
+
+    #[test]
+    fn reads_the_answer_to_its_own_request() {
+        for (source, target) in [
+            ("192.0.2.1", "198.51.100.7"),
+            ("2001:db8::1", "2001:db8::2"),
+        ] {
+            let (source, target): (IpAddr, IpAddr) =
+                (source.parse().unwrap(), target.parse().unwrap());
+            let request = build_echo_request(source, target, 5, 6, b"data").unwrap();
+            assert!(parse_echo_reply(&request).is_none());
+            let ip = IpSlice::from_slice(&request).unwrap();
+            let (id, seq, data) =
+                parse_echo_request(source.is_ipv4(), ip.payload().payload).unwrap();
+            let reply = build_echo_reply(source, target, id, seq, 33, data).unwrap();
+            let expected = IcmpEchoReply {
+                id: 5,
+                seq: 6,
+                ttl: 33,
+                payload: b"data".to_vec(),
+            };
+            assert_eq!(parse_echo_reply(&reply), Some((target, expected)));
+        }
+        assert!(parse_echo_reply(&[]).is_none());
+        assert!(parse_echo_reply(&[0x45]).is_none());
     }
 }

@@ -26,13 +26,26 @@ pub enum Network {
     Both,
 }
 
-/// Whether a protocol can carry UDP.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Udp {
-    Never,
-    Always,
-    /// Unless `enable-udp` is false.
-    Optional,
+/// The traffic that a node can carry. Each level includes those before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// TCP.
+    L4T,
+    /// TCP and UDP.
+    L4UT,
+    /// All IP packets, so also ping.
+    L3,
+}
+
+impl Level {
+    /// What it takes to carry `network`, as the rules call it.
+    pub fn needed(network: &str) -> Self {
+        match network {
+            "tcp" => Self::L4T,
+            "udp" => Self::L4UT,
+            _ => Self::L3,
+        }
+    }
 }
 
 pub struct Protocol {
@@ -42,7 +55,9 @@ pub struct Protocol {
     pub label: &'static str,
     pub role: Role,
     pub network: Network,
-    pub udp: Udp,
+    pub level: Level,
+    /// Whether `enable-udp: false` leaves only TCP.
+    pub optional_udp: bool,
     /// Whether `transport.type` can be one of [`ADTP`].
     pub adtp: bool,
     /// A proxy for programs on this machine or in the LAN.
@@ -63,7 +78,8 @@ const fn proxy(name: &'static str, label: &'static str) -> Protocol {
         label,
         role: Role::Proxy,
         network: Network::Tcp,
-        udp: Udp::Optional,
+        level: Level::L4UT,
+        optional_udp: true,
         adtp: false,
         local_proxy: false,
         port_key: None,
@@ -73,9 +89,10 @@ const fn proxy(name: &'static str, label: &'static str) -> Protocol {
     }
 }
 
-const fn local(name: &'static str, label: &'static str, udp: Udp) -> Protocol {
+const fn local(name: &'static str, label: &'static str, level: Level) -> Protocol {
     Protocol {
-        udp,
+        level,
+        optional_udp: false,
         local_proxy: true,
         login: Some(Login::Basic),
         ..proxy(name, label)
@@ -102,31 +119,34 @@ fn named(options: &Options, key: &str, plain: &[&str]) -> bool {
 pub static PROTOCOLS: &[Protocol] = &[
     Protocol {
         role: Role::Direct,
-        udp: Udp::Always,
+        level: Level::L3,
+        optional_udp: false,
         ..proxy("direct", "Direct")
     },
     Protocol {
         role: Role::Direct,
-        udp: Udp::Always,
+        level: Level::L3,
+        optional_udp: false,
         ..proxy("direct-lab", "DirectLab")
     },
     Protocol {
         role: Role::Reject,
-        udp: Udp::Never,
+        level: Level::L4T,
+        optional_udp: false,
         ..proxy("reject", "Reject")
     },
     Protocol {
         port_key: Some("port"),
-        ..local("http", "Http", Udp::Never)
+        ..local("http", "Http", Level::L4T)
     },
-    local("https", "Http", Udp::Never),
+    local("https", "Http", Level::L4T),
     Protocol {
         port_key: Some("socks-port"),
-        ..local("socks5", "Socks5", Udp::Always)
+        ..local("socks5", "Socks5", Level::L4UT)
     },
     Protocol {
         port_key: Some("mixed-port"),
-        ..local("mixed", "Mixed", Udp::Always)
+        ..local("mixed", "Mixed", Level::L4UT)
     },
     Protocol {
         network: Network::Both,
@@ -143,6 +163,7 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("vless", "VLESS")
     },
     Protocol {
+        level: Level::L3,
         adtp: true,
         login: Some(Login::Vless),
         resolve_paths: paths::vless,
@@ -174,12 +195,14 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("tsubasa", "Tsubasa")
     },
     Protocol {
+        level: Level::L3,
         network: Network::Udp,
         encrypts: |_| true,
         resolve_paths: paths::dns,
         ..proxy("wireguard", "WireGuard")
     },
     Protocol {
+        level: Level::L3,
         encrypts: |_| true,
         resolve_paths: paths::tailscale,
         ..proxy("tailscale", "Tailscale")
@@ -231,5 +254,17 @@ mod tests {
             let first = ADTP.iter().position(|t| t.name == transport.name);
             assert_eq!(first, Some(index), "{}", transport.name);
         }
+    }
+
+    #[test]
+    fn levels_include_those_before() {
+        for (network, level) in [
+            ("tcp", Level::L4T),
+            ("udp", Level::L4UT),
+            ("icmp", Level::L3),
+        ] {
+            assert_eq!(Level::needed(network), level);
+        }
+        assert!(Level::L4T < Level::L4UT && Level::L4UT < Level::L3);
     }
 }

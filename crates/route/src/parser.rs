@@ -237,7 +237,10 @@ impl<'a> Parser<'a> {
             },
             "NETWORK" => {
                 let network = value.to_ascii_lowercase();
-                ensure!(matches!(network.as_str(), "tcp" | "udp"), "invalid network");
+                ensure!(
+                    matches!(network.as_str(), "tcp" | "udp" | "icmp"),
+                    "invalid network"
+                );
                 Predicate::Network(network)
             }
             "IN-NAME" => {

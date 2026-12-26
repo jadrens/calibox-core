@@ -1,7 +1,13 @@
 //! The TCP/IP stack at the client end of the tunnel.
-use anyhow::{Result, bail, ensure};
-use calibox_transport::udp::Datagram;
-use calibox_tun::segments::Segments;
+use anyhow::{Context as _, Result, bail, ensure};
+use calibox_transport::{
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
+    udp::Datagram,
+};
+use calibox_tun::{
+    icmp::{build_echo_request, parse_echo_reply},
+    segments::Segments,
+};
 use parking_lot::Mutex;
 use smoltcp::{
     iface::{Interface, PollResult, SocketHandle, SocketSet},
@@ -11,7 +17,7 @@ use smoltcp::{
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
@@ -21,7 +27,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Notify,
+    sync::{Notify, oneshot},
 };
 
 /// Packets that wait for the tunnel. TCP slows down when the queue is full.
@@ -33,6 +39,8 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(75);
 /// How long a closed connection may take to say goodbye.
 const LINGER: Duration = Duration::from_secs(10);
 const FIRST_PORT: u16 = 32768;
+/// Pings that wait for an answer.
+const MAX_PINGS: usize = 1024;
 
 struct Device {
     mtu: usize,
@@ -100,12 +108,16 @@ struct Closing {
     deadline: Instant,
 }
 
+/// The target, and the number of the ping.
+type PingKey = (IpAddr, u16);
+
 struct State {
     iface: Interface,
     device: Device,
     sockets: SocketSet<'static>,
     ports: HashSet<u16>,
     closing: Vec<Closing>,
+    pings: HashMap<PingKey, oneshot::Sender<IcmpEchoReply>>,
     closed: bool,
 }
 
@@ -145,6 +157,7 @@ impl Stack {
                 sockets: SocketSet::new(Vec::new()),
                 ports: HashSet::new(),
                 closing: Vec::new(),
+                pings: HashMap::new(),
                 closed: false,
             }),
             work: Notify::new(),
@@ -158,6 +171,13 @@ impl Stack {
 
     pub fn receive(&self, packet: &[u8]) {
         let mut state = self.state.lock();
+        if !state.pings.is_empty()
+            && let Some((from, reply)) = parse_echo_reply(packet)
+            && let Some(ping) = state.pings.remove(&(from, reply.id))
+        {
+            let _ = ping.send(reply);
+            return;
+        }
         if state.device.incoming.len() < MAX_QUEUE {
             state.device.incoming.push_back((packet.to_vec(), false));
         }
@@ -202,7 +222,8 @@ impl Stack {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.state.lock().sockets.iter().next().is_none()
+        let state = self.state.lock();
+        state.pings.is_empty() && state.sockets.iter().next().is_none()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -213,6 +234,7 @@ impl Stack {
     pub fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
+        state.pings.clear();
         for (_, socket) in state.sockets.iter_mut() {
             match socket {
                 smoltcp::socket::Socket::Tcp(socket) => socket.abort(),
@@ -278,6 +300,46 @@ impl Stack {
         Ok(stream)
     }
 
+    /// Waits for the answer as long as it takes.
+    pub async fn ping(
+        &self,
+        source: IpAddr,
+        target: IpAddr,
+        echo: &IcmpEchoRequest,
+    ) -> Result<IcmpEchoReply> {
+        let (sender, reply) = oneshot::channel();
+        let _waiting = {
+            let state = &mut *self.state.lock();
+            ensure!(!state.closed, "the tunnel is closed");
+            ensure!(
+                state.pings.len() < MAX_PINGS && state.device.outgoing.len() < MAX_QUEUE,
+                "too many pings in the tunnel"
+            );
+            // The number that the client chose can be in use by another one.
+            let key = loop {
+                let key = (target, rand::random());
+                if !state.pings.contains_key(&key) {
+                    break key;
+                }
+            };
+            let packet = build_echo_request(source, target, key.1, echo.seq, &echo.payload)
+                .context("cannot build the ping")?;
+            ensure!(
+                packet.len() <= state.device.mtu,
+                "the ping is too large for the tunnel"
+            );
+            state.device.outgoing.push_back(packet);
+            state.pings.insert(key, sender);
+            Waiting { stack: self, key }
+        };
+        self.work.notify_one();
+        let reply = reply.await.context("the tunnel was closed")?;
+        Ok(IcmpEchoReply {
+            id: echo.id,
+            ..reply
+        })
+    }
+
     pub fn bind_udp(self: &Arc<Self>, source: IpAddr, target: SocketAddr) -> Result<UdpFlow> {
         let state = &mut *self.state.lock();
         ensure!(!state.closed, "the tunnel is closed");
@@ -305,6 +367,17 @@ impl Stack {
                 SocketAddr::V6(_) => state.device.mtu - 48,
             },
         })
+    }
+}
+
+struct Waiting<'a> {
+    stack: &'a Stack,
+    key: PingKey,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.stack.state.lock().pings.remove(&self.key);
     }
 }
 

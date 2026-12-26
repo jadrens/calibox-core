@@ -6,13 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Config, ForwardIcmp, Stack};
+use crate::{Config, ForwardIcmp, Stack, icmp};
 use anyhow::{Context, Result, bail, ensure};
 use calibox_transport::{Flow, Handler, Origin, Target, icmp::IcmpEchoRequest};
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 
 pub(crate) mod frag;
-mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod nat;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
@@ -105,10 +104,10 @@ pub(super) enum Incoming<'a> {
     IcmpForward {
         source: std::net::IpAddr,
         target: std::net::IpAddr,
+        dscp: u8,
         id: u16,
         seq: u16,
         data: &'a [u8],
-        interface: Option<String>,
     },
 }
 
@@ -160,7 +159,7 @@ pub(super) fn is_unicast_pair(src: IpAddr, dst: IpAddr) -> bool {
     ok(src) && ok(dst)
 }
 
-fn parse<'a>(bytes: &'a [u8], forward_icmp: &ForwardIcmp) -> Option<Incoming<'a>> {
+fn parse<'a>(bytes: &'a [u8], forward_icmp: ForwardIcmp) -> Option<Incoming<'a>> {
     let ip = IpSlice::from_slice(bytes).ok()?;
     let source = ip.source_addr();
     let target = ip.destination_addr();
@@ -202,26 +201,15 @@ fn parse<'a>(bytes: &'a [u8], forward_icmp: &ForwardIcmp) -> Option<Incoming<'a>
                 let reply = icmp::echo_reply(source, target, l4_bytes)?;
                 Some(Incoming::IcmpLocal { reply })
             }
-            ForwardIcmp::Direct => {
+            ForwardIcmp::Route => {
                 let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), l4_bytes)?;
                 Some(Incoming::IcmpForward {
                     source,
                     target,
+                    dscp,
                     id,
                     seq,
                     data,
-                    interface: None,
-                })
-            }
-            ForwardIcmp::Device(iface) => {
-                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), l4_bytes)?;
-                Some(Incoming::IcmpForward {
-                    source,
-                    target,
-                    id,
-                    seq,
-                    data,
-                    interface: Some(iface.clone()),
                 })
             }
         },
@@ -419,30 +407,31 @@ impl Dispatcher {
         reply_tx: &mpsc::Sender<Vec<u8>>,
         source: std::net::IpAddr,
         target: std::net::IpAddr,
+        dscp: u8,
         id: u16,
         seq: u16,
         payload: Vec<u8>,
-        interface: Option<String>,
     ) {
         let Ok(permit) = self.icmp_slots.clone().try_acquire_owned() else {
             debug!("dropping inbound TUN ICMP echo: inflight queue full");
             return;
         };
         let handler = self.handler.clone();
-        let inbound = self.inbound.clone();
+        let flow = self.flow(
+            SocketAddr::new(source, 0),
+            SocketAddr::new(target, 0),
+            Some(dscp),
+        );
         let reply_tx = reply_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let req = IcmpEchoRequest {
-                inbound,
-                source,
-                target,
+            let echo = IcmpEchoRequest {
                 id,
                 seq,
                 payload,
-                interface,
+                ipv6: target.is_ipv6(),
             };
-            match handler.ping_icmp(req).await {
+            match handler.ping_icmp(flow, echo).await {
                 Ok(rep) => {
                     if let Some(pkt) = icmp::build_echo_reply(
                         source,
@@ -691,7 +680,7 @@ async fn run_inner<D: PacketDevice>(
                     ensure!(n != 0, "TUN device closed");
                     handle_inbound_packet(
                         &buf[..n],
-                        &config.forward_icmp,
+                        config.forward_icmp,
                         &mut reassembler,
                         &tcp_stack,
                         &dispatcher,
@@ -743,7 +732,7 @@ async fn run_inner<D: PacketDevice>(
 #[allow(clippy::too_many_arguments)]
 fn handle_inbound_packet(
     raw: &[u8],
-    forward_icmp: &ForwardIcmp,
+    forward_icmp: ForwardIcmp,
     reassembler: &mut frag::Reassembler,
     tcp_stack: &Arc<tcp::TcpStack>,
     dispatcher: &Arc<Dispatcher>,
@@ -806,12 +795,12 @@ fn handle_inbound_packet(
         Some(Incoming::IcmpForward {
             source,
             target,
+            dscp,
             id,
             seq,
             data,
-            interface,
         }) => {
-            dispatcher.icmp_forward(icmp_tx, source, target, id, seq, data.to_vec(), interface);
+            dispatcher.icmp_forward(icmp_tx, source, target, dscp, id, seq, data.to_vec());
         }
         None => {}
     }

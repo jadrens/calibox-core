@@ -68,9 +68,10 @@ impl Handler for PacketHandler {
     }
     async fn ping_icmp(
         &self,
-        req: calibox_transport::icmp::IcmpEchoRequest,
+        flow: Flow,
+        echo: calibox_transport::icmp::IcmpEchoRequest,
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
-        self.engine.ping_icmp(req).await
+        self.engine.ping_icmp(flow, echo).await
     }
     fn wants_ingress(&self) -> bool {
         self.engine.wants_ingress()

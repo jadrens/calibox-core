@@ -9,7 +9,8 @@
 <path d="M635 157 C635 184 635 184 635 211" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <path d="M183 265 C183 294 125 294 125 323" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <path d="M323 265 C323 294 380 294 380 323" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M635 265 C635 294 635 294 635 323" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M675 265 C675 294 675 294 675 323" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M575 265 C575 294 440 294 440 323" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <rect x="15" y="1" width="220" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
 <text x="125" y="24" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">代理入站</text>
 <text x="125" y="42" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">SOCKS5、HTTP、SS、VLESS…</text>
@@ -32,7 +33,7 @@
 <text x="253" y="252" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">来源、目标、入站、用户</text>
 <rect x="525" y="211" width="220" height="54" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
 <text x="635" y="234" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">ICMP ping</text>
-<text x="635" y="252" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">不经过规则和代理</text>
+<text x="635" y="252" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">forward-icmp</text>
 <rect x="15" y="323" width="220" height="54" rx="6" fill="#352d22" stroke="#b89466" stroke-width="1"/>
 <text x="125" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#dcbb8f">DNS 模块</text>
 <text x="125" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">见「DNS 查询」</text>
@@ -40,8 +41,8 @@
 <text x="380" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#86d0ad">引擎</text>
 <text x="380" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">见「连接」</text>
 <rect x="525" y="323" width="220" height="54" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
-<text x="635" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">丢弃、应答或直接发送</text>
-<text x="635" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">forward-icmp</text>
+<text x="635" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">丢弃或应答</text>
+<text x="635" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">blackhole / local</text>
 <rect x="495" y="182" width="70" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
 <text x="530" y="196" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">TCP / UDP</text>
 <rect x="616.1" y="174" width="37.8" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
@@ -50,4 +51,6 @@
 <text x="154" y="298" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">端口 53</text>
 <rect x="334" y="284" width="35" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
 <text x="351.5" y="298" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">其他</text>
+<rect x="485.4" y="284" width="44.2" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="507.5" y="298" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">route</text>
 </svg>

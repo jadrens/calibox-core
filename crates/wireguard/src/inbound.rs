@@ -268,7 +268,7 @@ pub fn prepare(
     let stack = calibox_tun::Config {
         stack: calibox_tun::Stack::Smoltcp,
         mtu: config.mtu,
-        forward_icmp: config.forward_icmp.clone(),
+        forward_icmp: config.forward_icmp,
         endpoint_independent_nat: config.endpoint_independent_nat,
         tcp_buffer_size: Some(tcp_buffer),
         relay_buffer_size: Some(relay_buffer),

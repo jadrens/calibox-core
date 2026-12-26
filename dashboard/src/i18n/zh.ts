@@ -497,7 +497,6 @@ export const data: Record<keyof typeof enData, string> = {
   tun_addresses: 'TUN 网段地址',
   tun_stack: 'TUN 协议栈',
   tun_forward_icmp: 'ICMP 转发策略',
-  tun_forward_icmp_input: 'ICMP 转发（模式或指定网卡）',
   tun_auto_route: '自动路由 (Auto Route)',
   tun_auto_redirect: '自动重定向 (Auto Redirect)',
   tun_strict_route: '严格路由 (Strict Route)',

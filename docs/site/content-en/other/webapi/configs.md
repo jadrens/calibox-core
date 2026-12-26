@@ -170,7 +170,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `stack` | string | `smoltcp`, `system`, `mixed` |
 | `mtu` | integer | `576` to `65535` |
 | `auto-route`, `auto-redirect`, `strict-route`, `endpoint-independent-nat` | boolean | |
-| `forward-icmp` | string | `blackhole`, `none`, `local`, `direct` or an interface name |
+| `forward-icmp` | string | `blackhole`, `local` or `route` |
 
 | Key in `dns` | Type | Values |
 | --- | --- | --- |

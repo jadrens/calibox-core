@@ -2,6 +2,7 @@ use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use calibox_transport::{
     Flow, Handler, Origin, Stream, Target,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::{Association, Datagram},
 };
 use calibox_wireguard::Outbound;
@@ -154,6 +155,17 @@ impl Handler for Internet {
             queue: mpsc::unbounded_channel(),
         })))
     }
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        self.flows.lock().unwrap().push(flow);
+        // The later one of two pings is answered first.
+        tokio::time::sleep(Duration::from_millis(200 - 100 * u64::from(echo.seq))).await;
+        Ok(IcmpEchoReply {
+            id: echo.id,
+            seq: echo.seq,
+            ttl: 33,
+            payload: echo.payload,
+        })
+    }
 }
 
 struct Setup {
@@ -198,6 +210,7 @@ impl Setup {
         let shared = STANDARD.encode(rand::random::<[u8; 32]>());
         let server = json!({
             "private-key": server_key,
+            "forward-icmp": "route",
             "peers": [
                 { "public-key": key_pair().1, "allowed-ips": ["10.0.0.0/24"] },
                 {
@@ -534,4 +547,43 @@ async fn recovers_after_a_server_restart() {
     .await
     .expect("the tunnel did not recover");
     echo(outbound.connect(flow("1.2.3.4", 80)).await.unwrap(), 1000).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carries_pings() {
+    let setup = Setup::new().await;
+    let client = setup.outbound(json!({}));
+    let ping = |host, seq: u16, len| {
+        let echo = IcmpEchoRequest {
+            id: 7,
+            seq,
+            payload: vec![seq as u8; len],
+            ipv6: false,
+        };
+        timeout(
+            Duration::from_secs(5),
+            client.ping_icmp(flow(host, 0), echo),
+        )
+    };
+    for host in ["192.0.2.1", "2001:db8::1"] {
+        // Two programs with the same number do not get the answer of the other one.
+        let (first, second) = tokio::join!(ping(host, 0, 56), ping(host, 1, 1000));
+        for (reply, seq, len) in [(first, 0, 56), (second, 1, 1000)] {
+            let expected = IcmpEchoReply {
+                id: 7,
+                seq,
+                ttl: 33,
+                payload: vec![seq as u8; len],
+            };
+            assert_eq!(reply.unwrap().unwrap(), expected);
+        }
+        let flows = std::mem::take(&mut *setup.internet.flows.lock().unwrap());
+        assert_eq!(flows.len(), 2);
+        for flow in flows {
+            assert_eq!(flow.target.host.text(), host);
+            assert_eq!(flow.origin.client.source.is_ipv6(), host.contains(':'));
+        }
+    }
+    let error = ping("192.0.2.1", 0, 2000).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
 }

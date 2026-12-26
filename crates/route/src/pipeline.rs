@@ -287,6 +287,8 @@ impl Router {
             ProtocolSet::ALL.without(ProtocolSet::TCP)
         } else if ctx.network.eq_ignore_ascii_case("udp") {
             ProtocolSet::ALL.without(ProtocolSet::UDP)
+        } else if ctx.network.eq_ignore_ascii_case("icmp") {
+            ProtocolSet::ALL
         } else {
             ProtocolSet::NONE
         };

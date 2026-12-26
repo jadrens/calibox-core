@@ -413,6 +413,13 @@ impl Router {
         }
     }
 
+    /// The targets of rules that only match one network, with that network.
+    pub fn network_targets(&self) -> Vec<(&str, &RuleInfo)> {
+        let mut targets = Vec::new();
+        collect_network_targets(&self.rules.entries, &mut targets);
+        targets
+    }
+
     /// Distinct targets in declaration order, including unreachable rules.
     pub fn targets(&self) -> Vec<String> {
         let mut seen = HashSet::new();
@@ -423,6 +430,18 @@ impl Router {
             }
         });
         targets
+    }
+}
+
+fn collect_network_targets<'a>(rules: &'a [Entry], targets: &mut Vec<(&'a str, &'a RuleInfo)>) {
+    for (rule, info) in rules {
+        match rule {
+            Rule::Static(condition) => {
+                targets.extend(condition.network().map(|network| (network, &**info)));
+            }
+            Rule::Sub(_, rules) => collect_network_targets(&rules.entries, targets),
+            Rule::Script(_) => {}
+        }
     }
 }
 

@@ -56,7 +56,7 @@ route:
 | 使用认证密钥或在浏览器中登录 | 支持 |
 | 其他设备主动连接本设备 | 不支持 |
 | 作为出口节点或子网路由器 | 不支持 |
-| ping | 不支持 |
+| ping | 支持 |
 | Tailnet Lock | 不支持．不会校验其他设备的签名，本设备需要手动签名 |
 | 设备中继（peer relay） | 不支持，改用 DERP |
 
@@ -132,7 +132,7 @@ PEM 文件，包含用于 `control-url` 及其中继的附加 CA，相对于配�
 
 **`enable-udp`**: `boolean`
 
-是否允许 UDP．默认为 `true`．
+是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．
 
 **`interface-name`**: `string`
 

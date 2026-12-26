@@ -474,7 +474,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   listen: '0.0.0.0:51820'                   # Listen address (UDP)
   #   private-key: '<server private key>'       # Server private key (wg genkey)
   #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
-  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | direct | <interface>
+  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | route
   #   enable-endpoint-independent-nat: false    # Whether to use Fullcone NAT (default false)
   #   peers:                                    # Clients (at least one)
   #     - public-key: '<client public key>'     # Client public key
@@ -1212,7 +1212,7 @@ route:                                          # Route rule list (first match f
   # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
-  # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP
+  # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [optional] Client source port match (single values, inclusive ranges and / lists)
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [optional] Compound OR rule (matches if any sub-condition holds)
@@ -1232,7 +1232,7 @@ route:                                          # Route rule list (first match f
 #     stack: mixed                              # Protocol stack: smoltcp (default) | mixed (kernel TCP + userspace UDP) | system (full kernel TCP stack)
 #     mtu: 1420                                 # TUN interface MTU (default 1500; minimum 576 for IPv4 only, 1280 when IPv6 is included)
 #     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN interface CIDR address list (non-loopback addresses required for mixed/system or when enable-auto-route is on) [writing the device address without file-descriptor requires root / CAP_NET_ADMIN]
-#     forward-icmp: blackhole                   # Policy for TUN inbound ICMP Echo: blackhole (default, none is equivalent to drop) | local (reply directly in-stack) | direct (send from this host; needs root / CAP_NET_RAW when ping_group_range is not opened up and it falls back to SOCK_RAW) | <NIC name e.g. eth0> (send directly bound to that NIC) [specifying a <NIC name> requires root / CAP_NET_RAW]
+#     forward-icmp: blackhole                   # Ping handling: blackhole (default, drop) | local (the core answers) | route (the rules choose an outbound)
 #     max-tcp-sessions: 8192                    # Max concurrent TUN TCP sessions (default 8192, 0 = unlimited)
 #     max-udp-sessions: 2048                    # Max concurrent TUN UDP sessions (default 2048, 0 = unlimited)
 #     enable-endpoint-independent-nat: false    # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)

@@ -10,6 +10,7 @@ use calibox_dirtls::carrier;
 use calibox_dns::QueryNode;
 use calibox_transport::{
     CancellationToken, Flow, Handler, Stream, Upstream,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
     net::{HostResolver, resolve_host},
     udp::Association,
 };
@@ -145,6 +146,12 @@ impl Handler for Outbound {
         let tunnel = self.tunnel().await?;
         let (source, target) = self.targets(&tunnel, &flow).await?[0];
         Ok(Some(Box::new(tunnel.view.stack.bind_udp(source, target)?)))
+    }
+
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        let tunnel = self.tunnel().await?;
+        let targets = self.targets(&tunnel, &flow).await?;
+        calibox_wireguard::ping(&tunnel.view.stack, &targets, &echo).await
     }
 
     /// The connections in the tunnel go on once it has a new connection to the server.

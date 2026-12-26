@@ -1,8 +1,8 @@
 use super::dns_route::DnsRoute;
-use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
+use super::{AtomicRouting, Bindings, Engine, Levels, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
-use anyhow::{Context as _, Result};
-use calibox_config::{Config, FindMode, LoadMode, Role};
+use anyhow::{Context as _, Result, ensure};
+use calibox_config::{Config, FindMode, Level, LoadMode, Role};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -130,12 +130,19 @@ impl Engine {
             geoip_low_mem: perf.geoip_load_mode == LoadMode::LowMem,
             geosite_low_mem: perf.geosite_load_mode == LoadMode::LowMem,
         };
+        let mut levels: Levels = (cfg.outbounds.iter())
+            .filter(|node| node.role() != Role::Reject)
+            .map(|node| (node.name.clone(), node.level()))
+            .collect();
+        levels.entry("DIRECT".into()).or_insert(Level::L3);
+        let levels = Arc::new(levels);
         let (router, inactive_route_rules) = build_route_table(
             &cfg.route,
             &dynamic_route_rules,
             data_dir,
             route_perf,
             &groups,
+            &levels,
         )?;
         for setting in ["load-asndata", "load-geoip", "load-geosite"] {
             let rules = router
@@ -665,6 +672,7 @@ impl Engine {
             direct_udp_transform_nodes: Arc::new(direct_udp_transform_nodes),
             direct_binds,
             reject_nodes,
+            levels,
             qos,
             stats,
             public_config,
@@ -713,6 +721,21 @@ fn load_time(mode: FindMode) -> calibox_route::LoadTime {
     }
 }
 
+/// Finds rules that can never work. The nodes of a group can change, so those are only checked
+/// when the group is used.
+pub(super) fn check_levels(router: &Router, levels: &Levels) -> Result<()> {
+    for (network, rule) in router.network_targets() {
+        if let Some(level) = levels.get(&rule.target) {
+            ensure!(
+                *level >= Level::needed(network),
+                "a rule sends {network} to {}, which only carries {level:?}",
+                rule.target
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Compile the static rules merged with the stored dynamic rules.
 ///
 /// Dynamic rules live in `route.db` and outlive the YAML they were validated against, so a
@@ -724,12 +747,14 @@ pub(super) fn build_route_table(
     data_dir: &std::path::Path,
     perf: calibox_route::RoutePerf,
     groups: &Groups,
+    levels: &Levels,
 ) -> Result<(Router, Vec<calibox_route::InactiveRouteRule>)> {
     let compile = |rules: &[String]| -> Result<Router> {
         let router = Router::new_with_perf(rules, data_dir, perf)?;
         for target in router.targets() {
             groups.resolve(&target)?;
         }
+        check_levels(&router, levels)?;
         Ok(router)
     };
     let mut inactive = Vec::new();

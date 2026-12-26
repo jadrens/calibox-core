@@ -500,7 +500,6 @@ export const data = {
   tun_addresses: 'TUN Addresses',
   tun_stack: 'TUN Stack',
   tun_forward_icmp: 'Forward ICMP',
-  tun_forward_icmp_input: 'Forward ICMP (Mode or Interface)',
   tun_auto_route: 'Auto Route',
   tun_auto_redirect: 'Auto Redirect',
   tun_strict_route: 'Strict Route',

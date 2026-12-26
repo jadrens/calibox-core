@@ -337,6 +337,22 @@ async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
         }
     }
 
+    let ping = |host| {
+        let echo = calibox_transport::icmp::IcmpEchoRequest {
+            id: 7,
+            seq: 1,
+            payload: pattern(1000),
+            ipv6: false,
+        };
+        timeout(Duration::from_secs(2), client.ping_icmp(flow(host), echo))
+    };
+    for host in [SITE, SITE_V6] {
+        let reply = ping(host).await??;
+        assert_eq!((reply.id, reply.seq), (7, 1));
+        assert_eq!(reply.payload, pattern(1000));
+    }
+    assert!(ping(PRIVATE).await.is_err());
+
     // The website listens on this address too, and the server on all of its own.
     let own = TcpListener::bind((OWN, PORT)).await?;
     let wait = Duration::from_secs(2);

@@ -7,6 +7,7 @@ use calibox_transport::Handler;
 use serde::{Deserialize, Serialize};
 
 pub mod checksum;
+pub mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inherited;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -50,81 +51,17 @@ impl TunCache {
     }
 }
 
-/// Controls how TUN handles inbound ICMPv4/ICMPv6 Echo Requests.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What happens to a ping (ICMP Echo Request).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ForwardIcmp {
-    /// Drop ICMP Echo Requests silently (`"blackhole"` or `"none"`).
+    /// It is dropped.
     #[default]
     Blackhole,
-    /// Synthesize Echo Replies in-stack with `ttl = 64` (`"local"`).
+    /// The stack answers it, whether the target exists or not.
     Local,
-    /// Send real ICMP Echo directly from local host (bypassing TUN via `routing-mark`, unmapping Fake-IPs).
-    Direct,
-    /// Send real ICMP Echo directly bound to the named network interface (`SO_BINDTODEVICE`).
-    Device(String),
-}
-
-pub(crate) fn valid_icmp_interface_name(name: &str) -> bool {
-    #[cfg(unix)]
-    {
-        (1..=15).contains(&name.len())
-            && !matches!(name, "." | "..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))
-            && !name.contains(char::is_whitespace)
-    }
-    #[cfg(not(unix))]
-    {
-        !matches!(name, "." | "..")
-            && !name.chars().any(char::is_control)
-            && calibox_transport::net::validate_interface_name(name).is_ok()
-    }
-}
-
-impl ForwardIcmp {
-    pub fn parse_str(raw: &str) -> std::result::Result<Self, String> {
-        if raw.eq_ignore_ascii_case("blackhole") || raw.eq_ignore_ascii_case("none") {
-            Ok(Self::Blackhole)
-        } else if raw.eq_ignore_ascii_case("local") {
-            Ok(Self::Local)
-        } else if raw.eq_ignore_ascii_case("direct") {
-            Ok(Self::Direct)
-        } else if valid_icmp_interface_name(raw) {
-            Ok(Self::Device(raw.to_owned()))
-        } else {
-            Err(format!(
-                "invalid forward-icmp {raw:?} (expected blackhole, none, local, direct, or a valid interface name)"
-            ))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Blackhole => "blackhole",
-            Self::Local => "local",
-            Self::Direct => "direct",
-            Self::Device(dev) => dev.as_str(),
-        }
-    }
-}
-
-impl Serialize for ForwardIcmp {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for ForwardIcmp {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse_str(&raw).map_err(serde::de::Error::custom)
-    }
+    /// The rules choose an outbound for it.
+    Route,
 }
 
 /// Selects how packets delivered by the TUN device become Handler calls.
@@ -172,7 +109,7 @@ pub struct Config {
     /// Enable Endpoint-Independent NAT (Fullcone) reply peer rewriting on TUN UDP sessions.
     #[serde(rename(deserialize = "enable-endpoint-independent-nat"))]
     pub endpoint_independent_nat: bool,
-    /// How TUN handles ICMPv4/ICMPv6 Echo Requests (`blackhole`/`none`, `local`, `direct`, or `<device>`).
+    /// What happens to pings.
     pub forward_icmp: ForwardIcmp,
     /// Maximum concurrent TCP sessions (0 = unlimited; default 8192).
     pub max_tcp_sessions: usize,
@@ -575,34 +512,5 @@ pub async fn prepare(
     {
         let _ = (config, inbound, handler);
         anyhow::bail!("TUN is supported on Linux, Android, macOS (utun), and Windows (Wintun)")
-    }
-}
-
-#[cfg(test)]
-mod forward_icmp_tests {
-    use super::ForwardIcmp;
-
-    #[test]
-    fn forward_icmp_accepts_platform_interface_names() {
-        assert_eq!(ForwardIcmp::parse_str("direct"), Ok(ForwardIcmp::Direct));
-        assert_eq!(ForwardIcmp::parse_str("local"), Ok(ForwardIcmp::Local));
-        assert_eq!(
-            ForwardIcmp::parse_str("blackhole"),
-            Ok(ForwardIcmp::Blackhole)
-        );
-        assert_eq!(
-            ForwardIcmp::parse_str("eth0"),
-            Ok(ForwardIcmp::Device("eth0".into()))
-        );
-        for bad in ["", ".", "..", " eth0", "eth/0", "bad\niface"] {
-            assert!(ForwardIcmp::parse_str(bad).is_err(), "{bad:?}");
-        }
-        #[cfg(not(unix))]
-        for alias in ["WLAN", "Ethernet 2", "以太网", "蓝牙网络连接"] {
-            assert_eq!(
-                ForwardIcmp::parse_str(alias),
-                Ok(ForwardIcmp::Device(alias.into()))
-            );
-        }
     }
 }

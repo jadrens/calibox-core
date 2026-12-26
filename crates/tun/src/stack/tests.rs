@@ -482,7 +482,7 @@ async fn transient_write_error_does_not_terminate_smoltcp_loop() {
 }
 
 struct MockIcmpForwarder {
-    seen: std::sync::Mutex<Vec<calibox_transport::icmp::IcmpEchoRequest>>,
+    seen: std::sync::Mutex<Vec<Flow>>,
 }
 
 #[async_trait]
@@ -492,60 +492,60 @@ impl Handler for MockIcmpForwarder {
     }
     async fn ping_icmp(
         &self,
-        req: calibox_transport::icmp::IcmpEchoRequest,
+        flow: Flow,
+        echo: calibox_transport::icmp::IcmpEchoRequest,
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
-        self.seen.lock().unwrap().push(req.clone());
+        self.seen.lock().unwrap().push(flow);
         Ok(calibox_transport::icmp::IcmpEchoReply {
-            id: req.id,
-            seq: req.seq,
+            id: echo.id,
+            seq: echo.seq,
             ttl: 47,
-            payload: req.payload,
+            payload: echo.payload,
         })
     }
 }
 
 #[tokio::test]
-async fn forward_icmp_direct_and_device_delegate_with_ttl() {
-    for (mode, interface) in [
-        (crate::ForwardIcmp::Direct, None),
-        (crate::ForwardIcmp::Device("wlan0".into()), Some("wlan0")),
-    ] {
-        let (host, device) = UnixDatagram::pair().unwrap();
-        let mock = Arc::new(MockIcmpForwarder {
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let cfg = Config {
-            forward_icmp: mode,
-            ..Config::default()
-        };
-        let service = run(device, cfg, "utun-test".into(), mock.clone());
-        let check = async {
-            let mut req = Vec::new();
-            PacketBuilder::ipv4([172, 17, 20, 101], [8, 210, 189, 160], 64)
-                .icmpv4_echo_request(0x1357, 9)
-                .write(&mut req, b"real-rtt")
-                .unwrap();
-            host.send(&req).await.unwrap();
-            let mut buf = [0u8; 1500];
-            let n = host.recv(&mut buf).await.unwrap();
-            assert_eq!(buf[8], 47, "expected forwarded TTL=47 in IPv4 header");
-            let ip = IpSlice::from_slice(&buf[..n]).unwrap();
-            let icmp4 = etherparse::Icmpv4Slice::from_slice(ip.payload().payload).unwrap();
-            assert!(matches!(
-                icmp4.icmp_type(),
-                etherparse::Icmpv4Type::EchoReply(e) if e.id == 0x1357 && e.seq == 9
-            ));
-            assert_eq!(icmp4.payload(), b"real-rtt");
-        };
-        tokio::select! {
-            res = service => panic!("service exited: {res:?}"),
-            res = timeout(Duration::from_secs(3), check) => res.unwrap(),
-        }
-        let seen = mock.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].interface.as_deref(), interface);
-        assert_eq!(seen[0].target.to_string(), "8.210.189.160");
+async fn routes_pings_and_keeps_the_ttl() {
+    let (host, device) = UnixDatagram::pair().unwrap();
+    let mock = Arc::new(MockIcmpForwarder {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let cfg = Config {
+        forward_icmp: crate::ForwardIcmp::Route,
+        ..Config::default()
+    };
+    let service = run(device, cfg, "utun-test".into(), mock.clone());
+    let check = async {
+        let mut req = Vec::new();
+        PacketBuilder::ipv4([172, 17, 20, 101], [8, 210, 189, 160], 64)
+            .icmpv4_echo_request(0x1357, 9)
+            .write(&mut req, b"real-rtt")
+            .unwrap();
+        host.send(&req).await.unwrap();
+        let mut buf = [0u8; 1500];
+        let n = host.recv(&mut buf).await.unwrap();
+        assert_eq!(buf[8], 47, "expected forwarded TTL=47 in IPv4 header");
+        let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+        let icmp4 = etherparse::Icmpv4Slice::from_slice(ip.payload().payload).unwrap();
+        assert!(matches!(
+            icmp4.icmp_type(),
+            etherparse::Icmpv4Type::EchoReply(e) if e.id == 0x1357 && e.seq == 9
+        ));
+        assert_eq!(icmp4.payload(), b"real-rtt");
+    };
+    tokio::select! {
+        res = service => panic!("service exited: {res:?}"),
+        res = timeout(Duration::from_secs(3), check) => res.unwrap(),
     }
+    let seen = mock.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].target.addr().unwrap(),
+        ([8, 210, 189, 160], 0).into()
+    );
+    assert_eq!(seen[0].origin.client.source, ([172, 17, 20, 101], 0).into());
+    assert_eq!(seen[0].origin.client.inbound, "utun-test");
 }
 
 #[tokio::test]

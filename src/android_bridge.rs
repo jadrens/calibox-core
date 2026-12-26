@@ -2607,7 +2607,7 @@ proxy:
     stack: mixed
     enable-auto-route: true
     enable-endpoint-independent-nat: true
-    forward-icmp: direct
+    forward-icmp: route
     max-tcp-sessions: 4096
     max-udp-sessions: 1024
     routing-mark: 6354
@@ -2641,7 +2641,7 @@ route:
             assert!(vpn_tun.options.endpoint_independent_nat);
             assert_eq!(
                 vpn_tun.options.forward_icmp,
-                calibox_tun::ForwardIcmp::Direct
+                calibox_tun::ForwardIcmp::Route
             );
             assert_eq!(vpn_tun.options.max_tcp_sessions, 4096);
             assert_eq!(vpn_tun.options.max_udp_sessions, 1024);

@@ -31,7 +31,7 @@ proxy:
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
     # enable-endpoint-independent-nat: false          # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
-    # forward-icmp: blackhole                         # blackhole | local | direct | 网卡名．默认：blackhole
+    # forward-icmp: blackhole                         # blackhole | local | route．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
   # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
@@ -114,12 +114,13 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 **`forward-icmp`**: `string`
 
-ping（ICMP Echo 请求）的处理方式．大多数代理协议无法传输 ICMP，因此 ping 不经过任何出站，也不检查 [`route`](/docs/config/route/)．默认为 `blackhole`．
+ping（ICMP Echo 请求）的处理方式．默认为 `blackhole`．
 
-- `blackhole`（别名 `none`）：丢弃．
+- `blackhole`：丢弃．
 - `local`：由内核直接应答，无论目标是否可达．
-- `direct`：绕过 TUN 直接发送．目标会看到本设备的 IP 地址．
-- 网卡名：通过该网卡直接发送．Linux 和 Android 需要 `CAP_NET_RAW`；Windows 可填网卡别名，无需管理员权限．
+- `route`：与 TCP 和 UDP 一样按 [`route`](/docs/config/route/) 选择出站．只有 [`L3` 级别](/docs/config/outbounds/#ke-chuan-shu-de-liu-liang)的出站能传输 ping，选中其他出站时丢弃．
+
+经 `direct` 出站发送的 ping 使用该出站的 `interface-name` 和 `bind-address`．Linux 上，`net.ipv4.ping_group_range` 不包含当前用户组时需要 `CAP_NET_RAW`．
 
 **`max-tcp-sessions`**: `integer`
 
@@ -148,7 +149,7 @@ proxy:
 - 需以管理员权限运行，并将处理器类型相同（amd64 或 arm64）的官方 Wintun `0.14.1` 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
 - 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
 - 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．参见 [Windows 上的 DNS 泄漏](/docs/config/dns/leak/)．
-- `forward-icmp: direct` 和 `forward-icmp: <网卡别名>` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 绑定对应网卡的源地址发送，无需管理员权限．
+- 经 `direct` 出站的 ping 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 发送，无需管理员权限．
 
 ## 协议栈与路由表 2026
 

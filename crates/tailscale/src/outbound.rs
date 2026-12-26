@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use calibox_dns::QueryNode;
 use calibox_transport::{
     Flow, Handler, Stream, Upstream,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::{Association, Connected},
 };
 use calibox_wireguard::{Names, Target};
@@ -185,6 +186,12 @@ impl Handler for Outbound {
         let view = self.view().await?;
         let (source, target) = self.targets(&view, &flow).await?[0];
         Ok(Some(Box::new(view.stack.bind_udp(source, target)?)))
+    }
+
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        let view = self.view().await?;
+        let targets = self.targets(&view, &flow).await?;
+        calibox_wireguard::ping(&view.stack, &targets, &echo).await
     }
 
     async fn query_dns(&self, query: Vec<u8>, any: bool, wait: bool) -> Result<Option<Vec<u8>>> {

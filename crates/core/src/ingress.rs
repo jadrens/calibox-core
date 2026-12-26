@@ -240,8 +240,12 @@ impl Handler for Tagged {
     async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
         self.handler.exchange(self.tag(flow), payload).await
     }
-    async fn ping_icmp(&self, request: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
-        self.handler.ping_icmp(request).await
+    async fn ping_icmp(
+        &self,
+        flow: Flow,
+        echo: icmp::IcmpEchoRequest,
+    ) -> Result<icmp::IcmpEchoReply> {
+        self.handler.ping_icmp(self.tag(flow), echo).await
     }
     fn wants_ingress(&self) -> bool {
         self.handler.wants_ingress()

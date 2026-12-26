@@ -18,14 +18,11 @@ pub const MAX_ICMP_PAYLOAD: usize = 65_507;
 
 #[derive(Clone, Debug)]
 pub struct IcmpEchoRequest {
-    pub inbound: String,
-    pub source: IpAddr,
-    pub target: IpAddr,
     pub id: u16,
     pub seq: u16,
     pub payload: Vec<u8>,
-    /// Sends the ping through this interface.
-    pub interface: Option<String>,
+    /// The family that the client used. The target of the flow can be a domain with both.
+    pub ipv6: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

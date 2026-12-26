@@ -13,7 +13,7 @@ pub use outbound::Outbound;
 /// For other tunnels that carry IP packets.
 pub use {
     dns::Names,
-    outbound::{Target, connect},
+    outbound::{Target, connect, ping},
     stack::Stack,
 };
 

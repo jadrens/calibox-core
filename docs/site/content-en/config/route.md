@@ -18,7 +18,7 @@ route:
 ```yaml full
 route:
   - 'SLOT,default'                                           # Rules added at runtime are inserted here
-  - 'NETWORK,UDP,default'                                    # TCP | UDP
+  - 'NETWORK,UDP,default'                                    # TCP | UDP | ICMP
   - 'DST-PORT,80/443/8000-8100,default'                      # Ports and ranges, separated by /
   - 'SRC-PORT,50000-51000,default'                           # Port of the client. Turns the decision cache off
   - 'IN-PORT,1080/2000-2010,default'                         # Port of the inbound
@@ -90,7 +90,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `DSCP` | `DSCP,46/8-10,proxy` | DSCP of the first packet, `0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | Firewall mark, decimal or `0x` hex |
 | `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | One or more of [14 names](#protocol-detection), such as `tls`, `quic` or `bittorrent` |
-| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` |
+| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | List of inbound names |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | Authenticated username / global `users[].id` |
 | `UID` | `UID,1000/2000-2005,proxy` | Socket UID |
@@ -127,7 +127,9 @@ Rules are checked once per connection, not for every packet. All later packets u
 
 An app that sends UDP to three servers from one port has three sessions. Each is checked on its own and can use a different outbound. With `DIRECT`, they normally still share one outgoing port (FullCone NAT).
 
-Pings do not check the rules. [`forward-icmp`](/docs/config/tun/#forward-icmp) decides what happens to them.
+With [`forward-icmp: route`](/docs/config/tun/#forward-icmp), the rules are checked for each ping. Pings have no port and no process, so rules for these do not match.
+
+If the chosen outbound [cannot carry](/docs/config/outbounds/#traffic-levels) the traffic, the connection fails with a message in the log. No other outbound is used instead. A configuration is refused if a rule only matches one `NETWORK` and leads directly to a node that cannot carry it.
 
 ### Reused UDP ports
 

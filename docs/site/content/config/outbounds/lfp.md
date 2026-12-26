@@ -44,7 +44,7 @@ outbounds:
         short-id: '<short id>'
 ```
 
-LFP 客户端．网站测得的 TCP 延迟与 TLS 延迟一致，看不出中间有代理．它自带 TCP/IP 协议栈，不需要 root，也不创建网卡，可以在所有平台使用．支持 TCP 和 UDP，不支持 ping．原理见 [LFP](/docs/protocols/lfp/)．
+LFP 客户端．网站测得的 TCP 延迟与 TLS 延迟一致，看不出中间有代理．它自带 TCP/IP 协议栈，不需要 root，也不创建网卡，可以在所有平台使用．支持 TCP、UDP 和 ping．原理见 [LFP](/docs/protocols/lfp/)．
 
 不需要填写隧道地址，服务端会自动处理．网络切换或连接中断后会自动重连，隧道中的连接在 `60` 秒内可以继续使用．
 
@@ -82,7 +82,7 @@ LFP 客户端．网站测得的 TCP 延迟与 TLS 延迟一致，看不出中间
 
 **`enable-udp`**: `boolean`
 
-是否允许 UDP．默认为 `true`．
+是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．
 
 **`transport`**: `object`
 

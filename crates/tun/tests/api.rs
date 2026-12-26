@@ -172,46 +172,17 @@ fn supported_stacks_and_validation() {
 
     for (raw, expected) in [
         ("blackhole", ForwardIcmp::Blackhole),
-        ("none", ForwardIcmp::Blackhole),
-        ("NONE", ForwardIcmp::Blackhole),
         ("local", ForwardIcmp::Local),
-        ("direct", ForwardIcmp::Direct),
-        ("wlan0", ForwardIcmp::Device("wlan0".into())),
-        ("eth0.10", ForwardIcmp::Device("eth0.10".into())),
+        ("route", ForwardIcmp::Route),
     ] {
         let cfg: Config = serde_json::from_value(json!({ "forward-icmp": raw })).unwrap();
         assert_eq!(cfg.forward_icmp, expected);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["forward-icmp"], raw);
     }
-    #[cfg(not(unix))]
-    for raw in ["以太网", "蓝牙网络连接", "Ethernet 2"] {
-        let cfg: Config = serde_json::from_value(json!({ "forward-icmp": raw })).unwrap();
-        assert_eq!(cfg.forward_icmp, ForwardIcmp::Device(raw.into()));
-    }
-    let none_cfg: Config = serde_json::from_value(json!({ "forward-icmp": "none" })).unwrap();
-    assert_eq!(
-        serde_json::to_value(&none_cfg).unwrap()["forward-icmp"],
-        json!("blackhole")
-    );
-    let too_long = "a".repeat(256);
-    for invalid in [
-        "",
-        "..",
-        ".",
-        " eth0",
-        "dev/0",
-        "bad\niface",
-        too_long.as_str(),
-    ] {
+    for invalid in ["", "none", "direct", "eth0"] {
         assert!(
             serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
-            "expected invalid forward-icmp {invalid:?} to fail"
-        );
-    }
-    #[cfg(unix)]
-    for invalid in ["bad iface", "interface-name-way-too-long"] {
-        assert!(
-            serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
-            "expected invalid forward-icmp {invalid:?} to fail"
+            "{invalid:?}"
         );
     }
 

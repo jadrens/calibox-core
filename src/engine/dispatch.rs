@@ -3,7 +3,7 @@ use crate::accounting::Account;
 use crate::platform::{Inspect, Platform, SOCKETS_HAVE_IDS};
 use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
-use calibox_config::{FindMode, Mode};
+use calibox_config::{FindMode, Level, Mode};
 use calibox_dns::Resolver;
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
@@ -192,12 +192,7 @@ impl Dispatcher {
         self.prepare_inner(flow).await
     }
 
-    pub(crate) async fn prepare_icmp(&self, flow: &Flow) -> Result<PreSniff> {
-        ensure!(!flow.target.host.is_empty(), "invalid target");
-        self.prepare_inner(flow).await
-    }
-
-    async fn prepare_inner(&self, flow: &Flow) -> Result<PreSniff> {
+    pub(super) async fn prepare_inner(&self, flow: &Flow) -> Result<PreSniff> {
         let host = flow.target.host.clone();
         let source = flow.origin.client.source;
         let original = flow.target.addr();
@@ -455,7 +450,12 @@ impl Dispatcher {
             source,
             peer,
             network,
-            allowed: self.lookup_wanted(OwnerLookup::ALL),
+            // Without a port, nothing leads to the socket of a ping.
+            allowed: if network == "icmp" {
+                OwnerLookup::default()
+            } else {
+                self.lookup_wanted(OwnerLookup::ALL)
+            },
         };
         // The rest is looked up when a rule asks for it.
         let (known, owner) = search
@@ -593,6 +593,12 @@ impl Dispatcher {
         }
         calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
         ensure!(!self.reject_nodes.contains(name), "route rejected");
+        if let Some(level) = self.levels.get(name)
+            && *level < Level::needed(network)
+        {
+            tracing::info!(inbound=%flow.origin.client.inbound, host=%flow.target.host, "{network} refused: {name} only carries {level:?}");
+            anyhow::bail!("{name} only carries {level:?}, not {network}");
+        }
         Ok(Decision {
             chains,
             rule,

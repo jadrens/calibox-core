@@ -181,6 +181,23 @@ pub(crate) enum Predicate {
     },
 }
 
+impl Predicate {
+    /// The only network that this can match, if there is just one.
+    pub(crate) fn network(&self) -> Option<&str> {
+        match self {
+            Self::Network(network) => Some(network),
+            Self::NoResolve(rule) => rule.network(),
+            Self::All(rules) => rules.iter().find_map(Self::network),
+            Self::Any(rules) => {
+                let first = rules.first()?.network()?;
+                let same = rules.iter().all(|rule| rule.network() == Some(first));
+                same.then_some(first)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) enum IpTest {
     /// The low bits that `mask` selects.
     Suffix {

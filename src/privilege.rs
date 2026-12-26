@@ -1062,20 +1062,10 @@ pub(crate) fn apply_unprivileged_policy(
 
     // 6. ICMP forwarding (`forward-icmp`).
     if let Some(tun) = &mut cfg.proxy.tun {
-        let missing: Option<(String, Vec<&'static str>)> = match &tun.options.forward_icmp {
-            ForwardIcmp::Direct if !caps.can_icmp_direct() => Some((
-                tun.options.forward_icmp.as_str().to_owned(),
-                vec!["CAP_NET_RAW"],
-            )),
-            ForwardIcmp::Device(_) if !(caps.can_icmp_direct() && caps.can_bind_interface) => {
-                Some((
-                    tun.options.forward_icmp.as_str().to_owned(),
-                    vec!["CAP_NET_RAW"],
-                ))
-            }
-            _ => None,
-        };
-        if let Some((orig_mode, req_caps)) = missing {
+        // Whether a rule sends pings to a direct outbound is only known when there is one.
+        let missing = tun.options.forward_icmp == ForwardIcmp::Route && !caps.can_icmp_direct();
+        if missing {
+            let (orig_mode, req_caps) = ("route".to_owned(), vec!["CAP_NET_RAW"]);
             match policy.icmp {
                 IcmpPrivilegePolicy::Error => {
                     bail!(
@@ -1471,7 +1461,7 @@ proxy:
   tun:
     inbound: mixed-in
     enable-auto-route: true
-    forward-icmp: direct
+    forward-icmp: route
 route: ['MATCH,direct-mark']
 "#,
         );
@@ -1521,7 +1511,7 @@ proxy:
     inbound: mixed-in
     enable-auto-route: true
     enable-strict-route: true
-    forward-icmp: direct
+    forward-icmp: route
 route: ['MATCH,DIRECT']
 "#,
         );

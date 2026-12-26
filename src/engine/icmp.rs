@@ -1,20 +1,25 @@
 use super::Dispatcher;
-use anyhow::{Result, ensure};
-use calibox_transport::{Flow, Origin, Target};
-use std::time::Duration;
+use anyhow::{Context, Result, ensure};
+use calibox_transport::{
+    Flow,
+    icmp::{IcmpEchoReply, IcmpEchoRequest, send_icmp_echo},
+    net::BindOptions,
+};
+use std::{net::IpAddr, time::Duration};
 use tokio::time::timeout;
 
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+/// The first ping through a tunnel also has to open it.
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Dispatcher {
-    async fn ping_direct_host(
+    async fn ping_directly(
         &self,
         host: &str,
-        prefer_v6: bool,
-        id: u16,
-        seq: u16,
-        payload: &[u8],
-        bind: &calibox_transport::net::BindOptions,
-    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
-        let mut targets: Vec<std::net::IpAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        echo: &IcmpEchoRequest,
+        bind: &BindOptions,
+    ) -> Result<IcmpEchoReply> {
+        let mut targets: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![ip.to_canonical()]
         } else {
             timeout(Duration::from_secs(5), self.dns.direct_addresses(host, 0))
@@ -30,57 +35,37 @@ impl Dispatcher {
                 bind.allows_ipv6()
             }
         });
-        targets.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
-        ensure!(
-            !targets.is_empty(),
-            "DIRECT ICMP found no usable address for {host}"
-        );
+        targets.sort_by_key(|ip| ip.is_ipv6() != echo.ipv6);
+        ensure!(!targets.is_empty(), "no usable address for {host}");
         let mut last_err = None;
         for ip in targets {
-            match calibox_transport::icmp::send_icmp_echo(
-                ip,
-                id,
-                seq,
-                payload,
-                bind,
-                Duration::from_secs(4),
-            )
-            .await
-            {
-                Ok(rep) => return Ok(rep),
-                Err(err) => last_err = Some(err),
+            let (id, seq) = (echo.id, echo.seq);
+            match send_icmp_echo(ip, id, seq, &echo.payload, bind, ANSWER_TIMEOUT).await {
+                Ok(reply) => return Ok(reply),
+                Err(error) => last_err = Some(error),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DIRECT ICMP failed for {host}")))
+        Err(last_err.expect("there is at least one target"))
     }
 
-    pub(crate) async fn execute_tun_icmp(
+    /// Unlike a failed connection, a missing answer says nothing about the outbound.
+    pub(crate) async fn ping(
         &self,
-        req: calibox_transport::icmp::IcmpEchoRequest,
-    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
-        let flow = Flow::new(
-            Target::new(req.target, 0),
-            Origin::new(
-                req.inbound.clone(),
-                std::net::SocketAddr::new(req.source, 0),
-            ),
-        );
-        let pre = self.prepare_icmp(&flow).await?;
-        ensure!(
-            !pre.unmapped_fake_ip,
-            "unmapped fake IP: {}",
-            pre.restored_host
-        );
-        let bind =
-            calibox_transport::net::BindOptions::default().with_interface(req.interface.as_deref());
-        self.ping_direct_host(
-            &pre.restored_host.text(),
-            req.target.is_ipv6(),
-            req.id,
-            req.seq,
-            &req.payload,
-            &bind,
-        )
-        .await
+        mut flow: Flow,
+        echo: IcmpEchoRequest,
+    ) -> Result<IcmpEchoReply> {
+        ensure!(!flow.target.host.is_empty(), "invalid target");
+        let pre = self.prepare_inner(&flow).await?;
+        let decision = self.dispatch(&mut flow, pre, "icmp", None, None).await?;
+        let leaf = &decision.chains[0];
+        if self.direct_nodes.contains(leaf) {
+            let bind = self.direct_binds.get(leaf).cloned().unwrap_or_default();
+            return self
+                .ping_directly(&flow.target.host.text(), &echo, &bind)
+                .await;
+        }
+        timeout(TUNNEL_TIMEOUT, self.nodes[leaf].ping_icmp(flow, echo))
+            .await
+            .with_context(|| format!("no answer through {leaf}"))?
     }
 }

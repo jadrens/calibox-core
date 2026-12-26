@@ -476,7 +476,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   listen: '0.0.0.0:51820'                   # 监听地址（UDP）
   #   private-key: '<服务端私钥>'               # 服务端私钥（wg genkey）
   #   mtu: 1420                                 # 隧道 MTU（1280..=9000，默认 1420）
-  #   forward-icmp: blackhole                   # ping 处理方式：blackhole（默认）| local | direct | <网卡名>
+  #   forward-icmp: blackhole                   # ping 处理方式：blackhole（默认）| local | route
   #   enable-endpoint-independent-nat: false    # 是否启用 Fullcone NAT（默认 false）
   #   peers:                                    # 客户端列表（至少一项）
   #     - public-key: '<客户端公钥>'            # 客户端公钥
@@ -1214,7 +1214,7 @@ route:                                          # 路由规则列表（从上到
   # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
-  # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP
+  # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [可选] 客户端源端口匹配（支持单值、闭区间与 / 列表）
   # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [可选] 复合逻辑或规则（任意子条件成立即命中）
@@ -1234,7 +1234,7 @@ route:                                          # 路由规则列表（从上到
 #     stack: mixed                              # 用户态/内核态协议栈：smoltcp（默认）| mixed（内核 TCP + 用户态 UDP）| system（全内核 TCP 栈）
 #     mtu: 1420                                 # TUN 接口 MTU（默认 1500；仅 IPv4 最小 576，含 IPv6 最小 1280）
 #     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN 接口 CIDR 地址列表（mixed/system 或 enable-auto-route 开启时必填非回环地址） [无 file-descriptor 时写入网卡地址需 root / CAP_NET_ADMIN]
-#     forward-icmp: blackhole                   # TUN 入站 ICMP Echo 处理策略：blackhole（默认，none 等价丢弃）| local（栈内直接回包）| direct（本机直发，未放开 ping_group_range 回退 SOCK_RAW 时需 root / CAP_NET_RAW）| <网卡名如 eth0>（绑定指定网卡直发） [指定 <网卡名> 需 root / CAP_NET_RAW]
+#     forward-icmp: blackhole                   # ping 处理方式：blackhole（默认，丢弃）| local（内核直接应答）| route（按 route 选择出站）
 #     max-tcp-sessions: 8192                    # 最大并发 TUN TCP 会话数（默认 8192，0 表示不限）
 #     max-udp-sessions: 2048                    # 最大并发 TUN UDP 会话数（默认 2048，0 表示不限）
 #     enable-endpoint-independent-nat: false    # 是否为 TUN 直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）

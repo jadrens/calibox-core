@@ -8,7 +8,7 @@ use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::{AdtpTransport, BindAddresses, Network, Protocol, Role, Udp};
+use crate::{AdtpTransport, BindAddresses, Level, Network, Protocol, Role};
 
 #[derive(Deserialize, Clone)]
 pub struct Node {
@@ -191,12 +191,16 @@ impl Node {
         Ok(dir)
     }
 
-    pub fn udp_enabled(&self) -> bool {
-        match self.protocol().map_or(Udp::Never, |p| p.udp) {
-            Udp::Never => false,
-            Udp::Always => true,
-            Udp::Optional => self.enabled("enable-udp"),
+    /// The traffic that this node can carry as an outbound.
+    pub fn level(&self) -> Level {
+        match self.protocol() {
+            Some(p) if !p.optional_udp || self.enabled("enable-udp") => p.level,
+            _ => Level::L4T,
         }
+    }
+
+    pub fn udp_enabled(&self) -> bool {
+        self.level() >= Level::L4UT
     }
 
     pub fn option(&self, key: &str) -> Option<&Value> {

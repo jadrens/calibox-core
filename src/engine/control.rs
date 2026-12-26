@@ -1026,9 +1026,8 @@ pub(super) fn parse_config_patch(
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "forward-icmp" => {
-                            let raw = tv.as_str().ok_or(ControlError::Invalid)?.trim();
                             tun_patch.forward_icmp = Some(
-                                calibox_tun::ForwardIcmp::parse_str(raw)
+                                serde_json::from_value(tv.clone())
                                     .map_err(|_| ControlError::Invalid)?,
                             );
                         }

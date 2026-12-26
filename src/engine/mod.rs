@@ -145,6 +145,8 @@ struct UserIdentity {
     id: Option<Arc<str>>,
 }
 
+pub(crate) type Levels = HashMap<String, calibox_config::Level>;
+
 #[derive(Clone)]
 pub(crate) struct Dispatcher {
     /// The resolver only has a weak reference to it.
@@ -159,6 +161,8 @@ pub(crate) struct Dispatcher {
     direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
+    /// What the outbounds can carry.
+    levels: Arc<Levels>,
     /// `None` when QoS is off: connections then see one untaken branch and nothing else.
     qos: Option<Arc<calibox_qos::Qos>>,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
@@ -211,6 +215,8 @@ pub struct Engine {
     direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
+    /// What the outbounds can carry.
+    levels: Arc<Levels>,
     qos: Option<Arc<calibox_qos::Qos>>,
     pub stats: Arc<Stats>,
     public_config: Value,
@@ -981,6 +987,7 @@ impl Engine {
             &self.data_dir,
             self.route_perf,
             &self.groups,
+            &self.levels,
         )?;
         let dns_router = dns_route::DnsRoute::compile(
             &self.dns_route.rules,
@@ -1066,6 +1073,7 @@ impl Engine {
         Router::new_with_perf(&[rule.to_owned()], &self.data_dir, perf)
             .ok()
             .filter(|router| router.ignored().is_empty())
+            .filter(|router| build::check_levels(router, &self.levels).is_ok())
             .ok_or(ControlError::Invalid)
     }
     pub(crate) fn needs_owner(&self) -> bool {
@@ -1084,6 +1092,7 @@ impl Engine {
             direct_udp_transform_nodes: self.direct_udp_transform_nodes.clone(),
             direct_binds: self.direct_binds.clone(),
             reject_nodes: self.reject_nodes.clone(),
+            levels: self.levels.clone(),
             qos: self.qos.clone(),
             inbound_users: self.inbound_users.clone(),
             tproxy_inbounds: self.tproxy_inbounds.clone(),

@@ -763,10 +763,11 @@ impl Handler for Engine {
     }
     async fn ping_icmp(
         &self,
-        req: calibox_transport::icmp::IcmpEchoRequest,
+        flow: Flow,
+        echo: calibox_transport::icmp::IcmpEchoRequest,
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
         ensure!(!self.stats.retired.is_cancelled(), "retired generation");
-        self.dispatcher().execute_tun_icmp(req).await
+        self.dispatcher().ping(flow, echo).await
     }
     fn wants_ingress(&self) -> bool {
         self.router.read().uses_ingress()

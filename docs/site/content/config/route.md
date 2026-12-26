@@ -18,7 +18,7 @@ route:
 ```yaml full
 route:
   - 'SLOT,default'                                           # 运行时添加的规则插入此处
-  - 'NETWORK,UDP,default'                                    # TCP | UDP
+  - 'NETWORK,UDP,default'                                    # TCP | UDP | ICMP
   - 'DST-PORT,80/443/8000-8100,default'                      # 端口与端口段，用 / 分隔
   - 'SRC-PORT,50000-51000,default'                           # 客户端端口．使用后不再缓存路由结果
   - 'IN-PORT,1080/2000-2010,default'                         # 入站端口
@@ -90,7 +90,7 @@ route:
 | `DSCP` | `DSCP,46/8-10,proxy` | 首个数据包的 DSCP，`0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | 防火墙标记，十进制或 `0x` 十六进制 |
 | `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | [14 种名称](#xie-yi-shi-bie)中的一个或多个，例如 `tls`、`quic`、`bittorrent` |
-| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` |
+| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
 | `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID |
@@ -127,7 +127,9 @@ route:
 
 应用从同一端口向三台服务器发送 UDP 时，会有三个会话．每个会话单独检查规则，可以使用不同的出站．使用 `DIRECT` 时，它们通常仍共用一个对外端口（FullCone NAT）．
 
-ping 不检查规则，由 [`forward-icmp`](/docs/config/tun/#forward-icmp) 决定如何处理．
+[`forward-icmp`](/docs/config/tun/#forward-icmp) 为 `route` 时，每个 ping 单独检查一次规则．ping 没有端口和进程，相关规则不会命中．
+
+如果选中的出站[无法传输](/docs/config/outbounds/#ke-chuan-shu-de-liu-liang)该流量，连接会失败并写入日志，不会改用其他出站．规则只匹配一种 `NETWORK`，却直接指向无法传输它的节点时，配置无法加载．
 
 ### UDP 端口复用
 

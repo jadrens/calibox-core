@@ -468,7 +468,7 @@ impl TunRuntimePatch {
             self.endpoint_independent_nat = Some(v);
         }
         if let Some(v) = &newer.forward_icmp {
-            self.forward_icmp = Some(v.clone());
+            self.forward_icmp = Some(*v);
         }
     }
 
@@ -492,7 +492,7 @@ impl TunRuntimePatch {
             tun.endpoint_independent_nat = v;
         }
         if let Some(v) = &self.forward_icmp {
-            tun.forward_icmp = v.clone();
+            tun.forward_icmp = *v;
         }
     }
 

@@ -447,7 +447,7 @@ mod patch_tests {
         assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
 
         let (next, saved, tun) = parse_config_patch(
-            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "direct", "mtu": 1400}}),
+            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "route", "mtu": 1400}}),
             base,
         )
         .unwrap();
@@ -456,7 +456,7 @@ mod patch_tests {
         assert_eq!(tun, Some(true));
         let tp = saved.tun_patch.unwrap();
         assert_eq!(tp.stack, Some(calibox_tun::Stack::Mixed));
-        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Direct));
+        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Route));
         assert_eq!(tp.mtu, Some(1400));
 
         let (_, saved, _) = parse_config_patch(
@@ -535,9 +535,9 @@ mod icmp_e2e_tests {
         time::Duration,
     };
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use calibox_config::Config;
-    use calibox_transport::{Handler, icmp::IcmpEchoRequest};
+    use calibox_transport::{Flow, Handler, Origin, Target, icmp::IcmpEchoRequest};
     use hickory_proto::{
         op::{Message, MessageType, Query},
         rr::{Name, RData, Record, RecordType},
@@ -621,7 +621,7 @@ mod icmp_e2e_tests {
     }
 
     #[tokio::test]
-    async fn direct_ping_restores_fake_ip_and_ignores_the_rules() -> Result<()> {
+    async fn pings_follow_the_rules() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let dns_addr = free_dns_addr().await?;
         let ns_addr = loopback_ns().await?;
@@ -638,7 +638,13 @@ dns:
   mode: fake-ip
   ns:
     - '{ns_addr}'
+outbounds:
+  - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
+  - {{ name: loopback, type: direct, bind-address: 127.0.0.1 }}
 route:
+  - DOMAIN,web.example.test,web
+  - DST-IP-CIDR,127.0.0.2/32,REJECT
+  - NETWORK,icmp,loopback
   - MATCH,REJECT
 "#,
             dir.path().display()
@@ -651,15 +657,18 @@ route:
         let fake = resolve_fake_ip(dns_addr, "remote.example.test").await?;
         assert_eq!(fake.octets()[0], 198);
         let ping = |target: Ipv4Addr, seq: u16| {
-            engine.ping_icmp(IcmpEchoRequest {
-                inbound: "tun".into(),
-                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                target: IpAddr::V4(target),
+            let source = SocketAddr::from(([172, 17, 20, 101], 0));
+            let flow = Flow::new(
+                Target::new(IpAddr::V4(target), 0),
+                Origin::new("tun", source),
+            );
+            let echo = IcmpEchoRequest {
                 id: 0x2233,
                 seq,
                 payload: b"direct".to_vec(),
-                interface: None,
-            })
+                ipv6: false,
+            };
+            engine.ping_icmp(flow, echo)
         };
         for (seq, target) in [(1, fake), (2, Ipv4Addr::LOCALHOST)] {
             let rep = ping(target, seq).await?;
@@ -667,9 +676,58 @@ route:
             assert!(rep.ttl > 0);
             assert_eq!(rep.payload, b"direct");
         }
+        let error = ping(Ipv4Addr::new(127, 0, 0, 2), 3).await.unwrap_err();
+        assert!(error.to_string().contains("rejected"), "{error}");
+        let web = resolve_fake_ip(dns_addr, "web.example.test").await?;
+        let error = ping(web, 3).await.unwrap_err();
+        assert!(error.to_string().contains("only carries L4T"), "{error}");
         // No domain has this address.
         let unmapped = Ipv4Addr::from(u32::from(fake) + 100);
         assert!(ping(unmapped, 3).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_rules_that_cannot_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |rule: &str| {
+            let yaml = format!(
+                r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: mixed-in, type: mixed, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
+  - {{ name: tcp, type: socks5, server: 127.0.0.1, port: 9 }}
+  - {{ name: ss, type: ss, server: 127.0.0.1, port: 9, cipher: aes-128-gcm, password: p, enable-udp: false }}
+route:
+  - '{rule}'
+  - MATCH,DIRECT
+"#,
+                dir.path().display()
+            );
+            let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+            Engine::build(&cfg, Arc::new(TestPlatform), true, None).map(drop)
+        };
+        for rule in [
+            "NETWORK,tcp,web",
+            "NETWORK,udp,tcp",
+            "NETWORK,udp,REJECT",
+            "NETWORK,icmp,DIRECT",
+            "DST-PORT,443,web",
+            "NOT,((NETWORK,udp)),web",
+        ] {
+            build(rule).with_context(|| rule.to_owned())?;
+        }
+        for rule in [
+            "NETWORK,udp,web",
+            "NETWORK,udp,ss",
+            "NETWORK,icmp,tcp",
+            "AND,((NETWORK,udp),(DST-PORT,443)),web",
+        ] {
+            let error = format!("{:#}", build(rule).unwrap_err());
+            assert!(error.contains("only carries"), "{rule}: {error}");
+        }
         Ok(())
     }
 }

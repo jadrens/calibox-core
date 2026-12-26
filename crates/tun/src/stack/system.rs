@@ -458,7 +458,7 @@ fn rewrite_unfragmented(
         if ip.is_ipv4() { v4 } else { v6 }
     };
     let mut tcp_fallback: Option<Vec<u8>> = None;
-    let tcp_rewrite = match parse(pkt, &config.forward_icmp) {
+    let tcp_rewrite = match parse(pkt, config.forward_icmp) {
         Some(Incoming::Tcp {
             source,
             target,
@@ -563,12 +563,12 @@ fn rewrite_unfragmented(
         Some(Incoming::IcmpForward {
             source,
             target,
+            dscp,
             id,
             seq,
             data,
-            interface,
         }) => {
-            dispatcher.icmp_forward(icmp_tx, source, target, id, seq, data.to_vec(), interface);
+            dispatcher.icmp_forward(icmp_tx, source, target, dscp, id, seq, data.to_vec());
             return RewrittenPacket::None;
         }
         None => return RewrittenPacket::None,

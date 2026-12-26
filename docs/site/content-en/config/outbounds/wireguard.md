@@ -37,7 +37,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-Connects to a WireGuard server. It has its own TCP/IP stack, so it needs no root, network interface or system route. It carries TCP and UDP, but not ping.
+Connects to a WireGuard server. It has its own TCP/IP stack, so it needs no root, network interface or system route. It carries TCP, UDP and pings.
 
 > Note: On links that lose packets, uploads are slower than with the WireGuard of the operating system. The same applies to downloads by clients of the [WireGuard inbound](/docs/config/inbounds/wireguard/).
 
@@ -127,4 +127,4 @@ Three bytes, `0–255`, that replace the reserved bytes of each message. Default
 
 **`enable-udp`**: `boolean`
 
-Whether to enable UDP. Default value is `true`.
+Whether to enable UDP. Default value is `true`. With `false`, it does not carry pings either.
