@@ -57,5 +57,6 @@ Each user must set at least one of `password`, `short-password` and `uuid`.
 
 - Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `lfp`, `anytls`) use `users: [{ user: alice }]`.
 - Outbounds and inbounds with a single key (`ss`, `ss2022`) use `user: alice`. It cannot be combined with inline credentials.
-- When several inbounds reference the same user, their TCP and UDP traffic counts towards one `traffic-limit`. Traffic of outbounds that reference the user is not counted.
+- All inbounds and outbounds that reference the same user share its statistics and its `traffic-limit`. TCP and UDP traffic counts together, in both directions.
+- Each connection counts once: for the user that the inbound authenticated, or if there is none, for the user that the chosen outbound references.
 - An in-process reload keeps the counters if `name`, `id` and `traffic-limit` have not changed.

@@ -750,6 +750,7 @@ route:
   data-dir: '{}'
 inbounds:
   - {{ name: mixed-in, type: mixed, listen: '127.0.0.1:1080' }}
+stats: {{ connections: true }}
 sniffer:
   enable: true
   enable-override-destination: false
@@ -792,6 +793,101 @@ route:
         assert!(shown["outbounds"]["REJECT"].is_object(), "{shown}");
         assert_eq!(shown["outbounds"]["DIRECT"]["download"], 2000);
         assert_eq!(shown["connections"], serde_json::json!([]));
+        Ok(())
+    }
+
+    /// An HTTP proxy that answers every connection with an echo.
+    async fn echo_proxy() -> Result<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await?);
+                    }
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                    let (mut read, mut write) = stream.split();
+                    tokio::io::copy(&mut read, &mut write).await
+                });
+            }
+        });
+        Ok(port)
+    }
+
+    #[tokio::test]
+    async fn counts_each_connection_for_one_user() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy = echo_proxy().await?;
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats: {{ users: true }}
+users:
+  - {{ name: alice, password: test-a }}
+  - {{ name: bob, password: test-b }}
+  - {{ name: carol, password: test-c, traffic-limit: 10 }}
+inbounds:
+  - {{ name: open, type: mixed, listen: '127.0.0.1:1080' }}
+  - {{ name: known, type: mixed, listen: '127.0.0.1:1081', users: [{{ user: bob }}] }}
+outbounds:
+  - {{ name: a, type: http, server: 127.0.0.1, port: {proxy}, user: alice }}
+  - {{ name: c, type: http, server: 127.0.0.1, port: {proxy}, user: carol }}
+route:
+  - DST-PORT,2,c
+  - MATCH,a
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(TestPlatform), false, None)?);
+        let used = |name: &str| engine.accounts[name].usage_pair();
+        let flow = |inbound: &str, port| {
+            let target = Target::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+            let origin = Origin::new(inbound, SocketAddr::from(([127, 0, 0, 1], 40000)));
+            Flow::new(target, origin.user((inbound == "known").then_some(0)))
+        };
+        let echo = async |flow: Flow, len: usize| -> Result<()> {
+            let mut stream = engine.connect(flow).await?;
+            stream.write_all(&vec![7; len]).await?;
+            stream.flush().await?;
+            stream.read_exact(&mut vec![0; len]).await?;
+            Ok(())
+        };
+        // Nobody logged in, so the user of the outbound counts.
+        echo(flow("open", 1), 100).await?;
+        assert_eq!(used("alice"), (100, 100));
+        // The user of the inbound counts, and only that one. Another user's quota does not matter.
+        echo(flow("known", 1), 30).await?;
+        echo(flow("known", 2), 50).await?;
+        assert_eq!(used("bob"), (80, 80));
+        assert_eq!(used("alice"), (100, 100));
+        assert_eq!(used("carol"), (0, 0));
+
+        // The relay for sockets takes no shortcut around a quota.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+            let (accepted, _) = listener.accept().await?;
+            let (relay, flow) = (engine.clone(), flow("open", 2));
+            let relayed = tokio::spawn(async move {
+                let reply = calibox_transport::TcpReply::default();
+                relay.relay_tcp(accepted, flow, reply).await
+            });
+            client.write_all(&[7; 4]).await?;
+            client.read_exact(&mut [0; 4]).await?;
+            assert_eq!(used("carol"), (4, 4));
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(5), relayed).await?;
+        }
+        assert!(echo(flow("open", 2), 6).await.is_err());
+        assert_eq!(used("carol").0 + used("carol").1, 10);
+        let error = echo(flow("open", 2), 1).await.unwrap_err();
+        assert!(error.to_string().contains("quota"), "{error}");
         Ok(())
     }
 

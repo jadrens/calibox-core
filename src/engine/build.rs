@@ -404,6 +404,12 @@ impl Engine {
                 (node.name.clone(), list)
             })
             .collect();
+        let outbound_users: HashMap<_, _> = (cfg.outbounds.iter())
+            .filter_map(|node| {
+                let name = node.accounts.first()?.as_deref()?;
+                Some((node.name.clone(), accounts[name].clone()))
+            })
+            .collect();
         let inbound_users: HashMap<_, _> = cfg
             .inbounds
             .iter()
@@ -655,6 +661,7 @@ impl Engine {
             accounts,
             bindings,
             inbound_users: Arc::new(inbound_users),
+            outbound_users: Arc::new(outbound_users),
             tproxy_inbounds: Arc::new(
                 cfg.inbounds
                     .iter()

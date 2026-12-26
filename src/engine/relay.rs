@@ -68,9 +68,10 @@ async fn relay_inspected_tcp(
             Ok(found)
         })
     });
-    let decision = dispatcher
+    let mut decision = dispatcher
         .dispatch(&mut flow, pre, "tcp", sniffed, detection)
         .await?;
+    let account = dispatcher.charge(account, &mut decision)?;
     let chains = decision.chains.clone();
     let decision_sniff_host = decision.sniff_host.clone();
     let user_name = decision.user_name.clone();
@@ -207,16 +208,19 @@ impl Engine {
         network: &'static str,
         close: calibox_transport::CancellationToken,
     ) -> Result<CountedFlow> {
-        let account = self.account(flow)?;
-        ensure!(
-            account.is_none_or(|account| account.is_unlimited()),
-            "a quota needs connections"
-        );
-        let unlimited = account.and_then(|account| account.enter_unlimited_opt());
+        let account = self.account(flow)?.cloned();
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(flow).await?;
         let decision = dispatcher.dispatch(flow, pre, network, None, None);
-        let decision = decision.await?;
+        let mut decision = decision.await?;
+        let account = dispatcher.charge(account, &mut decision)?;
+        ensure!(
+            account
+                .as_ref()
+                .is_none_or(|account| account.is_unlimited()),
+            "a quota needs connections"
+        );
+        let unlimited = account.and_then(|account| account.enter_unlimited_opt());
         let chains = decision.chains.clone();
         let user_name = decision.user_name.clone();
         let meter = Arc::new(self.stats.open_for_flow(
@@ -468,11 +472,15 @@ impl Handler for Engine {
                 Ok(found)
             })
         });
-        let decision = match dispatcher
+        let charged = dispatcher
             .dispatch(&mut flow, pre, "tcp", sniffed, detection)
             .await
-        {
-            Ok(decision) => decision,
+            .and_then(|mut decision| {
+                let account = dispatcher.charge(account, &mut decision)?;
+                Ok((decision, account))
+            });
+        let (decision, account) = match charged {
+            Ok(charged) => charged,
             Err(error) => {
                 if !reply_sent && !reply.err.is_empty() {
                     let _ = client.write_all(reply.err).await;
@@ -489,7 +497,11 @@ impl Handler for Engine {
         let is_direct = self.direct_nodes.contains(&chains[0]);
         let mut decision_sniff_host = decision.sniff_host.clone();
         let user_name = decision.user_name.clone();
-        let node = dispatcher.tcp_outbound(&decision);
+        let mut node = dispatcher.tcp_outbound(&decision);
+        // The quota of an inbound user was handled above.
+        if let Some(account) = account.as_ref().filter(|a| !a.is_unlimited()) {
+            node = account.outbound(node);
+        }
         let mut meter = if pipe.flags.stats_active {
             let unlimited = account.as_ref().and_then(|a| a.enter_unlimited_opt());
             Some(self.stats.open_for_flow(

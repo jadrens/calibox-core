@@ -285,7 +285,8 @@ def udp_stats():
 
 
 def verify_account(entry, config):
-    """Use the same login on both sides, charge the authenticated inbound exactly once."""
+    """Use the same login on both sides. calibox connects to itself here, so each of the two
+    connections counts once: the first for its outbound, the second for its inbound."""
     import copy
     cfg = copy.deepcopy(config)
     inbound, outbound = cfg['inbounds'][1], cfg['outbounds'][0]
@@ -323,8 +324,8 @@ def verify_account(entry, config):
                     assert account[key].encode() not in body
             stats = json.loads(body)['users']['relay-user']
             tcp = len(b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n')
-            assert stats['upload'] == tcp + 256 + len(b'onetwo')
-            assert stats['download'] == tcp + 256 + len(b'secondafter burst')
+            assert stats['upload'] == 2 * (tcp + 256 + len(b'onetwo'))
+            assert stats['download'] == 2 * (tcp + 256 + len(b'secondafter burst'))
             assert stats['remaining'] == 4096 - stats['upload'] - stats['download']
         finally:
             conn.close()

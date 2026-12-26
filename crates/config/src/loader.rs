@@ -94,7 +94,7 @@ impl Config {
                     node.name
                 );
             }
-            directory.expand(&node.kind, &mut node.options, false)?;
+            node.accounts = directory.expand(&node.kind, &mut node.options, false)?;
         }
         cfg.dns.normalize();
         let base = path

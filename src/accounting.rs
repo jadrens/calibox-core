@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use calibox_transport::Stream;
 use calibox_transport::udp::{Association, Datagram};
+use calibox_transport::{Flow, Handler, Stream};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified};
@@ -124,6 +124,18 @@ pub struct Account {
     active: AtomicU64,
     usage: Usage,
     unlimited_ops: AtomicPtr<AccountUnlimitedOps>,
+}
+
+struct MeteredOutbound {
+    account: Arc<Account>,
+    inner: Arc<dyn Handler>,
+}
+
+#[async_trait::async_trait]
+impl Handler for MeteredOutbound {
+    async fn connect(&self, flow: Flow) -> anyhow::Result<Stream> {
+        Ok(self.account.stream(self.inner.connect(flow).await?))
+    }
 }
 
 enum Usage {
@@ -313,6 +325,15 @@ impl Account {
 
     pub fn datagram(self: &Arc<Self>, inner: Association) -> Association {
         (self.unlimited_ops().wrap_udp)(self, inner)
+    }
+
+    /// An outbound whose TCP connections count. Its shortcuts in the kernel are not forwarded, so
+    /// a quota sees all data.
+    pub fn outbound(self: &Arc<Self>, inner: Arc<dyn Handler>) -> Arc<dyn Handler> {
+        Arc::new(MeteredOutbound {
+            account: self.clone(),
+            inner,
+        })
     }
 
     fn session<T>(self: &Arc<Self>, inner: T) -> Session<T> {

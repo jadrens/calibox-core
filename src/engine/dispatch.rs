@@ -431,6 +431,8 @@ impl Dispatcher {
         let (leaf, groups) = decision.chains.split_first().context("no outbound")?;
         if groups.iter().any(|group| self.groups.takes_turns(group))
             || self.flow_qos(&decision).is_some()
+            || decision.user_name.is_none()
+                && (self.outbound_users.get(leaf)).is_some_and(|account| !account.is_unlimited())
         {
             return Ok(Path::Handler);
         }
@@ -698,6 +700,24 @@ impl Dispatcher {
         })
     }
 
+    /// Who the traffic counts for: the user of the inbound, or else the one that the outbound
+    /// references. It is settled once, before the connection opens, so nothing counts twice.
+    pub(super) fn charge(
+        &self,
+        inbound: Option<Arc<Account>>,
+        decision: &mut Decision,
+    ) -> Result<Option<Arc<Account>>> {
+        if inbound.is_some() || decision.user_name.is_some() {
+            return Ok(inbound);
+        }
+        let Some(account) = self.outbound_users.get(&decision.chains[0]) else {
+            return Ok(None);
+        };
+        account.check()?;
+        decision.user_name = Some(account.name().into());
+        Ok(Some(account.clone()))
+    }
+
     fn flow_qos(&self, decision: &Decision) -> Option<calibox_qos::FlowQos> {
         let qos = self.qos.as_ref()?;
         qos.attach(decision.rule.as_ref().and_then(|rule| rule.qos.as_ref()))
@@ -738,9 +758,10 @@ impl Dispatcher {
         sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Stream> {
-        let decision = self
+        let mut decision = self
             .dispatch(&mut flow, pre, "tcp", sniffed, detection)
             .await?;
+        let account = self.charge(account, &mut decision)?;
         let guard = self.switches.register_tcp(
             &decision.chains,
             self.dialers.entry_id(&decision.chains[0]),
@@ -900,9 +921,10 @@ impl Dispatcher {
         let pipe = self.pipeline.load();
         let original_v4 = pre.original.map(|s| s.is_ipv4());
         let is_fake_ip = pre.is_fake_ip;
-        let decision = self
+        let mut decision = self
             .dispatch(&mut flow, pre, "udp", sniffed, detection)
             .await?;
+        let account = self.charge(account, &mut decision)?;
         let qos = self.flow_qos(&decision);
         let relookup = decision.relookup.clone();
         // Only matters for DIRECT, which gets the address if there is a choice.

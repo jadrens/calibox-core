@@ -240,8 +240,8 @@ impl<'a> Directory<'a> {
         user.copied().context("unknown user reference")
     }
 
-    /// Returns inbound identities in authentication order. An empty vector
-    /// means no tracking is needed. Commit edits only after all checks pass.
+    /// Returns the users in the order of the credentials. An empty vector means that there are no
+    /// references. Commit edits only after all checks pass.
     pub fn expand(
         &self,
         kind: &str,
@@ -281,9 +281,7 @@ impl<'a> Directory<'a> {
             );
             let user = self.resolve(reference)?;
             login.write_auth(user, &mut updates, false)?;
-            if inbound {
-                names.push(Some(Arc::from(user.name.as_str())));
-            }
+            names.push(Some(Arc::from(user.name.as_str())));
             short_ids.extend(user.short_id.as_deref());
         } else if let Some(entries) = list {
             ensure!(
@@ -741,7 +739,7 @@ mod tests {
             ] {
                 let mut node = json!({"user":reference,"port":1000});
                 let names = dir.expand(kind, node.as_object_mut().unwrap(), false)?;
-                assert!(names.is_empty());
+                assert_eq!(names, [Some(Arc::from("a"))]);
                 let expected = match kind {
                     "http" | "https" | "socks5" => {
                         json!({"auth":{"username":"login","password":"test-short"},"port":1000})
