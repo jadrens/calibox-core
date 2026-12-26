@@ -9,8 +9,8 @@
 #   proxy groups, Fake-IP DNS, LuaJIT rules, IN-INTERFACE rules (matched by local address),
 #   WinINET system-proxy, PROCESS-NAME/PATH lookups, and unprivileged ICMP echo work natively
 #   on Windows.
-# - Linux-only kernel features (tcp-congestion of inbounds, tproxy, TUN mixed/system
-#   stacks, enable-auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
+# - Linux-only kernel features (tcp-congestion of inbounds, tproxy,
+#   enable-auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
 #   `config.on-unprivileged` if sharing a configuration file across Linux and Windows.
 # - proxy.tun needs an administrator, and official Wintun 0.14.1 amd64 wintun.dll next to
 #   calibox-core.exe.
@@ -77,7 +77,7 @@ proxy:
   # tun:
   #   inbound: local-mixed
   #   device: calibox0
-  #   stack: smoltcp
+  #   stack: smoltcp                              # smoltcp (default) | mixed | system
   #   mtu: 1500
   #   addresses: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
   #   enable-auto-route: true

@@ -29,7 +29,7 @@ proxy:
     addresses: [172.19.0.1/32, 'fd00:19::1/128']
 ```
 
-- `stack` 默认为 `smoltcp`，使用内置 `smoltcp` TCP 栈（按 `perf.checksum` 启用 SIMD/标量校验和）与批量收发路径处理 TCP，UDP 直接交给 `calibox_transport::udp::Sessions`。Linux 与 Android `prepare_fd` / `serve_fd` 上 `mixed` 用内核 TCP 取代用户态 TCP，`system` 同时使用内核 TCP 和 UDP 套接字；macOS/Windows 仅支持 `smoltcp`。
+- `stack` 默认为 `smoltcp`，使用内置 `smoltcp` TCP 栈（按 `perf.checksum` 启用 SIMD/标量校验和）与批量收发路径处理 TCP，UDP 直接交给 `calibox_transport::udp::Sessions`。Linux、Windows Wintun 与 Android `prepare_fd` / `serve_fd` 上 `mixed` 用内核 TCP 取代用户态 TCP，`system` 同时使用内核 TCP 和 UDP 套接字；macOS 仅支持 `smoltcp`。
 - `device` 默认值：Linux/Windows 为 `calibox0`，macOS 为 `utun`（内核自动分配 `utunN`）。
 - `mtu` 默认 `1500`，可配置为 `1420` 等值（IPv4 最低 `576`，启用 IPv6 时最低 `1280`）。
 - `addresses` 是本机接口的 CIDR 地址列表，默认值为 `["172.19.0.1/32"]`。仅手动路由下的 `smoltcp` 可用空列表让外部管理接口地址。
@@ -82,5 +82,5 @@ cargo clippy -p calibox-tun --all-targets -- -D warnings
 
 - 默认单测使用 Unix 数据报对模拟 TUN 设备，覆盖 TCP 双向传输、IPv4/IPv6 UDP、DNS、MTU=1420 分片重组与出向分片、ICMPv4/ICMPv6 Echo、配置校验与公开契约。
 - `tests/netns.rs` 提供 `#[ignore]` 的 Linux 隔离网络命名空间实测（需在 `unshare --user --map-root-user --net` 中运行），验证真实 `mtu 1420` 设备、`enable-auto-route` + `enable-strict-route` + `exclude-interface` + `exclude-uid`、`enable-auto-redirect` 真实 TCP 透明重定向与 `CancellationToken` 以及 Drop 完整回滚。
-- macOS (`src/macos.rs`) 与 Windows (`src/windows.rs`) 均通过统一 `prepare` 入口使用 `tun-rs` + `smoltcp` 实现；已在 Linux 交叉检查 Windows GNU CLI 和 macOS ARM64 TUN，设备和路由仍需在对应平台实测。
+- macOS (`src/macos.rs`) 使用 `tun-rs` + `smoltcp`；Windows (`src/windows.rs`) 支持 `smoltcp`、`mixed` 和 `system`（`mixed`/`system` 通过合成对端 IP、原地 RFC 1624 校验和改写与动态 WFP 会话隔离中继端口）。
 - Android 的 VpnService 通过 `prepare_fd` / `serve_fd` 传入非阻塞 TUN fd，支持 `smoltcp`、`mixed` 和 `system` 栈（`mixed`/`system` 跳过 `SO_BINDTODEVICE` 并基于 TUN 子网合成对端 IP，推荐 `/30` 和 `/126` 前缀），支持可配 `mtu`、分片重组、ICMP、会话上限与 `enable-endpoint-independent-nat`（拒绝宿主外路由选项）。

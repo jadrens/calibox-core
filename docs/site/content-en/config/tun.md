@@ -56,7 +56,7 @@ The file descriptor of a raw IP TUN device that is already open. Optional. Linux
 
 **`stack`**: `string`
 
-The network stack. Available values: `smoltcp`, `mixed`, `system`. Default value is `smoltcp`, the only one on macOS and Windows. See [the comparison](#stacks-table-2026).
+The network stack. Available values: `smoltcp`, `mixed`, `system`. Default value is `smoltcp`, the only one on macOS. See [the comparison](#stacks-table-2026).
 
 **`mtu`**: `integer`
 
@@ -144,7 +144,7 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 ## Windows Wintun Notes
 
 - Requires Administrator privileges and the official Wintun `0.14.1` amd64 `wintun.dll` placed next to `calibox-core.exe`; its SHA-256 is verified before loading, and `System32`, `PATH`, and the current working directory are never searched.
-- Only `stack: smoltcp`, `enable-auto-route`, `enable-strict-route`, and `route-exclude-address` are supported. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned split-default routes from an unclean exit are swept on startup.
+- Supports `stack: smoltcp` (default and usually faster on Windows), `mixed`, and `system`, along with `enable-auto-route`, `enable-strict-route`, and `route-exclude-address`. `mixed` and `system` bind only to the TUN address and use a dynamic WFP session (destroyed automatically if the process exits or crashes) to permit only rewritten Wintun packets while blocking direct external or local connections. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned routes from an unclean exit are swept on startup.
 - When `dns.enable` or `dns.enable-dns-hijack` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `enable-dns-hijack`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes.
 - `forward-icmp: direct` and `forward-icmp: <adapter alias>` use `IcmpSendEcho2Ex` / `Icmp6SendEcho2` with the adapter's source address and do not require Administrator privileges.
 
@@ -153,8 +153,8 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `stack` | TCP | UDP | Constraints |
 | --- | --- | --- | --- |
 | `smoltcp` (default) | Userspace `smoltcp` | Userspace | Cross-platform; sized by `perf.tun-tcp-buffer-kb` |
-| `mixed` | Kernel TCP socket | Userspace | Linux / Android; non-loopback address required |
-| `system` | Kernel TCP socket | Kernel UDP socket | Linux / Android; non-loopback address required |
+| `mixed` | Kernel TCP socket | Userspace | Linux / Android / Windows; non-loopback address required |
+| `system` | Kernel TCP socket | Kernel UDP socket | Linux / Android / Windows; non-loopback address required |
 
 `mixed` and `system` use the first address of each family. With `file-descriptor` or `VpnService`, they also need a second address in the same subnet, so use for example `/30` or `/126` instead of `/32` or `/128`.
 
