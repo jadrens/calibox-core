@@ -120,6 +120,12 @@ impl Library {
         if let Some(loaded) = &*loaded {
             return Ok(loaded.library);
         }
+        if cfg!(not(target_arch = "x86_64")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WinDivert has no driver for this processor; it needs x86-64 Windows",
+            ));
+        }
         let files = [
             trusted("WinDivert.dll", DLL)?,
             trusted("WinDivert64.sys", SYS)?,

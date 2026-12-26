@@ -1,0 +1,34 @@
+name: calibox-core
+arch: ${ARCH}
+platform: linux
+version: ${NUMBER}
+prerelease: ${CHANNEL}
+section: net
+maintainer: Jadren <jadren@jadren.dev>
+description: Cross-platform, rule-based proxy core
+homepage: https://github.com/jadrens/calibox-core
+license: GPL-3.0-or-later
+contents:
+  - src: ${STAGE}/calibox-core
+    dst: /usr/bin/calibox-core
+    expand: true
+    file_info: { mode: 0755 }
+  - src: tools/release/calibox-core.service
+    dst: /usr/lib/systemd/system/calibox-core.service
+    file_info: { mode: 0644 }
+  - dst: /etc/calibox
+    type: dir
+    file_info: { mode: 0700 }
+  - src: examples/linux.yaml
+    dst: /usr/share/doc/calibox-core/examples/linux.yaml
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/calibox-core/copyright
+    file_info: { mode: 0644 }
+  - src: NOTICE
+    dst: /usr/share/doc/calibox-core/NOTICE
+    file_info: { mode: 0644 }
+scripts:
+  postinstall: tools/release/postinstall.sh
+  preremove: tools/release/preremove.sh
+  postremove: tools/release/postremove.sh

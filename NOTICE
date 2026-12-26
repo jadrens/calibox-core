@@ -27,7 +27,13 @@ permission from your copy.
 
 WinDivert in Windows packages
 
-Packages for Windows contain WinDivert.dll and WinDivert64.sys, unmodified, from
+Packages for x86-64 Windows contain WinDivert.dll and WinDivert64.sys, unmodified, from
 https://github.com/basil00/WinDivert (version 2.2.2, where its source code is available as well).
 WinDivert is Copyright (C) basil and licensed under the GNU Lesser General Public License, version
 3, or the GNU General Public License, version 2. See WinDivert-LICENSE.txt in the package.
+
+
+Wintun in Windows packages
+
+Packages for Windows contain wintun.dll, unmodified, from https://www.wintun.net (version 0.14.1).
+Wintun is Copyright (C) WireGuard LLC. See Wintun-LICENSE.txt in the package for its license.

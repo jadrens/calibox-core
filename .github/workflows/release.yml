@@ -1,0 +1,169 @@
+name: Release
+
+# A tag like alpha-0.1.0 builds, tests and publishes a release. It must match VERSION, and CI must
+# have passed for its commit. Runs without a tag stop before publishing.
+on:
+  push:
+    tags: ['alpha-*', 'beta-*', '[0-9]*']
+    branches: ['ci/release*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  RUST_VERSION: 1.96.0
+  CARGO_TERM_COLOR: never
+  NFPM_VERSION: 2.49.2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag and its CI
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$GITHUB_REF_NAME" = "$(cat VERSION)" ] || { echo "Tag $GITHUB_REF_NAME does not match VERSION $(cat VERSION)"; exit 1; }
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)
+          [ "$passed" -gt 0 ] || { echo "CI has not passed for $GITHUB_SHA"; exit 1; }
+
+  build:
+    needs: version
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04, rust: x86_64-unknown-linux-musl }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-musl }
+          - { target: windows-x86_64, runner: windows-latest, rust: x86_64-pc-windows-msvc }
+          - { target: windows-arm64, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
+          - { target: android-arm64, runner: ubuntu-24.04, rust: aarch64-linux-android }
+          - { target: android-x86_64, runner: ubuntu-24.04, rust: x86_64-linux-android }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.rust }}
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install musl and nfpm
+        if: startsWith(matrix.target, 'linux')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          case $(uname -m) in
+            x86_64) arch=x86_64 sha256=494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15 ;;
+            aarch64) arch=arm64 sha256=c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde ;;
+          esac
+          curl -fsSLo "$RUNNER_TEMP/nfpm.tar.gz" "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_$arch.tar.gz"
+          echo "$sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c
+          sudo tar -C /usr/local/bin -xzf "$RUNNER_TEMP/nfpm.tar.gz" nfpm
+      - uses: ilammy/setup-nasm@v1
+        if: matrix.target == 'windows-x86_64'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.target == 'windows-arm64'
+        with:
+          arch: arm64
+      - name: Build
+        run: |
+          [ -z "${ANDROID_NDK_LATEST_HOME:-}" ] || export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          tools/release/build.sh ${{ matrix.target }}
+      - name: Run it on Linux
+        if: startsWith(matrix.target, 'linux')
+        run: |
+          mkdir run && tar -C run --strip-components=1 -xzf dist/*.tar.gz
+          run/calibox-core -V
+          run/calibox-core --check -c run/linux.yaml
+      - name: Run it on Windows
+        if: startsWith(matrix.target, 'windows')
+        run: |
+          mkdir run && (cd run && 7z x ../dist/*.zip > /dev/null)
+          run/calibox-core/calibox-core.exe -V
+          run/calibox-core/calibox-core.exe --check -c run/calibox-core/windows.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  install:
+    needs: build
+    name: install (${{ matrix.image }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        image: ['debian:11', 'ubuntu:20.04', 'rockylinux:8', 'fedora:latest', 'opensuse/leap:15.6']
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - name: Install, run and remove
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" ${{ matrix.image }} sh -exc '
+            if command -v dpkg > /dev/null; then dpkg -i /dist/*.deb; else rpm -i /dist/*.rpm; fi
+            calibox-core -V
+            calibox-core --check -c /usr/share/doc/calibox-core/examples/linux.yaml
+            test -f /usr/lib/systemd/system/calibox-core.service
+            if command -v dpkg > /dev/null; then dpkg -r calibox-core; else rpm -e calibox-core; fi
+            ! command -v calibox-core'
+
+  publish:
+    needs: [build, install]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          [ "$(ls | wc -l)" = 10 ]
+          sha256sum * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in alpha-* | beta-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "calibox-core $GITHUB_REF_NAME" --generate-notes "${flags[@]}"

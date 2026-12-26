@@ -104,6 +104,8 @@ sc.exe control calibox-core paramchange   # Hot-reload config (equivalent to SIG
 
 The release profile sets `lto = "thin"`, `codegen-units = 1` and `strip = "symbols"`. For local tests, `--profile release-fast` builds faster, without LTO.
 
+Every release is built with `tools/release/build.sh <target>`, where the target is `linux`, `windows` or `android` with `-x86_64` or `-arm64`. A tag that matches `VERSION`, such as `alpha-0.1.0`, builds, tests and publishes all of them. The commands below do the same by hand.
+
 ```sh
 # Static Linux x86-64 musl, needs no glibc
 rustup target add x86_64-unknown-linux-musl

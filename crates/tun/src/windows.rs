@@ -458,8 +458,15 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     Ok(addresses)
 }
 
+/// `tools/package-windows.py` downloads the same files.
+#[cfg(target_arch = "x86_64")]
 const WINTUN_VERSION: &str = "0.14.1 amd64";
+#[cfg(target_arch = "x86_64")]
 const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+#[cfg(target_arch = "aarch64")]
+const WINTUN_VERSION: &str = "0.14.1 arm64";
+#[cfg(target_arch = "aarch64")]
+const WINTUN_SHA256: &str = "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
 const WINTUN_DLL: Known = Known::File(WINTUN_SHA256);
 
 struct ModuleGuard(HMODULE);
@@ -476,31 +483,23 @@ impl Drop for ModuleGuard {
 }
 
 fn trusted_wintun(dir: Option<&Path>) -> Result<Trusted> {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = dir;
-        bail!("Windows Wintun requires an x86_64 build (official Wintun {WINTUN_VERSION})");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let res = match dir {
-            Some(dir) => driver::trusted_in(dir, "wintun.dll", WINTUN_DLL),
-            None => driver::trusted("wintun.dll", WINTUN_DLL),
-        };
-        match res {
-            Ok(trusted) => Ok(trusted),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                bail!(
-                    "{err}; place the official Wintun {WINTUN_VERSION} wintun.dll next to calibox-core.exe"
-                )
-            }
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                bail!(
-                    "wintun.dll does not match official Wintun {WINTUN_VERSION} (expected SHA-256 {WINTUN_SHA256}); place the unmodified official wintun.dll next to calibox-core.exe"
-                )
-            }
-            Err(err) => Err(err).context("verify wintun.dll next to calibox-core.exe"),
+    let res = match dir {
+        Some(dir) => driver::trusted_in(dir, "wintun.dll", WINTUN_DLL),
+        None => driver::trusted("wintun.dll", WINTUN_DLL),
+    };
+    match res {
+        Ok(trusted) => Ok(trusted),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            bail!(
+                "{err}; place the official Wintun {WINTUN_VERSION} wintun.dll next to calibox-core.exe"
+            )
         }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            bail!(
+                "wintun.dll does not match official Wintun {WINTUN_VERSION} (expected SHA-256 {WINTUN_SHA256}); place the unmodified official wintun.dll next to calibox-core.exe"
+            )
+        }
+        Err(err) => Err(err).context("verify wintun.dll next to calibox-core.exe"),
     }
 }
 
@@ -1173,12 +1172,12 @@ mod tests {
 
         std::fs::write(other_dir.join("wintun.dll"), b"elsewhere").unwrap();
         let missing = trusted_wintun(Some(&exe_dir)).err().unwrap().to_string();
-        assert!(missing.contains("0.14.1 amd64"), "{missing}");
+        assert!(missing.contains(WINTUN_VERSION), "{missing}");
         assert!(missing.contains("calibox-core.exe"), "{missing}");
 
         std::fs::write(exe_dir.join("wintun.dll"), b"tampered").unwrap();
         let mismatch = trusted_wintun(Some(&exe_dir)).err().unwrap().to_string();
-        assert!(mismatch.contains("0.14.1 amd64"), "{mismatch}");
+        assert!(mismatch.contains(WINTUN_VERSION), "{mismatch}");
         assert!(mismatch.contains(WINTUN_SHA256), "{mismatch}");
         let _ = std::fs::remove_dir_all(&base);
     }
