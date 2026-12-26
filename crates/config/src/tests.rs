@@ -1370,6 +1370,7 @@ fn h1_node_tcp_congestion_helpers() {
         "transport": {
             "type": "reality",
             "config": {
+                "ext": {"enable-dirtls": true, "splice-secret": "s"},
                 "tcp-congestion": {
                     "algorithm": "brutal",
                     "brutal-rate": "100 Mbps"
