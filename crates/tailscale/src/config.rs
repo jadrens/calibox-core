@@ -103,7 +103,7 @@ mod tests {
             json!({ "auth-key": " " }),
             json!({ "exit-node": "auto:best" }),
             json!({ "dns": ["system"] }),
-            json!({ "accept-routes": true }),
+            json!({ "enable-accept-routes": true }),
         ] {
             assert!(check(bad.clone()).is_err(), "{bad}");
         }
