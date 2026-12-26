@@ -9,10 +9,14 @@ else
   rpm -i /dist/*.rpm
 fi
 calibox-core -V
-# Some images leave out /usr/share/doc, so take the example of the archive.
-mkdir /tmp/archive
-tar -C /tmp/archive --strip-components=1 -xzf /dist/*.tar.gz
-calibox-core --check -c /tmp/archive/linux.yaml
+# Some images leave out /usr/share/doc. They have tar for the example of the archive.
+example=/usr/share/doc/calibox-core/examples/linux.yaml
+if [ ! -f "$example" ]; then
+  mkdir /tmp/archive
+  tar -C /tmp/archive --strip-components=1 -xzf /dist/*.tar.gz
+  example=/tmp/archive/linux.yaml
+fi
+calibox-core --check -c "$example"
 test -f /usr/lib/systemd/system/calibox-core.service
 test -d /etc/calibox
 if command -v dpkg > /dev/null; then dpkg -r calibox-core; else rpm -e calibox-core; fi
