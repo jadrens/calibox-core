@@ -45,7 +45,7 @@ bunx tsc --noEmit
 
 ## Structure
 
-- `content/`, `content-en/` — Markdown sources in Chinese and English (51 pages each, 3 categories); `inbounds` and `outbounds` have one page per protocol.
+- `content/`, `content-en/` — Markdown sources in Chinese and English (57 pages each, 3 categories); `inbounds` and `outbounds` have one page per protocol.
   A section shared by several pages lives in `_shared/` and is inserted with a `<!-- quote: name -->` line; `adtp/name` reads from the folder `_shared/adtp/`
 - `public/calibox-icon.svg` — Official Calibox SVG icon (served under `basePath`)
 - `src/app/` — App Router pages (`/zh/` and `/en/`, each with a landing page, `docs/` index and `docs/[...slug]/` articles; `/` redirects to `/zh/`) and the search index route (`/search/<locale>.json`)

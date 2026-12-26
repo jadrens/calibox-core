@@ -37,6 +37,7 @@ import LoginIcon from "@mui/icons-material/LoginOutlined";
 import LogoutIcon from "@mui/icons-material/LogoutOutlined";
 import ArticleIcon from "@mui/icons-material/ArticleOutlined";
 import MapIcon from "@mui/icons-material/MapOutlined";
+import LeakIcon from "@mui/icons-material/PrivacyTipOutlined";
 import DirectIcon from "@mui/icons-material/ArrowForwardOutlined";
 import LabIcon from "@mui/icons-material/ScienceOutlined";
 import RejectIcon from "@mui/icons-material/BlockOutlined";
@@ -99,6 +100,7 @@ const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIc
 /** Icons of the pages below another page, by file name. Others get `ArticleIcon`. */
 const PAGE_ICONS: Record<string, SvgIconComponent> = {
   modes: MapIcon,
+  leak: LeakIcon,
   direct: DirectIcon,
   "direct-lab": LabIcon,
   reject: RejectIcon,
