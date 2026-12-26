@@ -234,6 +234,10 @@ static void run_sims(void)
 	assert(simulate(&cold).startup_bw > 0.90);
 	assert(simulate(&shallow).util > 0.70);
 	assert(simulate(&lossy).util > 0.70);
+	struct sim_cfg heavy = { "25% loss 60ms", 3, 60000, 1000, 0, 250000,
+				 .profile = CBCC_PROFILE_AGGRESSIVE };
+	struct sim_result recovery = simulate(&heavy);
+	assert(recovery.util > 0.30 && recovery.queue < 20 && recovery.lost);
 	struct sim_result a = simulate(&ecn);
 	assert(a.util > 0.80 && a.marked && !a.lost);
 	struct sim_cfg longer = { "clean 40ms, 60 s", 10, 40000, 4000, .ms = 60000 };

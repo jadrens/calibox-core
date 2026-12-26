@@ -36,6 +36,8 @@ eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启�
 
 加载需要 root 和 Linux 5.15 及以上（arm64 需 6.0 及以上）．在 systemd 中限制了 `CapabilityBoundingSet` 时，需要包含 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．无法加载时，连接按 `prefer` 中说明的顺序回退，原因见 [`GET /warnings`](/docs/other/webapi/system/#get-warnings)．用 `tools/kernel/ebpf/tcp-cc/load.sh` 手动加载的模块不会被替换．卸载方法和运行参数见 `tools/kernel/ebpf/tcp-cc/README.md`．
 
+Linux eBPF 和 Android `tcp_cbcc.ko` 的四档 BBR 共用丢包恢复逻辑．当丢包持续、平滑 RTT 接近最小 RTT 且没有有效 ECN 反馈时，发送端会暂缓下调窗口上限，并在探测带宽时适度提高发送速率．排队延迟升高或收到拥塞标记后，恢复常规退让．
+
 连接协商了 ECN 时，`cb_bbr*` 会响应拥塞标记．Linux 默认不为主动连接请求 ECN，需要时设置 `net.ipv4.tcp_ecn=1`．
 
 Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需要 root 后自行加载内核模块．`tools/kernel/module/tcp-cc` 为 6.0 以前的 arm64 内核提供 `cb_bbr*` 和 `cb_brutal`，支持本页全部字段．编译 calibox 时可以内置这个模块，方法见 `tools/kernel/module/tcp-cc/README.md`．内置后，配置中有节点使用它、有 root 且内核版本完全一致时自动加载．如果加载后手机异常重启，就不再自动加载．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．

@@ -44,11 +44,13 @@ embed:
 		gzip -9nc build/embed/$$o.stripped > $(EMBED)/$$o.bpf.o.gz || exit 1; done
 
 .PHONY: test
-test: all $(OUT)/model_test $(OUT)/model_test-v515
+test: all $(OUT)/model_test $(OUT)/model_test-cc2 $(OUT)/model_test-v515
 	$(OUT)/model_test
+	$(OUT)/model_test-cc2
 	$(OUT)/model_test-v515
 
+$(OUT)/model_test-cc2: VARIANT := -DCBCC_CC2
 $(OUT)/model_test-v515: VARIANT := -DCBCC_NO_CC
-$(OUT)/model_test $(OUT)/model_test-v515: model_test.c sim.h cc.bpf.c cbcc.h tuning.bpf.h $(OUT)/vmlinux.h
+$(OUT)/model_test $(OUT)/model_test-cc2 $(OUT)/model_test-v515: model_test.c sim.h cc.bpf.c cbcc.h tuning.bpf.h $(OUT)/vmlinux.h
 	$(CLANG) -O2 -Wall -Werror -Wno-unknown-attributes -Wno-missing-declarations \
 		-I$(OUT) -I. $(VARIANT) model_test.c -o $@

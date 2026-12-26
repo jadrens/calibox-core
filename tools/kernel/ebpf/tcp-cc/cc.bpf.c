@@ -88,7 +88,7 @@ struct cbbr {
 	u32 ack_epoch_acked;
 	u8 mode, prev_ca_state, cycle_idx, full_bw_cnt;
 	u8 rounds_since_probe, extra_acked_win_rtts, extra_acked_win_idx, flags;
-	u8 up_rounds, loss_events;
+	u8 up_rounds, loss_events, loss_pct;
 	u32 probe_rtt_stamp;
 };
 _Static_assert(sizeof(struct cbbr) <= 104, "cbbr exceeds icsk_ca_priv");
@@ -512,7 +512,10 @@ inline_fn u32 probe_ceiling(const struct sock *sk, const struct cbbr *b, u32 fli
 	return max_u32(flight, (u64)target * 7 / 10);
 }
 
-enum { ECN_NONE, ECN_CUT, ECN_PROBE_DONE };
+enum { ECN_NONE, ECN_SEEN, ECN_CUT, ECN_PROBE_DONE };
+/* A single round contributes at most 8 points. Never boost a probe by more
+ * than 1.5x, even when a very small window loses most of its packets. */
+enum { LOSS_RECOVERY_PCT = 10, LOSS_SAMPLE_CAP = 33 };
 
 /* ECN response, once per round. BBRv3 weighs the share of CE-marked packets,
  * which needs accurate feedback and a shallow marking threshold: use that with
@@ -558,17 +561,20 @@ inline_fn u32 ecn_round(struct sock *sk, struct cbbr *b, const struct cbcc_profi
 		b->inflight_hi = max_u32(flight, inflight(sk, b, max_bw(b), BBR_UNIT));
 		return ECN_PROBE_DONE;
 	}
+	/* A CE echo or a mark below the probe exit threshold rules out loss
+	 * compensation without counting as another window reduction. */
+	u32 feedback = ce && (cut || marked) ? ECN_SEEN : ECN_NONE;
 	if (b->mode != BBR_PROBE_BW || b->cycle_idx == PROBE_REFILL)
-		return ECN_NONE;
+		return feedback;
 	if (b->cycle_idx == PROBE_UP) {
 		if (!high)
-			return ECN_NONE;
+			return feedback;
 		b->inflight_hi = probe_ceiling(sk, b, flight);
 		start_down(sk, b);
 		return ECN_PROBE_DONE;
 	}
 	if (!marked)
-		return ECN_NONE;
+		return feedback;
 	/* Like BBRv3, ECN bounds only the volume in flight, not the rate. */
 	u32 limit = b->inflight_lo == ~0U ? tp->snd_cwnd : b->inflight_lo;
 	b->inflight_lo = max_u32(p->cwnd_min_target, (u64)limit * (BBR_UNIT - cut) >> BBR_SCALE);
@@ -590,6 +596,18 @@ inline_fn void finish_round(struct sock *sk, struct cbbr *b, const struct cbcc_p
 	b->bw_latest = b->inflight_latest = 0;
 	u32 old_lo = b->inflight_lo;
 	u32 ecn = ecn_round(sk, b, p, delivered, flight);
+	/* Delivery samples omit lost packets. Repeated cuts on a path without
+	 * queue growth can make even PROBE_UP slower than the last send rate. */
+	u32 srtt = tp->srtt_us >> 3;
+	bool low_delay = srtt && b->min_rtt_us != ~0U && srtt <= b->min_rtt_us + b->min_rtt_us / 8;
+	if (b->mode == BBR_PROBE_BW && ecn == ECN_NONE && delivered && low_delay) {
+		u32 pct = (u64)lost * 100 / ((u64)lost + delivered);
+		b->loss_pct = (3 * b->loss_pct + min_u32(pct, LOSS_SAMPLE_CAP)) / 4;
+		if (b->loss_pct >= LOSS_RECOVERY_PCT)
+			return;
+	} else {
+		b->loss_pct = 0;
+	}
 	if (ecn == ECN_PROBE_DONE || !lost || !max_bw(b))
 		return;
 	bool startup = b->mode == BBR_STARTUP;
@@ -609,10 +627,7 @@ inline_fn void finish_round(struct sock *sk, struct cbbr *b, const struct cbcc_p
 	} else if (b->mode == BBR_PROBE_BW && b->cycle_idx != PROBE_REFILL) {
 		/* Without per-packet loss snapshots, avoid repeatedly cutting
 		 * both bounds on sparse loss with no sustained RTT inflation. */
-		u32 srtt = tp->srtt_us >> 3;
-		if (srtt && b->min_rtt_us != ~0U &&
-		    srtt <= b->min_rtt_us + b->min_rtt_us / 8 &&
-		    (u64)lost * 100 <= ((u64)lost + delivered) * pct)
+		if (low_delay && (u64)lost * 100 <= ((u64)lost + delivered) * pct)
 			return;
 		u32 limit = old_lo == ~0U ? tp->snd_cwnd : old_lo;
 		b->bw_lo = max_u32(1, max_u32(latest, (u64)bbr_bw(b) * 7 / 10));
@@ -826,6 +841,8 @@ inline_fn void update_gains(struct cbbr *b, const struct cbcc_profile *p)
 		break;
 	case BBR_PROBE_BW:
 		b->pacing_gain = cycle_gain(p, b->cycle_idx);
+		if (b->loss_pct >= LOSS_RECOVERY_PCT && b->cycle_idx == PROBE_UP)
+			b->pacing_gain = b->pacing_gain * 100U / (100U - min_u32(b->loss_pct, LOSS_SAMPLE_CAP));
 		b->cwnd_gain = p->cwnd_gain;
 		break;
 	default:
@@ -1125,7 +1142,7 @@ inline_fn void bbr_init(struct sock *sk, u32 idx)
 	b->round_delivered = tp->delivered;
 	b->bw_prev = b->bw_cur = b->bw_latest = b->inflight_latest = 0;
 	b->bw_lo = b->inflight_lo = b->inflight_hi = ~0U;
-	b->loss_events = 0;
+	b->loss_events = b->loss_pct = 0;
 	b->next_rtt_delivered = tp->delivered;
 	b->prev_ca_state = TCP_CA_Open;
 	b->flags = 0;
@@ -1224,6 +1241,7 @@ inline_fn void bbr_set_state(struct sock *sk, u8 new_state, const struct cbcc_pr
 		return;
 	own_cwnd(sk); /* one packet above what is in flight */
 	b->prev_ca_state = TCP_CA_Loss;
+	b->loss_pct = 0;
 	b->full_bw = 0;
 	b->flags |= F_ROUND_START;
 	/* A timeout ends historical pacing even without a valid rate sample. */
