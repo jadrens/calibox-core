@@ -128,6 +128,10 @@ fn meter_user_drop<const PERSIST: bool>(inner: &mut MeterInner) {
                     None,
                     None,
                 );
+                if s.stats.records_history() {
+                    reg.history
+                        .record_user(user, up, down, s.stats.tuning.max_buckets);
+                }
             }
         }
         if PERSIST {
@@ -228,6 +232,11 @@ fn meter_conn_drop<const CONN: bool, const APPS: bool, const USERS: bool, const 
                 );
             }
         }
+        if s.stats.records_history() {
+            registry
+                .history
+                .record(&s.connection, s.stats.flags(), s.stats.tuning.max_buckets);
+        }
         drop(registry);
         if PERSIST {
             s.stats.mark_dirty();
@@ -310,6 +319,7 @@ fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST:
         user_name: if USERS { user_name } else { None },
         upload: AtomicU64::new(0),
         download: AtomicU64::new(0),
+        recorded: Default::default(),
     });
     let epoch = stats.reset_epoch.load(Ordering::Acquire);
     if CONN {
@@ -408,6 +418,7 @@ const fn make_stats_ops<
     StatsOps {
         flags: ResolvedStatsConfig {
             persist: PERSIST,
+            history: false,
             users: USERS,
             connections: CONN,
             apps: APPS,

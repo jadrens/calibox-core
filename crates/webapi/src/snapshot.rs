@@ -152,8 +152,10 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 return false;
             };
             stats.retain(|key, value| {
-                matches!(key.as_str(), "persist" | "users" | "connections" | "apps")
-                    && value.is_boolean()
+                matches!(
+                    key.as_str(),
+                    "persist" | "history" | "users" | "connections" | "apps"
+                ) && value.is_boolean()
             });
             true
         }

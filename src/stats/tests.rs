@@ -2,6 +2,7 @@
 use super::wrappers::direct_tcp;
 use super::*;
 use calibox_transport::{Origin, Target};
+use std::collections::HashMap;
 use std::{pin::Pin, task::Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
@@ -194,6 +195,7 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
 async fn disabled_function_pointers_bypass_wrapping_and_user_only_mode_skips_registry() {
     let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
         persist: false,
+        history: false,
         users: false,
         connections: false,
         apps: false,
@@ -216,6 +218,7 @@ async fn disabled_function_pointers_bypass_wrapping_and_user_only_mode_skips_reg
     // Switch dynamically via function-pointer table to user-only + persist
     stats.set_flags(ResolvedStatsConfig {
         persist: true,
+        history: false,
         users: true,
         connections: false,
         apps: false,
@@ -339,6 +342,7 @@ async fn tracked_batches_and_flushes_on_threshold_pending_flush_and_drop() {
 fn dirty_seq_coalesces_until_cleared() {
     let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
         persist: true,
+        history: false,
         users: true,
         connections: true,
         apps: false,
@@ -385,6 +389,7 @@ fn dirty_seq_coalesces_until_cleared() {
     assert_eq!(stats.dirty_seq(), 4);
     stats.set_flags(ResolvedStatsConfig {
         persist: true,
+        history: false,
         users: true,
         connections: true,
         apps: false,
@@ -396,6 +401,7 @@ fn dirty_seq_coalesces_until_cleared() {
 fn reset_drops_prereset_user_only_session_bytes() {
     let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
         persist: false,
+        history: false,
         users: true,
         connections: false,
         apps: false,
@@ -450,6 +456,7 @@ fn reset_drops_prereset_user_only_session_bytes() {
 fn totals_remain_accurate_when_connections_disabled_after_traffic() {
     let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
         persist: false,
+        history: false,
         users: false,
         connections: true,
         apps: true,
@@ -465,6 +472,7 @@ fn totals_remain_accurate_when_connections_disabled_after_traffic() {
 
     stats.set_flags(ResolvedStatsConfig {
         persist: false,
+        history: false,
         users: false,
         connections: false,
         apps: true,
@@ -532,6 +540,7 @@ async fn custom_stats_tuning_overrides_batch_thresholds_and_bucket_cap() {
 fn m7_reset_isolates_prereset_bytes_when_connections_false_and_apps_true() {
     let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
         persist: false,
+        history: false,
         users: true,
         connections: false,
         apps: true,
@@ -634,4 +643,80 @@ async fn m7_tracked_flushes_slow_stream_after_500ms_and_zero_write() {
     tokio::time::sleep(Duration::from_millis(520)).await;
     tracked.read_exact(&mut buf).await.unwrap();
     assert_eq!(stats.traffic()["downTotal"], 12);
+}
+
+#[test]
+fn history_counts_traffic_when_it_happens_and_connections_once() {
+    let flags = ResolvedStatsConfig {
+        history: true,
+        ..Default::default()
+    };
+    let stats = Arc::new(Stats::with_config(flags));
+    let take = |stats: &Stats| {
+        stats.take_history().map(|b| {
+            let total = b.total();
+            let outbounds: u64 = b
+                .entries()
+                .filter(|(dimension, ..)| *dimension == 1)
+                .map(|(.., a)| a.upload + a.download)
+                .sum();
+            assert_eq!(outbounds, total.upload + total.download);
+            (total.upload, total.download, total.connections)
+        })
+    };
+    assert_eq!(take(&stats), None);
+
+    let m = stats.open(flow(), decision("edge"), "tcp");
+    m.upload(10);
+    m.download(100);
+    assert_eq!(take(&stats), Some((10, 100, 1)));
+    assert_eq!(take(&stats), None, "no traffic, no row");
+    m.download(5);
+    assert_eq!(take(&stats), Some((0, 5, 0)));
+
+    m.upload(7);
+    stats.reset();
+    drop(m);
+    let batch = stats.take_history().unwrap();
+    assert_eq!(batch.total().upload, 7, "a reset keeps the history");
+    stats.restore_history(batch);
+    assert_eq!(take(&stats), Some((7, 0, 0)), "a failed write is retried");
+
+    stats.set_flags(ResolvedStatsConfig {
+        history: false,
+        ..flags
+    });
+    let m = stats.open(flow(), decision("edge"), "tcp");
+    m.upload(1_000);
+    assert_eq!(take(&stats), None);
+    stats.set_flags(flags);
+    m.upload(1);
+    assert_eq!(take(&stats), Some((1, 0, 0)), "earlier traffic stays out");
+}
+
+#[test]
+fn runtime_scope_leaves_out_stored_totals() {
+    let stats = Arc::new(Stats::default());
+    let m = stats.open(flow(), decision("edge"), "tcp");
+    m.upload(100);
+    drop(m);
+    let stored = stats.persisted_snapshot(&HashMap::new());
+
+    let next = Arc::new(Stats::default());
+    next.merge_persisted(&stored);
+    next.set_stored(Some(Arc::new(stored)));
+    let runtime = |s: &Stats| s.detailed_stats_since(None, s.stored().as_deref());
+    assert_eq!(runtime(&next)["uploadTotal"], 0);
+    assert!(runtime(&next)["outbounds"].as_array().unwrap().is_empty());
+
+    let m = next.open(flow(), decision("edge"), "tcp");
+    m.upload(30);
+    assert_eq!(runtime(&next)["uploadTotal"], 30);
+    assert_eq!(runtime(&next)["outbounds"][0]["connections"], 1);
+    assert_eq!(next.detailed_stats()["uploadTotal"], 130);
+    next.reset();
+    assert_eq!(
+        runtime(&next)["uploadTotal"],
+        next.detailed_stats()["uploadTotal"]
+    );
 }

@@ -14,6 +14,7 @@ mod platform;
 mod privilege;
 mod reload;
 mod sniff;
+mod stat_history;
 mod state;
 mod stats;
 mod switch;

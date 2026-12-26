@@ -122,7 +122,7 @@ config:
 | `route.db` | 通过[接口](/docs/other/webapi/rules/)添加的路由规则 | 启用 [`persist.route`](#config-persist) | 这些规则丢失 |
 | `config.db` | 通过 [`PATCH /configs`](/docs/other/webapi/configs/) 做的修改 | 启用 [`persist.runtime-config`](#config-persist) | 恢复为 YAML 中的配置 |
 | `history.db` | 测速结果 | 启用 [`persist.test-history`](#config-persist) | 历史为空 |
-| `stat.db` | 流量累计，包括有 `traffic-limit` 的用户 | 启用 [`stats.persist`](/docs/config/stats/) | 累计值和已用配额从 0 开始 |
+| `stat.db` | 流量累计，包括有 `traffic-limit` 的用户，以及流量历史 | 启用 [`stats.persist`](/docs/config/stats/) | 累计值和已用配额从 0 开始，历史为空 |
 | `fakeip.db` | Fake-IP 地址，在退出和重载时保存，载入后删除 | 使用 [`fake-ip`](/docs/config/dns/)，且未设置 `dns.cache.database`、`restart-ttl` 不为 `0` | 仍在使用旧地址的客户端需要重新解析 |
 | `mitm.db` | 通过[接口](/docs/other/webapi/mitm/)添加的 MITM 主机和规则 | 启用 [`mitm.persist`](/docs/config/mitm/)，且启用 `api`、`mitm` 或 `capture` | 这些主机和规则丢失 |
 | `cert.db` | 自动生成的 MITM CA，含私钥 | 启用 `mitm`，且未设置 `ca-cert` 和 `ca-key` | 生成新的 CA，所有设备需要重新信任 |
@@ -138,7 +138,7 @@ config:
 
 在 Linux 和 Android 上，只有运行 calibox 的用户可以读取这些文件．如果已有文件可以被其他用户读取，calibox 打开时会修改其权限．在 Windows 上，文件使用所在目录的权限．
 
-`cert.db` 和 `tailscale.json` 含有私钥，`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．复制和备份时请注意．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
+`cert.db` 和 `tailscale.json` 含有私钥，`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名，启用 [`stats.history`](/docs/config/stats/) 时还会显示访问时间．复制和备份时请注意．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
 
 #### 文件损坏
 

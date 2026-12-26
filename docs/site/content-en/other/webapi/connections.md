@@ -89,9 +89,12 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 
 Returns traffic by node, inbound, user, domain and app. The Clash API has no such endpoint.
 
+With [`stats.persist`](/docs/config/stats/) on, the totals include earlier runs. `?scope=runtime` returns only the traffic since calibox started; the default is `?scope=all`.
+
 ```json
 {
-  "config": { "persist": false, "users": true, "connections": true, "apps": true },
+  "startedAt": "2026-12-26T08:12:40+08:00",
+  "config": { "persist": false, "history": false, "users": true, "connections": true, "apps": true },
   "up": 183,
   "down": 1275,
   "uploadTotal": 544,
@@ -111,6 +114,7 @@ Returns traffic by node, inbound, user, domain and app. The Clash API has no suc
 
 | Field | Description |
 | --- | --- |
+| `startedAt` | When calibox started |
 | `config` | The [`stats`](/docs/config/stats/) switches in effect |
 | `up`, `down` | Current speed |
 | `uploadTotal`, `downloadTotal` | Traffic of active and closed connections |
@@ -125,7 +129,61 @@ Returns traffic by node, inbound, user, domain and app. The Clash API has no suc
 
 ## `DELETE /stats`
 
-Removes closed connections from the totals and empties `stat.db`. Active connections stay open and remain counted. Users with a `traffic-limit` keep their usage, so the quota cannot be reset this way. The answer is `204`.
+Removes closed connections from the totals and from `stat.db`. The [history](#get-stats-history) stays. Active connections stay open and remain counted. Users with a `traffic-limit` keep their usage, so the quota cannot be reset this way. The answer is `204`.
+
+## `GET /stats/history`
+
+Returns traffic by time. It needs [`stats.history`](/docs/config/stats/). The Clash API has no such endpoint.
+
+```sh
+curl -H "Authorization: Bearer $CALIBOX_SECRET" \
+  "http://127.0.0.1:19090/stats/history?step=1d&from=2026-12-01&to=2026-12-31&by=domains"
+```
+
+| Parameter | Description |
+| --- | --- |
+| `step` | Length of a period: `5m`, `1h` or `1d`. Default: `1d` |
+| `from`, `to` | A date such as `2026-12-26`, or a Unix time in seconds. A `to` date includes that day. By default the range ends now and covers 1 day with `5m`, 7 days with `1h` and 365 days with `1d` |
+| `by` | Adds the ranking `keys` for `inbounds`, `outbounds`, `apps`, `domains` or `users` |
+| `key` | With `by`: returns only the traffic of this entry |
+| `limit` | Length of the ranking, up to `1000`. Default: `50` |
+| `scope` | `all`: what is stored in `stat.db`. `runtime`: only since calibox started, also without `persist`. Default: `all` |
+
+```json
+{
+  "enabled": true,
+  "persist": true,
+  "step": "1d",
+  "from": "2026-12-01T00:00:00+08:00",
+  "to": "2027-01-01T00:00:00+08:00",
+  "first": "2026-11-03T00:00:00+08:00",
+  "startedAt": "2026-12-26T08:12:40+08:00",
+  "upload": 201326592,
+  "download": 5873008640,
+  "connections": 4210,
+  "points": [
+    { "start": "2026-12-26T00:00:00+08:00", "upload": 201326592, "download": 5873008640, "connections": 4210 }
+  ],
+  "keys": [{ "key": "www.example.org", "upload": 1048576, "download": 734003200, "connections": 96 }]
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `enabled`, `persist` | Whether `stats.history` and `stats.persist` are on |
+| `from`, `to` | Range of the answer. `from` is moved back to the start of its period, so the first period can hold a little more than was asked for |
+| `first` | Oldest period of this `step`, or `null` |
+| `upload`, `download`, `connections` | Sum of all `points` |
+| `points` | Periods with traffic, oldest first. Periods without traffic are left out |
+| `points[].start` | Start of the period, in the time zone of the machine that runs calibox |
+| `connections` | Connections that were opened in the period |
+| `keys` | With `by` and without `key`: entries with the most traffic first |
+
+An unknown parameter or value gives `400`.
+
+## `DELETE /stats/history`
+
+Removes the whole history, from memory and from `stat.db`. The totals of `GET /stats` stay. The answer is `204`.
 
 ## `GET /users`
 

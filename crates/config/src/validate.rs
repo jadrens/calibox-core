@@ -68,6 +68,7 @@ impl Config {
         let mut names = HashSet::new();
         self.dns.validate_mode()?;
         self.perf.validate()?;
+        self.stats.validate()?;
         let global_perf = self.perf.resolve();
         self.sniffer.validate()?;
         self.mitm.validate()?;

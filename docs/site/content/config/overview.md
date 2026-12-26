@@ -106,6 +106,9 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 
 # stats:                                        # [可选] 流量统计按需开关与持久化（关闭项零热路径开销）
 #   persist: false                              # 是否将累计流量持久化到 <data-dir>/stat.db（默认 false）
+#   history: false                              # 记录流量发生的时间（默认 false）
+#   record-interval: 15s                        # 累计值和历史的写入间隔（1s..=5m）
+#   retention: {5m: 2d, 1h: 90d, 1d: forever}   # 每种粒度的历史保留多久
 #   users: true                                 # 是否按用户统计流量（默认跟随 api.enable && 存在认证用户；traffic-limit 配额始终生效）
 #   connections: true                           # 是否按活跃连接、入站、出站与域名统计流量（默认跟随 api.enable）
 #   apps: true                                  # 是否按应用/UID/进程统计流量，会查找每个连接的进程（api.enable 且 find-process: always 时默认为 true）

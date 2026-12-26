@@ -122,7 +122,7 @@ Runtime data is kept in SQLite files in [`data-dir`](#data-dir). They are create
 | `route.db` | Route rules added through the [API](/docs/other/webapi/rules/) | With [`persist.route`](#config-persist) | These rules are gone |
 | `config.db` | Changes made through [`PATCH /configs`](/docs/other/webapi/configs/) | With [`persist.runtime-config`](#config-persist) | The YAML file applies again |
 | `history.db` | Results of delay tests | With [`persist.test-history`](#config-persist) | The history is empty |
-| `stat.db` | Traffic totals, also of users with a `traffic-limit` | With [`stats.persist`](/docs/config/stats/) | Totals and used quotas start at 0 |
+| `stat.db` | Traffic totals, also of users with a `traffic-limit`, and the traffic history | With [`stats.persist`](/docs/config/stats/) | Totals and used quotas start at 0, and the history is empty |
 | `fakeip.db` | Fake-IP addresses, saved on exit and reload. Removed once they are loaded | With [`fake-ip`](/docs/config/dns/), unless `dns.cache.database` is set or `restart-ttl` is `0` | Clients that still use an old address have to look it up again |
 | `mitm.db` | MITM hosts and rules added through the [API](/docs/other/webapi/mitm/) | With [`mitm.persist`](/docs/config/mitm/), if `api`, `mitm` or `capture` is enabled | These hosts and rules are gone |
 | `cert.db` | The generated MITM CA with its private key | With `mitm` enabled, unless `ca-cert` and `ca-key` are set | A new CA is created, and every device has to trust it again |
@@ -138,7 +138,7 @@ Stop calibox before you copy or delete a file. While it runs, a database also ha
 
 On Linux and Android, only the user that runs calibox can read these files. If others can read an existing file, calibox changes its permissions when it opens the file. On Windows, they have the permissions of the directory.
 
-`cert.db` and `tailscale.json` contain private keys, `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited. Keep this in mind for copies and backups. With `capture.persist: false`, recorded requests are never written to disk.
+`cert.db` and `tailscale.json` contain private keys, `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited, with [`stats.history`](/docs/config/stats/) also when. Keep this in mind for copies and backups. With `capture.persist: false`, recorded requests are never written to disk.
 
 #### Damaged files
 

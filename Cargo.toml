@@ -52,7 +52,6 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 calibox-linux = { path = "crates/linux" }
-libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 calibox-tcp-cc = { path = "crates/tcp-cc" }
@@ -61,7 +60,11 @@ calibox-sock-owner = { path = "crates/sock-owner" }
 [target.'cfg(target_os = "android")'.dependencies]
 calibox-kernel-module = { path = "crates/kernel-module" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
+time = { version = "0.3", features = ["formatting", "local-offset"] }
 calibox-windows = { path = "crates/windows" }
 
 [dev-dependencies]

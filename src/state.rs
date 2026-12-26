@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn now_epoch() -> i64 {
+pub(crate) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -623,6 +623,7 @@ pub(crate) struct SavedRuntimeConfig {
     pub(crate) stats_users: Option<bool>,
     pub(crate) stats_connections: Option<bool>,
     pub(crate) stats_apps: Option<bool>,
+    pub(crate) stats_history: Option<bool>,
     pub(crate) dns_patch: Option<DnsRuntimePatch>,
     pub(crate) tun_patch: Option<TunRuntimePatch>,
 }
@@ -640,6 +641,7 @@ impl SavedRuntimeConfig {
             || self.stats_users.is_some()
             || self.stats_connections.is_some()
             || self.stats_apps.is_some()
+            || self.stats_history.is_some()
             || self.dns_patch.as_ref().is_some_and(|p| !p.is_empty())
             || self.tun_patch.as_ref().is_some_and(|p| !p.is_empty())
     }
@@ -681,6 +683,9 @@ impl SavedRuntimeConfig {
         if let Some(v) = newer.stats_apps {
             self.stats_apps = Some(v);
         }
+        if let Some(v) = newer.stats_history {
+            self.stats_history = Some(v);
+        }
         if let Some(dp) = &newer.dns_patch
             && !dp.is_empty()
         {
@@ -720,6 +725,7 @@ impl SavedRuntimeConfig {
             "stats-users" | "stats.users" => self.stats_users.take().is_some(),
             "stats-connections" | "stats.connections" => self.stats_connections.take().is_some(),
             "stats-apps" | "stats.apps" => self.stats_apps.take().is_some(),
+            "stats-history" | "stats.history" => self.stats_history.take().is_some(),
             "dns" | "dns-patch" => self.dns_patch.take().is_some_and(|p| !p.is_empty()),
             "tun-patch" => self.tun_patch.take().is_some_and(|p| !p.is_empty()),
             "tun" => {
@@ -899,6 +905,11 @@ impl RuntimeConfigStore {
                     "false" => out.stats_apps = Some(false),
                     _ => tracing::warn!(value, "ignoring invalid persisted stats-apps"),
                 },
+                "stats-history" => match value.as_str() {
+                    "true" => out.stats_history = Some(true),
+                    "false" => out.stats_history = Some(false),
+                    _ => tracing::warn!(value, "ignoring invalid persisted stats-history"),
+                },
                 "dns-patch" => match serde_json::from_str::<DnsRuntimePatch>(&value) {
                     Ok(patch) if !patch.is_empty() => out.dns_patch = Some(patch),
                     Ok(_) => {}
@@ -978,6 +989,7 @@ impl RuntimeConfigStore {
             ("stats-users", updates.stats_users),
             ("stats-connections", updates.stats_connections),
             ("stats-apps", updates.stats_apps),
+            ("stats-history", updates.stats_history),
         ] {
             if let Some(flag) = opt {
                 tx.execute(
@@ -1148,6 +1160,16 @@ impl RuntimeConfigStore {
                         ));
                     }
                 }
+                "stats-history" => {
+                    if matches!(value.as_str(), "true" | "false") {
+                        out.push(RuntimeOverrideEntry::new(
+                            "stats.history",
+                            "stats",
+                            serde_json::json!(value == "true"),
+                            updated_at,
+                        ));
+                    }
+                }
                 "dns-patch" => {
                     if let Ok(patch) = serde_json::from_str::<DnsRuntimePatch>(&value) {
                         patch.append_entries(updated_at, &mut out);
@@ -1189,6 +1211,7 @@ impl RuntimeConfigStore {
             "stats-users" | "stats.users" => Some("stats-users"),
             "stats-connections" | "stats.connections" => Some("stats-connections"),
             "stats-apps" | "stats.apps" => Some("stats-apps"),
+            "stats-history" | "stats.history" => Some("stats-history"),
             "dns" | "dns-patch" => Some("dns-patch"),
             "tun-patch" => Some("tun-patch"),
             _ => None,
@@ -1334,11 +1357,37 @@ CREATE TABLE IF NOT EXISTS stat_sync_baseline (
     vpn_down INTEGER NOT NULL DEFAULT 0,
     vpn_conn INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, key)
-);";
+);
+CREATE TABLE IF NOT EXISTS stat_history_keys (
+    id INTEGER PRIMARY KEY,
+    dimension INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    UNIQUE (dimension, key)
+);
+CREATE TABLE IF NOT EXISTS stat_history (
+    step INTEGER NOT NULL,
+    dimension INTEGER NOT NULL,
+    start INTEGER NOT NULL,
+    key_id INTEGER NOT NULL,
+    upload INTEGER NOT NULL,
+    download INTEGER NOT NULL,
+    connections INTEGER NOT NULL,
+    PRIMARY KEY (step, dimension, start, key_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stat_history_start (
+    step INTEGER NOT NULL,
+    dimension INTEGER NOT NULL,
+    start INTEGER NOT NULL,
+    key_id INTEGER NOT NULL,
+    upload INTEGER NOT NULL,
+    download INTEGER NOT NULL,
+    connections INTEGER NOT NULL,
+    PRIMARY KEY (step, dimension, start, key_id)
+) WITHOUT ROWID;";
 
 /// Persistent storage for multi-dimensional traffic statistics (`data-dir/stat.db`).
 pub(crate) struct StatStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl StatStore {
@@ -1424,18 +1473,31 @@ impl StatStore {
         Ok(snap)
     }
 
+    /// Writes only the rows that changed.
     pub(crate) fn save(&self, snap: &PersistedStatsSnapshot) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let ts = now_epoch();
-        tx.execute("DELETE FROM stat_buckets", [])?;
-        tx.execute("DELETE FROM stat_accounts", [])?;
+        let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
+        type Row = (i64, i64, i64, Option<i64>, Option<String>);
         {
+            let mut old: HashMap<(String, String), Row> = tx
+                .prepare_cached(
+                    "SELECT dimension, key, upload, download, connections, uid, process
+                     FROM stat_buckets",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        (r.get(0)?, r.get(1)?),
+                        (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO stat_buckets (dimension, key, upload, download, connections, uid, process)
+                "INSERT OR REPLACE INTO stat_buckets
+                     (dimension, key, upload, download, connections, uid, process)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
-            let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
             for (dim, list) in [
                 ("inbounds", &snap.inbounds),
                 ("outbounds", &snap.outbounds),
@@ -1444,23 +1506,30 @@ impl StatStore {
                 ("users", &snap.users),
             ] {
                 for b in list {
-                    stmt.execute(params![
-                        dim,
-                        b.key,
+                    let row = (
                         clamp(b.upload),
                         clamp(b.download),
                         clamp(b.connections),
                         b.uid.map(i64::from),
-                        b.process,
-                    ])?;
+                        b.process.clone(),
+                    );
+                    if old.remove(&(dim.to_owned(), b.key.clone())).as_ref() == Some(&row) {
+                        continue;
+                    }
+                    stmt.execute(params![dim, b.key, row.0, row.1, row.2, row.3, row.4])?;
                 }
             }
+            let mut gone =
+                tx.prepare_cached("DELETE FROM stat_buckets WHERE dimension = ?1 AND key = ?2")?;
+            for (dim, key) in old.keys() {
+                gone.execute(params![dim, key])?;
+            }
         }
+        tx.execute("DELETE FROM stat_accounts", [])?;
         {
             let mut acc_stmt = tx.prepare_cached(
                 "INSERT INTO stat_accounts (name, upload, download) VALUES (?1, ?2, ?3)",
             )?;
-            let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
             for (name, up, down) in &snap.accounts {
                 acc_stmt.execute(params![name, clamp(*up), clamp(*down)])?;
             }
@@ -1468,7 +1537,6 @@ impl StatStore {
         {
             let mut meta_stmt =
                 tx.prepare_cached("INSERT OR REPLACE INTO stat_meta (key, value) VALUES (?1, ?2)")?;
-            let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
             meta_stmt.execute(params!["closed_total", clamp(snap.closed_total)])?;
             meta_stmt.execute(params!["global_up", clamp(snap.global_up)])?;
             meta_stmt.execute(params!["global_down", clamp(snap.global_down)])?;
@@ -1654,6 +1722,7 @@ mod tests {
             stats_users: Some(false),
             stats_connections: Some(true),
             stats_apps: Some(false),
+            stats_history: Some(true),
             dns_patch: Some(expected_dns.clone()),
             tun_patch: Some(expected_tun.clone()),
         })?;
@@ -1672,6 +1741,7 @@ mod tests {
                 stats_users: Some(false),
                 stats_connections: Some(true),
                 stats_apps: Some(false),
+                stats_history: Some(true),
                 dns_patch: Some(expected_dns.clone()),
                 tun_patch: Some(expected_tun.clone()),
             }
@@ -1700,6 +1770,7 @@ mod tests {
                 stats_users: Some(false),
                 stats_connections: Some(true),
                 stats_apps: Some(false),
+                stats_history: Some(true),
                 dns_patch: Some(expected_dns),
                 tun_patch: Some(expected_tun),
             }

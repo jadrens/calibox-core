@@ -21,6 +21,7 @@ impl Engine {
         check: bool,
         previous: Option<&Self>,
     ) -> Result<Self> {
+        crate::stat_history::mark_started();
         let mut selectors = crate::dialer::selectors(cfg)?;
         if !selectors.iter().any(|group| group.name == "GLOBAL")
             && !cfg.outbounds.iter().any(|node| node.name == "GLOBAL")
@@ -471,6 +472,9 @@ impl Engine {
         if let Some(a) = saved_runtime.stats_apps {
             resolved_stats.apps = a;
         }
+        if let Some(h) = saved_runtime.stats_history {
+            resolved_stats.history = h;
+        }
         for acc in accounts.values() {
             acc.set_unlimited_enabled(resolved_stats.users);
         }
@@ -498,6 +502,10 @@ impl Engine {
                             acc.restore_usage(*up, *down);
                         }
                     }
+                    let stored = previous
+                        .and_then(|prev| prev.stats.stored())
+                        .unwrap_or_else(|| Arc::new(snap));
+                    stats.set_stored(Some(stored));
                     (Some(Arc::new(store)), true)
                 }
                 Err(error) => {
@@ -674,6 +682,10 @@ impl Engine {
             }),
             stat_store: parking_lot::Mutex::new(initial_stat_store),
             stat_loaded: std::sync::atomic::AtomicBool::new(initial_stat_loaded),
+            stats_record: cfg.stats.record(),
+            runtime_history: parking_lot::Mutex::new(
+                previous.and_then(|prev| prev.runtime_history.lock().clone()),
+            ),
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),

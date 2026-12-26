@@ -435,10 +435,18 @@ impl Control for Engine {
     fn traffic(&self) -> Value {
         self.stats.traffic()
     }
-    fn stats(&self) -> Result<Value, ControlError> {
-        Ok(self
+    fn stats(&self, scope: calibox_webapi::StatsScope) -> Result<Value, ControlError> {
+        let stored = match scope {
+            calibox_webapi::StatsScope::All => None,
+            calibox_webapi::StatsScope::Runtime => self.stats.stored(),
+        };
+        let mut body = self
             .stats
-            .detailed_stats_with_accounts(Some(&self.accounts)))
+            .detailed_stats_since(Some(&self.accounts), stored.as_deref());
+        body["startedAt"] = json!(crate::stat_history::rfc3339(
+            crate::stat_history::started_at()
+        ));
+        Ok(body)
     }
     fn reset_stats(&self) -> Result<(), ControlError> {
         if self.stats.retired.is_cancelled() {
@@ -448,14 +456,40 @@ impl Control for Engine {
         for acc in self.accounts.values() {
             acc.reset_unlimited_usage();
         }
-        let open_store = self.stat_store.lock().clone();
-        if let Some(store) = open_store {
-            store.clear().map_err(|_| ControlError::Internal)?;
-        } else if self.data_dir.join("stat.db").is_file() {
-            let store = crate::state::StatStore::open(&self.data_dir)
-                .map_err(|_| ControlError::Internal)?;
+        if let Some(store) = self.stored_stats()? {
             store.clear().map_err(|_| ControlError::Internal)?;
         }
+        Ok(())
+    }
+    fn stats_history(&self, query: calibox_webapi::HistoryQuery) -> Result<Value, ControlError> {
+        let now = crate::state::now_epoch();
+        let request = crate::stat_history::Request::parse(query, now)?;
+        let flags = self.stats.flags();
+        let store = if request.scope == calibox_webapi::StatsScope::Runtime && !flags.persist {
+            self.runtime_history.lock().clone()
+        } else {
+            self.stored_stats()?
+        };
+        let mut body = match store {
+            Some(store) => store.history(&request).map_err(|error| {
+                tracing::warn!(%error, "failed to read the traffic history from stat.db");
+                ControlError::Internal
+            })?,
+            None => request.empty(),
+        };
+        body["enabled"] = json!(flags.history);
+        body["persist"] = json!(flags.persist);
+        Ok(body)
+    }
+    fn clear_stats_history(&self) -> Result<(), ControlError> {
+        if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        }
+        if let Some(store) = self.stored_stats()? {
+            store.clear_history().map_err(|_| ControlError::Internal)?;
+        }
+        *self.runtime_history.lock() = None;
+        self.stats.discard_history();
         Ok(())
     }
     fn dialers(&self, name: Option<&str>) -> Result<Value, ControlError> {
@@ -1125,6 +1159,7 @@ pub(super) fn parse_config_patch(
                         "users" => saved.stats_users = Some(flag),
                         "connections" => saved.stats_connections = Some(flag),
                         "apps" => saved.stats_apps = Some(flag),
+                        "history" => saved.stats_history = Some(flag),
                         _ => return Err(ControlError::Invalid),
                     }
                 }

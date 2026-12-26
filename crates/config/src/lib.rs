@@ -24,6 +24,7 @@ pub use privilege::{
 pub use protocol::{ADTP, AdtpTransport, Network, PROTOCOLS, Protocol, Role, Udp};
 pub use types::{
     ApiConfig, Artifact, BindAddresses, Binding, Config, CoreConfig, Inbound, LogLevel, Mode,
-    PersistConfig, Proxy, ResolvedStatsConfig, StatsConfig, Tun, UpdateInterval, Updates,
+    PersistConfig, Proxy, ResolvedStatsConfig, StatsConfig, StatsRecord, StatsRetention, Tun,
+    UpdateInterval, Updates,
 };
 pub use users::User;

@@ -343,6 +343,46 @@ mod happy_path_tests {
     }
 
     #[tokio::test]
+    async fn history_is_kept_in_memory_or_in_stat_db() -> Result<()> {
+        use calibox_webapi::{HistoryQuery, StatsScope};
+        let ask = |engine: &Engine, scope| {
+            let query = HistoryQuery {
+                scope,
+                ..Default::default()
+            };
+            engine.stats_history(query).unwrap()
+        };
+        let traffic = |engine: &Engine| {
+            let batch = crate::stats::HistoryBatch::of_domains(&[("a.example", 3, 4)]);
+            engine.stats.restore_history(batch);
+            engine.flush_stats_sync();
+        };
+        for persist in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let extra = format!("stats: {{persist: {persist}, history: true}}");
+            let engine = build(dir.path(), &extra, &["MATCH,DIRECT"])?;
+            traffic(&engine);
+            assert_eq!(ask(&engine, StatsScope::Runtime)["download"], 4);
+            let stored = if persist { 4 } else { 0 };
+            assert_eq!(ask(&engine, StatsScope::All)["download"], stored);
+            assert_eq!(dir.path().join("stat.db").exists(), persist);
+
+            engine.reset_stats().unwrap();
+            assert_eq!(ask(&engine, StatsScope::Runtime)["download"], 4);
+            if !persist {
+                let body = json!({"stats": {"persist": true}});
+                let (next, saved, _) = parse_config_patch(&body, engine.routing.load()).unwrap();
+                engine.apply_config_switches(next, &saved, true).unwrap();
+                engine.flush_stats_sync();
+                assert_eq!(ask(&engine, StatsScope::All)["download"], 4);
+            }
+            engine.clear_stats_history().unwrap();
+            assert_eq!(ask(&engine, StatsScope::Runtime)["download"], 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn config_patch_is_all_or_nothing_when_persistence_fails() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
@@ -447,7 +487,7 @@ mod patch_tests {
         );
 
         let (_, saved, _) = parse_config_patch(
-            &json!({"stats": {"persist": true, "users": false, "connections": true, "apps": false}, "persist-runtime-config": true}),
+            &json!({"stats": {"persist": true, "users": false, "connections": true, "apps": false, "history": true}, "persist-runtime-config": true}),
             base,
         )
         .unwrap();
@@ -456,6 +496,7 @@ mod patch_tests {
         assert_eq!(saved.stats_users, Some(false));
         assert_eq!(saved.stats_connections, Some(true));
         assert_eq!(saved.stats_apps, Some(false));
+        assert_eq!(saved.stats_history, Some(true));
 
         for bad in [
             json!({}),

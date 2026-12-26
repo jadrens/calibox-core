@@ -1,9 +1,11 @@
+mod history;
 mod ops;
 #[cfg(test)]
 mod tests;
 mod totals;
 mod wrappers;
 
+pub(crate) use history::{Amount, HistoryBatch};
 pub use ops::{MeterOps, StatsOps};
 pub use wrappers::attach_tcp_guard;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -82,6 +84,8 @@ pub struct Stats {
     up_base: AtomicU64,
     down_base: AtomicU64,
     reset_epoch: AtomicU64,
+    history: AtomicBool,
+    stored: Mutex<Option<Arc<PersistedStatsSnapshot>>>,
     registry: Mutex<Registry>,
     shards: [TrafficShard; NUM_SHARDS],
     rate: Mutex<(u64, u64)>,
@@ -98,6 +102,7 @@ struct Registry {
     active: BTreeMap<u64, Arc<Connection>>,
     closed: Totals,
     reset_at: i64,
+    history: HistoryBatch,
 }
 
 pub struct Decision {
@@ -155,6 +160,7 @@ struct Connection {
     user_name: Option<Arc<str>>,
     upload: AtomicU64,
     download: AtomicU64,
+    recorded: history::Recorded,
 }
 
 impl Connection {
@@ -246,6 +252,8 @@ impl Stats {
             up_base: AtomicU64::new(0),
             down_base: AtomicU64::new(0),
             reset_epoch: AtomicU64::new(0),
+            history: AtomicBool::new(flags.history),
+            stored: Mutex::new(None),
             registry: Mutex::new(Registry::default()),
             shards: Default::default(),
             rate: Mutex::new((0, 0)),
@@ -306,15 +314,32 @@ impl Stats {
 
     #[inline]
     pub fn flags(&self) -> ResolvedStatsConfig {
-        self.ops().flags
+        ResolvedStatsConfig {
+            history: self.history.load(Relaxed),
+            ..self.ops().flags
+        }
     }
 
     pub fn set_flags(&self, flags: ResolvedStatsConfig) {
+        let recorded = self.records_history();
         self.ops.store(ops_ptr_for(flags), Relaxed);
+        self.history.store(flags.history, Relaxed);
+        if recorded != self.records_history() {
+            self.discard_history();
+        }
         if flags.persist {
             self.dirty.store(true, Ordering::Release);
             self.dirty_seq.0.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// What earlier runs had already counted, to tell this run apart.
+    pub(crate) fn stored(&self) -> Option<Arc<PersistedStatsSnapshot>> {
+        self.stored.lock().clone()
+    }
+
+    pub(crate) fn set_stored(&self, stored: Option<Arc<PersistedStatsSnapshot>>) {
+        *self.stored.lock() = stored;
     }
 
     pub fn dirty_seq(&self) -> u64 {
@@ -507,9 +532,19 @@ impl Stats {
         self.detailed_stats_with_accounts(None)
     }
 
+    #[cfg(test)]
     pub fn detailed_stats_with_accounts(
         &self,
         accounts: Option<&HashMap<String, Arc<Account>>>,
+    ) -> Value {
+        self.detailed_stats_since(accounts, None)
+    }
+
+    /// `stored` is left out of every total, so that only this run remains.
+    pub fn detailed_stats_since(
+        &self,
+        accounts: Option<&HashMap<String, Arc<Account>>>,
+        stored: Option<&PersistedStatsSnapshot>,
     ) -> Value {
         let flags = self.flags();
         let (active, mut totals) = {
@@ -561,16 +596,22 @@ impl Stats {
                 }
             }
         }
+        let (mut global_up, mut global_down) = (self.total_up(), self.total_down());
+        if let Some(stored) = stored {
+            totals.subtract(stored);
+            global_up = global_up.saturating_sub(stored.global_up);
+            global_down = global_down.saturating_sub(stored.global_down);
+        }
         let (upload_total, download_total) = if flags.connections {
             let up: u64 = totals.inbounds.values().map(|v| v.upload).sum();
             let down: u64 = totals.inbounds.values().map(|v| v.download).sum();
             if up == 0 && down == 0 {
-                (self.total_up(), self.total_down())
+                (global_up, global_down)
             } else {
                 (up, down)
             }
         } else {
-            (self.total_up(), self.total_down())
+            (global_up, global_down)
         };
         let (up_rate, down_rate) = *self.rate.lock();
         json!({
@@ -610,6 +651,7 @@ impl Stats {
             .unwrap_or_default()
             .as_secs() as i64;
         self.reset_epoch.fetch_add(1, Ordering::Release);
+        self.set_stored(None);
         drop(registry);
         *self.rate.lock() = (0, 0);
         self.dirty.store(true, Ordering::Release);

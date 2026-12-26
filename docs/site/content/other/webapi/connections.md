@@ -89,9 +89,12 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 
 返回按节点、入站、用户、域名和应用统计的流量．Clash API 没有这个接口．
 
+启用 [`stats.persist`](/docs/config/stats/) 时，累计值包括之前运行的流量．`?scope=runtime` 只返回本次启动以来的流量，默认为 `?scope=all`．
+
 ```json
 {
-  "config": { "persist": false, "users": true, "connections": true, "apps": true },
+  "startedAt": "2026-12-26T08:12:40+08:00",
+  "config": { "persist": false, "history": false, "users": true, "connections": true, "apps": true },
   "up": 183,
   "down": 1275,
   "uploadTotal": 544,
@@ -111,6 +114,7 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 
 | 字段 | 说明 |
 | --- | --- |
+| `startedAt` | calibox 的启动时间 |
 | `config` | 生效的 [`stats`](/docs/config/stats/) 开关 |
 | `up`、`down` | 当前速度 |
 | `uploadTotal`、`downloadTotal` | 活跃连接和已关闭连接的流量 |
@@ -125,7 +129,61 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 
 ## `DELETE /stats`
 
-从累计中去掉已关闭的连接，并清空 `stat.db`．活跃连接保持打开，仍计入累计．设置了 `traffic-limit` 的用户保留已用流量，因此不能用这个接口重置配额．返回 `204`．
+从累计和 `stat.db` 中去掉已关闭的连接．[历史](#get-stats-history) 会保留．活跃连接保持打开，仍计入累计．设置了 `traffic-limit` 的用户保留已用流量，因此不能用这个接口重置配额．返回 `204`．
+
+## `GET /stats/history`
+
+返回按时间划分的流量，需要启用 [`stats.history`](/docs/config/stats/)．Clash API 没有这个接口．
+
+```sh
+curl -H "Authorization: Bearer $CALIBOX_SECRET" \
+  "http://127.0.0.1:19090/stats/history?step=1d&from=2026-12-01&to=2026-12-31&by=domains"
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `step` | 每个时段的长度：`5m`、`1h` 或 `1d`．默认：`1d` |
+| `from`、`to` | 日期，例如 `2026-12-26`，或以秒为单位的 Unix 时间．`to` 为日期时包含当天．默认到当前时间为止，`5m` 为 1 天，`1h` 为 7 天，`1d` 为 365 天 |
+| `by` | 增加排行 `keys`，可选 `inbounds`、`outbounds`、`apps`、`domains` 或 `users` |
+| `key` | 与 `by` 一起使用，只返回该条目的流量 |
+| `limit` | 排行的长度，最大 `1000`．默认：`50` |
+| `scope` | `all`：`stat.db` 中保存的历史．`runtime`：仅本次启动以来，未启用 `persist` 时也可用．默认：`all` |
+
+```json
+{
+  "enabled": true,
+  "persist": true,
+  "step": "1d",
+  "from": "2026-12-01T00:00:00+08:00",
+  "to": "2027-01-01T00:00:00+08:00",
+  "first": "2026-11-03T00:00:00+08:00",
+  "startedAt": "2026-12-26T08:12:40+08:00",
+  "upload": 201326592,
+  "download": 5873008640,
+  "connections": 4210,
+  "points": [
+    { "start": "2026-12-26T00:00:00+08:00", "upload": 201326592, "download": 5873008640, "connections": 4210 }
+  ],
+  "keys": [{ "key": "www.example.org", "upload": 1048576, "download": 734003200, "connections": 96 }]
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled`、`persist` | 是否启用了 `stats.history` 和 `stats.persist` |
+| `from`、`to` | 结果的范围．`from` 会前移到所在时段的开头，因此第一个时段可能比请求的范围略多 |
+| `first` | 该 `step` 最早的时段，没有时为 `null` |
+| `upload`、`download`、`connections` | 所有 `points` 的总和 |
+| `points` | 有流量的时段，从早到晚排列．没有流量的时段会省略 |
+| `points[].start` | 时段的开始时间，使用运行 calibox 的机器的时区 |
+| `connections` | 该时段内打开的连接数 |
+| `keys` | 指定 `by` 且未指定 `key` 时，按流量从高到低排列的条目 |
+
+参数或取值未知时返回 `400`．
+
+## `DELETE /stats/history`
+
+删除内存和 `stat.db` 中的全部历史．`GET /stats` 的累计值会保留．返回 `204`．
 
 ## `GET /users`
 

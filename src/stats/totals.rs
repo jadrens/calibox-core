@@ -1,5 +1,5 @@
 use super::Connection;
-use crate::state::PersistedBucketRow;
+use crate::state::{PersistedBucketRow, PersistedStatsSnapshot};
 use calibox_config::ResolvedStatsConfig;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -28,6 +28,33 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    pub(super) fn subtract(&mut self, stored: &PersistedStatsSnapshot) {
+        self.closed_total = self.closed_total.saturating_sub(stored.closed_total);
+        for (map, rows) in [
+            (&mut self.inbounds, &stored.inbounds),
+            (&mut self.outbounds, &stored.outbounds),
+            (&mut self.apps, &stored.apps),
+            (&mut self.domains, &stored.domains),
+            (&mut self.users, &stored.users),
+        ] {
+            for row in rows {
+                let Some(b) = map.get_mut(row.key.as_str()) else {
+                    continue;
+                };
+                b.upload = b.upload.saturating_sub(row.upload);
+                b.download = b.download.saturating_sub(row.download);
+                b.closed_connections = b.closed_connections.saturating_sub(row.connections);
+                if b.upload == 0
+                    && b.download == 0
+                    && b.closed_connections == 0
+                    && b.active_connections == 0
+                {
+                    map.remove(row.key.as_str());
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_bucket(
         map: &mut BTreeMap<Arc<str>, BucketStat>,

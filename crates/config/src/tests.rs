@@ -1957,3 +1957,36 @@ route:
         assert!(cfg.outbounds[0].uses_ebpf_congestion());
     }
 }
+
+#[test]
+fn stats_record_options() {
+    let parse =
+        |yaml: &str| serde_yaml_ng::from_str::<StatsConfig>(yaml).map(|s| (s, s.validate()));
+    let (default, valid) = parse("{}").unwrap();
+    assert!(valid.is_ok() && !default.history);
+    let record = default.record();
+    assert_eq!(record.interval.as_secs(), 15);
+    assert_eq!(record.retention.minutes.secs(), Some(2 * 86_400));
+    assert_eq!(record.retention.hours.secs(), Some(90 * 86_400));
+    assert_eq!(record.retention.days.secs(), None);
+
+    let (custom, valid) =
+        parse("{history: true, record-interval: 1m, retention: {5m: 12h, 1h: forever, 1d: 730d}}")
+            .unwrap();
+    assert!(valid.is_ok() && custom.history);
+    let record = custom.record();
+    assert_eq!(record.interval.as_secs(), 60);
+    assert_eq!(record.retention.minutes.secs(), Some(43_200));
+    assert_eq!(record.retention.hours.secs(), None);
+    assert_eq!(record.retention.days.secs(), Some(730 * 86_400));
+
+    for bad in [
+        "{record-interval: 6m}",
+        "{record-interval: 0}",
+        "{retention: {5m: never}}",
+        "{retention: {2h: 1d}}",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse("{retention: {1h: 30m}}").unwrap().1.is_err());
+}

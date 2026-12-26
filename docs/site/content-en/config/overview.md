@@ -104,6 +104,9 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 
 # stats:                                        # [optional] Traffic statistics toggles and persistence (disabled items add zero hot-path overhead)
 #   persist: false                              # Persist cumulative traffic to <data-dir>/stat.db (default false)
+#   history: false                              # Record when traffic happened (default false)
+#   record-interval: 15s                        # How often totals and history are written (1s..=5m)
+#   retention: {5m: 2d, 1h: 90d, 1d: forever}   # How long each resolution of the history is kept
 #   users: true                                 # Per-user traffic stats (default follows api.enable && authenticated users exist; traffic-limit quotas always apply)
 #   connections: true                           # Per-active-connection, inbound, outbound and domain traffic stats (default follows api.enable)
 #   apps: true                                  # Per-app/UID/process traffic stats, looks up the process of every connection (default true if api.enable and find-process: always)

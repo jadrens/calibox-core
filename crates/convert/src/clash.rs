@@ -249,7 +249,7 @@ pub fn convert_clash(
     }
     if let Some(stats_obj) = clash.get("stats").and_then(Value::as_object) {
         let mut clean_stats = Map::new();
-        for key in ["persist", "users", "connections", "apps"] {
+        for key in ["persist", "history", "users", "connections", "apps"] {
             if let Some(flag) = yaml_bool(stats_obj.get(key)) {
                 clean_stats.insert(key.to_owned(), json!(flag));
             }

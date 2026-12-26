@@ -385,10 +385,91 @@ impl Default for ApiConfig {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordInterval(u64);
+
+impl RecordInterval {
+    pub const fn as_secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for RecordInterval {
+    fn default() -> Self {
+        Self(15)
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordInterval {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        const LABEL: &str = "stats.record-interval";
+        let secs = calibox_group::deserialize_interval(d, LABEL, "'15s', '1m', '5m'")?;
+        // The finest step of the history is 5 minutes.
+        if secs > 300 {
+            return Err(serde::de::Error::custom(format!(
+                "{LABEL} must be at most 5 minutes"
+            )));
+        }
+        Ok(Self(secs))
+    }
+}
+
+/// How long a step of the traffic history is kept, `None` for ever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keep(Option<u64>);
+
+impl Keep {
+    pub const fn secs(self) -> Option<u64> {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Keep {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        if raw.trim() == "forever" {
+            return Ok(Self(None));
+        }
+        calibox_group::parse_duration_str(&raw, "stats.retention", "'2d', '90d' or 'forever'")
+            .map(|secs| Self(Some(secs)))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsRetention {
+    #[serde(rename = "5m")]
+    pub minutes: Keep,
+    #[serde(rename = "1h")]
+    pub hours: Keep,
+    #[serde(rename = "1d")]
+    pub days: Keep,
+}
+
+impl Default for StatsRetention {
+    fn default() -> Self {
+        Self {
+            minutes: Keep(Some(2 * 86_400)),
+            hours: Keep(Some(90 * 86_400)),
+            days: Keep(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsRecord {
+    pub interval: RecordInterval,
+    pub retention: StatsRetention,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct StatsConfig {
     pub persist: bool,
+    pub history: bool,
+    pub record_interval: RecordInterval,
+    pub retention: StatsRetention,
     pub users: Option<bool>,
     pub connections: Option<bool>,
     pub apps: Option<bool>,
@@ -398,6 +479,7 @@ pub struct StatsConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct ResolvedStatsConfig {
     pub persist: bool,
+    pub history: bool,
     pub users: bool,
     pub connections: bool,
     pub apps: bool,
@@ -407,6 +489,7 @@ impl Default for ResolvedStatsConfig {
     fn default() -> Self {
         Self {
             persist: false,
+            history: false,
             users: true,
             connections: true,
             apps: true,
@@ -415,6 +498,27 @@ impl Default for ResolvedStatsConfig {
 }
 
 impl StatsConfig {
+    pub fn record(self) -> StatsRecord {
+        StatsRecord {
+            interval: self.record_interval,
+            retention: self.retention,
+        }
+    }
+
+    pub(crate) fn validate(self) -> anyhow::Result<()> {
+        for (step, keep, least) in [
+            ("5m", self.retention.minutes, 300),
+            ("1h", self.retention.hours, 3_600),
+            ("1d", self.retention.days, 86_400),
+        ] {
+            anyhow::ensure!(
+                keep.secs().is_none_or(|secs| secs >= least),
+                "stats.retention.{step} must be at least {step}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn resolve(
         self,
         api_enabled: bool,
@@ -425,6 +529,7 @@ impl StatsConfig {
         let finds_all = find.find_process == FindMode::Always && find.find_socket != FindMode::Off;
         ResolvedStatsConfig {
             persist: self.persist,
+            history: self.history,
             users: self.users.unwrap_or(api_enabled && has_users),
             connections: self.connections.unwrap_or(api_enabled),
             apps: self.apps.unwrap_or(api_enabled && finds_all),

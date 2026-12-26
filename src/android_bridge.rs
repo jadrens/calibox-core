@@ -848,6 +848,7 @@ fn sync_stat_db(root_stat: &Path, vpn_stat: &Path, to_vpn: bool) -> Result<()> {
             }
         }
         tx.commit()?;
+        crate::stat_history::merge(&mut conn, &[root_stat, vpn_stat])?;
     }
     apply_staged_permissions(staged.as_file(), dst, to_vpn)?;
     staged.as_file().sync_all()?;
@@ -1513,6 +1514,7 @@ struct PrepareStatsOverrides {
     users: Option<bool>,
     connections: Option<bool>,
     apps: Option<bool>,
+    history: Option<bool>,
 }
 
 impl PrepareStatsOverrides {
@@ -1521,6 +1523,7 @@ impl PrepareStatsOverrides {
             && self.users.is_none()
             && self.connections.is_none()
             && self.apps.is_none()
+            && self.history.is_none()
     }
 }
 
@@ -1592,6 +1595,7 @@ fn parse_prepare_stats(text: &str) -> Result<PrepareStatsOverrides> {
             "users" => out.users = Some(flag),
             "connections" => out.connections = Some(flag),
             "apps" => out.apps = Some(flag),
+            "history" => out.history = Some(flag),
             _ => bail!("CALIBOX_PREPARE_STATS: unknown key {key:?}"),
         }
     }
@@ -2127,6 +2131,7 @@ fn apply_stats_overrides(
         ("users", stats.users),
         ("connections", stats.connections),
         ("apps", stats.apps),
+        ("history", stats.history),
     ] {
         if let Some(flag) = opt {
             stats_obj.insert(key.to_owned(), json!(flag));

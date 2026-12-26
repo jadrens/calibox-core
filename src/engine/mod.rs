@@ -225,6 +225,8 @@ pub struct Engine {
     session_overrides: parking_lot::Mutex<crate::state::SavedRuntimeConfig>,
     stat_store: parking_lot::Mutex<Option<Arc<crate::state::StatStore>>>,
     stat_loaded: std::sync::atomic::AtomicBool,
+    stats_record: calibox_config::StatsRecord,
+    runtime_history: parking_lot::Mutex<Option<Arc<crate::state::StatStore>>>,
     config_persist_lock: parking_lot::Mutex<()>,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
@@ -447,6 +449,10 @@ impl Engine {
         }
         *self.session_overrides.lock() = previous.session_overrides.lock().clone();
         let prev_flags = previous.stats.flags();
+        let stored = previous.stats.stored();
+        if stored.is_some() || !prev_flags.persist {
+            self.stats.set_stored(stored);
+        }
         let prev_stat_store = previous.stat_store.lock().clone();
         let prev_stat_loaded = previous.stat_loaded.load(Ordering::Acquire);
         if let Some(store) = prev_stat_store {
@@ -492,6 +498,7 @@ impl Engine {
     }
     pub(crate) fn flush_stats_sync(&self) {
         let _ = self.try_flush_stats();
+        self.record_history();
     }
     /// Like `flush_stats_sync`, but reports whether the snapshot reached stat.db.
     fn try_flush_stats(&self) -> Result<()> {
@@ -506,6 +513,50 @@ impl Engine {
             })?;
         }
         Ok(())
+    }
+    fn stored_stats(&self) -> Result<Option<Arc<crate::state::StatStore>>, ControlError> {
+        if let Some(store) = self.stat_store.lock().clone() {
+            return Ok(Some(store));
+        }
+        if !self.data_dir.join("stat.db").is_file() {
+            return Ok(None);
+        }
+        crate::state::StatStore::open(&self.data_dir)
+            .map(|store| Some(Arc::new(store)))
+            .map_err(|_| ControlError::Internal)
+    }
+    /// Without `persist` the history lives in memory until the core stops.
+    fn record_history(&self) {
+        let now = crate::state::now_epoch();
+        let flags = self.stats.flags();
+        if !flags.history || !crate::stat_history::clock_is_set(now) {
+            return;
+        }
+        let mut runtime = self.runtime_history.lock();
+        let store = if flags.persist {
+            let store = self.stat_store.lock().clone();
+            if let (Some(store), Some(memory)) = (&store, &*runtime) {
+                if let Err(error) = store.absorb_history(memory) {
+                    tracing::warn!(%error, "failed to save the traffic history in stat.db");
+                    return;
+                }
+                *runtime = None;
+            }
+            store
+        } else {
+            if runtime.is_none() {
+                *runtime = crate::state::StatStore::in_memory().ok().map(Arc::new);
+            }
+            runtime.clone()
+        };
+        let Some(store) = store else { return };
+        let Some(batch) = self.stats.take_history() else {
+            return;
+        };
+        if let Err(error) = store.record_history(&batch, now, &self.stats_record.retention) {
+            tracing::warn!(%error, "failed to record the traffic history");
+            self.stats.restore_history(batch);
+        }
     }
     /// Periodic flush: `last_flushed_seq` only advances once the data is on disk, so a
     /// failed save is retried on the next round even without new traffic.
@@ -580,7 +631,8 @@ impl Engine {
         let has_stats_patch = saved.stats_persist.is_some()
             || saved.stats_users.is_some()
             || saved.stats_connections.is_some()
-            || saved.stats_apps.is_some();
+            || saved.stats_apps.is_some()
+            || saved.stats_history.is_some();
         let prev_stats = self.stats.flags();
         let mut next_stats = prev_stats;
         let mut opened_stats = None;
@@ -596,6 +648,9 @@ impl Engine {
             }
             if let Some(a) = saved.stats_apps {
                 next_stats.apps = a;
+            }
+            if let Some(h) = saved.stats_history {
+                next_stats.history = h;
             }
             if next_stats.persist && self.stat_store.lock().is_none() {
                 let opened = crate::state::StatStore::open(&self.data_dir).and_then(|store| {
@@ -638,6 +693,7 @@ impl Engine {
                             acc.restore_usage(*up, *down);
                         }
                     }
+                    self.stats.set_stored(Some(Arc::new(snap)));
                 }
                 *self.stat_store.lock() = Some(store);
             } else if prev_stats.persist && !next_stats.persist {
@@ -711,11 +767,17 @@ impl Engine {
                     let _ = tokio::task::spawn_blocking(crate::mem::trim_heap).await;
                 }
             }
-            if ticks.is_multiple_of(15) && self.stats.flags().persist {
+            let flags = self.stats.flags();
+            if ticks.is_multiple_of(self.stats_record.interval.as_secs())
+                && (flags.persist || flags.history)
+            {
                 let engine = self.clone();
                 let mut seq = last_flushed_seq;
                 if let Ok(seq) = tokio::task::spawn_blocking(move || {
-                    engine.flush_stats_if_dirty(&mut seq);
+                    if flags.persist {
+                        engine.flush_stats_if_dirty(&mut seq);
+                    }
+                    engine.record_history();
                     seq
                 })
                 .await
@@ -777,6 +839,7 @@ impl Engine {
             "stats.users" => Some(json!(base_stats.users)),
             "stats.connections" => Some(json!(base_stats.connections)),
             "stats.apps" => Some(json!(base_stats.apps)),
+            "stats.history" => Some(json!(base_stats.history)),
             "tun.enable" => Some(json!(cfg.proxy.tun.is_some())),
             "tun.stack" => serde_json::to_value(base_tun.stack).ok(),
             "tun.mtu" => Some(json!(base_tun.mtu)),
@@ -835,6 +898,9 @@ impl Engine {
         if let Some(a) = remaining.stats_apps {
             next_stats.apps = a;
         }
+        if let Some(h) = remaining.stats_history {
+            next_stats.history = h;
+        }
         let prev_stats = self.stats.flags();
         if next_stats != prev_stats {
             if next_stats.persist && self.stat_store.lock().is_none() {
@@ -850,6 +916,7 @@ impl Engine {
                             acc.restore_usage(*up, *down);
                         }
                     }
+                    self.stats.set_stored(Some(Arc::new(snap)));
                 }
                 *self.stat_store.lock() = Some(store);
             } else if prev_stats.persist && !next_stats.persist {

@@ -160,13 +160,21 @@ pub fn parse_interval_str(
     label: &str,
     examples: &str,
 ) -> std::result::Result<u64, String> {
+    validate_interval_secs(parse_duration_str(raw, label, examples)?, label)
+}
+
+/// Like [`parse_interval_str`], but without the limits of an interval.
+pub fn parse_duration_str(
+    raw: &str,
+    label: &str,
+    examples: &str,
+) -> std::result::Result<u64, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(format!("{label} must not be empty"));
     }
     if s.bytes().all(|b| b.is_ascii_digit()) {
-        let secs: u64 = s.parse().map_err(|_| format!("invalid {label} '{raw}'"))?;
-        return validate_interval_secs(secs, label);
+        return s.parse().map_err(|_| format!("invalid {label} '{raw}'"));
     }
     let mut rest = s;
     let mut total: u64 = 0;
@@ -208,7 +216,7 @@ pub fn parse_interval_str(
     if !parsed_any {
         return Err(format!("invalid {label} '{raw}'"));
     }
-    validate_interval_secs(total, label)
+    Ok(total)
 }
 
 pub fn deserialize_interval<'de, D: Deserializer<'de>>(

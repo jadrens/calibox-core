@@ -46,11 +46,20 @@ pub trait Control: Send + Sync {
     /// 包含 up、down 的每秒字节数对象，多订阅者读取时不能清零计数器。
     fn traffic(&self) -> Value;
     /// 多维累计流量统计（按出站、入站、应用/UID、域名聚合活跃与已关闭连接）。
-    fn stats(&self) -> Result<Value, ControlError> {
+    fn stats(&self, _scope: StatsScope) -> Result<Value, ControlError> {
         Err(ControlError::Unsupported)
     }
     /// 清零已关闭连接的历史流量累计（不影响活跃连接当前计数）。
     fn reset_stats(&self) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 按时间段查询流量历史。
+    fn stats_history(&self, _query: HistoryQuery) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+    /// 删除全部流量历史，不影响累计统计。
+    fn clear_stats_history(&self) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
 
@@ -874,12 +883,61 @@ async fn clear_capture_requests(State(app): State<App>) -> Result<StatusCode, Co
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn traffic_stats(State(app): State<App>) -> Result<Json<Value>, ControlError> {
-    app.control.stats().map(Json)
+async fn traffic_stats(
+    State(app): State<App>,
+    query: Result<axum::extract::Query<StatsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, ControlError> {
+    let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
+    app.control.stats(query.scope).map(Json)
 }
 
 async fn reset_traffic_stats(State(app): State<App>) -> Result<StatusCode, ControlError> {
     app.control.reset_stats()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 统计范围：全部（含 `stat.db` 中保存的部分），或仅本次启动以来。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatsScope {
+    #[default]
+    All,
+    Runtime,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StatsQuery {
+    scope: StatsScope,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryQuery {
+    pub scope: StatsScope,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub step: Option<String>,
+    pub by: Option<String>,
+    pub key: Option<String>,
+    pub limit: Option<usize>,
+}
+
+async fn stats_history(
+    State(app): State<App>,
+    query: Result<axum::extract::Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, ControlError> {
+    let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
+    tokio::task::spawn_blocking(move || app.control.stats_history(query))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn clear_stats_history(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.clear_stats_history())
+        .await
+        .map_err(|_| ControlError::Internal)??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -935,6 +993,10 @@ pub async fn serve_with_ui(
         )
         .route("/rules", get(rules))
         .route("/stats", get(traffic_stats).delete(reset_traffic_stats))
+        .route(
+            "/stats/history",
+            get(stats_history).delete(clear_stats_history),
+        )
         .route("/connections", delete(close_all))
         .route("/connections/{id}", delete(close_one))
         .route("/restart", post(manage))
