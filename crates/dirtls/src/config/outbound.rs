@@ -4,7 +4,7 @@ use super::{
     transport::{RealityExt, Transport, vision},
 };
 use crate::{
-    Guards, Outbound, OutboundMode, RealityOutbound,
+    Guards, Outbound, OutboundMode, RealityClient, RealityOutbound,
     encryption::ClientInstance,
     splice::{Identity, key},
     vision::Seed,
@@ -21,8 +21,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct OutboundRealityConfig {
-    pub(super) tcp_congestion: Option<TcpCongestionConfig>,
+pub(crate) struct OutboundRealityConfig {
+    pub(crate) tcp_congestion: Option<TcpCongestionConfig>,
     pub(super) public_key: Option<String>,
     pub(super) server_name: Option<String>,
     pub(super) short_id: Option<String>,
@@ -36,12 +36,55 @@ pub(super) struct OutboundRealityConfig {
     pub(super) client_fingerprint: Option<String>,
     /// Client version advertised in encrypted REALITY SessionId metadata (1-3 decimal parts, 0-255).
     pub(super) client_ver: Option<String>,
-    pub(super) flow: Option<String>,
+    pub(crate) flow: Option<String>,
     #[serde(default)]
-    pub(super) ext: RealityExt,
+    pub(crate) ext: RealityExt,
 }
 
-pub(super) type OutboundTransport = Transport<OutboundRealityConfig, ClientTransport>;
+impl OutboundRealityConfig {
+    /// REALITY itself, without what VLESS adds to it.
+    pub(crate) fn client(&self) -> Result<RealityClient> {
+        let public_key = self
+            .public_key
+            .as_deref()
+            .context("reality requires transport.config.public-key")?;
+        let server_name = self
+            .server_name
+            .as_deref()
+            .context("reality requires transport.config.server-name")?;
+        let server_name = crate::splice::normalize_cover(server_name)?;
+        let public_key = key(public_key)?;
+        let public = PublicKey::from(public_key);
+        ensure!(
+            StaticSecret::from([1; 32])
+                .diffie_hellman(&public)
+                .was_contributory(),
+            "invalid public key"
+        );
+        let verify = self.mldsa65_verify.as_deref().map(mldsa65_verify);
+        Ok(RealityClient {
+            public,
+            config: RealityClientConfig {
+                public_key,
+                short_id: short_id(self.short_id.as_deref().unwrap_or(""))?,
+                server_name,
+                cipher_suites: vec![],
+                mldsa65_verify: verify.transpose()?,
+                client_version: match self.client_ver.as_deref() {
+                    Some(raw) => client_version(raw)?,
+                    None => calibox_reality::DEFAULT_CLIENT_VERSION,
+                },
+            },
+            hybrid: self.hybrid.unwrap_or(true),
+            fingerprint: match self.client_fingerprint.as_deref() {
+                Some(name) => Fingerprint::parse(name)?,
+                None => Fingerprint::default(),
+            },
+        })
+    }
+}
+
+pub(crate) type OutboundTransport = Transport<OutboundRealityConfig, ClientTransport>;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -116,59 +159,22 @@ impl Outbound {
                     vision || sec.ext.vision_seed.is_none(),
                     "transport.config.ext.vision-seed requires a Vision flow"
                 );
-                let public_key_raw = sec
-                    .public_key
-                    .as_deref()
-                    .context("reality requires transport.config.public-key")?;
-                let server_name = sec
-                    .server_name
-                    .context("reality requires transport.config.server-name")?;
-                let cover = crate::splice::normalize_cover(&server_name)?;
-                let public_key = key(public_key_raw)?;
-                let public = PublicKey::from(public_key);
-                ensure!(
-                    StaticSecret::from([1; 32])
-                        .diffie_hellman(&public)
-                        .was_contributory(),
-                    "invalid public key"
-                );
-                let mldsa65_verify = sec
-                    .mldsa65_verify
-                    .as_deref()
-                    .map(mldsa65_verify)
-                    .transpose()?;
+                let client = sec.client()?;
+                let cover = client.config.server_name.clone();
                 let identity = splice_secret
-                    .map(|secret| Identity::new(cover.clone(), secret, c.uuid))
+                    .map(|secret| Identity::new(cover, secret, c.uuid))
                     .transpose()?
                     .map(Arc::new);
-                let client_version = match sec.client_ver.as_deref() {
-                    Some(raw) => client_version(raw)?,
-                    None => calibox_reality::DEFAULT_CLIENT_VERSION,
-                };
-                let reality = RealityClientConfig {
-                    public_key,
-                    short_id: short_id(sec.short_id.as_deref().unwrap_or(""))?,
-                    server_name: cover,
-                    cipher_suites: vec![],
-                    mldsa65_verify,
-                    client_version,
-                };
                 options.congestion = tcp_congestion(sec.tcp_congestion, with_splice)?;
                 let mode = OutboundMode::Reality(Box::new(RealityOutbound {
-                    public,
+                    client,
                     identity,
-                    reality,
                     vision,
                     seed: sec
                         .ext
                         .vision_seed
                         .unwrap_or_else(Seed::standard)
                         .checked()?,
-                    hybrid: sec.hybrid.unwrap_or(true),
-                    fingerprint: match sec.client_fingerprint.as_deref() {
-                        Some(name) => Fingerprint::parse(name)?,
-                        None => Fingerprint::default(),
-                    },
                     guards: Arc::new(Guards::default()),
                 }));
                 (udp443, mode)

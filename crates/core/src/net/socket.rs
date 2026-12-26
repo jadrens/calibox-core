@@ -97,6 +97,15 @@ pub fn apply_tcp_socket_buffers(socket: &TcpSocket) {
     }
 }
 
+/// Makes writes wait while more than `bytes` have not been sent yet. The queue then stays with the
+/// program, which can drop old data. Has no effect where the system cannot do it.
+pub fn limit_unsent(stream: &TcpStream, bytes: u32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(bytes);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (stream, bytes);
+}
+
 pub fn apply_tcp_stream_options(stream: &TcpStream) {
     let _ = stream.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
     let keepalive_secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);

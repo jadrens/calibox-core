@@ -21,8 +21,8 @@ use x25519_dalek::StaticSecret;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct InboundRealityConfig {
-    pub(super) tcp_congestion: Option<TcpCongestionConfig>,
+pub(crate) struct InboundRealityConfig {
+    pub(crate) tcp_congestion: Option<TcpCongestionConfig>,
     pub(super) private_key: Option<String>,
     pub(super) server_name: Option<String>,
     pub(super) server_names: Option<Vec<String>>,
@@ -36,12 +36,130 @@ pub(super) struct InboundRealityConfig {
     pub(super) short_id: Option<String>,
     pub(super) short_ids: Option<Vec<String>>,
     pub(super) max_time_diff: Option<u64>,
-    pub(super) flow: Option<String>,
+    pub(crate) flow: Option<String>,
     #[serde(default)]
-    pub(super) ext: RealityExt,
+    pub(crate) ext: RealityExt,
 }
 
-pub(super) type InboundTransport = Transport<InboundRealityConfig, ServerTransport>;
+impl InboundRealityConfig {
+    /// REALITY itself, without what VLESS adds to it.
+    pub(crate) fn server(&mut self) -> Result<RealityServer> {
+        ensure!(
+            self.xver <= 2,
+            "invalid PROXY protocol xver (expected 0, 1, or 2)"
+        );
+        let target = TargetAddr::parse(
+            self.target
+                .as_deref()
+                .context("reality requires transport.config.target")?,
+        )?;
+        let private_key_raw = self
+            .private_key
+            .as_deref()
+            .context("reality requires transport.config.private-key")?;
+        let server_names = match (self.server_name.take(), self.server_names.take()) {
+            (Some(name), None) => vec![name],
+            (None, Some(names)) if !names.is_empty() => names,
+            _ => anyhow::bail!("expected server-name or nonempty server-names"),
+        };
+        let (min_client_version, max_client_version) = if let Some(limit) = self.ver_limit.take() {
+            let min = limit.min.as_deref().map(client_version).transpose()?;
+            let max = limit.max.as_deref().map(client_version).transpose()?;
+            if let (Some(lo), Some(hi)) = (min, max) {
+                ensure!(lo <= hi, "ver-limit.min exceeds ver-limit.max");
+            }
+            if limit.enabled {
+                (min, max)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let mut fallbacks = Vec::with_capacity(self.fallbacks.len());
+        for fb in std::mem::take(&mut self.fallbacks) {
+            ensure!(
+                fb.xver <= 2,
+                "invalid fallback PROXY protocol xver (expected 0, 1, or 2)"
+            );
+            let name = fb
+                .name
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let alpn = fb
+                .alpn
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let path = match fb.path {
+                Some(p) if !p.is_empty() => {
+                    ensure!(p.starts_with('/'), "fallback path must start with '/'");
+                    Some(p)
+                }
+                _ => None,
+            };
+            let to_rate = |l: LimitFallback| {
+                RateLimit {
+                    after_bytes: l.after,
+                    bytes_per_sec: l.rate,
+                    burst_bytes_per_sec: l.burst_rate,
+                }
+                .effective()
+            };
+            fallbacks.push(FallbackRule {
+                name,
+                alpn,
+                path,
+                dest: TargetAddr::parse(&fb.dest)?,
+                xver: fb.xver,
+                rxcap: fb.rxcap.and_then(to_rate),
+                txcap: fb.txcap.and_then(to_rate),
+            });
+        }
+        let ids = match (self.short_id.take(), self.short_ids.take()) {
+            (None, Some(ids)) if !ids.is_empty() => ids,
+            (one, None) => vec![one.unwrap_or_default()],
+            _ => anyhow::bail!("invalid REALITY short IDs"),
+        };
+        let short_ids: Vec<[u8; 8]> = ids.iter().map(|s| short_id(s)).collect::<Result<_>>()?;
+        let private_key = key(private_key_raw)?;
+        let mldsa65_seed = self
+            .mldsa65_seed
+            .as_deref()
+            .map(|seed| mldsa65_seed(seed, &private_key))
+            .transpose()?;
+        let covers = crate::splice::normalize_covers(server_names)?;
+        // `dest` is the primary cover; a handshake overrides it with the matched name.
+        let reality = RealityServerConfig {
+            private_key,
+            short_ids,
+            dest: covers[0].clone(),
+            max_time_diff: match self.max_time_diff {
+                Some(0) => None,
+                Some(ms) => Some(ms),
+                None => Some(60_000),
+            },
+            min_client_version,
+            max_client_version,
+            cipher_suites: vec![],
+            mldsa65_seed,
+        };
+        Ok(RealityServer {
+            congestion: None,
+            covers,
+            identity: None,
+            private: StaticSecret::from(private_key),
+            tags: HashMap::new(),
+            reality,
+            target,
+            xver: self.xver,
+            fallbacks,
+            recent: Mutex::default(),
+            target_templates: TargetTemplateCache::default(),
+        })
+    }
+}
+
+pub(crate) type InboundTransport = Transport<InboundRealityConfig, ServerTransport>;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -112,7 +230,7 @@ pub(super) fn resolve_tfo_for_platform(
     false
 }
 
-pub(super) fn resolve_tfo(requested: bool) -> bool {
+pub(crate) fn resolve_tfo(requested: bool) -> bool {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     resolve_tfo_for_platform(
         requested,
@@ -142,91 +260,8 @@ impl Server {
         match c.transport.kind {
             InboundTransport::Reality(mut sec) => {
                 let default_vision = vision(sec.flow.as_deref())?;
-                ensure!(
-                    sec.xver <= 2,
-                    "invalid PROXY protocol xver (expected 0, 1, or 2)"
-                );
-                let target = TargetAddr::parse(
-                    sec.target
-                        .as_deref()
-                        .context("reality requires transport.config.target")?,
-                )?;
-                let private_key_raw = sec
-                    .private_key
-                    .as_deref()
-                    .context("reality requires transport.config.private-key")?;
+                let mut server = sec.server()?;
                 let splice_secret = sec.ext.dirtls()?;
-                let server_names = match (sec.server_name, sec.server_names) {
-                    (Some(name), None) => vec![name],
-                    (None, Some(names)) if !names.is_empty() => names,
-                    _ => anyhow::bail!("expected server-name or nonempty server-names"),
-                };
-                let (min_client_version, max_client_version) = if let Some(limit) = sec.ver_limit {
-                    let min = limit.min.as_deref().map(client_version).transpose()?;
-                    let max = limit.max.as_deref().map(client_version).transpose()?;
-                    if let (Some(lo), Some(hi)) = (min, max) {
-                        ensure!(lo <= hi, "ver-limit.min exceeds ver-limit.max");
-                    }
-                    if limit.enabled {
-                        (min, max)
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                };
-                let mut fallbacks = Vec::with_capacity(sec.fallbacks.len());
-                for fb in sec.fallbacks {
-                    ensure!(
-                        fb.xver <= 2,
-                        "invalid fallback PROXY protocol xver (expected 0, 1, or 2)"
-                    );
-                    let name = fb
-                        .name
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty());
-                    let alpn = fb
-                        .alpn
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let path = match fb.path {
-                        Some(p) if !p.is_empty() => {
-                            ensure!(p.starts_with('/'), "fallback path must start with '/'");
-                            Some(p)
-                        }
-                        _ => None,
-                    };
-                    let to_rate = |l: LimitFallback| {
-                        RateLimit {
-                            after_bytes: l.after,
-                            bytes_per_sec: l.rate,
-                            burst_bytes_per_sec: l.burst_rate,
-                        }
-                        .effective()
-                    };
-                    fallbacks.push(FallbackRule {
-                        name,
-                        alpn,
-                        path,
-                        dest: TargetAddr::parse(&fb.dest)?,
-                        xver: fb.xver,
-                        rxcap: fb.rxcap.and_then(to_rate),
-                        txcap: fb.txcap.and_then(to_rate),
-                    });
-                }
-                let ids = match (sec.short_id, sec.short_ids) {
-                    (None, Some(ids)) if !ids.is_empty() => ids,
-                    (one, None) => vec![one.unwrap_or_default()],
-                    _ => anyhow::bail!("invalid REALITY short IDs"),
-                };
-                let short_ids: Vec<[u8; 8]> =
-                    ids.iter().map(|s| short_id(s)).collect::<Result<_>>()?;
-                let private_key = key(private_key_raw)?;
-                let mldsa65_seed = sec
-                    .mldsa65_seed
-                    .as_deref()
-                    .map(|seed| mldsa65_seed(seed, &private_key))
-                    .transpose()?;
                 let accounts = c.users;
                 let with_seed = sec.ext.vision_seed.is_some();
                 let default_seed = sec
@@ -260,8 +295,11 @@ impl Server {
                     if let Some(secret) = &splice_secret
                         && vision
                     {
-                        let account =
-                            Identity::with_covers(server_names.clone(), secret.clone(), user.uuid)?;
+                        let account = Identity::with_covers(
+                            server.covers.clone(),
+                            secret.clone(),
+                            user.uuid,
+                        )?;
                         ensure!(
                             tags.insert(account.user, index).is_none(),
                             "ambiguous dirtls user tag"
@@ -278,40 +316,15 @@ impl Server {
                     any_vision || !with_seed,
                     "transport.config.ext.vision-seed requires a Vision flow"
                 );
-                let covers = crate::splice::normalize_covers(server_names)?;
-                // `dest` is the primary cover; a handshake overrides it with the matched name.
-                let reality = RealityServerConfig {
-                    private_key,
-                    short_ids,
-                    dest: covers[0].clone(),
-                    max_time_diff: match sec.max_time_diff {
-                        Some(0) => None,
-                        Some(ms) => Some(ms),
-                        None => Some(60_000),
-                    },
-                    min_client_version,
-                    max_client_version,
-                    cipher_suites: vec![],
-                    mldsa65_seed,
-                };
+                server.congestion = tcp_congestion(sec.tcp_congestion, with_splice)?;
+                server.identity = identity;
+                server.tags = tags;
                 Ok(Self {
                     users,
                     decryption,
                     udp: c.udp,
                     tfo,
-                    mode: ServerMode::Reality(Box::new(RealityServer {
-                        congestion: tcp_congestion(sec.tcp_congestion, with_splice)?,
-                        covers,
-                        identity,
-                        private: StaticSecret::from(private_key),
-                        tags,
-                        reality,
-                        target,
-                        xver: sec.xver,
-                        fallbacks,
-                        recent: Mutex::default(),
-                        target_templates: TargetTemplateCache::default(),
-                    })),
+                    mode: ServerMode::Reality(Box::new(server)),
                 })
             }
             InboundTransport::Link(transport) => {

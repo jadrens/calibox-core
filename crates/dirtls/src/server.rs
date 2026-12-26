@@ -317,7 +317,7 @@ impl Server {
         Ok(())
     }
 
-    fn validate_reality_with(
+    pub(crate) fn validate_reality_with(
         r: &RealityServer,
         bytes: &[u8],
     ) -> Result<(RealityServerConnection, String)> {
@@ -480,7 +480,7 @@ impl Server {
         records
     }
 
-    async fn finish_reality(
+    pub(crate) async fn finish_reality(
         r: &RealityServer,
         mut conn: RealityServerConnection,
         matched_sni: &str,
@@ -494,6 +494,27 @@ impl Server {
             .handshake(client)
             .await
             .map_err(Into::into)
+    }
+
+    /// Answers a client that is not ours, as the target would.
+    pub(crate) async fn relay_to_target(
+        r: &RealityServer,
+        client: TcpStream,
+        initial: &InitialRead,
+        source: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<()> {
+        let hello = initial.client_hello.as_deref();
+        let sni = hello::extract_sni(hello.unwrap_or(&initial.raw));
+        let (dest, xver, rxcap, txcap) = fallback::select_tls_target(
+            &r.fallbacks,
+            sni.as_deref(),
+            hello.is_some(),
+            &r.target,
+            r.xver,
+        );
+        let raw = &initial.raw;
+        fallback::relay(client, dest, xver, source, local, raw, rxcap, txcap).await
     }
 
     /// A connection of `transport`. With XHTTP it carries many streams, each its own VLESS
@@ -841,21 +862,7 @@ impl Server {
             }
         }
 
-        let sni = hello::extract_sni(initial.client_hello.as_deref().unwrap_or(&initial.raw));
-        let is_tls = initial.client_hello.is_some();
-        let (dest, xver, rxcap, txcap) =
-            fallback::select_tls_target(&r.fallbacks, sni.as_deref(), is_tls, &r.target, r.xver);
-        fallback::relay(
-            client,
-            dest,
-            xver,
-            source,
-            local,
-            &initial.raw,
-            rxcap,
-            txcap,
-        )
-        .await
+        Self::relay_to_target(r, client, &initial, source, local).await
     }
 
     pub async fn serve(

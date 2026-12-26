@@ -1,6 +1,7 @@
 //! VLESS with dirtls splice and automatic REALITY/Vision fallback.
 #![forbid(unsafe_code)]
 mod adtp_udp;
+pub mod carrier;
 mod config;
 #[cfg(test)]
 mod direct_tests;
@@ -43,7 +44,7 @@ pub use server::Server;
 
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(8);
 
-pub(crate) use outbound::{OutboundMode, RealityOutbound};
+pub(crate) use outbound::{OutboundMode, RealityClient, RealityOutbound};
 #[cfg(test)]
 pub(crate) use probe::record;
 pub(crate) use probe::{Guards, TargetTemplateCache};

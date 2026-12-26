@@ -76,6 +76,7 @@ impl Outbound {
                 .clone()
                 .map(|c| c.with_name("outbound", &name)),
             udp_buffer: 0,
+            ..Default::default()
         };
 
         let host = config.server.clone();

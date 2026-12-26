@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::Value;
 
 /// The `transport` of VLESS. `R` is for REALITY, and `L` has the types that every protocol can use.
-pub(super) enum Transport<R, L> {
+pub(crate) enum Transport<R, L> {
     Reality(Box<R>),
     Link(L),
 }
@@ -45,7 +45,7 @@ where
 /// `transport.config.ext` of REALITY: what other implementations do not have.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct RealityExt {
+pub(crate) struct RealityExt {
     #[serde(default)]
     pub(super) enable_dirtls: bool,
     /// Both sides of DirTLS need the same secret. It may stay here while DirTLS is off.
@@ -54,6 +54,10 @@ pub(super) struct RealityExt {
 }
 
 impl RealityExt {
+    pub(super) fn is_empty(&self) -> bool {
+        !self.enable_dirtls && self.splice_secret.is_none() && self.vision_seed.is_none()
+    }
+
     /// The splice secret if DirTLS is on.
     pub(super) fn dirtls(&mut self) -> Result<Option<String>> {
         let secret = self.splice_secret.take();
@@ -72,4 +76,13 @@ pub(super) fn vision(flow: Option<&str>) -> Result<bool> {
         Some(VISION_FLOW) => Ok(true),
         Some(_) => bail!("invalid VLESS flow"),
     }
+}
+
+/// Refuses the options of REALITY that only VLESS can use.
+pub(crate) fn reality_only(flow: Option<&str>, ext: &RealityExt) -> Result<()> {
+    ensure!(
+        !vision(flow)? && ext.is_empty(),
+        "transport.config.flow and ext are only for VLESS"
+    );
+    Ok(())
 }

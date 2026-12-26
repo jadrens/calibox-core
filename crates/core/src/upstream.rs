@@ -37,6 +37,8 @@ pub struct ConnectOptions {
     /// Without it the addresses are tried one after another.
     pub happy_eyeballs: Option<HappyEyeballs>,
     pub congestion: Option<Congestion>,
+    /// See [`limit_unsent`](crate::net::limit_unsent).
+    pub unsent_limit: Option<u32>,
     /// Bytes, unless the configuration sets the size. 0 keeps the size of the system.
     pub udp_buffer: usize,
 }
@@ -100,6 +102,9 @@ impl Upstream {
         let socket = connect.await?;
         if let Some(congestion) = congestion {
             congestion.apply(&socket);
+        }
+        if let Some(bytes) = options.unsent_limit {
+            crate::net::limit_unsent(&socket, bytes);
         }
         Ok(socket)
     }

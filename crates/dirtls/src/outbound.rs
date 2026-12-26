@@ -66,15 +66,31 @@ pub(crate) enum OutboundMode {
 }
 
 #[derive(Clone)]
-pub(crate) struct RealityOutbound {
+pub(crate) struct RealityClient {
     pub(crate) public: PublicKey,
+    pub(crate) config: RealityClientConfig,
+    pub(crate) hybrid: bool,
+    pub(crate) fingerprint: Fingerprint,
+}
+
+impl RealityClient {
+    pub(crate) async fn connect(&self, socket: Stream) -> Result<Transport> {
+        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
+            self.config.clone(),
+            self.hybrid,
+            self.fingerprint,
+        )?);
+        Ok(conn.resume(socket, &[]).await?)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RealityOutbound {
+    pub(crate) client: RealityClient,
     pub(crate) identity: Option<Arc<Identity>>,
-    pub(crate) reality: RealityClientConfig,
     /// Without Vision, REALITY only carries a standard VLESS connection.
     pub(crate) vision: bool,
     pub(crate) seed: Seed,
-    pub(crate) hybrid: bool,
-    pub(crate) fingerprint: Fingerprint,
     pub(crate) guards: Arc<Guards>,
 }
 
@@ -175,7 +191,7 @@ impl Outbound {
     #[cfg(test)]
     pub(crate) fn reality(&self) -> &RealityClientConfig {
         match &self.mode {
-            OutboundMode::Reality(r) => &r.reality,
+            OutboundMode::Reality(r) => &r.client.config,
             OutboundMode::Standard(_) => panic!("expected a REALITY outbound"),
         }
     }
@@ -496,7 +512,7 @@ impl Outbound {
         let Some(identity) = &r.identity else {
             return Ok(None);
         };
-        let Ok(sealed) = identity.mask(hello_part, host, port, &r.public) else {
+        let Ok(sealed) = identity.mask(hello_part, host, port, &r.client.public) else {
             return Ok(None);
         };
         let probe_started = Instant::now();
@@ -823,7 +839,7 @@ impl Outbound {
         let Opened { mut stream, early } = match &self.mode {
             OutboundMode::Standard(link) => link.open().await?,
             OutboundMode::Reality(r) => Opened {
-                stream: Box::new(self.reality_transport(r, self.dial().await?).await?),
+                stream: Box::new(r.client.connect(self.dial().await?).await?),
                 early: None,
             },
         };
@@ -865,22 +881,13 @@ impl Outbound {
         }
     }
 
-    async fn reality_transport(&self, r: &RealityOutbound, socket: Stream) -> Result<Transport> {
-        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
-            r.reality.clone(),
-            r.hybrid,
-            r.fingerprint,
-        )?);
-        Ok(conn.resume(socket, &[]).await?)
-    }
-
     async fn fallback_reality(
         &self,
         r: &RealityOutbound,
         socket: Stream,
         tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
-        let stream = self.reality_transport(r, socket).await?;
+        let stream = r.client.connect(socket).await?;
         let mut stream = if let Some(enc) = &self.encryption {
             vless::VlessStream::Encrypted(Box::new(enc.handshake(stream).await?))
         } else {

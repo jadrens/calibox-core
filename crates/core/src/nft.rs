@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -346,6 +346,62 @@ fn count_expected_acks(batch: &[u8]) -> usize {
         off += align4(len);
     }
     acks
+}
+
+/// A socket for [`send_batch`]. Tables with `NFT_TABLE_F_OWNER` live as long as it does.
+pub fn open_socket() -> io::Result<OwnedFd> {
+    // SAFETY: AF_NETLINK NETLINK_NETFILTER raw socket.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_NETFILTER,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is newly opened and owned uniquely here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    let sndbuf: libc::c_int = 512 * 1024;
+    // SAFETY: valid sockopt arguments on live fd.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&sndbuf as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    // SAFETY: sockaddr_nl zero init.
+    let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // SAFETY: bind kernel-assigned port id (required for NFT_TABLE_F_OWNER).
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&local as *const libc::sockaddr_nl).cast(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 pub fn send_batch(fd: &OwnedFd, batch: &[u8]) -> io::Result<()> {

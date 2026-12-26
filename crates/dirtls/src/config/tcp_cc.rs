@@ -3,7 +3,7 @@ use calibox_transport::net::{Congestion, TcpCongestionConfig};
 
 /// DirTLS defaults to BBR (eBPF first, warm start on). Plain REALITY
 /// keeps the system default unless configured.
-pub(super) fn tcp_congestion(
+pub(crate) fn tcp_congestion(
     cfg: Option<TcpCongestionConfig>,
     with_splice: bool,
 ) -> Result<Option<Congestion>> {
