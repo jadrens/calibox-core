@@ -467,3 +467,62 @@ async fn wrong_password_rejected() -> Result<()> {
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn disable_sni_keeps_certificate_verification() -> Result<()> {
+    let uuid = Uuid::new_v4();
+    let (addr, ca, server_task) = start_test_server(
+        vec![User {
+            name: None,
+            uuid: uuid.to_string(),
+            password: "secret".into(),
+        }],
+        CongestionControl::Cubic,
+        false,
+        Arc::new(EchoHandler::default()),
+    )
+    .await;
+    let proxy = |tls: ClientTls| {
+        let mut proxy = make_proxy(
+            addr,
+            Vec::new(),
+            uuid,
+            "secret",
+            None,
+            false,
+            CongestionControl::Cubic,
+            false,
+        );
+        proxy.tls = tls;
+        Outbound::new(proxy)
+    };
+    let trusted = ClientTls {
+        server_name: Some("localhost".into()),
+        ca: Some(ca),
+        disable_sni: true,
+        ..Default::default()
+    };
+    let flow = Flow::new(
+        Target::from("127.0.0.1:5353".parse::<SocketAddr>().unwrap()),
+        calibox_transport::Origin::new("test", addr),
+    );
+    for untrusted in [
+        ClientTls {
+            ca: None,
+            ..trusted.clone()
+        },
+        ClientTls {
+            server_name: Some("other.example".into()),
+            ..trusted.clone()
+        },
+    ] {
+        assert!(proxy(untrusted)?.connect(flow.clone()).await.is_err());
+    }
+    let mut stream = proxy(trusted)?.connect(flow).await?;
+    stream.write_all(b"no-sni").await?;
+    let mut buf = [0u8; 6];
+    stream.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"no-sni");
+    server_task.abort();
+    Ok(())
+}

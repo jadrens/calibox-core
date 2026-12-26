@@ -23,34 +23,29 @@ use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClientTls {
-    #[serde(default, alias = "sni", alias = "server_name")]
+    #[serde(default)]
     pub server_name: Option<String>,
     #[serde(default)]
     pub alpn: Option<Vec<String>>,
-    #[serde(
-        default,
-        alias = "skip-cert-verify",
-        alias = "skip_cert_verify",
-        alias = "insecure"
-    )]
+    #[serde(default)]
     pub disable_cert_verify: bool,
-    #[serde(default, alias = "disable_sni")]
+    #[serde(default)]
     pub disable_sni: bool,
-    #[serde(default, alias = "ca_file")]
+    #[serde(default)]
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub ca: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub pin_sha256: Option<Vec<String>>,
-    #[serde(default, alias = "cert-file", alias = "client_cert_file")]
+    #[serde(default)]
     pub client_cert_file: Option<PathBuf>,
-    #[serde(default, alias = "key-file", alias = "client_key_file")]
+    #[serde(default)]
     pub client_key_file: Option<PathBuf>,
-    #[serde(default, alias = "client_cert")]
+    #[serde(default)]
     pub client_cert: Option<Vec<String>>,
-    #[serde(default, alias = "client_key")]
+    #[serde(default)]
     pub client_key: Option<Vec<String>>,
-    #[serde(default, alias = "ech_config")]
+    #[serde(default)]
     pub ech_config: Option<String>,
 }
 
@@ -74,8 +69,7 @@ pub fn build_client_config(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client_auth = load_optional_client_auth(tls)?;
 
-    let skip_verify = tls.disable_cert_verify || tls.disable_sni;
-    let inner_verifier: Arc<dyn ServerCertVerifier> = if skip_verify {
+    let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
         Arc::new(InsecureCertVerifier(Arc::clone(&provider)))
     } else {
         let mut roots = RootCertStore::empty();

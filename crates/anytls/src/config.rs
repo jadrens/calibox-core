@@ -23,25 +23,23 @@ pub struct Proxy {
     pub tls: ClientTls,
     #[serde(
         default = "default_idle_duration",
-        alias = "idle_session_check_interval",
         deserialize_with = "deserialize_duration_opt"
     )]
     pub idle_session_check_interval: Option<Duration>,
     #[serde(
         default = "default_idle_duration",
-        alias = "idle_session_timeout",
         deserialize_with = "deserialize_duration_opt"
     )]
     pub idle_session_timeout: Option<Duration>,
-    #[serde(default, alias = "min_idle_session")]
+    #[serde(default)]
     pub min_idle_session: usize,
-    #[serde(default, alias = "client_metadata")]
+    #[serde(default)]
     pub client_metadata: Option<String>,
-    #[serde(default, alias = "disable_reuse")]
+    #[serde(default)]
     pub disable_reuse: bool,
-    #[serde(default = "default_true", alias = "enable_udp")]
+    #[serde(default = "default_true")]
     pub enable_udp: bool,
-    #[serde(default, rename = "enable-tfo", alias = "tfo")]
+    #[serde(default, rename = "enable-tfo")]
     pub tfo: bool,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
@@ -122,15 +120,15 @@ pub struct Inbound {
     pub users: Vec<User>,
     #[serde(default)]
     pub tls: Option<ServerTls>,
-    #[serde(default, alias = "padding_scheme")]
+    #[serde(default)]
     pub padding_scheme: Option<Vec<String>>,
     #[serde(default)]
     pub fallback: Option<FallbackTarget>,
-    #[serde(default, alias = "fallback_for_alpn")]
+    #[serde(default)]
     pub fallback_for_alpn: Option<BTreeMap<String, FallbackTarget>>,
-    #[serde(default = "default_true", alias = "enable_udp")]
+    #[serde(default = "default_true")]
     pub enable_udp: bool,
-    #[serde(default, rename = "enable-tfo", alias = "tfo")]
+    #[serde(default, rename = "enable-tfo")]
     pub tfo: bool,
     #[serde(
         default,

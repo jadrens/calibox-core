@@ -65,13 +65,8 @@ impl Outbound {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| config.server.trim_matches(['[', ']']).to_owned());
-        let server_name = match ServerName::try_from(server_name_str) {
-            Ok(sn) => sn.to_owned(),
-            Err(_) if config.tls.disable_sni => {
-                ServerName::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED).into())
-            }
-            Err(e) => return Err(e).context("invalid anytls tls server-name / SNI"),
-        };
+        let server_name = ServerName::try_from(server_name_str)
+            .context("invalid anytls tls server-name / SNI")?;
 
         let connect_opts = ConnectOptions {
             tfo: false,

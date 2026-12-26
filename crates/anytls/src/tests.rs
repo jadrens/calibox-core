@@ -356,26 +356,49 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
     assert!(resp.starts_with(b"FB:"));
     assert_eq!(&resp[3..], probe_msg);
 
-    // 6. `disable-sni` deserialization + TLS handshake without SNI or CA
-    let decoded_tls: ClientTls =
-        serde_json::from_value(serde_json::json!({ "disable-sni": true, "alpn": ["h2"] })).unwrap();
-    assert!(decoded_tls.disable_sni);
-    let out_nosni = Outbound::new(Proxy {
-        server: "127.0.0.1".into(),
-        port: listen_addr.port(),
-        password: "pw-alice".into(),
-        tls: decoded_tls,
-        idle_session_check_interval: None,
-        idle_session_timeout: None,
-        min_idle_session: 0,
-        client_metadata: None,
-        disable_reuse: true,
-        enable_udp: false,
-        tfo: false,
-        happy_eyeballs: Default::default(),
-        congestion: None,
-    })
+    let decoded_tls: ClientTls = serde_json::from_value(serde_json::json!({
+        "disable-sni": true,
+        "server-name": "localhost",
+        "ca": ca_pem.lines().collect::<Vec<_>>(),
+        "alpn": ["h2"]
+    }))
     .unwrap();
+    assert!(decoded_tls.disable_sni);
+    let nosni = |tls: ClientTls| {
+        Outbound::new(Proxy {
+            server: "127.0.0.1".into(),
+            port: listen_addr.port(),
+            password: "pw-alice".into(),
+            tls,
+            idle_session_check_interval: None,
+            idle_session_timeout: None,
+            min_idle_session: 0,
+            client_metadata: None,
+            disable_reuse: true,
+            enable_udp: false,
+            tfo: false,
+            happy_eyeballs: Default::default(),
+            congestion: None,
+        })
+        .unwrap()
+    };
+    for untrusted in [
+        ClientTls {
+            ca: None,
+            ..decoded_tls.clone()
+        },
+        ClientTls {
+            server_name: Some("other.example".into()),
+            ..decoded_tls.clone()
+        },
+    ] {
+        let flow = Flow::new(
+            Target::from(echo),
+            Origin::new("test", "127.0.0.1:1008".parse().unwrap()),
+        );
+        assert!(nosni(untrusted).connect(flow).await.is_err());
+    }
+    let out_nosni = nosni(decoded_tls);
     let mut s_nosni = out_nosni
         .connect(Flow::new(
             Target::from(echo),

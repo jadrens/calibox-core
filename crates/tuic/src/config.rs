@@ -46,45 +46,36 @@ pub enum CongestionControl {
     Cubic,
     #[serde(rename = "bbr")]
     Bbr,
-    #[serde(rename = "new_reno", alias = "new-reno", alias = "reno")]
+    #[serde(rename = "new_reno")]
     NewReno,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClientTls {
-    #[serde(default, alias = "sni", alias = "server_name")]
+    #[serde(default)]
     pub server_name: Option<String>,
     #[serde(default)]
     pub alpn: Option<Vec<String>>,
-    #[serde(
-        default,
-        alias = "skip-cert-verify",
-        alias = "skip_cert_verify",
-        alias = "insecure"
-    )]
+    #[serde(default)]
     pub disable_cert_verify: bool,
-    #[serde(default, alias = "disable_sni")]
+    #[serde(default)]
     pub disable_sni: bool,
-    #[serde(default, alias = "ca_file")]
+    #[serde(default)]
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub ca: Option<Vec<String>>,
-    #[serde(
-        default,
-        alias = "pin_sha256",
-        deserialize_with = "deserialize_string_or_vec"
-    )]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub pin_sha256: Option<Vec<String>>,
-    #[serde(default, alias = "cert-file", alias = "client_cert_file")]
+    #[serde(default)]
     pub client_cert_file: Option<PathBuf>,
-    #[serde(default, alias = "key-file", alias = "client_key_file")]
+    #[serde(default)]
     pub client_key_file: Option<PathBuf>,
-    #[serde(default, alias = "client_cert")]
+    #[serde(default)]
     pub client_cert: Option<Vec<String>>,
-    #[serde(default, alias = "client_key")]
+    #[serde(default)]
     pub client_key: Option<Vec<String>>,
-    #[serde(default, alias = "ech_config")]
+    #[serde(default)]
     pub ech_config: Option<String>,
 }
 
@@ -131,52 +122,36 @@ pub struct Proxy {
     pub password: String,
     #[serde(default)]
     pub tls: ClientTls,
-    #[serde(default = "default_true", alias = "enable_udp")]
+    #[serde(default = "default_true")]
     pub enable_udp: bool,
-    #[serde(default, alias = "udp_relay_mode")]
+    #[serde(default)]
     pub udp_relay_mode: Option<UdpRelayMode>,
-    #[serde(default, alias = "udp_over_stream")]
+    #[serde(default)]
     pub udp_over_stream: bool,
-    #[serde(default, alias = "udp_over_stream_version")]
+    #[serde(default)]
     pub udp_over_stream_version: Option<u8>,
-    #[serde(default, alias = "congestion_control")]
+    #[serde(default)]
     pub congestion_control: CongestionControl,
-    #[serde(default, alias = "zero_rtt_handshake")]
+    #[serde(default)]
     pub zero_rtt_handshake: bool,
     #[serde(
         default = "default_heartbeat",
         deserialize_with = "deserialize_duration_opt"
     )]
     pub heartbeat: Option<Duration>,
-    #[serde(
-        default,
-        alias = "idle_timeout",
-        deserialize_with = "deserialize_duration_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_duration_opt")]
     pub idle_timeout: Option<Duration>,
-    #[serde(
-        default,
-        alias = "keep_alive_period",
-        deserialize_with = "deserialize_duration_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_duration_opt")]
     pub keep_alive_period: Option<Duration>,
-    #[serde(
-        default,
-        alias = "stream_receive_window",
-        deserialize_with = "deserialize_bytes_u32_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_bytes_u32_opt")]
     pub stream_receive_window: Option<u32>,
-    #[serde(
-        default,
-        alias = "connection_receive_window",
-        deserialize_with = "deserialize_bytes_u32_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_bytes_u32_opt")]
     pub connection_receive_window: Option<u32>,
-    #[serde(default, alias = "max_concurrent_streams")]
+    #[serde(default)]
     pub max_concurrent_streams: Option<u32>,
-    #[serde(default, alias = "initial_packet_size")]
+    #[serde(default)]
     pub initial_packet_size: Option<u16>,
-    #[serde(default, alias = "disable_path_mtu_discovery")]
+    #[serde(default)]
     pub disable_path_mtu_discovery: bool,
 }
 
@@ -224,17 +199,16 @@ impl Proxy {
 pub struct Inbound {
     pub users: Vec<User>,
     pub tls: ServerTls,
-    #[serde(default = "default_true", alias = "enable_udp")]
+    #[serde(default = "default_true")]
     pub enable_udp: bool,
-    #[serde(default, alias = "congestion_control")]
+    #[serde(default)]
     pub congestion_control: CongestionControl,
     #[serde(
         default = "default_auth_timeout",
-        alias = "auth_timeout",
         deserialize_with = "deserialize_duration_opt"
     )]
     pub auth_timeout: Option<Duration>,
-    #[serde(default, alias = "zero_rtt_handshake")]
+    #[serde(default)]
     pub zero_rtt_handshake: bool,
     #[serde(
         default = "default_heartbeat",
@@ -243,41 +217,22 @@ pub struct Inbound {
     pub heartbeat: Option<Duration>,
     #[serde(
         default = "default_udp_idle_timeout",
-        alias = "udp_idle_timeout",
-        alias = "udp_timeout",
-        alias = "udp-timeout",
         deserialize_with = "deserialize_duration_opt"
     )]
     pub udp_idle_timeout: Option<Duration>,
-    #[serde(
-        default,
-        alias = "idle_timeout",
-        deserialize_with = "deserialize_duration_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_duration_opt")]
     pub idle_timeout: Option<Duration>,
-    #[serde(
-        default,
-        alias = "keep_alive_period",
-        deserialize_with = "deserialize_duration_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_duration_opt")]
     pub keep_alive_period: Option<Duration>,
-    #[serde(
-        default,
-        alias = "stream_receive_window",
-        deserialize_with = "deserialize_bytes_u32_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_bytes_u32_opt")]
     pub stream_receive_window: Option<u32>,
-    #[serde(
-        default,
-        alias = "connection_receive_window",
-        deserialize_with = "deserialize_bytes_u32_opt"
-    )]
+    #[serde(default, deserialize_with = "deserialize_bytes_u32_opt")]
     pub connection_receive_window: Option<u32>,
-    #[serde(default, alias = "max_concurrent_streams")]
+    #[serde(default)]
     pub max_concurrent_streams: Option<u32>,
-    #[serde(default, alias = "initial_packet_size")]
+    #[serde(default)]
     pub initial_packet_size: Option<u16>,
-    #[serde(default, alias = "disable_path_mtu_discovery")]
+    #[serde(default)]
     pub disable_path_mtu_discovery: bool,
 }
 
@@ -556,8 +511,7 @@ pub fn build_client_tls(
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client_auth = load_optional_client_auth(tls)?;
 
-    let skip_verify = tls.disable_cert_verify || tls.disable_sni;
-    let inner_verifier: Arc<dyn ServerCertVerifier> = if skip_verify {
+    let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
         Arc::new(InsecureCertVerifier(Arc::clone(&provider)))
     } else {
         let mut roots = RootCertStore::empty();

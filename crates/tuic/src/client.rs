@@ -195,17 +195,14 @@ impl Outbound {
 
     async fn dial_session(&self) -> Result<Arc<ClientSession>> {
         let remote_addr = self.resolve_server_addr().await?;
-        let sni = if self.config.tls.disable_sni {
-            remote_addr.ip().to_string()
-        } else {
-            self.config
-                .tls
-                .server_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(self.config.server.trim_matches(['[', ']']))
-                .to_owned()
-        };
+        let sni = self
+            .config
+            .tls
+            .server_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.server.trim_matches(['[', ']']))
+            .to_owned();
 
         let mut client_cfg = quinn::ClientConfig::new(self.client_crypto.clone());
         client_cfg.transport_config(self.transport_cfg.clone());
