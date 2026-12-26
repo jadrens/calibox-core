@@ -84,6 +84,91 @@ struct RawStandard {
     early: Option<calibox_adtp::EarlyGate>,
 }
 
+struct SpliceSession {
+    uplink_bytes: AtomicUsize,
+    downlink_after_uplink: AtomicUsize,
+    upstream_reset: AtomicBool,
+    failed: AtomicBool,
+    confirmed: AtomicBool,
+}
+
+impl SpliceSession {
+    const fn new() -> Self {
+        Self {
+            uplink_bytes: AtomicUsize::new(0),
+            downlink_after_uplink: AtomicUsize::new(0),
+            upstream_reset: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+        }
+    }
+
+    fn on_downlink(&self, n: usize, guards: &Guards, host: &str, port: u16) {
+        if self.uplink_bytes.load(Ordering::Acquire) > 0 {
+            let total = self.downlink_after_uplink.fetch_add(n, Ordering::AcqRel) + n;
+            if total >= 4096
+                && !self.failed.load(Ordering::Acquire)
+                && !self.confirmed.swap(true, Ordering::AcqRel)
+            {
+                guards.breaker.success();
+                guards.skip.clear(host, port);
+            }
+        }
+    }
+
+    fn finish(
+        &self,
+        result: std::io::Result<()>,
+        tracker: &mut guard::Tracker,
+        guards: &Guards,
+        host: &str,
+        port: u16,
+        rec: &mut FlowRecorder,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let up = self.uplink_bytes.load(Ordering::Acquire);
+        let down = self.downlink_after_uplink.load(Ordering::Acquire);
+        rec.set_bytes(up as u64, down as u64);
+        if self.upstream_reset.load(Ordering::Acquire) && tracker.is_upstream_reset(now, up, down) {
+            tracing::warn!(
+                host,
+                port,
+                uplink_bytes = up,
+                downlink_after_uplink = down,
+                "dirtls splice hit upstream TCP reset, backing off to REALITY"
+            );
+            rec.flag("upstream_reset");
+            guards.breaker.failure(now);
+            guards.skip.mark_backoff(host, port, now, false);
+        } else if tracker.early_close(now) {
+            rec.flag("early_close");
+            guards.skip.mark_early_close(host, port, now);
+        } else if result.is_ok()
+            && tracker.is_healthy()
+            && !self.failed.load(Ordering::Acquire)
+            && !self.confirmed.swap(true, Ordering::AcqRel)
+        {
+            guards.breaker.success();
+            guards.skip.clear(host, port);
+        }
+        if let Err(ref err) = result {
+            rec.set_error(err);
+        }
+        result?;
+        Ok(())
+    }
+}
+
+enum ProbeStep {
+    Upgrade {
+        conn: RealityClientConnection,
+        id: [u8; 16],
+        response: Vec<u8>,
+    },
+    Splice(Vec<u8>),
+    Refused,
+}
+
 impl Outbound {
     #[cfg(test)]
     pub(crate) fn reality(&self) -> &RealityClientConfig {
@@ -122,11 +207,7 @@ impl Outbound {
     ) -> Result<()> {
         let guards = &r.guards;
         let mut tracker = guard::Tracker::new(Instant::now());
-        let uplink_bytes = AtomicUsize::new(0);
-        let downlink_after_uplink = AtomicUsize::new(0);
-        let upstream_reset = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
-        let confirmed = AtomicBool::new(false);
+        let stats = SpliceSession::new();
         let activity = HalfCloseActivity::new();
         let (mut app_read, mut app_write) =
             tokio::io::split(ActivityIo::new(app, activity.clone()));
@@ -134,11 +215,13 @@ impl Outbound {
             tokio::io::split(ActivityIo::new(upstream, activity.clone()));
         let uplink = async {
             if !trailing.is_empty() {
-                observe_splice_verdict(guards, &mut tracker, &failed, host, port, trailing);
-                uplink_bytes.fetch_add(trailing.len(), Ordering::Release);
+                observe_splice_verdict(guards, &mut tracker, &stats.failed, host, port, trailing);
+                stats
+                    .uplink_bytes
+                    .fetch_add(trailing.len(), Ordering::Release);
                 if let Err(err) = up_write.write_all(trailing).await {
                     if is_upstream_reset_error(&err) {
-                        upstream_reset.store(true, Ordering::Release);
+                        stats.upstream_reset.store(true, Ordering::Release);
                     }
                     return Err(err);
                 }
@@ -149,18 +232,18 @@ impl Outbound {
                 if n == 0 {
                     break;
                 }
-                observe_splice_verdict(guards, &mut tracker, &failed, host, port, &data[..n]);
-                uplink_bytes.fetch_add(n, Ordering::Release);
+                observe_splice_verdict(guards, &mut tracker, &stats.failed, host, port, &data[..n]);
+                stats.uplink_bytes.fetch_add(n, Ordering::Release);
                 if let Err(err) = up_write.write_all(&data[..n]).await {
                     if is_upstream_reset_error(&err) {
-                        upstream_reset.store(true, Ordering::Release);
+                        stats.upstream_reset.store(true, Ordering::Release);
                     }
                     return Err(err);
                 }
             }
             if let Err(err) = up_write.shutdown().await {
                 if is_upstream_reset_error(&err) {
-                    upstream_reset.store(true, Ordering::Release);
+                    stats.upstream_reset.store(true, Ordering::Release);
                 }
                 return Err(err);
             }
@@ -173,7 +256,7 @@ impl Outbound {
                     Ok(n) => n,
                     Err(err) => {
                         if is_upstream_reset_error(&err) {
-                            upstream_reset.store(true, Ordering::Release);
+                            stats.upstream_reset.store(true, Ordering::Release);
                         }
                         return Err(err);
                     }
@@ -181,52 +264,13 @@ impl Outbound {
                 if n == 0 {
                     break;
                 }
-                if uplink_bytes.load(Ordering::Acquire) > 0 {
-                    let total = downlink_after_uplink.fetch_add(n, Ordering::AcqRel) + n;
-                    if total >= 4096
-                        && !failed.load(Ordering::Acquire)
-                        && !confirmed.swap(true, Ordering::AcqRel)
-                    {
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                    }
-                }
+                stats.on_downlink(n, guards, host, port);
                 app_write.write_all(&data[..n]).await?;
             }
             app_write.shutdown().await
         };
         let result = join_half_close(uplink, downlink, activity).await;
-        let now = Instant::now();
-        let up = uplink_bytes.load(Ordering::Acquire);
-        let down = downlink_after_uplink.load(Ordering::Acquire);
-        rec.set_bytes(up as u64, down as u64);
-        if upstream_reset.load(Ordering::Acquire) && tracker.is_upstream_reset(now, up, down) {
-            tracing::warn!(
-                host,
-                port,
-                uplink_bytes = up,
-                downlink_after_uplink = down,
-                "dirtls splice hit upstream TCP reset, backing off to REALITY"
-            );
-            rec.flag("upstream_reset");
-            guards.breaker.failure(now);
-            guards.skip.mark_backoff(host, port, now, false);
-        } else if tracker.early_close(now) {
-            rec.flag("early_close");
-            guards.skip.mark_early_close(host, port, now);
-        } else if result.is_ok()
-            && tracker.is_healthy()
-            && !failed.load(Ordering::Acquire)
-            && !confirmed.swap(true, Ordering::AcqRel)
-        {
-            guards.breaker.success();
-            guards.skip.clear(host, port);
-        }
-        if let Err(ref err) = result {
-            rec.set_error(err);
-        }
-        result?;
-        Ok(())
+        stats.finish(result, &mut tracker, guards, host, port, rec)
     }
 
     pub fn with_upstream(mut self, upstream: Upstream) -> Result<Self> {
@@ -260,11 +304,7 @@ impl Outbound {
     ) -> Result<()> {
         let guards = &self.reality_mode().guards;
         let mut tracker = guard::Tracker::new(Instant::now());
-        let uplink_bytes = AtomicUsize::new(0);
-        let downlink_after_uplink = AtomicUsize::new(0);
-        let upstream_reset = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
-        let confirmed = AtomicBool::new(false);
+        let stats = SpliceSession::new();
         let activity = HalfCloseActivity::new();
         let up_activity = activity.clone();
         let down_activity = activity.clone();
@@ -272,9 +312,17 @@ impl Outbound {
             let mut data = vec![0u8; 16384];
             let mut healthy = false;
             if !trailing.is_empty() {
-                healthy =
-                    observe_splice_verdict(guards, &mut tracker, &failed, host, port, trailing);
-                uplink_bytes.fetch_add(trailing.len(), Ordering::Release);
+                healthy = observe_splice_verdict(
+                    guards,
+                    &mut tracker,
+                    &stats.failed,
+                    host,
+                    port,
+                    trailing,
+                );
+                stats
+                    .uplink_bytes
+                    .fetch_add(trailing.len(), Ordering::Release);
                 if let Err(err) = write_all_tcp_ref(&upstream, trailing, |written| {
                     if written > 0 {
                         up_activity.touch();
@@ -286,7 +334,7 @@ impl Outbound {
                 .await
                 {
                     if is_upstream_reset_error(&err) {
-                        upstream_reset.store(true, Ordering::Release);
+                        stats.upstream_reset.store(true, Ordering::Release);
                     }
                     return Err(err);
                 }
@@ -297,9 +345,15 @@ impl Outbound {
                     return calibox_transport::splice::shutdown_write(&upstream);
                 }
                 up_activity.touch();
-                healthy =
-                    observe_splice_verdict(guards, &mut tracker, &failed, host, port, &data[..n]);
-                uplink_bytes.fetch_add(n, Ordering::Release);
+                healthy = observe_splice_verdict(
+                    guards,
+                    &mut tracker,
+                    &stats.failed,
+                    host,
+                    port,
+                    &data[..n],
+                );
+                stats.uplink_bytes.fetch_add(n, Ordering::Release);
                 if let Err(err) = write_all_tcp_ref(&upstream, &data[..n], |written| {
                     if written > 0 {
                         up_activity.touch();
@@ -311,7 +365,7 @@ impl Outbound {
                 .await
                 {
                     if is_upstream_reset_error(&err) {
-                        upstream_reset.store(true, Ordering::Release);
+                        stats.upstream_reset.store(true, Ordering::Release);
                     }
                     return Err(err);
                 }
@@ -322,7 +376,7 @@ impl Outbound {
                     if n > 0 {
                         up_activity.touch();
                     }
-                    uplink_bytes.fetch_add(n, Ordering::Release);
+                    stats.uplink_bytes.fetch_add(n, Ordering::Release);
                     if let Some(m) = meter {
                         m.upload(n);
                     }
@@ -333,7 +387,7 @@ impl Outbound {
                     if n > 0 {
                         up_activity.touch();
                     }
-                    uplink_bytes.fetch_add(n, Ordering::Release);
+                    stats.uplink_bytes.fetch_add(n, Ordering::Release);
                     if let Some(m) = meter {
                         m.upload(n);
                     }
@@ -346,7 +400,7 @@ impl Outbound {
                     std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionAborted
                 )
             {
-                upstream_reset.store(true, Ordering::Release);
+                stats.upstream_reset.store(true, Ordering::Release);
             }
             copy_res
         };
@@ -355,16 +409,7 @@ impl Outbound {
                 if n > 0 {
                     down_activity.touch();
                 }
-                if uplink_bytes.load(Ordering::Acquire) > 0 {
-                    let total = downlink_after_uplink.fetch_add(n, Ordering::AcqRel) + n;
-                    if total >= 4096
-                        && !failed.load(Ordering::Acquire)
-                        && !confirmed.swap(true, Ordering::AcqRel)
-                    {
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                    }
-                }
+                stats.on_downlink(n, guards, host, port);
                 if let Some(m) = meter {
                     m.download(n);
                 }
@@ -381,62 +426,28 @@ impl Outbound {
                     std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
                 )
             {
-                upstream_reset.store(true, Ordering::Release);
+                stats.upstream_reset.store(true, Ordering::Release);
             }
             copy_res
         };
         let result = join_half_close(uplink, downlink, activity).await;
-        let now = Instant::now();
-        let up = uplink_bytes.load(Ordering::Acquire);
-        let down = downlink_after_uplink.load(Ordering::Acquire);
-        rec.set_bytes(up as u64, down as u64);
-        if upstream_reset.load(Ordering::Acquire) && tracker.is_upstream_reset(now, up, down) {
-            tracing::warn!(
-                host,
-                port,
-                uplink_bytes = up,
-                downlink_after_uplink = down,
-                "dirtls splice hit upstream TCP reset, backing off to REALITY"
-            );
-            rec.flag("upstream_reset");
-            guards.breaker.failure(now);
-            guards.skip.mark_backoff(host, port, now, false);
-        } else if tracker.early_close(now) {
-            rec.flag("early_close");
-            guards.skip.mark_early_close(host, port, now);
-        } else if result.is_ok()
-            && tracker.is_healthy()
-            && !failed.load(Ordering::Acquire)
-            && !confirmed.swap(true, Ordering::AcqRel)
-        {
-            guards.breaker.success();
-            guards.skip.clear(host, port);
-        }
-        if let Err(ref err) = result {
-            rec.set_error(err);
-        }
-        result?;
-        Ok(())
+        stats.finish(result, &mut tracker, guards, host, port, rec)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    async fn relay_tcp_direct(
+    async fn prepare_probe<A: tokio::io::AsyncRead + Unpin>(
         &self,
         r: &RealityOutbound,
-        mut client: TcpStream,
-        mut upstream: TcpStream,
-        flow: Flow,
-        initial: &[u8],
-        meter: Option<&dyn calibox_transport::splice::Meter>,
-    ) -> Result<()> {
-        let mut original = initial.to_vec();
+        app: &mut A,
+        target: &Target,
+        original: &mut Vec<u8>,
+    ) -> Result<(FlowRecorder, bool)> {
         // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.target.port)
+            || guard::PLAINTEXT.contains(&target.port)
             || r.guards
                 .skip
-                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
+                .lookup(&target.host.text(), target.port, Instant::now())
                 == Some(true)
         {
             Duration::ZERO
@@ -444,12 +455,12 @@ impl Outbound {
             Duration::from_millis(350)
         };
         if !wait.is_zero()
-            && let Ok(result) = timeout(wait, prefix(&mut client, &mut original)).await
+            && let Ok(result) = timeout(wait, prefix(app, original)).await
         {
             result?;
         }
-        let host = &*flow.target.host.text();
-        let port = flow.target.port;
+        let host = &*target.host.text();
+        let port = target.port;
         let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
         let now = Instant::now();
@@ -469,152 +480,297 @@ impl Outbound {
             rec.flag("guard_breaker");
             rec.event("guard_breaker", || "open".into());
         }
+        Ok((rec, skip))
+    }
+
+    async fn probe_upstream<U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        r: &RealityOutbound,
+        upstream: &mut U,
+        hello_part: &[u8],
+        host: &str,
+        port: u16,
+        rec: &mut FlowRecorder,
+    ) -> Result<Option<ProbeStep>> {
+        let Some(identity) = &r.identity else {
+            return Ok(None);
+        };
+        let Ok(sealed) = identity.mask(hello_part, host, port, &r.public) else {
+            return Ok(None);
+        };
+        let probe_started = Instant::now();
+        upstream.write_all(&sealed.record).await?;
+        let (response, kind) = read_probe_server_hello(upstream, PROBE).await;
+        let probe_ms = probe_started.elapsed().as_millis() as u64;
+        rec.event("probe", || {
+            format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len())
+        });
+        if probe_ms >= 3000 {
+            rec.flag("slow_probe");
+        }
+        let first = response
+            .get(3..5)
+            .map_or(0, |len| 5 + u16::from_be_bytes([len[0], len[1]]) as usize);
+        if kind == guard::Kind::Tls13
+            && response.len() >= first
+            && sealed.upgrade.matches(&response[..first])
+        {
+            let id = sealed.upgrade.vision;
+            let conn = RealityClientConnection::in_place(
+                &sealed.record,
+                sealed.ephemeral,
+                sealed.upgrade,
+            )?;
+            return Ok(Some(ProbeStep::Upgrade { conn, id, response }));
+        }
+        if kind == guard::Kind::Tls13 {
+            return Ok(Some(ProbeStep::Splice(response)));
+        }
+        match kind {
+            guard::Kind::Other => r.guards.legacy.mark(host, port, Instant::now()),
+            guard::Kind::Retry | guard::Kind::Alert => {}
+            _ => {
+                rec.flag("splice_refused");
+                r.guards
+                    .skip
+                    .mark_backoff(host, port, Instant::now(), response.is_empty());
+            }
+        }
+        tracing::debug!(?kind, "dirtls splice refused, using REALITY");
+        rec.event("splice_refused", || format!("kind={kind:?}"));
+        Ok(Some(ProbeStep::Refused))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_in_place_upgrade<A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        r: &RealityOutbound,
+        conn: RealityClientConnection,
+        id: [u8; 16],
+        upstream: Stream,
+        response: &[u8],
+        app: A,
+        target: &Target,
+        host: &str,
+        port: u16,
+        original: &[u8],
+        trailing: &[u8],
+        on_ready: impl FnOnce(),
+        rec: &mut FlowRecorder,
+    ) -> Result<()> {
+        let stream = timeout(
+            HANDSHAKE,
+            Connection::Client(conn).resume(upstream, response),
+        )
+        .await;
+        match stream {
+            Ok(Ok(stream)) => {
+                tracing::debug!("dirtls upgraded in place to REALITY");
+                rec.set_path("in_place");
+                rec.event("in_place_upgrade", || "ok".into());
+                r.guards.breaker.success();
+                r.guards.skip.clear(host, port);
+                on_ready();
+                let res = vless::upgraded(stream, app, id, r.seed.clone(), true, trailing).await;
+                if let Err(ref err) = res {
+                    rec.set_error(err);
+                }
+                res
+            }
+            _ => {
+                tracing::debug!("dirtls in-place upgrade failed, using REALITY");
+                rec.set_path("fallback");
+                rec.flag("in_place_upgrade_failed");
+                rec.event("in_place_upgrade", || "failed".into());
+                let direct = r.guards.legacy.lookup(host, port, Instant::now()).is_none();
+                let upstream = timeout(DIAL, self.dial()).await??;
+                let stream =
+                    timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target))).await??;
+                on_ready();
+                let res =
+                    vless::relay(stream, app, self.id, r.seed.clone(), true, direct, original)
+                        .await;
+                if let Err(ref err) = res {
+                    rec.set_error(err);
+                }
+                res
+            }
+        }
+    }
+
+    async fn negotiate_fallback_reality(
+        &self,
+        r: &RealityOutbound,
+        upstream: Stream,
+        target: &Target,
+        rec: &mut FlowRecorder,
+    ) -> Result<vless::VlessStream> {
+        let stream =
+            match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target))).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    rec.set_error(&err);
+                    return Err(err);
+                }
+                Err(err) => {
+                    rec.set_error(&err);
+                    return Err(err.into());
+                }
+            };
+        tracing::debug!("dirtls REALITY fallback negotiated");
+        Ok(stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_vless_fallback<A, F>(
+        &self,
+        r: &RealityOutbound,
+        stream: vless::VlessStream,
+        mut app: A,
+        target: &Target,
+        direct: bool,
+        original: Vec<u8>,
+        rec: &mut FlowRecorder,
+        redial: F,
+    ) -> Result<()>
+    where
+        A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: AsyncFnOnce() -> Result<Stream>,
+    {
+        if stream.is_0rtt() {
+            let mut tracked = RetryableApp::new(&mut app);
+            match vless::relay(
+                stream,
+                &mut tracked,
+                self.id,
+                r.seed.clone(),
+                true,
+                direct,
+                &original,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if !tracked.delivered_down
+                        && tracked.retryable
+                        && encryption::is_new_handshake_needed(&err) =>
+                {
+                    tracing::debug!("VLESS 0-RTT rejected, retrying with 1-RTT");
+                    rec.flag("vless_0rtt_rejected");
+                    let mut replay = original;
+                    replay.extend_from_slice(&tracked.sent);
+                    let upstream = timeout(DIAL, redial()).await??;
+                    let stream =
+                        timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target)))
+                            .await??;
+                    let res =
+                        vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
+                            .await;
+                    if let Err(ref err) = res {
+                        rec.set_error(err);
+                    }
+                    return res;
+                }
+                Err(err) => {
+                    rec.set_error(&err);
+                    return Err(err);
+                }
+            }
+        }
+        let res = vless::relay(
+            stream,
+            app,
+            self.id,
+            r.seed.clone(),
+            true,
+            direct,
+            &original,
+        )
+        .await;
+        if let Err(ref err) = res {
+            rec.set_error(err);
+        }
+        res
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_tcp_direct(
+        &self,
+        r: &RealityOutbound,
+        mut client: TcpStream,
+        mut upstream: TcpStream,
+        flow: Flow,
+        initial: &[u8],
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<()> {
+        let mut original = initial.to_vec();
+        let (mut rec, skip) = self
+            .prepare_probe(r, &mut client, &flow.target, &mut original)
+            .await?;
+        let host = &*flow.target.host.text();
+        let port = flow.target.port;
+        let guards = &r.guards;
         let (hello_part, trailing) = split_client_hello(&original);
         if !hello_part.is_empty() {
             rec.set_client_hello(hello_part);
         }
         if !skip
-            && let Some(identity) = &r.identity
-            && let Ok(sealed) = identity.mask(hello_part, host, port, &r.public)
+            && let Some(step) =
+                Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
         {
-            let probe_started = Instant::now();
-            upstream.write_all(&sealed.record).await?;
-            let (response, kind) = read_probe_server_hello(&mut upstream, PROBE).await;
-            let probe_ms = probe_started.elapsed().as_millis() as u64;
-            rec.event("probe", || {
-                format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len())
-            });
-            if probe_ms >= 3000 {
-                rec.flag("slow_probe");
-            }
-            let first = response
-                .get(3..5)
-                .map_or(0, |len| 5 + u16::from_be_bytes([len[0], len[1]]) as usize);
-            if kind == guard::Kind::Tls13
-                && response.len() >= first
-                && sealed.upgrade.matches(&response[..first])
-            {
-                let id = sealed.upgrade.vision;
-                let conn = RealityClientConnection::in_place(
-                    &sealed.record,
-                    sealed.ephemeral,
-                    sealed.upgrade,
-                )?;
-                let stream = timeout(
-                    HANDSHAKE,
-                    Connection::Client(conn).resume(Box::new(upstream), &response),
-                )
-                .await;
-                return match stream {
-                    Ok(Ok(stream)) => {
-                        tracing::debug!("dirtls upgraded in place to REALITY");
-                        rec.set_path("in_place");
-                        rec.event("in_place_upgrade", || "ok".into());
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                        if let Some(m) = meter
-                            && !original.is_empty()
-                        {
-                            m.upload(original.len());
-                        }
-                        let res = vless::upgraded(
-                            stream,
-                            MeteredTcp::new(client, meter),
+            match step {
+                ProbeStep::Upgrade { conn, id, response } => {
+                    return self
+                        .finish_in_place_upgrade(
+                            r,
+                            conn,
                             id,
-                            r.seed.clone(),
-                            true,
-                            trailing,
-                        )
-                        .await;
-                        if let Err(ref err) = res {
-                            rec.set_error(err);
-                        }
-                        res
-                    }
-                    _ => {
-                        tracing::debug!("dirtls in-place upgrade failed, using REALITY");
-                        rec.set_path("fallback");
-                        rec.flag("in_place_upgrade_failed");
-                        rec.event("in_place_upgrade", || "failed".into());
-                        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-                        let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream = timeout(
-                            HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow.target)),
-                        )
-                        .await??;
-                        if let Some(m) = meter
-                            && !original.is_empty()
-                        {
-                            m.upload(original.len());
-                        }
-                        let res = vless::relay(
-                            stream,
+                            Box::new(upstream),
+                            &response,
                             MeteredTcp::new(client, meter),
-                            self.id,
-                            r.seed.clone(),
-                            true,
-                            direct,
+                            &flow.target,
+                            host,
+                            port,
                             &original,
+                            trailing,
+                            || {
+                                if let Some(m) = meter
+                                    && !original.is_empty()
+                                {
+                                    m.upload(original.len());
+                                }
+                            },
+                            &mut rec,
                         )
                         .await;
-                        if let Err(ref err) = res {
-                            rec.set_error(err);
-                        }
-                        res
+                }
+                ProbeStep::Splice(response) => {
+                    tracing::debug!("dirtls client splice negotiated");
+                    rec.set_path("splice");
+                    if let Some(m) = meter
+                        && !hello_part.is_empty()
+                    {
+                        m.upload(hello_part.len());
                     }
-                };
-            }
-            if kind == guard::Kind::Tls13 {
-                tracing::debug!("dirtls client splice negotiated");
-                rec.set_path("splice");
-                if let Some(m) = meter
-                    && !hello_part.is_empty()
-                {
-                    m.upload(hello_part.len());
+                    client.write_all(&response).await?;
+                    if let Some(m) = meter {
+                        m.download(response.len());
+                    }
+                    return self
+                        .spliced_tcp(client, upstream, host, port, trailing, meter, &mut rec)
+                        .await;
                 }
-                client.write_all(&response).await?;
-                if let Some(m) = meter {
-                    m.download(response.len());
-                }
-                return self
-                    .spliced_tcp(client, upstream, host, port, trailing, meter, &mut rec)
-                    .await;
-            }
-            match kind {
-                guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
-                guard::Kind::Retry | guard::Kind::Alert => {}
-                _ => {
-                    rec.flag("splice_refused");
-                    guards
-                        .skip
-                        .mark_backoff(host, port, Instant::now(), response.is_empty());
+                ProbeStep::Refused => {
+                    drop(upstream);
+                    upstream = timeout(DIAL, self.dial_tcp()).await??;
                 }
             }
-            tracing::debug!(?kind, "dirtls splice refused, using REALITY");
-            rec.event("splice_refused", || format!("kind={kind:?}"));
-            drop(upstream);
-            upstream = timeout(DIAL, self.dial_tcp()).await??;
         }
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-        let stream = match timeout(
-            HANDSHAKE,
-            self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                rec.set_error(&err);
-                return Err(err);
-            }
-            Err(err) => {
-                rec.set_error(&err);
-                return Err(err.into());
-            }
-        };
-        tracing::debug!("dirtls REALITY fallback negotiated");
+        let stream = self
+            .negotiate_fallback_reality(r, Box::new(upstream), &flow.target, &mut rec)
+            .await?;
         if let Some(m) = meter
             && !original.is_empty()
         {
@@ -639,71 +795,17 @@ impl Outbound {
             }
             return res;
         }
-        if stream.is_0rtt() {
-            let mut metered = MeteredTcp::new(client, meter);
-            let mut tracked = RetryableApp::new(&mut metered);
-            match vless::relay(
-                stream,
-                &mut tracked,
-                self.id,
-                r.seed.clone(),
-                true,
-                direct,
-                &original,
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if !tracked.delivered_down
-                        && tracked.retryable
-                        && encryption::is_new_handshake_needed(&err) =>
-                {
-                    tracing::debug!("VLESS 0-RTT rejected, retrying with 1-RTT");
-                    rec.flag("vless_0rtt_rejected");
-                    let mut replay = original;
-                    replay.extend_from_slice(&tracked.sent);
-                    let upstream = timeout(DIAL, self.dial_tcp()).await??;
-                    let stream = timeout(
-                        HANDSHAKE,
-                        self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
-                    )
-                    .await??;
-                    let res = vless::relay(
-                        stream,
-                        metered,
-                        self.id,
-                        r.seed.clone(),
-                        true,
-                        direct,
-                        &replay,
-                    )
-                    .await;
-                    if let Err(ref err) = res {
-                        rec.set_error(err);
-                    }
-                    return res;
-                }
-                Err(err) => {
-                    rec.set_error(&err);
-                    return Err(err);
-                }
-            }
-        }
-        let res = vless::relay(
+        self.relay_vless_fallback(
+            r,
             stream,
             MeteredTcp::new(client, meter),
-            self.id,
-            r.seed.clone(),
-            true,
+            &flow.target,
             direct,
-            &original,
+            original,
+            &mut rec,
+            async || Ok(Box::new(self.dial_tcp().await?) as Stream),
         )
-        .await;
-        if let Err(ref err) = res {
-            rec.set_error(err);
-        }
-        res
+        .await
     }
 
     pub(crate) async fn dial(&self) -> Result<Stream> {
@@ -794,229 +896,70 @@ impl Outbound {
     ) -> Result<()> {
         let r = self.reality_mode();
         let mut original = Vec::new();
-        // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
-        let wait = if r.identity.is_none()
-            || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.target.port)
-            || r.guards
-                .skip
-                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
-                == Some(true)
-        {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(350)
-        };
-        if !wait.is_zero()
-            && let Ok(result) = timeout(wait, prefix(&mut app, &mut original)).await
-        {
-            result?;
-        }
+        let (mut rec, skip) = self
+            .prepare_probe(r, &mut app, &flow.target, &mut original)
+            .await?;
         let host = &*flow.target.host.text();
         let port = flow.target.port;
-        let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
-        let now = Instant::now();
-        // A TLS 1.2 origin keeps Vision padding but never direct copy.
-        let legacy = guards.legacy.lookup(host, port, now).is_some();
-        let skip_cached = guards.skip.lookup(host, port, now).is_some();
-        let breaker_open = guards.breaker.is_open(now);
-        let skip = r.identity.is_none()
-            || self.encryption.is_some()
-            || legacy
-            || skip_cached
-            || breaker_open;
-        if skip_cached {
-            rec.event("guard_skip", || "cached".into());
-        }
-        if breaker_open {
-            rec.flag("guard_breaker");
-            rec.event("guard_breaker", || "open".into());
-        }
         let (hello_part, trailing) = split_client_hello(&original);
         if !hello_part.is_empty() {
             rec.set_client_hello(hello_part);
         }
         if !skip
-            && let Some(identity) = &r.identity
-            && let Ok(sealed) = identity.mask(hello_part, host, port, &r.public)
+            && let Some(step) =
+                Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
         {
-            let probe_started = Instant::now();
-            upstream.write_all(&sealed.record).await?;
-            let (response, kind) = read_probe_server_hello(&mut upstream, PROBE).await;
-            let probe_ms = probe_started.elapsed().as_millis() as u64;
-            rec.event("probe", || {
-                format!("kind={kind:?} ms={probe_ms} resp_len={}", response.len())
-            });
-            if probe_ms >= 3000 {
-                rec.flag("slow_probe");
-            }
-            // The server may answer a TLS 1.2 or retrying origin with its own
-            // ServerHello and continue as REALITY on this connection.
-            let first = response
-                .get(3..5)
-                .map_or(0, |len| 5 + u16::from_be_bytes([len[0], len[1]]) as usize);
-            if kind == guard::Kind::Tls13
-                && response.len() >= first
-                && sealed.upgrade.matches(&response[..first])
-            {
-                let id = sealed.upgrade.vision;
-                let conn = RealityClientConnection::in_place(
-                    &sealed.record,
-                    sealed.ephemeral,
-                    sealed.upgrade,
-                )?;
-                let stream = timeout(
-                    HANDSHAKE,
-                    Connection::Client(conn).resume(upstream, &response),
-                )
-                .await;
-                return match stream {
-                    Ok(Ok(stream)) => {
-                        tracing::debug!("dirtls upgraded in place to REALITY");
-                        rec.set_path("in_place");
-                        rec.event("in_place_upgrade", || "ok".into());
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                        // The origin already has the ClientHello; forward any prefetched trailing bytes.
-                        let res =
-                            vless::upgraded(stream, app, id, r.seed.clone(), true, trailing).await;
-                        if let Err(ref err) = res {
-                            rec.set_error(err);
-                        }
-                        res
-                    }
-                    // Like the fork: start over with a plain REALITY
-                    // connection and the original ClientHello.
-                    _ => {
-                        tracing::debug!("dirtls in-place upgrade failed, using REALITY");
-                        rec.set_path("fallback");
-                        rec.flag("in_place_upgrade_failed");
-                        rec.event("in_place_upgrade", || "failed".into());
-                        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-                        let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream = timeout(
-                            HANDSHAKE,
-                            self.fallback_reality(r, upstream, Some(&flow.target)),
-                        )
-                        .await??;
-                        let res = vless::relay(
-                            stream,
+            match step {
+                ProbeStep::Upgrade { conn, id, response } => {
+                    return self
+                        .finish_in_place_upgrade(
+                            r,
+                            conn,
+                            id,
+                            upstream,
+                            &response,
                             app,
-                            self.id,
-                            r.seed.clone(),
-                            true,
-                            direct,
+                            &flow.target,
+                            host,
+                            port,
                             &original,
+                            trailing,
+                            || {},
+                            &mut rec,
                         )
                         .await;
-                        if let Err(ref err) = res {
-                            rec.set_error(err);
-                        }
-                        res
-                    }
-                };
-            }
-            if kind == guard::Kind::Tls13 {
-                tracing::debug!("dirtls splice negotiated");
-                rec.set_path("splice");
-                app.write_all(&response).await?;
-                return self
-                    .spliced(r, app, upstream, host, port, trailing, &mut rec)
-                    .await;
-            }
-            match kind {
-                guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
-                // A retry or an alert says nothing about the next attempt.
-                guard::Kind::Retry | guard::Kind::Alert => {}
-                _ => {
-                    rec.flag("splice_refused");
-                    guards
-                        .skip
-                        .mark_backoff(host, port, Instant::now(), response.is_empty());
+                }
+                ProbeStep::Splice(response) => {
+                    tracing::debug!("dirtls splice negotiated");
+                    rec.set_path("splice");
+                    app.write_all(&response).await?;
+                    return self
+                        .spliced(r, app, upstream, host, port, trailing, &mut rec)
+                        .await;
+                }
+                ProbeStep::Refused => {
+                    drop(upstream);
+                    upstream = timeout(DIAL, self.dial()).await??;
                 }
             }
-            tracing::debug!(?kind, "dirtls splice refused, using REALITY");
-            rec.event("splice_refused", || format!("kind={kind:?}"));
-            drop(upstream);
-            upstream = timeout(DIAL, self.dial()).await??;
         }
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-        let stream = match timeout(
-            HANDSHAKE,
-            self.fallback_reality(r, upstream, Some(&flow.target)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                rec.set_error(&err);
-                return Err(err);
-            }
-            Err(err) => {
-                rec.set_error(&err);
-                return Err(err.into());
-            }
-        };
-        tracing::debug!("dirtls REALITY fallback negotiated");
-        if stream.is_0rtt() {
-            let mut tracked = RetryableApp::new(&mut app);
-            match vless::relay(
-                stream,
-                &mut tracked,
-                self.id,
-                r.seed.clone(),
-                true,
-                direct,
-                &original,
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if !tracked.delivered_down
-                        && tracked.retryable
-                        && encryption::is_new_handshake_needed(&err) =>
-                {
-                    tracing::debug!("VLESS 0-RTT rejected, retrying with 1-RTT");
-                    rec.flag("vless_0rtt_rejected");
-                    let mut replay = original;
-                    replay.extend_from_slice(&tracked.sent);
-                    let upstream = timeout(DIAL, self.dial()).await??;
-                    let stream = timeout(
-                        HANDSHAKE,
-                        self.fallback_reality(r, upstream, Some(&flow.target)),
-                    )
-                    .await??;
-                    let res =
-                        vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
-                            .await;
-                    if let Err(ref err) = res {
-                        rec.set_error(err);
-                    }
-                    return res;
-                }
-                Err(err) => {
-                    rec.set_error(&err);
-                    return Err(err);
-                }
-            }
-        }
-        let res = vless::relay(
+        let stream = self
+            .negotiate_fallback_reality(r, upstream, &flow.target, &mut rec)
+            .await?;
+        self.relay_vless_fallback(
+            r,
             stream,
             app,
-            self.id,
-            r.seed.clone(),
-            true,
+            &flow.target,
             direct,
-            &original,
+            original,
+            &mut rec,
+            async || self.dial().await,
         )
-        .await;
-        if let Err(ref err) = res {
-            rec.set_error(err);
-        }
-        res
+        .await
     }
 }
 
