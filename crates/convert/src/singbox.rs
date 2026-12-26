@@ -147,6 +147,7 @@ fn convert_outbound(
         "vless" => "vless",
         "shadowsocks" => "ss",
         "hysteria2" => "hysteria2",
+        "tuic" => "tuic",
         "anytls" => "anytls",
         "socks" => "socks5",
         "http" => "http",
@@ -174,7 +175,11 @@ fn convert_outbound(
     if networks.iter().any(|n| n == "udp") && !networks.iter().any(|n| n == "tcp") {
         return Err("UDP-only nodes are not supported".to_owned());
     }
-    if matches!(kind, "vless" | "shadowsocks" | "hysteria2" | "anytls") && networks == ["tcp"] {
+    if matches!(
+        kind,
+        "vless" | "shadowsocks" | "hysteria2" | "anytls" | "tuic"
+    ) && networks == ["tcp"]
+    {
         p.insert("udp".to_owned(), json!(false));
     }
     if matches!(kind, "vless" | "shadowsocks") {
@@ -271,6 +276,53 @@ fn convert_outbound(
             tls_options(tls_src, "ca", &mut p, tag, b);
             copy(tls_src, "disable_sni", &mut p, "disable-sni");
         }
+        "tuic" => {
+            if yaml_bool(src.get("udp_over_stream")) == Some(true)
+                && text(src, "udp_relay_mode").is_some_and(|s| !s.is_empty())
+            {
+                return Err("udp_over_stream conflicts with udp_relay_mode".to_owned());
+            }
+            copy(src, "uuid", &mut p, "uuid");
+            copy(src, "password", &mut p, "password");
+            copy(src, "congestion_control", &mut p, "congestion-controller");
+            copy(src, "udp_relay_mode", &mut p, "udp-relay-mode");
+            copy(src, "udp_over_stream", &mut p, "udp-over-stream");
+            copy(src, "zero_rtt_handshake", &mut p, "reduce-rtt");
+            copy(src, "heartbeat", &mut p, "heartbeat");
+            copy(src, "idle_timeout", &mut p, "idle-timeout");
+            copy(src, "keep_alive_period", &mut p, "keep-alive-period");
+            copy(
+                src,
+                "stream_receive_window",
+                &mut p,
+                "stream-receive-window",
+            );
+            copy(
+                src,
+                "connection_receive_window",
+                &mut p,
+                "connection-receive-window",
+            );
+            copy(
+                src,
+                "max_concurrent_streams",
+                &mut p,
+                "max-concurrent-streams",
+            );
+            copy(src, "initial_packet_size", &mut p, "initial-packet-size");
+            copy(
+                src,
+                "disable_path_mtu_discovery",
+                &mut p,
+                "disable-mtu-discovery",
+            );
+            let tls_src = tls.ok_or("TLS is not enabled")?;
+            tls_options(tls_src, "ca", &mut p, tag, b);
+            if !p.contains_key("alpn") {
+                p.insert("alpn".to_owned(), json!([]));
+            }
+            copy(tls_src, "disable_sni", &mut p, "disable-sni");
+        }
         _ => {
             if kind == "socks" && text(src, "version").is_some_and(|v| v != "5") {
                 return Err("only SOCKS5 is supported".to_owned());
@@ -333,6 +385,9 @@ fn tls_options(tls: &Object, ca_key: &str, p: &mut Object, tag: &str, b: &Builde
         "client_certificate_path",
         "disable_sni",
     ] {
+        if key == "disable_sni" && text(p, "type") == Some("tuic") {
+            continue;
+        }
         if key == "disable_sni" && text(p, "type") == Some("anytls") {
             continue;
         }

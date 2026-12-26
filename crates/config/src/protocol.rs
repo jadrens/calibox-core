@@ -150,6 +150,13 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("hy2", "Hysteria2")
     },
     Protocol {
+        network: Network::Udp,
+        login: Some(Login::Tuic),
+        encrypts: |_| true,
+        resolve_paths: paths::tls_node,
+        ..proxy("tuic", "TUIC")
+    },
+    Protocol {
         login: Some(Login::Anytls),
         encrypts: |_| true,
         resolve_paths: paths::tls_node,

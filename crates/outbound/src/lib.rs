@@ -162,6 +162,7 @@ pub fn build_with_perf(
         "ss" | "ss2022" => shadowsocks(node, upstream, perf),
         "vless" => vless(node, upstream, perf),
         "hy2" => hy2(node, upstream, perf),
+        "tuic" => tuic(node, upstream),
         "anytls" => anytls(node, upstream),
         #[cfg(feature = "tsubasa")]
         "tsubasa" => tsubasa(node, upstream),
@@ -200,6 +201,11 @@ fn anytls(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
     let outbound = calibox_anytls::Outbound::new(node.decode()?)?
         .with_name(&node.name)
         .with_upstream(upstream)?;
+    Ok(Arc::new(outbound))
+}
+
+fn tuic(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
+    let outbound = calibox_tuic::Outbound::new(node.decode()?)?.with_upstream(upstream)?;
     Ok(Arc::new(outbound))
 }
 

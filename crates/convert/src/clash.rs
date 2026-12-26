@@ -649,6 +649,7 @@ fn convert_one_proxy(
         }
         "vless" => convert_vless_proxy(name, src, warnings),
         "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
+        "tuic" => convert_tuic_proxy(name, src, warnings),
         "anytls" => convert_anytls_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
@@ -1383,6 +1384,278 @@ fn convert_anytls_proxy(
             if !items.is_empty() {
                 tls.insert("alpn".to_owned(), Value::Array(items));
             }
+        }
+        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
+            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
+        }
+        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
+            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
+        }
+        if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
+            tls.insert("ech-config".to_owned(), json!(ech));
+        }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn convert_tuic_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let raw_server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let override_ip = src
+        .get("ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let uuid = match src
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => u,
+        None => {
+            if src
+                .get("token")
+                .and_then(scalar_as_string)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: TUIC v4 (token authentication) is not supported"
+                ));
+            }
+            return None;
+        }
+    };
+
+    let uos_version = src.get("udp-over-stream-version").and_then(Value::as_u64);
+    if let Some(ver) = uos_version
+        && !matches!(ver, 1 | 2)
+    {
+        warnings.push(format!(
+            "proxy {name:?} skipped: unsupported udp-over-stream-version {ver}"
+        ));
+        return None;
+    }
+
+    let uos = yaml_bool(src.get("udp-over-stream")).unwrap_or(false);
+    let relay_mode = src
+        .get("udp-relay-mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("tuic"));
+    dst.insert(
+        "server".to_owned(),
+        json!(override_ip.unwrap_or(raw_server)),
+    );
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("uuid".to_owned(), json!(uuid));
+
+    if let Some(pw) = src.get("password").and_then(scalar_as_string)
+        && !pw.is_empty()
+    {
+        dst.insert("password".to_owned(), json!(pw));
+    }
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("enable-udp".to_owned(), json!(udp));
+    }
+    // Match Mihomo (`adapter/outbound/tuic.go`): `udp-over-stream: true` takes precedence over `udp-relay-mode`.
+    if uos {
+        dst.insert("udp-over-stream".to_owned(), json!(true));
+        if let Some(ver) = uos_version {
+            dst.insert("udp-over-stream-version".to_owned(), json!(ver));
+        }
+    } else if let Some(mode) = relay_mode {
+        match mode.to_ascii_lowercase().as_str() {
+            "native" => {
+                dst.insert("udp-relay-mode".to_owned(), json!("native"));
+            }
+            "quic" => {
+                dst.insert("udp-relay-mode".to_owned(), json!("quic"));
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported TUIC udp-relay-mode {other}"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(cc) = src
+        .get("congestion-controller")
+        .or_else(|| src.get("congestion-control"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match cc.to_ascii_lowercase().as_str() {
+            "cubic" => {
+                dst.insert("congestion-control".to_owned(), json!("cubic"));
+            }
+            "bbr" => {
+                dst.insert("congestion-control".to_owned(), json!("bbr"));
+            }
+            "new_reno" | "new-reno" | "reno" => {
+                dst.insert("congestion-control".to_owned(), json!("new_reno"));
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?}: ignored unsupported TUIC congestion controller {other}"
+                ));
+            }
+        }
+    }
+
+    if let Some(zero_rtt) = yaml_bool(
+        src.get("reduce-rtt")
+            .or_else(|| src.get("zero-rtt-handshake")),
+    ) {
+        dst.insert("zero-rtt-handshake".to_owned(), json!(zero_rtt));
+    }
+
+    match src.get("heartbeat") {
+        Some(Value::Number(n)) if n.as_u64().is_some() => {
+            dst.insert("heartbeat".to_owned(), json!(n.as_u64().unwrap()));
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            dst.insert("heartbeat".to_owned(), json!(s.trim()));
+        }
+        _ => {
+            if let Some(ms) = src
+                .get("heartbeat-interval")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0)
+            {
+                dst.insert("heartbeat".to_owned(), json!(format!("{ms}ms")));
+            }
+        }
+    }
+
+    for (src_keys, dst_key) in [
+        (&["idle-timeout"][..], "idle-timeout"),
+        (&["keep-alive-period"][..], "keep-alive-period"),
+        (
+            &["stream-receive-window", "recv-window-conn"][..],
+            "stream-receive-window",
+        ),
+        (
+            &["connection-receive-window", "recv-window"][..],
+            "connection-receive-window",
+        ),
+    ] {
+        let val = src_keys.iter().find_map(|k| src.get(*k));
+        match val {
+            Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => {
+                dst.insert(dst_key.to_owned(), json!(n.as_u64().unwrap()));
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                dst.insert(dst_key.to_owned(), json!(s.trim()));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(streams) = src
+        .get("max-concurrent-streams")
+        .or_else(|| src.get("max-open-streams"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+    {
+        dst.insert("max-concurrent-streams".to_owned(), json!(streams));
+    }
+    if let Some(mtu) = src
+        .get("initial-packet-size")
+        .and_then(Value::as_u64)
+        .filter(|&v| v >= 1200)
+    {
+        dst.insert("initial-packet-size".to_owned(), json!(mtu));
+    }
+    if let Some(no_pmtud) = yaml_bool(
+        src.get("disable-mtu-discovery")
+            .or_else(|| src.get("disable-path-mtu-discovery")),
+    ) {
+        dst.insert("disable-path-mtu-discovery".to_owned(), json!(no_pmtud));
+    }
+
+    let mut tls = Map::new();
+    if let Some(Value::Object(own_tls)) = src.get("tls") {
+        tls = own_tls.clone();
+    } else {
+        let explicit_sni = src
+            .get("sni")
+            .or_else(|| src.get("servername"))
+            .and_then(scalar_as_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(sni) = explicit_sni {
+            tls.insert("server-name".to_owned(), json!(sni));
+        } else if override_ip.is_some() {
+            tls.insert("server-name".to_owned(), json!(raw_server));
+        }
+        if let Some(disable_sni) = yaml_bool(src.get("disable-sni")) {
+            tls.insert("disable-sni".to_owned(), json!(disable_sni));
+        }
+        let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+        if let Some(skip) = skip_cert {
+            tls.insert("disable-cert-verify".to_owned(), json!(skip));
+        }
+        if skip_cert != Some(true)
+            && let Some(ca) = src
+                .get("ca")
+                .or_else(|| src.get("ca-file"))
+                .and_then(scalar_as_string)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        {
+            tls.insert("ca-file".to_owned(), json!(ca));
+        }
+        if let Some(raw_pin) = src
+            .get("pin-sha256")
+            .or_else(|| src.get("fingerprint"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(pin) = normalize_hy2_pin(raw_pin) {
+                tls.insert("pin-sha256".to_owned(), json!(pin));
+            } else {
+                warnings.push(format!(
+                    "proxy {name:?}: ignored a certificate pin that is not SHA-256"
+                ));
+            }
+        }
+        match src.get("alpn") {
+            Some(Value::Array(alpn)) => {
+                let items: Vec<Value> = alpn
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| json!(s)))
+                    .collect();
+                if !items.is_empty() {
+                    tls.insert("alpn".to_owned(), Value::Array(items));
+                }
+            }
+            None => {
+                // Mihomo defaults TUIC ALPN to ["h3"] when omitted; explicit `alpn: []` disables ALPN.
+                tls.insert("alpn".to_owned(), json!(["h3"]));
+            }
+            _ => {}
         }
         if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
             insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
@@ -2709,5 +2982,83 @@ proxies:
             node["tls"]["pin-sha256"],
             json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn converts_singbox_and_clash_tuic_outbounds() {
+        let sb = r#"{
+            "outbounds": [
+                {
+                    "type": "tuic",
+                    "tag": "tuic-out",
+                    "server": "tuic.example.com",
+                    "server_port": 8443,
+                    "uuid": "00000000-0000-0000-0000-000000000001",
+                    "password": "tuic-secret",
+                    "congestion_control": "bbr",
+                    "udp_relay_mode": "quic",
+                    "zero_rtt_handshake": true,
+                    "heartbeat": "5s",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "sni.example.com",
+                        "insecure": true
+                    }
+                }
+            ]
+        }"#;
+        let converted = crate::convert(sb, None, &Options::default()).unwrap();
+        assert_eq!(converted.format, crate::Format::SingBox);
+        let out = &converted.config["outbounds"][0];
+        assert_eq!(out["type"], json!("tuic"));
+        assert_eq!(out["server"], json!("tuic.example.com"));
+        assert_eq!(out["port"], json!(8443));
+        assert_eq!(out["uuid"], json!("00000000-0000-0000-0000-000000000001"));
+        assert_eq!(out["password"], json!("tuic-secret"));
+        assert_eq!(out["congestion-control"], json!("bbr"));
+        assert_eq!(out["udp-relay-mode"], json!("quic"));
+        assert_eq!(out["zero-rtt-handshake"], json!(true));
+        assert_eq!(out["heartbeat"], json!("5s"));
+        assert!(out["tls"].get("alpn").is_none());
+        assert_eq!(out["tls"]["server-name"], json!("sni.example.com"));
+        assert_eq!(out["tls"]["disable-cert-verify"], json!(true));
+
+        let clash_yaml = r#"
+proxies:
+  - name: tuic-clash
+    type: tuic
+    server: tuic.example.com
+    ip: 198.51.100.20
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000002
+    congestion-controller: new-reno
+    udp-relay-mode: native
+    udp-over-stream: true
+    udp-over-stream-version: 1
+    reduce-rtt: true
+    heartbeat-interval: 8000
+  - name: tuic-no-alpn
+    type: tuic
+    server: tuic2.example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000003
+    alpn: []
+"#;
+        let clash_conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
+        assert_eq!(clash_conv.format, crate::Format::Clash);
+        let node = &clash_conv.config["outbounds"][0];
+        assert_eq!(node["type"], json!("tuic"));
+        assert_eq!(node["server"], json!("198.51.100.20"));
+        assert_eq!(node["tls"]["server-name"], json!("tuic.example.com"));
+        assert_eq!(node["tls"]["alpn"], json!(["h3"]));
+        assert_eq!(node["congestion-control"], json!("new_reno"));
+        assert_eq!(node["udp-over-stream"], json!(true));
+        assert_eq!(node["udp-over-stream-version"], json!(1));
+        assert!(node.get("udp-relay-mode").is_none());
+        assert_eq!(node["zero-rtt-handshake"], json!(true));
+        assert_eq!(node["heartbeat"], json!("8000ms"));
+
+        let node2 = &clash_conv.config["outbounds"][1];
+        assert!(node2["tls"].get("alpn").is_none());
     }
 }

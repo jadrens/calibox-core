@@ -777,6 +777,7 @@ dependencies = [
  "calibox-ss",
  "calibox-transport",
  "calibox-tsubasa",
+ "calibox-tuic",
  "calibox-wireguard",
  "libc",
  "serde",
@@ -876,6 +877,7 @@ dependencies = [
  "calibox-tailscale",
  "calibox-transport",
  "calibox-tsubasa",
+ "calibox-tuic",
  "calibox-wireguard",
  "serde",
  "serde_json",
@@ -1107,6 +1109,35 @@ dependencies = [
  "tokio-util",
  "tracing",
  "x25519-dalek",
+]
+
+[[package]]
+name = "calibox-tuic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "calibox-transport",
+ "parking_lot",
+ "rand 0.8.8",
+ "rcgen 0.13.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shaped-rustls",
+ "socket2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+ "x509-parser",
+ "xray-quinn",
+ "xray-quinn-proto",
 ]
 
 [[package]]
@@ -4245,6 +4276,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]

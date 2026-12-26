@@ -344,6 +344,7 @@ pub(crate) enum Login {
     Shadowsocks,
     Hy2,
     Vless,
+    Tuic,
     Anytls,
 }
 
@@ -380,6 +381,13 @@ impl Login {
                 let uuid = user.uuid.as_ref().context("user requires a uuid")?;
                 fields.insert("uuid".into(), json!(uuid));
             }
+            Self::Tuic => {
+                let uuid = user.uuid.as_ref().context("user requires a uuid")?;
+                fields.insert("uuid".into(), json!(uuid));
+                if let Some(password) = &user.password {
+                    fields.insert("password".into(), json!(password));
+                }
+            }
         }
         Ok(())
     }
@@ -393,6 +401,7 @@ impl Login {
             Hy2(&'a str),
             Anytls(&'a str),
             Vless(Uuid),
+            Tuic(Uuid),
         }
         let mut seen = HashSet::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -416,6 +425,12 @@ impl Login {
                         .ok()
                         .with_context(|| format!("invalid uuid at users[{index}]"))?;
                     Identity::Vless(uuid)
+                }
+                Self::Tuic => {
+                    let uuid = Uuid::try_parse(required("uuid")?)
+                        .ok()
+                        .with_context(|| format!("invalid uuid at users[{index}]"))?;
+                    Identity::Tuic(uuid)
                 }
                 Self::Shadowsocks => bail!("user lists unsupported for Shadowsocks"),
             };
@@ -716,7 +731,7 @@ mod tests {
         let records = users();
         let dir = Directory::new(&records)?;
         for kind in [
-            "http", "https", "socks5", "ss", "ss2022", "hy2", "anytls", "vless",
+            "http", "https", "socks5", "ss", "ss2022", "hy2", "anytls", "vless", "tuic",
         ] {
             for reference in [
                 json!("a"),
@@ -732,11 +747,15 @@ mod tests {
                         json!({"auth":{"username":"login","password":"test-short"},"port":1000})
                     }
                     "vless" => json!({"uuid":uuid(10),"port":1000}),
+                    "tuic" => json!({"uuid":uuid(10),"password":"test-long","port":1000}),
                     _ => json!({"password":"test-long","port":1000}),
                 };
                 assert!(node == expected);
             }
         }
+        let mut tuic_empty_pw = json!({"user":"e","port":1000});
+        dir.expand("tuic", tuic_empty_pw.as_object_mut().unwrap(), false)?;
+        assert_eq!(tuic_empty_pw, json!({"uuid":uuid(13),"port":1000}));
         for kind in ["ss", "ss2022"] {
             for reference in [
                 json!("a"),
@@ -750,7 +769,9 @@ mod tests {
                 assert!(node == json!({"password":"test-long","port":1000}));
             }
         }
-        for kind in ["http", "https", "socks5", "mixed", "hy2", "anytls", "vless"] {
+        for kind in [
+            "http", "https", "socks5", "mixed", "hy2", "anytls", "vless", "tuic",
+        ] {
             rejected(&dir, kind, true, json!({"user":"a","port":1000}));
         }
         Ok(())

@@ -40,6 +40,7 @@ fn prepare(node: &Node, perf: ResolvedPerf) -> Result<Start> {
         "ss" | "ss2022" => shadowsocks(node, perf),
         "vless" => vless(node, perf),
         "hy2" => hy2(node, perf),
+        "tuic" => tuic(node),
         "anytls" => anytls(node),
         #[cfg(feature = "tsubasa")]
         "tsubasa" => tsubasa(node),
@@ -122,6 +123,15 @@ fn anytls(node: &Node) -> Result<Start> {
         let interface = bind.interface.as_deref();
         calibox_anytls::prepare_with_interface(bind.addr, bind.name, config, interface, handler)
             .await
+    }))
+}
+
+fn tuic(node: &Node) -> Result<Start> {
+    let config: calibox_tuic::Inbound = node.decode()?;
+    config.check()?;
+    Ok(start(async move |bind: Bind, handler| {
+        let interface = bind.interface.as_deref();
+        calibox_tuic::prepare_with_interface(bind.addr, bind.name, config, interface, handler)
     }))
 }
 
