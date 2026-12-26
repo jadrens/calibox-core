@@ -4,6 +4,9 @@ use serde::Deserialize;
 
 use crate::{FindMode, Node, OnUnprivilegedConfig, PerfConfig, RoutePerfConfig, User};
 
+const UPDATE_INTERVAL_LABEL: &str = "update interval";
+const UPDATE_INTERVAL_EXAMPLES: &str = "'30m', '6h', '24h', '7d'";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateInterval(u64);
 
@@ -20,103 +23,12 @@ impl UpdateInterval {
     }
 
     pub fn from_secs(secs: u64) -> std::result::Result<Self, String> {
-        if secs == 0 {
-            return Err("update interval must be at least 1 second".into());
-        }
-        if secs > Self::MAX_SECS {
-            return Err(format!(
-                "update interval {secs}s exceeds maximum {}s (365d)",
-                Self::MAX_SECS
-            ));
-        }
-        Ok(Self(secs))
+        calibox_group::validate_interval_secs(secs, UPDATE_INTERVAL_LABEL).map(Self)
     }
 
     pub fn parse_str(raw: &str) -> std::result::Result<Self, String> {
-        let s = raw.trim();
-        if s.is_empty() {
-            return Err("update interval must not be empty".into());
-        }
-        if s.bytes().all(|b| b.is_ascii_digit()) {
-            let secs: u64 = s
-                .parse()
-                .map_err(|_| format!("invalid update interval '{raw}'"))?;
-            return Self::from_secs(secs);
-        }
-        let mut rest = s;
-        let mut total: u64 = 0;
-        let mut parsed_any = false;
-        while !rest.is_empty() {
-            rest = rest.trim_start();
-            if rest.is_empty() {
-                break;
-            }
-            let num_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-            if num_len == 0 {
-                return Err(format!(
-                    "invalid update interval '{raw}': expected positive integer seconds or duration like '30m', '6h', '24h', '7d'"
-                ));
-            }
-            let val: u64 = rest[..num_len]
-                .parse()
-                .map_err(|_| format!("invalid update interval number in '{raw}'"))?;
-            rest = rest[num_len..].trim_start();
-            let unit_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
-            if unit_len == 0 {
-                return Err(format!(
-                    "invalid update interval '{raw}': missing time unit (s, m, h, d, w)"
-                ));
-            }
-            let unit = &rest[..unit_len];
-            rest = &rest[unit_len..];
-            let factor: u64 = if unit.eq_ignore_ascii_case("s")
-                || unit.eq_ignore_ascii_case("sec")
-                || unit.eq_ignore_ascii_case("secs")
-                || unit.eq_ignore_ascii_case("second")
-                || unit.eq_ignore_ascii_case("seconds")
-            {
-                1
-            } else if unit.eq_ignore_ascii_case("m")
-                || unit.eq_ignore_ascii_case("min")
-                || unit.eq_ignore_ascii_case("mins")
-                || unit.eq_ignore_ascii_case("minute")
-                || unit.eq_ignore_ascii_case("minutes")
-            {
-                60
-            } else if unit.eq_ignore_ascii_case("h")
-                || unit.eq_ignore_ascii_case("hr")
-                || unit.eq_ignore_ascii_case("hrs")
-                || unit.eq_ignore_ascii_case("hour")
-                || unit.eq_ignore_ascii_case("hours")
-            {
-                3_600
-            } else if unit.eq_ignore_ascii_case("d")
-                || unit.eq_ignore_ascii_case("day")
-                || unit.eq_ignore_ascii_case("days")
-            {
-                86_400
-            } else if unit.eq_ignore_ascii_case("w")
-                || unit.eq_ignore_ascii_case("week")
-                || unit.eq_ignore_ascii_case("weeks")
-            {
-                604_800
-            } else {
-                return Err(format!(
-                    "invalid update interval unit '{unit}' in '{raw}': expected s, m, h, d, or w"
-                ));
-            };
-            let add = val
-                .checked_mul(factor)
-                .ok_or_else(|| format!("update interval '{raw}' overflows"))?;
-            total = total
-                .checked_add(add)
-                .ok_or_else(|| format!("update interval '{raw}' overflows"))?;
-            parsed_any = true;
-        }
-        if !parsed_any {
-            return Err(format!("invalid update interval '{raw}'"));
-        }
-        Self::from_secs(total)
+        calibox_group::parse_interval_str(raw, UPDATE_INTERVAL_LABEL, UPDATE_INTERVAL_EXAMPLES)
+            .map(Self)
     }
 }
 
@@ -128,33 +40,8 @@ impl Default for UpdateInterval {
 
 impl<'de> Deserialize<'de> for UpdateInterval {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = UpdateInterval;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a positive integer number of seconds or a duration string (e.g. '30m', '6h', '24h', '7d')")
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                UpdateInterval::from_secs(v).map_err(E::custom)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                if v <= 0 {
-                    return Err(E::custom("update interval must be at least 1 second"));
-                }
-                UpdateInterval::from_secs(v as u64).map_err(E::custom)
-            }
-
-            fn visit_str<E: serde::de::Error>(
-                self,
-                v: &str,
-            ) -> std::result::Result<Self::Value, E> {
-                UpdateInterval::parse_str(v).map_err(E::custom)
-            }
-        }
-        d.deserialize_any(Visitor)
+        calibox_group::deserialize_interval(d, UPDATE_INTERVAL_LABEL, UPDATE_INTERVAL_EXAMPLES)
+            .map(Self)
     }
 }
 
