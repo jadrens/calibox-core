@@ -1087,7 +1087,8 @@ impl Routes {
             routes.set_tun_metric(AF_INET6, if_index);
             for &net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
                 let Some(gw) = default_v6.as_ref() else {
-                    bail!("route-exclude-address {net} requires an existing IPv6 default gateway");
+                    tracing::warn!(%net, "skipping route-exclude-address: the host has no IPv6 default gateway");
+                    continue;
                 };
                 routes.add_route(gw.if_index, net, gw.gateway)?;
             }

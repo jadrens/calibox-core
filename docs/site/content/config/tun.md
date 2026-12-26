@@ -146,7 +146,7 @@ proxy:
 ## Windows Wintun 说明
 
 - 需以管理员权限运行，并将处理器类型相同（amd64 或 arm64）的官方 Wintun `0.14.1` 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
-- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．
+- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
 - 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．参见 [Windows 上的 DNS 泄漏](/docs/config/dns/leak/)．
 - `forward-icmp: direct` 和 `forward-icmp: <网卡别名>` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 绑定对应网卡的源地址发送，无需管理员权限．
 

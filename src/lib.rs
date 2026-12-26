@@ -1040,11 +1040,14 @@ impl Runtime {
                 })
                 .await
                 .map_err(|_| ControlError::Internal)?
-                .map_err(|_| ControlError::Invalid)?;
-                self.handle
-                    .replace(Arc::new(next))
-                    .await
-                    .map_err(|_| ControlError::Internal)?;
+                .map_err(|error| {
+                    tracing::error!(error = %format!("{error:#}"), "configuration reload rejected");
+                    ControlError::Invalid
+                })?;
+                self.handle.replace(Arc::new(next)).await.map_err(|error| {
+                    tracing::error!(error = %format!("{error:#}"), "failed to apply the new configuration");
+                    ControlError::Internal
+                })?;
                 if let Some(tun_state) = inline_tun {
                     *self.tun_override.write() = None;
                     *self.dns_patch.write() = Default::default();
