@@ -1812,9 +1812,20 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
         })
         .unwrap_or_else(|| PathBuf::from("."));
     cfg.config.data_dir = Some(data_dir);
-    crate::engine::Engine::build(&cfg, Arc::new(crate::platform::Native), true, None)
+    crate::upgrade::build_engine(&cfg, Arc::new(crate::platform::Native), true, None)
         .context("adapted profile failed engine validation")?;
     Ok(rendered)
+}
+
+#[cfg(test)]
+pub(crate) fn import_profile(raw: &str, work_dir: &Path, geosite: &str) -> Result<String> {
+    std::fs::create_dir_all(work_dir)?;
+    let opts = PrepareOptions {
+        work_dir: Some(work_dir.to_path_buf()),
+        geox: BTreeMap::from([("geosite".to_owned(), geosite.to_owned())]),
+        ..Default::default()
+    };
+    prepare_profile(raw, &work_dir.join("profile.yaml"), &opts)
 }
 
 fn apply_override(target: &mut Map<String, Value>, override_text: &str) -> Result<()> {

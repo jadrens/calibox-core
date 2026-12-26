@@ -561,27 +561,7 @@ impl Runtime {
             calibox_windows::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
         }
         let previous = self.current.read().upgrade();
-        let mut downloaded = Vec::new();
-        let mut engine = loop {
-            let error = match Engine::build(&cfg, self.os.clone(), check, previous.as_deref()) {
-                Ok(engine) => break engine,
-                Err(error) => error,
-            };
-            let missing = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<calibox_route::MissingGeoFile>())
-                .filter(|missing| !downloaded.contains(&missing.name));
-            let Some(missing) = missing else {
-                return Err(error);
-            };
-            upgrade::fetch_missing_geo(
-                missing,
-                &cfg.config.updates,
-                previous.as_ref().map(|engine| &engine.dns),
-            )
-            .with_context(|| format!("{missing}, and the download failed"))?;
-            downloaded.push(missing.name);
-        };
+        let mut engine = upgrade::build_engine(&cfg, self.os.clone(), check, previous.as_deref())?;
         if !check {
             warnings.extend(platform::load_congestion_controls(&cfg));
         }

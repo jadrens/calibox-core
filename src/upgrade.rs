@@ -95,9 +95,39 @@ const DEFAULT_GEO_URLS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Builds the engine and first downloads the databases that its rules need and that are missing.
+pub(crate) fn build_engine(
+    cfg: &calibox_config::Config,
+    os: Arc<dyn crate::platform::Platform>,
+    check: bool,
+    previous: Option<&crate::engine::Engine>,
+) -> Result<crate::engine::Engine> {
+    let mut downloaded = Vec::new();
+    loop {
+        let error = match crate::engine::Engine::build(cfg, os.clone(), check, previous) {
+            Ok(engine) => return Ok(engine),
+            Err(error) => error,
+        };
+        let missing = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<calibox_route::MissingGeoFile>())
+            .filter(|missing| !downloaded.contains(&missing.name));
+        let Some(missing) = missing else {
+            return Err(error);
+        };
+        fetch_missing_geo(
+            missing,
+            &cfg.config.updates,
+            previous.map(|engine| &engine.dns),
+        )
+        .with_context(|| format!("{missing}, and the download failed"))?;
+        downloaded.push(missing.name);
+    }
+}
+
 /// Downloads a database that a rule needs, from the source in `updates` or else the default one.
 /// Runs on its own thread, so that it can be called from inside and outside of a runtime.
-pub(crate) fn fetch_missing_geo(
+fn fetch_missing_geo(
     missing: &calibox_route::MissingGeoFile,
     updates: &Updates,
     resolver: Option<&calibox_dns::Resolver>,
@@ -1508,6 +1538,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(dir.join("geosite.dat")).unwrap(), sample_geosite());
+
+        #[cfg(unix)]
+        {
+            let dir = root.path().join("imported");
+            let profile = "rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n";
+            let source = format!("{base}/geosite.dat");
+            crate::android_bridge::import_profile(profile, &dir, &source).unwrap();
+            assert_eq!(fs::read(dir.join("geosite.dat")).unwrap(), sample_geosite());
+        }
 
         let dir = root.path().join("broken");
         let error = check("/none", "GEOSITE,cn,DIRECT", &dir).await.unwrap_err();
