@@ -53,8 +53,8 @@ const dirtlsLayers: Diagram = {
     y += 10;
     rowLabel(c, y, 48, "L1", { zh: "transport.type", en: "transport.type" });
     const gh = chipGrid(c, x, y, w, 4, [
-      { name: "dirtls-reality-vision", sub: "splice + UpgradeTag", tone: "amber", span: 2 },
-      { name: "reality-vision", sub: { zh: "标准 REALITY", en: "standard REALITY" }, tone: "amber" },
+      { name: "reality", sub: { zh: "Vision 由 flow 控制", en: "flow → Vision" }, tone: "amber" },
+      { name: "reality + ext", sub: "DirTLS: splice + UpgradeTag", tone: "amber", span: 2 },
       { name: "tls", sub: "ECH / mTLS", tone: "blue" },
       { name: "ws / wss", sub: "Early Data", tone: "blue" },
       { name: "xhttp", sub: "HTTP/1.1 · h2", tone: "blue" },

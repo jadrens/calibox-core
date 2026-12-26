@@ -1,7 +1,7 @@
 use super::{
     parsers::{client_version, enabled, mldsa65_verify, short_id, user_id},
     tcp_cc::tcp_congestion,
-    transport::Transport,
+    transport::{RealityExt, Transport, vision},
 };
 use crate::{
     Guards, Outbound, OutboundMode, RealityOutbound,
@@ -25,7 +25,6 @@ pub(super) struct OutboundRealityConfig {
     pub(super) tcp_congestion: Option<TcpCongestionConfig>,
     pub(super) public_key: Option<String>,
     pub(super) server_name: Option<String>,
-    pub(super) splice_secret: Option<String>,
     pub(super) short_id: Option<String>,
     /// Base64URL-encoded 1952-byte ML-DSA-65 public key for server certificate verification.
     pub(super) mldsa65_verify: Option<String>,
@@ -38,7 +37,8 @@ pub(super) struct OutboundRealityConfig {
     /// Client version advertised in encrypted REALITY SessionId metadata (1-3 decimal parts, 0-255).
     pub(super) client_ver: Option<String>,
     pub(super) flow: Option<String>,
-    pub(super) vision_seed: Option<Seed>,
+    #[serde(default)]
+    pub(super) ext: RealityExt,
 }
 
 pub(super) type OutboundTransport = Transport<OutboundRealityConfig, ClientTransport>;
@@ -100,36 +100,28 @@ impl Outbound {
             }
         };
 
-        let with_splice = matches!(
-            c.transport.kind,
-            OutboundTransport::DirtlsRealityVision { .. }
-        );
         let (udp443, mode) = match c.transport.kind {
-            OutboundTransport::DirtlsRealityVision { config: sec }
-            | OutboundTransport::RealityVision { config: sec } => {
-                let label = if with_splice {
-                    "dirtls-reality-vision"
-                } else {
-                    "reality-vision"
+            OutboundTransport::Reality(sec) => {
+                let (vision, udp443) = match sec.flow.as_deref() {
+                    Some("xtls-rprx-vision-udp443") => (true, true),
+                    flow => vision(flow).map(|on| (on, !on))?,
                 };
-                if !with_splice {
-                    ensure!(
-                        sec.splice_secret.is_none(),
-                        "reality-vision does not accept splice-secret; use dirtls-reality-vision"
-                    );
-                }
-                let udp443 = match sec.flow.as_deref() {
-                    Some("xtls-rprx-vision") => false,
-                    None | Some("xtls-rprx-vision-udp443") => true,
-                    _ => anyhow::bail!("invalid VLESS flow"),
-                };
+                let with_splice = sec.ext.splice_secret.is_some();
+                ensure!(
+                    vision || !with_splice,
+                    "transport.config.ext.splice-secret requires a Vision flow"
+                );
+                ensure!(
+                    vision || sec.ext.vision_seed.is_none(),
+                    "transport.config.ext.vision-seed requires a Vision flow"
+                );
                 let public_key_raw = sec
                     .public_key
                     .as_deref()
-                    .with_context(|| format!("{label} requires transport.config.public-key"))?;
+                    .context("reality requires transport.config.public-key")?;
                 let server_name = sec
                     .server_name
-                    .with_context(|| format!("{label} requires transport.config.server-name"))?;
+                    .context("reality requires transport.config.server-name")?;
                 let cover = crate::splice::normalize_cover(&server_name)?;
                 let public_key = key(public_key_raw)?;
                 let public = PublicKey::from(public_key);
@@ -144,14 +136,12 @@ impl Outbound {
                     .as_deref()
                     .map(mldsa65_verify)
                     .transpose()?;
-                let identity = if with_splice {
-                    sec.splice_secret
-                        .map(|secret| Identity::new(cover.clone(), secret, c.uuid))
-                        .transpose()?
-                        .map(Arc::new)
-                } else {
-                    None
-                };
+                let identity = sec
+                    .ext
+                    .splice_secret
+                    .map(|secret| Identity::new(cover.clone(), secret, c.uuid))
+                    .transpose()?
+                    .map(Arc::new);
                 let client_version = match sec.client_ver.as_deref() {
                     Some(raw) => client_version(raw)?,
                     None => calibox_reality::DEFAULT_CLIENT_VERSION,
@@ -169,7 +159,12 @@ impl Outbound {
                     public,
                     identity,
                     reality,
-                    seed: sec.vision_seed.unwrap_or_else(Seed::standard).checked()?,
+                    vision,
+                    seed: sec
+                        .ext
+                        .vision_seed
+                        .unwrap_or_else(Seed::standard)
+                        .checked()?,
                     hybrid: sec.hybrid.unwrap_or(true),
                     fingerprint: match sec.client_fingerprint.as_deref() {
                         Some(name) => Fingerprint::parse(name)?,

@@ -181,9 +181,9 @@ impl Outbound {
             .map(|o| o.salamander_with_simd(use_simd))
             .transpose()?;
         let tls = tls::client(&config)?;
-        let hop = match &config.quic.hop_ports {
+        let hop = match &config.ext.hop_ports {
             Some(spec) => {
-                let interval = config.quic.hop_interval.unwrap_or(hop::DEFAULT_INTERVAL);
+                let interval = config.ext.hop_interval.unwrap_or(hop::DEFAULT_INTERVAL);
                 ensure!(
                     interval >= hop::MIN_INTERVAL,
                     "HY2 hop-interval must be at least 5 seconds"
@@ -192,7 +192,7 @@ impl Outbound {
             }
             None => {
                 ensure!(
-                    config.quic.hop_interval.is_none(),
+                    config.ext.hop_interval.is_none(),
                     "hop-interval requires hop-ports"
                 );
                 None
@@ -233,7 +233,7 @@ impl Outbound {
                 port: config.port,
                 password: auth::credential(&config.password)?,
                 udp: config.udp,
-                early: config.quic.enable_zero_rtt,
+                early: config.ext.enable_zero_rtt,
                 brutal: config.quic.brutal()?,
                 tuning: config.quic.tuning(true, chrome_suppressed)?,
                 chrome,

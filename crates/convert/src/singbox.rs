@@ -207,12 +207,6 @@ fn convert_outbound(
                 let reality =
                     object(tls, "reality").filter(|r| yaml_bool(r.get("enabled")) == Some(true));
                 if let Some(reality) = reality {
-                    // The core always speaks Vision over REALITY, which such a server refuses.
-                    if !text(&p, "flow").is_some_and(|f| f.starts_with("xtls-rprx-vision")) {
-                        return Err(
-                            "REALITY without the xtls-rprx-vision flow is not supported".to_owned()
-                        );
-                    }
                     let mut opts = Object::new();
                     copy(reality, "public_key", &mut opts, "public-key");
                     copy(reality, "short_id", &mut opts, "short-id");

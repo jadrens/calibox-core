@@ -55,7 +55,7 @@ fn value_enables_tls_or_reality(v: &Value) -> bool {
 fn is_tls_or_reality_name(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "tls" | "wss" | "reality" | "reality-vision" | "dirtls-reality-vision" | "xtls"
+        "tls" | "wss" | "reality" | "xtls"
     )
 }
 
@@ -205,7 +205,7 @@ impl Node {
 
     /// The ports a Hysteria 2 node hops between.
     pub fn hop_ports(&self) -> Option<&str> {
-        self.options.get("quic")?.get("hop-ports")?.as_str()
+        self.options.get("ext")?.get("hop-ports")?.as_str()
     }
 
     pub fn transport_type(&self) -> Option<&str> {
@@ -448,14 +448,21 @@ impl Node {
     pub fn uses_ebpf_congestion(&self) -> bool {
         let transport = self.options.get("transport");
         self.tcp_congestion_requires_ebpf()
-            || transport
-                .and_then(|t| t.get("type"))
-                .and_then(Value::as_str)
-                == Some("dirtls-reality-vision")
+            || self.uses_dirtls()
                 && transport
                     .and_then(|t| t.get("config"))
                     .and_then(|c| c.get("tcp-congestion"))
                     .is_none_or(Value::is_null)
+    }
+
+    /// Whether REALITY has the DirTLS extension.
+    fn uses_dirtls(&self) -> bool {
+        self.transport_type() == Some("reality")
+            && self
+                .options
+                .get("transport")
+                .and_then(|t| t.get("config")?.get("ext")?.get("splice-secret"))
+                .is_some_and(|secret| !secret.is_null())
     }
 
     /// Clears active TCP congestion control configuration at top-level
@@ -471,7 +478,7 @@ impl Node {
             self.options.remove("tcp-congestion");
             cleared = true;
         }
-        let is_dirtls_splice = self.transport_type() == Some("dirtls-reality-vision");
+        let is_dirtls_splice = self.uses_dirtls();
         if let Some(cfg) = self
             .options
             .get_mut("transport")
@@ -483,7 +490,7 @@ impl Node {
                 .is_some_and(tcp_congestion_value_active)
         {
             if is_dirtls_splice {
-                // `dirtls-reality-vision` defaults `None` to BBR eBPF; override explicitly to `system`.
+                // DirTLS defaults `None` to BBR eBPF; override explicitly to `system`.
                 cfg.insert(
                     "tcp-congestion".into(),
                     serde_json::json!({ "algorithm": "system" }),

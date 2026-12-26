@@ -26,11 +26,12 @@ outbounds:
     password: '<auth password>'                 # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Default: true
-    # <!-- quote: yaml-hy2-quic -->
-    #   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
+    # ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
     #   enable-zero-rtt: false                  # Send data in the first packet. Default: false
     #   # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
     #   # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
+    # <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
     <!-- quote: yaml-dial -->
 
     # tls:
@@ -109,6 +110,10 @@ The obfuscation settings, which must match the server. Optional. If not specifie
 
 Whether to enable UDP. Default value is `true`.
 
+**`ext`**: [`object`](#ext)
+
+Settings beyond the basic Hysteria 2 protocol. Optional.
+
 **`quic`**: [`object`](#quic)
 
 The QUIC congestion control and window settings. Optional.
@@ -175,9 +180,6 @@ quic:
 ```yaml full
 <!-- quote: yaml-hy2-quic -->
   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
-  enable-zero-rtt: false                  # Send data in the first packet. Default: false
-  # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
-  # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
 ```
 
 <!-- quote: hy2-quic -->
@@ -185,6 +187,17 @@ quic:
 **`disable-chrome-parrot`**: `boolean`
 
 Whether to stop imitating the QUIC fingerprint of Chrome. Default value is `false`.
+
+## `ext`
+
+```yaml
+ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
+  enable-zero-rtt: false                  # Send data in the first packet. Default: false
+  # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
+  # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
+```
+
+Settings beyond the basic Hysteria 2 protocol. The other end may not support them.
 
 **`enable-zero-rtt`**: `boolean`
 

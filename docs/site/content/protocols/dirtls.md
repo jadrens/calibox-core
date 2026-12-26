@@ -9,7 +9,7 @@ sidebar_position: 2
 
 VLESS 是无状态的代理帧协议．DirTLS（`calibox-dirtls`、`calibox-reality`）位于其下层，负责传输与安全．
 
-DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．`dirtls-reality-vision` 传输在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
+DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．设置 `transport.config.ext.splice-secret` 后，DirTLS 在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
 
 ## 报文与封装结构
 
@@ -21,7 +21,7 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 - L4 VLESS v0：由 16B UUID、Protobuf `addons`、目标地址和端口组成．`addons` 解码字段 1 `Flow` 与字段 2 `Seed`，跳过合法的未知字段．
 - L3 后量子内层加密，可选：格式为 `mlkem768x25519plus.<native|xorpub|random>`，支持 X25519 与 FIPS 203 ML-KEM-768 级联密钥．启用后不再使用 DirTLS 原始拼接和内核 `splice(2)`．
 - L2 Vision 流控：仅用于 REALITY 传输，包含命令 `0`（Padding）、`1`（End）与 `2`（`CommandPaddingDirect`）．仅当内层为 TLS 1.3、密码套件不是 CCM_8 且处于密文记录边界时，才切换到直通．
-- L1 传输层：由 `transport.type` 指定，支持 `dirtls-reality-vision`、`reality-vision`、`tls`、`ws`、`wss`、`xhttp`、`adtp-*` 与 `tcp`．
+- L1 传输层：由 `transport.type` 指定，支持 `reality`、`tls`、`ws`、`wss`、`xhttp`、`adtp-*` 与 `tcp`．
 
 ## 握手与连接生命周期
 
@@ -61,7 +61,7 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 
 ### 逐连接 eBPF TCP 拥塞控制
 
-`dirtls-reality-vision` 与 `reality-vision` 可以在 `transport.config.tcp-congestion` 中为每条连接选择拥塞控制，不修改全局 `sysctl`．省略该字段时，前者使用 `algorithm: bbr`，后者保留系统默认值．
+`reality` 可以在 `transport.config.tcp-congestion` 中为每条连接选择拥塞控制，不修改全局 `sysctl`．省略该字段时，启用 DirTLS 的传输使用 `algorithm: bbr`，否则保留系统默认值．
 
 - BBRv3（`cb_bbr*`）有四档：`conservative`、`standard`、`aggressive` 和 `insane`．热启动使用按节点名、网络和对端 IP 记录的发送与接收历史峰值．`prefer` 指定优先使用 `ebpf` 还是内核 `bbr`，两者互为回退．
 - 固定速率 Brutal（`cb_brutal`）支持丢包补偿，可与内核 `tcp-brutal` 互为回退．

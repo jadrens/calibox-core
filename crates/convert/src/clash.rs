@@ -735,8 +735,17 @@ fn convert_vless_proxy(
         let mut sec_cfg = Map::new();
         sec_cfg.insert("public-key".to_owned(), json!(public_key));
         sec_cfg.insert("server-name".to_owned(), json!(server_name));
+        let flow = match src.get("flow").and_then(Value::as_str) {
+            None | Some("" | "none") => None,
+            Some(flow @ ("xtls-rprx-vision" | "xtls-rprx-vision-udp443")) => Some(flow),
+            Some(flow) => {
+                warnings.push(format!("proxy {name:?} skipped: unsupported flow {flow}"));
+                return None;
+            }
+        };
         let splice_enabled = yaml_bool(reality.get("enable-ech-splice")).unwrap_or(true);
         if splice_enabled
+            && flow.is_some()
             && let Some(splice_secret) = reality
                 .get("ech-splice-secret")
                 .or_else(|| src.get("ech-splice-secret"))
@@ -745,7 +754,7 @@ fn convert_vless_proxy(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         {
-            sec_cfg.insert("splice-secret".to_owned(), json!(splice_secret));
+            sec_cfg.insert("ext".to_owned(), json!({ "splice-secret": splice_secret }));
         }
 
         if let Some(sid) = reality.get("short-id").and_then(scalar_as_string)
@@ -769,15 +778,13 @@ fn convert_vless_proxy(
         {
             sec_cfg.insert("client-fingerprint".to_owned(), json!(fp));
         }
-        if let Some(flow) = src.get("flow").and_then(Value::as_str)
-            && matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
-        {
+        if let Some(flow) = flow {
             sec_cfg.insert("flow".to_owned(), json!(flow));
         }
         dst.insert(
             "transport".to_owned(),
             json!({
-                "type": "dirtls-reality-vision",
+                "type": "reality",
                 "config": sec_cfg,
             }),
         );
@@ -1198,12 +1205,14 @@ fn convert_hy2_proxy(
         }
     }
     if let Some(ports) = text("ports") {
-        quic.insert("hop-ports".to_owned(), json!(ports));
+        let mut ext = Map::new();
+        ext.insert("hop-ports".to_owned(), json!(ports));
         if let Some(hop) = src.get("hop-interval").and_then(Value::as_u64)
             && hop >= 5
         {
-            quic.insert("hop-interval".to_owned(), json!(hop));
+            ext.insert("hop-interval".to_owned(), json!(hop));
         }
+        dst.insert("ext".to_owned(), Value::Object(ext));
     }
     if !quic.is_empty() {
         dst.insert("quic".to_owned(), Value::Object(quic));

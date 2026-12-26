@@ -47,6 +47,8 @@ pub struct Inbound {
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
+    #[serde(default)]
+    ext: options::Ext,
     #[serde(skip)]
     pub(crate) salamander_simd: Option<bool>,
 }
@@ -63,6 +65,8 @@ pub struct Proxy {
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
+    #[serde(default)]
+    ext: options::Ext,
     #[serde(default)]
     security: options::OutboundSecurity,
     #[serde(skip)]
@@ -84,11 +88,11 @@ impl Proxy {
     }
 
     pub(crate) fn chrome_enabled(&self) -> bool {
-        self.quic.chrome(self.quic.enable_zero_rtt) && self.tls.ech_config.is_none()
+        self.quic.chrome(self.ext.enable_zero_rtt) && self.tls.ech_config.is_none()
     }
 
     pub(crate) fn chrome_suppressed(&self) -> bool {
-        self.quic.enable_zero_rtt || self.tls.ech_config.is_some()
+        self.ext.enable_zero_rtt || self.tls.ech_config.is_some()
     }
 }
 
@@ -118,7 +122,7 @@ impl Inbound {
     }
 
     fn hop_ports(&self) -> anyhow::Result<Option<hop::Ports>> {
-        let Some(spec) = &self.quic.hop_ports else {
+        let Some(spec) = &self.ext.hop_ports else {
             return Ok(None);
         };
         let ports = hop::Ports::parse(spec)?;
@@ -147,13 +151,13 @@ impl Inbound {
         }
         self.hop_ports()?;
         anyhow::ensure!(
-            self.quic.hop_interval.is_none(),
-            "quic.hop-interval is only for HY2 clients"
+            self.ext.hop_interval.is_none(),
+            "ext.hop-interval is only for HY2 clients"
         );
         if let Some(obfs) = self.obfs() {
             obfs.salamander()?;
         }
-        self.quic.tuning(false, self.quic.enable_zero_rtt)?;
+        self.quic.tuning(false, self.ext.enable_zero_rtt)?;
         Ok(())
     }
     pub fn check(&self) -> anyhow::Result<()> {

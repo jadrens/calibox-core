@@ -333,7 +333,7 @@ pub(crate) async fn serve_connection(
                 }
                 let mut id = [0u8; 16];
                 id.copy_from_slice(&body[1..17]);
-                let Some(&(user, _)) = server.users.get(&id) else {
+                let Some(user) = server.users.get(&id).map(|user| user.index) else {
                     continue;
                 };
                 let Some((target, payload)) = parse_target(&body[17..]) else {

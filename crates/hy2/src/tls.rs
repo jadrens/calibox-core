@@ -269,7 +269,7 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     };
     let mut tls = builder.with_cert_resolver(resolver);
     tls.alpn_protocols = resolve_alpn(config.tls.alpn.as_deref())?;
-    if config.quic.enable_zero_rtt {
+    if config.ext.enable_zero_rtt {
         // Uses rustls's default stateless Ticketer without single-use anti-replay tracking,
         // matching Xray's 0-RTT baseline.
         tls.max_early_data_size = u32::MAX;
@@ -277,7 +277,7 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     server.transport_config(config.quic.transport(
         false,
-        config.quic.enable_zero_rtt,
+        config.ext.enable_zero_rtt,
         config.obfs().map(Obfs::max_packet_size),
     )?);
     Ok(server)
@@ -370,8 +370,8 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
         None => builder.with_no_client_auth(),
     };
     tls.alpn_protocols = resolve_alpn(options.alpn.as_deref())?;
-    tls.enable_early_data = config.quic.enable_zero_rtt;
-    let chrome = config.quic.chrome(config.quic.enable_zero_rtt) && options.ech_config.is_none();
+    tls.enable_early_data = config.ext.enable_zero_rtt;
+    let chrome = config.quic.chrome(config.ext.enable_zero_rtt) && options.ech_config.is_none();
     if chrome {
         tls.resumption = rustls::client::Resumption::disabled();
         tls.cert_decompressors

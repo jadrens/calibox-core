@@ -216,7 +216,7 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
     }
 
     let asks = cfg.outbounds.iter().any(Node::has_tcp_congestion);
-    // The default of `dirtls-reality-vision`, which is no reason to complain.
+    // The default of DirTLS, which is no reason to complain.
     let likes = cfg.outbounds.iter().any(Node::uses_ebpf_congestion);
     if caps.windows_tcp_cc_driver && (asks || likes) {
         match calibox_windows::tcp_cc_driver::open() {

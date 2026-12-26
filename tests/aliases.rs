@@ -120,7 +120,7 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         json!({"name":"bad-hy2","type":"hy2","listen":"127.0.0.1:34568","password":"p","tls":{"certs":[{"cert-file":"c.pem","key-file":"k.pem"}]}}),
         json!({"name":"bad-hy2-top-cert","type":"hy2","listen":"127.0.0.1:34568","users":[{"auth":"p"}],"cert":"c.pem","key":"k.pem"}),
         json!({"name":"bad-hy2-legacy-certs","type":"hy2","listen":"127.0.0.1:34568","users":[{"auth":"p"}],"tls":{"certificates":[{"certificate-file":"c.pem","key-file":"k.pem"}]}}),
-        json!({"name":"bad-vless","type":"vless","listen":"127.0.0.1:34568","uuid":"11111111-1111-1111-1111-111111111111","transport":{"type":"dirtls-reality-vision","config":{"private-key":"k","server-name":"cover.example","splice-secret":"s","target":"127.0.0.1:443"}}}),
+        json!({"name":"bad-vless","type":"vless","listen":"127.0.0.1:34568","uuid":"11111111-1111-1111-1111-111111111111","transport":{"type":"reality","config":{"private-key":"k","server-name":"cover.example","flow":"xtls-rprx-vision","ext":{"splice-secret":"s"},"target":"127.0.0.1:443"}}}),
     ] {
         let cfg = json!({
             "users":[{"name":"alice","password":"p"}],

@@ -32,10 +32,11 @@ inbounds:
       # - user: alice                           # Or refer to the top-level users
     # enable-udp: true                          # Relay UDP. Default: true
     # udp-idle-timeout: 60                      # Seconds, 2-600. Default: 60
-    # <!-- quote: yaml-hy2-quic -->
-    #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
+    # ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
     #   enable-zero-rtt: false                  # Accept data in the first packet. Default: false
     #   # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
+    # <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
 
     tls:                                          # Required
       <!-- quote: yaml-tls-server -->
@@ -102,6 +103,10 @@ The server certificates. Required.
 **`security`**: [`object`](#security)
 
 The obfuscation or masquerade settings. Default value is `{ type: none }`.
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the basic Hysteria 2 protocol. Optional.
 
 **`quic`**: [`object`](#quic)
 
@@ -195,8 +200,6 @@ quic:
 ```yaml full
 <!-- quote: yaml-hy2-quic -->
   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
-  enable-zero-rtt: false                  # Accept data in the first packet. Default: false
-  # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
 ```
 
 <!-- quote: hy2-quic -->
@@ -204,6 +207,16 @@ quic:
 **`disable-chrome-parrot`**: `boolean`
 
 Whether to disable the Chrome fingerprint. On the server it must be `true` or omitted, because the fingerprint only applies to clients.
+
+## `ext`
+
+```yaml
+ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
+  enable-zero-rtt: false                  # Accept data in the first packet. Default: false
+  # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
+```
+
+Settings beyond the basic Hysteria 2 protocol. The other end may not support them.
 
 **`enable-zero-rtt`**: `boolean`
 

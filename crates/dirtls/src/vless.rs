@@ -1,10 +1,10 @@
 use crate::{
-    Server,
+    Server, User,
     config::Id,
     encryption::EncryptedStream,
     splice,
     transport::Transport,
-    vision::{Reader, Seed, Switch, Traffic, Writer},
+    vision::{Reader, Seed, Switch, Traffic, VISION_FLOW, Writer},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BytesMut};
@@ -51,10 +51,11 @@ impl VlessStream {
         }
     }
 
-    pub(crate) fn into_raw(self) -> Result<calibox_transport::Stream> {
+    pub(crate) fn into_stream(self) -> calibox_transport::Stream {
         match self {
-            Self::Raw(stream) => Ok(stream),
-            _ => anyhow::bail!("expected raw VLESS stream"),
+            Self::Plain(stream) => stream,
+            Self::Encrypted(stream) => stream,
+            Self::Raw(stream) => stream,
         }
     }
 
@@ -362,7 +363,6 @@ impl AsyncWrite for StandardClientStream {
 }
 
 // VLESS v0 addons contain protobuf field 1 (flow) and optional field 2 (seed).
-const VISION_FLOW: &str = "xtls-rprx-vision";
 const VISION: &[u8] = b"\x0a\x10xtls-rprx-vision";
 const TCP: u8 = 1;
 const UDP: u8 = 2;
@@ -496,6 +496,8 @@ pub(crate) fn encode_request_standard(id: Id, tcp: Option<&Target>) -> Result<Ve
 
 pub enum AcceptOutcome {
     Vless(Id, usize, Box<Seed>, Option<Flow>),
+    /// A user without Vision.
+    Standard(usize, StandardCommand),
     Fallback(Vec<u8>),
 }
 
@@ -526,7 +528,7 @@ pub async fn accept(
     let mut id = [0; 16];
     stream.read_exact(&mut id).await?;
     recorded.extend_from_slice(&id);
-    let Some((user, seed)) = server.users.get(&id).cloned() else {
+    let Some(User { index: user, seed }) = server.users.get(&id).cloned() else {
         if !fallbacks.is_empty() {
             return Ok(AcceptOutcome::Fallback(recorded));
         }
@@ -537,17 +539,28 @@ pub async fn accept(
     let mut addons = vec![0; addons_len as usize];
     stream.read_exact(&mut addons).await?;
     recorded.extend_from_slice(&addons);
+    let expected = if seed.is_some() { VISION_FLOW } else { "" };
     let valid_flow = decode_addons(&addons)
-        .map(|parsed| parsed.flow == VISION_FLOW)
+        .map(|parsed| parsed.flow == expected)
         .unwrap_or(false);
     if !valid_flow {
         if !fallbacks.is_empty() {
             return Ok(AcceptOutcome::Fallback(recorded));
         }
-        anyhow::bail!("expected Vision flow");
+        anyhow::bail!("the VLESS flow does not match the one of the user");
     }
     let cmd = stream.read_u8().await?;
     recorded.push(cmd);
+    let Some(seed) = seed else {
+        let origin = Origin::new(inbound, source).user(user);
+        let Some(cmd) = standard_command(server, stream, cmd, origin).await? else {
+            if !fallbacks.is_empty() {
+                return Ok(AcceptOutcome::Fallback(recorded));
+            }
+            anyhow::bail!("unsupported VLESS command");
+        };
+        return Ok(AcceptOutcome::Standard(user, cmd));
+    };
     let flow = match cmd {
         TCP => Some(Flow::new(
             destination(stream).await?,
@@ -566,6 +579,24 @@ pub async fn accept(
     Ok(AcceptOutcome::Vless(id, user, Box::new(seed), flow))
 }
 
+/// Reads the rest of a request without Vision and accepts it, unless the command is unknown.
+async fn standard_command(
+    server: &Server,
+    stream: &mut VlessStream,
+    cmd: u8,
+    origin: Origin,
+) -> Result<Option<StandardCommand>> {
+    let parsed = match cmd {
+        TCP => StandardCommand::Tcp(Flow::new(destination(stream).await?, origin)),
+        UDP if server.udp => StandardCommand::Udp(Flow::new(destination(stream).await?, origin)),
+        MUX if server.udp => StandardCommand::Mux,
+        _ => return Ok(None),
+    };
+    stream.write_all(&[0, 0]).await?;
+    stream.flush().await?;
+    Ok(Some(parsed))
+}
+
 pub async fn accept_standard(
     server: &Server,
     stream: &mut VlessStream,
@@ -576,11 +607,7 @@ pub async fn accept_standard(
     ensure!(version == 0, "invalid VLESS version");
     let mut id = [0; 16];
     stream.read_exact(&mut id).await?;
-    let (user, _) = server
-        .users
-        .get(&id)
-        .cloned()
-        .context("unknown VLESS user")?;
+    let user = server.users.get(&id).context("unknown VLESS user")?.index;
     let addons_len = stream.read_u8().await?;
     if addons_len > 0 {
         let mut addons = vec![0; addons_len as usize];
@@ -593,15 +620,10 @@ pub async fn accept_standard(
     }
     let cmd = stream.read_u8().await?;
     let origin = Origin::new(inbound, source).user(user);
-    let parsed = match cmd {
-        TCP => StandardCommand::Tcp(Flow::new(destination(stream).await?, origin)),
-        UDP if server.udp => StandardCommand::Udp(Flow::new(destination(stream).await?, origin)),
-        MUX if server.udp => StandardCommand::Mux,
-        _ => anyhow::bail!("unsupported VLESS command"),
-    };
-    stream.write_all(&[0, 0]).await?;
-    stream.flush().await?;
-    Ok((user, parsed))
+    let command = standard_command(server, stream, cmd, origin)
+        .await?
+        .context("unsupported VLESS command")?;
+    Ok((user, command))
 }
 
 pub async fn serve_udp_stream(

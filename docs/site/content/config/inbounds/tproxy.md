@@ -28,7 +28,7 @@ TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`�
 
 目标是监听端自身的连接会被判为自环并拒绝，即目标端口等于监听端口，且目标 IP 为监听地址、回环地址、未指定地址或本机地址．
 
-连接命中 `DIRECT` 或 `dirtls-reality-vision`，且没有 `dialer-proxy` 时，使用 `splice(2)` 零拷贝转发．
+连接命中 `DIRECT` 或  DirTLS ，且没有 `dialer-proxy` 时，使用 `splice(2)` 零拷贝转发．
 
 **`name`**: `string`
 

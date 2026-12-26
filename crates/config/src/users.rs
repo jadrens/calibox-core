@@ -460,7 +460,7 @@ fn apply_short_ids(
         .and_then(Value::as_str);
     if matches!(
         transport_type,
-        Some(kind) if !matches!(kind, "dirtls-reality-vision" | "reality-vision")
+        Some(kind) if kind != "reality"
     ) {
         return Ok(());
     }
@@ -812,7 +812,7 @@ mod tests {
         let inline = json!({"uuid":uuid(14),"flow":"custom"});
         let mut node = json!({
             "users":[inline,{"user":"b","transconf-override":{"flow":"xtls-rprx-vision","vision-seed":{"packets":1}}},{"user":"a","transconf-override":{"flow":"custom"}},{"user":"d"},{"user":"e"}],
-            "transport":{"type":"dirtls-reality-vision"}
+            "transport":{"type":"reality"}
         });
         let names = dir.expand("vless", node.as_object_mut().unwrap(), true)?;
         assert_eq!(
@@ -828,12 +828,12 @@ mod tests {
         assert!(
             node == json!({
                 "users":[inline,{"uuid":uuid(11),"transconf-override":{"flow":"xtls-rprx-vision","vision-seed":{"packets":1}}},{"uuid":uuid(10),"transconf-override":{"flow":"custom"}},{"uuid":uuid(12)},{"uuid":uuid(13)}],
-                "transport":{"type":"dirtls-reality-vision","config":{"short-ids":["01","aB",""]}}
+                "transport":{"type":"reality","config":{"short-ids":["01","aB",""]}}
             })
         );
         let mut all_explicit = json!({
             "users":[{"user":"b"},{"user":"a"},{"user":"d"}],
-            "transport":{"type":"dirtls-reality-vision"}
+            "transport":{"type":"reality"}
         });
         dir.expand("vless", all_explicit.as_object_mut().unwrap(), true)?;
         assert_eq!(
@@ -842,7 +842,7 @@ mod tests {
         );
         let mut singular_inbound = json!({
             "users":[{"user":"a"}],
-            "transport":{"type":"dirtls-reality-vision","config":{"short-id":"AB"}}
+            "transport":{"type":"reality","config":{"short-id":"AB"}}
         });
         dir.expand("vless", singular_inbound.as_object_mut().unwrap(), true)?;
         assert_eq!(
@@ -853,7 +853,7 @@ mod tests {
         dir.expand("vless", no_id.as_object_mut().unwrap(), true)?;
         assert!(no_id == json!({"users":[{"uuid":uuid(13)}]}));
 
-        let mut out_node = json!({"user":"a","transport":{"type":"dirtls-reality-vision","config":{"server-name":"cover.example"}}});
+        let mut out_node = json!({"user":"a","transport":{"type":"reality","config":{"server-name":"cover.example"}}});
         dir.expand("vless", out_node.as_object_mut().unwrap(), false)?;
         assert_eq!(out_node["transport"]["config"]["short-id"], json!("aB"));
         assert_eq!(
@@ -869,7 +869,7 @@ mod tests {
         let dir = Directory::new(&records)?;
         let mut node = json!({
             "users":[{"user":"a"},{"user":"b"}],
-            "transport":{"type":"dirtls-reality-vision","config":{"short-ids":["01","AB","ff"]}}
+            "transport":{"type":"reality","config":{"short-ids":["01","AB","ff"]}}
         });
         dir.expand("vless", node.as_object_mut().unwrap(), true)?;
         assert!(node["transport"]["config"]["short-ids"] == json!(["01", "AB", "ff"]));
@@ -917,7 +917,7 @@ mod tests {
             &dir,
             "vless",
             true,
-            json!({"users":[{"user":"a","security":{"type":"dirtls-reality-vision"}}]}),
+            json!({"users":[{"user":"a","security":{"type":"reality"}}]}),
         );
         rejected(
             &dir,
@@ -1030,7 +1030,7 @@ mod tests {
         let mut out = json!({
             "user": "a",
             "transport": {
-                "type": "reality-vision",
+                "type": "reality",
                 "config": { "public-key": "k", "server-name": "cover.example" }
             }
         });
@@ -1041,7 +1041,7 @@ mod tests {
         let mut inb = json!({
             "users": [{"user": "a"}, {"user": "b"}, {"user": "e"}],
             "transport": {
-                "type": "reality-vision",
+                "type": "reality",
                 "config": { "private-key": "k", "server-name": "cover.example", "target": "127.0.0.1:443" }
             }
         });

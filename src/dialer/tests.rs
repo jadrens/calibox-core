@@ -292,11 +292,12 @@ outbounds:
     port: {port}
     uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
     transport:
-      type: dirtls-reality-vision
+      type: reality
       config:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
-        splice-secret: wrapper-test
+        flow: xtls-rprx-vision
+        ext: {{ splice-secret: wrapper-test }}
 groups:
   - {{name: pool, type: dialer, proxies: [a, DIRECT]}}
 route: [ 'MATCH,v' ]

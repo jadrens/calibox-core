@@ -612,8 +612,8 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
             "transport": {
-                "type": "dirtls-reality-vision",
-                "config": { "public-key": pub_b64, "server-name": "cover.example", "splice-secret": "sec" }
+                "type": "reality",
+                "config": { "public-key": pub_b64, "server-name": "cover.example", "flow": "xtls-rprx-vision", "ext": { "splice-secret": "sec" } }
             },
             "tls": { "disable-cert-verify": true }
         }),
@@ -634,7 +634,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
             "public-key": pub_b64,
-            "transport": { "type": "dirtls-reality-vision" }
+            "transport": { "type": "reality" }
         }),
         json!({
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
@@ -653,7 +653,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
             "flow": "xtls-rprx-vision",
-            "transport": { "type": "dirtls-reality-vision" }
+            "transport": { "type": "reality" }
         }),
     ] {
         assert!(serde_json::from_value::<crate::Proxy>(schema_bad).is_err());
@@ -697,7 +697,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         }),
         // TLS + user transconf-override
         json!({
-            "users": [{ "uuid": uuid, "transconf-override": { "vision-seed": { "packets": 1 } } }],
+            "users": [{ "uuid": uuid, "transconf-override": { "ext": { "vision-seed": { "packets": 1 } } } }],
             "transport": {
                 "type": "tls",
                 "config": {
@@ -716,10 +716,10 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "users": [{ "uuid": uuid }],
             "transport": {
-                "type": "dirtls-reality-vision",
+                "type": "reality",
                 "config": {
                     "private-key": priv_b64, "server-name": "cover.example",
-                    "splice-secret": "sec", "target": "127.0.0.1:443"
+                    "flow": "xtls-rprx-vision", "ext": { "splice-secret": "sec" }, "target": "127.0.0.1:443"
                 }
             },
             "tls": { "certs": [{ "cert": pem_lines(&cert_a), "key": pem_lines(&key_a) }] }
@@ -731,7 +731,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "private-key": priv_b64,
             "users": [{ "uuid": uuid }],
-            "transport": { "type": "dirtls-reality-vision" }
+            "transport": { "type": "reality" }
         }),
         json!({
             "target": "127.0.0.1:443",
@@ -750,7 +750,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
         json!({
             "flow": "xtls-rprx-vision",
             "users": [{ "uuid": uuid }],
-            "transport": { "type": "dirtls-reality-vision" }
+            "transport": { "type": "reality" }
         }),
     ] {
         assert!(serde_json::from_value::<crate::Inbound>(schema_bad).is_err());

@@ -26,7 +26,7 @@ A transparent proxy that uses `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECV
 
 A connection whose target is the listener itself is rejected as a loop. That is the case when the target port is the listen port, and the target IP is the listen address, a loopback or unspecified address, or an address of the local host.
 
-Connections that go to `DIRECT` or `dirtls-reality-vision` without `dialer-proxy` are forwarded with `splice(2)`, without copying the data to user space.
+Connections that go to `DIRECT` or DirTLS without `dialer-proxy` are forwarded with `splice(2)`, without copying the data to user space.
 
 **`name`**: `string`
 

@@ -447,9 +447,10 @@ inbounds:                                       # 入站监听器列表（至少
   #   #   #   enable-rewrite-host: false        # 是否将 Host 头改写为上游源站主机名（默认 false）
   #   #   #   enable-x-forwarded: false         # 是否注入 X-Forwarded-For / Proto 头（默认 false）
   #   #   #   disable-cert-verify: false        # HTTPS 上游源站是否跳过证书校验（默认 false）
-  #   quic:                                     # QUIC 传输与拥塞控制参数
+  #   ext:                                      # [可选] 超出 Hysteria 2 基本协议的参数
   #     enable-zero-rtt: false                  # 是否允许 QUIC 0-RTT 握手（默认 false）
   #     # hop-ports: '20000-20010'              # [可选] 端口跳跃附加监听 UDP 端口集合（最多展开 256 个套接字） [含 < 1024 端口时需 root / CAP_NET_BIND_SERVICE]
+  #   quic:                                     # QUIC 传输与拥塞控制参数
   #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
   #     bbr-profile: standard                   # BBR 调优档位（仅 congestion: bbr 有效）：standard（默认）| aggressive | conservative
   #     # congestion: brutal                    # [变体] 恒定速率 Brutal（或 force-brutal 忽略对端下行上限；须删除上方 congestion/bbr-profile，且不可配 cwnd）
@@ -492,21 +493,21 @@ inbounds:                                       # 入站监听器列表（至少
   #   users:                                    # 授权用户列表（至少一项）
   #     - uuid: '<用户一 UUID>'                 # 用户 VLESS UUID（也可写 user: alice 引用全局用户）
   #     - uuid: '<用户二 UUID>'                 # 第二个用户 VLESS UUID
-  #       transconf-override:                   # [可选] 单用户 Vision 参数覆盖（仅 dirtls-reality-vision / reality-vision 支持）
-  #         flow: xtls-rprx-vision              # 覆盖流控模式（固定 xtls-rprx-vision）
-  #         vision-seed:                        # 覆盖该用户的 Vision 填充种子
-  #           packets: 1                        # 填充阶段处理包数（1..=64）
+  #       transconf-override:                   # [可选] 单用户 Vision 参数覆盖（仅 reality 支持）
+  #         flow: xtls-rprx-vision              # 覆盖流控模式（xtls-rprx-vision，或 '' 关闭 Vision）
+  #         ext:                                # [可选] 不与主流协议兼容的参数（需要 Vision）
+  #           vision-seed:                      # 覆盖该用户的 Vision 填充种子
+  #             packets: 1                      # 填充阶段处理包数（1..=64）
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
-  #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（含零拷贝 splice-secret；若用标准 Xray REALITY 则改为 reality-vision 并删去 splice-secret）
+  #     type: reality                           # 传输类型：reality（设置 ext.splice-secret 后启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 服务端参数
   #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
-  #       flow: xtls-rprx-vision                # 流控模式：xtls-rprx-vision（可选，省略或填该值）
+  #       flow: xtls-rprx-vision                # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision
   #       server-name: cover.example.org        # 允许的单个借用 SNI 域名（与 server-names 二选一）
   #       # server-names: [cover.example.org, alt.example.org] # [变体] 允许的多个借用 SNI 域名列表（须删除 server-name）
   #       target: 'cover.example.org:443'       # 握手回落与证书模板借用的真实目标地址
   #       private-key: '<X25519 服务端私钥>'    # REALITY X25519 服务端私钥（Base64URL）
   #       # mldsa65-seed: '<ML-DSA-65 种子>'    # [可选] 后量子证书验签 32 字节 Base64URL 种子（不可与 private-key 相同）
-  #       splice-secret: '<共享拼接密钥>'       # DirTLS 零拷贝拼接共享密钥（仅 dirtls-reality-vision 必填，reality-vision 须删除）
   #       short-ids: ['<短标识一>', '']         # 允许的 short-id 列表（偶数位十六进制，0..=16 字符，最多 16 项；与 short-id 二选一）
   #       # short-id: '<单个短标识>'            # [变体] 单个允许的 short-id（须删除 short-ids）
   #       max-time-diff: 60000                  # 客户端时间戳最大允许偏差毫秒数（可选）
@@ -529,17 +530,19 @@ inbounds:                                       # 入站监听器列表（至少
   #             after: 64 KiB                   # 免限速初始字节阈值
   #             rate: 16 Mbps                   # 持续限速速率
   #             burst-rate: 32 Mbps             # 突发令牌桶速率
-  #       vision-seed:                          # [可选] XTLS Vision 握手期长度与时序填充参数
-  #         packets: 2                          # 填充处理的初始数据包数（0..=64）
-  #         regular-min: 8                      # 常规包最小随机填充字节数（0..=2048）
-  #         regular-max: 16                     # 常规包最大随机填充字节数（regular-min..=2048，默认 256）
-  #         long-min: 16                        # 长包最小随机填充字节数（0..=2048）
-  #         long-max: 32                        # 长包最大随机填充字节数（long-min..=2048，默认 512）
-  #         delay-min-ms: 0                     # 随机延迟下限毫秒（0..=100）
-  #         delay-max-ms: 1                     # 随机延迟上限毫秒（delay-min-ms..=100）
-  #         interval-ms: 1                      # 分片发送间隔毫秒（0..=100）
-  #         scheme: ['0=128-256', '1=256', 'stop=2'] # 按包序号精确指定帧尺寸区间与停止包数（0..=63，尺寸 <= 8192）
-  #       # tcp-congestion:                     # [可选] 逐连接 TCP 拥塞控制（支持 dirtls-reality-vision 与 reality-vision，两端各自独立；前者省略时等同 algorithm: bbr，后者保留系统默认）
+  #       ext:                                  # [可选] 不与主流协议兼容的参数（需要 Vision）
+  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（设置后启用 DirTLS，两端相同）
+  #         vision-seed:                        # [可选] XTLS Vision 握手期长度与时序填充参数
+  #           packets: 2                        # 填充处理的初始数据包数（0..=64）
+  #           regular-min: 8                    # 常规包最小随机填充字节数（0..=2048）
+  #           regular-max: 16                   # 常规包最大随机填充字节数（regular-min..=2048，默认 256）
+  #           long-min: 16                      # 长包最小随机填充字节数（0..=2048）
+  #           long-max: 32                      # 长包最大随机填充字节数（long-min..=2048，默认 512）
+  #           delay-min-ms: 0                   # 随机延迟下限毫秒（0..=100）
+  #           delay-max-ms: 1                   # 随机延迟上限毫秒（delay-min-ms..=100）
+  #           interval-ms: 1                    # 分片发送间隔毫秒（0..=100）
+  #           scheme: ['0=128-256', '1=256', 'stop=2'] # 按包序号精确指定帧尺寸区间与停止包数（0..=63，尺寸 <= 8192）
+  #       # tcp-congestion:                     # [可选] 逐连接 TCP 拥塞控制（两端各自独立；省略时 DirTLS 等同 algorithm: bbr，否则保留系统默认）
   #       #   algorithm: bbr                    # 拥塞算法：bbr（默认）| brutal | system
   #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
   #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
@@ -849,10 +852,11 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
   #   enable-udp: true                          # 是否启用 QUIC Datagram 转发 UDP（默认 true）
-  #   quic:                                     # QUIC 拥塞与窗口调优（完整字段与范围同入站 local-hy2.quic）
+  #   ext:                                      # [可选] 超出 Hysteria 2 基本协议的参数
   #     enable-zero-rtt: false                  # 是否启用 QUIC 0-RTT（默认 false；开启后自动关闭 Chrome Parrot）
   #     # hop-ports: '443,20000-20010'          # [可选] 客户端端口跳跃目标端口集合
   #     # hop-interval: 30                      # [可选] 端口跳跃切换间隔秒数（>= 5，默认 30，须配合 hop-ports）
+  #   quic:                                     # QUIC 拥塞与窗口调优（完整字段与范围同入站 local-hy2.quic）
   #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
   #     bbr-profile: aggressive                 # BBR 档位：standard（默认）| aggressive | conservative
   #     init-stream-receive-window: 1048576     # 单流初始接收窗口字节数
@@ -903,29 +907,30 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # xudp-max-sessions: 16                   # [可选] multi-session 模式单连接最大并发 UDP 会话数（1..=65535，默认 16）
   #   enable-udp: true                          # 是否启用 XUDP 转发 UDP（默认 true）
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
-  #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（标准 Xray 服务端请改用 reality-vision 并删去 splice-secret）
+  #     type: reality                           # 传输类型：reality（设置 ext.splice-secret 后启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 客户端参数
   #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
-  #       flow: xtls-rprx-vision-udp443         # 流控模式：xtls-rprx-vision-udp443（默认，放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
+  #       flow: xtls-rprx-vision-udp443         # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision-udp443（放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
   #       server-name: cover.example.org        # 伪装借用的目标 SNI 域名
   #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）
   #       # mldsa65-verify: '<ML-DSA-65 公钥>'  # [可选] 1952 字节 Base64URL 后量子服务端证书验签公钥
   #       short-id: '<短标识>'                  # REALITY short-id（偶数位十六进制，0..=16 字符）
-  #       splice-secret: '<共享拼接密钥>'       # DirTLS 零拷贝拼接密钥（仅 dirtls-reality-vision 必填，reality-vision 须删除）
   #       enable-x25519mlkem768: true           # 是否在 ClientHello 优先提供 X25519MLKEM768 混合后量子密钥交换（默认 false）
   #       # client-fingerprint: chrome          # [可选] TLS 指纹模拟浏览器（目前仅支持并默认 chrome）
   #       # client-ver: '26.3.27'               # [可选] 写入 REALITY SessionId 供服务端 ver-limit 校验的客户端版本号
-  #       vision-seed:                          # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
-  #         packets: 2                          # 填充初始数据包数
-  #         regular-min: 8                      # 常规包最小填充字节
-  #         regular-max: 16                     # 常规包最大填充字节
-  #         long-min: 16                        # 长包最小填充字节
-  #         long-max: 32                        # 长包最大填充字节
-  #         delay-min-ms: 0                     # 随机延迟下限毫秒
-  #         delay-max-ms: 1                     # 随机延迟上限毫秒
-  #         interval-ms: 1                      # 分片间隔毫秒
-  #         scheme: ['0=128-256', 'stop=2']     # 帧尺寸与停止包方案
-  #       # tcp-congestion:                     # [可选] 出站逐连接 TCP 拥塞控制（支持 dirtls-reality-vision 与 reality-vision，两端各自独立；前者省略时等同 algorithm: bbr，后者保留系统默认）
+  #       ext:                                  # [可选] 不与主流协议兼容的参数（需要 Vision）
+  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（设置后启用 DirTLS，两端相同）
+  #         vision-seed:                        # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
+  #           packets: 2                        # 填充初始数据包数
+  #           regular-min: 8                    # 常规包最小填充字节
+  #           regular-max: 16                   # 常规包最大填充字节
+  #           long-min: 16                      # 长包最小填充字节
+  #           long-max: 32                      # 长包最大填充字节
+  #           delay-min-ms: 0                   # 随机延迟下限毫秒
+  #           delay-max-ms: 1                   # 随机延迟上限毫秒
+  #           interval-ms: 1                    # 分片间隔毫秒
+  #           scheme: ['0=128-256', 'stop=2']   # 帧尺寸与停止包方案
+  #       # tcp-congestion:                     # [可选] 出站逐连接 TCP 拥塞控制（两端各自独立；省略时 DirTLS 等同 algorithm: bbr，否则保留系统默认）
   #       #   algorithm: bbr                    # 拥塞算法：bbr（默认）| brutal | system
   #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
   #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane

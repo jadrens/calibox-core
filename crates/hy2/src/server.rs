@@ -132,7 +132,7 @@ async fn run(
 ) -> Result<()> {
     let endpoint = EndpointGuard(endpoint);
     let mut clients = JoinSet::new();
-    let tuning = config.quic.tuning(false, config.quic.enable_zero_rtt)?;
+    let tuning = config.quic.tuning(false, config.ext.enable_zero_rtt)?;
     let shared = Arc::new((config, site, tuning));
     loop {
         tokio::select! {
@@ -211,7 +211,7 @@ async fn connection(
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
     let (config, site, tuning) = &*shared;
-    let conn = if config.quic.enable_zero_rtt {
+    let conn = if config.ext.enable_zero_rtt {
         // Accept early data before the client finishes the TLS handshake.
         // Uses rustls's default stateless Ticketer without server-side
         // single-use replay rejection, matching Xray's 0-RTT baseline.

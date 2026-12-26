@@ -8,44 +8,23 @@ tag: inbounds
 
 # VLESS 入站
 
-```yaml typical dirtls-reality-vision
+```yaml typical reality
 <!-- quote: yaml-vless-inbound-typical -->
     transport:
-      type: dirtls-reality-vision
-      config:
-        server-names: [cover.example.org]
-        target: 'cover.example.org:443'       # 其他访问者看到的网站
-        private-key: '<X25519 private key>'
-        splice-secret: '<splice secret>'
-        short-ids: ['<short id>']
-```
-
-```yaml full dirtls-reality-vision
-<!-- quote: yaml-vless-inbound -->
-
-    transport:
-      type: dirtls-reality-vision
-      config:
-        splice-secret: '<splice secret>'        # 与客户端相同．必填
-        <!-- quote: yaml-reality-server -->
-```
-
-```yaml typical reality-vision
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      type: reality-vision
+      type: reality
       config:
         server-names: [cover.example.org]
         target: 'cover.example.org:443'       # 其他访问者看到的网站
         private-key: '<X25519 private key>'
         short-ids: ['<short id>']
+        flow: xtls-rprx-vision
 ```
 
-```yaml full reality-vision
+```yaml full reality
 <!-- quote: yaml-vless-inbound -->
 
     transport:
-      type: reality-vision
+      type: reality
       config:
         <!-- quote: yaml-reality-server -->
 ```
@@ -229,7 +208,7 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 用户列表．必填，不能为空．每一项填写 `uuid`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `uuid`．
 
-`transconf-override` 可选，用于按用户覆盖 `flow` 与 `vision-seed`，仅对 REALITY 类传输有效．
+`transconf-override` 可选，用于按用户覆盖 `flow` 与 `ext.vision-seed`，仅对 `reality` 有效．`flow: ''` 对该用户关闭 Vision．
 
 **`decryption`**: `string`
 
@@ -261,8 +240,7 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| [`dirtls-reality-vision`](#type-dirtls-reality-vision) | 借用真实网站的 TLS 握手，不需要自己的证书．两端都用 Calibox 时选它 |
-| [`reality-vision`](#type-reality-vision) | 标准 REALITY 与 Vision，与 Xray 互通 |
+| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以启用 DirTLS |
 | [`tls`](#type-tls) | 使用自己的证书 |
 | [`ws`](#type-ws) | WebSocket，不加密．用于反向代理或 CDN 之后 |
 | [`wss`](#type-wss) | WebSocket 加 TLS |
@@ -276,24 +254,23 @@ transport:
 
 是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
 
-### `type: dirtls-reality-vision`
+### `type: reality`
 
 ```yaml typical
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
     server-names: [cover.example.org]
     target: 'cover.example.org:443'       # 其他访问者看到的网站
     private-key: '<X25519 private key>'
-    splice-secret: '<splice secret>'
     short-ids: ['<short id>']
+    flow: xtls-rprx-vision
 ```
 
 ```yaml full
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
-    splice-secret: '<splice secret>'        # 与客户端相同．必填
     <!-- quote: yaml-reality-server -->
 ```
 
@@ -309,17 +286,13 @@ transport:
 
 X25519 私钥，使用 Base64URL 编码．必填．
 
-**`splice-secret`**: `string`
-
-DirTLS 的共享拼接密钥．使用 `dirtls-reality-vision` 时必填，使用 `reality-vision` 时必须省略．
-
 **`short-id` / `short-ids`**: `string` / `字符串列表`
 
 允许的短标识，两者只能选择一项．由偶数位十六进制字符组成，长度为 `0–16` 字符．默认为一个空标识．两者都省略时，自动加入所引用用户的 `short-id`，否则该 `short-id` 必须在列表中．
 
 **`flow`**: `string`
 
-VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
+VLESS 流控方式，必须与客户端一致．可选．`xtls-rprx-vision` 表示使用 Vision．省略时不使用 Vision，数据全程由 REALITY 加密，永不直传．
 
 **`mldsa65-seed`**: `string`
 
@@ -346,39 +319,13 @@ VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
 - `xver`：PROXY protocol 版本．默认为 `0`．
 - `rxcap` 和 `txcap`：对来自访问者和发往访问者的数据限速．可选．字段为 `after`（传输多少数据后开始限速）、`rate` 和 `burst-rate`（默认与 `rate` 相同）．速率写成 `10 Mbps` 或 `1 MiB/s`，纯整数的单位为字节每秒．
 
-**`vision-seed`**: [`object`](#transport-config-vision-seed)
-
-Vision 填充参数．可选．支持 `dirtls-reality-vision` 与 `reality-vision`．
-
 **`tcp-congestion`**: [`object`](#transport-config-tcp-congestion)
 
-逐连接的 TCP 拥塞控制．可选．支持 `dirtls-reality-vision` 与 `reality-vision`．
+每条连接的 TCP 拥塞控制．可选．省略时，DirTLS 使用 `algorithm: bbr`，否则保持系统默认．
 
-省略时，`dirtls-reality-vision` 等同于 `algorithm: bbr`，`reality-vision` 保持系统默认．
+**`ext`**: [`object`](#transport-config-ext)
 
-### `type: reality-vision`
-
-```yaml typical
-transport:
-  type: reality-vision
-  config:
-    server-names: [cover.example.org]
-    target: 'cover.example.org:443'       # 其他访问者看到的网站
-    private-key: '<X25519 private key>'
-    short-ids: ['<short id>']
-```
-
-```yaml full
-transport:
-  type: reality-vision
-  config:
-    <!-- quote: yaml-reality-server -->
-```
-
-`config` 的字段与 [`dirtls-reality-vision`](#type-dirtls-reality-vision) 相同，有两处区别：
-
-- 不能填写 `splice-secret`．
-- 省略 `tcp-congestion` 时保持系统默认的拥塞控制．
+其他实现不支持的参数．可选．
 
 ### `type: tls`
 
@@ -525,6 +472,25 @@ TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`
 <!-- quote: xhttp-server -->
 
 <!-- quote: adtp/sections-server -->
+
+## `transport.config.ext`
+
+```yaml
+flow: xtls-rprx-vision
+ext:
+  splice-secret: '<splice secret>'      # 启用 DirTLS
+  # <!-- quote: yaml-vision-seed -->
+```
+
+`type: reality` 中不与主流协议兼容的参数．都需要用 `flow` 启用 Vision．
+
+**`splice-secret`**: `string`
+
+DirTLS 的共享拼接密钥，设置后启用 DirTLS．两端都必须是 Calibox，且密钥一致．省略时为标准 REALITY，与 Xray 互通．
+
+**`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
+
+Vision 填充参数．可选．
 
 <!-- quote: vision-seed -->
 

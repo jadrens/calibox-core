@@ -222,8 +222,7 @@ def start_proxy(stack, work, variant, data, rtt, log_dir):
             tr = leg["transport"]
             tr["config"]["tcp-congestion"] = {"algorithm": "system"}
             if variant == "reality-vision":
-                tr["type"] = "reality-vision"
-                del tr["config"]["splice-secret"]
+                del tr["config"]["ext"]
     else:
         for leg in (server_cfg["inbounds"][0], client_cfg["outbounds"][0]):
             reality = leg["streamSettings"]["realitySettings"]

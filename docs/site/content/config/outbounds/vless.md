@@ -8,42 +8,22 @@ tag: outbounds
 
 # VLESS 出站
 
-```yaml typical dirtls-reality-vision
+```yaml typical reality
 <!-- quote: yaml-vless-outbound-typical -->
     transport:
-      type: dirtls-reality-vision
-      config:
-        server-name: cover.example.org
-        public-key: '<X25519 public key>'
-        splice-secret: '<splice secret>'
-        short-id: '<short id>'
-```
-
-```yaml full dirtls-reality-vision
-<!-- quote: yaml-vless-outbound -->
-
-    transport:
-      type: dirtls-reality-vision
-      config:
-        splice-secret: '<splice secret>'        # 与服务端相同
-        <!-- quote: yaml-reality-client -->
-```
-
-```yaml typical reality-vision
-<!-- quote: yaml-vless-outbound-typical -->
-    transport:
-      type: reality-vision
+      type: reality
       config:
         server-name: cover.example.org
         public-key: '<X25519 public key>'
         short-id: '<short id>'
+        flow: xtls-rprx-vision
 ```
 
-```yaml full reality-vision
+```yaml full reality
 <!-- quote: yaml-vless-outbound -->
 
     transport:
-      type: reality-vision
+      type: reality
       config:
         <!-- quote: yaml-reality-client -->
 ```
@@ -285,8 +265,7 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| [`dirtls-reality-vision`](#type-dirtls-reality-vision) | 借用真实网站的 TLS 握手，不需要自己的证书．两端都用 Calibox 时选它 |
-| [`reality-vision`](#type-reality-vision) | 标准 REALITY 与 Vision，与 Xray 互通 |
+| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以启用 DirTLS |
 | [`tls`](#type-tls) | 普通 TLS |
 | [`ws`](#type-ws) | WebSocket，不加密 |
 | [`wss`](#type-wss) | WebSocket 加 TLS |
@@ -300,23 +279,22 @@ transport:
 
 是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
 
-### `type: dirtls-reality-vision`
+### `type: reality`
 
 ```yaml typical
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
     server-name: cover.example.org
     public-key: '<X25519 public key>'
-    splice-secret: '<splice secret>'
     short-id: '<short id>'
+    flow: xtls-rprx-vision
 ```
 
 ```yaml full
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
-    splice-secret: '<splice secret>'        # 与服务端相同
     <!-- quote: yaml-reality-client -->
 ```
 
@@ -332,13 +310,13 @@ transport:
 
 短标识．由偶数位十六进制字符组成，长度为 `0–16` 字符．默认为空．
 
-**`splice-secret`**: `string`
-
-DirTLS 的共享拼接密钥，与服务端一致．省略时使用普通的 REALITY 连接，不拼接．使用 `reality-vision` 时必须省略．
-
 **`flow`**: `string`
 
-VLESS 流控方式．默认为 `xtls-rprx-vision-udp443`，放行 UDP/443．设为 `xtls-rprx-vision` 时拦截 UDP/443．
+VLESS 流控方式，必须与服务端为该用户设置的一致．可选．可选值：
+
+- 省略：不使用 Vision．数据全程由 REALITY 加密，永不直传．
+- `xtls-rprx-vision`：使用 Vision，拦截 UDP/443．
+- `xtls-rprx-vision-udp443`：使用 Vision，放行 UDP/443．
 
 **`enable-x25519mlkem768`**: `boolean`
 
@@ -356,36 +334,13 @@ ML-DSA-65 公钥，使用 Base64URL 编码，用于校验服务端的后量子�
 
 写入 SessionId 的客户端版本，供服务端的 `ver-limit` 校验．默认为 `26.3.27`．
 
-**`vision-seed`**: [`object`](#transport-config-vision-seed)
-
-Vision 填充参数．可选．
-
 **`tcp-congestion`**: [`object`](#transport-config-tcp-congestion)
 
-该出站每条连接的 TCP 拥塞控制．可选．省略时，`dirtls-reality-vision` 使用 `algorithm: bbr`，`reality-vision` 保持系统默认．
+每条连接的 TCP 拥塞控制．可选．省略时，DirTLS 使用 `algorithm: bbr`，否则保持系统默认．
 
-### `type: reality-vision`
+**`ext`**: [`object`](#transport-config-ext)
 
-```yaml typical
-transport:
-  type: reality-vision
-  config:
-    server-name: cover.example.org
-    public-key: '<X25519 public key>'
-    short-id: '<short id>'
-```
-
-```yaml full
-transport:
-  type: reality-vision
-  config:
-    <!-- quote: yaml-reality-client -->
-```
-
-`config` 的字段与 [`dirtls-reality-vision`](#type-dirtls-reality-vision) 相同，有两处区别：
-
-- 不能填写 `splice-secret`．
-- 省略 `tcp-congestion` 时保持系统默认的拥塞控制．
+其他实现不支持的参数．可选．
 
 ### `type: tls`
 
@@ -534,6 +489,25 @@ TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`
 <!-- quote: xhttp-client -->
 
 <!-- quote: adtp/sections-client -->
+
+## `transport.config.ext`
+
+```yaml
+flow: xtls-rprx-vision
+ext:
+  splice-secret: '<splice secret>'      # 启用 DirTLS
+  # <!-- quote: yaml-vision-seed -->
+```
+
+`type: reality` 中不与主流协议兼容的参数．都需要用 `flow` 启用 Vision．
+
+**`splice-secret`**: `string`
+
+DirTLS 的共享拼接密钥，设置后启用 DirTLS．两端都必须是 Calibox，且密钥一致．省略时为标准 REALITY，与 Xray 互通．
+
+**`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
+
+Vision 填充参数．可选．
 
 <!-- quote: vision-seed -->
 

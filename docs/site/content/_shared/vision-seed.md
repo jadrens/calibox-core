@@ -1,4 +1,4 @@
-## `transport.config.vision-seed`
+## `transport.config.ext.vision-seed`
 
 ```yaml
 <!-- quote: yaml-vision-seed -->

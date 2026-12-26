@@ -185,13 +185,13 @@ def check():
                 "listen": f"{addr}:{relay}",
                 "users": [{"uuid": uid}],
                 "transport": {
-                    "type": "dirtls-reality-vision",
+                    "type": "reality",
                     "config": {
                         "server-name": "cover.test",
-                        "splice-secret": secret,
+                        "flow": "xtls-rprx-vision",
                         "target": f"{addr}:{cover}",
                         "private-key": private,
-                        "vision-seed": seed,
+                        "ext": {"splice-secret": secret, "vision-seed": seed},
                     },
                 },
             }
@@ -211,12 +211,12 @@ def check():
                 "port": relay,
                 "uuid": uid,
                 "transport": {
-                    "type": "dirtls-reality-vision",
+                    "type": "reality",
                     "config": {
                         "server-name": "cover.test",
-                        "splice-secret": secret,
+                        "flow": "xtls-rprx-vision",
                         "public-key": public,
-                        "vision-seed": seed,
+                        "ext": {"splice-secret": secret, "vision-seed": seed},
                     },
                 },
             }

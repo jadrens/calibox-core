@@ -2,10 +2,10 @@ use super::{
     limit::LimitFallback,
     parsers::{VerLimit, client_version, enabled, mldsa65_seed, short_id, user_id},
     tcp_cc::tcp_congestion,
-    transport::Transport,
+    transport::{RealityExt, Transport, vision},
 };
 use crate::{
-    RealityServer, Server, ServerMode, TargetTemplateCache,
+    RealityServer, Server, ServerMode, TargetTemplateCache, User as Account,
     encryption::ServerInstance,
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
@@ -28,7 +28,6 @@ pub(super) struct InboundRealityConfig {
     pub(super) server_names: Option<Vec<String>>,
     pub(super) mldsa65_seed: Option<String>,
     pub(super) ver_limit: Option<VerLimit>,
-    pub(super) splice_secret: Option<String>,
     pub(super) target: Option<String>,
     #[serde(default)]
     pub(super) xver: u8,
@@ -38,7 +37,8 @@ pub(super) struct InboundRealityConfig {
     pub(super) short_ids: Option<Vec<String>>,
     pub(super) max_time_diff: Option<u64>,
     pub(super) flow: Option<String>,
-    pub(super) vision_seed: Option<Seed>,
+    #[serde(default)]
+    pub(super) ext: RealityExt,
 }
 
 pub(super) type InboundTransport = Transport<InboundRealityConfig, ServerTransport>;
@@ -47,6 +47,13 @@ pub(super) type InboundTransport = Transport<InboundRealityConfig, ServerTranspo
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) struct UserTransconfOverride {
     flow: Option<String>,
+    #[serde(default)]
+    ext: UserExt,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct UserExt {
     vision_seed: Option<Seed>,
 }
 
@@ -132,22 +139,9 @@ impl Server {
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
-        let with_splice = matches!(
-            c.transport.kind,
-            InboundTransport::DirtlsRealityVision { .. }
-        );
         match c.transport.kind {
-            InboundTransport::DirtlsRealityVision { config: sec }
-            | InboundTransport::RealityVision { config: sec } => {
-                let label = if with_splice {
-                    "dirtls-reality-vision"
-                } else {
-                    "reality-vision"
-                };
-                ensure!(
-                    sec.flow.as_deref().is_none_or(|f| f == "xtls-rprx-vision"),
-                    "invalid inbound flow"
-                );
+            InboundTransport::Reality(sec) => {
+                let default_vision = vision(sec.flow.as_deref())?;
                 ensure!(
                     sec.xver <= 2,
                     "invalid PROXY protocol xver (expected 0, 1, or 2)"
@@ -155,25 +149,13 @@ impl Server {
                 let target = TargetAddr::parse(
                     sec.target
                         .as_deref()
-                        .with_context(|| format!("{label} requires transport.config.target"))?,
+                        .context("reality requires transport.config.target")?,
                 )?;
                 let private_key_raw = sec
                     .private_key
                     .as_deref()
-                    .with_context(|| format!("{label} requires transport.config.private-key"))?;
-                let splice_secret = if with_splice {
-                    Some(
-                        sec.splice_secret.context(
-                            "dirtls-reality-vision requires transport.config.splice-secret",
-                        )?,
-                    )
-                } else {
-                    ensure!(
-                        sec.splice_secret.is_none(),
-                        "reality-vision does not accept splice-secret; use dirtls-reality-vision"
-                    );
-                    None
-                };
+                    .context("reality requires transport.config.private-key")?;
+                let splice_secret = sec.ext.splice_secret;
                 let server_names = match (sec.server_name, sec.server_names) {
                     (Some(name), None) => vec![name],
                     (None, Some(names)) if !names.is_empty() => names,
@@ -246,27 +228,38 @@ impl Server {
                     .map(|seed| mldsa65_seed(seed, &private_key))
                     .transpose()?;
                 let accounts = c.users;
-                let default_seed = sec.vision_seed.unwrap_or_else(Seed::standard).checked()?;
+                let with_seed = sec.ext.vision_seed.is_some();
+                let default_seed = sec
+                    .ext
+                    .vision_seed
+                    .unwrap_or_else(Seed::standard)
+                    .checked()?;
+                let mut any_vision = false;
                 let mut users = HashMap::new();
                 let mut tags = HashMap::new();
                 let mut identity = None;
                 for (index, user) in accounts.into_iter().enumerate() {
-                    ensure!(
-                        user.transconf_override
-                            .as_ref()
-                            .and_then(|s| s.flow.as_deref())
-                            .is_none_or(|f| f == "xtls-rprx-vision"),
-                        "invalid user flow"
-                    );
-                    let seed = match user.transconf_override.and_then(|s| s.vision_seed) {
-                        Some(seed) => seed.checked()?,
-                        None => default_seed.clone(),
+                    let changes = user.transconf_override.unwrap_or_default();
+                    let vision = match changes.flow.as_deref() {
+                        Some(flow) => vision(Some(flow))?,
+                        None => default_vision,
                     };
+                    any_vision |= vision;
+                    let seed = match changes.ext.vision_seed {
+                        Some(seed) => {
+                            ensure!(vision, "a user's vision-seed requires a Vision flow");
+                            Some(seed.checked()?)
+                        }
+                        None => vision.then(|| default_seed.clone()),
+                    };
+                    let account = Account { index, seed };
                     ensure!(
-                        users.insert(user_id(&user.uuid)?, (index, seed)).is_none(),
+                        users.insert(user_id(&user.uuid)?, account).is_none(),
                         "duplicate VLESS identity"
                     );
-                    if let Some(secret) = &splice_secret {
+                    if let Some(secret) = &splice_secret
+                        && vision
+                    {
                         let account =
                             Identity::with_covers(server_names.clone(), secret.clone(), user.uuid)?;
                         ensure!(
@@ -276,6 +269,15 @@ impl Server {
                         identity.get_or_insert(account);
                     }
                 }
+                let with_splice = splice_secret.is_some();
+                ensure!(
+                    any_vision || !with_splice,
+                    "transport.config.ext.splice-secret requires a Vision flow"
+                );
+                ensure!(
+                    any_vision || !with_seed,
+                    "transport.config.ext.vision-seed requires a Vision flow"
+                );
                 let covers = crate::splice::normalize_covers(server_names)?;
                 // `dest` is the primary cover; a handshake overrides it with the matched name.
                 let reality = RealityServerConfig {
@@ -317,11 +319,11 @@ impl Server {
                 for (index, user) in c.users.into_iter().enumerate() {
                     ensure!(
                         user.transconf_override.is_none(),
-                        "user transconf-override is only supported with reality-vision or dirtls-reality-vision"
+                        "user transconf-override is only supported with reality"
                     );
                     ensure!(
                         users
-                            .insert(user_id(&user.uuid)?, (index, Seed::standard()))
+                            .insert(user_id(&user.uuid)?, Account { index, seed: None })
                             .is_none(),
                         "duplicate VLESS identity"
                     );

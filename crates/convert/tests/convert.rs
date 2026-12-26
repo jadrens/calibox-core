@@ -59,7 +59,7 @@ fn xray_outbounds() {
         ["proxy", "ws", "xhttp", "ss", "hy2"]
     );
     let reality = node(&c, "outbounds", "proxy");
-    assert_eq!(reality["transport"]["type"], "dirtls-reality-vision");
+    assert_eq!(reality["transport"]["type"], "reality");
     let cfg = &reality["transport"]["config"];
     assert_eq!(
         cfg["public-key"],
@@ -174,10 +174,6 @@ fn xray_nodes_that_would_not_connect_are_skipped() {
             "unsupported transport grpc",
         ),
         (
-            json!({ "security": "reality", "realitySettings": { "publicKey": "x" } }),
-            "without the xtls-rprx-vision",
-        ),
-        (
             json!({ "network": "tcp", "tcpSettings": { "header": { "type": "http" } } }),
             "fake headers",
         ),
@@ -211,10 +207,10 @@ fn sing_box_outbounds_and_groups() {
 
     let hop = node(&c, "outbounds", "hop");
     assert_eq!(
-        (&hop["port"], &hop["quic"]["hop-ports"]),
+        (&hop["port"], &hop["ext"]["hop-ports"]),
         (&json!(2080), &json!("2080-3000"))
     );
-    assert_eq!(hop["quic"]["hop-interval"], 30);
+    assert_eq!(hop["ext"]["hop-interval"], 30);
     let ss = node(&c, "outbounds", "ss");
     assert_eq!(
         (&ss["type"], &ss["enable-udp"]),
@@ -474,4 +470,32 @@ rules:
         "group with all-invalid filter must fail closed and be pruned"
     );
     assert!(warned(&ec, "ignored invalid filter regex"));
+}
+
+#[test]
+fn reality_without_vision() {
+    let xray = json!({ "tag": "plain", "protocol": "vless", "settings": { "address": "a.example",
+        "port": 443, "id": "00000000-0000-4000-8000-000000000001" }, "streamSettings": {
+        "security": "reality", "realitySettings": { "publicKey": "x", "serverName": "b.example",
+            "enable-ech-splice": true, "spliceSecret": "0123456789abcdef" } } });
+    let c = run(&xray_with(xray));
+    let transport = &node(&c, "outbounds", "plain")["transport"];
+    assert_eq!(transport["type"], "reality");
+    assert!(transport["config"].get("flow").is_none());
+    assert!(transport["config"].get("ext").is_none());
+
+    let clash = |flow: &str| {
+        run(&format!(
+            "proxies:\n- {{name: a, type: vless, server: a.example, port: 443, \
+             uuid: 00000000-0000-4000-8000-000000000001, servername: b.example, flow: {flow}, \
+             reality-opts: {{public-key: x, ech-splice-secret: 0123456789abcdef}}}}\nrules: []"
+        ))
+    };
+    let c = clash("xtls-rprx-vision");
+    let config = &node(&c, "outbounds", "a")["transport"]["config"];
+    assert_eq!(
+        config["ext"],
+        json!({ "splice-secret": "0123456789abcdef" })
+    );
+    assert!(warned(&clash("xtls-rprx-direct"), "unsupported flow"));
 }

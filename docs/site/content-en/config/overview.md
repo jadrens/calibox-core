@@ -445,9 +445,10 @@ inbounds:                                       # Inbound listener list (at leas
   #   #   #   enable-rewrite-host: false        # Rewrite the Host header to the upstream origin hostname (default false)
   #   #   #   enable-x-forwarded: false         # Inject X-Forwarded-For / Proto headers (default false)
   #   #   #   disable-cert-verify: false        # Skip certificate verification for an HTTPS upstream origin (default false)
-  #   quic:                                     # QUIC transport and congestion control parameters
+  #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol
   #     enable-zero-rtt: false                  # Allow QUIC 0-RTT handshake (default false)
   #     # hop-ports: '20000-20010'              # [optional] Port-hopping extra UDP listen port set (expands to at most 256 sockets) [needs root / CAP_NET_BIND_SERVICE if it includes ports < 1024]
+  #   quic:                                     # QUIC transport and congestion control parameters
   #     congestion: bbr                         # Congestion algorithm: bbr (default) | cubic | reno | brutal | force-brutal
   #     bbr-profile: standard                   # BBR tuning profile (only with congestion: bbr): standard (default) | aggressive | conservative
   #     # congestion: brutal                    # [variant] Constant-rate Brutal (or force-brutal, which ignores the peer downlink cap; remove congestion/bbr-profile above, and cwnd cannot be set)
@@ -490,21 +491,21 @@ inbounds:                                       # Inbound listener list (at leas
   #   users:                                    # Authorized user list (at least one)
   #     - uuid: '<user 1 UUID>'                 # User VLESS UUID (or write user: alice to reference a global user)
   #     - uuid: '<user 2 UUID>'                 # Second user VLESS UUID
-  #       transconf-override:                   # [optional] Per-user Vision overrides (only for dirtls-reality-vision / reality-vision)
-  #         flow: xtls-rprx-vision              # Override flow control mode (fixed xtls-rprx-vision)
-  #         vision-seed:                        # Override this user's Vision padding seed
-  #           packets: 1                        # Packets processed in the padding phase (1..=64)
+  #       transconf-override:                   # [optional] Per-user Vision overrides (only for reality)
+  #         flow: xtls-rprx-vision              # Override flow control mode (xtls-rprx-vision, or '' for no Vision)
+  #         ext:                                # [optional] Not compatible with mainstream protocols (needs Vision)
+  #           vision-seed:                      # Override this user's Vision padding seed
+  #             packets: 1                      # Packets processed in the padding phase (1..=64)
   #   transport:                                # Transport layer config (plain tcp when omitted)
-  #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (with zero-copy splice-secret; for standard Xray REALITY use reality-vision and remove splice-secret)
+  #     type: reality                           # Transport type: reality (ext.splice-secret turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision server parameters
   #       enable-tfo: false                     # Enable TCP Fast Open (default false)
-  #       flow: xtls-rprx-vision                # Flow control mode: xtls-rprx-vision (optional, omit or set to this value)
+  #       flow: xtls-rprx-vision                # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision
   #       server-name: cover.example.org        # Single allowed borrowed SNI domain (mutually exclusive with server-names)
   #       # server-names: [cover.example.org, alt.example.org] # [variant] List of allowed borrowed SNI domains (remove server-name)
   #       target: 'cover.example.org:443'       # Real target address used for handshake fallback and certificate template borrowing
   #       private-key: '<X25519 private key>' # REALITY X25519 server private key (Base64URL)
   #       # mldsa65-seed: '<ML-DSA-65 seed>'  # [optional] 32-byte Base64URL seed for post-quantum certificate signing (must differ from private-key)
-  #       splice-secret: '<splice secret>' # DirTLS zero-copy splice shared secret (required only for dirtls-reality-vision; remove for reality-vision)
   #       short-ids: ['<short-id 1>', '']       # Allowed short-id list (even-length hex, 0..=16 chars, at most 16 entries; mutually exclusive with short-id)
   #       # short-id: '<single short-id>'  # [variant] Single allowed short-id (remove short-ids)
   #       max-time-diff: 60000                  # Max allowed client timestamp skew in ms (optional)
@@ -527,17 +528,19 @@ inbounds:                                       # Inbound listener list (at leas
   #             after: 64 KiB                   # Initial byte threshold exempt from limiting
   #             rate: 16 Mbps                   # Sustained rate limit
   #             burst-rate: 32 Mbps             # Burst token bucket rate
-  #       vision-seed:                          # [optional] XTLS Vision handshake-phase length and timing padding
-  #         packets: 2                          # Initial packets to pad (0..=64)
-  #         regular-min: 8                      # Min random padding bytes for regular packets (0..=2048)
-  #         regular-max: 16                     # Max random padding bytes for regular packets (regular-min..=2048, default 256)
-  #         long-min: 16                        # Min random padding bytes for long packets (0..=2048)
-  #         long-max: 32                        # Max random padding bytes for long packets (long-min..=2048, default 512)
-  #         delay-min-ms: 0                     # Random delay lower bound in ms (0..=100)
-  #         delay-max-ms: 1                     # Random delay upper bound in ms (delay-min-ms..=100)
-  #         interval-ms: 1                      # Fragment send interval in ms (0..=100)
-  #         scheme: ['0=128-256', '1=256', 'stop=2'] # Exact per-packet frame size ranges and stop count by packet index (0..=63, size <= 8192)
-  #       # tcp-congestion:                     # [optional] Per-connection TCP congestion control (dirtls-reality-vision & reality-vision, independent per side; omitted = bbr on dirtls, system default on plain reality)
+  #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
+  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (turns on DirTLS, same on both ends)
+  #         vision-seed:                        # [optional] XTLS Vision handshake-phase length and timing padding
+  #           packets: 2                        # Initial packets to pad (0..=64)
+  #           regular-min: 8                    # Min random padding bytes for regular packets (0..=2048)
+  #           regular-max: 16                   # Max random padding bytes for regular packets (regular-min..=2048, default 256)
+  #           long-min: 16                      # Min random padding bytes for long packets (0..=2048)
+  #           long-max: 32                      # Max random padding bytes for long packets (long-min..=2048, default 512)
+  #           delay-min-ms: 0                   # Random delay lower bound in ms (0..=100)
+  #           delay-max-ms: 1                   # Random delay upper bound in ms (delay-min-ms..=100)
+  #           interval-ms: 1                    # Fragment send interval in ms (0..=100)
+  #           scheme: ['0=128-256', '1=256', 'stop=2'] # Exact per-packet frame size ranges and stop count by packet index (0..=63, size <= 8192)
+  #       # tcp-congestion:                     # [optional] Per-connection TCP congestion control (independent per side; omitted = bbr on dirtls, system default on plain reality)
   #       #   algorithm: bbr                    # Algorithm: bbr (default) | brutal | system
   #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
   #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane
@@ -847,10 +850,11 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
   #   enable-udp: true                          # Relay UDP over QUIC Datagram (default true)
-  #   quic:                                     # QUIC congestion and window tuning (fields and ranges as for inbound local-hy2.quic)
+  #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol
   #     enable-zero-rtt: false                  # Enable QUIC 0-RTT (default false; Chrome Parrot is disabled automatically when enabled)
   #     # hop-ports: '443,20000-20010'          # [optional] Client port-hopping target port set
   #     # hop-interval: 30                      # [optional] Port-hop interval in seconds (>= 5, default 30, requires hop-ports)
+  #   quic:                                     # QUIC congestion and window tuning (fields and ranges as for inbound local-hy2.quic)
   #     congestion: bbr                         # Congestion algorithm: bbr (default) | cubic | reno | brutal | force-brutal
   #     bbr-profile: aggressive                 # BBR profile: standard (default) | aggressive | conservative
   #     init-stream-receive-window: 1048576     # Initial per-stream receive window in bytes
@@ -901,29 +905,30 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   # xudp-max-sessions: 16                   # [optional] Max concurrent UDP sessions per connection in multi-session mode (1..=65535, default 16)
   #   enable-udp: true                          # Relay UDP over XUDP (default true)
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
-  #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (for a standard Xray server use reality-vision instead and remove splice-secret)
+  #     type: reality                           # Transport type: reality (ext.splice-secret turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision client parameters
   #       enable-tfo: false                     # Enable TCP Fast Open (default false)
-  #       flow: xtls-rprx-vision-udp443         # Flow control: xtls-rprx-vision-udp443 (default, allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
+  #       flow: xtls-rprx-vision-udp443         # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision-udp443 (allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
   #       server-name: cover.example.org        # Camouflage target SNI domain to borrow
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)
   #       # mldsa65-verify: '<ML-DSA-65 public key>' # [optional] 1952-byte Base64URL post-quantum public key for verifying the server certificate signature
   #       short-id: '<short-id>'                # REALITY short-id (even-length hex, 0..=16 chars)
-  #       splice-secret: '<splice secret>' # DirTLS zero-copy splice secret (required only for dirtls-reality-vision; remove for reality-vision)
   #       enable-x25519mlkem768: true           # Offer X25519MLKEM768 hybrid post-quantum key exchange first in ClientHello (default false)
   #       # client-fingerprint: chrome          # [optional] Browser to emulate for the TLS fingerprint (currently only chrome, the default)
   #       # client-ver: '26.3.27'               # [optional] Client version written to the REALITY SessionId for server-side ver-limit checks
-  #       vision-seed:                          # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
-  #         packets: 2                          # Number of initial packets to pad
-  #         regular-min: 8                      # Min padding bytes for regular packets
-  #         regular-max: 16                     # Max padding bytes for regular packets
-  #         long-min: 16                        # Min padding bytes for long packets
-  #         long-max: 32                        # Max padding bytes for long packets
-  #         delay-min-ms: 0                     # Random delay lower bound in ms
-  #         delay-max-ms: 1                     # Random delay upper bound in ms
-  #         interval-ms: 1                      # Fragment interval in ms
-  #         scheme: ['0=128-256', 'stop=2']     # Frame size and stop-packet scheme
-  #       # tcp-congestion:                     # [optional] Outbound per-connection TCP congestion control (dirtls-reality-vision & reality-vision, independent per side; omitted = bbr on dirtls, system default on plain reality)
+  #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
+  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (turns on DirTLS, same on both ends)
+  #         vision-seed:                        # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
+  #           packets: 2                        # Number of initial packets to pad
+  #           regular-min: 8                    # Min padding bytes for regular packets
+  #           regular-max: 16                   # Max padding bytes for regular packets
+  #           long-min: 16                      # Min padding bytes for long packets
+  #           long-max: 32                      # Max padding bytes for long packets
+  #           delay-min-ms: 0                   # Random delay lower bound in ms
+  #           delay-max-ms: 1                   # Random delay upper bound in ms
+  #           interval-ms: 1                    # Fragment interval in ms
+  #           scheme: ['0=128-256', 'stop=2']   # Frame size and stop-packet scheme
+  #       # tcp-congestion:                     # [optional] Outbound per-connection TCP congestion control (independent per side; omitted = bbr on dirtls, system default on plain reality)
   #       #   algorithm: bbr                    # Algorithm: bbr (default) | brutal | system
   #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
   #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane

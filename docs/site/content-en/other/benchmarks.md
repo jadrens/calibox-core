@@ -14,7 +14,7 @@ Except for the DirTLS section, all results are for ADTP and come from two versio
 
 Commit `d10e7b2` on `main`, 2026-12-22, `tests/interop/dirtls_bench.py`. The table shows the median of 5 rounds, with minimum–maximum in parentheses.
 
-| Metric | Direct | `dirtls-reality-vision` | `reality-vision` | Xray REALITY + Vision |
+| Metric | Direct | DirTLS | REALITY + Vision | Xray REALITY + Vision |
 | --- | :---: | :---: | :---: | :---: |
 | First byte on a new connection, 50 ms RTT (ms) | 155.5 (153.9–158.5) | **159.5** (156.9–166.6) | 211.9 (209.6–215.9) | 214.0 (211.1–222.6) |
 | Download, 1 connection (Gbps) | 10.4 (9.1–10.6) | 9.1 (8.3–9.3) | 10.1 (8.6–10.3) | 8.8 (7.8–9.4) |

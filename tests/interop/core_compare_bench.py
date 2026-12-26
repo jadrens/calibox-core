@@ -744,14 +744,14 @@ def make_configs(work, engine, scenario, ctx_data):
                     "name": "vl-in", "type": "vless", "listen": f"{HOST}:{sp}",
                     "enable-udp": True,
                     "transport": {
-                        "type": "dirtls-reality-vision",
+                        "type": "reality",
                         "config": {
                             "flow": "xtls-rprx-vision",
                             "target": f"{HOST}:{ctx_data['cover_port']}",
                             "server-name": "localhost",
                             "private-key": ctx_data["x25519_priv"],
                             "short-ids": [sid],
-                            "splice-secret": splice_sec,
+                            "ext": {"splice-secret": splice_sec},
                         },
                     },
                     "users": [{"uuid": uid}],
@@ -767,13 +767,13 @@ def make_configs(work, engine, scenario, ctx_data):
                     "uuid": uid,
                     "enable-udp": True,
                     "transport": {
-                        "type": "dirtls-reality-vision",
+                        "type": "reality",
                         "config": {
                             "flow": "xtls-rprx-vision-udp443",
                             "public-key": ctx_data["x25519_pub"],
                             "short-id": sid,
                             "server-name": "localhost",
-                            "splice-secret": splice_sec,
+                            "ext": {"splice-secret": splice_sec},
                         },
                     },
                 }],

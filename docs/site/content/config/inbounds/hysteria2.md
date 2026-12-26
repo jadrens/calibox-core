@@ -32,10 +32,11 @@ inbounds:
       # - user: alice                           # 或引用顶层 users
     # enable-udp: true                          # 转发 UDP．默认：true
     # udp-idle-timeout: 60                      # 秒，2-600．默认：60
-    # <!-- quote: yaml-hy2-quic -->
-    #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
+    # ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
     #   enable-zero-rtt: false                  # 接受首包中的数据．默认：false
     #   # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
+    # <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
 
     tls:                                          # 必填
       <!-- quote: yaml-tls-server -->
@@ -102,6 +103,10 @@ UDP 会话的空闲超时，单位为秒．默认为 `60`，取值范围为 `2�
 **`security`**: [`object`](#security)
 
 混淆或伪装配置．默认为 `{ type: none }`．
+
+**`ext`**: [`object`](#ext)
+
+超出 Hysteria 2 基本协议的参数．可选．
 
 **`quic`**: [`object`](#quic)
 
@@ -195,8 +200,6 @@ quic:
 ```yaml full
 <!-- quote: yaml-hy2-quic -->
   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
-  enable-zero-rtt: false                  # 接受首包中的数据．默认：false
-  # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
 ```
 
 <!-- quote: hy2-quic -->
@@ -204,6 +207,16 @@ quic:
 **`disable-chrome-parrot`**: `boolean`
 
 是否关闭 Chrome 指纹模拟．该功能只能在客户端使用，因此服务端必须设为 `true` 或省略．
+
+## `ext`
+
+```yaml
+ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
+  enable-zero-rtt: false                  # 接受首包中的数据．默认：false
+  # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
+```
+
+超出 Hysteria 2 基本协议的参数，对端不一定支持．
 
 **`enable-zero-rtt`**: `boolean`
 

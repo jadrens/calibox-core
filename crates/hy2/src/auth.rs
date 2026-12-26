@@ -197,7 +197,7 @@ pub async fn server(
             accepted = conn.accept_bi(), if !accept_closed && h3_bi_tx.capacity() > 0 && peek_tasks.len() < MAX_EARLY_PENDING => {
                 match accepted {
                     Ok((send, recv)) => {
-                        if !config.quic.enable_zero_rtt {
+                        if !config.ext.enable_zero_rtt {
                             let _ = h3_bi_tx.try_send(Ok(ServerBidi::new(send, recv, Bytes::new())));
                         } else {
                             let rx = authed_rx.clone();

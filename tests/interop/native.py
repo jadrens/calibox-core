@@ -360,7 +360,8 @@ def native_hy2():
         auth = secrets.token_hex(16)
         relay = port()
         shared = {'type': 'hy2',
-                  'quic': {'enable-zero-rtt': True, 'congestion': 'bbr', 'max-idle-timeout': 30,
+                  'ext': {'enable-zero-rtt': True},
+                  'quic': {'congestion': 'bbr', 'max-idle-timeout': 30,
                            'keep-alive-period': 8, 'max-incoming-streams': 32,
                            'max-stream-receive-window': 1048576, 'disable-gso': True}}
         ca = f'/proc/{os.getpid()}/fd/{cert}'
@@ -375,18 +376,18 @@ def native_hy2():
         validate(config, True)
         extended = {'security': {'type': 'obfs', 'config': {'type': 'salamander', 'password': secrets.token_hex(8)}}}
         masq = {'type': 'proxy', 'url': 'http://127.0.0.1:1444', 'enable-rewrite-host': True}
-        hop = {'quic': shared['quic'] | {'hop-ports': '20000-20001'}}
+        hop = {'ext': shared['ext'] | {'hop-ports': '20000-20001'}}
         listener_obfs = inbound | extended | hop
         listener_masq = inbound | hop | {'security': {'type': 'masque', 'config': masq}}
         node = outbound | extended | {
-            'quic': hop['quic'] | {'hop-interval': 5, 'enable-zero-rtt': False},
+            'ext': hop['ext'] | {'hop-interval': 5, 'enable-zero-rtt': False},
             'tls': outbound['tls'] | {'pin-sha256': secrets.token_hex(32)}}
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node]), True)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_masq], outbounds=[node]), True)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs | {'masquerade': masq}], outbounds=[node]), False)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_masq | {'obfs': extended['security']['config']}], outbounds=[node]), False)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node | {'security': {'type': 'masque'}}]), False)
-        for invalid in [{'tls': outbound['tls'] | {'disable-cert-verify': True}}, {'quic': {'hop-interval': 10}},
+        for invalid in [{'tls': outbound['tls'] | {'disable-cert-verify': True}}, {'ext': {'hop-interval': 10}},
                         {'tls': {'pin-sha256': 'invalid'}}, {'sni': 'localhost'},
                         {'version': 1}, {'version': 2}, {'quic': {'congestion': 'reno', 'bbr-profile': 'aggressive'}},
                         {'quic': {'congestion': 'brutal'}}, {'quic': {'brutal': {'up': '10 Mbps'}}},
@@ -395,7 +396,7 @@ def native_hy2():
             validate(dict(config, outbounds=[outbound | invalid]), False)
         verify_account(entry, config)
         for profile in ('standard', 'aggressive', 'brutal', 'force-brutal'):
-            shared['quic']['enable-zero-rtt'] = profile == 'standard'
+            shared['ext']['enable-zero-rtt'] = profile == 'standard'
             if profile in ('brutal', 'force-brutal'):
                 shared['quic'].pop('bbr-profile', None)
                 shared['quic'].update({'congestion': profile,
@@ -425,9 +426,9 @@ def many_nodes():
         key = x25519.X25519PrivateKey.generate().public_key()
         nodes.append({'type': 'vless', 'name': f'v{i}', 'server': LOCAL, 'port': port(),
                       'uuid': str(uuid.uuid4()),
-                      'transport': {'type': 'dirtls-reality-vision', 'config': {
+                      'transport': {'type': 'reality', 'config': {
                           'public-key': encode(key.public_bytes_raw()), 'server-name': 'cover.test',
-                          'splice-secret': secrets.token_hex(16)}}})
+                          'flow': 'xtls-rprx-vision', 'ext': {'splice-secret': secrets.token_hex(16)}}}})
     config = {'dns': {'enable': False}, 'outbounds': nodes, 'route': ['MATCH,REJECT'],
               'inbounds': [{'name': 'app', 'type': 'socks5', 'listen': f'{LOCAL}:{port()}'}]}
     validate(config, True)
@@ -522,32 +523,32 @@ def vision():
         relay = port()
         sk = x25519.X25519PrivateKey.generate()
         def user_transport(seed):
-            return {'type': 'dirtls-reality-vision', 'config': {'vision-seed': seed}}
+            return {'type': 'reality', 'config': {'flow': 'xtls-rprx-vision', 'ext': {'vision-seed': seed}}}
 
         splice_sec = secrets.token_hex(18)
         identity = str(uuid.uuid4())
         short_id = secrets.token_hex(6)
         inbound = {
             'type': 'vless', 'name': 'relay', 'listen': f'{LOCAL}:{relay}',
-            'users': [{'uuid': str(uuid.uuid4())}, {'uuid': identity, 'transconf-override': {'vision-seed': {'scheme': ['0=128-256', 'stop=2']}}}],
+            'users': [{'uuid': str(uuid.uuid4())}, {'uuid': identity, 'transconf-override': {'ext': {'vision-seed': {'scheme': ['0=128-256', 'stop=2']}}}}],
             'transport': {
-                'type': 'dirtls-reality-vision',
+                'type': 'reality',
                 'config': {
-                    'enable-tfo': True, 'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'enable-tfo': True, 'server-name': 'cover.test', 'flow': 'xtls-rprx-vision',
                     'target': f'{LOCAL}:{cover.getsockname()[1]}',
                     'private-key': encode(sk.private_bytes_raw()), 'short-ids': [short_id],
-                    'vision-seed': {'packets': 2, 'regular-max': 48},
+                    'ext': {'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
                 },
             },
         }
         outbound = {
             'type': 'vless', 'name': 'relay-out', 'server': LOCAL, 'port': relay, 'uuid': identity,
             'transport': {
-                'type': 'dirtls-reality-vision',
+                'type': 'reality',
                 'config': {
-                    'enable-tfo': True, 'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'enable-tfo': True, 'server-name': 'cover.test', 'flow': 'xtls-rprx-vision',
                     'public-key': encode(sk.public_key().public_bytes_raw()), 'short-id': short_id,
-                    'vision-seed': {'packets': 2, 'regular-max': 48},
+                    'ext': {'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
                 },
             },
         }
@@ -555,12 +556,13 @@ def vision():
         validate(config, True)
         for invalid in [{'packets': 65}, {'packets': 2, 'long-max': 2049}, {'scheme': ['private-marker']},
                         {'packets': 1, 'delay-max-ms': 101}, {'regular-min': 1, 'regular-max': 0, 'packets': 1}]:
-            bad_tr = {'type': 'dirtls-reality-vision', 'config': outbound['transport']['config'] | {'vision-seed': invalid}}
+            bad_tr = {'type': 'reality', 'config': outbound['transport']['config'] | {
+                'ext': {'splice-secret': splice_sec, 'vision-seed': invalid}}}
             validate(dict(config, outbounds=[outbound | {'transport': bad_tr}]), False)
-        for invalid in [{'vision-seed': {'packets': 2}}, {'transport': 'dirtls-reality-vision'},
+        for invalid in [{'vision-seed': {'packets': 2}}, {'transport': 'reality'},
                         {'transport': user_transport({'packets': 2}) | {'type': 'unsupported'}}]:
             validate(dict(config, outbounds=[outbound | invalid]), False)
-        no_seed_tr = {'type': 'dirtls-reality-vision', 'config': {k: v for k, v in outbound['transport']['config'].items() if k != 'vision-seed'}}
+        no_seed_tr = {'type': 'reality', 'config': outbound['transport']['config'] | {'ext': {'splice-secret': splice_sec}}}
         validate(dict(config, outbounds=[outbound | {'transport': no_seed_tr}]), True)
         for _ in range(24):
             threading.Thread(target=serve, daemon=True).start()

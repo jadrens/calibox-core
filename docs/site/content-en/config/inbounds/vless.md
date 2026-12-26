@@ -8,44 +8,23 @@ tag: inbounds
 
 # VLESS inbound
 
-```yaml typical dirtls-reality-vision
+```yaml typical reality
 <!-- quote: yaml-vless-inbound-typical -->
     transport:
-      type: dirtls-reality-vision
-      config:
-        server-names: [cover.example.org]
-        target: 'cover.example.org:443'       # Website shown to others
-        private-key: '<X25519 private key>'
-        splice-secret: '<splice secret>'
-        short-ids: ['<short id>']
-```
-
-```yaml full dirtls-reality-vision
-<!-- quote: yaml-vless-inbound -->
-
-    transport:
-      type: dirtls-reality-vision
-      config:
-        splice-secret: '<splice secret>'        # Same as in the client. Required
-        <!-- quote: yaml-reality-server -->
-```
-
-```yaml typical reality-vision
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      type: reality-vision
+      type: reality
       config:
         server-names: [cover.example.org]
         target: 'cover.example.org:443'       # Website shown to others
         private-key: '<X25519 private key>'
         short-ids: ['<short id>']
+        flow: xtls-rprx-vision
 ```
 
-```yaml full reality-vision
+```yaml full reality
 <!-- quote: yaml-vless-inbound -->
 
     transport:
-      type: reality-vision
+      type: reality
       config:
         <!-- quote: yaml-reality-server -->
 ```
@@ -229,7 +208,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 The users allowed to connect. Required. Must not be empty. Each item is either a `uuid` or a `user` reference to the top-level [`users`](/docs/config/users/), whose `uuid` is used.
 
-With REALITY transports, an item can also set `transconf-override` to override `flow` and `vision-seed` for that user.
+With `reality`, an item can also set `transconf-override` to override `flow` and `ext.vision-seed` for that user. `flow: ''` turns Vision off for the user.
 
 **`decryption`**: `string`
 
@@ -259,8 +238,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 | `type` | Use |
 | --- | --- |
-| [`dirtls-reality-vision`](#type-dirtls-reality-vision) | Borrows a real site's TLS handshake, so no certificate is needed. Use it when both ends run Calibox |
-| [`reality-vision`](#type-reality-vision) | Standard REALITY with Vision. Works with Xray |
+| [`reality`](#type-reality) | Borrows a real site's TLS handshake, so no certificate is needed. Works with Xray. DirTLS can be turned on when both ends run Calibox |
 | [`tls`](#type-tls) | TLS with your own certificate |
 | [`ws`](#type-ws) | WebSocket without TLS, for use behind a reverse proxy or CDN |
 | [`wss`](#type-wss) | WebSocket over TLS |
@@ -274,24 +252,23 @@ This field goes into the `config` of every type except `adtp-*`:
 
 Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
 
-### `type: dirtls-reality-vision`
+### `type: reality`
 
 ```yaml typical
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
     server-names: [cover.example.org]
     target: 'cover.example.org:443'       # Website shown to others
     private-key: '<X25519 private key>'
-    splice-secret: '<splice secret>'
     short-ids: ['<short id>']
+    flow: xtls-rprx-vision
 ```
 
 ```yaml full
 transport:
-  type: dirtls-reality-vision
+  type: reality
   config:
-    splice-secret: '<splice secret>'        # Same as in the client. Required
     <!-- quote: yaml-reality-server -->
 ```
 
@@ -307,17 +284,13 @@ The fallback target, which also serves as the certificate template. Required. Ac
 
 The X25519 private key, in Base64URL. Required.
 
-**`splice-secret`**: `string`
-
-The shared splice secret. Required for `dirtls-reality-vision`. It must be omitted for `reality-vision`.
-
 **`short-id` / `short-ids`**: `string` / `list of strings`
 
 The short IDs that clients may use. Only one of the two fields can be set. Each is a hex string of even length with `0–16` characters. The default is one empty ID. If neither field is set, the `short-id` of the referenced users is added. Otherwise it must be in the list.
 
 **`flow`**: `string`
 
-The flow control mode. Optional. The only available value is `xtls-rprx-vision`.
+The flow control mode. It must match the client. Optional. `xtls-rprx-vision` turns on Vision. If omitted, there is no Vision: REALITY encrypts all data, and nothing is ever copied directly.
 
 **`mldsa65-seed`**: `string`
 
@@ -344,37 +317,13 @@ Fallback targets for connections that are not valid clients. Optional. The most 
 - `xver`: the PROXY protocol version. Default value is `0`.
 - `rxcap`, `txcap`: the rate limits for data from the visitor and to the visitor. Optional. Each contains `after` (how much is sent before the limit applies), `rate` and `burst-rate` (default: same as `rate`). Rates look like `10 Mbps` or `1 MiB/s`. A plain integer is bytes per second.
 
-**`vision-seed`**: [`object`](#transport-config-vision-seed)
-
-The Vision padding settings. Optional. Both transports support this option.
-
 **`tcp-congestion`**: [`object`](#transport-config-tcp-congestion)
 
-TCP congestion control for each connection. Optional. If not specified, `dirtls-reality-vision` uses `algorithm: bbr` and `reality-vision` keeps the OS default. Both transports support this option.
+TCP congestion control for each connection. Optional. If not specified, DirTLS uses `algorithm: bbr`, and otherwise the OS default is kept.
 
-### `type: reality-vision`
+**`ext`**: [`object`](#transport-config-ext)
 
-```yaml typical
-transport:
-  type: reality-vision
-  config:
-    server-names: [cover.example.org]
-    target: 'cover.example.org:443'       # Website shown to others
-    private-key: '<X25519 private key>'
-    short-ids: ['<short id>']
-```
-
-```yaml full
-transport:
-  type: reality-vision
-  config:
-    <!-- quote: yaml-reality-server -->
-```
-
-`config` takes the same fields as [`dirtls-reality-vision`](#type-dirtls-reality-vision), with two differences:
-
-- `splice-secret` must not be set.
-- Without `tcp-congestion`, the OS default congestion control is kept.
+Settings that other implementations do not have. Optional.
 
 ### `type: tls`
 
@@ -521,6 +470,25 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 <!-- quote: xhttp-server -->
 
 <!-- quote: adtp/sections-server -->
+
+## `transport.config.ext`
+
+```yaml
+flow: xtls-rprx-vision
+ext:
+  splice-secret: '<splice secret>'      # Turns on DirTLS
+  # <!-- quote: yaml-vision-seed -->
+```
+
+Settings of `type: reality` that are not compatible with mainstream protocols. All of them need Vision, which `flow` turns on.
+
+**`splice-secret`**: `string`
+
+The shared splice secret, which turns on DirTLS. Both ends must run Calibox and use the same secret. If omitted, this is standard REALITY, which works with Xray.
+
+**`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
+
+The Vision padding settings. Optional.
 
 <!-- quote: vision-seed -->
 

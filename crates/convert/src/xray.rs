@@ -431,10 +431,6 @@ fn vless_stream(
             }
         }
         "reality" => {
-            // The core always speaks Vision over REALITY, which such a server refuses.
-            if !text(p, "flow").is_some_and(|f| f.starts_with("xtls-rprx-vision")) {
-                return Err("REALITY without the xtls-rprx-vision flow is not supported".to_owned());
-            }
             let empty = Object::new();
             let src = object(stream, "realitySettings").unwrap_or(&empty);
             let mut reality = Object::new();

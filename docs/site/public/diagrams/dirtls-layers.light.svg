@@ -21,14 +21,14 @@
 <text x="306" y="172.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#6d778a">0 填充 · 1 结束 · 2 Direct 穿透</text>
 <text x="0" y="228" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">L1</text>
 <text x="0" y="245" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">transport.type</text>
-<rect x="116" y="206" width="318" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="116" y="206" width="155" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
 <rect x="116" y="216" width="3" height="28" rx="1.5" fill="#d4a87a" stroke="none" stroke-width="1"/>
-<text x="130" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">dirtls-reality-vision</text>
-<text x="130" y="244" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">splice + UpgradeTag</text>
-<rect x="442" y="206" width="155" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<rect x="442" y="216" width="3" height="28" rx="1.5" fill="#d4a87a" stroke="none" stroke-width="1"/>
-<text x="456" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">reality-vision</text>
-<text x="456" y="244" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">标准 REALITY</text>
+<text x="130" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">reality</text>
+<text x="130" y="244" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">Vision 由 flow 控制</text>
+<rect x="279" y="206" width="318" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="279" y="216" width="3" height="28" rx="1.5" fill="#d4a87a" stroke="none" stroke-width="1"/>
+<text x="293" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#99683a">reality + ext</text>
+<text x="293" y="244" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">DirTLS: splice + UpgradeTag</text>
 <rect x="605" y="206" width="155" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
 <rect x="605" y="216" width="3" height="28" rx="1.5" fill="#7ba4d9" stroke="none" stroke-width="1"/>
 <text x="619" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#3f6ea8">tls</text>

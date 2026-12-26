@@ -255,5 +255,5 @@ outbounds:
 - `direct`、`direct-lab`、`reject` 和 `adtp-*` 出站不能设置 `dialer-proxy`．除 `reject` 外都可以作为前置跳．
 - `http` 和 `https` 只支持 TCP．
 - `socks5` 的 UDP 以及 `ss`、`ss2022` 的原生 UDP 要求前置跳支持 UDP．
-- 设置了 `quic.hop-ports` 的 `hy2` 不能用于链式代理，因为端口跳跃需要自己的 UDP 套接字．
+- 设置了 `ext.hop-ports` 的 `hy2` 不能用于链式代理，因为端口跳跃需要自己的 UDP 套接字．
 - `tcp-plug-sip003` 的前置跳只能是 `DIRECT`．

@@ -48,4 +48,4 @@ pub(crate) use outbound::{OutboundMode, RealityOutbound};
 pub(crate) use probe::record;
 pub(crate) use probe::{Guards, TargetTemplateCache};
 pub(crate) use relay::{ActivityIo, HalfCloseActivity, join_half_close};
-pub(crate) use server::{RealityServer, ServerMode};
+pub(crate) use server::{RealityServer, ServerMode, User};

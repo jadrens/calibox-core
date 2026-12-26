@@ -14,7 +14,7 @@ sidebar_position: 2
 
 `main` 提交 `d10e7b2`，2026-12-22，`tests/interop/dirtls_bench.py`．表中为 5 轮的中位数，括号内为最小值–最大值．
 
-| 指标 | 直连 | `dirtls-reality-vision` | `reality-vision` | Xray REALITY + Vision |
+| 指标 | 直连 | DirTLS | REALITY + Vision | Xray REALITY + Vision |
 | --- | :---: | :---: | :---: | :---: |
 | 新连接首字节，50 ms RTT（ms） | 155.5 (153.9–158.5) | **159.5** (156.9–166.6) | 211.9 (209.6–215.9) | 214.0 (211.1–222.6) |
 | 下载，1 连接（Gbps） | 10.4 (9.1–10.6) | 9.1 (8.3–9.3) | 10.1 (8.6–10.3) | 8.8 (7.8–9.4) |

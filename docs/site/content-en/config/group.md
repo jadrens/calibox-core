@@ -255,5 +255,5 @@ Proxy chains have these limits:
 - `direct`, `direct-lab`, `reject` and `adtp-*` outbounds cannot set `dialer-proxy`. All of them except `reject` can be used as an upstream hop.
 - `http`/`https` outbounds carry TCP only.
 - UDP over `socks5` and native UDP over `ss`/`ss2022` require upstream hops that support UDP.
-- `hy2` with `quic.hop-ports` cannot be chained, because port hopping needs a UDP socket of its own.
+- `hy2` with `ext.hop-ports` cannot be chained, because port hopping needs a UDP socket of its own.
 - `tcp-plug-sip003` only works with `DIRECT` as the upstream hop.

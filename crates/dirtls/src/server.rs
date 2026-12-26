@@ -38,8 +38,15 @@ const TARGET_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const TARGET_SEPARATE_RECORD_IDLE: Duration = Duration::from_millis(150);
 const TARGET_CACHE_MAX_ENTRIES: usize = 64;
 
+#[derive(Clone)]
+pub(crate) struct User {
+    pub(crate) index: usize,
+    /// The Vision padding. A user without it gets no Vision, and thus no direct copy.
+    pub(crate) seed: Option<Seed>,
+}
+
 pub struct Server {
-    pub(crate) users: HashMap<Id, (usize, Seed)>,
+    pub(crate) users: HashMap<Id, User>,
     pub(crate) decryption: Option<Arc<encryption::ServerInstance>>,
     pub(crate) udp: bool,
     pub(crate) tfo: bool,
@@ -231,11 +238,8 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn identity(&self) -> &Identity {
         match &self.mode {
-            ServerMode::Reality(r) => r
-                .identity
-                .as_ref()
-                .expect("expected dirtls-reality-vision server"),
-            ServerMode::Standard(_) => panic!("expected dirtls-reality-vision server"),
+            ServerMode::Reality(r) => r.identity.as_ref().expect("expected a REALITY server"),
+            ServerMode::Standard(_) => panic!("expected a REALITY server"),
         }
     }
 
@@ -243,7 +247,7 @@ impl Server {
     pub(crate) fn reality(&self) -> &RealityServerConfig {
         match &self.mode {
             ServerMode::Reality(r) => &r.reality,
-            ServerMode::Standard(_) => panic!("expected dirtls-reality-vision server"),
+            ServerMode::Standard(_) => panic!("expected a REALITY server"),
         }
     }
 
@@ -256,7 +260,7 @@ impl Server {
     ) -> Result<Vec<bytes::Bytes>> {
         match &self.mode {
             ServerMode::Reality(r) => Self::probe_target_template(r, sni, source, local).await,
-            ServerMode::Standard(_) => anyhow::bail!("expected dirtls-reality-vision server"),
+            ServerMode::Standard(_) => anyhow::bail!("expected a REALITY server"),
         }
     }
 
@@ -267,7 +271,7 @@ impl Server {
     ) -> Result<(RealityServerConnection, String)> {
         match &self.mode {
             ServerMode::Reality(r) => Self::validate_reality_with(r, bytes),
-            ServerMode::Standard(_) => anyhow::bail!("expected dirtls-reality-vision server"),
+            ServerMode::Standard(_) => anyhow::bail!("expected a REALITY server"),
         }
     }
 
@@ -539,9 +543,21 @@ impl Server {
             vless::accept_standard(self, &mut vstream, source, inbound.clone()),
         )
         .await??;
+        Self::serve_command(vstream, user, cmd, source, inbound, handler).await
+    }
+
+    /// Relays a connection without Vision.
+    async fn serve_command(
+        vstream: vless::VlessStream,
+        user: usize,
+        cmd: vless::StandardCommand,
+        source: SocketAddr,
+        inbound: String,
+        handler: Arc<dyn Handler>,
+    ) -> Result<()> {
         match cmd {
             vless::StandardCommand::Tcp(flow) => {
-                let mut client_stream = vstream.into_raw()?;
+                let mut client_stream = vstream.into_stream();
                 let (mut upstream, close) = match handler.open_tcp(flow).await {
                     Ok(session) => session,
                     Err(error) => {
@@ -560,7 +576,7 @@ impl Server {
                 Ok(())
             }
             vless::StandardCommand::Udp(flow) => {
-                let mut stream = vstream.into_raw()?;
+                let mut stream = vstream.into_stream();
                 let result = vless::serve_udp_stream(&mut stream, flow, handler).await;
                 if result.is_err() {
                     close_gracefully(stream).await;
@@ -657,8 +673,8 @@ impl Server {
                 let seed = self
                     .users
                     .values()
-                    .find(|(user, _)| *user == opened.user)
-                    .map(|(_, seed)| seed.clone());
+                    .find(|user| user.index == opened.user)
+                    .and_then(|user| user.seed.clone());
                 let (id, keys, seed) = match (opened.upgrade, seed) {
                     (Some(keys), Some(seed)) => (keys.vision, Some(keys), seed),
                     _ => (Id::default(), None, Seed::default()),
@@ -798,6 +814,9 @@ impl Server {
                             vless::Xudp::new(stream, id, *seed, false)
                                 .serve(source, inbound, handler, user)
                                 .await
+                        }
+                        vless::AcceptOutcome::Standard(user, cmd) => {
+                            Self::serve_command(stream, user, cmd, source, inbound, handler).await
                         }
                         vless::AcceptOutcome::Fallback(initial) => {
                             let Some(rule) = fallback::select_vless_fallback(

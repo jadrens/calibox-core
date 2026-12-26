@@ -7,7 +7,7 @@ inbounds:
       - uuid: '<UUID>'                          # Must be unique
         # transconf-override:                   # For this user, only with REALITY. Default: none
         #   flow: xtls-rprx-vision              # Default: same as config
-        #   vision-seed: { packets: 2 }         # Default: same as config
+        #   ext: { vision-seed: { packets: 2 } }# Default: same as config
       # - user: alice                           # Or refer to the top-level users
     # decryption: none                          # none | mlkem768x25519plus string. Default: none
     # enable-udp: true                          # Default: true

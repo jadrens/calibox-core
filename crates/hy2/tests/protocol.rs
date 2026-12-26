@@ -223,13 +223,13 @@ async fn resumable(
 ) -> Result<(Fixture, Outbound, Arc<Seen>, JoinHandle<Result<()>>)> {
     let fixture = Fixture::new()?;
     let quic = json!({
-        "enable-zero-rtt": true,
         "max-idle-timeout": 4,
         "disable-path-mtu-discovery": true,
     });
-    let (seen, server) = fixture.serve(fixture.inbound(json!({"quic": quic.clone()}))?);
+    let (seen, server) = fixture
+        .serve(fixture.inbound(json!({"quic": quic.clone(), "ext": {"enable-zero-rtt": true}}))?);
     let link = delayed_link(fixture.port, ONE_WAY).await?;
-    let mut config = json!({"port": link, "quic": quic});
+    let mut config = json!({"port": link, "quic": quic, "ext": {"enable-zero-rtt": true}});
     merge(&mut config, client);
     let outbound = Outbound::new(fixture.proxy(config)?)?;
     Ok((fixture, outbound, seen, server))
@@ -285,7 +285,7 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
         sleep(Duration::from_millis(50)).await;
     }
     let (seen, _server) =
-        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+        fixture.serve(fixture.inbound(json!({"ext": {"enable-zero-rtt": true}}))?);
     sleep(Duration::from_millis(4600)).await;
 
     let start = Instant::now();
@@ -423,9 +423,9 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
         json!({"tls": {"pin-sha256": "abcd"}}),
         json!({"tls": {"pin-sha256": "zz".repeat(32)}}),
         json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
-        json!({"quic": {"hop-interval": 30}}),
-        json!({"quic": {"hop-ports": "20000-20010", "hop-interval": 4}}),
-        json!({"quic": {"hop-ports": "20010-20000"}}),
+        json!({"ext": {"hop-interval": 30}}),
+        json!({"ext": {"hop-ports": "20000-20010", "hop-interval": 4}}),
+        json!({"ext": {"hop-ports": "20010-20000"}}),
     ] {
         assert!(
             Outbound::new(fixture.proxy(extra.clone())?).is_err(),
@@ -435,9 +435,9 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
     for extra in [
         json!({"users": []}),
         json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
-        json!({"quic": {"hop-ports": "20000-20256"}}),
-        json!({"quic": {"hop-ports": "0"}}),
-        json!({"quic": {"hop-interval": 30}}),
+        json!({"ext": {"hop-ports": "20000-20256"}}),
+        json!({"ext": {"hop-ports": "0"}}),
+        json!({"ext": {"hop-interval": 30}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "ftp://127.0.0.1"}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1/?a=b"}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1", "disable-cert-verify": true}}}),
@@ -633,7 +633,7 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
         .map(|s| s.local_addr().unwrap().port())
         .collect();
     let outbound = Outbound::new(
-        fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
+        fixture.proxy(json!({"ext": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
     )?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for socket in sockets.into_iter().chain([canonical]) {
@@ -684,13 +684,13 @@ async fn hopping_loopback_with_salamander() -> Result<()> {
     let ports: Vec<u16> = (0..5).map(|_| free_port()).collect();
     let obfs =
         json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
-    let (seen, _server) = fixture
-        .serve(fixture.inbound(
-            json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}),
-        )?);
+    let (seen, _server) = fixture.serve(
+        fixture
+            .inbound(json!({"security": obfs.clone(), "ext": {"hop-ports": port_list(&ports)}}))?,
+    );
     // The listen port is not in the set: only the hop ports carry traffic.
     let outbound = Outbound::new(fixture.proxy(
-        json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}),
+        json!({"security": obfs, "ext": {"hop-ports": port_list(&ports), "hop-interval": 5}}),
     )?)?;
     let mut stream = outbound.connect(flow("echo.invalid")).await?;
     let mut udp = outbound.associate(flow("192.0.2.1")).await?.unwrap();
@@ -1373,7 +1373,7 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
 async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
     let fixture = Fixture::new()?;
     let (seen, _server) =
-        fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
+        fixture.serve(fixture.inbound(json!({"ext": {"enable-zero-rtt": true}}))?);
 
     // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
     let (endpoint, conn) = Browser::connect_raw(&fixture).await?;

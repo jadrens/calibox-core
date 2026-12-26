@@ -102,7 +102,7 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: reality-vision
+      type: reality
       config:
         flow: xtls-rprx-vision-udp443
         server-name: example.com

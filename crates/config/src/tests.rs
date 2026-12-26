@@ -461,7 +461,7 @@ route: ['MATCH,DIRECT']
         parse(
             r#"
 inbounds:
-  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', quic: { hop-ports: '20000-20010,54443' } }
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', ext: { hop-ports: '20000-20010,54443' } }
   - { name: ss-in, type: ss2022, listen: '127.0.0.1:20005', enable-udp: true }
 route: ['MATCH,DIRECT']
 "#
@@ -473,7 +473,7 @@ route: ['MATCH,DIRECT']
         parse(
             r#"
 inbounds:
-  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', quic: { hop-ports: '20000-20010,54443' } }
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', ext: { hop-ports: '20000-20010,54443' } }
 route: ['MATCH,DIRECT']
 "#
         )
@@ -1218,8 +1218,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
     for val in [
         json!({"name": "a", "type": "vless", "transport": {"type": "tls"}}),
         json!({"name": "b", "type": "vless", "transport": {"type": "wss"}}),
-        json!({"name": "c", "type": "vless", "transport": {"type": "reality-vision"}}),
-        json!({"name": "d", "type": "vless", "transport": {"type": "dirtls-reality-vision"}}),
+        json!({"name": "c", "type": "vless", "transport": {"type": "reality"}}),
         json!({"name": "e", "type": "vless", "transport": {"type": "xhttp", "config": {"tls": {"server-name": "a.test"}}}}),
         json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp"}}),
         json!({"name": "g", "type": "vless", "security": {"type": "reality"}}),
@@ -1307,22 +1306,21 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
 
 #[test]
 fn ebpf_congestion_is_the_default_of_dirtls_only() {
-    let uses = |kind: &str, congestion: serde_json::Value| {
+    let uses = |ext: serde_json::Value, congestion: serde_json::Value| {
         node_from_json(json!({
             "name": "a",
             "type": "vless",
-            "transport": {"type": kind, "config": {"tcp-congestion": congestion}}
+            "transport": {"type": "reality", "config": {"ext": ext, "tcp-congestion": congestion}}
         }))
         .uses_ebpf_congestion()
     };
-    assert!(uses("dirtls-reality-vision", json!(null)));
-    assert!(!uses("reality-vision", json!(null)));
-    assert!(uses("reality-vision", json!({"algorithm": "bbr"})));
-    assert!(!uses(
-        "dirtls-reality-vision",
-        json!({"algorithm": "system"})
-    ));
-    assert!(!uses("dirtls-reality-vision", json!({"prefer": "kernel"})));
+    let dirtls = json!({"splice-secret": "s"});
+    assert!(uses(dirtls.clone(), json!(null)));
+    assert!(!uses(json!({}), json!(null)));
+    assert!(!uses(json!(null), json!(null)));
+    assert!(uses(json!({}), json!({"algorithm": "bbr"})));
+    assert!(!uses(dirtls.clone(), json!({"algorithm": "system"})));
+    assert!(!uses(dirtls, json!({"prefer": "kernel"})));
     assert!(
         node_from_json(json!({
             "name": "a",
@@ -1369,7 +1367,7 @@ fn h1_node_tcp_congestion_helpers() {
         "name": "dirtls-brutal",
         "type": "vless",
         "transport": {
-            "type": "dirtls-reality-vision",
+            "type": "reality",
             "config": {
                 "tcp-congestion": {
                     "algorithm": "brutal",
@@ -1394,7 +1392,7 @@ fn h1_node_tcp_congestion_helpers() {
         "name": "reality-kernel",
         "type": "vless",
         "transport": {
-            "type": "reality-vision",
+            "type": "reality",
             "config": {
                 "tcp-congestion": {
                     "algorithm": "bbr",
@@ -1418,7 +1416,7 @@ fn h1_node_tcp_congestion_helpers() {
         "name": "default-obj",
         "type": "vless",
         "transport": {
-            "type": "reality-vision",
+            "type": "reality",
             "config": {
                 "tcp-congestion": { "bbr-profile": "aggressive" }
             }
@@ -1432,7 +1430,7 @@ fn h1_node_tcp_congestion_helpers() {
         "name": "system-obj",
         "type": "vless",
         "transport": {
-            "type": "dirtls-reality-vision",
+            "type": "reality",
             "config": {
                 "tcp-congestion": { "algorithm": "system" }
             }

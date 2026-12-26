@@ -21,7 +21,7 @@ From the innermost layer outwards:
 - **L4, VLESS v0**: a 16B UUID, Protobuf `addons` (field 1 `Flow`, field 2 `Seed`), and the target address and port.
 - **L3, PQ encryption (optional)**: `mlkem768x25519plus.<native|xorpub|random>` with X25519 / ML-KEM-768. When enabled, DirTLS splicing and kernel `splice(2)` are not used.
 - **L2, Vision flow control**: commands `0` (padding), `1` (end), and `2` (`CommandPaddingDirect`). Command `2` applies to inner TLS 1.3 non-CCM_8 records on cipher boundaries.
-- **L1, transport (`transport.type`)**: `dirtls-reality-vision`, `reality-vision`, `tls`, `ws`, `wss`, `xhttp`, `adtp-*`, or `tcp`.
+- **L1, transport (`transport.type`)**: `reality`, `tls`, `ws`, `wss`, `xhttp`, `adtp-*`, or `tcp`.
 
 ## Handshake & Lifecycle
 
@@ -43,7 +43,7 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 
 ### Per-Connection eBPF TCP Congestion Control
 
-`transport.config.tcp-congestion` sets congestion control per socket and does not modify the global `sysctl`. It is supported by `dirtls-reality-vision` and `reality-vision`. If omitted, the former uses `algorithm: bbr` and the latter uses the OS default.
+`transport.config.tcp-congestion` sets congestion control per socket and does not modify the global `sysctl`. It is supported by `reality`. If omitted, DirTLS uses `algorithm: bbr` and the latter uses the OS default.
 
 - `cb_bbr*` provides four BBRv3 profiles: `conservative`, `standard`, `aggressive`, and `insane`. Each path warm-starts from its send and receive peaks, kept for each node name, network and peer IP. `prefer` sets whether `ebpf` or the kernel `bbr` is tried first.
 - `cb_brutal` is a fixed-rate Brutal with loss-compensated pacing. It and the kernel `tcp-brutal` fall back to each other.

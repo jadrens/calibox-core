@@ -234,7 +234,7 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
   };
 }
 
-/** Turns config keys mentioned in the text, such as `reality-vision`, into links to their description. */
+/** Turns config keys mentioned in the text, such as `reality`, into links to their description. */
 function createRehypeKeyMentionLinks(headings: Heading[]) {
   return function rehypeKeyMentionLinks() {
     return (tree: HastNode) => {

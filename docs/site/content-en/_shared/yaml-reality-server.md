@@ -2,7 +2,7 @@ server-names: [cover.example.org]       # SNIs of the target, or server-name for
 target: 'cover.example.org:443'         # Website shown to others. Required
 private-key: '<X25519 private key>'     # Required
 short-ids: ['<short id>']               # Or short-id for one. Default: one empty ID
-# flow: xtls-rprx-vision                # The only value
+flow: xtls-rprx-vision                  # Vision, the only value. Default: no Vision
 # mldsa65-seed: '<ML-DSA-65 seed>'      # Post-quantum signature. Default: none
 # max-time-diff: 60000                  # Allowed clock difference in ms, 0 is no limit. Default: 60000
 # ver-limit:                            # Client versions to accept. Default: all
@@ -21,7 +21,9 @@ short-ids: ['<short id>']               # Or short-id for one. Default: one empt
 #       rate: 1 MiB/s                   # Default: no limit
 #       burst-rate: 2 MiB/s             # Default: same as rate
 #     txcap: { rate: 16 Mbps }          # Limit for data to the visitor. Default: none
-# <!-- quote: yaml-vision-seed -->
 # enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
-# tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
+# tcp-congestion:                       # Default: these values with DirTLS, else the OS setting
 #   <!-- quote: yaml-tcp-congestion -->
+# ext:                                  # Not in other implementations, needs Vision. Default: none
+#   splice-secret: '<splice secret>'    # Turns on DirTLS, same as in the client. Default: off
+#   <!-- quote: yaml-vision-seed -->

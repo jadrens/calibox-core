@@ -2,7 +2,7 @@ server-names: [cover.example.org]       # target 的 SNI，只有一个时可用
 target: 'cover.example.org:443'         # 其他访问者看到的网站．必填
 private-key: '<X25519 private key>'     # 必填
 short-ids: ['<short id>']               # 只有一个时可用 short-id．默认：一个空标识
-# flow: xtls-rprx-vision                # 唯一可用的值
+flow: xtls-rprx-vision                  # Vision，唯一可用的值．默认：不使用 Vision
 # mldsa65-seed: '<ML-DSA-65 seed>'      # 后量子签名．默认：无
 # max-time-diff: 60000                  # 允许的时钟偏差毫秒数，0 表示不限制．默认：60000
 # ver-limit:                            # 允许的客户端版本．默认：全部
@@ -21,7 +21,9 @@ short-ids: ['<short id>']               # 只有一个时可用 short-id．默�
 #       rate: 1 MiB/s                   # 默认：不限速
 #       burst-rate: 2 MiB/s             # 默认：同 rate
 #     txcap: { rate: 16 Mbps }          # 发往访问者方向的限速．默认：无
-# <!-- quote: yaml-vision-seed -->
 # enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
-# tcp-congestion:                       # 默认：dirtls-reality-vision 为以下值，否则为系统设置
+# tcp-congestion:                       # 默认：使用 DirTLS 时为以下值，否则为系统设置
 #   <!-- quote: yaml-tcp-congestion -->
+# ext:                                  # 其他实现不支持的参数，需要 Vision．默认：无
+#   splice-secret: '<splice secret>'    # 启用 DirTLS，与客户端相同．默认：不启用
+#   <!-- quote: yaml-vision-seed -->

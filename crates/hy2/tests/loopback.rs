@@ -89,11 +89,10 @@ fn pair(
         "users": [{"auth": password}],
         "quic": server_quic
     }))?;
-    let mut quic = quic;
-    quic["enable-zero-rtt"] = json!(early);
     let proxy = serde_json::from_value(json!({
         "server": "127.0.0.1", "port": port, "password": password,
-        "tls": {"server-name": "localhost", "ca-file": cert}, "quic": quic
+        "tls": {"server-name": "localhost", "ca-file": cert}, "quic": quic,
+        "ext": {"enable-zero-rtt": early}
     }))?;
     Ok((dir, inbound, proxy))
 }

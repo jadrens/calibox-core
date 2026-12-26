@@ -1,10 +1,11 @@
+use crate::vision::{Seed, VISION_FLOW};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::Value;
 
 /// The `transport` of VLESS. `R` is for REALITY, and `L` has the types that every protocol can use.
 pub(super) enum Transport<R, L> {
-    DirtlsRealityVision { config: Box<R> },
-    RealityVision { config: Box<R> },
+    Reality(Box<R>),
     Link(L),
 }
 
@@ -24,27 +25,37 @@ where
         #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
         #[serde(bound = "R: DeserializeOwned + Default")]
         enum Reality<R> {
-            DirtlsRealityVision {
-                #[serde(default)]
-                config: Box<R>,
-            },
-            RealityVision {
+            Reality {
                 #[serde(default)]
                 config: Box<R>,
             },
         }
 
         let value = Value::deserialize(deserializer)?;
-        let kind = value.get("type").and_then(Value::as_str);
-        if !kind.is_some_and(|kind| kind.ends_with("reality-vision")) {
+        if value.get("type").and_then(Value::as_str) != Some("reality") {
             let link = serde_json::from_value(value).map_err(D::Error::custom)?;
             return Ok(Self::Link(link));
         }
-        Ok(
-            match serde_json::from_value(value).map_err(D::Error::custom)? {
-                Reality::DirtlsRealityVision { config } => Self::DirtlsRealityVision { config },
-                Reality::RealityVision { config } => Self::RealityVision { config },
-            },
-        )
+        let Reality::Reality { config } =
+            serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(Self::Reality(config))
+    }
+}
+
+/// `transport.config.ext` of REALITY: what other implementations do not have.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) struct RealityExt {
+    /// Turns on DirTLS. Both sides need the same secret.
+    pub(super) splice_secret: Option<String>,
+    pub(super) vision_seed: Option<Seed>,
+}
+
+/// Whether `flow` turns on Vision. Without it, nothing leaves REALITY unencrypted.
+pub(super) fn vision(flow: Option<&str>) -> Result<bool> {
+    match flow {
+        None | Some("") => Ok(false),
+        Some(VISION_FLOW) => Ok(true),
+        Some(_) => bail!("invalid VLESS flow"),
     }
 }

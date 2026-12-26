@@ -151,6 +151,17 @@ impl Masquerade {
     }
 }
 
+/// What the Hysteria 2 protocol does not describe.
+#[derive(Clone, Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ext {
+    pub enable_zero_rtt: bool,
+    /// Ports to hop between, such as `20000-20100,443`. The server listens on them too.
+    pub hop_ports: Option<String>,
+    /// Seconds between hops, 30 unless set. Only for clients.
+    pub hop_interval: Option<u64>,
+}
+
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 struct Brutal {
@@ -162,11 +173,6 @@ struct Brutal {
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quic {
-    pub enable_zero_rtt: bool,
-    /// Ports to hop between, such as `20000-20100,443`. The server listens on them too.
-    pub hop_ports: Option<String>,
-    /// Seconds between hops, 30 unless set. Only for clients.
-    pub hop_interval: Option<u64>,
     congestion: Option<String>,
     bbr_profile: Option<String>,
     brutal: Option<Brutal>,

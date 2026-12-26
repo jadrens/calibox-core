@@ -11,7 +11,7 @@ use crate::{
         observe_splice_verdict, prefix, split_client_hello,
     },
     splice::Identity,
-    transport::Connection,
+    transport::{Connection, Transport},
     vision::Seed,
     vless, xudp,
 };
@@ -70,6 +70,8 @@ pub(crate) struct RealityOutbound {
     pub(crate) public: PublicKey,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) reality: RealityClientConfig,
+    /// Without Vision, REALITY only carries a standard VLESS connection.
+    pub(crate) vision: bool,
     pub(crate) seed: Seed,
     pub(crate) hybrid: bool,
     pub(crate) fingerprint: Fingerprint,
@@ -174,7 +176,7 @@ impl Outbound {
     pub(crate) fn reality(&self) -> &RealityClientConfig {
         match &self.mode {
             OutboundMode::Reality(r) => &r.reality,
-            OutboundMode::Standard(_) => panic!("expected dirtls-reality-vision outbound"),
+            OutboundMode::Standard(_) => panic!("expected a REALITY outbound"),
         }
     }
 
@@ -182,14 +184,14 @@ impl Outbound {
     pub(crate) fn guards(&self) -> &Arc<Guards> {
         match &self.mode {
             OutboundMode::Reality(r) => &r.guards,
-            OutboundMode::Standard(_) => panic!("expected dirtls-reality-vision outbound"),
+            OutboundMode::Standard(_) => panic!("expected a REALITY outbound"),
         }
     }
 
     fn reality_mode(&self) -> &RealityOutbound {
         match &self.mode {
             OutboundMode::Reality(r) => r,
-            OutboundMode::Standard(_) => panic!("expected dirtls-reality-vision outbound"),
+            OutboundMode::Standard(_) => panic!("expected a REALITY outbound"),
         }
     }
 
@@ -815,11 +817,16 @@ impl Outbound {
 
     async fn open_standard_raw(
         &self,
-        link: &Link,
         tcp: Option<&Target>,
         defer_vless_header: bool,
     ) -> Result<RawStandard> {
-        let Opened { mut stream, early } = link.open().await?;
+        let Opened { mut stream, early } = match &self.mode {
+            OutboundMode::Standard(link) => link.open().await?,
+            OutboundMode::Reality(r) => Opened {
+                stream: Box::new(self.reality_transport(r, self.dial().await?).await?),
+                early: None,
+            },
+        };
         let mut is_0rtt = false;
         if let Some(enc) = &self.encryption {
             let enc_stream = enc.handshake(stream).await?;
@@ -838,33 +845,33 @@ impl Outbound {
         let mut vstream = vless::VlessStream::raw(stream);
         vless::request_standard(&mut vstream, self.id, tcp).await?;
         Ok(RawStandard {
-            stream: vstream.into_raw()?,
+            stream: vstream.into_stream(),
             pending_write: Vec::new(),
             is_0rtt,
             early,
         })
     }
 
-    async fn open_standard_stream(
-        &self,
-        link: &Link,
-        tcp: Option<&Target>,
-    ) -> Result<vless::VlessStream> {
-        let raw = self.open_standard_raw(link, tcp, false).await?;
-        Ok(vless::VlessStream::raw(raw.stream))
-    }
-
     pub(crate) async fn open_mux(&self) -> Result<(vless::VlessStream, Option<Seed>)> {
         match &self.mode {
-            OutboundMode::Reality(r) => {
+            OutboundMode::Reality(r) if r.vision => {
                 let stream = self.fallback_reality(r, self.dial().await?, None).await?;
                 Ok((stream, Some(r.seed.clone())))
             }
-            OutboundMode::Standard(link) => {
-                let stream = self.open_standard_stream(link, None).await?;
-                Ok((stream, None))
+            _ => {
+                let raw = self.open_standard_raw(None, false).await?;
+                Ok((vless::VlessStream::raw(raw.stream), None))
             }
         }
+    }
+
+    async fn reality_transport(&self, r: &RealityOutbound, socket: Stream) -> Result<Transport> {
+        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
+            r.reality.clone(),
+            r.hybrid,
+            r.fingerprint,
+        )?);
+        Ok(conn.resume(socket, &[]).await?)
     }
 
     async fn fallback_reality(
@@ -873,12 +880,7 @@ impl Outbound {
         socket: Stream,
         tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
-        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
-            r.reality.clone(),
-            r.hybrid,
-            r.fingerprint,
-        )?);
-        let stream = conn.resume(socket, &[]).await?;
+        let stream = self.reality_transport(r, socket).await?;
         let mut stream = if let Some(enc) = &self.encryption {
             vless::VlessStream::Encrypted(Box::new(enc.handshake(stream).await?))
         } else {
@@ -967,7 +969,7 @@ impl Outbound {
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         match &self.mode {
-            OutboundMode::Reality(_) => {
+            OutboundMode::Reality(r) if r.vision => {
                 let upstream = self.dial().await?;
                 let (app, transport) = duplex(32768);
                 let node = self.clone();
@@ -978,22 +980,18 @@ impl Handler for Outbound {
                 });
                 Ok(Box::new(app))
             }
-            OutboundMode::Standard(link) => {
-                let defer = link.has_early_data();
-                let raw = timeout(
-                    HANDSHAKE,
-                    self.open_standard_raw(link, Some(&flow.target), defer),
-                )
-                .await??;
+            mode => {
+                let defer = matches!(mode, OutboundMode::Standard(link) if link.has_early_data());
+                let raw =
+                    timeout(HANDSHAKE, self.open_standard_raw(Some(&flow.target), defer)).await??;
                 let retry: Option<vless::StandardRetryFn> = if raw.is_0rtt {
                     let node = self.clone();
-                    let link = link.clone();
                     let flow_cloned = flow.clone();
                     Some(Box::new(move || {
                         Box::pin(async move {
                             let raw = timeout(
                                 HANDSHAKE,
-                                node.open_standard_raw(&link, Some(&flow_cloned.target), false),
+                                node.open_standard_raw(Some(&flow_cloned.target), false),
                             )
                             .await??;
                             Ok(raw.stream)
@@ -1060,7 +1058,7 @@ impl Handler for Outbound {
         let OutboundMode::Reality(r) = &self.mode else {
             return Ok(Some(client));
         };
-        if self.upstream.dialer.is_some() {
+        if !r.vision || self.upstream.dialer.is_some() {
             return Ok(Some(client));
         }
         calibox_transport::net::apply_tcp_stream_options(&client);
