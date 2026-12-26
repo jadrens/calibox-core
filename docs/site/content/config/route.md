@@ -253,7 +253,7 @@ payload:
 
 ## ASN 数据库
 
-`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件会导致配置报错．可以通过 [`config.updates.asn`](/docs/config/config/#config-updates) 更新，但启动内核时文件必须已经存在．何时加载由 [`perf.route.load-asndata`](/docs/config/perf/#perf-route) 决定．
+`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件，内核会自动下载 `ASN.mmdb`．来源和定时更新在 [`config.updates.asn`](/docs/config/config/#config-updates) 中设置．何时加载由 [`perf.route.load-asndata`](/docs/config/perf/#perf-route) 决定．
 
 ## LUA 选路脚本
 

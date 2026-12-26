@@ -15,7 +15,7 @@ pub mod store;
 mod tests;
 
 pub use dns::{dns_matcher, dns_router};
-pub use geo::{GeoFileKind, Load, validate_geo_file};
+pub use geo::{GeoFileKind, Load, MissingGeoFile, validate_geo_file};
 pub use pipeline::{Evaluation, Owner, Step};
 pub use store::{
     BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,

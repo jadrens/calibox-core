@@ -253,7 +253,7 @@ If the server speaks first, no protocol is recognized. The connection waits abou
 
 ## ASN Database
 
-`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts. [`perf.route.load-asndata`](/docs/config/perf/#perf-route) sets when it is loaded.
+`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the core downloads `ASN.mmdb`. The source and scheduled updates are set in [`config.updates.asn`](/docs/config/config/#config-updates). [`perf.route.load-asndata`](/docs/config/perf/#perf-route) sets when it is loaded.
 
 ## LUA Script
 

@@ -444,7 +444,7 @@ struct Runtime {
     exec_ctx: Option<ExecContext>,
     restart_requested: std::sync::atomic::AtomicBool,
     restart_signal: tokio::sync::Notify,
-    updates: calibox_config::Updates,
+    updates: parking_lot::RwLock<calibox_config::Updates>,
     updates_schedule: tokio::sync::watch::Sender<Option<calibox_config::Updates>>,
     cli_data_dir: Option<PathBuf>,
     cli_ext_ctl: Option<std::net::SocketAddr>,
@@ -484,8 +484,10 @@ struct Services {
 impl Runtime {
     fn prepare(self: &Arc<Self>, mut cfg: Config, check: bool) -> Result<Services> {
         ensure!(
-            cfg.config.updates.same_sources(&self.updates),
-            "update sources are fixed at startup"
+            cfg.config
+                .updates
+                .same_program_sources(&self.updates.read()),
+            "update sources of the core and the dashboard are fixed at startup"
         );
         upgrade::validate(&cfg.config.updates)?;
         #[cfg(target_os = "macos")]
@@ -559,7 +561,27 @@ impl Runtime {
             calibox_windows::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
         }
         let previous = self.current.read().upgrade();
-        let mut engine = Engine::build(&cfg, self.os.clone(), check, previous.as_deref())?;
+        let mut downloaded = Vec::new();
+        let mut engine = loop {
+            let error = match Engine::build(&cfg, self.os.clone(), check, previous.as_deref()) {
+                Ok(engine) => break engine,
+                Err(error) => error,
+            };
+            let missing = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<calibox_route::MissingGeoFile>())
+                .filter(|missing| !downloaded.contains(&missing.name));
+            let Some(missing) = missing else {
+                return Err(error);
+            };
+            upgrade::fetch_missing_geo(
+                missing,
+                &cfg.config.updates,
+                previous.as_ref().map(|engine| &engine.dns),
+            )
+            .with_context(|| format!("{missing}, and the download failed"))?;
+            downloaded.push(missing.name);
+        };
         if !check {
             warnings.extend(platform::load_congestion_controls(&cfg));
         }
@@ -907,16 +929,17 @@ impl Runtime {
             }
         }
         let kind = match action {
-            "/upgrade" if self.vpn.is_none() && self.updates.core.is_some() => "core",
+            "/upgrade" if self.vpn.is_none() && self.updates.read().core.is_some() => "core",
             "/upgrade/geo"
                 if self
                     .updates
+                    .read()
                     .sources()
                     .any(|(kind, _)| upgrade::is_geo(kind)) =>
             {
                 "geo"
             }
-            "/upgrade/ui" if self.updates.ui.is_some() => "ui",
+            "/upgrade/ui" if self.updates.read().ui.is_some() => "ui",
             "/network/changed" => {
                 caller.on_network_changed();
                 return Ok(());
@@ -1080,8 +1103,8 @@ impl Runtime {
         } else {
             None
         };
-        let changed = self
-            .updates
+        let updates = self.updates.read().clone();
+        let changed = updates
             .apply_checked(
                 kind,
                 &paths.data_dir,
@@ -1431,6 +1454,7 @@ impl reload::Generation for Services {
         if !self.engine.needs_owner() {
             platform::stop_process_lookup();
         }
+        *runtime.updates.write() = self.cfg.config.updates.clone();
         let next_updates = Some(self.cfg.config.updates.clone());
         runtime.updates_schedule.send_if_modified(|cur| {
             if *cur != next_updates {
@@ -1584,7 +1608,7 @@ async fn run_with_cli_overrides(
         restart_requested: std::sync::atomic::AtomicBool::new(false),
         restart_signal: tokio::sync::Notify::new(),
         handle,
-        updates: cfg.config.updates.clone(),
+        updates: parking_lot::RwLock::new(cfg.config.updates.clone()),
         updates_schedule,
         cli_data_dir,
         cli_ext_ctl,
@@ -1787,7 +1811,7 @@ route: ['MATCH,DIRECT']
             restart_requested: std::sync::atomic::AtomicBool::new(false),
             restart_signal: tokio::sync::Notify::new(),
             handle,
-            updates: cfg.config.updates.clone(),
+            updates: parking_lot::RwLock::new(cfg.config.updates.clone()),
             updates_schedule,
             cli_data_dir: None,
             cli_ext_ctl: None,

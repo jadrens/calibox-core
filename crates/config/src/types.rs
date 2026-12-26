@@ -80,14 +80,10 @@ impl Updates {
         .filter_map(|(kind, artifact)| Some((kind, artifact.as_ref()?)))
     }
 
-    pub fn same_sources(&self, other: &Self) -> bool {
-        let urls = |updates: &Self| -> Vec<_> {
-            updates
-                .sources()
-                .map(|(kind, artifact)| (kind, artifact.url.clone()))
-                .collect()
-        };
-        urls(self) == urls(other)
+    /// Whether the sources of the core and the dashboard are the same.
+    pub fn same_program_sources(&self, other: &Self) -> bool {
+        let url = |artifact: &Option<Artifact>| artifact.as_ref().map(|a| a.url.clone());
+        url(&self.core) == url(&other.core) && url(&self.ui) == url(&other.ui)
     }
 
     /// The sources that update themselves, each with its own interval.

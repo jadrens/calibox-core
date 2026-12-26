@@ -324,6 +324,26 @@ fn country_nets(path: &Path, code: &str) -> Result<Vec<IpNet>> {
     Ok(nets)
 }
 
+/// A rule needs a database that is not in the data directory.
+#[derive(Debug)]
+pub struct MissingGeoFile {
+    pub name: &'static str,
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for MissingGeoFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "missing {} in {}", self.name, self.dir.display())
+    }
+}
+
+impl std::error::Error for MissingGeoFile {}
+
+fn missing(name: &'static str, dir: &Path) -> anyhow::Error {
+    let dir = dir.to_path_buf();
+    MissingGeoFile { name, dir }.into()
+}
+
 /// The numbers of an `IP-ASN` rule.
 pub(super) fn asn_numbers(value: &str) -> Result<Vec<u32>> {
     value
@@ -340,8 +360,7 @@ impl GeoData {
     pub(super) fn asn_database(&mut self, dir: &Path) -> Result<Arc<Lazy<Database>>> {
         if self.asn.is_none() {
             let names = ["ASN.mmdb", "GeoLite2-ASN.mmdb", "GeoIP2-ASN.mmdb"];
-            let path = find_file(dir, &names)?
-                .with_context(|| format!("no ASN.mmdb in {}", dir.display()))?;
+            let path = find_file(dir, &names)?.ok_or_else(|| missing("ASN.mmdb", dir))?;
             self.asn = Some(lazy_mmdb(self.perf.load_asndata, path)?);
         }
         Ok(self.asn.clone().unwrap())
@@ -391,8 +410,12 @@ impl GeoData {
             if !low_mem && let Some(db) = &self.mmdb {
                 return Ok(Backend::Mmdb(db.clone(), code));
             }
-            let path = find_file(dir, &NAMES)?
-                .context("DST-GEOIP group missing from geoip.dat and no MMDB available")?;
+            let Some(path) = find_file(dir, &NAMES)? else {
+                if find_file(dir, &["geoip.dat"])?.is_none() {
+                    return Err(missing("geoip.dat", dir));
+                }
+                bail!("DST-GEOIP group missing from geoip.dat and no MMDB available");
+            };
             if !low_mem {
                 let db = self.mmdb.insert(lazy_mmdb(when, path)?);
                 return Ok(Backend::Mmdb(db.clone(), code));
@@ -424,8 +447,8 @@ impl GeoData {
             "invalid GEOSITE selector"
         );
         if self.geosite.is_none() {
-            let path = find_file(dir, &["geosite.dat"])?
-                .with_context(|| format!("missing geosite.dat in {}", dir.display()))?;
+            let path =
+                find_file(dir, &["geosite.dat"])?.ok_or_else(|| missing("geosite.dat", dir))?;
             self.geosite = Some(Index::open(&path)?);
         }
         let group = self
@@ -499,9 +522,12 @@ fn selector(value: &str) -> Result<(String, bool)> {
 }
 
 fn find_file(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
-    let files = fs::read_dir(dir)
-        .with_context(|| dir.display().to_string())?
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let files = match fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries
+            .with_context(|| dir.display().to_string())?
+            .collect::<std::io::Result<Vec<_>>>()?,
+    };
     for name in names {
         if let Some(entry) = files
             .iter()

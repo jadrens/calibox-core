@@ -272,6 +272,8 @@ The update sources. All are optional and independent of each other.
 - `enable-auto`: Overrides `updates.enable-auto` for this source.
 - `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
-A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database, the file must already exist when the core starts.
+A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`). If the download fails, the configuration is rejected.
+
+A reload can change the sources of the databases, but not those of `core` and `ui`.
 
 > Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.

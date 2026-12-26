@@ -80,6 +80,62 @@ const GEO_FILES: [(&str, &str, GeoFileKind); 3] = [
     ("asn", "ASN.mmdb", GeoFileKind::Asn),
 ];
 
+const DEFAULT_GEO_URLS: [(&str, &str); 3] = [
+    (
+        "geoip",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+    ),
+    (
+        "geosite",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+    ),
+    (
+        "asn",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/GeoLite2-ASN.mmdb",
+    ),
+];
+
+/// Downloads a database that a rule needs, from the source in `updates` or else the default one.
+/// Runs on its own thread, so that it can be called from inside and outside of a runtime.
+pub(crate) fn fetch_missing_geo(
+    missing: &calibox_route::MissingGeoFile,
+    updates: &Updates,
+    resolver: Option<&calibox_dns::Resolver>,
+) -> Result<()> {
+    let (kind, ..) = GEO_FILES
+        .into_iter()
+        .find(|(_, file, _)| *file == missing.name)
+        .context("unknown database")?;
+    let mut sources = updates.clone();
+    let source = match kind {
+        "geoip" => &mut sources.geoip,
+        "geosite" => &mut sources.geosite,
+        _ => &mut sources.asn,
+    };
+    source.get_or_insert_with(|| Artifact {
+        url: DEFAULT_GEO_URLS
+            .into_iter()
+            .find_map(|(name, url)| (name == kind).then(|| url.to_owned()))
+            .unwrap_or_default(),
+        ..Default::default()
+    });
+    tracing::info!(file = missing.name, "downloading a missing database");
+    let handle = resolver.and_then(|_| tokio::runtime::Handle::try_current().ok());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| match handle {
+                Some(handle) => handle.block_on(sources.apply_geo(kind, &missing.dir, resolver)),
+                None => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(sources.apply_geo(kind, &missing.dir, None)),
+            })
+            .join()
+            .map_err(|_| anyhow!("database download panicked"))?
+    })
+    .map(|_| ())
+}
+
 /// Whether an update changes what the router has loaded. `geo` stands for all databases.
 pub(crate) fn is_geo(kind: &str) -> bool {
     kind == "geo" || GEO_FILES.iter().any(|(name, ..)| *name == kind)
@@ -1421,6 +1477,42 @@ mod tests {
             fs::read(rb_dir.path().join("geoip.dat")).unwrap(),
             b"orig-ip"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_a_rule_needs_is_downloaded_when_missing() {
+        let resp = MockResp {
+            status: "200 OK",
+            headers: vec![],
+            body: sample_geosite(),
+        };
+        let base = spawn_server(HashMap::from([("/geosite.dat".into(), resp)])).await;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.yaml");
+        let check = async |url: &str, rule: &str, dir: &Path| {
+            let yaml = format!(
+                "config:\n  updates:\n    geosite:\n      url: {base}{url}\ninbounds:\n  - name: local\n    type: mixed\n    listen: 127.0.0.1:17899\noutbounds: []\nroute:\n  - {rule}\n  - MATCH,DIRECT\n"
+            );
+            fs::write(&config, yaml).unwrap();
+            crate::run_cli_with(&config, true, Some(dir), None).await
+        };
+
+        let dir = root.path().join("unused");
+        check("/geosite.dat", "DOMAIN,example.com,DIRECT", &dir)
+            .await
+            .unwrap();
+        assert!(!dir.join("geosite.dat").exists());
+
+        let dir = root.path().join("new");
+        check("/geosite.dat", "GEOSITE,cn,DIRECT", &dir)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(dir.join("geosite.dat")).unwrap(), sample_geosite());
+
+        let dir = root.path().join("broken");
+        let error = check("/none", "GEOSITE,cn,DIRECT", &dir).await.unwrap_err();
+        assert!(format!("{error:#}").contains("missing geosite.dat in"));
+        assert!(!dir.join("geosite.dat").exists());
     }
 
     #[tokio::test]
