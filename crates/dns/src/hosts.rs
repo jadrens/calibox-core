@@ -13,9 +13,9 @@ pub enum Addresses {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Hosts {
     pub enable: bool,
-    #[serde(rename(deserialize = "enable-system"))]
+    #[serde(rename(deserialize = "use-system"))]
     pub use_system: bool,
-    #[serde(rename(deserialize = "enable-config"))]
+    #[serde(rename(deserialize = "use-config"))]
     pub use_config: bool,
     #[serde(skip_serializing)]
     pub entries: HashMap<String, Addresses>,

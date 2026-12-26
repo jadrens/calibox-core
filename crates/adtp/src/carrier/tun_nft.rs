@@ -108,7 +108,7 @@ fn build_tun_nat_batch(
         // Stamp bypass mark after PREROUTING NAT_DST (-100) and before route lookup so
         // reverse-NAT return packets (client) and DNATed inbound packets (server) destined
         // to `peer_ip` always look up `main` instead of being hijacked into the primary TUN
-        // when `enable-auto-route-lan` or DNS port-53 hijack is enabled.
+        // when `auto-route-lan` or DNS port-53 hijack is enabled.
         add_chain(
             &mut batch,
             NFPROTO_IPV4,

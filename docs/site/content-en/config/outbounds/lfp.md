@@ -33,7 +33,7 @@ outbounds:
     uuid: '<UUID>'                              # Required without user
     # user: alice                               # Instead of uuid, refers to the top-level users
     # dns: ['tls://1.1.1.1']                    # Asked through the tunnel. Default: dns.proxy-ns outside of it
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true
     <!-- quote: yaml-dial -->
 
     transport:                                  # As in the VLESS outbound. Required
@@ -80,7 +80,7 @@ DNS servers that are asked through the tunnel when this outbound gets a domain. 
 
 Without it, `dns.proxy-ns` resolves all domains outside the tunnel. The answers may then fit your location better than that of the server.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to allow UDP. Defaults to `true`. With `false`, it does not carry pings either.
 

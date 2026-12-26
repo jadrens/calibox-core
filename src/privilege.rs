@@ -1460,7 +1460,7 @@ outbounds:
 proxy:
   tun:
     inbound: mixed-in
-    enable-auto-route: true
+    auto-route: true
     forward-icmp: route
 route: ['MATCH,direct-mark']
 "#,
@@ -1509,8 +1509,8 @@ inbounds:
 proxy:
   tun:
     inbound: mixed-in
-    enable-auto-route: true
-    enable-strict-route: true
+    auto-route: true
+    strict-route: true
     forward-icmp: route
 route: ['MATCH,DIRECT']
 "#,
@@ -1773,8 +1773,8 @@ inbounds:
 proxy:
   tun:
     inbound: mixed-in
-    enable-auto-route: false
-    enable-auto-redirect: false
+    auto-route: false
+    auto-redirect: false
     routing-mark: 1234
 route: ['MATCH,DIRECT']
 "#,

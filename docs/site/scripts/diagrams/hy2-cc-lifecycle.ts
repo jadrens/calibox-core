@@ -71,7 +71,7 @@ const hy2CcLifecycle: Diagram = {
         tone: "violet",
         lines: [
           { zh: "5×1s 桶，≥ 50 样本，上限 +25%", en: "5×1s buckets, ≥ 50 samples, ≤ +25%" },
-          { zh: "enable-zero-rtt → 关闭 Parrot", en: "enable-zero-rtt → Parrot off" },
+          { zh: "send-earlydata → 关闭 Parrot", en: "send-earlydata → Parrot off" },
           { zh: "ech-config → 关闭 Parrot", en: "ech-config → Parrot off" },
         ],
       },

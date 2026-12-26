@@ -104,12 +104,12 @@ The last row always applies if [`qos`](/docs/config/qos/) applies to the connect
 
 The first packet has a destination IP but no domain. With the [`sniffer`](/docs/config/sniffer/), TCP and UDP that has to be sniffed is handled as in the last row, so domain and protocol rules match:
 
-- `enable-override-destination: true` (default): all connections to the sniffed ports.
-- `enable-override-destination: false`: only connections for which a rule needs the domain or the protocol. Put IP and port rules first to leave more connections to the kernel.
+- `override-dest: true` (default): all connections to the sniffed ports.
+- `override-dest: false`: only connections for which a rule needs the domain or the protocol. Put IP and port rules first to leave more connections to the kernel.
 
 Without it, domain rules match only if the server's own `dns` has looked up the domain. The rules also choose an outbound for pings, without `forward-icmp`.
 
-With `mitm`, all TCP is handled as in the last row. So is traffic to port 53 with `enable-dns-hijack`.
+With `mitm`, all TCP is handled as in the last row. So is traffic to port 53 with `hijack-dns`.
 
 All TCP and UDP counts towards statistics and is shown in the list of connections. In the first two rows, the size of the packets counts, with IP headers and packets that were sent again. Pings and other protocols do not count.
 

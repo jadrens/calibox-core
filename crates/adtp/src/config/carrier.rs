@@ -213,7 +213,7 @@ pub struct CarrierOptions {
     /// Allow a server-side `ftcp-mode: driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
     /// TCP Fast Open for the Fake-TCP carriers: the first packets travel in the SYN.
-    pub enable_tfo: bool,
+    pub tfo: bool,
     /// Optional socket/egress binding (interface, source IP, routing mark).
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
@@ -272,7 +272,7 @@ impl CarrierOptions {
         if carrier != CarrierKind::Ftcp {
             for (name, set) in [
                 ("ftcp-mode", self.ftcp_mode != FtcpModes::Auto),
-                ("enable-tfo", self.enable_tfo),
+                ("tfo", self.tfo),
             ] {
                 if set {
                     return Err(AdtpError::InvalidConfig(format!(

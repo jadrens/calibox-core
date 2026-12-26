@@ -18,7 +18,7 @@ groups:
     type: select                                # 必填
     proxies: [auto, edge-a, DIRECT]             # 出站或其他组，默认选中第一项．必填
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn．默认：reset-conn
-    enable-hidden: false                        # 在面板中隐藏．默认：false
+    hide-and-seek: false                        # 在面板中隐藏．默认：false
     # icon: https://example.org/a.png           # 面板显示的图标
 ```
 
@@ -38,7 +38,7 @@ groups:
     tolerance: 0                                # 快多少毫秒以上才切换，0-65535．默认：0
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn．默认：reset-conn
-    enable-hidden: false                        # 在面板中隐藏．默认：false
+    hide-and-seek: false                        # 在面板中隐藏．默认：false
     # icon: https://example.org/a.png           # 面板显示的图标
 ```
 
@@ -56,7 +56,7 @@ groups:
     proxies: [edge-a, edge-b]                   # 出站或其他组，越靠前越优先．必填
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn．默认：reset-conn
-    enable-hidden: false                        # 在面板中隐藏．默认：false
+    hide-and-seek: false                        # 在面板中隐藏．默认：false
     # icon: https://example.org/a.png           # 面板显示的图标
 ```
 
@@ -77,7 +77,7 @@ groups:
     # hash-key: in-user                         # 按入站用户分配，不能用于 round-robin
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn．默认：reset-conn
-    enable-hidden: false                        # 在面板中隐藏．默认：false
+    hide-and-seek: false                        # 在面板中隐藏．默认：false
     # icon: https://example.org/a.png           # 面板显示的图标
 ```
 
@@ -99,7 +99,7 @@ groups:
     type: dialer                                # 必填
     proxies: [hop-a, DIRECT]                    # 只能是出站，默认选中第一项．必填
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn．默认：reset-conn
-    enable-hidden: true                         # 在面板中隐藏．默认：true
+    hide-and-seek: true                         # 在面板中隐藏．默认：true
 ```
 
 组把多个出站放在一起，由你手动选择，或由 calibox 自动选择．[`route`](/docs/config/route/) 中填写组名，命中的流量就使用该组选中的出站．
@@ -136,7 +136,7 @@ groups:
 
 `load-balance` 组只处理失效节点上的连接，其他节点上的连接不受影响．
 
-**`enable-hidden`**: `boolean`
+**`hide-and-seek`**: `boolean`
 
 是否在面板中隐藏该组．`dialer` 组默认为 `true`，其他组默认为 `false`．
 
@@ -194,9 +194,9 @@ groups:
 
 供出站的 [`dialer-proxy`](#dialer-proxy-yu-allowed-dialer-group) 使用，决定先经过哪个节点再连接该出站．默认为第一项．
 
-成员只能是出站或 `DIRECT`，不能是其他组或 `reject` 出站．组名不能为 `GLOBAL`．除 `name`、`type` 和 `proxies` 外，只能设置 `switch-behavior` 和 `enable-hidden`．
+成员只能是出站或 `DIRECT`，不能是其他组或 `reject` 出站．组名不能为 `GLOBAL`．除 `name`、`type` 和 `proxies` 外，只能设置 `switch-behavior` 和 `hide-and-seek`．
 
-要在面板中像普通组一样切换它，设置 `enable-hidden: false`．此时选择保存在 `select.db` 中．
+要在面板中像普通组一样切换它，设置 `hide-and-seek: false`．此时选择保存在 `select.db` 中．
 
 ## 健康检查
 
@@ -226,7 +226,7 @@ groups:
 
 连续连接失败多少次后视为不可用．取值范围为 `1–1000`．默认为 `5`．一个出站属于多个组时，使用其中最小的值．
 
-**`enable-lazy`**: `boolean`
+**`lazy-tester`**: `boolean`
 
 是否只在该组有流量时测试，以节省流量和电量．默认为 `false`．设为 `true` 时，超过两个 `interval` 没有流量就停止测试，下一条连接到来时再开始．这条连接不等待测试结果，直接使用当前成员．
 

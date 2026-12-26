@@ -123,7 +123,7 @@ pub struct Proxy {
     #[serde(default)]
     pub tls: ClientTls,
     #[serde(default = "default_true")]
-    pub enable_udp: bool,
+    pub allow_udp: bool,
     #[serde(default)]
     pub udp_relay_mode: Option<UdpRelayMode>,
     #[serde(default)]
@@ -200,7 +200,7 @@ pub struct Inbound {
     pub users: Vec<User>,
     pub tls: ServerTls,
     #[serde(default = "default_true")]
-    pub enable_udp: bool,
+    pub allow_udp: bool,
     #[serde(default)]
     pub congestion_control: CongestionControl,
     #[serde(

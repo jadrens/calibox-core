@@ -201,7 +201,7 @@ async fn exercise() -> Result<()> {
         "groups":[
             {"name":"pool","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"]},
             {"name":"others","type":"dialer","proxies":["edge","http"]},
-            {"name":"shown","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"],"enable-hidden":false}
+            {"name":"shown","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"],"hide-and-seek":false}
         ],
         "route":["DST-PORT,9001,edge","DST-PORT,9002,hy","DST-PORT,9003,ss","DST-PORT,9004,uot","DST-PORT,9005,local","DST-PORT,9006,https","MATCH,REJECT"]
     });

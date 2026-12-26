@@ -29,13 +29,13 @@ Rust 2024 进程内 Shadowsocks 入站和出站。协议加解密使用 shadowso
 
 > **兼容性提示**：`chacha8-ietf-poly1305`、`chacha12-ietf-poly1305`、`2022-blake3-chacha8-poly1305` 与 `2022-blake3-chacha12-poly1305` 为 Calibox 专有软件高速加密扩展，针对无 AES 硬件指令集的路由器、低功耗 ARM/MIPS/RISC-V 或虚拟化环境优化，**不能与任何第三方标准 Shadowsocks / Shadowsocks-2022 客户端或服务端互通**（两端必须均为 Calibox）。
 
-SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占位符由调用方替换。两种配置的 `enable-udp` 均默认开启。关闭后，入站只绑定 TCP，出站对 UDP 请求返回错误。
+SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占位符由调用方替换。两种配置的 `allow-udp` 均默认开启。关闭后，入站只绑定 TCP，出站对 UDP 请求返回错误。
 
 ### 统一 `transport` 传输层与插件支持
 
 `ss` 与 `ss2022` 入站 `Inbound` 和出站 `Proxy` 统一通过 `transport` 字段配置底层传输与插件封装（未知字段由 `deny_unknown_fields` 直接拒绝），省略 `transport` 时默认为 `type: tcp`：
 
-- `tcp`（默认）：原生 TCP（`enable-udp: true` 时入站同时监听同端口原生 UDP）。
+- `tcp`（默认）：原生 TCP（`allow-udp: true` 时入站同时监听同端口原生 UDP）。
 - `tcp-plug-obfs`：进程内 `simple-obfs` 混淆传输，`transport.config` 支持对象或 SIP003 字符串（`mode`/`obfs`: `http` | `tls`，默认 `http`；`host`/`obfs-host`；`uri`/`obfs-uri`，默认 `/`）。
 - `ws-plug-v2ray`：进程内 `v2ray-plugin` WebSocket / WSS 传输，`transport.config` 支持 `mode`（固定 `websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`disable-cert-verify`（布尔值）；服务端开启 `tls` 时提供 `certificate` 与 `private-key`（PEM 路径或内联 PEM）。
 - `tcp-plug-sip003`：通用外部独立进程 SIP003 插件，`transport.config` 为 `{ "plugin": "<可执行程序>", "opts": "<可选参数或对象>" }`，传递标准 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`（不支持 `interface-name`、`bind-address`、`dialer-proxy` 或 `tcp-congestion`）。
@@ -44,18 +44,18 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   - **ADTP 加密（`cipher`）**：默认 `none`（避免与 SS/SS2022 双重加密，零 AEAD/16B Tag 开销）；可选标准 `auto` / `chacha20-poly1305` / `aes-128-gcm`，以及面向弱 CPU 的轻量套件 `auto-fast` / `chacha8-poly1305` / `chacha12-poly1305` / `chacha8-lite`（开启加密时必须配置 `psk`/`psks`）。
   - **传输模式（`mode`）与旋钮（`dial`）**：`fec`（默认，纠错模式，`dial` 范围 `-100..=100` 默认 `0`）或 `retransmit`（纯重传模式，零 FEC 内存开销，可配置 `congestion.algo`: `auto` / `bbr3` / `copa` / `brutal` / `brutal-guarded`）。
   - **多流、连接池与节点级 `perf`**：`max-streams`（默认 `256`）、`max-pool-connections`（出站默认 `1`）、`path-cache-capacity` / `path-cache-ttl-secs`，以及按字段继承覆盖全局 `perf` 的节点级 `transport.config.perf`。
-  - **UDP over ADTP**：出站开启 `enable-udp: true` 时默认自动启用 UoT v2 复用 ADTP 流转发 UDP。
+  - **UDP over ADTP**：出站开启 `allow-udp: true` 时默认自动启用 UoT v2 复用 ADTP 流转发 UDP。
 
 ### 其他可选扩展字段
 
-- `transport.config.enable-tfo`（布尔值，默认 `false`）：开启 TCP Fast Open，`adtp-*` 和 `tcp-plug-sip003` 不支持。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
+- `transport.config.tfo`（布尔值，默认 `false`）：开启 TCP Fast Open，`adtp-*` 和 `tcp-plug-sip003` 不支持。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
 - `tcp-congestion`（对象，省略时保留系统默认）：出入站顶层逐连接 TCP 拥塞控制，写法与校验同 `direct` 出站（`calibox_transport::net::deserialize_congestion`）。仅影响对外 TCP 套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT），不影响原生 UDP；与 `tcp-plug-sip003` 或 `adtp-*` 同时配置会报错。
 
 出站 `Proxy` 另支持 UDP-over-TCP（SagerNet UoT v1/v2）：
 
 - `udp-over-tcp`：默认关闭；支持 `true`/`false`、版本号 `1`/`2`，或对象 `{"enabled": true, "version": 2}`。
 - `udp-over-tcp-version`（可选 `1` 或 `2`，默认 `2`）：与布尔形式 `udp-over-tcp: true` 配合使用。
-- 入站启用 `enable-udp: true` 时自动识别 UoT v1（`sp.udp-over-tcp.arpa:0`）和 v2（`sp.v2.udp-over-tcp.arpa:0`）魔术地址并按包转发，无需额外开关。
+- 入站启用 `allow-udp: true` 时自动识别 UoT v1（`sp.udp-over-tcp.arpa:0`）和 v2（`sp.v2.udp-over-tcp.arpa:0`）魔术地址并按包转发，无需额外开关。
 
 入站 `Inbound` 示例（外层类型 `ss`）
 
@@ -63,8 +63,8 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 {
   "cipher": "chacha20-ietf-poly1305",
   "password": "<口令>",
-  "enable-udp": true,
-  "transport": {"type": "tcp", "config": {"enable-tfo": true}}
+  "allow-udp": true,
+  "transport": {"type": "tcp", "config": {"tfo": true}}
 }
 ```
 
@@ -76,8 +76,8 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   "port": 8388,
   "cipher": "2022-blake3-aes-256-gcm",
   "password": "<32 字节密钥的 Base64>",
-  "enable-udp": true,
-  "transport": {"type": "tcp", "config": {"enable-tfo": true}},
+  "allow-udp": true,
+  "transport": {"type": "tcp", "config": {"tfo": true}},
   "udp-over-tcp": true,
   "udp-over-tcp-version": 2
 }

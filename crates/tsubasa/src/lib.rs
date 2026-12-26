@@ -86,8 +86,8 @@ pub struct Inbound {
     pub pq: bool,
     #[serde(default = "enabled")]
     pub tail_repair: bool,
-    #[serde(default = "enabled", rename = "enable-udp")]
-    pub enable_udp: bool,
+    #[serde(default = "enabled", rename = "allow-udp")]
+    pub allow_udp: bool,
     #[serde(default)]
     pub max_rate: Option<String>,
     #[serde(default)]
@@ -134,7 +134,7 @@ impl Default for Inbound {
             look: LookMode::None,
             pq: true,
             tail_repair: true,
-            enable_udp: true,
+            allow_udp: true,
             max_rate: None,
             conn_window: None,
             stream_window: None,
@@ -285,8 +285,8 @@ pub struct Proxy {
     pub pq: bool,
     #[serde(default = "enabled")]
     pub tail_repair: bool,
-    #[serde(default = "enabled", rename = "enable-udp")]
-    pub enable_udp: bool,
+    #[serde(default = "enabled", rename = "allow-udp")]
+    pub allow_udp: bool,
     #[serde(default)]
     pub max_rate: Option<String>,
     #[serde(default)]
@@ -338,7 +338,7 @@ impl Default for Proxy {
             look_name: None,
             pq: true,
             tail_repair: true,
-            enable_udp: true,
+            allow_udp: true,
             max_rate: None,
             conn_window: None,
             stream_window: None,

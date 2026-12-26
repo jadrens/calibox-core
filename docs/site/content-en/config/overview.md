@@ -6,6 +6,7 @@ sidebar_position: 1
 # Overview
 
 ```yaml
+version: 1
 config: {}
 perf: {}
 stats: {}
@@ -24,6 +25,12 @@ proxy: {}
 ```
 
 The configuration file must have the extension `.yaml` or `.yml`. Relative paths are resolved from the directory of the configuration file. A misspelled or unknown field is an error, not a warning.
+
+**`version`**: `integer`
+
+The version of the configuration format, currently `1`. It must be the first line of the file, with no comment before it.
+
+Without this line, the file counts as version `1`. Empty lines before it are ignored. An older version is converted one version at a time when the core reads it. The core runs with the result and does not change the file. To update the file itself, run `calibox-core convert -o new.yaml config.yaml`, which keeps the comments. A version newer than the core supports is an error.
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -184,7 +191,7 @@ config:                                         # Global core runtime parameters
     test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
     runtime-config: false                       # Runtime parameters changed via PATCH /configs, to config.db (default false)
     route: true                                 # Route rules added through the API, to route.db (default true)
-  enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
+  test-semirtt: false                           # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
   # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
   # on-unprivileged:
   #   default: error                            # Default action for unspecified items (error | degrade)
@@ -195,24 +202,22 @@ config:                                         # Global core runtime parameters
   #   socket-bind: ignore                       # error | ignore
   #   icmp: local                               # error | local | blackhole
   #   tcp-cc: kernel-default                    # error | kernel-default
-  # updates:                                    # [optional] Online update sources and background auto-update
-  #   enable-auto: true                         # Enable periodic background auto-update (default false; updates right after startup if the target file is missing or older than the interval)
+  # updates:                                    # [optional] Online update sources, updated in the background every interval
   #   core:                                     # [optional] Core binary update source [replacing a binary in system dirs such as /usr/local/bin needs write permission or root]
   #     url: 'https://updates.example.org/calibox-core' # Core binary download URL (HTTPS or loopback HTTP only)
-  #     enable-auto: false                      # [optional] Overrides the top-level enable-auto for this source
-  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
   #   geoip:                                    # [optional] GeoIP database update source (written to data-dir; rules reload after an update)
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat download URL
-  #     interval: 24h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #     interval: 24h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
   #   geosite:                                  # [optional] GeoSite database update source
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat download URL
-  #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
   #   asn:                                      # [optional] ASN database update source (for IP-ASN rules; an uncompressed .mmdb, written to data-dir/ASN.mmdb)
   #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb download URL
-  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
   #   ui:                                       # [optional] Web dashboard static bundle update source (unpacked over api.ui or <data-dir>/ui)
   #     url: 'https://updates.example.org/ui.zip' # Dashboard ZIP archive download URL
-  #     interval: 30d                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #     interval: 30d                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
 
 api:                                            # REST/WebSocket control API and static dashboard server
   enable: true                                  # Enable the HTTP/WS control API (default false)
@@ -259,10 +264,10 @@ inbounds:                                       # Inbound listener list (at leas
   #   type: tproxy                              # Inbound type: tproxy (enables IP_TRANSPARENT / IPV6_TRANSPARENT) [requires root / CAP_NET_ADMIN]
   #   listen: '127.0.0.1:17899'                 # Transparent intercept listen address and port [requires root / CAP_NET_ADMIN]
   #   # interface-name: eth0                    # [optional] Bind the TPROXY listen socket to a NIC [requires root / CAP_NET_RAW]
-  #   enable-tcp: true                          # Enable TCP transparent proxy (default true; at least one of enable-tcp/enable-udp must be on)
-  #   enable-udp: true                          # Enable UDP transparent proxy (default true)
+  #   allow-tcp: true                           # Enable TCP transparent proxy (default true; at least one of allow-tcp/allow-udp must be on)
+  #   allow-udp: true                           # Enable UDP transparent proxy (default true)
   #   max-udp-sessions: 2048                    # Max concurrent UDP sessions (positive integer, default 2048)
-  #   enable-endpoint-independent-nat: false    # Enable Fullcone endpoint-independent NAT for UDP sessions to direct IP targets (default false)
+  #   fullcone: false                           # Enable Fullcone endpoint-independent NAT for UDP sessions to direct IP targets (default false)
 
   # - name: local-https                         # [optional] HTTPS proxy inbound
   #   type: https                               # Inbound type: https (TLS-wrapped HTTP/CONNECT proxy)
@@ -282,13 +287,13 @@ inbounds:                                       # Inbound listener list (at leas
     cipher: aes-128-gcm                         # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox proprietary (incompatible with standard clients) none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
     password: 'passwd'                          # Pre-shared password (may be empty for none/plain; mutually exclusive with user reference)
     # user: alice                               # [variant] Reference a global users password (remove password above)
-    enable-udp: true                            # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
+    allow-udp: true                             # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
     # tcp-congestion:                           # [optional] Congestion control for accepted TCP connections (tcp / tcp-plug-obfs / ws-plug-v2ray including UoT, Linux/Android only, omitted = system default; same fields as direct.tcp-congestion, incompatible with tcp-plug-sip003 and adtp-*)
     #   algorithm: bbr                          # Congestion algorithm: bbr (default) | brutal | system
     # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
-    #   type: tcp                               # [variant 1] Native TCP (default; with enable-udp: true also listens on native UDP on the same port)
+    #   type: tcp                               # [variant 1] Native TCP (default; with allow-udp: true also listens on native UDP on the same port)
     #   config:
-    #     enable-tfo: false                     # Enable TCP Fast Open (default false)
+    #     tfo: false                            # Enable TCP Fast Open (default false)
     # transport:                                # [variant 2] Built-in simple-obfs HTTP/TLS traffic obfuscation transport
     #   type: tcp-plug-obfs                     # Transport type: tcp-plug-obfs
     #   config:                                 # simple-obfs server parameters (key-value object or SIP003 semicolon string)
@@ -324,7 +329,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, only if ftcp-mode can choose tun] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
-    #     # enable-tfo: false                   # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
+    #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
@@ -396,7 +401,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
   #   cipher: 2022-blake3-aes-128-gcm           # Cipher: standard 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B); Calibox proprietary (16B/32B both allowed) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64-encoded master key (or use user: alice to reference a global user)
-  #   enable-udp: true                          # Enable native UDP and UoT (default true)
+  #   allow-udp: true                           # Enable native UDP and UoT (default true)
   #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp; fields as in local-ss)
 
   # - name: local-hy2                           # [optional] Hysteria 2 (QUIC/HTTP3) inbound
@@ -406,7 +411,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   users:                                    # Client auth password list (at least one)
   #     - auth: 'user_1'                        # Inline client auth password
   #     # - user: alice                         # [variant] Reference a global users password
-  #   enable-udp: true                          # Allow UDP traffic forwarding over QUIC Datagram (default true)
+  #   allow-udp: true                           # Allow UDP traffic forwarding over QUIC Datagram (default true)
   #   udp-idle-timeout: 60                      # Inbound UDP session idle timeout in seconds (2..=600, 0 uses default 60)
   #   tls:                                      # Server TLS certificates and optional mutual auth config
   #     # alpn: [h3]                            # [optional] Custom ALPN list (default [h3])
@@ -442,11 +447,11 @@ inbounds:                                       # Inbound listener list (at leas
   #   #   # config:                             # [variant] Reverse proxy to an upstream HTTP/1.1 site
   #   #   #   type: proxy                       # Reverse proxy camouflage
   #   #   #   url: 'http://127.0.0.1:1444'      # Upstream origin URL (http://, https://, unix:/path.sock supported)
-  #   #   #   enable-rewrite-host: false        # Rewrite the Host header to the upstream origin hostname (default false)
-  #   #   #   enable-x-forwarded: false         # Inject X-Forwarded-For / Proto headers (default false)
+  #   #   #   rewrite-host: false               # Rewrite the Host header to the upstream origin hostname (default false)
+  #   #   #   x-forwarded: false                # Inject X-Forwarded-For / Proto headers (default false)
   #   #   #   disable-cert-verify: false        # Skip certificate verification for an HTTPS upstream origin (default false)
   #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol
-  #     enable-zero-rtt: false                  # Allow QUIC 0-RTT handshake (default false)
+  #     send-earlydata: false                   # Allow QUIC 0-RTT handshake (default false)
   #     # hop-ports: '20000-20010'              # [optional] Port-hopping extra UDP listen port set (expands to at most 256 sockets) [needs root / CAP_NET_BIND_SERVICE if it includes ports < 1024]
   #   quic:                                     # QUIC transport and congestion control parameters
   #     congestion: bbr                         # Congestion algorithm: bbr (default) | cubic | reno | brutal | force-brutal
@@ -475,7 +480,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   private-key: '<server private key>'       # Server private key (wg genkey)
   #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
   #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | route
-  #   enable-endpoint-independent-nat: false    # Whether to use Fullcone NAT (default false)
+  #   fullcone: false                           # Whether to use Fullcone NAT (default false)
   #   peers:                                    # Clients (at least one)
   #     - public-key: '<client public key>'     # Client public key
   #       allowed-ips: [10.0.0.2/32]            # Tunnel addresses of the client; other sources are dropped
@@ -496,7 +501,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp / adtp-udp-obfs / adtp-udp-quic, Fake-TCP for adtp-ftcp, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
   #   decryption: none                          # VLESS inner decryption: none (default) or post-quantum mlkem768x25519plus.native.600s.<server private key...>
-  #   enable-udp: true                          # Allow UDP forwarding via XUDP / VLESS Mux (default true)
+  #   allow-udp: true                           # Allow UDP forwarding via XUDP / VLESS Mux (default true)
   #   users:                                    # Authorized user list (at least one)
   #     - uuid: '<user 1 UUID>'                 # User VLESS UUID (or write user: alice to reference a global user)
   #     - uuid: '<user 2 UUID>'                 # Second user VLESS UUID
@@ -506,9 +511,9 @@ inbounds:                                       # Inbound listener list (at leas
   #           vision-seed:                      # Override this user's Vision padding seed
   #             packets: 1                      # Packets processed in the padding phase (1..=64)
   #   transport:                                # Transport layer config (plain tcp when omitted)
-  #     type: reality                           # Transport type: reality (ext.enable-dirtls turns on DirTLS; remove ext for a standard Xray peer)
+  #     type: reality                           # Transport type: reality (ext.dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision server parameters
-  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
+  #       tfo: false                            # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision                # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision
   #       server-name: cover.example.org        # Single allowed borrowed SNI domain (mutually exclusive with server-names)
   #       # server-names: [cover.example.org, alt.example.org] # [variant] List of allowed borrowed SNI domains (remove server-name)
@@ -538,8 +543,9 @@ inbounds:                                       # Inbound listener list (at leas
   #             rate: 16 Mbps                   # Sustained rate limit
   #             burst-rate: 32 Mbps             # Burst token bucket rate
   #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
-  #         enable-dirtls: true                 # Whether to use DirTLS (default false)
-  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (same on both ends, may stay while DirTLS is off)
+  #         dirtls:
+  #           enable: true                      # Whether to use DirTLS (default false)
+  #           secret: '<DirTLS secret>'         # DirTLS secret (same on both ends, may stay while DirTLS is off)
   #         vision-seed:                        # [optional] XTLS Vision handshake-phase length and timing padding
   #           packets: 2                        # Initial packets to pad (0..=64)
   #           regular-min: 8                    # Min random padding bytes for regular packets (0..=2048)
@@ -675,11 +681,11 @@ outbounds:                                      # Outbound node list (DIRECT and
     # interface-name: eth0                      # [optional] Bind the direct outbound to a NIC (SO_BINDTODEVICE; supported by all outbounds except reject) [requires root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [optional] Bind outbound unicast source IP (single string or dual-stack array ['198.51.100.2', '2001:db8::2']; supported by all except reject)
     # routing-mark: 2026                        # [optional] Override firewall mark SO_MARK on this outbound's sockets (1..=2147483647; supported by all except reject) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
-    enable-tfo: false                           # Enable TCP Fast Open for direct TCP (default false)
+    tfo: false                                  # Enable TCP Fast Open for direct TCP (default false)
     # happy-eyeballs:                           # [optional] Dual-stack concurrent dialing (enabled by default)
     #   enable: true                            # Enable Happy Eyeballs (default true; false dials serially)
     #   try-delay-ms: 250                       # Delay before trying the next candidate address concurrently, in ms (10..=5000, default 250)
-    #   # enable-prioritize-ipv6: true          # [optional] Explicitly prefer IPv6 (true) or IPv4 (false); follows dns.prefer when omitted
+    #   # ipver-prefer: ipv6                    # [optional] Try ipv4 or ipv6 first; follows dns.prefer when omitted
     #   interleave: 1                           # Number of same-family addresses interleaved in the first round (1..=8, default 1)
     #   max-concurrent-try: 4                   # Max concurrent connection attempts per dial (1..=16, default 4)
     # tcp-congestion:                           # [optional] Congestion control for direct TCP; only affects local -> target (uploads); omitted = system default; same fields as VLESS tcp-congestion
@@ -733,7 +739,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   port: 8388                                # Upstream server port
   #   cipher: chacha20-ietf-poly1305            # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox-specific none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<pass>'                        # Shared password (may be empty for none/plain; or use user: alice)
-  #   enable-udp: true                          # Enable UDP forwarding (default true)
+  #   allow-udp: true                           # Enable UDP forwarding (default true)
   #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default; native ADTP datagrams on adtp-*) | true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
   #   # tcp-congestion:                         # [optional] Outbound TCP congestion control (tcp / tcp-plug-obfs / ws-plug-v2ray including UoT, omitted = system default; same fields as direct.tcp-congestion, incompatible with tcp-plug-sip003 and adtp-*)
@@ -768,8 +774,8 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # ebpf-object: built-in             # [optional, only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, only if ftcp-mode can choose tun] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, only if ftcp-mode can choose tun] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
-  #   #     # enable-tfo: false                   # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
-  #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
+  #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
+  #   #     send-earlydata: true                # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
@@ -834,7 +840,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   port: 8389                                # Upstream server port
   #   cipher: 2022-blake3-aes-256-gcm           # Cipher: standard 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305; Calibox-specific 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64 master key (or use user: alice)
-  #   enable-udp: true                          # Enable UDP forwarding (default true)
+  #   allow-udp: true                           # Enable UDP forwarding (default true)
   #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp; fields as in upstream-ss)
 
   # - name: upstream-hy2                        # [optional] Hysteria 2 outbound
@@ -859,9 +865,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     type: salamander                    # Obfuscation algorithm: salamander only
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
-  #   enable-udp: true                          # Relay UDP over QUIC Datagram (default true)
+  #   allow-udp: true                           # Relay UDP over QUIC Datagram (default true)
   #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol
-  #     enable-zero-rtt: false                  # Enable QUIC 0-RTT (default false; Chrome Parrot is disabled automatically when enabled)
+  #     send-earlydata: false                   # Enable QUIC 0-RTT (default false; Chrome Parrot is disabled automatically when enabled)
   #     # hop-ports: '443,20000-20010'          # [optional] Client port-hopping target port set
   #     # hop-interval: 30                      # [optional] Port-hop interval in seconds (>= 5, default 30, requires hop-ports)
   #   quic:                                     # QUIC congestion and window tuning (fields and ranges as for inbound local-hy2.quic)
@@ -890,7 +896,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
   #   persistent-keepalive: 0                   # Keepalive interval (seconds, default 0, off)
   #   reserved: [0, 0, 0]                       # Reserved bytes of each message (default all 0, only if the provider asks for it)
-  #   enable-udp: true                          # Whether to enable UDP (default true)
+  #   allow-udp: true                           # Whether to enable UDP (default true)
 
   # - name: upstream-lfp                        # [optional] LFP outbound (carries IP packets; websites measure the same TCP and TLS delay)
   #   type: lfp                                 # Outbound type: lfp
@@ -898,7 +904,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   port: 443                                 # Upstream server port
   #   uuid: '<user UUID>'                       # User UUID (or user: alice to refer to a global user)
   #   dns: ['tls://1.1.1.1']                    # DNS to ask through the tunnel, written like dns.ns (optional, defaults to resolving with dns.proxy-ns)
-  #   enable-udp: true                          # Whether to enable UDP (default true)
+  #   allow-udp: true                           # Whether to enable UDP (default true)
   #   transport: { type: tls }                  # Transport, written as in the VLESS outbound (reality without flow and ext)
 
   # - name: tailnet                             # [optional] Tailscale outbound (runs in user space, no network interface)
@@ -908,11 +914,11 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   control-url: https://hs.example.org       # Headscale server (default https://controlplane.tailscale.com)
   #   state-dir: tailscale/tailnet              # Folder for the keys of this device (default data-dir/tailscale/<name>)
   #   exit-node: home-server                    # Exit node: name, IP or auto:any (optional, default none)
-  #   enable-accept-routes: true                # Whether to use the subnet routes of other devices (default true)
-  #   enable-ephemeral: false                   # Whether the server deletes this device once it is offline (default false)
+  #   accept-routes: true                       # Whether to use the subnet routes of other devices (default true)
+  #   ephemeral: false                          # Whether the server deletes this device once it is offline (default false)
   #   dns: ['tls://1.1.1.1']                    # DNS for domains outside the tailnet, written like dns.ns (optional)
   #   ca-file: ca.pem                           # [optional] Additional CA for a private Headscale server
-  #   enable-udp: true                          # Whether to enable UDP (default true)
+  #   allow-udp: true                           # Whether to enable UDP (default true)
 
   # - name: upstream-vless                      # [optional] VLESS outbound
   #   type: vless                               # Outbound type: vless
@@ -922,22 +928,23 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   encryption: none                          # VLESS inner encryption: none (default) or mlkem768x25519plus.native.0rtt.<server public key...> post-quantum encryption
   #   xudp-reuse-mode: source                   # XUDP tunnel reuse policy: source (default, reuse per source) | multi-session (pooled multi-session Mux)
   #   # xudp-max-sessions: 16                   # [optional] Max concurrent UDP sessions per connection in multi-session mode (1..=65535, default 16)
-  #   enable-udp: true                          # Relay UDP over XUDP (default true)
+  #   allow-udp: true                           # Relay UDP over XUDP (default true)
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
-  #     type: reality                           # Transport type: reality (ext.enable-dirtls turns on DirTLS; remove ext for a standard Xray peer)
+  #     type: reality                           # Transport type: reality (ext.dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision client parameters
-  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
+  #       tfo: false                            # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision-udp443         # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision-udp443 (allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
   #       server-name: cover.example.org        # Camouflage target SNI domain to borrow
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)
   #       # mldsa65-verify: '<ML-DSA-65 public key>' # [optional] 1952-byte Base64URL post-quantum public key for verifying the server certificate signature
   #       short-id: '<short-id>'                # REALITY short-id (even-length hex, 0..=16 chars)
-  #       enable-x25519mlkem768: true           # Offer X25519MLKEM768 hybrid post-quantum key exchange first in ClientHello (default false)
+  #       x25519mlkem768: true                  # Offer X25519MLKEM768 hybrid post-quantum key exchange first in ClientHello (default false)
   #       # client-fingerprint: chrome          # [optional] Browser to emulate for the TLS fingerprint (currently only chrome, the default)
   #       # client-ver: '26.3.27'               # [optional] Client version written to the REALITY SessionId for server-side ver-limit checks
   #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
-  #         enable-dirtls: true                 # Whether to use DirTLS (default false)
-  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (same on both ends, may stay while DirTLS is off)
+  #         dirtls:
+  #           enable: true                      # Whether to use DirTLS (default false)
+  #           secret: '<DirTLS secret>'         # DirTLS secret (same on both ends, may stay while DirTLS is off)
   #         vision-seed:                        # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
   #           packets: 2                        # Number of initial packets to pad
   #           regular-min: 8                    # Min padding bytes for regular packets
@@ -1043,10 +1050,10 @@ outbounds:                                      # Outbound node list (DIRECT and
 dns:                                            # Built-in Fake-IP DNS service and upstream resolvers
   listen: '127.0.0.1:11053'                     # DNS TCP/UDP listen address (default 127.0.0.1:1053) [ports < 1024 require root / CAP_NET_BIND_SERVICE]
   enable: true                                  # Start the built-in DNS listener and Fake-IP allocation (default true; false means no port is bound and the system resolver is used)
-  enable-ipv6: true                             # Answer AAAA queries and resolve IPv6 upstreams (default true; false ignores ipv6-range and prefer)
+  ipv6: true                                    # Answer AAAA queries and resolve IPv6 upstreams (default true; false ignores ipv6-range and prefer)
   mode: fake-ip                                 # DNS mode: fake-ip (default) | redir-host (clients get real IPs)
   prefer: default                               # Address ordering preference for directly resolved domains: default (default) | ipv4 | ipv6
-  enable-dns-hijack: true                       # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default true)
+  hijack-dns: true                              # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default true)
   # interface-name: eth0                        # [optional] Bind all upstream DNS query sockets to a physical NIC [requires root / CAP_NET_RAW]
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
@@ -1072,35 +1079,35 @@ dns:                                            # Built-in Fake-IP DNS service a
     algorithm: reject                           # Pool-full eviction policy: reject (default, refuse new allocations) | fifo | lru | lfu
     ttl: 60                                     # TTL in seconds of DNS answers returned to clients (> 0, default 60)
     retention: 86400                            # Retention in seconds of domain-to-Fake-IP mappings (>= ttl, default 86400)
-    enable-sliding: true                        # Slide retention forward on reverse-lookup hits (default true)
+    auto-sliding: true                          # Slide retention forward on reverse-lookup hits (default true)
     capacity: 65536                             # Max active domain leases (> 0, default 65536)
     # database: ./fake-ip.sqlite                # [optional] SQLite persistence file path for Fake-IP leases (resolved relative to the config file; in-memory only if omitted)
   # lab:                                        # [optional] How queries to lab:// servers in ns are written (experimental)
   #   strategy: split-labels-pointer            # Default split-labels-pointer; see the dns page for all strategies
   hosts:                                        # Static Hosts mapping configuration
     enable: false                               # Enable Hosts resolution (default false; when on, entries are checked first, then system hosts)
-    enable-system: false                        # Load system /etc/hosts (default false)
-    enable-config: true                         # Enable custom static entries below (default true)
+    use-system: false                           # Load system /etc/hosts (default false)
+    use-config: true                            # Enable custom static entries below (default true)
     entries:                                    # Custom domain to single-IP or multi-IP list mapping (must not fall inside the active fake-ip ranges)
       demo.test: [127.0.0.1, '::1']             # Example: one domain mapped to a dual-stack IP list
       single.test: 127.0.0.1                    # Example: one domain mapped to a single IP
 
 # sniffer:                                      # [optional] Traffic protocol sniffing and domain recovery
 #   enable: false                               # Enable traffic sniffing (default false)
-#   enable-parse-pure-ip: true                  # Sniff pure-IP connections that have no domain metadata (default true)
-#   enable-force-dns-mapping: true              # Sniff Fake-IP-mapped connections for calibration (default true)
-#   enable-override-destination: true           # Override the connection destination hostname with the sniffed domain by default (default true)
+#   parse-pure-ip: true                         # Sniff pure-IP connections that have no domain metadata (default true)
+#   force-dns-mapping: true                     # Sniff Fake-IP-mapped connections for calibration (default true)
+#   override-dest: true                         # Override the connection destination hostname with the sniffed domain by default (default true)
 #   timeout: 100                                # First-packet sniff timeout in ms (1..=10000, default 100)
 #   sniff:                                      # Enabled protocols and port ranges (when omitted and enable: true, the three common ones below are enabled by default)
 #     http:                                     # HTTP plaintext Host sniffing
 #       ports: [80, '8080-8880']                # Sniffed ports and inclusive ranges
-#       enable-override-destination: false      # Optional per-protocol override of the destination-override switch
+#       override-dest: false                    # Optional per-protocol override of the destination-override switch
 #     tls:                                      # TLS ClientHello SNI sniffing
 #       ports: [443, 8443]                      # Sniffed ports
-#       enable-override-destination: true       # Override the connection destination with the SNI
+#       override-dest: true                     # Override the connection destination with the SNI
 #     quic:                                     # QUIC Initial packet SNI sniffing
 #       ports: [443, 8443]                      # Sniffed UDP ports
-#       enable-override-destination: true       # Override the connection destination with the QUIC SNI
+#       override-dest: true                     # Override the connection destination with the QUIC SNI
 #   force-domain: ['+.v2ex.com']                # Domain patterns to re-sniff even when a domain is already known
 #   skip-domain: ['*.push.apple.com']           # Domain patterns that skip destination override when matched
 #   skip-src-address: [192.168.0.3/32]          # Client source IP/CIDR list excluded from sniffing
@@ -1140,7 +1147,7 @@ groups:                                         # Policy group list (nested refe
   - name: default                               # Group name (referenced by route rules or other groups)
     type: select                                # Group type: select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # Existing connection handling on switch: reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
-    # enable-hidden: false                      # [optional] Hide in dashboards (default false for non-dialer groups; adds hidden: true in /proxies)
+    # hide-and-seek: false                      # [optional] Hide in dashboards (default false for non-dialer groups; adds hidden: true in /proxies)
     # icon: 'https://example.org/icon.png'      # [optional] Icon URL shown in dashboards (non-dialer groups only)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
   # - name: auto                                # [optional] Automatic latency-based selection group
@@ -1149,7 +1156,7 @@ groups:                                         # Policy group list (nested refe
   #   interval: 300                             # Probe interval in seconds or duration string such as 5m (default 300)
   #   timeout: 5000                             # Probe timeout in ms (1..=60000, default 5000)
   #   tolerance: 50                             # Switching tolerance in ms (default 0)
-  #   enable-lazy: true                         # Only probe while traffic hits this group (default false)
+  #   lazy-tester: true                         # Only probe while traffic hits this group (default false)
   #   expected-status: 204                      # Accepted HTTP status code or range (e.g. 200-299/302)
   #   max-failed-times: 5                       # Consecutive dial failures before marking dead (default 5)
   #   proxies: [DIRECT]
@@ -1167,7 +1174,7 @@ groups:                                         # Policy group list (nested refe
   #   proxies: [DIRECT]
   # - name: pool                                # [optional] Pre-dial dialer group (for outbound dialer-proxy and switching chains via the /dialers API)
   #   type: dialer                              # Group type: dialer (name must not be GLOBAL)
-  #   enable-hidden: true                       # Hide from the regular /proxies panel (default true for dialer; false makes it public and persisted in select.db)
+  #   hide-and-seek: true                       # Hide from the regular /proxies panel (default true for dialer; false makes it public and persisted in select.db)
   #   switch-behavior: reset-conn               # Existing connection handling on dialer switch: reset-conn (default) | keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # Candidate pre-dial outbound nodes
 
@@ -1228,18 +1235,18 @@ route:                                          # Route rule list (first match f
 #   tun:                                        # [optional] Virtual NIC TUN transparent interception config
 #     inbound: local-socks                      # Inbound name used for accounting and rule IN-NAME attribution (must reference an existing inbound in inbounds)
 #     device: calibox0                          # TUN device name to create or reuse on Linux (1..=15 chars) [creating/configuring the device requires root / CAP_NET_ADMIN; not needed when using file-descriptor]
-#     # file-descriptor: 3                      # [variant] Inherit an externally pre-opened non-blocking TUN file descriptor (no root needed; cannot be combined with enable-auto-route / enable-auto-redirect)
+#     # file-descriptor: 3                      # [variant] Inherit an externally pre-opened non-blocking TUN file descriptor (no root needed; cannot be combined with auto-route / auto-redirect)
 #     stack: mixed                              # Protocol stack: smoltcp (default) | mixed (kernel TCP + userspace UDP) | system (full kernel TCP stack)
 #     mtu: 1420                                 # TUN interface MTU (default 1500; minimum 576 for IPv4 only, 1280 when IPv6 is included)
-#     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN interface CIDR address list (non-loopback addresses required for mixed/system or when enable-auto-route is on) [writing the device address without file-descriptor requires root / CAP_NET_ADMIN]
+#     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN interface CIDR address list (non-loopback addresses required for mixed/system or when auto-route is on) [writing the device address without file-descriptor requires root / CAP_NET_ADMIN]
 #     forward-icmp: blackhole                   # Ping handling: blackhole (default, drop) | local (the core answers) | route (the rules choose an outbound)
 #     max-tcp-sessions: 8192                    # Max concurrent TUN TCP sessions (default 8192, 0 = unlimited)
 #     max-udp-sessions: 2048                    # Max concurrent TUN UDP sessions (default 2048, 0 = unlimited)
-#     enable-endpoint-independent-nat: false    # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)
-#     enable-auto-route: true                   # Take over policy routing and systemd-resolved DNS via Netlink (default false) [requires root / CAP_NET_ADMIN]
-#     enable-auto-redirect: false               # Enable kernel-level TCP transparent redirect acceleration via Netlink nf_tables (default false) [requires root / CAP_NET_ADMIN]
-#     enable-strict-route: false                # Enable strict anti-leak routing (blocks traffic of unconfigured address families; requires enable-auto-route; default false) [requires root / CAP_NET_ADMIN]
-#     enable-auto-route-lan: false              # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#     fullcone: false                           # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)
+#     auto-route: true                          # Take over policy routing and systemd-resolved DNS via Netlink (default false) [requires root / CAP_NET_ADMIN]
+#     auto-redirect: false                      # Enable kernel-level TCP transparent redirect acceleration via Netlink nf_tables (default false) [requires root / CAP_NET_ADMIN]
+#     strict-route: false                       # Enable strict anti-leak routing (blocks traffic of unconfigured address families; requires auto-route; default false) [requires root / CAP_NET_ADMIN]
+#     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
 #     routing-mark: 2026                        # Anti-loop SO_MARK injected into all outbound sockets when auto-route is on (1..=2147483647) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # Destination CIDR list exempt from auto-route/redirect (requires auto-route or auto-redirect) [requires root / CAP_NET_ADMIN]
 #     exclude-interface: []                     # Ingress NIC list exempt from policy routing and redirect (e.g. ['ap0', 'docker0']; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]

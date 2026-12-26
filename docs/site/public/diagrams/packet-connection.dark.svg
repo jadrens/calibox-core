@@ -13,7 +13,7 @@
 <circle cx="139" cy="99" r="12" fill="#232323" stroke="#7d9cc6"/>
 <text x="139" y="103.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="650" text-anchor="middle" fill="#a9c3e6">2</text>
 <text x="160" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9c3e6">是 DNS 查询吗？</text>
-<text x="160" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">端口 53，且开启了 enable-dns-hijack</text>
+<text x="160" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">端口 53，且开启了 hijack-dns</text>
 <line x1="488" y1="99" x2="546" y2="99" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <rect x="548" y="73" width="212" height="52" rx="7" fill="#352d22" stroke="#b89466" stroke-width="1"/>
 <text x="562" y="95" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#dcbb8f">DNS 模块</text>

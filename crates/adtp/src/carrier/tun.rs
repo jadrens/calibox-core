@@ -197,7 +197,7 @@ impl TunCarrier {
                 reported_addr,
                 stack_addr,
                 mtu: 1500,
-                stack: stack(is_server, stack_addr.port(), 1500, opts.enable_tfo),
+                stack: stack(is_server, stack_addr.port(), 1500, opts.tfo),
                 rx: rx(),
                 dev,
                 _nft_guard: Some(nft_guard),

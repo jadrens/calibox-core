@@ -177,8 +177,9 @@ pub struct Conversion {
 }
 
 impl Conversion {
+    /// Always writes version 1. `calibox_config::version` converts it to newer versions.
     pub fn to_yaml(&self) -> String {
-        yaml::to_yaml_string(&Value::Object(self.config.clone()))
+        "version: 1\n".to_owned() + &yaml::to_yaml_string(&Value::Object(self.config.clone()))
     }
 }
 

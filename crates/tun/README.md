@@ -13,16 +13,16 @@ proxy:
     device: calibox0
     stack: mixed
     mtu: 1420
-    enable-auto-route: true
-    enable-auto-redirect: false
-    enable-strict-route: false
-    enable-auto-route-lan: false
+    auto-route: true
+    auto-redirect: false
+    strict-route: false
+    auto-route-lan: false
     route-exclude-address: []
     exclude-interface: []
     exclude-uid: []
     exclude-uid-range: []
     routing-mark: 2026
-    enable-endpoint-independent-nat: false
+    fullcone: false
     forward-icmp: blackhole
     max-tcp-sessions: 8192
     max-udp-sessions: 2048
@@ -33,13 +33,13 @@ proxy:
 - `device` 默认值：Linux/Windows 为 `calibox0`，macOS 为 `utun`（内核自动分配 `utunN`）。
 - `mtu` 默认 `1500`，可配置为 `1420` 等值（IPv4 最低 `576`，启用 IPv6 时最低 `1280`）。
 - `addresses` 是本机接口的 CIDR 地址列表，默认值为 `["172.19.0.1/32"]`。仅手动路由下的 `smoltcp` 可用空列表让外部管理接口地址。
-- `enable-auto-route` 默认 `false`。Linux/Android 使用纯内核 `NETLINK_ROUTE` 策略路由（表 `2026`，优先级 `8795..8801`），无需依赖 `iproute2` 或 `resolvectl` 外部命令：Linux 上启用 `dns.enable` 且检测到 `systemd-resolved` stub（`127.0.0.53`/`127.0.0.54`）时，通过原生 D-Bus 套接字自动在 TUN 上配置非排除对端 DNS、`~.` 与默认路由（含 `systemd-resolved` 重启自愈监听，热重载通过 `TunCache` 复用同一 TUN fd 与 link index，退出时自动 `RevertLink` 回滚）；同时当 `dns.enable && dns.enable-dns-hijack` 开启时，优先级 `8798` 使用 `not dport 53 lookup main suppress_prefixlength 0` 将未打标局域网 `:53` 查询导流进 TUN。macOS 使用 `route` 分裂默认路由；Windows 加载同目录经 SHA-256 校验的官方 Wintun 0.14.1 `wintun.dll`（专用读线程 + 收发各 4 MiB 环形缓冲），并通过 `iphlpapi` 配置分裂默认路由、`SetInterfaceDnsSettings` 与动态 WFP 53 端口防泄漏。所有平台均通过 `Drop` 守卫在服务停止时自动回滚。
-- `enable-auto-redirect`（仅 Linux/Android，默认 `false`）：使用纯内核 `NETLINK_NETFILTER`（`nf_tables` 独立表 `inet calibox_auto_redirect`，支持 `NFT_TABLE_F_OWNER` 进程异常退出自动销毁及缺失 `nft_fib_inet` 时显式本机地址排除回退，并实时监听 `NETLINK_ROUTE` 路由变更刷新排除集且保留自定义 `dns.fake-ip` 网段）将 TCP 透明重定向到本地监听器，通过 `SO_ORIGINAL_DST`/`IP6T_SO_ORIGINAL_DST` 还原原始目标并经由 `Handler::open_tcp` 转发（保留取消与源地址 UID）。自动跳过 `routing-mark`、回环/本机/组播、`route-exclude-address`、`exclude-interface`、`exclude-uid`/`exclude-uid-range`，退出时自动删除规则。
-- `enable-strict-route`（默认 `false`，需配合 `enable-auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
-- `enable-auto-route-lan`（仅 Linux，默认 `false`，需配合 `enable-auto-route` 或 `enable-auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `enable-auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
-- `exclude-interface`（仅 Linux，需配合 `enable-auto-route` 或 `enable-auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `enable-auto-redirect` 中跳过。
-- `exclude-uid` 与 `exclude-uid-range`（仅 Linux，需配合 `enable-auto-route` 或 `enable-auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `enable-auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
-- `enable-endpoint-independent-nat` 默认关闭。三栈均支持 TUN DIRECT 数字目标共享外部端口。保留每个目标的路由与计量，按实际来源构造 UDP 回包。
+- `auto-route` 默认 `false`。Linux/Android 使用纯内核 `NETLINK_ROUTE` 策略路由（表 `2026`，优先级 `8795..8801`），无需依赖 `iproute2` 或 `resolvectl` 外部命令：Linux 上启用 `dns.enable` 且检测到 `systemd-resolved` stub（`127.0.0.53`/`127.0.0.54`）时，通过原生 D-Bus 套接字自动在 TUN 上配置非排除对端 DNS、`~.` 与默认路由（含 `systemd-resolved` 重启自愈监听，热重载通过 `TunCache` 复用同一 TUN fd 与 link index，退出时自动 `RevertLink` 回滚）；同时当 `dns.enable && dns.hijack-dns` 开启时，优先级 `8798` 使用 `not dport 53 lookup main suppress_prefixlength 0` 将未打标局域网 `:53` 查询导流进 TUN。macOS 使用 `route` 分裂默认路由；Windows 加载同目录经 SHA-256 校验的官方 Wintun 0.14.1 `wintun.dll`（专用读线程 + 收发各 4 MiB 环形缓冲），并通过 `iphlpapi` 配置分裂默认路由、`SetInterfaceDnsSettings` 与动态 WFP 53 端口防泄漏。所有平台均通过 `Drop` 守卫在服务停止时自动回滚。
+- `auto-redirect`（仅 Linux/Android，默认 `false`）：使用纯内核 `NETLINK_NETFILTER`（`nf_tables` 独立表 `inet calibox_auto_redirect`，支持 `NFT_TABLE_F_OWNER` 进程异常退出自动销毁及缺失 `nft_fib_inet` 时显式本机地址排除回退，并实时监听 `NETLINK_ROUTE` 路由变更刷新排除集且保留自定义 `dns.fake-ip` 网段）将 TCP 透明重定向到本地监听器，通过 `SO_ORIGINAL_DST`/`IP6T_SO_ORIGINAL_DST` 还原原始目标并经由 `Handler::open_tcp` 转发（保留取消与源地址 UID）。自动跳过 `routing-mark`、回环/本机/组播、`route-exclude-address`、`exclude-interface`、`exclude-uid`/`exclude-uid-range`，退出时自动删除规则。
+- `strict-route`（默认 `false`，需配合 `auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
+- `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
+- `exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。
+- `exclude-uid` 与 `exclude-uid-range`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
+- `fullcone` 默认关闭。三栈均支持 TUN DIRECT 数字目标共享外部端口。保留每个目标的路由与计量，按实际来源构造 UDP 回包。
 - `forward-icmp`（默认 `blackhole`）：ping 的处理方式。可选 `blackhole`（丢弃）、`local`（栈内直接回包）、`route`（交给 Handler，按规则选择出站）。
 - `max-tcp-sessions`（默认 `8192`）与 `max-udp-sessions`（默认 `2048`）：分别控制 TCP 与 UDP 并发会话上限，设为 `0` 表示不设硬上限。
 
@@ -70,7 +70,7 @@ Linux `system` 和 `mixed` 选取每个地址族的首个接口地址，用 `SO_
 
 - `Flow.inbound` 使用传入的逻辑名，`source` 保留客户端 IP 和源端口，`host` 为原始目的 IP 字面量（IPv6 去掉方括号），`port` 为目的端口，`user` 为 `None`。引擎通过平台接口另行查询来源 UID 和进程。
 - TCP 调用 `Handler::open_tcp` 后双向复制（保留 `CancellationToken` 取消能力），连接超时 30 秒。UDP 通过 `Handler::associate` 持续转发，空闲 60 秒后释放。Handler 错误向上传至当前转发任务边界，禁止回退直连。
-- 目的端口 53 的 TCP/UDP 同样送入 `Handler`。根引擎按 `dns.enable-dns-hijack` 决定是否接管。
+- 目的端口 53 的 TCP/UDP 同样送入 `Handler`。根引擎按 `dns.hijack-dns` 决定是否接管。
 - 支持 IPv4 与 IPv6 入向分片重组（有界缓冲与 30 秒超时清理）以及按配置 `mtu` 的出向自动分片；支持 ICMPv4/ICMPv6 Echo 应答；忽略组播与受限广播。
 
 ## 测试与平台说明
@@ -81,6 +81,6 @@ cargo clippy -p calibox-tun --all-targets -- -D warnings
 ```
 
 - 默认单测使用 Unix 数据报对模拟 TUN 设备，覆盖 TCP 双向传输、IPv4/IPv6 UDP、DNS、MTU=1420 分片重组与出向分片、ICMPv4/ICMPv6 Echo、配置校验与公开契约。
-- `tests/netns.rs` 提供 `#[ignore]` 的 Linux 隔离网络命名空间实测（需在 `unshare --user --map-root-user --net` 中运行），验证真实 `mtu 1420` 设备、`enable-auto-route` + `enable-strict-route` + `exclude-interface` + `exclude-uid`、`enable-auto-redirect` 真实 TCP 透明重定向与 `CancellationToken` 以及 Drop 完整回滚。
+- `tests/netns.rs` 提供 `#[ignore]` 的 Linux 隔离网络命名空间实测（需在 `unshare --user --map-root-user --net` 中运行），验证真实 `mtu 1420` 设备、`auto-route` + `strict-route` + `exclude-interface` + `exclude-uid`、`auto-redirect` 真实 TCP 透明重定向与 `CancellationToken` 以及 Drop 完整回滚。
 - macOS (`src/macos.rs`) 使用 `tun-rs` + `smoltcp`；Windows (`src/windows.rs`) 支持 `smoltcp`、`mixed` 和 `system`（`mixed`/`system` 通过合成对端 IP、原地 RFC 1624 校验和改写与动态 WFP 会话隔离中继端口）。
-- Android 的 VpnService 通过 `prepare_fd` / `serve_fd` 传入非阻塞 TUN fd，支持 `smoltcp`、`mixed` 和 `system` 栈（`mixed`/`system` 跳过 `SO_BINDTODEVICE` 并基于 TUN 子网合成对端 IP，推荐 `/30` 和 `/126` 前缀），支持可配 `mtu`、分片重组、ICMP、会话上限与 `enable-endpoint-independent-nat`（拒绝宿主外路由选项）。
+- Android 的 VpnService 通过 `prepare_fd` / `serve_fd` 传入非阻塞 TUN fd，支持 `smoltcp`、`mixed` 和 `system` 栈（`mixed`/`system` 跳过 `SO_BINDTODEVICE` 并基于 TUN 子网合成对端 IP，推荐 `/30` 和 `/126` 前缀），支持可配 `mtu`、分片重组、ICMP、会话上限与 `fullcone`（拒绝宿主外路由选项）。

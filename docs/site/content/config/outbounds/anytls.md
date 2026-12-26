@@ -25,7 +25,7 @@ outbounds:
     port: 443                                   # 1-65535．必填
     password: '<password>'                      # 没有 user 时必填
     # user: alice                               # 代替 password，引用顶层 users
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true
     # idle-session-check-interval: 30s          # 检查空闲连接的间隔．默认：30s
     # idle-session-timeout: 30s                 # 空闲多久后关闭．默认：30s
     # min-idle-session: 0                       # 至少保留的空闲连接数．默认：0
@@ -94,7 +94,7 @@ AnyTLS 出站，基于 TCP 和 TLS．多个请求共用连接，数据包按服�
 
 TLS 设置．可选．出站始终使用 TLS．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否支持转发 UDP．默认为 `true`．
 

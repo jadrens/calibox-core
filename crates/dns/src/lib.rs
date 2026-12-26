@@ -67,11 +67,11 @@ impl Preference {
 pub struct Config {
     pub listen: SocketAddr,
     pub enable: bool,
-    #[serde(rename = "enable-ipv6")]
+    #[serde(rename = "ipv6")]
     pub ipv6: bool,
     pub mode: String,
     pub prefer: Preference,
-    #[serde(rename = "enable-dns-hijack")]
+    #[serde(rename = "hijack-dns")]
     pub dns_hijack: bool,
     pub fake_ip: FakeIp,
     /// Name patterns, and route rules without a target that only have domain conditions.

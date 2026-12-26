@@ -868,7 +868,7 @@ fn fast_open_saves_a_round_trip(mode: FtcpMode) {
     let server = move |ready| {
         strict_firewall();
         let cfg = ServerConfig {
-            enable_tfo: true,
+            tfo: true,
             replay_window_ms: 1000,
             ..server_cfg(mode, "0.0.0.0:4433")
         };
@@ -879,7 +879,7 @@ fn fast_open_saves_a_round_trip(mode: FtcpMode) {
         // A server does not take early data when it has just started.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let cfg = ClientConfig {
-            enable_tfo: true,
+            tfo: true,
             ..client_cfg(mode, "10.77.0.2:4433", AdtpMode::Fec)
         };
         // Pools stay open, so that a closed port does not disturb the counters.

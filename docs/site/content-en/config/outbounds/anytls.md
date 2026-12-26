@@ -25,7 +25,7 @@ outbounds:
     port: 443                                   # 1-65535. Required
     password: '<password>'                      # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true
     # idle-session-check-interval: 30s          # How often idle connections are checked. Default: 30s
     # idle-session-timeout: 30s                 # Closes connections idle for this long. Default: 30s
     # min-idle-session: 0                       # Idle connections to keep. Default: 0
@@ -92,7 +92,7 @@ A reference to an entry in the top-level [`users`](/docs/config/users/), whose `
 
 The TLS settings. Optional. The outbound always uses TLS.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 

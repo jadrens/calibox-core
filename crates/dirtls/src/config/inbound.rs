@@ -207,7 +207,7 @@ pub struct Inbound {
     #[serde(default)]
     pub(super) transport: WithTfo<InboundTransport>,
     pub(super) decryption: Option<String>,
-    #[serde(default = "enabled", rename = "enable-udp")]
+    #[serde(default = "enabled", rename = "allow-udp")]
     pub(super) udp: bool,
 }
 
@@ -223,9 +223,7 @@ pub(super) fn resolve_tfo_for_platform(
         return true;
     }
     if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            "transport.config.enable-tfo requires Linux or Android; falling back to plain TCP"
-        );
+        tracing::warn!("transport.config.tfo requires Linux or Android; falling back to plain TCP");
     }
     false
 }
@@ -261,7 +259,7 @@ impl Server {
             InboundTransport::Reality(mut sec) => {
                 let default_vision = vision(sec.flow.as_deref())?;
                 let mut server = sec.server()?;
-                let splice_secret = sec.ext.dirtls()?;
+                let splice_secret = sec.ext.dirtls_secret()?;
                 let accounts = c.users;
                 let with_seed = sec.ext.vision_seed.is_some();
                 let default_seed = sec
@@ -310,7 +308,7 @@ impl Server {
                 let with_splice = splice_secret.is_some();
                 ensure!(
                     any_vision || !with_splice,
-                    "transport.config.ext.enable-dirtls requires a Vision flow"
+                    "transport.config.ext.dirtls requires a Vision flow"
                 );
                 ensure!(
                     any_vision || !with_seed,

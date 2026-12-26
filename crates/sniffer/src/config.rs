@@ -20,11 +20,11 @@ fn default_timeout() -> u64 {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub enable: bool,
-    #[serde(default = "default_true", rename = "enable-parse-pure-ip")]
+    #[serde(default = "default_true", rename = "parse-pure-ip")]
     pub parse_pure_ip: bool,
-    #[serde(default = "default_true", rename = "enable-force-dns-mapping")]
+    #[serde(default = "default_true", rename = "force-dns-mapping")]
     pub force_dns_mapping: bool,
-    #[serde(default = "default_true", rename = "enable-override-destination")]
+    #[serde(default = "default_true", rename = "override-dest")]
     pub override_destination: bool,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
@@ -83,7 +83,7 @@ impl SniffProtocols {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ProtocolConfig {
     pub ports: Vec<PortRange>,
-    #[serde(rename = "enable-override-destination")]
+    #[serde(rename = "override-dest")]
     pub override_destination: Option<bool>,
 }
 

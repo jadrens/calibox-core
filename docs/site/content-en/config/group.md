@@ -18,7 +18,7 @@ groups:
     type: select                                # Required
     proxies: [auto, edge-a, DIRECT]             # Outbounds or other groups, the first is the default. Required
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn. Default: reset-conn
-    enable-hidden: false                        # Hide in dashboards. Default: false
+    hide-and-seek: false                        # Hide in dashboards. Default: false
     # icon: https://example.org/a.png           # Icon shown in dashboards
 ```
 
@@ -38,7 +38,7 @@ groups:
     tolerance: 0                                # Switch only if faster by more than this, in ms, 0-65535. Default: 0
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn. Default: reset-conn
-    enable-hidden: false                        # Hide in dashboards. Default: false
+    hide-and-seek: false                        # Hide in dashboards. Default: false
     # icon: https://example.org/a.png           # Icon shown in dashboards
 ```
 
@@ -56,7 +56,7 @@ groups:
     proxies: [edge-a, edge-b]                   # Outbounds or other groups, the first ones are preferred. Required
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn. Default: reset-conn
-    enable-hidden: false                        # Hide in dashboards. Default: false
+    hide-and-seek: false                        # Hide in dashboards. Default: false
     # icon: https://example.org/a.png           # Icon shown in dashboards
 ```
 
@@ -77,7 +77,7 @@ groups:
     # hash-key: in-user                         # Assign by inbound user, not with round-robin
     <!-- quote: yaml-group-health -->
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn. Default: reset-conn
-    enable-hidden: false                        # Hide in dashboards. Default: false
+    hide-and-seek: false                        # Hide in dashboards. Default: false
     # icon: https://example.org/a.png           # Icon shown in dashboards
 ```
 
@@ -99,7 +99,7 @@ groups:
     type: dialer                                # Required
     proxies: [hop-a, DIRECT]                    # Outbounds only, the first is the default. Required
     switch-behavior: reset-conn                 # reset-conn | keep-conn | trans-conn. Default: reset-conn
-    enable-hidden: true                         # Hide in dashboards. Default: true
+    hide-and-seek: true                         # Hide in dashboards. Default: true
 ```
 
 A group holds several outbounds and uses the one that you pick, or that calibox picks for you. Write the name of a group in [`route`](/docs/config/route/), and matched traffic uses the outbound chosen there.
@@ -136,7 +136,7 @@ What happens to connections on the old node when the group changes to another on
 
 A `load-balance` group only handles the connections on the node that failed. Those on other nodes are not affected.
 
-**`enable-hidden`**: `boolean`
+**`hide-and-seek`**: `boolean`
 
 Whether to hide the group in dashboards. Defaults to `true` for `dialer` groups and `false` for other groups.
 
@@ -194,9 +194,9 @@ With `in-user`, members are assigned by inbound user. A user always gets the sam
 
 Used by [`dialer-proxy`](#dialer-proxy-allowed-dialer-group) of an outbound. It decides through which node that outbound is reached. The first entry is the default.
 
-Members can only be outbounds or `DIRECT`, not other groups or `reject` outbounds. The group cannot be named `GLOBAL`. Besides `name`, `type` and `proxies`, it only takes `switch-behavior` and `enable-hidden`.
+Members can only be outbounds or `DIRECT`, not other groups or `reject` outbounds. The group cannot be named `GLOBAL`. Besides `name`, `type` and `proxies`, it only takes `switch-behavior` and `hide-and-seek`.
 
-To switch it in a dashboard like any other group, set `enable-hidden: false`. The choice is then saved in `select.db`.
+To switch it in a dashboard like any other group, set `hide-and-seek: false`. The choice is then saved in `select.db`.
 
 ## Health checks
 
@@ -226,7 +226,7 @@ The HTTP status codes that count as success, such as `204`, `200-299` or `200-29
 
 How many failed connections in a row make a member count as down. Value range is `1-1000`. Default value is `5`. If an outbound belongs to several groups, the smallest value applies.
 
-**`enable-lazy`**: `boolean`
+**`lazy-tester`**: `boolean`
 
 Whether to test only while the group has traffic, which saves data and battery. Default value is `false`. With `true`, tests stop after two `interval`s without traffic and start again with the next connection. That connection uses the current member and does not wait for the result.
 

@@ -16,7 +16,7 @@ use crate::uot::{UotDatagram, v2_target};
 pub struct Outbound {
     name: String,
     config: Proxy,
-    enable_udp: bool,
+    allow_udp: bool,
     client: Arc<SessionClient>,
     _upstream: Upstream,
 }
@@ -126,7 +126,7 @@ impl Outbound {
 
         Ok(Self {
             name,
-            enable_udp: config.enable_udp,
+            allow_udp: config.allow_udp,
             config,
             client,
             _upstream: upstream,
@@ -141,7 +141,7 @@ impl Handler for Outbound {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        if !self.enable_udp {
+        if !self.allow_udp {
             return Ok(None);
         }
         let stream = self.client.create_stream(&v2_target()).await?;

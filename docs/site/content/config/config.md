@@ -17,7 +17,7 @@ config:
   data-dir: .                                    # 存放数据库、Geo 数据、规则文件和脚本的目录．默认：.
   mode: rule                                     # rule | global | direct．默认：rule
   log-level: info                                # debug | info | warning | error | silent．默认：info
-  # enable-unified-delay: false                  # 测速时不计握手耗时．默认：false
+  # test-semirtt: false                          # 测速时不计握手耗时．默认：false
   # persist:
   #   test-history: false                        # 保存测速结果．默认：false
   #   runtime-config: false                      # 保存通过 PATCH /configs 做的修改．默认：false
@@ -34,11 +34,9 @@ config:
   #   icmp: error                                # error | local | blackhole．默认：同 default
   #   tcp-cc: error                              # error | kernel-default．默认：同 default
   # updates:
-  #   enable-auto: false                         # 在后台自动更新．默认：false
   #   core:                                      # 内核本身．各更新源默认：不更新
   #     url: 'https://example.org/calibox-core'  # HTTPS，或回环地址上的 HTTP．必填
-  #     enable-auto: false                       # 仅用于该更新源．默认：同 updates.enable-auto
-  #     interval: 24h                            # 1s-365d，或秒数．默认：24h
+  #     interval: 24h                            # 1s-365d 或秒数，0 为从不自动更新．默认：24h
   #   geoip:                                     # geoip.dat．字段同 core
   #     url: 'https://example.org/GeoIP.dat'
   #   geosite:                                   # geosite.dat．字段同 core
@@ -73,7 +71,7 @@ config:
 
 哪些内容保存到 `data-dir` 中的数据库．可选．
 
-**`enable-unified-delay`**: `boolean`
+**`test-semirtt`**: `boolean`
 
 测速时是否扣除建立连接和握手的耗时，只计算一次 HTTP 往返的 RTT．默认为 `false`．
 
@@ -237,11 +235,9 @@ config:
 ```yaml
 config:
   updates:
-    enable-auto: true
     core:
       url: 'https://updates.example.org/calibox-core'
-      enable-auto: false
-      interval: 7d
+      interval: 0
     geoip:
       url: 'https://updates.example.org/GeoIP.dat'
       interval: 24h
@@ -256,13 +252,9 @@ config:
       interval: 30d
 ```
 
-**`enable-auto`**: `boolean`
+**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, interval? }`
 
-是否在后台定时自动更新．默认为 `false`．各更新源可以单独覆盖．
-
-**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, enable-auto?, interval? }`
-
-更新源．均为可选，互不依赖．
+更新源．均为可选，互不依赖．设置后在后台定时更新，`interval: 0` 时除外．
 
 | 更新源 | 更新内容 |
 | --- | --- |
@@ -273,11 +265,10 @@ config:
 | `ui` | [`api.ui`](/docs/config/api/) 中的 Web 面板，格式为 ZIP．整个目录会被替换，因此其中不能存放其他文件 |
 
 - `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，不能包含用户名或密码．最多跟随 10 次重定向．
-- `enable-auto`：单独覆盖 `updates.enable-auto`．
-- `interval`：该更新源的更新间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
+- `interval`：该更新源的更新间隔．默认为 `24h`，`0` 表示从不自动更新，此时仍可通过 API 手动更新．取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
 
-数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`）．下载失败时配置报错．
+数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．
 
 重载可以更改数据库的来源，但不能更改 `core` 和 `ui` 的来源．
 
-> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改 `enable-auto` 和 `interval`，但不能修改 `url`，也不能增减更新源，这些修改需要重启．
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改 `interval`，但不能修改 `url`，也不能增减更新源，这些修改需要重启．

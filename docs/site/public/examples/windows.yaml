@@ -1,3 +1,5 @@
+version: 1
+
 # calibox-core Windows 10/11 configuration example.
 #
 # Validate with:
@@ -10,7 +12,7 @@
 #   WinINET system-proxy, PROCESS-NAME/PATH lookups, and unprivileged ICMP echo work natively
 #   on Windows.
 # - Linux-only kernel features (tcp-congestion of inbounds, tproxy,
-#   enable-auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
+#   auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
 #   `config.on-unprivileged` if sharing a configuration file across Linux and Windows.
 # - proxy.tun needs an administrator, and official Wintun 0.14.1 amd64 wintun.dll next to
 #   calibox-core.exe.
@@ -45,9 +47,9 @@ api:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  enable-ipv6: true
+  ipv6: true
   mode: fake-ip
-  # enable-dns-hijack: true
+  # hijack-dns: true
   fake-ip:
     mode: random
     ipv4-range: ['198.18.0.0/15']
@@ -80,8 +82,8 @@ proxy:
   #   stack: smoltcp                              # smoltcp (default) | mixed | system
   #   mtu: 1500
   #   addresses: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
-  #   enable-auto-route: true
-  #   enable-strict-route: true
+  #   auto-route: true
+  #   strict-route: true
   #   forward-icmp: route                         # the rules choose an outbound
   #   route-exclude-address:
   #     - 192.168.0.0/16

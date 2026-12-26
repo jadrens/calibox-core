@@ -337,7 +337,7 @@ perf:
 
 它还决定[嗅探器](/docs/config/sniffer/)何时读取域名：
 
-| `enable-override-destination` | `find-protocol` | 读取域名的时机 |
+| `override-dest` | `find-protocol` | 读取域名的时机 |
 | --- | --- | --- |
 | `true` | 任意 | 匹配规则之前，因为域名会替换连接目标 |
 | `false` | `on-demand`、`off` | 连接匹配到需要域名的规则时 |

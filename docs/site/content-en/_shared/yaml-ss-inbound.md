@@ -6,4 +6,4 @@ inbounds:
     cipher: aes-128-gcm                         # See cipher below. Required
     password: '<password>'                      # A Base64 key for ss2022
     # user: alice                               # Instead of password, refers to the top-level users
-    # enable-udp: true                          # Native UDP and UoT. Default: true
+    # allow-udp: true                           # Native UDP and UoT. Default: true

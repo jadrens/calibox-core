@@ -9,9 +9,9 @@
 | `enable` | `true` | 启用内置 DNS 监听、Fake-IP 分配、反查和持久化 |
 | `mode` | `fake-ip` | `fake-ip` 分配虚拟地址。`redir-host` 返回真实地址。两种模式都会记录真实地址对应的域名，供规则匹配，连接仍使用该地址 |
 | `prefer` | `default` | DIRECT 解析目标时的地址优先级，可选 `ipv4`、`ipv6`、`default` |
-| `enable-dns-hijack` | `true` | 在所有支持的入站截获进入核心的 TCP/UDP 53 查询 |
+| `hijack-dns` | `true` | 在所有支持的入站截获进入核心的 TCP/UDP 53 查询 |
 | `listen` | `127.0.0.1:1053` | 内置 DNS 的 TCP 和 UDP 监听地址 |
-| `enable-ipv6` | `true` | 控制 AAAA 应答、IPv6 地址池和 DIRECT 域名解析的 IPv6 候选 |
+| `ipv6` | `true` | 控制 AAAA 应答、IPv6 地址池和 DIRECT 域名解析的 IPv6 候选 |
 | `ns` | `[]` | 上游 DNS 服务器列表，支持 `udp://`（或裸 IP/`IP:port`）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH）、`quic://`（DoQ）与 `local`（系统解析器，同 `system`）；留空时使用系统解析器 |
 | `dns-route` | `follow-route` | `ns` 查询经由的出站：与 `route` 对该域名的结果相同，或使用带目标的域名规则列表。`base-ns`、`proxy-ns`、`update-ns` 始终直连 |
 | `base-ns` | `ns` | 引导（bootstrap）DNS 服务器列表，仅允许 IP 地址、`local` 或 `system`。留空时取 `ns` 中的这类条目，没有时使用系统解析器，用于解析 `ns`、`proxy-ns` 和 `update-ns` 中的域名 |
@@ -24,19 +24,19 @@
 | `fake-ip.ipv4-range` | `[198.18.0.0/15]` | A 查询的 IPv4 CIDR 数组 |
 | `fake-ip.ipv6-range` | `['2001:2::/64']` | AAAA 查询的 IPv6 CIDR 数组 |
 | `hosts.enable` | `false` | 启用内置静态域名表 |
-| `hosts.enable-config` | `true` | 优先匹配 `hosts.entries` 中的域名和单个 IP 或 IP 数组 |
-| `hosts.enable-system` | `false` | 从平台读取系统 hosts 和别名 |
+| `hosts.use-config` | `true` | 优先匹配 `hosts.entries` 中的域名和单个 IP 或 IP 数组 |
+| `hosts.use-system` | `false` | 从平台读取系统 hosts 和别名 |
 | `cache.algorithm` | `reject` | 满容量时支持 `reject`、`fifo`、`lru`、`lfu` |
 | `fake-ip.mode` | `random` | 新地址分配策略，支持 `random` 和 `sequential` |
 | `cache.ttl` | 60 | DNS 应答有效秒数，必须为正 |
 | `cache.retention` | 86400 | 映射保留秒数，至少等于 `cache.ttl` |
-| `cache.enable-sliding` | `true` | 成功反查时续期，关闭时仍会在每次 DNS 应答时续期 |
+| `cache.auto-sliding` | `true` | 成功反查时续期，关闭时仍会在每次 DNS 应答时续期 |
 | `cache.capacity` | 65536 | 活跃域名上限，受地址空间大小进一步限制 |
 | `cache.database` | 内存 | 指定 SQLite 文件可跨重启恢复，父目录需存在且可写 |
 
 ## 查询入口
 
-`enable-dns-hijack` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获查询使用配置的上游。未配置上游时由系统解析器回答 A、AAAA，返回真实 IP，TTL 为 0，查询失败返回 `SERVFAIL`，其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
+`hijack-dns` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获查询使用配置的上游。未配置上游时由系统解析器回答 A、AAAA，返回真实 IP，TTL 为 0，查询失败返回 `SERVFAIL`，其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
 
 UDP 监听和接管入口按请求的 EDNS 容量应答，默认 512 字节。超出容量时保留问题并设置 `TC=1`，客户端可通过 TCP 获取完整结果。TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询。所有入口共享 128 个 DNS TCP 会话和 256 个并发查询额度。
 
@@ -51,7 +51,7 @@ UDP 监听和接管入口按请求的 EDNS 容量应答，默认 512 字节。�
 - `quic://host[:853]`：RFC 9250 DNS-over-QUIC（ALPN `doq`，两字节长度前缀，请求 ID 置 0 并还原）。
 - `local`（或 `system`）使用本机系统解析器。和网络上游并用时，仅参与 IN 类 A/AAAA 查询。
 - TLS 类协议（`tls://`、`https://`、`quic://`）支持可选查询参数 `sni=<域名>`、`ca-file=<PEM 路径>`（相对配置文件目录解析）和 `disable-cert-verify=true`。
-- 配置多个 `ns` 时，默认并发查询并取首个有效应答，`ns-concurrency-policy: fallback` 改为按顺序查询。`SERVFAIL` 等错误和命中 `dns-filter` 的应答无效。应答、权威和附加区的地址记录均过滤活动 Fake-IP 网段，并在 `enable-ipv6: false` 时剔除 AAAA。
+- 配置多个 `ns` 时，默认并发查询并取首个有效应答，`ns-concurrency-policy: fallback` 改为按顺序查询。`SERVFAIL` 等错误和命中 `dns-filter` 的应答无效。应答、权威和附加区的地址记录均过滤活动 Fake-IP 网段，并在 `ipv6: false` 时剔除 AAAA。
 - DIRECT 网络解析按应答链最短 TTL 缓存至多 30 秒，TTL 为 0 时跳过缓存。清缓存后，已在途的地址和引导查询无法回填旧结果。
 - `ns`、`proxy-ns`、`update-ns` 使用域名时，通过 `base-ns` 解析其 IP（缓存 300 秒，`POST /cache/dns/flush` 一并清空）；未配置 `base-ns` 时使用 `ns` 中的 IP、`local` 和 `system` 条目，没有时使用系统解析器。
 
@@ -71,7 +71,7 @@ dns:
 - `random` 对该地址族的可用地址空间随机抽样。遇到占用时重新抽样，连续冲突后从随机位置查找空位。大网段按可用地址数参与抽样，内存中只保存网段边界。
 - `sequential` 按每个地址族在数组中的出现顺序分配。上例的 IPv4 依次为 `198.19.0.2`、`198.18.0.2`、`198.18.0.3`，IPv6 从 `2001:2::2` 开始。到末尾后回绕，跳过已分配和隔离中的地址。
 
-切换分配策略保留有效租约和顺序游标。关闭 `dns.enable-ipv6` 时保留库里的 IPv6 地址，重新启用时可继续复用有效租约。原 IPv4 单栈库可首次增加 IPv6 地址段。更换已有地址段或族内顺序时需使用匹配的数据库。
+切换分配策略保留有效租约和顺序游标。关闭 `dns.ipv6` 时保留库里的 IPv6 地址，重新启用时可继续复用有效租约。原 IPv4 单栈库可首次增加 IPv6 地址段。更换已有地址段或族内顺序时需使用匹配的数据库。
 
 ## Fake-IP 生命周期
 

@@ -1128,7 +1128,7 @@ mod tests {
             (true, true, true, "192.0.2.2"),
         ] {
             let cfg = serde_json::from_value(json!({
-                "hosts":{"enable":enabled,"enable-system":system_on,"enable-config":config_on,
+                "hosts":{"enable":enabled,"use-system":system_on,"use-config":config_on,
                          "entries":{"Name.TEST.":"192.0.2.2"}},
                 "fake-ip":{"mode":"sequential"},"cache":{"capacity":1}
             }))?;
@@ -1157,7 +1157,7 @@ mod tests {
     async fn ipv6_controls_dns_and_direct_domain_results_only() -> Result<()> {
         for ipv6 in [false, true] {
             let cfg = serde_json::from_value(json!({
-                "enable-ipv6":ipv6,"prefer":"ipv6",
+                "ipv6":ipv6,"prefer":"ipv6",
                 "hosts":{"enable":true,"entries":{"dual.test":["127.0.0.1","::1"]}},
                 "fake-ip":{"mode":"sequential"}
             }))?;

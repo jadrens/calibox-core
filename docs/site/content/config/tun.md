@@ -9,28 +9,28 @@ sidebar_position: 8
 proxy:
   tun:
     inbound: local-mixed      # 流量所属的入站
-    enable-auto-route: true   # 将本机流量导入 TUN
+    auto-route: true          # 将本机流量导入 TUN
 ```
 
 ```yaml full
 proxy:
   tun:
     inbound: local-mixed                              # 流量所属的入站．必填
-    enable-auto-route: true                           # 将本机流量导入 TUN．默认：false
+    auto-route: true                                  # 将本机流量导入 TUN．默认：false
     # device: calibox0                                # 网卡名．默认：calibox0，macOS 为 utun
     # file-descriptor: 3                              # 使用已打开的 TUN 设备．不能与路由选项同用．默认：无
     # stack: smoltcp                                  # smoltcp | mixed | system．默认：smoltcp
     # mtu: 1500                                       # 至少 576，使用 IPv6 时至少 1280．默认：1500
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32']
-    # enable-auto-redirect: false                     # 用 nf_tables 重定向 TCP．默认：false
-    # enable-strict-route: false                      # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
-    # enable-auto-route-lan: false                    # 同时接管局域网流量．默认：false
+    # auto-redirect: false                            # 用 nf_tables 重定向 TCP．默认：false
+    # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
+    # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
     # exclude-interface: ['docker0']                  # 不经过 TUN 的网卡．默认：[]
     # exclude-uid: [1001]                             # 不经过 TUN 的用户．默认：[]
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
-    # enable-endpoint-independent-nat: false          # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
+    # fullcone: false                                 # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
     # forward-icmp: blackhole                         # blackhole | local | route．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
@@ -52,7 +52,7 @@ TUN 网卡名，长度为 `1–15` 字节，在 Windows 上最长 `128` 字节�
 
 **`file-descriptor`**: `integer`
 
-已经打开的原始 IP TUN 设备的文件描述符．可选．仅支持 Linux 和 Android，无需特权．路由由打开设备的程序管理，因此不能使用任何路由选项（`enable-auto-route` 至 `exclude-uid-range`）．
+已经打开的原始 IP TUN 设备的文件描述符．可选．仅支持 Linux 和 Android，无需特权．路由由打开设备的程序管理，因此不能使用任何路由选项（`auto-route` 至 `exclude-uid-range`）．
 
 **`stack`**: `string`
 
@@ -66,29 +66,29 @@ TUN 网卡的 MTU．默认为 `1500`．仅使用 IPv4 时必须 `>= 576`，包�
 
 TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．不能落在 Fake-IP 池内．
 
-使用 `enable-auto-route`、`mixed` 或 `system` 时至少需要一个地址，其中 `mixed` 和 `system` 不接受回环地址．在 Windows 上只能设置一个 IPv4 地址．
+使用 `auto-route`、`mixed` 或 `system` 时至少需要一个地址，其中 `mixed` 和 `system` 不接受回环地址．在 Windows 上只能设置一个 IPv4 地址．
 
-**`enable-auto-route`**: `boolean`
+**`auto-route`**: `boolean`
 
 是否安装路由，将本机流量导入 TUN．默认为 `false`．在 Linux 和 Android 上使用策略路由，见[下表](#xie-yi-zhan-yu-lu-you-biao-2026)，需要 `CAP_NET_ADMIN`．
 
-**`enable-auto-redirect`**: `boolean`
+**`auto-redirect`**: `boolean`
 
 是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．
 
-**`enable-strict-route`**: `boolean`
+**`strict-route`**: `boolean`
 
-`addresses` 中没有 IPv4 或 IPv6 地址时，是否阻断该协议的流量，防止其绕过 TUN．默认为 `false`．依赖 `enable-auto-route`．
+`addresses` 中没有 IPv4 或 IPv6 地址时，是否阻断该协议的流量，防止其绕过 TUN．默认为 `false`．依赖 `auto-route`．
 
-**`enable-auto-route-lan`**: `boolean`
+**`auto-route-lan`**: `boolean`
 
 是否同时接管局域网直连子网．默认为 `false`，即豁免这些子网．仅支持 Linux．
 
-> 注意：设置 `enable-auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
+> 注意：设置 `auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
 
 **`route-exclude-address`**: `字符串列表`
 
-不经过 TUN 的目标 CIDR．默认为 `[]`．条目不能重复，不能为 `/0`，主机位必须为零．使用 `enable-auto-route` 时，`addresses` 中必须有同一地址族的地址．
+不经过 TUN 的目标 CIDR．默认为 `[]`．条目不能重复，不能为 `/0`，主机位必须为零．使用 `auto-route` 时，`addresses` 中必须有同一地址族的地址．
 
 **`exclude-interface`**: `字符串列表`
 
@@ -102,13 +102,13 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 不接管的 UID 闭区间列表．默认为 `[]`．格式为 `'start:end'` 或 `'start-end'`．
 
-`enable-auto-route-lan`、`route-exclude-address` 和 `exclude-*` 依赖 `enable-auto-route` 或 `enable-auto-redirect`．macOS 和 Windows 只支持 `enable-auto-route` 和 `route-exclude-address`．
+`auto-route-lan`、`route-exclude-address` 和 `exclude-*` 依赖 `auto-route` 或 `auto-redirect`．macOS 和 Windows 只支持 `auto-route` 和 `route-exclude-address`．
 
 **`routing-mark`**: `integer`
 
-为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．仅在启用 `enable-auto-route` 或 `enable-auto-redirect` 时设置．默认为 `2026`，取值范围为 `1–2147483647`．
+为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．仅在启用 `auto-route` 或 `auto-redirect` 时设置．默认为 `2026`，取值范围为 `1–2147483647`．
 
-**`enable-endpoint-independent-nat`**: `boolean`
+**`fullcone`**: `boolean`
 
 是否为命中 `DIRECT` 的 TUN UDP 会话启用 Fullcone NAT．默认为 `false`．
 
@@ -147,8 +147,8 @@ proxy:
 ## Windows Wintun 说明
 
 - 需以管理员权限运行，并将处理器类型相同（amd64 或 arm64）的官方 Wintun `0.14.1` 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
-- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
-- 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．参见 [Windows 上的 DNS 泄漏](/docs/config/dns/leak/)．
+- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `auto-route`、`strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
+- 启用 `dns.enable` 或 `dns.hijack-dns` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `hijack-dns` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．参见 [Windows 上的 DNS 泄漏](/docs/config/dns/leak/)．
 - 经 `direct` 出站的 ping 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 发送，无需管理员权限．
 
 ## 协议栈与路由表 2026
@@ -166,13 +166,13 @@ proxy:
 | `8795` | `table 2026` 中写 `throw` 路由 | `dst <excluded>` → `goto 8801` |
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | 同左 → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
-| `8798` | `lookup main suppress_prefixlength 0`，启用 `enable-dns-hijack` 时附加 `not dport 53` | `lookup main` 和 `lookup local_network`，均为 `suppress_prefixlength 0` |
+| `8798` | `lookup main suppress_prefixlength 0`，启用 `hijack-dns` 时附加 `not dport 53` | `lookup main` 和 `lookup local_network`，均为 `suppress_prefixlength 0` |
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | 保留 | `nop` |
 
-- `enable-auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．`dns.fake-ip` 网段始终不会被排除．
-- `enable-auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
-- 正常退出时会删除规则和路由．进程被强制终止时会残留，直到下次以 `enable-auto-route` 启动．可以用 `ip rule` 和 `ip route show table 2026` 查看．
+- `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．`dns.fake-ip` 网段始终不会被排除．
+- `auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
+- 正常退出时会删除规则和路由．进程被强制终止时会残留，直到下次以 `auto-route` 启动．可以用 `ip rule` 和 `ip route show table 2026` 查看．
 - 重载时，如果 `device`、`mtu` 和 `addresses` 没有变化，会保留网卡．
 - 系统使用 `systemd-resolved` stub 时，内核还会对其进行设置，见 [`dns`](/docs/config/dns/#systemd-resolved-jie-guan)．
 
@@ -198,4 +198,4 @@ int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const Calibo
 - `stop` 是管道的读端．向写端写入一个字节即可停止内核．
 - 回调可能在多个工作线程中同时运行．JNI 宿主必须先 attach 线程．
 
-使用 `VpnService` 时，路由由应用管理：不要设置任何路由选项（`enable-auto-route` 至 `exclude-uid-range`），并省略 `proxy.system-proxy`．不使用此接口时，也可以通过 `file-descriptor` 或环境变量 `CALIBOX_TUN_FD` 传入文件描述符．
+使用 `VpnService` 时，路由由应用管理：不要设置任何路由选项（`auto-route` 至 `exclude-uid-range`），并省略 `proxy.system-proxy`．不使用此接口时，也可以通过 `file-descriptor` 或环境变量 `CALIBOX_TUN_FD` 传入文件描述符．

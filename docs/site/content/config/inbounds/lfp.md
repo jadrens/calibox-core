@@ -104,12 +104,12 @@ LFP 服务端．直连的 IP 数据包由内核转发，LFP 自己不终结 TCP 
 
 第一个数据包只有目标 IP，没有域名．开启 [`sniffer`](/docs/config/sniffer/) 后，需要嗅探的 TCP 和 UDP 按最后一行处理，域名规则和协议规则都能命中：
 
-- `enable-override-destination: true`（默认）：嗅探端口上的所有连接．
-- `enable-override-destination: false`：只有规则需要域名或协议才能判断的连接．把 IP 规则和端口规则放在前面，可以让更多连接留在内核．
+- `override-dest: true`（默认）：嗅探端口上的所有连接．
+- `override-dest: false`：只有规则需要域名或协议才能判断的连接．把 IP 规则和端口规则放在前面，可以让更多连接留在内核．
 
 没有开启时，域名规则只有在服务端的 `dns` 解析过该域名时才会命中．ping 按规则选择出站，不需要设置 `forward-icmp`．
 
-开启 `mitm` 时，所有 TCP 都按最后一行处理．开启 `enable-dns-hijack` 时，发往端口 53 的流量也是如此．
+开启 `mitm` 时，所有 TCP 都按最后一行处理．开启 `hijack-dns` 时，发往端口 53 的流量也是如此．
 
 所有 TCP 和 UDP 都计入流量统计，并显示在连接列表中．前两行按数据包大小计算，包含 IP 头和重传．ping 和其他协议不计入．
 

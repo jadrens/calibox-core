@@ -40,7 +40,7 @@ description: What happens from a DNS query to the connection, and which DNS serv
 - Answers rejected by `dns-filter` are handled as in `fake-ip` mode.
 - If the app uses an address the core has not seen, for example one from its own DNS, `route` only sees the IP.
 
-In both modes, the [sniffer](/docs/config/sniffer/) can read the domain from the connection itself. With `enable-override-destination`, that domain also replaces the address as the destination.
+In both modes, the [sniffer](/docs/config/sniffer/) can read the domain from the connection itself. With `override-dest`, that domain also replaces the address as the destination.
 
 ## `ns`, `base-ns`, `proxy-ns` and `update-ns`
 

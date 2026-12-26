@@ -50,7 +50,7 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     );
     ensure!(
         !config.auto_route_lan,
-        "enable-auto-route-lan is supported only on Linux"
+        "auto-route-lan is supported only on Linux"
     );
     ensure!(
         config.exclude_interface.is_empty()

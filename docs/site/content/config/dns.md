@@ -19,10 +19,10 @@ dns:
 dns:
   enable: true                                # 默认：true．以下选项均可省略
   # listen: '127.0.0.1:1053'                  # TCP 和 UDP 监听地址．默认：127.0.0.1:1053
-  # enable-ipv6: true                         # 应答 AAAA 查询．默认：true
+  # ipv6: true                                # 应答 AAAA 查询．默认：true
   # mode: fake-ip                             # fake-ip | redir-host．默认：fake-ip
   # prefer: default                           # default | ipv4 | ipv6．默认：default
-  # enable-dns-hijack: true                   # 劫持 53 端口流量．默认：true
+  # hijack-dns: true                          # 劫持 53 端口流量．默认：true
   # interface-name: eth0                      # 上游套接字绑定的网卡．默认：不绑定
   # fake-ip-filter:                           # 返回真实 IP 的域名．默认：[]
   #   - '+.home.arpa'
@@ -48,14 +48,14 @@ dns:
   #   algorithm: reject                       # reject | fifo | lru | lfu．默认：reject
   #   ttl: 60                                 # 应答的 TTL，单位为秒．默认：60
   #   retention: 86400                        # 映射保留的秒数，不小于 ttl．默认：86400
-  #   enable-sliding: true                    # 使用时续期映射．默认：true
+  #   auto-sliding: true                      # 使用时续期映射．默认：true
   #   capacity: 65536                         # 域名数量上限．默认：65536
   #   restart-ttl: 60                         # 退出后映射保留的秒数．默认：60
   #   database: ./fake-ip.sqlite              # 将映射保存到该文件．默认：仅在内存中
   # hosts:
   #   enable: false                           # 使用 hosts 表．默认：false
-  #   enable-system: false                    # 同时使用系统 hosts 文件．默认：false
-  #   enable-config: true                     # 使用 entries．默认：true
+  #   use-system: false                       # 同时使用系统 hosts 文件．默认：false
+  #   use-config: true                        # 使用 entries．默认：true
   #   entries:                                # 默认：{}
   #     router.example.org: '198.51.100.1'
   # lab:                                      # 仅用于 ns 中的 lab:// 服务器
@@ -76,13 +76,13 @@ dns:
 
 **`enable`**: `boolean`
 
-是否启用 DNS 监听、Fake-IP 分配和 `hosts`．默认为 `true`．`ns`、`base-ns`、`proxy-ns`、`update-ns` 和 `enable-dns-hijack` 不依赖该字段，见[下表](#enable-dns-hijack-zu-he)．
+是否启用 DNS 监听、Fake-IP 分配和 `hosts`．默认为 `true`．`ns`、`base-ns`、`proxy-ns`、`update-ns` 和 `hijack-dns` 不依赖该字段，见[下表](#hijack-dns-zu-he)．
 
 **`listen`**: `IP:port`
 
 TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 API 的监听地址冲突．
 
-**`enable-ipv6`**: `boolean`
+**`ipv6`**: `boolean`
 
 是否启用 IPv6 解析．默认为 `true`．设为 `false` 时会清空 `ipv6-range`，并置 `prefer: default`，AAAA 查询返回空的 `NOERROR`．
 
@@ -93,7 +93,7 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 - `fake-ip`：返回 [`fake-ip`](#dns-fake-ip) 地址池中的地址．客户端连接时，内核再还原出域名．
 - `redir-host`：返回通过 `ns` 查到的真实地址．内核会记住每个地址对应的域名，因此 `route` 中的域名规则仍然有效，IP 规则使用真实地址．连接目标是客户端选择的地址，除非被[嗅探](/docs/config/sniffer/)覆盖．多个域名共用一个地址时，以最后查询的为准，嗅探可以纠正．
 
-`redir-host` 不使用 `fake-ip`、`fake-ip-filter`，以及 `cache` 中的 `algorithm`、`enable-sliding`、`restart-ttl` 和 `database`．
+`redir-host` 不使用 `fake-ip`、`fake-ip-filter`，以及 `cache` 中的 `algorithm`、`auto-sliding`、`restart-ttl` 和 `database`．
 
 两种模式下，内核都会记住给出的每个真实地址对应的域名，包括 `fake-ip-filter` 和 `hosts` 中的域名．最多保留 `cache.capacity` 个地址，保留 `cache.retention` 秒，仅存于内存．
 
@@ -101,9 +101,9 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 
 内核自身连接域名时优先尝试哪种地址，用于 `DIRECT` 和代理服务器．可选值为 `default`（按应答中的顺序）、`ipv4` 和 `ipv6`．默认为 `default`．不影响返回给客户端的应答．
 
-**`enable-dns-hijack`**: `boolean`
+**`hijack-dns`**: `boolean`
 
-是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `true`．同时使用 TUN 时，`ns` 应填写 `local`、`system` 以外的服务器，见下文的[注意事项](#enable-dns-hijack-zu-he)．
+是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `true`．同时使用 TUN 时，`ns` 应填写 `local`、`system` 以外的服务器，见下文的[注意事项](#hijack-dns-zu-he)．
 
 **`interface-name`**: `string`
 
@@ -251,7 +251,7 @@ dns:
     algorithm: lru
     ttl: 60
     retention: 86400
-    enable-sliding: true
+    auto-sliding: true
     capacity: 65536
     restart-ttl: 60
     database: ./fake-ip.sqlite
@@ -274,7 +274,7 @@ DNS 应答的 TTL，单位为秒．默认为 `60`，必须 `> 0`．
 
 租约的保留时间，单位为秒．默认为 `86400`，必须 `>= cache.ttl`．
 
-**`enable-sliding`**: `boolean`
+**`auto-sliding`**: `boolean`
 
 反查命中时是否按 `retention` 续期．默认为 `true`．
 
@@ -298,8 +298,8 @@ SQLite 持久化文件的路径，使用 WAL 模式．可选，省略时只保�
 dns:
   hosts:
     enable: true
-    enable-system: false
-    enable-config: true
+    use-system: false
+    use-config: true
     entries:
       router.example.org: '198.51.100.1'
       dual.example.org: ['198.51.100.10', '2001:db8::10']
@@ -309,11 +309,11 @@ dns:
 
 是否启用静态 Hosts．默认为 `false`．启用后优先于 Fake-IP．
 
-**`enable-system`**: `boolean`
+**`use-system`**: `boolean`
 
 启动和重载时是否读取系统 Hosts 文件．默认为 `false`．文件路径为 `/etc/hosts`，在 Android 上为 `/system/etc/hosts`．
 
-**`enable-config`**: `boolean`
+**`use-config`**: `boolean`
 
 是否启用 `entries`．默认为 `true`．`entries` 会覆盖系统 Hosts 中的同名记录．
 
@@ -433,22 +433,22 @@ dns:
 
 `fake-counts` 在头部中写入的应答、授权和附加记录数．默认分别为 `1`、`0` 和 `0`．使用该写法时至少一个大于 `0`．
 
-## `enable-dns-hijack` 组合
+## `hijack-dns` 组合
 
-| `enable` | `enable-dns-hijack` | 独立监听与反查 | 任意目标 TCP/UDP 53 | TUN 本机或对端 `:53` |
+| `enable` | `hijack-dns` | 独立监听与反查 | 任意目标 TCP/UDP 53 | TUN 本机或对端 `:53` |
 | :---: | :---: | --- | --- | --- |
 | `true` | `false` | 开启 | 走 `route` | 交给内置 DNS |
 | `true` | `true` | 开启 | 截获并走内置 DNS | 交给内置 DNS |
 | `false` | `false` | 关闭 | 走 `route` | 不接管 |
 | `false` | `true` | 关闭 | 查 `ns` 返回真实 IP | 查 `ns` 返回真实 IP |
 
-> 注意：同时开启 TUN 和 `enable-dns-hijack: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．
+> 注意：同时开启 TUN 和 `hijack-dns: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．
 
 ## `systemd-resolved` 接管
 
 在 Linux 上，同时满足以下条件时，内核会接管 `systemd-resolved`：
 
-- `proxy.tun.enable-auto-route: true`．
+- `proxy.tun.auto-route: true`．
 - `dns.enable: true`．
 - `/etc/resolv.conf` 指向 `127.0.0.53` 或 `127.0.0.54`．
 

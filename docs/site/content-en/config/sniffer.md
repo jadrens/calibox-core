@@ -13,20 +13,20 @@ sniffer:
 ```yaml full
 sniffer:
   enable: true                             # Read domains from the first packets. Default: false
-  # enable-override-destination: true      # Connect to the domain found, not to the IP. Default: true
-  # enable-parse-pure-ip: true             # Sniff connections to an IP without a known domain. Default: true
-  # enable-force-dns-mapping: true         # Sniff even if the built-in DNS knows the domain. Default: true
+  # override-dest: true                    # Connect to the domain found, not to the IP. Default: true
+  # parse-pure-ip: true                    # Sniff connections to an IP without a known domain. Default: true
+  # force-dns-mapping: true                # Sniff even if the built-in DNS knows the domain. Default: true
   # timeout: 100                           # Milliseconds to wait for data, 1-10000. Default: 100
   # sniff:                                 # Only the protocols listed here. Default: these three
   #   http:
   #     ports: [80, '8080-8880']           # Default: [80, '8080-8880']
-  #     enable-override-destination: true  # Default: same as above
+  #     override-dest: true                # Default: same as above
   #   tls:
   #     ports: [443, 8443]                 # Default: [443, 8443]
-  #     enable-override-destination: true  # Default: same as above
+  #     override-dest: true                # Default: same as above
   #   quic:
   #     ports: [443, 8443]                 # Default: [443, 8443]
-  #     enable-override-destination: true  # Default: same as above
+  #     override-dest: true                # Default: same as above
   # force-domain: ['+.example.org']        # Always sniff these domains. Default: []
   # skip-domain: ['*.push.example.com']    # Never sniff or use these domains. Default: []
   # skip-src-address: ['192.0.2.3/32']     # Clients that are not sniffed. Default: []
@@ -39,15 +39,15 @@ Reads the domain name from the first packets of a TCP or UDP flow. The sources a
 
 Whether to enable sniffing. Default value is `false`. It can be changed at runtime with `PATCH /configs` (`sniffing`).
 
-**`enable-parse-pure-ip`**: `boolean`
+**`parse-pure-ip`**: `boolean`
 
 Whether to sniff connections whose destination is an IP address. Default value is `true`.
 
-**`enable-force-dns-mapping`**: `boolean`
+**`force-dns-mapping`**: `boolean`
 
 Whether to sniff connections whose domain was already restored from a Fake-IP, or from a real address that the built-in DNS gave the app. Default value is `true`.
 
-**`enable-override-destination`**: `boolean`
+**`override-dest`**: `boolean`
 
 Whether to replace the outbound destination with the sniffed domain. Default value is `true`.
 
@@ -64,7 +64,7 @@ The protocols to sniff. Optional. If not specified, the defaults below are used.
 
 **`force-domain`**: `list of strings`
 
-Domains that are always sniffed, whatever `enable-parse-pure-ip` and `enable-force-dns-mapping` are. This includes connections for which the app itself sent the domain, for example through SOCKS5; these are not sniffed otherwise. The ports and the `skip-*` options still apply. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
+Domains that are always sniffed, whatever `parse-pure-ip` and `force-dns-mapping` are. This includes connections for which the app itself sent the domain, for example through SOCKS5; these are not sniffed otherwise. The ports and the `skip-*` options still apply. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
 
 **`skip-domain`**: `list of strings`
 
@@ -81,14 +81,14 @@ sniffer:
   sniff:
     tls:
       ports: [443, 8443]
-      enable-override-destination: true
+      override-dest: true
 ```
 
 **`ports`**: `list of integers or strings`
 
 The ports to sniff. Each item is an integer or a range written as `'start-end'`. Ports must be in `1–65535`.
 
-**`enable-override-destination`**: `boolean`
+**`override-dest`**: `boolean`
 
 Overrides the top-level setting for this protocol. Optional.
 
@@ -98,7 +98,7 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 ![How a TCP connection is sniffed](/diagrams/en/sniffer-tcp.svg)
 
-The diagram shows `enable-override-destination: true`. With `false`, `route` starts first, and the domain is read when a rule needs it.
+The diagram shows `override-dest: true`. With `false`, `route` starts first, and the domain is read when a rule needs it.
 
 | Protocol | The domain is read from | Why it is readable |
 | --- | --- | --- |
@@ -161,4 +161,4 @@ FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protoc
 - [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. Only `http`, `tls` and `quic` carry a domain.
 - If the server speaks first, the connection waits for `timeout` when its first data is read, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.route`](/docs/config/perf/#perf-route) controls when the data is read.
 
-Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order. With `enable-override-destination: false`, sniffing happens inside `route`, when a rule needs the domain.
+Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order. With `override-dest: false`, sniffing happens inside `route`, when a rule needs the domain.

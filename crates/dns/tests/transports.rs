@@ -122,7 +122,7 @@ fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
 
 fn resolver_with(ns: Vec<String>, base_ns: Vec<String>, ipv6: bool) -> Result<Resolver> {
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": ipv6,
+        "ipv6": ipv6,
         "fake-ip-filter": ["+.example.test"],
         "ns": ns,
         "base-ns": base_ns,
@@ -398,8 +398,7 @@ async fn other_nameservers_default_to_ns() -> Result<()> {
     };
 
     // base-ns: the hostname in proxy-ns is looked up with ns.
-    let r =
-        resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
+    let r = resolver(json!({"ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
     let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
     assert_eq!(addrs, ["203.0.113.7:443".parse::<SocketAddr>()?]);
     assert_eq!((count(&ns_hits), count(&named_hits)), (1, 1));
@@ -409,13 +408,13 @@ async fn other_nameservers_default_to_ns() -> Result<()> {
     assert_eq!((count(&ns_hits), count(&named_hits)), (2, 1));
 
     // proxy-ns
-    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()]}))?;
+    let r = resolver(json!({"ipv6": false, "ns": [ns.to_string()]}))?;
     let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
     assert_eq!(addrs, ["127.0.0.1:443".parse::<SocketAddr>()?]);
     assert_eq!(count(&ns_hits), 3);
 
     // An explicit base-ns resolves hostnames of upstreams only; it does not replace an empty ns.
-    let r = resolver(json!({"enable-ipv6": false, "base-ns": [ns.to_string()]}))?;
+    let r = resolver(json!({"ipv6": false, "base-ns": [ns.to_string()]}))?;
     r.proxy_server_addresses("localhost", 443).await?;
     r.update_addresses("localhost", 443).await?;
     assert_eq!(count(&ns_hits), 3);
@@ -1085,7 +1084,7 @@ async fn update_addresses_uses_update_ns_independently() -> Result<()> {
     let (update_addr, update_srv) = spawn_fixed_udp(Ipv4Addr::new(203, 0, 113, 3)).await?;
 
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "ns": [format!("udp://{ns_addr}")],
         "proxy-ns": [format!("udp://{proxy_addr}")],
         "update-ns": [format!("udp://{update_addr}")],
@@ -1176,7 +1175,7 @@ fn stub_filter(_: calibox_dns::RuleScope, rules: &[String]) -> Result<calibox_dn
 
 async fn lookup(config: serde_json::Value) -> Result<String> {
     let mut config = config;
-    config["enable-ipv6"] = json!(false);
+    config["ipv6"] = json!(false);
     let resolver = Resolver::new_with_perf(
         serde_json::from_value(config)?,
         "",
@@ -1228,7 +1227,7 @@ async fn fallback_reaches_the_last_server_for_clients() -> Result<()> {
     let (dead, _) = answering(60_000, vec![]).await?;
     let (good, _) = answering(0, vec![a("192.0.2.1")]).await?;
     let resolver = Resolver::new(
-        serde_json::from_value(json!({ "enable": false, "enable-ipv6": false,
+        serde_json::from_value(json!({ "enable": false, "ipv6": false,
             "ns": [dead, dead, dead, good], "ns-concurrency-policy": "fallback",
             "ns-fallback-timeout": 4000 }))?,
         "",
@@ -1289,7 +1288,7 @@ async fn dns_filter_rejects_answers() -> Result<()> {
 async fn dns_filter_covers_the_system_resolver() -> Result<()> {
     for ns in [json!([]), json!(["local"])] {
         let r = Resolver::new_with_perf(
-            serde_json::from_value(json!({ "enable": false, "enable-ipv6": false, "ns": ns,
+            serde_json::from_value(json!({ "enable": false, "ipv6": false, "ns": ns,
                 "dns-filter": ["localhost,127.", "localhost.,127.,refused"] }))?,
             "",
             None,
@@ -1317,7 +1316,7 @@ async fn dns_filter_sets_the_response_code_if_no_answer_is_valid() -> Result<()>
     let refused = refusing().await?;
     let code = async |ns: &[&String], policy: &str, rules: &[&str]| -> Result<ResponseCode> {
         let resolver = Resolver::new_with_perf(
-            serde_json::from_value(json!({ "enable": false, "enable-ipv6": false, "ns": ns,
+            serde_json::from_value(json!({ "enable": false, "ipv6": false, "ns": ns,
                 "ns-concurrency-policy": policy, "dns-filter": rules }))?,
             "",
             None,

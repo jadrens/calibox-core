@@ -10,7 +10,7 @@ Connects to this `IP:port` instead of `server` and `port`. Optional.
 
 The local address and source port to bind to. Optional.
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 Whether to send data before the handshake is complete, which saves a new connection one RTT. This only applies to streams that start with a TLS `ClientHello` and to UDP datagrams, see [Data in the First Flight](/docs/protocols/adtp/#data-in-the-first-flight-0-rtt). Default value is `true`. On `adtp-udp-quic` it is `false`, because the option changes [what the connection looks like](/docs/protocols/adtp/#the-disguise-of-adtp-udp-quic).
 

@@ -82,7 +82,7 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
+Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. A calibox-core configuration of an older [version](/docs/config/overview/) is updated to the current one and keeps its comments. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
 
 | Option | Description |
 | --- | --- |

@@ -947,7 +947,7 @@ inbounds:
 outbounds:
   - name: LAB
     type: direct-lab
-    enable-tfo: true
+    tfo: true
     syn-bait: true
 route:
   - MATCH,LAB
@@ -960,7 +960,7 @@ route:
         .await?;
     ensure!(
         !status.success(),
-        "expected syn-bait: true + enable-tfo: true to fail --check"
+        "expected syn-bait: true + tfo: true to fail --check"
     );
     Ok(())
 }

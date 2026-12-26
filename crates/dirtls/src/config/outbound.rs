@@ -29,7 +29,7 @@ pub(crate) struct OutboundRealityConfig {
     /// Base64URL-encoded 1952-byte ML-DSA-65 public key for server certificate verification.
     pub(super) mldsa65_verify: Option<String>,
     /// Offer X25519MLKEM768 ahead of X25519 in the REALITY ClientHello.
-    #[serde(rename = "enable-x25519mlkem768")]
+    #[serde(rename = "x25519mlkem768")]
     pub(super) hybrid: Option<bool>,
     /// Browser whose ClientHello the REALITY connection imitates: only `chrome`
     /// is supported, and omitting it defaults to `chrome`.
@@ -94,7 +94,7 @@ pub struct Proxy {
     pub(super) uuid: String,
     #[serde(default)]
     pub(super) transport: WithTfo<OutboundTransport>,
-    #[serde(default = "enabled", rename = "enable-udp")]
+    #[serde(default = "enabled", rename = "allow-udp")]
     pub(super) udp: bool,
     pub(super) encryption: Option<String>,
     /// XUDP tunnel reuse strategy: `source` (default) or `multi-session`.
@@ -149,11 +149,11 @@ impl Outbound {
                     Some("xtls-rprx-vision-udp443") => (true, true),
                     flow => vision(flow).map(|on| (on, !on))?,
                 };
-                let splice_secret = sec.ext.dirtls()?;
+                let splice_secret = sec.ext.dirtls_secret()?;
                 let with_splice = splice_secret.is_some();
                 ensure!(
                     vision || !with_splice,
-                    "transport.config.ext.enable-dirtls requires a Vision flow"
+                    "transport.config.ext.dirtls requires a Vision flow"
                 );
                 ensure!(
                     vision || sec.ext.vision_seed.is_none(),

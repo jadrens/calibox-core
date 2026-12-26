@@ -11,6 +11,27 @@ fn beside(dir: &str, file: &str) -> String {
 }
 
 #[test]
+fn version_is_only_allowed_in_the_first_line() {
+    let parse = |text: &str| Config::parse(Path::new("cfg.yaml"), text);
+    let rest =
+        "inbounds:\n  - { name: a, type: mixed, listen: '127.0.0.1:1' }\nroute: ['MATCH,DIRECT']\n";
+    for head in ["", "version: 1\n", "\n\r\nversion: 1 # x\n"] {
+        parse(&format!("{head}{rest}")).unwrap();
+    }
+    for bad in [
+        format!("# a\nversion: 1\n{rest}"),
+        format!("{rest}version: 1\n"),
+        format!("version: 1\nversion: 1\n{rest}"),
+        format!("version: 2\n{rest}"),
+        format!("version: a\n{rest}"),
+    ] {
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+    let error = parse("version: 1\nroute: []\nbad: 1\n").err().unwrap();
+    assert!(error.to_string().contains("line 3"), "{error}");
+}
+
+#[test]
 fn core_config_block_parses_all_fields_and_rejects_stray_top_level_keys() {
     let base = |extra: &str| {
         format!(
@@ -64,8 +85,7 @@ api:
     assert!(full.config.persist.runtime_config);
     assert!(full.config.persist.test_history);
     assert!(full.config.updates.core.is_some());
-    assert!(!full.config.updates.enable_auto);
-    assert_eq!(full.config.updates.schedules().count(), 0);
+    assert_eq!(full.config.updates.schedules().count(), 1);
     assert!(
         Config::parse(
             Path::new("cfg.yaml"),
@@ -80,10 +100,9 @@ api:
             r#"
 config:
   updates:
-    enable-auto: true
     core:
       url: 'https://updates.example.org/core'
-      enable-auto: false
+      interval: 0
     geoip:
       url: 'https://updates.example.org/geoip.dat'
     geosite:
@@ -99,7 +118,6 @@ config:
         ),
     )
     .unwrap();
-    assert!(auto_updates.config.updates.enable_auto);
     let schedules: Vec<_> = auto_updates
         .config
         .updates
@@ -118,12 +136,11 @@ config:
 
     for bad_updates in [
         "config:\n  updates:\n    interval: 24h",
-        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 0 }",
         "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: -10 }",
         "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: '' }",
         "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 10ms }",
         "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 366d }",
-        "config:\n  updates:\n    core: { enable-auto: true }",
+        "config:\n  updates:\n    enable-auto: true",
     ] {
         assert!(
             Config::parse(Path::new("cfg.yaml"), &base(bad_updates)).is_err(),
@@ -274,7 +291,7 @@ route:
         r#"
 inbounds:
   - { name: hy2-in, type: hy2, listen: '[::]:54443' }
-  - { name: ss-in, type: ss2022, listen: '[::]:54443', enable-udp: true }
+  - { name: ss-in, type: ss2022, listen: '[::]:54443', allow-udp: true }
 route:
   - 'MATCH,DIRECT'
 "#,
@@ -293,7 +310,7 @@ route:
             r#"
 inbounds:
   - { name: hy2-in, type: hy2, listen: '[::]:54443' }
-  - { name: ss-in, type: ss2022, listen: '[::]:54443', enable-udp: false }
+  - { name: ss-in, type: ss2022, listen: '[::]:54443', allow-udp: false }
 route:
   - 'MATCH,DIRECT'
 "#
@@ -462,7 +479,7 @@ route: ['MATCH,DIRECT']
             r#"
 inbounds:
   - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', ext: { hop-ports: '20000-20010,54443' } }
-  - { name: ss-in, type: ss2022, listen: '127.0.0.1:20005', enable-udp: true }
+  - { name: ss-in, type: ss2022, listen: '127.0.0.1:20005', allow-udp: true }
 route: ['MATCH,DIRECT']
 "#
         )
@@ -1314,11 +1331,11 @@ fn ebpf_congestion_is_the_default_of_dirtls_only() {
         }))
         .uses_ebpf_congestion()
     };
-    let dirtls = json!({"enable-dirtls": true, "splice-secret": "s"});
+    let dirtls = json!({"dirtls": { "enable": true, "secret": "s" }});
     assert!(uses(dirtls.clone(), json!(null)));
     assert!(!uses(json!({}), json!(null)));
     assert!(!uses(json!(null), json!(null)));
-    assert!(!uses(json!({"splice-secret": "s"}), json!(null)));
+    assert!(!uses(json!({"dirtls": {"secret": "s"}}), json!(null)));
     assert!(uses(json!({}), json!({"algorithm": "bbr"})));
     assert!(!uses(dirtls.clone(), json!({"algorithm": "system"})));
     assert!(!uses(dirtls, json!({"prefer": "kernel"})));
@@ -1370,7 +1387,7 @@ fn h1_node_tcp_congestion_helpers() {
         "transport": {
             "type": "reality",
             "config": {
-                "ext": {"enable-dirtls": true, "splice-secret": "s"},
+                "ext": {"dirtls": { "enable": true, "secret": "s" }},
                 "tcp-congestion": {
                     "algorithm": "brutal",
                     "brutal-rate": "100 Mbps"

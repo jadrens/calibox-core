@@ -33,7 +33,7 @@ const connection: Diagram = {
           },
           {
             title: { zh: "是 DNS 查询吗？", en: "Is it a DNS query?" },
-            sub: { zh: "端口 53，且开启了 enable-dns-hijack", en: "port 53, with enable-dns-hijack" },
+            sub: { zh: "端口 53，且开启了 hijack-dns", en: "port 53, with hijack-dns" },
             exit: { title: { zh: "DNS 模块", en: "DNS" }, sub: { zh: "由核心应答", en: "answered by the core" }, tone: "amber" },
           },
           {

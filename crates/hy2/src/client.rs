@@ -233,7 +233,7 @@ impl Outbound {
                 port: config.port,
                 password: auth::credential(&config.password)?,
                 udp: config.udp,
-                early: config.ext.enable_zero_rtt,
+                early: config.ext.send_earlydata,
                 brutal: config.quic.brutal()?,
                 tuning: config.quic.tuning(true, chrome_suppressed)?,
                 chrome,

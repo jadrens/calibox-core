@@ -40,7 +40,7 @@ description: 从查询域名到建立连接的过程，以及会查询哪些 DNS
 - 被 `dns-filter` 拒绝的应答与 `fake-ip` 模式的处理方式相同．
 - 如果应用使用了内核未见过的地址，例如来自应用自带的 DNS，`route` 只能看到 IP．
 
-两种模式下，[嗅探](/docs/config/sniffer/)都可以从连接本身读取域名．启用 `enable-override-destination` 时，该域名还会取代地址成为连接目标．
+两种模式下，[嗅探](/docs/config/sniffer/)都可以从连接本身读取域名．启用 `override-dest` 时，该域名还会取代地址成为连接目标．
 
 ## `ns`、`base-ns`、`proxy-ns` 与 `update-ns`
 

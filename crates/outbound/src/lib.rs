@@ -20,7 +20,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectOptions {
-    #[serde(default, rename = "enable-tfo")]
+    #[serde(default, rename = "tfo")]
     pub tfo: bool,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
@@ -239,6 +239,7 @@ fn tailscale(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calibox_transport::net::IpVersion;
 
     #[test]
     fn direct_options_defaults_and_validation() {
@@ -255,7 +256,7 @@ mod tests {
             happy_eyeballs: HappyEyeballsOptions {
                 enable: true,
                 try_delay_ms: 150,
-                prioritize_ipv6: Some(false),
+                ipver_prefer: Some(IpVersion::Ipv4),
                 interleave: 2,
                 max_concurrent_try: 6,
             },

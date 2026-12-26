@@ -688,7 +688,7 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
                 "data-dir": data_dir,
                 "mode": "rule",
                 "log-level": "info",
-                "enable-unified-delay": false,
+                "test-semirtt": false,
                 "persist": { "runtime-config": false }
             },
             "perf": { "route": { "find-process": "always" } },
@@ -700,7 +700,7 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
                 "enable": false,
                 "mode": "fake-ip",
                 "prefer": "default",
-                "enable-ipv6": false,
+                "ipv6": false,
                 "ns": ["udp://1.1.1.1"]
             },
             "sniffer": { "enable": true },

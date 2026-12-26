@@ -5,7 +5,7 @@
 <text x="186" y="37" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">应用 ClientHello</text>
 <rect x="373" y="0" width="132" height="46" rx="8" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
 <text x="439" y="20" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#2c7f5c">DirTLS Server</text>
-<text x="439" y="37" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">校验 splice-secret</text>
+<text x="439" y="37" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">校验 dirtls.secret</text>
 <rect x="626" y="0" width="132" height="46" rx="8" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
 <text x="692" y="28" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#3a4150">源站 / target</text>
 <rect x="110" y="180" width="650" height="106" rx="8" fill="#eaf6f0" stroke="none" stroke-width="1"/>
@@ -19,7 +19,7 @@
 <text x="0" y="132" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">≤ 350 ms</text>
 <line x1="190" y1="94" x2="435" y2="94" stroke="#6d778a" stroke-width="1.4" marker-end="url(#a0)"/>
 <text x="312.5" y="87" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#2f3644">ClientHello</text>
-<text x="312.5" y="110" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">splice-secret</text>
+<text x="312.5" y="110" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">dirtls.secret</text>
 <line x1="443" y1="144" x2="688" y2="144" stroke="#6d778a" stroke-width="1.4" marker-end="url(#a0)"/>
 <text x="565.5" y="137" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#2f3644">ClientHello</text>
 <text x="565.5" y="160" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">转发至源站</text>

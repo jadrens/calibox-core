@@ -689,14 +689,14 @@ def make_configs(work, engine, scenario, ctx_data):
             scfg.write_text(json.dumps({
                 "config": {"data-dir": str(work / "sstate")},
                 "dns": {"enable": False},
-                "inbounds": [{"name": "ss-in", "type": "ss2022", "listen": f"{HOST}:{sp}", "cipher": "2022-blake3-aes-128-gcm", "password": key, "enable-udp": True}],
+                "inbounds": [{"name": "ss-in", "type": "ss2022", "listen": f"{HOST}:{sp}", "cipher": "2022-blake3-aes-128-gcm", "password": key, "allow-udp": True}],
                 "route": ["MATCH,DIRECT"],
             }))
             ccfg.write_text(json.dumps({
                 "config": {"data-dir": str(work / "cstate")},
                 "dns": {"enable": False},
                 "inbounds": [{"name": "s", "type": "socks5", "listen": f"{HOST}:{cp}"}],
-                "outbounds": [{"name": "out", "type": "ss2022", "server": HOST, "port": sp, "cipher": "2022-blake3-aes-128-gcm", "password": key, "enable-udp": True}],
+                "outbounds": [{"name": "out", "type": "ss2022", "server": HOST, "port": sp, "cipher": "2022-blake3-aes-128-gcm", "password": key, "allow-udp": True}],
                 "route": ["MATCH,out"],
             }))
             return ([str(binp), "-c", str(scfg)], work, sp, "tcp"), ([str(binp), "-c", str(ccfg)], work, cp, "tcp"), cp
@@ -710,7 +710,7 @@ def make_configs(work, engine, scenario, ctx_data):
                 "config": {"data-dir": str(work / "sstate")},
                 "dns": {"enable": False},
                 "inbounds": [{
-                    "name": "hy2-in", "type": "hy2", "listen": f"{HOST}:{sp}", "enable-udp": True,
+                    "name": "hy2-in", "type": "hy2", "listen": f"{HOST}:{sp}", "allow-udp": True,
                     "users": [{"auth": auth}],
                     "tls": {"certs": [{"cert-file": str(ctx_data["cert"]), "key-file": str(ctx_data["key"])}]},
                     "quic": {"congestion": "bbr"},
@@ -723,7 +723,7 @@ def make_configs(work, engine, scenario, ctx_data):
                 "inbounds": [{"name": "s", "type": "socks5", "listen": f"{HOST}:{cp}"}],
                 "outbounds": [{
                     "name": "out", "type": "hy2", "server": HOST, "port": sp, "password": auth,
-                    "tls": {"server-name": "localhost", "ca-file": str(ctx_data["cert"])}, "enable-udp": True,
+                    "tls": {"server-name": "localhost", "ca-file": str(ctx_data["cert"])}, "allow-udp": True,
                     "quic": {"congestion": "bbr"},
                 }],
                 "route": ["MATCH,out"],
@@ -742,7 +742,7 @@ def make_configs(work, engine, scenario, ctx_data):
                 "dns": {"enable": False},
                 "inbounds": [{
                     "name": "vl-in", "type": "vless", "listen": f"{HOST}:{sp}",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "reality",
                         "config": {
@@ -751,7 +751,7 @@ def make_configs(work, engine, scenario, ctx_data):
                             "server-name": "localhost",
                             "private-key": ctx_data["x25519_priv"],
                             "short-ids": [sid],
-                            "ext": {"enable-dirtls": True, "splice-secret": splice_sec},
+                            "ext": {"dirtls": {"enable": True, "secret": splice_sec}},
                         },
                     },
                     "users": [{"uuid": uid}],
@@ -765,7 +765,7 @@ def make_configs(work, engine, scenario, ctx_data):
                 "outbounds": [{
                     "name": "out", "type": "vless", "server": HOST, "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "reality",
                         "config": {
@@ -773,7 +773,7 @@ def make_configs(work, engine, scenario, ctx_data):
                             "public-key": ctx_data["x25519_pub"],
                             "short-id": sid,
                             "server-name": "localhost",
-                            "ext": {"enable-dirtls": True, "splice-secret": splice_sec},
+                            "ext": {"dirtls": {"enable": True, "secret": splice_sec}},
                         },
                     },
                 }],

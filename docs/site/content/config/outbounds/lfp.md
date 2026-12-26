@@ -33,7 +33,7 @@ outbounds:
     uuid: '<UUID>'                              # 没有 user 时必填
     # user: alice                               # 代替 uuid，引用顶层 users
     # dns: ['tls://1.1.1.1']                    # 通过隧道查询．默认：隧道外的 dns.proxy-ns
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true
     <!-- quote: yaml-dial -->
 
     transport:                                  # 与 VLESS 出站相同．必填
@@ -80,7 +80,7 @@ LFP 客户端．网站测得的 TCP 延迟与 TLS 延迟一致，看不出中间
 
 省略时，所有域名都由 `dns.proxy-ns` 在隧道外解析，结果可能更适合你所在的位置，而不是服务端的位置．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．
 

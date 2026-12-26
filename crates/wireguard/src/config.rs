@@ -84,7 +84,7 @@ pub struct InboundConfig {
     pub(crate) mtu: u16,
     #[serde(default)]
     pub(crate) forward_icmp: calibox_tun::ForwardIcmp,
-    #[serde(default, rename = "enable-endpoint-independent-nat")]
+    #[serde(default, rename = "fullcone")]
     pub endpoint_independent_nat: bool,
 }
 
@@ -140,7 +140,7 @@ pub struct OutboundConfig {
     /// The three bytes after the message type, which some providers use to identify clients.
     #[serde(default)]
     pub(crate) reserved: [u8; 3],
-    #[serde(default = "yes", rename = "enable-udp")]
+    #[serde(default = "yes", rename = "allow-udp")]
     pub(crate) udp: bool,
 }
 

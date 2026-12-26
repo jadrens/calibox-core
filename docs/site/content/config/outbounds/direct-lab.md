@@ -25,7 +25,7 @@ outbounds:
   - name: LAB                                   # 名称，不能重复．必填
     type: direct-lab                            # 必填
     <!-- quote: yaml-bind -->
-    # enable-tfo: false                         # TCP Fast Open，不能与 syn-bait 同用．默认：false
+    # tfo: false                                # TCP Fast Open，不能与 syn-bait 同用．默认：false
     <!-- quote: yaml-happy-eyeballs -->
     tls-record-clienthello-split:               # 多个 TLS 记录
       enable: true                              # 默认：false
@@ -88,9 +88,9 @@ route:
 
 必填，填写 `direct-lab`．
 
-**`interface-name`**、**`bind-address`**、**`routing-mark`**、**`enable-tfo`**、**`happy-eyeballs`**、**`tcp-congestion`**
+**`interface-name`**、**`bind-address`**、**`routing-mark`**、**`tfo`**、**`happy-eyeballs`**、**`tcp-congestion`**
 
-与 [`direct`](/docs/config/outbounds/direct/) 出站相同．`enable-tfo` 不能与 `syn-bait` 同时使用．不支持 `dialer-proxy`．
+与 [`direct`](/docs/config/outbounds/direct/) 出站相同．`tfo` 不能与 `syn-bait` 同时使用．不支持 `dialer-proxy`．
 
 **`tls-record-clienthello-split`**: [`object`](#tls-record-clienthello-split)
 
@@ -276,7 +276,7 @@ syn-bait:
   # ebpf-object: ./syn_bait.o
 ```
 
-在 TCP SYN 包中附加数据．服务器通常会忽略 SYN 包中的数据，而 DPI 可能会把它当作连接的开头．不能与 `enable-tfo` 同时使用．
+在 TCP SYN 包中附加数据．服务器通常会忽略 SYN 包中的数据，而 DPI 可能会把它当作连接的开头．不能与 `tfo` 同时使用．
 
 - Linux：通过 eBPF 程序实现，需要 `CAP_BPF` 和 `CAP_NET_ADMIN`．程序在首次需要时加载，退出时移除．适用于以太网和 Wi-Fi 网卡，对 TUN、PPP 等没有以太网头的网卡无效．
 - Windows：通过 [WinDivert](/docs/protocols/adtp/#windows-qu-dong) 实现，需要管理员权限，以及 `calibox-core.exe` 同目录下的 `WinDivert.dll` 和 `WinDivert64.sys`．只在建立连接时截取这一条连接的出站 SYN 包，握手完成、失败、超时或取消后立即关闭，不影响其他流量．

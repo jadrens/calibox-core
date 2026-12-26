@@ -10,7 +10,7 @@
 //! both    1-RTT (ADTP packets)
 //! ```
 //!
-//! With `enable-zero-rtt`, connections after the first one resume its session. Their ADTP
+//! With `send-earlydata`, connections after the first one resume its session. Their ADTP
 //! CLIENT_HELLO and early data follow the ClientHello in 0-RTT packets, and the server sends
 //! no certificate.
 //!

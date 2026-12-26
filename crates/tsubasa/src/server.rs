@@ -354,7 +354,7 @@ async fn run(
     let session_idle = idle_timeout.max(MIN_SESSION_IDLE);
 
     let mut server_caps = CAP_STREAM;
-    if config.enable_udp {
+    if config.allow_udp {
         server_caps |= CAP_DATAGRAM;
     }
     if config.pq || config.look == LookMode::Quic {
@@ -1199,7 +1199,7 @@ fn create_server_stream_conn(
     map.insert(key, Arc::clone(&st));
     drop(map);
 
-    let enable_udp = state.config.enable_udp;
+    let allow_udp = state.config.allow_udp;
     let inbound_name = state.name.clone();
     let handler = Arc::clone(&state.handler);
     let idle_timeout = state.idle_timeout;
@@ -1213,7 +1213,7 @@ fn create_server_stream_conn(
                 Some(addr) => (addr, true),
                 None => (addr.as_str(), false),
             };
-            let Some((host, port)) = parse_host_port(addr).ok().filter(|_| enable_udp || !is_udp)
+            let Some((host, port)) = parse_host_port(addr).ok().filter(|_| allow_udp || !is_udp)
             else {
                 stream.reset(RESET_DIAL_FAILED);
                 continue;

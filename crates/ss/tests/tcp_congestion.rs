@@ -458,7 +458,7 @@ async fn ss_tcp_congestion_applies_to_outbound_and_inbound_sockets() -> Result<(
             let mut in_val = json!({
                 "cipher": "2022-blake3-aes-256-gcm",
                 "password": pw,
-                "enable-udp": true,
+                "allow-udp": true,
                 "transport": in_tr,
             });
             let mut out_val = json!({
@@ -466,7 +466,7 @@ async fn ss_tcp_congestion_applies_to_outbound_and_inbound_sockets() -> Result<(
                 "port": 1,
                 "cipher": "2022-blake3-aes-256-gcm",
                 "password": pw,
-                "enable-udp": true,
+                "allow-udp": true,
                 "transport": out_tr,
             });
             if configured {

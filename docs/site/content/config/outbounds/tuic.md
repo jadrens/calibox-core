@@ -29,7 +29,7 @@ outbounds:
     uuid: '<uuid>'                              # 没有 user 时必填
     password: '<password>'                      # 默认：空
     # user: alice                               # 代替 uuid 和 password，引用顶层 users
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true
     # udp-relay-mode: native                    # native | quic．默认：native
     # udp-over-stream: false                    # 通过一个流转发 UDP．默认：false
     # congestion-control: cubic                 # cubic | bbr | new_reno．默认：cubic
@@ -107,7 +107,7 @@ TUIC v5 出站，基于 QUIC．不支持使用 token 认证的 TUIC v4．
 
 TLS 设置．可选．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否支持转发 UDP．默认为 `true`．
 

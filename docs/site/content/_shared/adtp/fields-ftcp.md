@@ -12,6 +12,6 @@ Windows 目前只支持 `driver`，`auto` 也会选择它．
 
 只写 `driver` 或数组中包含 `driver` 时，入站还会占用同号的 UDP 端口．使用 `auto` 时，如果该 UDP 端口已分配给其他入站（例如 `hy2`），则不使用 `driver`．设置了 `interface-name` 时在 Linux 上只能使用 `raw`．
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 是否把握手和首包数据放进 `SYN`，使新连接少用一个 RTT．仅用于 `adtp-ftcp`，两端都要开启．原理与限制见 [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open)．默认为 `false`．

@@ -613,7 +613,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
             "transport": {
                 "type": "reality",
-                "config": { "public-key": pub_b64, "server-name": "cover.example", "flow": "xtls-rprx-vision", "ext": { "enable-dirtls": true, "splice-secret": "sec" } }
+                "config": { "public-key": pub_b64, "server-name": "cover.example", "flow": "xtls-rprx-vision", "ext": { "dirtls": { "enable": true, "secret": "sec" } } }
             },
             "tls": { "disable-cert-verify": true }
         }),
@@ -719,7 +719,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
                 "type": "reality",
                 "config": {
                     "private-key": priv_b64, "server-name": "cover.example",
-                    "flow": "xtls-rprx-vision", "ext": { "enable-dirtls": true, "splice-secret": "sec" }, "target": "127.0.0.1:443"
+                    "flow": "xtls-rprx-vision", "ext": { "dirtls": { "enable": true, "secret": "sec" } }, "target": "127.0.0.1:443"
                 }
             },
             "tls": { "certs": [{ "cert": pem_lines(&cert_a), "key": pem_lines(&key_a) }] }
@@ -765,7 +765,7 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
     let uuid_bytes = crate::config::user_id(uuid)?;
     let handler: Arc<dyn Handler> = Arc::new(EchoHandler);
 
-    // 1. Standard TCP inbound accepts cmd=0x02 (CommandUDP) when enable-udp=true.
+    // 1. Standard TCP inbound accepts cmd=0x02 (CommandUDP) when allow-udp=true.
     let inbound: crate::Inbound = serde_json::from_value(json!({
         "users": [{ "uuid": uuid }],
         "transport": { "type": "tcp" }
@@ -813,10 +813,10 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
     conn.shutdown().await?;
     srv.abort();
 
-    // 2. enable-udp=false rejects cmd=0x02 cleanly.
+    // 2. allow-udp=false rejects cmd=0x02 cleanly.
     let no_udp_inbound: crate::Inbound = serde_json::from_value(json!({
         "users": [{ "uuid": uuid }],
-        "enable-udp": false,
+        "allow-udp": false,
         "transport": { "type": "tcp" }
     }))?;
     let no_udp_srv = Server::new(no_udp_inbound)?;

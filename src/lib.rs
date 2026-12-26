@@ -1328,7 +1328,7 @@ impl reload::Generation for Services {
         for inbound in &cfg.inbounds {
             let use_nat = inbound
                 .node
-                .option("enable-endpoint-independent-nat")
+                .option("fullcone")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let service = Listener::new_with_perf(inbound, perf)?
@@ -1765,7 +1765,7 @@ inbounds:
 proxy:
   tun:
     inbound: mixed-in
-    enable-auto-route: true
+    auto-route: true
     routing-mark: 1234
 route: ['MATCH,DIRECT']
 "#,

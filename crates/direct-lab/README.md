@@ -28,8 +28,8 @@ The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **
 ## Options Reference
 
 ### Shared Socket Options
-- `enable-tfo`: `bool` (default `false`)
-- `happy-eyeballs`: `{ enable, try-delay-ms (10..=5000), enable-prioritize-ipv6, interleave (1..=8), max-concurrent-try (1..=16) }`
+- `tfo`: `bool` (default `false`)
+- `happy-eyeballs`: `{ enable, try-delay-ms (10..=5000), ipver-prefer, interleave (1..=8), max-concurrent-try (1..=16) }`
 - `tcp-congestion`: optional congestion control config (same schema as `direct`)
 
 ### TLS Options
@@ -60,7 +60,7 @@ The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **
   - **Linux (5.x & 6.x)**: attaches a pure-UAPI `tc/egress` eBPF program (`crates/direct-lab/bpf/syn_bait.o`, no CO-RE/BTF, no loops) to append decoy payload bytes to matching pure outbound TCP `SYN` packets and recompute L3/L4 checksums. Uses Linux 6.6+ `TCX` (`BPF_LINK_CREATE`) when available and falls back to `NETLINK_ROUTE` `clsact` + `cls_bpf` (`prio = 49152 + (pid % 10000)`, `handle = 1`). Keyed by `(src_port, dst_port, is_ipv6)` in a BPF hash map — zero `SO_MARK` / `crates/tun` interaction. Requires `CAP_BPF` + `CAP_NET_ADMIN`.
   - **Windows**: opens a per-connection `WinDivert` handle via `calibox_windows::windivert::Divert` (SHA-256 verified `WinDivert.dll` + `WinDivert64.sys` next to `calibox-core.exe`, Administrator required) filtered narrowly to `outbound`, IP family, `tcp`, `SrcPort`, `DstAddr`, `DstPort`, `Syn && !Ack && !Rst && !Fin`, and `PayloadLength == 0`. Appends decoy bytes, recomputes full L3/L4 checksums, and closes immediately upon handshake completion, failure, timeout, or cancellation. `ebpf-iface` and `ebpf-object` are Linux-only.
   - With `fail-open: true`, unavailable/unprivileged environments log a warning and fall back to normal TCP connect.
-  - Mutually exclusive with `enable-tfo: true`.
+  - Mutually exclusive with `tfo: true`.
 
 ### Split Positions (`position`)
 Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` takes a single position):
@@ -78,7 +78,7 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 
 ## Mutual Exclusions & Constraints
 - `direct-lab` cannot specify `dialer-proxy` (it is a direct outbound, though other outbounds may reference it via `dialer-proxy`).
-- `syn-bait` and `enable-tfo` are **mutually exclusive**.
+- `syn-bait` and `tfo` are **mutually exclusive**.
 - `quic-crypto-split` and `quic-crypto-bogus-frame` are **mutually exclusive**.
 - `http-host-evasion` requires `mode` and a valid non-empty `decoy-host` when `enable: true`.
 - `write-delay-ms` must be `<= 500`.
@@ -91,7 +91,7 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 outbounds:
   - name: LAB
     type: direct-lab
-    enable-tfo: false
+    tfo: false
     happy-eyeballs:
       enable: true
       try-delay-ms: 250

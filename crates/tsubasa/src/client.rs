@@ -178,7 +178,7 @@ impl Outbound {
 
     fn client_caps(&self) -> u64 {
         let mut caps = CAP_STREAM;
-        if self.proxy.enable_udp {
+        if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
         if self.proxy.pq || self.proxy.look == LookMode::Quic {
@@ -591,7 +591,7 @@ impl Outbound {
             ))
         });
         let mut caps = CAP_CARRY | CAP_STREAM;
-        if self.proxy.enable_udp {
+        if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
         if self.proxy.pq || self.proxy.look == LookMode::Quic {
@@ -1292,7 +1292,7 @@ impl Handler for Outbound {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<udp::Association>> {
-        if !self.proxy.enable_udp {
+        if !self.proxy.allow_udp {
             return Ok(None);
         }
         let target = format!("{UDP_PREFIX}{}", flow.target);

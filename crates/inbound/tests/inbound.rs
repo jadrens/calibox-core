@@ -78,10 +78,10 @@ fn inbound_validates_mixed_and_tproxy_configs() {
         "name": "tp",
         "type": "tproxy",
         "listen": "127.0.0.1:17893",
-        "enable-tcp": true,
-        "enable-udp": true,
+        "allow-tcp": true,
+        "allow-udp": true,
         "max-udp-sessions": 512,
-        "enable-endpoint-independent-nat": true
+        "fullcone": true
     }))
     .unwrap();
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -93,8 +93,8 @@ fn inbound_validates_mixed_and_tproxy_configs() {
         "name": "tp-bad",
         "type": "tproxy",
         "listen": "127.0.0.1:17894",
-        "enable-tcp": false,
-        "enable-udp": false
+        "allow-tcp": false,
+        "allow-udp": false
     }))
     .unwrap();
     assert!(Listener::new(&bad_tproxy).is_err());
@@ -174,8 +174,8 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
         "name": "tp-in",
         "type": "tproxy",
         "listen": tproxy_addr.to_string(),
-        "enable-tcp": true,
-        "enable-udp": true
+        "allow-tcp": true,
+        "allow-udp": true
     }))?;
     let handler = Arc::new(EchoHandler::default());
     let listener = Listener::new(&cfg)?;

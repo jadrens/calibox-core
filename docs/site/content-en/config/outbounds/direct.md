@@ -20,7 +20,7 @@ outbounds:
   - name: DIRECT                                # Unique name. DIRECT replaces the built-in one. Required
     type: direct                                # Required
     <!-- quote: yaml-bind -->
-    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # Default: the OS setting
@@ -53,7 +53,7 @@ When only one address family is configured, targets of the other family fail wit
 
 The `SO_MARK` of this outbound, which overrides the process-level mark. Optional. The valid range is `1–2147483647`.
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 Whether to enable `TCP_FASTOPEN_CONNECT`. Default value is `false`. Linux and Android only.
 
@@ -71,7 +71,7 @@ Congestion control for direct TCP connections. Optional. If not specified, the O
 happy-eyeballs:
   enable: true
   try-delay-ms: 250
-  enable-prioritize-ipv6: true
+  ipver-prefer: ipv6
   interleave: 1
   max-concurrent-try: 4
 ```
@@ -84,9 +84,9 @@ Whether to enable Happy Eyeballs. Default value is `true`. When set to `false`, 
 
 The delay between connection attempts, in milliseconds. Default value is `250`. The valid range is `10–5000`.
 
-**`enable-prioritize-ipv6`**: `boolean`
+**`ipver-prefer`**: `string`
 
-Whether to try IPv6 first. If not specified, `dns.prefer` is followed.
+The kind of address to try first. Available values: `ipv4`, `ipv6`. If not specified, `dns.prefer` is followed.
 
 **`interleave`**: `integer`
 

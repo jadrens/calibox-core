@@ -17,7 +17,7 @@ inbounds:
     private-key: '<server private key>'            # 由 wg genkey 生成．必填
     # mtu: 1420                                    # 隧道内的最大包长，1280-9000．默认：1420
     # forward-icmp: blackhole                      # ping：blackhole | local | route．默认：blackhole
-    # enable-endpoint-independent-nat: false       # 直连 UDP 使用 Fullcone NAT．默认：false
+    # fullcone: false                              # 直连 UDP 使用 Fullcone NAT．默认：false
     peers:                                         # 客户端，至少一个
       - public-key: '<client public key>'          # 不能重复．必填
         allowed-ips: [10.0.0.2/32, 'fd00::2/128']  # 客户端的隧道地址．必填
@@ -27,7 +27,7 @@ inbounds:
 
 WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户态运行，不需要 root，也不创建网卡或修改系统路由．监听 UDP 端口．
 
-客户端的流量与 [TUN](/docs/config/tun/) 的流量处理方式相同，会经过 `dns`、`sniffer` 和 `route`．要让客户端使用内核的 DNS，在客户端填写任意 DNS 地址，并保持 `dns.enable` 和 `dns.enable-dns-hijack` 开启即可．
+客户端的流量与 [TUN](/docs/config/tun/) 的流量处理方式相同，会经过 `dns`、`sniffer` 和 `route`．要让客户端使用内核的 DNS，在客户端填写任意 DNS 地址，并保持 `dns.enable` 和 `dns.hijack-dns` 开启即可．
 
 这些流量不归属 `users` 中的用户．需要在 `route` 中区分客户端时，用 `SRC-IP-CIDR` 匹配隧道地址．
 
@@ -63,7 +63,7 @@ WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户�
 
 ping 的处理方式，取值与 [`proxy.tun.forward-icmp`](/docs/config/tun/) 相同．默认为 `blackhole`．
 
-**`enable-endpoint-independent-nat`**: `boolean`
+**`fullcone`**: `boolean`
 
 是否为直连 IP 目标的 UDP 会话启用 Fullcone NAT．默认为 `false`．
 

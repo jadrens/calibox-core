@@ -227,9 +227,9 @@ async fn resumable(
         "disable-path-mtu-discovery": true,
     });
     let (seen, server) = fixture
-        .serve(fixture.inbound(json!({"quic": quic.clone(), "ext": {"enable-zero-rtt": true}}))?);
+        .serve(fixture.inbound(json!({"quic": quic.clone(), "ext": {"send-earlydata": true}}))?);
     let link = delayed_link(fixture.port, ONE_WAY).await?;
-    let mut config = json!({"port": link, "quic": quic, "ext": {"enable-zero-rtt": true}});
+    let mut config = json!({"port": link, "quic": quic, "ext": {"send-earlydata": true}});
     merge(&mut config, client);
     let outbound = Outbound::new(fixture.proxy(config)?)?;
     Ok((fixture, outbound, seen, server))
@@ -284,8 +284,7 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
     while UdpSocket::bind(("127.0.0.1", fixture.port)).is_err() {
         sleep(Duration::from_millis(50)).await;
     }
-    let (seen, _server) =
-        fixture.serve(fixture.inbound(json!({"ext": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"ext": {"send-earlydata": true}}))?);
     sleep(Duration::from_millis(4600)).await;
 
     let start = Instant::now();
@@ -926,7 +925,7 @@ async fn masquerade_proxy_options_and_failures() -> Result<()> {
         "type": "masque",
         "config": {
             "type": "proxy", "url": format!("http://127.0.0.1:{origin}/base/"),
-            "enable-rewrite-host": true, "enable-x-forwarded": true,
+            "rewrite-host": true, "x-forwarded": true,
         },
     });
     let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
@@ -1372,8 +1371,7 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
 #[tokio::test]
 async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (seen, _server) =
-        fixture.serve(fixture.inbound(json!({"ext": {"enable-zero-rtt": true}}))?);
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"ext": {"send-earlydata": true}}))?);
 
     // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
     let (endpoint, conn) = Browser::connect_raw(&fixture).await?;

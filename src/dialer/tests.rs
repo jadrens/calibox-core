@@ -297,7 +297,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ enable-dirtls: true, splice-secret: wrapper-test }}
+        ext: {{ dirtls: {{ enable: true, secret: wrapper-test }} }}
 groups:
   - {{name: pool, type: dialer, proxies: [a, DIRECT]}}
 route: [ 'MATCH,v' ]
@@ -426,16 +426,16 @@ inbounds:
 outbounds:
   - name: direct-v6
     type: direct
-    enable-tfo: true
+    tfo: true
     happy-eyeballs:
       enable: true
       try-delay-ms: 50
-      enable-prioritize-ipv6: true
+      ipver-prefer: ipv6
       interleave: 2
       max-concurrent-try: 3
   - name: direct-plain
     type: direct
-    enable-tfo: false
+    tfo: false
     happy-eyeballs:
       enable: false
   - {name: a, type: socks5, server: 127.0.0.1, port: 1234, dialer-proxy: direct-v6}
@@ -519,7 +519,7 @@ outbounds:
   - {name: no_udp, type: http, server: 127.0.0.1, port: 1235}
   - {name: edge, type: socks5, server: 127.0.0.1, port: 1236, dialer-proxy: relay}
 groups:
-  - {name: relay, type: dialer, enable-hidden: false, proxies: [udp_ok, no_udp]}
+  - {name: relay, type: dialer, hide-and-seek: false, proxies: [udp_ok, no_udp]}
 route: ['MATCH,edge']
 "#;
     let (cfg1, groups1) = parse(yaml_initial)?;
@@ -537,7 +537,7 @@ outbounds:
   - {name: no_udp, type: http, server: 127.0.0.1, port: 1235}
   - {name: edge, type: hy2, server: example.com, port: 443, password: secret, dialer-proxy: relay}
 groups:
-  - {name: relay, type: dialer, enable-hidden: false, proxies: [udp_ok, no_udp]}
+  - {name: relay, type: dialer, hide-and-seek: false, proxies: [udp_ok, no_udp]}
 route: ['MATCH,edge']
 "#;
     let reopened = Arc::new(crate::state::SelectStore::open(dir.path())?);
@@ -558,7 +558,7 @@ outbounds:
   - {name: no_udp2, type: http, server: 127.0.0.1, port: 1236}
   - {name: edge, type: hy2, server: example.com, port: 443, password: secret, dialer-proxy: relay}
 groups:
-  - {name: relay, type: dialer, enable-hidden: false, proxies: [no_udp, no_udp2]}
+  - {name: relay, type: dialer, hide-and-seek: false, proxies: [no_udp, no_udp2]}
 route: ['MATCH,edge']
 "#;
     let (cfg3, mut groups3) = parse(yaml_no_compatible)?;
@@ -738,7 +738,7 @@ outbounds:
   - {name: unrelated, type: socks5, server: 127.0.0.1, port: 1085}
 groups:
   - {name: hidden-pool, type: dialer, switch-behavior: keep-conn, proxies: [hop1, hop2]}
-  - {name: vis-pool, type: dialer, enable-hidden: false, switch-behavior: trans-conn, proxies: [hop1, hop2]}
+  - {name: vis-pool, type: dialer, hide-and-seek: false, switch-behavior: trans-conn, proxies: [hop1, hop2]}
   - {name: pick, type: select, proxies: [leaf, unrelated]}
 route: ['MATCH,pick']
 "#,

@@ -13,20 +13,20 @@ sniffer:
 ```yaml full
 sniffer:
   enable: true                             # 从首批数据包中读取域名．默认：false
-  # enable-override-destination: true      # 连接到嗅探到的域名，而不是 IP．默认：true
-  # enable-parse-pure-ip: true             # 嗅探目标为 IP 且域名未知的连接．默认：true
-  # enable-force-dns-mapping: true         # 内置 DNS 已知域名时仍嗅探．默认：true
+  # override-dest: true                    # 连接到嗅探到的域名，而不是 IP．默认：true
+  # parse-pure-ip: true                    # 嗅探目标为 IP 且域名未知的连接．默认：true
+  # force-dns-mapping: true                # 内置 DNS 已知域名时仍嗅探．默认：true
   # timeout: 100                           # 等待数据的毫秒数，1-10000．默认：100
   # sniff:                                 # 仅嗅探此处列出的协议．默认：以下三种
   #   http:
   #     ports: [80, '8080-8880']           # 默认：[80, '8080-8880']
-  #     enable-override-destination: true  # 默认：同上层设置
+  #     override-dest: true                # 默认：同上层设置
   #   tls:
   #     ports: [443, 8443]                 # 默认：[443, 8443]
-  #     enable-override-destination: true  # 默认：同上层设置
+  #     override-dest: true                # 默认：同上层设置
   #   quic:
   #     ports: [443, 8443]                 # 默认：[443, 8443]
-  #     enable-override-destination: true  # 默认：同上层设置
+  #     override-dest: true                # 默认：同上层设置
   # force-domain: ['+.example.org']        # 始终嗅探这些域名．默认：[]
   # skip-domain: ['*.push.example.com']    # 不嗅探、不采用这些域名．默认：[]
   # skip-src-address: ['192.0.2.3/32']     # 不嗅探的客户端地址．默认：[]
@@ -39,15 +39,15 @@ sniffer:
 
 是否启用嗅探．默认为 `false`．运行时可以通过 `PATCH /configs` 修改 `sniffing`．
 
-**`enable-parse-pure-ip`**: `boolean`
+**`parse-pure-ip`**: `boolean`
 
 是否嗅探目标为纯 IP 的连接．默认为 `true`．
 
-**`enable-force-dns-mapping`**: `boolean`
+**`force-dns-mapping`**: `boolean`
 
 是否对由 Fake-IP，或由内置 DNS 给出的真实地址还原出域名的连接继续嗅探．默认为 `true`．
 
-**`enable-override-destination`**: `boolean`
+**`override-dest`**: `boolean`
 
 是否用嗅探到的域名覆盖实际出站目标．默认为 `true`．
 
@@ -64,7 +64,7 @@ sniffer:
 
 **`force-domain`**: `字符串列表`
 
-始终嗅探的域名，不受 `enable-parse-pure-ip` 和 `enable-force-dns-mapping` 影响．也包括应用自己发送域名的连接，如通过 SOCKS5，这类连接通常不嗅探．端口和 `skip-*` 选项仍然有效．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`．
+始终嗅探的域名，不受 `parse-pure-ip` 和 `force-dns-mapping` 影响．也包括应用自己发送域名的连接，如通过 SOCKS5，这类连接通常不嗅探．端口和 `skip-*` 选项仍然有效．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`．
 
 **`skip-domain`**: `字符串列表`
 
@@ -81,16 +81,16 @@ sniffer:
   sniff:
     tls:
       ports: [443, 8443]
-      enable-override-destination: true
+      override-dest: true
 ```
 
 **`ports`**: `整数或字符串列表`
 
 需要嗅探的端口．可以填写整数，也可以用 `'start-end'` 表示闭区间．端口范围为 `1–65535`．
 
-**`enable-override-destination`**: `boolean`
+**`override-dest`**: `boolean`
 
-覆盖顶层的 `enable-override-destination`．可选．
+覆盖顶层的 `override-dest`．可选．
 
 ## 工作原理
 
@@ -98,7 +98,7 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 ![嗅探 TCP 连接的过程](/diagrams/sniffer-tcp.svg)
 
-图中为 `enable-override-destination: true` 的情况．设为 `false` 时先开始匹配 `route`，规则需要域名时才读取．
+图中为 `override-dest: true` 的情况．设为 `false` 时先开始匹配 `route`，规则需要域名时才读取．
 
 | 协议 | 域名来源 | 可以读取的原因 |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由
 | `tls` | `[443, 8443]` | 16 KiB | `ClientHello` 中的 SNI，支持单条或多条记录 |
 | `quic` | `[443, 8443]` | 4 个数据报 | 解密 QUIC v1/v2 Initial，读取 `CRYPTO` 帧中的 SNI |
 
-每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．`enable-override-destination: false` 时，嗅探在匹配 `route` 的过程中进行，即规则需要域名时．
+每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．`override-dest: false` 时，嗅探在匹配 `route` 的过程中进行，即规则需要域名时．
 
 - `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，其中只有 `http`、`tls` 和 `quic` 含有域名．
 - 对于由服务端先发送数据的协议，读取首段数据时会等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时读取由 [`perf.route`](/docs/config/perf/#perf-route) 控制．

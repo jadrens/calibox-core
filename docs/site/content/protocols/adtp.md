@@ -95,9 +95,9 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ### TCP Fast Open
 
-`adtp-ftcp` 需要先完成 Fake-TCP 握手．两端都设置 `enable-tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭，由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关．
+`adtp-ftcp` 需要先完成 Fake-TCP 握手．两端都设置 `tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭，由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关．
 
-| 首次访问，到收到目标的第一个回复 | 默认 | `enable-tfo` |
+| 首次访问，到收到目标的第一个回复 | 默认 | `tfo` |
 | --- | :---: | :---: |
 | UDP 数据报，或 1100 字节以内的 TLS `ClientHello` | 2 RTT | 1 RTT |
 | 更大的 TLS `ClientHello` | 2 RTT | 2 RTT |
@@ -153,7 +153,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 该载体把 ADTP 报文放进 UDP，外形是 Chrome 访问网站的 QUIC v1 连接．内层的 ADTP 和代理协议不变．开场有两种形式：
 
 - **完整握手**（默认）：每条连接都像第一次访问该网站．
-- **恢复会话**：设置 [`enable-zero-rtt`](#ke-hu-duan-pei-zhi) 为 `true` 后使用．到同一服务器的第一条连接仍是完整握手，此后 12 小时内的连接像浏览器一样恢复会话，并发送 0-RTT 数据．
+- **恢复会话**：设置 [`send-earlydata`](#ke-hu-duan-pei-zhi) 为 `true` 后使用．到同一服务器的第一条连接仍是完整握手，此后 12 小时内的连接像浏览器一样恢复会话，并发送 0-RTT 数据．
 
 | 顺序 | 方向 | 完整握手 | 恢复会话 |
 | :---: | --- | --- | --- |

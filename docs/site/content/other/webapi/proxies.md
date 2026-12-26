@@ -44,7 +44,7 @@ tag: API
 | `now`、`all` | 仅策略组：选中的成员（`LoadBalance` 为空字符串）和所有成员 |
 | `fixed` | 仅 `URLTest`、`Fallback`：通过 `PUT` 手动固定的成员．未固定时不返回 |
 | `testUrl`、`expectedStatus` | 仅自动策略组：探针 URL 与期望状态码（如已配置） |
-| `hidden`、`icon` | 仅策略组：启用 `enable-hidden: true` 或配置了 `icon` 时返回 |
+| `hidden`、`icon` | 仅策略组：启用 `hide-and-seek: true` 或配置了 `icon` 时返回 |
 | `switch-behavior` | 仅策略组：切换时如何处理连接，见[策略组](/docs/config/group/) |
 | `udp` | 节点是否支持 UDP．策略组和 `REJECT` 不返回 |
 | `dialer-proxy` | 配置的前置节点．没有时不返回 |
@@ -210,7 +210,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 选择保存在 `select.db` 中．经过这个节点的连接按相关策略组的 `switch-behavior` 处理．
 
-要切换 `dialer` 组的成员，使用 `PUT /proxies/{name}`．该组需要设置 `enable-hidden: false`．
+要切换 `dialer` 组的成员，使用 `PUT /proxies/{name}`．该组需要设置 `hide-and-seek: false`．
 
 ## `DELETE /dialers/{name}`
 

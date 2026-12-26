@@ -44,7 +44,7 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
 | `now`, `all` | Groups only: selected member (empty string for `LoadBalance`) and all members |
 | `fixed` | `URLTest` and `Fallback` only: member pinned via `PUT`. Absent when unpinned |
 | `testUrl`, `expectedStatus` | Automatic groups only: configured probe URL and expected HTTP status |
-| `hidden`, `icon` | Groups only: present when `enable-hidden: true` or `icon` is configured |
+| `hidden`, `icon` | Groups only: present when `hide-and-seek: true` or `icon` is configured |
 | `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
 | `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
 | `dialer-proxy` | The configured upstream hop. Absent if there is none |
@@ -210,7 +210,7 @@ If the node sets [`allowed-dialer-group`](/docs/config/group/), only those group
 
 The choice is saved in `select.db`. Connections through this node are handled as set in the `switch-behavior` of the groups involved.
 
-To change the member of a `dialer` group, use `PUT /proxies/{name}`. This requires `enable-hidden: false` on the group.
+To change the member of a `dialer` group, use `PUT /proxies/{name}`. This requires `hide-and-seek: false` on the group.
 
 ## `DELETE /dialers/{name}`
 

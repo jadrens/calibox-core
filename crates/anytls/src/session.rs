@@ -424,7 +424,7 @@ impl Session {
         inbound_name: String,
         peer_addr: std::net::SocketAddr,
         user_index: usize,
-        enable_udp: bool,
+        allow_udp: bool,
         padding: Arc<PaddingFactory>,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
@@ -542,7 +542,7 @@ impl Session {
 
                         let origin = Origin::new(&inbound_name, peer_addr).user(Some(user_index));
                         if let Some(uot_ver) = is_uot_target(&target) {
-                            if !enable_udp {
+                            if !allow_udp {
                                 let mut w = sess.writer.lock().await;
                                 if sess.peer_version() >= 2 {
                                     let _ = w.send_frame(CMD_SYNACK, sid, b"UDP disabled").await;

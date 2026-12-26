@@ -82,7 +82,7 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
+转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为旧[版本](/docs/config/overview/)的 calibox-core 配置时，更新到当前版本并保留注释．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
 
 | 选项 | 说明 |
 | --- | --- |

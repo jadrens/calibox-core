@@ -9,28 +9,28 @@ sidebar_position: 8
 proxy:
   tun:
     inbound: local-mixed      # Inbound that the traffic belongs to
-    enable-auto-route: true   # Send the traffic of this device to the TUN
+    auto-route: true          # Send the traffic of this device to the TUN
 ```
 
 ```yaml full
 proxy:
   tun:
     inbound: local-mixed                              # Inbound that the traffic is assigned to. Required
-    enable-auto-route: true                           # Send the traffic of this machine to TUN. Default: false
+    auto-route: true                                  # Send the traffic of this machine to TUN. Default: false
     # device: calibox0                                # Name of the interface. Default: calibox0, utun on macOS
     # file-descriptor: 3                              # Use an open TUN device. Not with the route options. Default: none
     # stack: smoltcp                                  # smoltcp | mixed | system. Default: smoltcp
     # mtu: 1500                                       # At least 576, with IPv6 1280. Default: 1500
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32']
-    # enable-auto-redirect: false                     # Redirect TCP with nf_tables. Default: false
-    # enable-strict-route: false                      # Block IPv4 or IPv6 if TUN has no address for it. Default: false
-    # enable-auto-route-lan: false                    # Also capture traffic to the LAN. Default: false
+    # auto-redirect: false                            # Redirect TCP with nf_tables. Default: false
+    # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
+    # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
     # exclude-interface: ['docker0']                  # Interfaces that bypass TUN. Default: []
     # exclude-uid: [1001]                             # Users that bypass TUN. Default: []
     # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
     # routing-mark: 2026                              # Mark of the core's own sockets, 1-2147483647. Default: 2026
-    # enable-endpoint-independent-nat: false          # Full cone NAT for UDP through DIRECT. Default: false
+    # fullcone: false                                 # Full cone NAT for UDP through DIRECT. Default: false
     # forward-icmp: blackhole                         # blackhole | local | route. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
     # max-udp-sessions: 2048                          # 0: unlimited. Default: 2048
@@ -52,7 +52,7 @@ The name of the TUN interface, `1–15` bytes long (up to `128` on Windows). Def
 
 **`file-descriptor`**: `integer`
 
-The file descriptor of a raw IP TUN device that is already open. Optional. Linux and Android only. It needs no privileges. The program that opened the device manages the routes, so none of the route options (`enable-auto-route` to `exclude-uid-range`) can be used.
+The file descriptor of a raw IP TUN device that is already open. Optional. Linux and Android only. It needs no privileges. The program that opened the device manages the routes, so none of the route options (`auto-route` to `exclude-uid-range`) can be used.
 
 **`stack`**: `string`
 
@@ -64,29 +64,29 @@ The MTU of the interface. Default value is `1500`. The minimum is `576` with IPv
 
 **`addresses`**: `list of strings`
 
-The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32']`. `enable-auto-route`, `mixed` and `system` need at least one address, and `mixed` and `system` do not accept loopback addresses. On Windows, only one IPv4 address is possible.
+The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32']`. `auto-route`, `mixed` and `system` need at least one address, and `mixed` and `system` do not accept loopback addresses. On Windows, only one IPv4 address is possible.
 
-**`enable-auto-route`**: `boolean`
+**`auto-route`**: `boolean`
 
 Whether to install the routes that send the traffic of this machine to TUN. Default value is `false`. On Linux and Android these are policy rules, see [the table](#stacks-table-2026), and need `CAP_NET_ADMIN`.
 
-**`enable-auto-redirect`**: `boolean`
+**`auto-redirect`**: `boolean`
 
 Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`.
 
-**`enable-strict-route`**: `boolean`
+**`strict-route`**: `boolean`
 
-Whether to block IPv4 or IPv6 if `addresses` has no address of that family, so that its traffic does not bypass TUN. Default value is `false`. Requires `enable-auto-route`.
+Whether to block IPv4 or IPv6 if `addresses` has no address of that family, so that its traffic does not bypass TUN. Default value is `false`. Requires `auto-route`.
 
-**`enable-auto-route-lan`**: `boolean`
+**`auto-route-lan`**: `boolean`
 
 Whether to capture LAN subnets, which are bypassed by default. Default value is `false`. Linux only.
 
-> Warning: Before setting `enable-auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
+> Warning: Before setting `auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
 
 **`route-exclude-address`**: `list of strings`
 
-Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero. With `enable-auto-route`, `addresses` needs an address of the same family.
+Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero. With `auto-route`, `addresses` needs an address of the same family.
 
 **`exclude-interface`**: `list of strings`
 
@@ -100,13 +100,13 @@ UIDs that bypass TUN. Default value is `[]`.
 
 UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends are included. Default value is `[]`.
 
-`enable-auto-route-lan`, `route-exclude-address` and the `exclude-*` options require `enable-auto-route` or `enable-auto-redirect`. On macOS and Windows, only `enable-auto-route` and `route-exclude-address` are available.
+`auto-route-lan`, `route-exclude-address` and the `exclude-*` options require `auto-route` or `auto-redirect`. On macOS and Windows, only `auto-route` and `route-exclude-address` are available.
 
 **`routing-mark`**: `integer`
 
-The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. It is only set with `enable-auto-route` or `enable-auto-redirect`. Default value is `2026`. The valid range is `1–2147483647`.
+The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. It is only set with `auto-route` or `auto-redirect`. Default value is `2026`. The valid range is `1–2147483647`.
 
-**`enable-endpoint-independent-nat`**: `boolean`
+**`fullcone`**: `boolean`
 
 Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `false`.
 
@@ -145,8 +145,8 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 ## Windows Wintun Notes
 
 - Requires Administrator privileges and the official Wintun `0.14.1` `wintun.dll` for the same processor type (amd64 or arm64) placed next to `calibox-core.exe`; its SHA-256 is verified before loading, and `System32`, `PATH`, and the current working directory are never searched.
-- Supports `stack: smoltcp` (default and usually faster on Windows), `mixed`, and `system`, along with `enable-auto-route`, `enable-strict-route`, and `route-exclude-address`. `mixed` and `system` bind only to the TUN address and use a dynamic WFP session (destroyed automatically if the process exits or crashes) to permit only rewritten Wintun packets while blocking direct external or local connections. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned routes from an unclean exit are swept on startup. Without an IPv6 default gateway on the host, IPv6 entries in `route-exclude-address` are skipped with a warning.
-- When `dns.enable` or `dns.enable-dns-hijack` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `enable-dns-hijack`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes. See [DNS leaks on Windows](/docs/config/dns/leak/).
+- Supports `stack: smoltcp` (default and usually faster on Windows), `mixed`, and `system`, along with `auto-route`, `strict-route`, and `route-exclude-address`. `mixed` and `system` bind only to the TUN address and use a dynamic WFP session (destroyed automatically if the process exits or crashes) to permit only rewritten Wintun packets while blocking direct external or local connections. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned routes from an unclean exit are swept on startup. Without an IPv6 default gateway on the host, IPv6 entries in `route-exclude-address` are skipped with a warning.
+- When `dns.enable` or `dns.hijack-dns` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `hijack-dns`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes. See [DNS leaks on Windows](/docs/config/dns/leak/).
 - Pings through a `direct` outbound use `IcmpSendEcho2Ex` / `Icmp6SendEcho2` and do not require Administrator privileges.
 
 ## Stacks & Table 2026
@@ -164,13 +164,13 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `8795` | `throw` routes in `table 2026` | `dst <excluded>` → `goto 8801` |
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | Same → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
-| `8798` | `lookup main suppress_prefixlength 0`, with `not dport 53` if `enable-dns-hijack` is on | `lookup main` and `lookup local_network`, both with `suppress_prefixlength 0` |
+| `8798` | `lookup main suppress_prefixlength 0`, with `not dport 53` if `hijack-dns` is on | `lookup main` and `lookup local_network`, both with `suppress_prefixlength 0` |
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | Reserved | `nop` |
 
-- `enable-auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. The `dns.fake-ip` ranges are never excluded.
-- With `enable-auto-route-lan: true`, the rule with priority `8798` is left out.
-- The rules and routes are removed on a clean exit. If the core was killed, they stay until it starts again with `enable-auto-route`. Use `ip rule` and `ip route show table 2026` to find them.
+- `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. The `dns.fake-ip` ranges are never excluded.
+- With `auto-route-lan: true`, the rule with priority `8798` is left out.
+- The rules and routes are removed on a clean exit. If the core was killed, they stay until it starts again with `auto-route`. Use `ip rule` and `ip route show table 2026` to find them.
 - A reload keeps the interface if `device`, `mtu` and `addresses` have not changed.
 - If the system uses the `systemd-resolved` stub, the core also configures it, see [`dns`](/docs/config/dns/#systemd-resolved).
 
@@ -196,4 +196,4 @@ int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const Calibo
 - `stop` is the read end of a pipe. Write one byte to the other end to stop the core.
 - Callbacks can run on several worker threads at once. A JNI host must attach the thread first.
 
-With `VpnService`, the app manages the routes: do not set any of the route options (`enable-auto-route` to `exclude-uid-range`) and omit `proxy.system-proxy`. Outside this interface, the file descriptor can also be passed through `file-descriptor` or the environment variable `CALIBOX_TUN_FD`.
+With `VpnService`, the app manages the routes: do not set any of the route options (`auto-route` to `exclude-uid-range`) and omit `proxy.system-proxy`. Outside this interface, the file descriptor can also be passed through `file-descriptor` or the environment variable `CALIBOX_TUN_FD`.

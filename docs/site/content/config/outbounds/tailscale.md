@@ -29,11 +29,11 @@ outbounds:
     # control-url: https://controlplane.tailscale.com  # 使用 Headscale 时填写．默认：Tailscale 的服务器
     # state-dir: ./tailscale/tailnet                   # 保存本设备的密钥．默认：data-dir 下的 tailscale/<name>
     # exit-node: home-server                           # 名称 | IP | auto:any．默认：无
-    # enable-accept-routes: true                       # 使用其他设备的子网路由．默认：true
-    # enable-ephemeral: false                          # 离线后很快删除本设备．默认：false
+    # accept-routes: true                              # 使用其他设备的子网路由．默认：true
+    # ephemeral: false                                 # 离线后很快删除本设备．默认：false
     # dns: ['tls://198.51.100.53']                     # 用于 tailnet 以外的域名．默认：见下文 dns
     # ca-file: ./certs/ca.pem                          # 内置根证书之外的 CA，用于 Headscale．默认：无
-    # enable-udp: true                                 # 默认：true
+    # allow-udp: true                                  # 默认：true
 
     <!-- quote: yaml-dial -->
 
@@ -102,11 +102,11 @@ route:
 - 可以填写设备名称、完整名称、IP 或 `auto:any`．`auto:any` 会使用在线的出口节点，并优先选择中继较近的．
 - 该设备必须已声明为出口节点，并经管理员批准．
 
-**`enable-accept-routes`**: `boolean`
+**`accept-routes`**: `boolean`
 
 是否使用其他设备提供的子网路由，如 `192.168.1.0/24`．默认为 `true`．不会改动你的系统，哪些连接进入该出站由 [`route`](/docs/config/route/) 决定．
 
-**`enable-ephemeral`**: `boolean`
+**`ephemeral`**: `boolean`
 
 本设备离线后，服务器是否很快将其删除．默认为 `false`．Headscale 会忽略该选项，请改用 `headscale preauthkeys create --ephemeral` 创建密钥．
 
@@ -130,7 +130,7 @@ route:
 
 PEM 文件，包含用于 `control-url` 及其中继的附加 CA，相对于配置文件．可选．仅在 Headscale 使用私有 CA 签发的证书时需要．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．
 

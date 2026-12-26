@@ -94,7 +94,7 @@ fn supported_stacks_and_validation() {
     for stack in ["smoltcp", "mixed", "system"] {
         let cfg: Config = serde_json::from_value(json!({
             "stack": stack,
-            "enable-endpoint-independent-nat": true
+            "fullcone": true
         }))
         .unwrap();
         assert!(cfg.addresses().is_ok());
@@ -123,21 +123,21 @@ fn supported_stacks_and_validation() {
 
     // strict-route requires auto-route
     let bad_strict: Config = serde_json::from_value(json!({
-        "enable-strict-route": true
+        "strict-route": true
     }))
     .unwrap();
     assert!(bad_strict.addresses().is_err());
 
-    // enable-auto-route-lan requires auto-route or auto-redirect
+    // auto-route-lan requires auto-route or auto-redirect
     let bad_lan: Config = serde_json::from_value(json!({
-        "enable-auto-route-lan": true
+        "auto-route-lan": true
     }))
     .unwrap();
     assert!(bad_lan.addresses().is_err());
 
     let ok_lan_route: Config = serde_json::from_value(json!({
-        "enable-auto-route": true,
-        "enable-auto-route-lan": true,
+        "auto-route": true,
+        "auto-route-lan": true,
         "addresses": ["172.19.0.1/24", "fd00:19::1/64"],
         "route-exclude-address": ["172.31.0.1/32", "fd25:a07c:6a30::1/128"]
     }))
@@ -146,8 +146,8 @@ fn supported_stacks_and_validation() {
     assert!(ok_lan_route.addresses().is_ok());
 
     let ok_lan_redirect: Config = serde_json::from_value(json!({
-        "enable-auto-redirect": true,
-        "enable-auto-route-lan": true,
+        "auto-redirect": true,
+        "auto-route-lan": true,
         "route-exclude-address": ["172.31.0.1/32"]
     }))
     .unwrap();
@@ -162,9 +162,9 @@ fn supported_stacks_and_validation() {
     assert!(bad_excl.addresses().is_err());
 
     let ok_excl: Config = serde_json::from_value(json!({
-        "enable-auto-route": true,
-        "enable-auto-redirect": true,
-        "enable-strict-route": true,
+        "auto-route": true,
+        "auto-redirect": true,
+        "strict-route": true,
         "exclude-interface": ["ap0", "wlan0"],
         "exclude-uid": [1000],
         "exclude-uid-range": ["2000:2010"]

@@ -85,9 +85,9 @@ The client tells applications that they are connected before the handshake is co
 
 ### TCP Fast Open
 
-`adtp-ftcp` starts with a Fake-TCP handshake. With `enable-tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
+`adtp-ftcp` starts with a Fake-TCP handshake. With `tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
 
-| First visit, until the first answer of the target | Default | `enable-tfo` |
+| First visit, until the first answer of the target | Default | `tfo` |
 | --- | :---: | :---: |
 | UDP datagrams, or a TLS `ClientHello` of up to 1100 bytes | 2 RTT | 1 RTT |
 | A larger TLS `ClientHello` | 2 RTT | 2 RTT |
@@ -156,7 +156,7 @@ The three modes use the same wire format, and the two ends need not use the same
 This carrier puts ADTP packets into UDP datagrams that look like Chrome visiting a website over QUIC v1. ADTP and the proxy protocol inside are unchanged. A connection can open in two ways:
 
 - **Full handshake** (default): every connection looks like the first visit to the website.
-- **Resumed session**: used when [`enable-zero-rtt`](#client-configuration) is `true`. The first connection to a server is still a full handshake. Connections in the next 12 hours resume the session with 0-RTT data, as a browser does.
+- **Resumed session**: used when [`send-earlydata`](#client-configuration) is `true`. The first connection to a server is still a full handshake. Connections in the next 12 hours resume the session with 0-RTT data, as a browser does.
 
 | Order | Direction | Full handshake | Resumed session |
 | :---: | --- | --- | --- |

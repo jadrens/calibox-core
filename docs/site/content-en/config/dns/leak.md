@@ -31,11 +31,11 @@ The group policy "Turn off smart multi-homed name resolution" (Computer Configur
 ```yaml
 dns:
   enable: true
-  enable-dns-hijack: true
+  hijack-dns: true
 proxy:
   tun:
     enable: true
-    enable-auto-route: true
+    auto-route: true
 ```
 
 With these options, the core:
@@ -43,7 +43,7 @@ With these options, the core:
 1. Sets the DNS server of the TUN adapter, so that Windows sends queries to the core.
 2. Adds Windows firewall (WFP) rules for port 53, over TCP and UDP. DNS is only allowed through the TUN adapter, to the computer itself, or from the core. Queries through other adapters are blocked.
 
-Windows removes the rules when the core exits, also after a crash. In the desktop app, turning on TUN is enough unless the profile turns off `dns`, `enable-dns-hijack` or `enable-auto-route`.
+Windows removes the rules when the core exits, also after a crash. In the desktop app, turning on TUN is enough unless the profile turns off `dns`, `hijack-dns` or `auto-route`.
 
 ## What can still be seen
 

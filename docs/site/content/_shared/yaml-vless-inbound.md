@@ -10,4 +10,4 @@ inbounds:
         #   ext: { vision-seed: { packets: 2 } }# 默认：同 config
       # - user: alice                           # 或引用顶层 users
     # decryption: none                          # none | mlkem768x25519plus 字符串．默认：none
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true

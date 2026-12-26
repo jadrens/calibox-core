@@ -36,7 +36,7 @@ impl Outbound {
       }
     ]
   },
-  "enable-udp": true
+  "allow-udp": true
 }
 ```
 
@@ -48,7 +48,7 @@ impl Outbound {
   "port": 443,
   "tls": {"server-name": "proxy.example.org"},
   "password": "<由调用方填入>",
-  "enable-udp": true
+  "allow-udp": true
 }
 ```
 
@@ -56,7 +56,7 @@ impl Outbound {
 | --- | --- | --- |
 | 入站 `users` | 非空对象数组，必填 | 每项为 `{"auth": "<由调用方填入>"}`，同一入站内的认证值不得重复 |
 | 出站 `password` | 字符串，必填 | 单个认证值。长度 1–4096 字节，须可用作 HTTP 头且无首尾空白。占位符由调用方替换。 |
-| 两端 `enable-udp` | 布尔，默认 true | 两端开启且 QUIC 支持 DATAGRAM 时可用 |
+| 两端 `allow-udp` | 布尔，默认 true | 两端开启且 QUIC 支持 DATAGRAM 时可用 |
 | 入站 `tls.certs` | 非空对象数组，必填 | 每项支持 `cert-file`/`key-file` 或内联 `cert`/`key`，并可选 `server-names` 覆盖自动解析的证书 DNS SAN/CN；支持多证书按 SNI 选择 |
 | 入站 `tls.alpn` | 字符串数组，可选 | 自定义服务端 ALPN 协议列表，默认 `["h3"]`；设置时列表与各元素均不得为空 |
 | 入站 `tls.client-ca-file`、`tls.client-ca` | 路径 / PEM 字符串数组，可选 | 启用 mTLS 客户端证书校验的 CA 证书来源（PEM 文件或内联 PEM 行），两者互斥 |
@@ -99,15 +99,15 @@ impl Outbound {
 | `proxy` 子项 | 取值和作用 |
 | --- | --- |
 | `url` | 必填。`http://`、`https://`，或 Unix 套接字 `unix:/run/site.sock`（也可直接写绝对路径）。可带路径前缀，不接受查询串和用户信息 |
-| `enable-rewrite-host` | 默认 false，源站收到客户端原始 Host。true 时改为 `url` 的主机 |
-| `enable-x-forwarded` | 默认 false。true 时写入 `X-Forwarded-For`、`X-Forwarded-Proto: https` 和 `X-Forwarded-Host` |
+| `rewrite-host` | 默认 false，源站收到客户端原始 Host。true 时改为 `url` 的主机 |
+| `x-forwarded` | 默认 false。true 时写入 `X-Forwarded-For`、`X-Forwarded-Proto: https` 和 `X-Forwarded-Host` |
 | `disable-cert-verify` | 默认 false，仅 `https://` 可用，true 时不校验源站证书 |
 
 行为与 Go `httputil.ReverseProxy` 的 Rewrite 模式一致。客户端自带的 `Forwarded` 和 `X-Forwarded-*` 一律丢弃，逐跳头不转发（携带 `Upgrade` 头的请求按 RFC 9114 §4.2 以 `H3_MESSAGE_ERROR` 拒绝），请求体和响应体流式转发。源站不可达返回 502。普通 HTTP/1.1 源站连接按池复用（空闲保留 30 秒，最多 16 条）。同一 QUIC 连接最多并行 32 个伪装请求。未认证连接 10 秒内没有在途请求即关闭。响应头已发出后源站出错会重置该流。
 
 ## 0-RTT
 
-两端的 `ext.enable-zero-rtt` 默认关闭，开启时客户端不使用 Chrome Parrot。客户端持有上次连接的会话票据时，认证请求、TCP 请求帧和随后写入的业务数据都随 ClientHello 发出，`connect` 不等服务器应答就返回，目标不可达改在首次读取时报错。入站开启后在握手完成前就处理这些早期数据（0.5-RTT）；`auth::server` 会在 `enable-zero-rtt` 开启时先按 QUIC 变长整数预读首个帧类型，若并发乱序到达的 `0x401` TCP 请求流早于 `POST /auth`（流 0），则连同已读前缀一并暂存（每连接最多 64 条），待认证通过后统一交给服务端转发，未认证即关闭或超时则丢弃，不送入 `h3` 也不向目标建连。没有票据或握手已确认的连接走原有流程，`connect` 等到 TCP 应答。UDP 始终等认证完成；入站通过独立的连接级下行发送任务写回 `reply_rx`（会话采用非阻塞 `try_send`），避免拥塞或 Brutal 限速导致主循环的 `accept_bi` 和上行收包阻塞；UDP 分片重组表在满 64 项时淘汰最旧未完成条目，多端口跳跃 `hop::Listener` 路由表按 LRU 与 180 秒空闲过期维护 16384 项，不再整表清空。
+两端的 `ext.send-earlydata` 默认关闭，开启时客户端不使用 Chrome Parrot。客户端持有上次连接的会话票据时，认证请求、TCP 请求帧和随后写入的业务数据都随 ClientHello 发出，`connect` 不等服务器应答就返回，目标不可达改在首次读取时报错。入站开启后在握手完成前就处理这些早期数据（0.5-RTT）；`auth::server` 会在 `send-earlydata` 开启时先按 QUIC 变长整数预读首个帧类型，若并发乱序到达的 `0x401` TCP 请求流早于 `POST /auth`（流 0），则连同已读前缀一并暂存（每连接最多 64 条），待认证通过后统一交给服务端转发，未认证即关闭或超时则丢弃，不送入 `h3` 也不向目标建连。没有票据或握手已确认的连接走原有流程，`connect` 等到 TCP 应答。UDP 始终等认证完成；入站通过独立的连接级下行发送任务写回 `reply_rx`（会话采用非阻塞 `try_send`），避免拥塞或 Brutal 限速导致主循环的 `accept_bi` 和上行收包阻塞；UDP 分片重组表在满 64 项时淘汰最旧未完成条目，多端口跳跃 `hop::Listener` 路由表按 LRU 与 180 秒空闲过期维护 16384 项，不再整表清空。
 
 服务器拒绝早期数据时（重启、票据过期），它没有收到其中任何内容。客户端在完整握手后重新认证，把每条早期流已写入的数据在新流上重发一次，上限 64 KiB（含请求帧）。超过上限的流返回错误，不重发也不丢弃后静默继续。认证失败时连接关闭，早期流读写报错。
 
@@ -125,7 +125,7 @@ impl Outbound {
 | `cwnd` | 非零时指定初始拥塞窗口（单位：包，范围 4–20000，按 `udp-mtu` 或 1200 字节折算），不可与 `brutal`/`force-brutal` 同时使用 |
 | `udp-mtu` | 非零时指定 QUIC 初始及路径探测上限 MTU（范围 1200–1452；启用 Salamander 时上限为 `min(security.config.max-packet-size, 1452) - 8`），优先级高于 Chrome Parrot 默认初始包长 |
 | `disable-path-mtu-discovery`、`disable-gso` | 分别关闭路径 MTU 探测和分段卸载 |
-| `disable-chrome-parrot` | 客户端默认 `false`，`true`、开启 `enable-zero-rtt` 或配置 `ech-config` 时使用普通 QUIC。入站不接受显式 `false` |
+| `disable-chrome-parrot` | 客户端默认 `false`，`true`、开启 `send-earlydata` 或配置 `ech-config` 时使用普通 QUIC。入站不接受显式 `false` |
 
 本模块固定使用 Rust 的 xray-quinn、xray-h3 与 shaped-rustls 分支。[源码授权](THIRD-PARTY.md)覆盖本地适配的 BBR 和 ClientHello。Chrome Parrot 对 TLS 1.3 ClientHello、QUIC 参数、Initial 分片与填充生效。客户端启用时握手固定通告单流 6 MiB、连接 15 MiB、最大空闲 30 秒、双向流 100、单向流 103、Initial 1250 字节。配置的窗口和 `max-incoming-streams` 在握手完成后生效，可与 Chrome Parrot 并存。已通告的额度不能收回，所以小于 6 MiB 的单流窗口要等该流读完初始额度后才起作用。`max-idle-timeout` 属于握手指纹，启用 Chrome Parrot 时固定为 30 秒，配置了其他值或 `keep-alive-period >= 30` 会在构造时输出警告。TLS 扩展由 Rust 随机洗牌，未逐字节复现同一随机种子的 Go 输出。
 

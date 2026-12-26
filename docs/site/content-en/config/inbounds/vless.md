@@ -47,7 +47,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-tls-server -->
         # alpn: [h2, http/1.1]                      # Default: none
-        # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
 ```
 
 ```yaml typical ws
@@ -65,7 +65,7 @@ tag: inbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
 ```
 
 ```yaml typical wss
@@ -87,7 +87,7 @@ tag: inbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
         tls:                                          # Required with wss
           <!-- quote: yaml-tls-server -->
           # alpn: [http/1.1]                          # Default: none
@@ -113,7 +113,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-server -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
         tls:                                          # Default: none, plain HTTP
           <!-- quote: yaml-tls-server -->
           alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -183,7 +183,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
 ```
 
 A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -218,7 +218,7 @@ The inner encryption. Default value is `none`. For post-quantum encryption, set 
 - `<ticket>`: how long clients can resume with 0-RTT, such as `600s` or `100-500s`.
 - `<key>`: an X25519 private key or an ML-KEM-768 seed, in Base64URL. Several keys are separated by `.`.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to accept UDP over XUDP. Default value is `true`.
 
@@ -248,7 +248,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*`:
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
 
@@ -342,7 +342,7 @@ transport:
   config:
     <!-- quote: yaml-tls-server -->
     # alpn: [h2, http/1.1]                      # Default: none
-    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`certs`**: `list of objects`
@@ -375,7 +375,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -412,7 +412,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
     tls:                                          # Required with wss
       <!-- quote: yaml-tls-server -->
       # alpn: [http/1.1]                          # Default: none
@@ -443,7 +443,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-server -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
     tls:                                          # Default: none, plain HTTP
       <!-- quote: yaml-tls-server -->
       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -476,20 +476,21 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 ```yaml
 flow: xtls-rprx-vision
 ext:
-  enable-dirtls: true                   # Turn on DirTLS
-  splice-secret: '<splice secret>'      # Same on both ends
+  dirtls:
+    enable: true                        # Turn on DirTLS
+    secret: '<DirTLS secret>'           # Same on both ends
   # <!-- quote: yaml-vision-seed -->
 ```
 
 Settings of `type: reality` that are not compatible with mainstream protocols. DirTLS and `vision-seed` need Vision, which `flow` turns on.
 
-**`enable-dirtls`**: `boolean`
+**`dirtls.enable`**: `boolean`
 
-Whether to use DirTLS. Default value is `false`, which is standard REALITY and works with Xray. DirTLS needs Calibox on both ends and `splice-secret`.
+Whether to use DirTLS. Default value is `false`, which is standard REALITY and works with Xray. DirTLS needs Calibox on both ends and `dirtls.secret`.
 
-**`splice-secret`**: `string`
+**`dirtls.secret`**: `string`
 
-The shared splice secret of DirTLS. It must be the same on both ends. Required with `enable-dirtls: true`. It can stay in place while DirTLS is off, and then has no effect.
+The shared secret of DirTLS. It must be the same on both ends. Required with `dirtls.enable: true`. It can stay in place while DirTLS is off, and then has no effect.
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

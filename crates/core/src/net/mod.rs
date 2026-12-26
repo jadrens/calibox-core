@@ -31,7 +31,7 @@ pub(crate) use monitor::address_generation;
 pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
 };
-pub use options::{Congestion, HappyEyeballsOptions, deserialize_congestion};
+pub use options::{Congestion, HappyEyeballsOptions, IpVersion, deserialize_congestion};
 #[cfg(unix)]
 pub use socket::install_protection;
 pub use socket::{

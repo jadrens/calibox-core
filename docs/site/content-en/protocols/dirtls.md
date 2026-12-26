@@ -37,7 +37,7 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 
 **Two-stage `splice(2)`** is available on Linux. The server splices both directions on bare `DIRECT` TLS 1.3, and only downstream on Vision. The client splices downstream immediately. It splices upstream once `guard::Tracker` marks the connection `Healthy`.
 
-**REALITY options** apply only to ordinary REALITY handshakes, that is, Path C and PQ mode. These are `mldsa65-*`, `ver-limit`, `client-ver` (default `26.3.27`), the Chrome 155 fingerprint, and `X25519MLKEM768` (`0x11ec`). They do not affect `splice-secret` splicing or upgrades.
+**REALITY options** apply only to ordinary REALITY handshakes, that is, Path C and PQ mode. These are `mldsa65-*`, `ver-limit`, `client-ver` (default `26.3.27`), the Chrome 155 fingerprint, and `X25519MLKEM768` (`0x11ec`). They do not affect `dirtls.secret` splicing or upgrades.
 
 **The circuit breaker** trips after 2 failures within `30s` and stays open for `30s`–5 min. Origins without TLS 1.3 are cached for 10 min. Unresponsive origins are backed off for `30s` to 10 min. Each table holds at most `4096` entries.
 

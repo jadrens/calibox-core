@@ -133,7 +133,7 @@ impl RawCarrier {
             v6,
             _port: port_fd,
             local_addr,
-            stack: Stack::new(endpoint, opts.enable_tfo),
+            stack: Stack::new(endpoint, opts.tfo),
             server,
             source,
             bind,

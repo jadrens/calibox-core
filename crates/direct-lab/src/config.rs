@@ -1026,7 +1026,7 @@ impl PreferQuicOptions {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectLabOptions {
-    #[serde(default, rename = "enable-tfo")]
+    #[serde(default, rename = "tfo")]
     pub tfo: bool,
     #[serde(default)]
     pub syn_bait: SynBaitOptions,
@@ -1068,7 +1068,7 @@ impl DirectLabOptions {
         self.syn_bait.validate()?;
         ensure!(
             !(self.syn_bait.enable && self.tfo),
-            "syn-bait and enable-tfo are mutually exclusive"
+            "syn-bait and tfo are mutually exclusive"
         );
         ensure!(
             !(self.quic_crypto_split.enable && self.quic_crypto_bogus_frame.enable),

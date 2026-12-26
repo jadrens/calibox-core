@@ -25,7 +25,7 @@ outbounds:
   - name: LAB                                   # Unique name. Required
     type: direct-lab                            # Required
     <!-- quote: yaml-bind -->
-    # enable-tfo: false                         # TCP Fast Open, not with syn-bait. Default: false
+    # tfo: false                                # TCP Fast Open, not with syn-bait. Default: false
     <!-- quote: yaml-happy-eyeballs -->
     tls-record-clienthello-split:               # Several TLS records
       enable: true                              # Default: false
@@ -88,9 +88,9 @@ The name of the node. Required. It must be unique.
 
 Required. Must be `direct-lab`.
 
-**`interface-name`**, **`bind-address`**, **`routing-mark`**, **`enable-tfo`**, **`happy-eyeballs`**, **`tcp-congestion`**
+**`interface-name`**, **`bind-address`**, **`routing-mark`**, **`tfo`**, **`happy-eyeballs`**, **`tcp-congestion`**
 
-The same as on a [`direct`](/docs/config/outbounds/direct/) outbound. `enable-tfo` cannot be combined with `syn-bait`. `dialer-proxy` is not possible.
+The same as on a [`direct`](/docs/config/outbounds/direct/) outbound. `tfo` cannot be combined with `syn-bait`. `dialer-proxy` is not possible.
 
 **`tls-record-clienthello-split`**: [`object`](#tls-record-clienthello-split)
 
@@ -276,7 +276,7 @@ syn-bait:
   # ebpf-object: ./syn_bait.o
 ```
 
-Adds data to the TCP SYN packet. Servers normally ignore data in a SYN packet, while a DPI may take it for the start of the connection. It cannot be combined with `enable-tfo`.
+Adds data to the TCP SYN packet. Servers normally ignore data in a SYN packet, while a DPI may take it for the start of the connection. It cannot be combined with `tfo`.
 
 - Linux: uses an eBPF program and needs `CAP_BPF` and `CAP_NET_ADMIN`. The program is loaded when it is first needed and removed on exit. It works on Ethernet and Wi-Fi interfaces, and has no effect on interfaces without Ethernet headers, such as TUN or PPP.
 - Windows: uses [WinDivert](/docs/protocols/adtp/#windows-driver) and needs administrator rights, with `WinDivert.dll` and `WinDivert64.sys` in the directory of `calibox-core.exe`. It intercepts only the outbound SYN packet of that connection and closes as soon as the handshake finishes, fails, times out or is cancelled, leaving other traffic untouched.

@@ -100,9 +100,9 @@ with tempfile.TemporaryDirectory() as workspace:
 
     def exercise(stack, enable, hijack, ipv6, auto=False):
         before = policy_state()
-        policy = """enable-auto-route: true
+        policy = """auto-route: true
     routing-mark: 7001
-    route-exclude-address: [172.31.0.0/16, 'fd31::/64']""" if auto else 'enable-auto-route: false'
+    route-exclude-address: [172.31.0.0/16, 'fd31::/64']""" if auto else 'auto-route: false'
         print(f"TUN stack={stack} enable={enable} dns-hijack={hijack} ipv6={ipv6}", flush=True)
         config.write_text(f"""inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
@@ -112,15 +112,15 @@ api:
 dns:
   enable: {str(enable).lower()}
   mode: fake-ip
-  enable-ipv6: {str(ipv6).lower()}
+  ipv6: {str(ipv6).lower()}
   prefer: ipv6
-  enable-dns-hijack: {str(hijack).lower()}
+  hijack-dns: {str(hijack).lower()}
 proxy:
   tun:
     inbound: local
     device: calibox0
     stack: {stack}
-    enable-endpoint-independent-nat: {str(auto).lower()}
+    fullcone: {str(auto).lower()}
     forward-icmp: local
     mtu: 1420
     max-tcp-sessions: 3000

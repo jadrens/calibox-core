@@ -76,7 +76,7 @@ mod happy_path_tests {
         std::fs::write(dir.path().join("geoip.dat"), geoip(127))?;
         let cfg = Config::parse(
             &dir.path().join("config.yaml"),
-            "dns: {enable: false, enable-ipv6: false, ns: [local], dns-filter: ['AND,((DOMAIN,localhost),(DST-GEOIP,CN))']}\n\
+            "dns: {enable: false, ipv6: false, ns: [local], dns-filter: ['AND,((DOMAIN,localhost),(DST-GEOIP,CN))']}\n\
              inbounds: [{name: a, type: socks5, listen: '127.0.0.1:34568'}]\nroute: ['MATCH,DIRECT']\n",
         )?;
         let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
@@ -753,7 +753,7 @@ inbounds:
 stats: {{ connections: true }}
 sniffer:
   enable: true
-  enable-override-destination: false
+  override-dest: false
 route:
   - DST-PORT,8443,DIRECT
   - DST-PORT,5,REJECT
@@ -903,7 +903,7 @@ inbounds:
 outbounds:
   - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
   - {{ name: tcp, type: socks5, server: 127.0.0.1, port: 9 }}
-  - {{ name: ss, type: ss, server: 127.0.0.1, port: 9, cipher: aes-128-gcm, password: p, enable-udp: false }}
+  - {{ name: ss, type: ss, server: 127.0.0.1, port: 9, cipher: aes-128-gcm, password: p, allow-udp: false }}
 route:
   - '{rule}'
   - MATCH,DIRECT
@@ -1043,7 +1043,7 @@ groups:
     proxies: [node-a, node-b]
   - name: transit-dialers
     type: dialer
-    enable-hidden: false
+    hide-and-seek: false
     switch-behavior: trans-conn
     proxies: [DIRECT, node-a]
 dns:
@@ -1414,7 +1414,7 @@ outbounds:
 groups:
   - name: transit-dialers
     type: dialer
-    enable-hidden: false
+    hide-and-seek: false
     switch-behavior: trans-conn
     proxies: [hop-1, hop-2]
   - name: trans-group
@@ -1514,7 +1514,7 @@ route:
         assert_eq!(udp_conn_after["chains"], json!(["node-b", "trans-group"]));
         drop(udp_assoc);
 
-        // 3. Test `type: dialer` (`enable-hidden: false`, `switch-behavior: trans-conn`) hop switch!
+        // 3. Test `type: dialer` (`hide-and-seek: false`, `switch-behavior: trans-conn`) hop switch!
         let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
         let udp_echo_port = udp_echo.local_addr()?.port();
         let _echo_task = tokio::spawn(async move {
@@ -1612,7 +1612,7 @@ outbounds:
 groups:
   - name: keep-dialer
     type: dialer
-    enable-hidden: false
+    hide-and-seek: false
     switch-behavior: keep-conn
     proxies: [hop-1, hop-2]
   - name: sub-1
@@ -2117,7 +2117,7 @@ mod dns_route_tests {
                 "config: {{data-dir: '{}'}}\n\
                  inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\n\
                  outbounds: [{{name: exit, type: socks5, server: 127.0.0.1, port: {}}}]\n\
-                 dns: {{enable-ipv6: false, ns: ['{}'], {dns}}}\n\
+                 dns: {{ipv6: false, ns: ['{}'], {dns}}}\n\
                  route:\n\
                  - DST-PORT,9999,REJECT\n\
                  - DOMAIN-SUFFIX,direct.example,DIRECT\n\
@@ -2493,7 +2493,7 @@ mod dns_route_tests {
              inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\n\
              outbounds: [{{name: exit, type: socks5, server: 127.0.0.1, port: {proxy}}}]\n\
              groups: [{{name: pick, type: select, switch-behavior: trans-conn, proxies: [exit, DIRECT]}}]\n\
-             dns: {{mode: redir-host, proxy-relookup: true, enable-ipv6: false, ns: ['{ns_addr}'], \
+             dns: {{mode: redir-host, proxy-relookup: true, ipv6: false, ns: ['{ns_addr}'], \
              dns-route: ['MATCH,DIRECT']}}\n\
              route: ['MATCH,pick']\n",
             dir.path().display(),
@@ -3006,7 +3006,7 @@ mod protocol_tests {
 
     fn options(find: &str, sniff: &str) -> String {
         format!(
-            "sniffer: {{enable: true, timeout: {}, sniff: {sniff}, enable-override-destination: false}}\nperf: {{route: {find}}}",
+            "sniffer: {{enable: true, timeout: {}, sniff: {sniff}, override-dest: false}}\nperf: {{route: {find}}}",
             WAIT.as_millis()
         )
     }
@@ -3028,7 +3028,7 @@ mod protocol_tests {
         let name = &["DOMAIN,a.test,DIRECT", "MATCH,trap"][..];
         let other_name = &["DOMAIN,b.test,trap", "MATCH,DIRECT"][..];
         let domain = "{http: {ports: [<port>]}}";
-        let replace = "{http: {ports: [<port>], enable-override-destination: true}}";
+        let replace = "{http: {ports: [<port>], override-dest: true}}";
         for (find, sniff, rules, parts, target, waits) in [
             // On demand by default.
             ("{}", "{}", before, silent, "DIRECT", false),
@@ -3261,7 +3261,7 @@ groups:
     type: url-test
     url: http://127.0.0.1:{port_ok}/generate_204
     expected-status: 204
-    enable-hidden: true
+    hide-and-seek: true
     tolerance: 20
     proxies: [n1, n2, n3]
   - name: lb

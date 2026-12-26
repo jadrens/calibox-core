@@ -628,7 +628,7 @@ impl Handler for Outbound {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        if !self.config.enable_udp {
+        if !self.config.allow_udp {
             return Ok(None);
         }
         let session = self.get_session().await?;

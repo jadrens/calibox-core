@@ -30,8 +30,8 @@ inbounds:
     users:                                      # 至少一个
       - password: '<password>'                  # 必填
       # - user: alice                           # 或引用顶层 users
-    # enable-udp: true                          # 转发 UDP．默认：true
-    # enable-tfo: false                         # TCP Fast Open．默认：false
+    # allow-udp: true                           # 转发 UDP．默认：true
+    # tfo: false                                # TCP Fast Open．默认：false
     # fallback: '127.0.0.1:8080'                # 口令错误的连接转到这里．默认：断开
     # fallback-for-alpn:                        # 按 ALPN 选择回落地址，需要 tls
     #   h2: '127.0.0.1:8081'
@@ -64,7 +64,7 @@ AnyTLS 入站，监听 TCP 端口．
 
 用户列表．必填，不能为空．每一项填写 `password`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)．`password` 不能重复．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否支持转发 UDP．默认为 `true`．
 
@@ -72,7 +72,7 @@ AnyTLS 入站，监听 TCP 端口．
 
 服务端证书配置．省略时连接不加密，只应在前面已有程序处理 TLS 时这样使用．
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 是否启用 TCP Fast Open．默认为 `false`．
 

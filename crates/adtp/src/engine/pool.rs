@@ -248,7 +248,7 @@ impl AdtpClientPool {
     /// Return a live pooled connection (reusing an existing connection when available)
     /// without opening a stream. Intended for multiplexed native datagram sessions.
     ///
-    /// With `enable_zero_rtt` its handshake may still be going on. Datagrams go out at once.
+    /// With `send_earlydata` its handshake may still be going on. Datagrams go out at once.
     pub async fn get_connection(&self) -> Result<AdtpConnection> {
         let picked = self.inner.pick(false);
         if picked.early {
@@ -257,7 +257,7 @@ impl AdtpClientPool {
         Ok(self.inner.usable(&picked).await?.conn)
     }
 
-    /// Open a stream, on a new connection if necessary. With `enable_zero_rtt` it returns before
+    /// Open a stream, on a new connection if necessary. With `send_earlydata` it returns before
     /// the handshake of that connection is complete, and a later failure ends the stream.
     pub async fn open_stream(&self) -> Result<AdtpStream> {
         // A connection can die right before its stream opens; bound the retries.

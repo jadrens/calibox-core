@@ -83,17 +83,17 @@ pub struct Config {
     pub mtu: u16,
     /// Local interface addresses in CIDR notation, including the host bits.
     pub addresses: Vec<String>,
-    #[serde(rename(deserialize = "enable-auto-route"))]
+    #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
     /// Linux nf_tables TCP transparent redirect to a local listener.
-    #[serde(rename(deserialize = "enable-auto-redirect"))]
+    #[serde(rename(deserialize = "auto-redirect"))]
     pub auto_redirect: bool,
     /// Enforce strict TUN routing (blocks unconfigured IP family so traffic cannot leak).
-    #[serde(rename(deserialize = "enable-strict-route"))]
+    #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
     /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux only).
     /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `exclude-interface` first.
-    #[serde(rename(deserialize = "enable-auto-route-lan"))]
+    #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,
     pub route_exclude_address: Vec<String>,
     /// Interfaces excluded from auto-route and auto-redirect (e.g. hotspot/tethering interfaces).
@@ -107,7 +107,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_descriptor: Option<i32>,
     /// Enable Endpoint-Independent NAT (Fullcone) reply peer rewriting on TUN UDP sessions.
-    #[serde(rename(deserialize = "enable-endpoint-independent-nat"))]
+    #[serde(rename(deserialize = "fullcone"))]
     pub endpoint_independent_nat: bool,
     /// What happens to pings.
     pub forward_icmp: ForwardIcmp,
@@ -133,7 +133,7 @@ pub struct Config {
     /// Whether the root engine's built-in DNS server (`dns.enable`) is enabled.
     #[serde(skip)]
     pub dns_enabled: bool,
-    /// Whether the root engine's built-in DNS port-53 hijack (`dns.enable && dns.enable-dns-hijack`) is enabled.
+    /// Whether the root engine's built-in DNS port-53 hijack (`dns.enable && dns.hijack-dns`) is enabled.
     #[serde(skip)]
     pub dns_hijack: bool,
     /// Active Fake-IP CIDR ranges from `dns.fake-ip` so `auto-redirect` never excludes Fake-IP routes.

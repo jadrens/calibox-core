@@ -188,7 +188,7 @@ async fn look_quic_loopback_and_probe_fallback_e2e() {
         password: Some("quic-mimic-pw".into()),
         look: LookMode::Quic,
         look_site: Some(site_addr.to_string()),
-        enable_udp: true,
+        allow_udp: true,
         idle_timeout: Some(30),
         ..Default::default()
     };
@@ -222,7 +222,7 @@ async fn look_quic_loopback_and_probe_fallback_e2e() {
         password: "quic-mimic-pw".into(),
         look: LookMode::Quic,
         look_name: Some("www.example.com".into()),
-        enable_udp: true,
+        allow_udp: true,
         idle_timeout: Some(30),
         ..Default::default()
     };

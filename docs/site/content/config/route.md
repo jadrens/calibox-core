@@ -143,7 +143,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 ### 不经过 `route` 的流量
 
 - 绕过 TUN 的流量，例如 `route-exclude-address`、`exclude-uid`，以及默认情况下的局域网流量．
-- 由内核直接应答的 DNS 查询，参见 [`enable-dns-hijack`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
+- 由内核直接应答的 DNS 查询，参见 [`hijack-dns`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
 - 内核自身的连接，例如到代理服务器的连接．
 
 通过 API 修改规则后，已有连接保持原来的出站．在组中选择其他出站时，已有连接的处理方式由 [`switch-behavior`](/docs/config/group/) 决定．
@@ -155,7 +155,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 | 规则 | 查询 | 过程 |
 | --- | --- | --- |
 | 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | `none` | 只比较已知信息 |
-| 域名，由嗅探器得到，且 [`enable-override-destination`](/docs/config/sniffer/) 为 `false` | `sniff` | 读取首段数据，已读取过则不再读取 |
+| 域名，由嗅探器得到，且 [`override-dest`](/docs/config/sniffer/) 为 `false` | `sniff` | 读取首段数据，已读取过则不再读取 |
 | `UID`、`FWMARK` | `find-socket` | 查找本机套接字 |
 | `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` | 查找套接字，必要时再查找其进程 |
 | `PROCESS-*` | `find-socket`、`find-process` | 查找套接字，然后查找其进程 |
@@ -226,7 +226,7 @@ payload:
 | --- | --- | --- | --- |
 | `http`、`https`、`socks5`、`mixed`，以及 `ss`、`vless` 的 TCP | 支持 | 支持 | 见下文 |
 | `tproxy` | 支持 | 支持 | UDP 支持（Linux 5.19 及以上），TCP 见下文 |
-| TUN | TUN 设备名；启用 `enable-auto-redirect` 时为实际网卡 | 支持 | 见下文 |
+| TUN | TUN 设备名；启用 `auto-redirect` 时为实际网卡 | 支持 | 见下文 |
 | `wireguard` | 不支持 | 支持，取隧道内数据包的值 | 不支持 |
 | `hy2`、`ss` 的 UDP、ADTP 传输 | 不支持 | 不支持 | 不支持 |
 
@@ -240,7 +240,7 @@ payload:
 
 - 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口，且只检查规则中写出的协议．可以通过 [`perf.route.find-protocol`](/docs/config/perf/#perf-route) 修改识别时机．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
 - TCP 可识别 `tls`、`ssh`、`http`、`rdp`、`smb`、`mqtt` 和 `postgres`，UDP 可识别 `quic`、`dtls`、`wireguard` 和 `ntp`，两者都可识别 `bittorrent`、`stun` 和 `dns`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
-- 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
+- 由内核直接应答的 DNS 查询（`dns.hijack-dns`）不会进入 `route`．
 
 ### 谁先发送数据
 

@@ -10,4 +10,4 @@ inbounds:
         #   ext: { vision-seed: { packets: 2 } }# Default: same as config
       # - user: alice                           # Or refer to the top-level users
     # decryption: none                          # none | mlkem768x25519plus string. Default: none
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true

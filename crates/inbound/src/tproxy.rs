@@ -9,12 +9,12 @@ use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
-    #[serde(rename = "enable-tcp")]
+    #[serde(rename = "allow-tcp")]
     pub tcp: bool,
-    #[serde(rename = "enable-udp")]
+    #[serde(rename = "allow-udp")]
     pub udp: bool,
     pub max_udp_sessions: usize,
-    #[serde(rename = "enable-endpoint-independent-nat")]
+    #[serde(rename = "fullcone")]
     pub endpoint_independent_nat: bool,
 }
 

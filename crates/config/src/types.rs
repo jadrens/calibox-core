@@ -11,6 +11,7 @@ const UPDATE_INTERVAL_EXAMPLES: &str = "'30m', '6h', '24h', '7d'";
 pub struct UpdateInterval(u64);
 
 impl UpdateInterval {
+    pub const NEVER: Self = Self(0);
     pub const DEFAULT: Self = Self(86_400);
     pub const MAX_SECS: u64 = 365 * 86_400;
 
@@ -40,8 +41,13 @@ impl Default for UpdateInterval {
 
 impl<'de> Deserialize<'de> for UpdateInterval {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        calibox_group::deserialize_interval(d, UPDATE_INTERVAL_LABEL, UPDATE_INTERVAL_EXAMPLES)
+        let value = serde_json::Value::deserialize(d)?;
+        if value == 0 {
+            return Ok(Self::NEVER);
+        }
+        calibox_group::deserialize_interval(value, UPDATE_INTERVAL_LABEL, UPDATE_INTERVAL_EXAMPLES)
             .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -50,15 +56,12 @@ impl<'de> Deserialize<'de> for UpdateInterval {
 pub struct Artifact {
     pub url: String,
     #[serde(default)]
-    pub enable_auto: Option<bool>,
-    #[serde(default)]
     pub interval: UpdateInterval,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Updates {
-    pub enable_auto: bool,
     pub core: Option<Artifact>,
     pub geoip: Option<Artifact>,
     pub geosite: Option<Artifact>,
@@ -89,7 +92,7 @@ impl Updates {
     /// The sources that update themselves, each with its own interval.
     pub fn schedules(&self) -> impl Iterator<Item = (&'static str, std::time::Duration)> {
         self.sources()
-            .filter(|(_, artifact)| artifact.enable_auto.unwrap_or(self.enable_auto))
+            .filter(|(_, artifact)| artifact.interval != UpdateInterval::NEVER)
             .map(|(kind, artifact)| (kind, artifact.interval.as_duration()))
     }
 }
@@ -327,7 +330,7 @@ pub struct CoreConfig {
     pub mode: Mode,
     pub log_level: LogLevel,
     pub persist: PersistConfig,
-    #[serde(rename = "enable-unified-delay")]
+    #[serde(rename = "test-semirtt")]
     pub unified_delay: bool,
     #[serde(default)]
     pub on_unprivileged: OnUnprivilegedConfig,

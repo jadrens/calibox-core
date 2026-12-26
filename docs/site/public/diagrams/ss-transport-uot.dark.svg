@@ -47,10 +47,10 @@
 <text x="619" y="159" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#86d0ad">adtp-ftcp</text>
 <text x="619" y="176" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">Fake-TCP · UoT v2</text>
 <text x="0" y="224" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">原生 UDP</text>
-<text x="0" y="241" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">enable-udp</text>
+<text x="0" y="241" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">allow-udp</text>
 <rect x="116" y="206" width="644" height="40" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
 <text x="130" y="231" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="start" fill="#e8e4df">UDP socket</text>
 <text x="248" y="230.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">仅 tcp 时 · 单包 ≤ 65507B · 512 会话 × 8 包 · 空闲 120s</text>
-<text x="116" y="270" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">adtp-* 上开启 enable-udp 时自动强制 UoT v2。</text>
+<text x="116" y="270" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">adtp-* 上开启 allow-udp 时自动强制 UoT v2。</text>
 <text x="116" y="288" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">UoT v2 帧：is_connect (1B) + 目标地址 + [Length (2B) + Datagram]*</text>
 </svg>

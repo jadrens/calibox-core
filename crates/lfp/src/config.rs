@@ -64,7 +64,7 @@ pub struct OutboundConfig {
     /// Asked through the tunnel. Without them, domains are resolved by the core.
     #[serde(default)]
     pub(crate) dns: Vec<String>,
-    #[serde(default = "yes", rename = "enable-udp")]
+    #[serde(default = "yes", rename = "allow-udp")]
     pub(crate) udp: bool,
 }
 

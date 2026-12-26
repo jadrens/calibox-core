@@ -33,7 +33,7 @@ outbounds:
     # mtu: 1420                                 # Largest packet in the tunnel, 1280-9000. Default: 1420
     # persistent-keepalive: 0                   # Seconds between keepalives. Default: 0, off
     # reserved: [0, 0, 0]                       # Three bytes, if the provider asks for it. Default: [0, 0, 0]
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true
     <!-- quote: yaml-dial -->
 ```
 
@@ -125,6 +125,6 @@ The interval of keepalive packets, in seconds. Default value is `0`, which sends
 
 Three bytes, `0–255`, that replace the reserved bytes of each message. Default value is `[0, 0, 0]`. Only set it if the provider asks for it.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`. With `false`, it does not carry pings either.

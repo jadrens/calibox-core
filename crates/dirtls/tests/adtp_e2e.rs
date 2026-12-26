@@ -64,7 +64,7 @@ fn make_vless_adtp_pair(
     port: u16,
     uuid: &str,
     psk_hex: &str,
-    enable_zero_rtt: bool,
+    send_earlydata: bool,
 ) -> Result<(Outbound, Server)> {
     let inbound: Inbound = serde_json::from_value(serde_json::json!({
         "users": [{ "uuid": uuid }],
@@ -72,7 +72,7 @@ fn make_vless_adtp_pair(
             "type": "adtp-udp",
             "config": {
                 "psks": [psk_hex],
-                "allow-zero-rtt": enable_zero_rtt
+                "allow-zero-rtt": send_earlydata
             }
         }
     }))?;
@@ -84,7 +84,7 @@ fn make_vless_adtp_pair(
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": enable_zero_rtt
+                "send-earlydata": send_earlydata
             }
         }
     }))?;
@@ -188,7 +188,7 @@ async fn vless_over_adtp_resolves_hostname_server() -> Result<()> {
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": true
+                "send-earlydata": true
             }
         }
     }))?;

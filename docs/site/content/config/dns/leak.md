@@ -31,11 +31,11 @@ Windows 可以通过所有网卡同时发送同一个 DNS 查询．这项功能�
 ```yaml
 dns:
   enable: true
-  enable-dns-hijack: true
+  hijack-dns: true
 proxy:
   tun:
     enable: true
-    enable-auto-route: true
+    auto-route: true
 ```
 
 启用这些选项后，内核会：
@@ -43,7 +43,7 @@ proxy:
 1. 设置 TUN 网卡的 DNS 服务器，让 Windows 把查询发给内核．
 2. 为 TCP 和 UDP 的 53 端口添加 Windows 防火墙（WFP）规则．只允许经过 TUN 网卡、发往本机或由内核发出的 DNS 查询，经过其他网卡的查询会被阻止．
 
-内核退出后，Windows 会移除这些规则，崩溃时也是如此．在桌面版中，只需开启 TUN，除非配置关闭了 `dns`、`enable-dns-hijack` 或 `enable-auto-route`．
+内核退出后，Windows 会移除这些规则，崩溃时也是如此．在桌面版中，只需开启 TUN，除非配置关闭了 `dns`、`hijack-dns` 或 `auto-route`．
 
 ## 哪些查询仍可能被看到
 

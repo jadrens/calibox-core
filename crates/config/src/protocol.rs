@@ -22,7 +22,7 @@ pub enum Role {
 pub enum Network {
     Tcp,
     Udp,
-    /// Both at once. `enable-tcp` and `enable-udp` turn one of them off.
+    /// Both at once. `allow-tcp` and `allow-udp` turn one of them off.
     Both,
 }
 
@@ -56,7 +56,7 @@ pub struct Protocol {
     pub role: Role,
     pub network: Network,
     pub level: Level,
-    /// Whether `enable-udp: false` leaves only TCP.
+    /// Whether `allow-udp: false` leaves only TCP.
     pub optional_udp: bool,
     /// Whether `transport.type` can be one of [`ADTP`].
     pub adtp: bool,

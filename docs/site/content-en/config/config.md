@@ -17,7 +17,7 @@ config:
   data-dir: .                                    # Directory for databases, Geo data, rule files and scripts. Default: .
   mode: rule                                     # rule | global | direct. Default: rule
   log-level: info                                # debug | info | warning | error | silent. Default: info
-  # enable-unified-delay: false                  # Delay tests leave out the handshakes. Default: false
+  # test-semirtt: false                          # Delay tests leave out the handshakes. Default: false
   # persist:
   #   test-history: false                        # Save delay test results. Default: false
   #   runtime-config: false                      # Save changes from PATCH /configs. Default: false
@@ -34,11 +34,9 @@ config:
   #   icmp: error                                # error | local | blackhole. Default: same as default
   #   tcp-cc: error                              # error | kernel-default. Default: same as default
   # updates:
-  #   enable-auto: false                         # Update in the background. Default: false
   #   core:                                      # The core itself. Default for each source: not updated
   #     url: 'https://example.org/calibox-core'  # HTTPS, or HTTP on a loopback address. Required
-  #     enable-auto: false                       # For this source only. Default: same as updates.enable-auto
-  #     interval: 24h                            # 1s-365d, or a number of seconds. Default: 24h
+  #     interval: 24h                            # 1s-365d, or a number of seconds. 0 = never. Default: 24h
   #   geoip:                                     # geoip.dat. Same fields as core
   #     url: 'https://example.org/GeoIP.dat'
   #   geosite:                                   # geosite.dat. Same fields as core
@@ -73,7 +71,7 @@ The log level. Default value is `info`. Available values: `debug`, `info`, `warn
 
 What is saved to databases in `data-dir`. Optional.
 
-**`enable-unified-delay`**: `boolean`
+**`test-semirtt`**: `boolean`
 
 Whether delay tests exclude the TCP and TLS handshakes and count only the HTTP round trip. Default value is `false`.
 
@@ -233,11 +231,9 @@ How to handle `tcp-congestion` on platforms without per-connection TCP congestio
 ```yaml
 config:
   updates:
-    enable-auto: true
     core:
       url: 'https://updates.example.org/calibox-core'
-      enable-auto: false
-      interval: 7d
+      interval: 0
     geoip:
       url: 'https://updates.example.org/GeoIP.dat'
       interval: 24h
@@ -252,13 +248,9 @@ config:
       interval: 30d
 ```
 
-**`enable-auto`**: `boolean`
+**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, interval? }`
 
-Whether to run scheduled updates in the background. Default value is `false`. Each source can override it.
-
-**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, enable-auto?, interval? }`
-
-The update sources. All are optional and independent of each other.
+The update sources. All are optional and independent of each other. Each is updated in the background, except with `interval: 0`.
 
 | Source | Updates |
 | --- | --- |
@@ -269,11 +261,10 @@ The update sources. All are optional and independent of each other.
 | `ui` | The web dashboard in [`api.ui`](/docs/config/api/), from a ZIP file. The directory is replaced, so it must not contain anything else |
 
 - `url`: Required. Must use HTTPS, or HTTP on a loopback address, and must not contain a user name or password. At most 10 redirects are followed.
-- `enable-auto`: Overrides `updates.enable-auto` for this source.
-- `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
+- `interval`: The time between updates of this source. Default value is `24h`. `0` means never; an update through the API still works. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
-A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`). If the download fails, the configuration is rejected.
+A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
 
 A reload can change the sources of the databases, but not those of `core` and `ui`.
 
-> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.

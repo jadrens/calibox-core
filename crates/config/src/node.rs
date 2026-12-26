@@ -158,7 +158,7 @@ impl Node {
         match self.protocol().map_or(Network::Tcp, |p| p.network) {
             Network::Tcp => (true, false),
             Network::Udp => (false, true),
-            Network::Both => (self.enabled("enable-tcp"), self.enabled("enable-udp")),
+            Network::Both => (self.enabled("allow-tcp"), self.enabled("allow-udp")),
         }
     }
 
@@ -194,7 +194,7 @@ impl Node {
     /// The traffic that this node can carry as an outbound.
     pub fn level(&self) -> Level {
         match self.protocol() {
-            Some(p) if !p.optional_udp || self.enabled("enable-udp") => p.level,
+            Some(p) if !p.optional_udp || self.enabled("allow-udp") => p.level,
             _ => Level::L4T,
         }
     }
@@ -299,7 +299,7 @@ impl Node {
             for (key, _) in FTCP_MODE_KEYS {
                 cfg.remove(*key);
             }
-            for key in ["ftcp-mode", "enable-tfo", "allow-udp-fallback"] {
+            for key in ["ftcp-mode", "tfo", "allow-udp-fallback"] {
                 cfg.remove(key);
             }
         }
@@ -465,7 +465,7 @@ impl Node {
             && self
                 .options
                 .get("transport")
-                .and_then(|t| t.get("config")?.get("ext")?.get("enable-dirtls"))
+                .and_then(|t| t.get("config")?.get("ext")?.get("dirtls")?.get("enable"))
                 .and_then(Value::as_bool)
                 == Some(true)
     }

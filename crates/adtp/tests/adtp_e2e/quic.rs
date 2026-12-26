@@ -250,7 +250,7 @@ async fn routed(
     let (server, mut client) = quic_configs("127.0.0.1:0".parse().unwrap());
     let listener = AdtpListener::bind(server).await.unwrap();
     client.sni = Some(sni.into());
-    client.enable_zero_rtt = Some(resumed);
+    client.send_earlydata = Some(resumed);
     client.server_addr = listener.local_addr();
     tokio::spawn(echo_all(listener));
     if resumed {

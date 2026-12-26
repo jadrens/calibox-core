@@ -50,7 +50,7 @@ transport:
   <!-- quote: adtp/yaml-udp-quic-client -->
 ```
 
-除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．`psk` 必填，`cipher` 不能为 `none`，`enable-zero-rtt` 默认为 `false`．本机与服务端的时钟相差不能超过 5 分钟．
+除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．`psk` 必填，`cipher` 不能为 `none`，`send-earlydata` 默认为 `false`．本机与服务端的时钟相差不能超过 5 分钟．
 
 <!-- quote: adtp/fields-sni -->
 

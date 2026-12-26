@@ -354,7 +354,7 @@ async fn carries_udp() {
             assert_eq!(reply, vec![7; *size]);
         }
     }
-    let disabled = setup.outbound(json!({ "enable-udp": false }));
+    let disabled = setup.outbound(json!({ "allow-udp": false }));
     assert!(
         disabled
             .associate(flow("1.2.3.4", 5000))

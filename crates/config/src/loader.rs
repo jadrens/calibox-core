@@ -42,18 +42,20 @@ impl Config {
 
     pub fn parse_unvalidated(path: &Path, data: &str) -> Result<Self> {
         let mut cfg: Self = if is_yaml_config_path(path) {
-            serde_yaml_ng::from_str(data).map_err(|e| match e.location() {
-                Some(loc) => {
-                    let msg = e.to_string();
-                    let suffix = format!(" at line {} column {}", loc.line(), loc.column());
-                    let detail = msg.strip_suffix(&suffix).unwrap_or(&msg);
-                    anyhow::anyhow!(
-                        "invalid YAML configuration at line {}, column {}: {detail}",
-                        loc.line(),
-                        loc.column()
-                    )
+            serde_yaml_ng::from_str(&crate::version::body(data)?).map_err(|e| {
+                match e.location() {
+                    Some(loc) => {
+                        let msg = e.to_string();
+                        let suffix = format!(" at line {} column {}", loc.line(), loc.column());
+                        let detail = msg.strip_suffix(&suffix).unwrap_or(&msg);
+                        anyhow::anyhow!(
+                            "invalid YAML configuration at line {}, column {}: {detail}",
+                            loc.line(),
+                            loc.column()
+                        )
+                    }
+                    None => anyhow::anyhow!("invalid YAML configuration: {e}"),
                 }
-                None => anyhow::anyhow!("invalid YAML configuration: {e}"),
             })?
         } else {
             anyhow::bail!("expected .yaml or .yml");

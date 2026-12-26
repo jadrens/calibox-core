@@ -1010,18 +1010,18 @@ pub(super) fn parse_config_patch(
                             }
                             tun_patch.mtu = Some(mtu);
                         }
-                        "auto-route" | "enable-auto-route" => {
+                        "auto-route" | "auto-route" => {
                             tun_patch.auto_route = Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "auto-redirect" | "enable-auto-redirect" => {
+                        "auto-redirect" | "auto-redirect" => {
                             tun_patch.auto_redirect =
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "strict-route" | "enable-strict-route" => {
+                        "strict-route" | "strict-route" => {
                             tun_patch.strict_route =
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "endpoint-independent-nat" | "enable-endpoint-independent-nat" => {
+                        "endpoint-independent-nat" | "fullcone" => {
                             tun_patch.endpoint_independent_nat =
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
@@ -1049,7 +1049,7 @@ pub(super) fn parse_config_patch(
                         "enable" => {
                             dns_patch.enable = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "ipv6" | "enable-ipv6" => {
+                        "ipv6" | "ipv6" => {
                             dns_patch.ipv6 = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "mode" => {
@@ -1074,7 +1074,7 @@ pub(super) fn parse_config_patch(
                                     .map_err(|_| ControlError::Invalid)?,
                             );
                         }
-                        "dns-hijack" | "enable-dns-hijack" => {
+                        "dns-hijack" | "hijack-dns" => {
                             dns_patch.dns_hijack = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "ns" => dns_patch.ns = Some(parse_string_list(dv)?),

@@ -315,7 +315,7 @@ impl MimicCarrier {
                         mtu_v4: iface_mtu,
                         mtu_v6: iface_mtu,
                     },
-                    opts.enable_tfo,
+                    opts.tfo,
                 ),
                 allow_udp_fallback: is_server && opts.allow_udp_fallback,
                 raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FALLBACK_PEERS)),

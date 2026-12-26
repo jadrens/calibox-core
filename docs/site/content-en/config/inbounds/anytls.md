@@ -30,8 +30,8 @@ inbounds:
     users:                                      # At least one
       - password: '<password>'                  # Required
       # - user: alice                           # Or refer to the top-level users
-    # enable-udp: true                          # Relay UDP. Default: true
-    # enable-tfo: false                         # TCP Fast Open. Default: false
+    # allow-udp: true                           # Relay UDP. Default: true
+    # tfo: false                                # TCP Fast Open. Default: false
     # fallback: '127.0.0.1:8080'                # Receives connections with a wrong password. Default: closed
     # fallback-for-alpn:                        # Fallback by ALPN. Needs tls
     #   h2: '127.0.0.1:8081'
@@ -64,7 +64,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 The users allowed to connect. Required. Must not be empty. Each item has a `password` or a `user` reference to the top-level [`users`](/docs/config/users/). Every `password` must be unique.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 
@@ -72,7 +72,7 @@ Whether to enable UDP. Default value is `true`.
 
 The server certificates. Without them the connection is not encrypted, so omit them only behind a program that already handles TLS.
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 Whether to enable TCP Fast Open. Default value is `false`.
 

@@ -30,10 +30,10 @@ inbounds:
     users:                                      # At least one
       - auth: '<auth password>'                 # Password of the client
       # - user: alice                           # Or refer to the top-level users
-    # enable-udp: true                          # Relay UDP. Default: true
+    # allow-udp: true                           # Relay UDP. Default: true
     # udp-idle-timeout: 60                      # Seconds, 2-600. Default: 60
     # ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
-    #   enable-zero-rtt: false                  # Accept data in the first packet. Default: false
+    #   send-earlydata: false                   # Accept data in the first packet. Default: false
     #   # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
     # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
@@ -61,8 +61,8 @@ inbounds:
     #     # headers: { X-Custom: value }        # For string. Default: none
     #     # dir: ./www                          # For file. Required there
     #     # url: 'http://127.0.0.1:8080'        # For proxy: http, https or unix. Required there
-    #     # enable-rewrite-host: false          # For proxy. Send the Host of url. Default: false
-    #     # enable-x-forwarded: false           # For proxy. Add X-Forwarded-*. Default: false
+    #     # rewrite-host: false                 # For proxy. Send the Host of url. Default: false
+    #     # x-forwarded: false                  # For proxy. Add X-Forwarded-*. Default: false
     #     # disable-cert-verify: false          # For proxy. Default: false
 ```
 
@@ -88,7 +88,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 The users allowed to connect. Required. Must not be empty. Each item is either `auth: string` or a `user` reference to the top-level [`users`](/docs/config/users/), whose `password` is used.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to relay UDP over QUIC Datagrams. Default value is `true`.
 
@@ -175,8 +175,8 @@ security:
     # headers: { X-Custom: value }        # For string. Default: none
     # dir: ./www                          # For file. Required there
     # url: 'http://127.0.0.1:8080'        # For proxy: http, https or unix. Required there
-    # enable-rewrite-host: false          # For proxy. Send the Host of url. Default: false
-    # enable-x-forwarded: false           # For proxy. Add X-Forwarded-*. Default: false
+    # rewrite-host: false                 # For proxy. Send the Host of url. Default: false
+    # x-forwarded: false                  # For proxy. Add X-Forwarded-*. Default: false
     # disable-cert-verify: false          # For proxy. Default: false
 ```
 
@@ -187,7 +187,7 @@ security:
 | `'404'` | A 404 page | |
 | `string` | Fixed text | `content`, `status-code` (`200–599` except `233`, default `200`), `headers` (not `connection`, `transfer-encoding` or `content-length`) |
 | `file` | A static website | `dir` |
-| `proxy` | Another website | `url` (`http://`, `https://` or `unix:`), `enable-rewrite-host`, `enable-x-forwarded`, `disable-cert-verify` |
+| `proxy` | Another website | `url` (`http://`, `https://` or `unix:`), `rewrite-host`, `x-forwarded`, `disable-cert-verify` |
 
 ## `quic`
 
@@ -212,13 +212,13 @@ Whether to disable the Chrome fingerprint. On the server it must be `true` or om
 
 ```yaml
 ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
-  enable-zero-rtt: false                  # Accept data in the first packet. Default: false
+  send-earlydata: false                   # Accept data in the first packet. Default: false
   # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
 ```
 
 Settings beyond the basic Hysteria 2 protocol. The other end may not support them.
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 Whether to accept 0-RTT from clients. Default value is `false`. When enabled, a client that holds a session ticket can send authentication and its first data together with the `ClientHello`.
 

@@ -337,7 +337,7 @@ When to read the first data of a connection for [`PROTOCOL`](/docs/config/route/
 
 It also decides when the [sniffer](/docs/config/sniffer/) reads a domain:
 
-| `enable-override-destination` | `find-protocol` | The domain is read |
+| `override-dest` | `find-protocol` | The domain is read |
 | --- | --- | --- |
 | `true` | Any | Before the rules, because it replaces the destination |
 | `false` | `on-demand`, `off` | When a connection reaches a rule that needs the domain |

@@ -67,7 +67,7 @@ api:
   listen: {controller}
 dns:
   enable: false
-  enable-ipv6: false
+  ipv6: false
   proxy-ns: ['udp://{dns_addr}']
 inbounds:
   - name: local
@@ -85,7 +85,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ enable-dirtls: true, splice-secret: wiring-test }}
+        ext: {{ dirtls: {{ enable: true, secret: wiring-test }} }}
 route:
   - MATCH,v
 "#,

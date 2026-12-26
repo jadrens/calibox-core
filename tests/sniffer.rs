@@ -304,13 +304,13 @@ dns:
 sniffer:
   enable: true
   timeout: 80
-  enable-override-destination: true
+  override-dest: true
   sniff:
     tls:
       ports: [443]
     http:
       ports: [80]
-      enable-override-destination: false
+      override-dest: false
     quic:
       ports: [443]
 inbounds:

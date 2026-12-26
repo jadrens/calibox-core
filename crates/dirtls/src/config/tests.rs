@@ -4,7 +4,7 @@ use super::{
     outbound::{OutboundRealityConfig, OutboundTransport},
     parsers::client_version,
     tcp_cc::tcp_congestion,
-    transport::RealityExt,
+    transport::{Dirtls, RealityExt},
 };
 use crate::{Outbound, OutboundMode, Server, ServerMode, xudp::XudpReuseMode};
 use anyhow::Result;
@@ -100,8 +100,10 @@ fn sample_full(
             server_name: Some(opts.outbound_server_name),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret.clone()),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret.clone()),
+                },
                 vision_seed: None,
             },
             short_id: Some("01".into()),
@@ -130,8 +132,10 @@ fn sample_full(
             ver_limit: opts.ver_limit,
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret),
+                },
                 vision_seed: None,
             },
             target: Some(target.into()),
@@ -169,8 +173,10 @@ pub(crate) fn sample_with_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret.clone()),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret.clone()),
+                },
                 vision_seed: None,
             },
             short_id: Some("01".into()),
@@ -192,8 +198,10 @@ pub(crate) fn sample_with_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret),
+                },
                 vision_seed: None,
             },
             target: Some(target.into()),
@@ -238,8 +246,10 @@ pub(crate) fn sample_with_xudp_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret.clone()),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret.clone()),
+                },
                 vision_seed: None,
             },
             short_id: Some("01".into()),
@@ -261,8 +271,10 @@ pub(crate) fn sample_with_xudp_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some(secret),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some(secret),
+                },
                 vision_seed: None,
             },
             target: Some(target.into()),
@@ -318,8 +330,10 @@ fn base_inbound(priv_b64: &str) -> Inbound {
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some("shared-secret-value".into()),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some("shared-secret-value".into()),
+                },
                 vision_seed: None,
             },
             target: Some("127.0.0.1:443".into()),
@@ -342,8 +356,10 @@ fn base_proxy(pub_b64: &str) -> Proxy {
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
-                enable_dirtls: true,
-                splice_secret: Some("shared-secret-value".into()),
+                dirtls: Dirtls {
+                    enable: true,
+                    secret: Some("shared-secret-value".into()),
+                },
                 vision_seed: None,
             },
             short_id: Some("01".into()),
@@ -734,7 +750,7 @@ fn user_transconf_override_validation() {
                 "flow": "xtls-rprx-vision",
                 "private-key": priv_b64,
                 "server-name": "cover.example",
-                "ext": { "enable-dirtls": true, "splice-secret": "shared-secret-value" },
+                "ext": { "dirtls": { "enable": true, "secret": "shared-secret-value" } },
                 "target": "127.0.0.1:443",
                 "short-id": "01"
             }
@@ -753,7 +769,7 @@ fn user_transconf_override_validation() {
                 "flow": "xtls-rprx-vision",
                 "public-key": pub_b64,
                 "server-name": "cover.example",
-                "ext": { "enable-dirtls": true, "splice-secret": "shared-secret-value" },
+                "ext": { "dirtls": { "enable": true, "secret": "shared-secret-value" } },
                 "short-id": "01"
             }
         }
@@ -888,7 +904,7 @@ fn fallback_rate_limit_parses_units_and_rejects_legacy_or_invalid() {
 }
 
 #[test]
-fn outbound_reality_allows_omitted_splice_secret_and_rejects_short() {
+fn outbound_reality_allows_omitted_secret_and_rejects_short() {
     let (_, pub_b64, _, _) = test_keys();
 
     let mut without_splice = base_proxy(&pub_b64);
@@ -897,7 +913,7 @@ fn outbound_reality_allows_omitted_splice_secret_and_rejects_short() {
     assert_eq!(outbound.reality().server_name, "cover.example");
 
     let mut short_splice = base_proxy(&pub_b64);
-    short_splice.reality_cfg().ext.splice_secret = Some("short".into());
+    short_splice.reality_cfg().ext.dirtls.secret = Some("short".into());
     assert!(Outbound::new(short_splice).is_err());
 }
 
@@ -957,7 +973,7 @@ fn reality_flow_and_ext() {
     }
     let vision = "xtls-rprx-vision";
     let dirtls =
-        json!({ "flow": vision, "ext": { "enable-dirtls": true, "splice-secret": secret } });
+        json!({ "flow": vision, "ext": { "dirtls": { "enable": true, "secret": secret } } });
     assert!(reality_client(dirtls.clone()).is_ok());
     let identity = |config| match reality_client(config).unwrap().mode {
         OutboundMode::Reality(reality) => reality.identity,
@@ -965,8 +981,8 @@ fn reality_flow_and_ext() {
     };
     assert!(identity(dirtls.clone()).is_some());
     for off in [
-        json!({ "flow": vision, "ext": { "splice-secret": secret } }),
-        json!({ "ext": { "enable-dirtls": false, "splice-secret": secret } }),
+        json!({ "flow": vision, "ext": { "dirtls": { "secret": secret } } }),
+        json!({ "ext": { "dirtls": { "enable": false, "secret": secret } } }),
     ] {
         assert!(identity(off.clone()).is_none());
         assert!(
@@ -975,10 +991,10 @@ fn reality_flow_and_ext() {
     }
     for bad in [
         json!({ "flow": "xtls-rprx-direct" }),
-        json!({ "flow": vision, "ext": { "enable-dirtls": true } }),
-        json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
+        json!({ "flow": vision, "ext": { "dirtls": { "enable": true } } }),
+        json!({ "ext": { "dirtls": { "enable": true, "secret": secret } } }),
         json!({ "ext": { "vision-seed": { "packets": 1 } } }),
-        json!({ "flow": vision, "splice-secret": secret }),
+        json!({ "flow": vision, "dirtls": { "enable": true, "secret": secret } }),
         json!({ "flow": vision, "vision-seed": { "packets": 1 } }),
         json!({ "flow": vision, "ext": { "other": 1 } }),
     ] {
@@ -1006,7 +1022,7 @@ fn reality_flow_and_ext() {
     for (config, user) in [
         (json!({ "flow": "xtls-rprx-vision-udp443" }), json!({})),
         (
-            json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
+            json!({ "ext": { "dirtls": { "enable": true, "secret": secret } } }),
             json!({}),
         ),
         (
@@ -1014,7 +1030,7 @@ fn reality_flow_and_ext() {
             json!({ "ext": { "vision-seed": { "packets": 1 } } }),
         ),
         (
-            json!({ "flow": vision, "splice-secret": secret }),
+            json!({ "flow": vision, "dirtls": { "enable": true, "secret": secret } }),
             json!({}),
         ),
         (
@@ -1023,7 +1039,7 @@ fn reality_flow_and_ext() {
         ),
         (
             json!({ "flow": vision }),
-            json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
+            json!({ "ext": { "dirtls": { "enable": true, "secret": secret } } }),
         ),
     ] {
         assert!(
@@ -1125,7 +1141,7 @@ fn adtp_perf_inherit_rejects_inverted_windows_on_inbound_and_outbound() {
 }
 
 #[test]
-fn enable_tfo_belongs_to_the_transport() {
+fn tfo_belongs_to_the_transport() {
     let uuid = uuid::Uuid::from_bytes([1; 16]).to_string();
     let proxy = |transport: serde_json::Value| {
         serde_json::from_value::<Proxy>(serde_json::json!({
@@ -1138,7 +1154,7 @@ fn enable_tfo_belongs_to_the_transport() {
         }))
     };
     for kind in ["reality", "reality", "tls", "ws", "wss", "xhttp", "tcp"] {
-        let transport = serde_json::json!({ "type": kind, "config": { "enable-tfo": true } });
+        let transport = serde_json::json!({ "type": kind, "config": { "tfo": true } });
         assert!(proxy(transport.clone()).unwrap().transport.tfo, "{kind}");
         assert!(inbound(transport).unwrap().transport.tfo, "{kind}");
         assert!(
@@ -1149,33 +1165,33 @@ fn enable_tfo_belongs_to_the_transport() {
         );
     }
     // The Fake-TCP carriers have their own, which does not depend on the kernel.
-    let raw = serde_json::json!({ "type": "adtp-ftcp", "config": { "enable-tfo": true } });
+    let raw = serde_json::json!({ "type": "adtp-ftcp", "config": { "tfo": true } });
     let raw = proxy(raw).unwrap().transport;
     assert!(!raw.tfo);
     assert!(matches!(
         raw.kind,
-        OutboundTransport::Link(OrAdtp::Adtp(config)) if config.enable_tfo
+        OutboundTransport::Link(OrAdtp::Adtp(config)) if config.tfo
     ));
-    let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
+    let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "tfo": false } });
     assert!(!proxy(ws).unwrap().transport.tfo);
     for bad in [
-        serde_json::json!({ "type": "tcp", "config": { "enable-tfo": "yes" } }),
-        serde_json::json!({ "type": "tcp", "enable-tfo": true }),
-        serde_json::json!({ "type": "wss", "config": { "tls": { "enable-tfo": true } } }),
+        serde_json::json!({ "type": "tcp", "config": { "tfo": "yes" } }),
+        serde_json::json!({ "type": "tcp", "tfo": true }),
+        serde_json::json!({ "type": "wss", "config": { "tls": { "tfo": true } } }),
     ] {
         assert!(proxy(bad.clone()).is_err(), "{bad}");
         assert!(inbound(bad.clone()).is_err(), "{bad}");
     }
     assert!(
         serde_json::from_value::<Proxy>(serde_json::json!({
-            "server": "127.0.0.1", "port": 443, "uuid": uuid, "enable-tfo": true
+            "server": "127.0.0.1", "port": 443, "uuid": uuid, "tfo": true
         }))
         .is_err()
     );
 }
 
 #[tokio::test]
-async fn enable_tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
+async fn tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1232,14 +1248,14 @@ async fn enable_tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
     let uuid = uuid::Uuid::from_bytes([2; 16]).to_string();
     let inbound_cfg: Inbound = serde_json::from_value(serde_json::json!({
         "users": [{ "uuid": uuid }],
-        "transport": { "type": "tcp", "config": { "enable-tfo": true } }
+        "transport": { "type": "tcp", "config": { "tfo": true } }
     }))
     .unwrap();
     let proxy_cfg: Proxy = serde_json::from_value(serde_json::json!({
         "server": "127.0.0.1",
         "port": 443,
         "uuid": uuid,
-        "transport": { "type": "tcp", "config": { "enable-tfo": true } }
+        "transport": { "type": "tcp", "config": { "tfo": true } }
     }))
     .unwrap();
 

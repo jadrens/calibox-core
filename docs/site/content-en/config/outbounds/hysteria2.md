@@ -25,9 +25,9 @@ outbounds:
     port: 443                                   # 1-65535. Required
     password: '<auth password>'                 # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true
     # ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
-    #   enable-zero-rtt: false                  # Send data in the first packet. Default: false
+    #   send-earlydata: false                   # Send data in the first packet. Default: false
     #   # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
     #   # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
     # <!-- quote: yaml-hy2-quic -->
@@ -106,7 +106,7 @@ The TLS settings. Optional.
 
 The obfuscation settings, which must match the server. Optional. If not specified, packets are not obfuscated.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 
@@ -192,14 +192,14 @@ Whether to stop imitating the QUIC fingerprint of Chrome. Default value is `fals
 
 ```yaml
 ext:                                      # Beyond the basic Hysteria 2 protocol. Default: none
-  enable-zero-rtt: false                  # Send data in the first packet. Default: false
+  send-earlydata: false                   # Send data in the first packet. Default: false
   # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
   # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
 ```
 
 Settings beyond the basic Hysteria 2 protocol. The other end may not support them.
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 Whether to enable 0-RTT. Default value is `false`. Enabling it disables Chrome Parrot.
 

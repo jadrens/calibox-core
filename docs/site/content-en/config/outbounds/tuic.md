@@ -29,7 +29,7 @@ outbounds:
     uuid: '<uuid>'                              # Required without user
     password: '<password>'                      # Default: empty
     # user: alice                               # Instead of uuid and password, refers to the top-level users
-    # enable-udp: true                          # Default: true
+    # allow-udp: true                           # Default: true
     # udp-relay-mode: native                    # native | quic. Default: native
     # udp-over-stream: false                    # Relay UDP over one stream. Default: false
     # congestion-control: cubic                 # cubic | bbr | new_reno. Default: cubic
@@ -105,7 +105,7 @@ A reference to an entry in the top-level [`users`](/docs/config/users/), whose `
 
 The TLS settings. Optional.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 

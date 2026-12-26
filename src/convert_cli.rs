@@ -10,7 +10,8 @@ use calibox_convert::{Format, Options};
 
 const USAGE: &str = "calibox-core convert [options] [input]
 
-Converts a Clash, Xray or sing-box configuration to a calibox-core configuration.
+Converts a Clash, Xray or sing-box configuration, or an older calibox-core one, to the current
+format of calibox-core.
 Reads standard input when input is missing or '-'.
 
   -o, --output <path>   write to a file instead of standard output
@@ -69,7 +70,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     for warning in &converted.warnings {
         eprintln!("warning: {warning}");
     }
-    let yaml = converted.to_yaml();
+    let native = converted.format == Format::Calibox && !text.trim_start().starts_with('{');
+    let yaml = if native { text } else { converted.to_yaml() };
+    let yaml = calibox_config::version::upgrade(&yaml)?;
     calibox_config::Config::parse(Path::new("converted.yaml"), &yaml)
         .context("converted configuration failed validation")?;
     match output {

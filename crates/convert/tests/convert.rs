@@ -130,12 +130,12 @@ fn xray_routing_dns_and_inbounds() {
         json!(["https://1.1.1.1/dns-query", "192.0.2.53:5353", "system"])
     );
     assert_eq!(dns["base-ns"], json!(["192.0.2.53:5353", "system"]));
-    assert_eq!(dns["enable-ipv6"], false);
+    assert_eq!(dns["ipv6"], false);
     assert_eq!(
         dns["hosts"]["entries"],
         json!({ "router.example": ["192.0.2.1"] })
     );
-    assert_eq!(c.config["sniffer"]["enable-override-destination"], false);
+    assert_eq!(c.config["sniffer"]["override-dest"], false);
     assert_eq!(c.config["config"]["log-level"], "warning");
 }
 
@@ -213,7 +213,7 @@ fn sing_box_outbounds_and_groups() {
     assert_eq!(hop["ext"]["hop-interval"], 30);
     let ss = node(&c, "outbounds", "ss");
     assert_eq!(
-        (&ss["type"], &ss["enable-udp"]),
+        (&ss["type"], &ss["allow-udp"]),
         (&json!("ss2022"), &json!(false))
     );
     assert!(warned(&c, "\"behind-tuic\" skipped: its upstream"));
@@ -313,11 +313,8 @@ fn clash_tfo_goes_into_the_transport() {
     ] {
         let outbound = node(&c, "outbounds", name);
         assert_eq!(outbound["transport"]["type"], kind);
-        assert_eq!(
-            outbound["transport"]["config"]["enable-tfo"], true,
-            "{name}"
-        );
-        assert!(outbound.get("enable-tfo").is_none());
+        assert_eq!(outbound["transport"]["config"]["tfo"], true, "{name}");
+        assert!(outbound.get("tfo").is_none());
     }
     let v2ray = "plugin: v2ray-plugin, plugin-opts: {tls: true, skip-cert-verify: true}";
     let v2ray = run(&format!(
@@ -326,11 +323,11 @@ fn clash_tfo_goes_into_the_transport() {
     let config = &node(&v2ray, "outbounds", "a")["transport"]["config"];
     assert_eq!(
         *config,
-        json!({ "tls": true, "disable-cert-verify": true, "enable-tfo": true })
+        json!({ "tls": true, "disable-cert-verify": true, "tfo": true })
     );
 
     let other = &node(&c, "outbounds", "other")["transport"]["config"];
-    assert!(other.get("enable-tfo").is_none());
+    assert!(other.get("tfo").is_none());
     assert!(warned(&c, "ignored tfo"));
 }
 
@@ -339,7 +336,7 @@ fn output_is_yaml_and_warnings_hold_no_credentials() {
     for text in [XRAY, SING_BOX] {
         let c = run(text);
         assert_eq!(
-            parse_document(&c.to_yaml()).unwrap(),
+            parse_document(c.to_yaml().strip_prefix("version: 1\n").unwrap()).unwrap(),
             Value::Object(c.config.clone())
         );
         let log = c.warnings.join("\n");
@@ -415,11 +412,11 @@ rules:
     assert_eq!(auto["interval"], 120);
     assert_eq!(auto["timeout"], 3000);
     assert_eq!(auto["tolerance"], 50);
-    assert_eq!(auto["enable-lazy"], true);
+    assert_eq!(auto["lazy-tester"], true);
     assert_eq!(auto["expected-status"], "204");
     assert_eq!(auto["max-failed-times"], 3);
     assert_eq!(auto["icon"], "https://example.com/hk.png");
-    assert_eq!(auto["enable-hidden"], true);
+    assert_eq!(auto["hide-and-seek"], true);
 
     let fb = node(&c, "groups", "fb");
     assert_eq!(fb["type"], "fallback");
@@ -482,7 +479,7 @@ fn reality_without_vision() {
     let transport = &node(&c, "outbounds", "plain")["transport"];
     assert_eq!(transport["type"], "reality");
     assert!(transport["config"].get("flow").is_none());
-    assert_eq!(transport["config"]["ext"]["enable-dirtls"], false);
+    assert_eq!(transport["config"]["ext"]["dirtls"]["enable"], false);
 
     let clash = |flow: &str| {
         run(&format!(
@@ -496,7 +493,7 @@ fn reality_without_vision() {
     let config = &node(&c, "outbounds", "a")["transport"]["config"];
     assert_eq!(
         config["ext"],
-        json!({ "enable-dirtls": true, "splice-secret": "0123456789abcdef" })
+        json!({ "dirtls": { "enable": true, "secret": "0123456789abcdef" } })
     );
     assert!(warned(&clash("xtls-rprx-direct"), "unsupported flow"));
 }

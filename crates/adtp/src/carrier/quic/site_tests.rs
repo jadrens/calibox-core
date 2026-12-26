@@ -320,7 +320,7 @@ async fn early_data_leaves_in_the_first_flight_of_a_resumed_connection() {
         let client = ClientConfig {
             server_addr: front.local_addr().unwrap(),
             sni: Some("early.example".into()),
-            enable_zero_rtt: Some(true),
+            send_earlydata: Some(true),
             mtu: MtuConfig {
                 initial: 1460,
                 max: 1460,
@@ -409,7 +409,7 @@ async fn a_missing_site_does_not_disturb_our_clients() {
         for _ in 0..2 {
             adtp_echo(ClientConfig {
                 server_addr: address,
-                enable_zero_rtt: Some(true),
+                send_earlydata: Some(true),
                 ..client.clone()
             })
             .await;

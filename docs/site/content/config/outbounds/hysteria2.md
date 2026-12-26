@@ -25,9 +25,9 @@ outbounds:
     port: 443                                   # 1-65535．必填
     password: '<auth password>'                 # 没有 user 时必填
     # user: alice                               # 代替 password，引用顶层 users
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true
     # ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
-    #   enable-zero-rtt: false                  # 在首包中发送数据．默认：false
+    #   send-earlydata: false                   # 在首包中发送数据．默认：false
     #   # hop-ports: '443,20000-20010'          # 端口跳跃的端口．默认：仅 port
     #   # hop-interval: 30                      # 秒，至少 5，仅用于 hop-ports．默认：30
     # <!-- quote: yaml-hy2-quic -->
@@ -108,7 +108,7 @@ TLS 设置．可选．
 
 混淆配置，必须与服务端一致．可选，省略时不混淆．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否支持转发 UDP．默认为 `true`．
 
@@ -194,14 +194,14 @@ quic:
 
 ```yaml
 ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
-  enable-zero-rtt: false                  # 在首包中发送数据．默认：false
+  send-earlydata: false                   # 在首包中发送数据．默认：false
   # hop-ports: '443,20000-20010'          # 端口跳跃的端口．默认：仅 port
   # hop-interval: 30                      # 秒，至少 5，仅用于 hop-ports．默认：30
 ```
 
 超出 Hysteria 2 基本协议的参数，对端不一定支持．
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 是否使用 0-RTT．默认为 `false`．开启后，持有会话票据时，认证请求与首包数据会随 `ClientHello` 发出．
 

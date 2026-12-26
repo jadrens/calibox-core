@@ -176,7 +176,7 @@ impl WindowsCarrier {
             link,
             _port: port,
             local_addr,
-            stack: Stack::new(endpoint, opts.enable_tfo),
+            stack: Stack::new(endpoint, opts.tfo),
             server,
             bind,
             rx: tokio::sync::Mutex::new(Rx {

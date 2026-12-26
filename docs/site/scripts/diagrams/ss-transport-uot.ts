@@ -36,7 +36,7 @@ const ssTransportUot: Diagram = {
     y += 20;
 
     // 3. Native UDP socket (bypasses transport.type)
-    rowLabel(c, y, 40, { zh: "原生 UDP", en: "Native UDP" }, "enable-udp");
+    rowLabel(c, y, 40, { zh: "原生 UDP", en: "Native UDP" }, "allow-udp");
     band(
       c,
       x,
@@ -57,8 +57,8 @@ const ssTransportUot: Diagram = {
       x,
       y,
       {
-        zh: "adtp-* 上开启 enable-udp 时自动强制 UoT v2。",
-        en: "enable-udp over adtp-* automatically forces UoT v2.",
+        zh: "adtp-* 上开启 allow-udp 时自动强制 UoT v2。",
+        en: "allow-udp over adtp-* automatically forces UoT v2.",
       },
       { size: 12, fill: c.p.muted, maxWidth: w },
     );

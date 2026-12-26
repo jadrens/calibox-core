@@ -47,7 +47,7 @@ Hysteria 2（`calibox-hy2`）是基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`�
 
 客户端默认通告 Chrome 的 QUIC 传输参数：单流 `6 MiB`、连接 `15 MiB`、空闲 `30s`、双向流 `100`、单向流 `103`、Initial `1250B`、初始 CID `8B`．满足以下任一条件时自动关闭：
 
-- 设置了 `enable-zero-rtt: true`．
+- 设置了 `send-earlydata: true`．
 - 配置了 `ech-config`．
 - 设置了 `disable-chrome-parrot: true`．
 

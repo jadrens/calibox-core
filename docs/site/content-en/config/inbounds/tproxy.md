@@ -14,10 +14,10 @@ inbounds:
     type: tproxy                              # Required
     listen: '127.0.0.1:17899'                 # IP:port or a list. Required
     # interface-name: eth0                    # Bind to one interface. Default: not bound
-    # enable-tcp: true                        # At least one of TCP and UDP is needed. Default: true
-    # enable-udp: true                        # Default: true
+    # allow-tcp: true                         # At least one of TCP and UDP is needed. Default: true
+    # allow-udp: true                         # Default: true
     # max-udp-sessions: 2048                  # At least 1. Default: 2048
-    # enable-endpoint-independent-nat: false  # Fullcone NAT for direct UDP. Default: false
+    # fullcone: false                         # Fullcone NAT for direct UDP. Default: false
 ```
 
 A transparent proxy that uses `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR`. Linux and Android only. Requires `CAP_NET_ADMIN`. On other platforms `--check` fails.
@@ -44,11 +44,11 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
 
-**`enable-tcp`**: `boolean`
+**`allow-tcp`**: `boolean`
 
-Whether to accept TCP. Default value is `true`. At least one of `enable-tcp` and `enable-udp` must be enabled.
+Whether to accept TCP. Default value is `true`. At least one of `allow-tcp` and `allow-udp` must be enabled.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to accept UDP. Default value is `true`. `SO_MARK` is set on reply sockets automatically. The pool holds at most `256` reply sockets.
 
@@ -56,6 +56,6 @@ Whether to accept UDP. Default value is `true`. `SO_MARK` is set on reply socket
 
 The maximum number of UDP sessions. Default value is `2048`. Must be `>= 1`.
 
-**`enable-endpoint-independent-nat`**: `boolean`
+**`fullcone`**: `boolean`
 
 Whether to use Fullcone NAT for UDP sessions whose target is an IP address and which connect directly. Default value is `false`.

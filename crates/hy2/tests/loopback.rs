@@ -92,7 +92,7 @@ fn pair(
     let proxy = serde_json::from_value(json!({
         "server": "127.0.0.1", "port": port, "password": password,
         "tls": {"server-name": "localhost", "ca-file": cert}, "quic": quic,
-        "ext": {"enable-zero-rtt": early}
+        "ext": {"send-earlydata": early}
     }))?;
     Ok((dir, inbound, proxy))
 }

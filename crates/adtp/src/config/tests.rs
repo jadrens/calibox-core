@@ -561,7 +561,7 @@ fn fast_open_belongs_to_fake_tcp() {
         (CarrierKind::Udp, false),
         (CarrierKind::UdpObfs, false),
     ] {
-        let options = serde_json::json!({ "enable-tfo": true });
+        let options = serde_json::json!({ "tfo": true });
         let mut client: ClientConfig = serde_json::from_value(options.clone()).unwrap();
         let mut server: ServerConfig = serde_json::from_value(options).unwrap();
         (client.carrier, server.carrier) = (carrier, carrier);
@@ -570,7 +570,7 @@ fn fast_open_belongs_to_fake_tcp() {
         assert_eq!(client.validate().is_ok(), ok, "{carrier:?}");
         assert_eq!(server.validate().is_ok(), ok, "{carrier:?}");
     }
-    assert!(!ClientConfig::default().enable_tfo && !ServerConfig::default().enable_tfo);
+    assert!(!ClientConfig::default().tfo && !ServerConfig::default().tfo);
 }
 
 #[test]
@@ -665,7 +665,7 @@ fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
         for (chosen, expected) in [(None, default), (Some(true), true), (Some(false), false)] {
             let client = ClientConfig {
                 carrier,
-                enable_zero_rtt: chosen,
+                send_earlydata: chosen,
                 ..Default::default()
             };
             assert_eq!(client.zero_rtt(), expected);

@@ -14,10 +14,10 @@ inbounds:
     type: tproxy                              # 必填
     listen: '127.0.0.1:17899'                 # IP:port 或列表．必填
     # interface-name: eth0                    # 绑定网卡．默认：不绑定
-    # enable-tcp: true                        # TCP 和 UDP 至少开启一项．默认：true
-    # enable-udp: true                        # 默认：true
+    # allow-tcp: true                         # TCP 和 UDP 至少开启一项．默认：true
+    # allow-udp: true                         # 默认：true
     # max-udp-sessions: 2048                  # 至少 1．默认：2048
-    # enable-endpoint-independent-nat: false  # 直连 UDP 使用 Fullcone NAT．默认：false
+    # fullcone: false                         # 直连 UDP 使用 Fullcone NAT．默认：false
 ```
 
 TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．在其他平台上，`--check` 会直接报错．
@@ -46,11 +46,11 @@ TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`�
 
 监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
 
-**`enable-tcp`**: `boolean`
+**`allow-tcp`**: `boolean`
 
-是否启用 TCP 透明代理．默认为 `true`．`enable-tcp` 与 `enable-udp` 至少要开启一项．
+是否启用 TCP 透明代理．默认为 `true`．`allow-tcp` 与 `allow-udp` 至少要开启一项．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否启用 UDP 透明代理．默认为 `true`．回包套接字会自动设置 `SO_MARK`，套接字池上限为 `256`．
 
@@ -58,6 +58,6 @@ TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`�
 
 并发 UDP 会话数上限．默认为 `2048`，必须 `>= 1`．
 
-**`enable-endpoint-independent-nat`**: `boolean`
+**`fullcone`**: `boolean`
 
 是否为直连 IP 目标的 UDP 会话启用 Fullcone NAT．默认为 `false`．

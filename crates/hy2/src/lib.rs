@@ -43,7 +43,7 @@ pub struct Inbound {
     security: options::InboundSecurity,
     #[serde(default)]
     udp_idle_timeout: u64,
-    #[serde(default = "enabled", rename = "enable-udp")]
+    #[serde(default = "enabled", rename = "allow-udp")]
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
@@ -61,7 +61,7 @@ pub struct Proxy {
     pub password: String,
     #[serde(default)]
     pub tls: ClientTls,
-    #[serde(default = "enabled", rename = "enable-udp")]
+    #[serde(default = "enabled", rename = "allow-udp")]
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
@@ -88,11 +88,11 @@ impl Proxy {
     }
 
     pub(crate) fn chrome_enabled(&self) -> bool {
-        self.quic.chrome(self.ext.enable_zero_rtt) && self.tls.ech_config.is_none()
+        self.quic.chrome(self.ext.send_earlydata) && self.tls.ech_config.is_none()
     }
 
     pub(crate) fn chrome_suppressed(&self) -> bool {
-        self.ext.enable_zero_rtt || self.tls.ech_config.is_some()
+        self.ext.send_earlydata || self.tls.ech_config.is_some()
     }
 }
 
@@ -157,7 +157,7 @@ impl Inbound {
         if let Some(obfs) = self.obfs() {
             obfs.salamander()?;
         }
-        self.quic.tuning(false, self.ext.enable_zero_rtt)?;
+        self.quic.tuning(false, self.ext.send_earlydata)?;
         Ok(())
     }
     pub fn check(&self) -> anyhow::Result<()> {

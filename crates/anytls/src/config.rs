@@ -38,8 +38,8 @@ pub struct Proxy {
     #[serde(default)]
     pub disable_reuse: bool,
     #[serde(default = "default_true")]
-    pub enable_udp: bool,
-    #[serde(default, rename = "enable-tfo")]
+    pub allow_udp: bool,
+    #[serde(default, rename = "tfo")]
     pub tfo: bool,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
@@ -127,8 +127,8 @@ pub struct Inbound {
     #[serde(default)]
     pub fallback_for_alpn: Option<BTreeMap<String, FallbackTarget>>,
     #[serde(default = "default_true")]
-    pub enable_udp: bool,
-    #[serde(default, rename = "enable-tfo")]
+    pub allow_udp: bool,
+    #[serde(default, rename = "tfo")]
     pub tfo: bool,
     #[serde(
         default,

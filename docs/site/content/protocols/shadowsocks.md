@@ -41,11 +41,11 @@ sidebar_position: 4
 ![Shadowsocks 统一 transport 与 UoT](/diagrams/ss-transport-uot.svg)
 
 1. 建立传输层．按 `transport.type` 建立原生 TCP、内置 `simple-obfs`（HTTP/TLS）、内置 `v2ray-plugin`（WS/WSS）、外部 `SIP003` 子进程或 `adtp-*` 多路复用流．
-2. 转发 TCP．支持服务端先发数据与半关闭．启用 `transport.config.enable-tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`；设置顶层 `tcp-congestion` 时，为对外 TCP 套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT）按连接选择拥塞控制．
+2. 转发 TCP．支持服务端先发数据与半关闭．启用 `transport.config.tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`；设置顶层 `tcp-congestion` 时，为对外 TCP 套接字（`tcp`、`tcp-plug-obfs`、`ws-plug-v2ray`，含 UoT）按连接选择拥塞控制．
 3. 转发 UDP，按配置使用原生 UDP 或 UoT v1/v2：
    - `transport.type: tcp` 且未启用 UoT 时，使用原生 UDP 套接字．
    - UoT 在 TCP 或插件通道内复用 UDP．v1 的魔术地址为 `sp.udp-over-tcp.arpa:0`．v2 的魔术地址为 `sp.v2.udp-over-tcp.arpa:0`，含 `is_connect` 标志与带长度前缀的数据报．
-   - 使用 `adtp-*` 传输且 `enable-udp: true` 时，默认直接走带自动 MTU 分片的原生 ADTP Datagram；显式设置 `udp-over-tcp: true` 时使用 ADTP 流内的 UoT．
+   - 使用 `adtp-*` 传输且 `allow-udp: true` 时，默认直接走带自动 MTU 分片的原生 ADTP Datagram；显式设置 `udp-over-tcp: true` 时使用 ADTP 流内的 UoT．
 
 ## 核心机制
 

@@ -33,7 +33,7 @@ inbounds:
       - uuid: '<uuid>'                          # Required
         password: '<password>'                  # Default: empty
       # - user: alice                           # Or refer to the top-level users
-    # enable-udp: true                          # Relay UDP. Default: true
+    # allow-udp: true                           # Relay UDP. Default: true
     # udp-idle-timeout: 60s                     # Idle timeout of UDP sessions. Default: 60s
     # auth-timeout: 3s                          # Time limit for authentication. Default: 3s
     # congestion-control: cubic                 # cubic | bbr | new_reno. Default: cubic
@@ -72,7 +72,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 The users allowed to connect. Required. Must not be empty. Each item has a `uuid` and an optional `password`, or a `user` reference to the top-level [`users`](/docs/config/users/). Every `uuid` must be unique.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 

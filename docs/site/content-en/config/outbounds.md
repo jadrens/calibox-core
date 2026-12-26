@@ -39,7 +39,7 @@ Each outbound has a level that says which traffic it can carry. A level includes
 
 | Level | Traffic | Outbounds |
 | --- | --- | --- |
-| `L4T` | TCP | `http`, `https`, and nodes with `enable-udp: false` |
+| `L4T` | TCP | `http`, `https`, and nodes with `allow-udp: false` |
 | `L4UT` | TCP and UDP | `socks5`, `ss`, `ss2022`, `hy2`, `tuic`, `vless`, `anytls` |
 | `L3` | TCP, UDP and pings | `direct`, `direct-lab`, `wireguard`, `tailscale`, `lfp` |
 

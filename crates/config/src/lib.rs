@@ -7,6 +7,7 @@ mod protocol;
 mod types;
 mod users;
 mod validate;
+pub mod version;
 
 #[cfg(test)]
 mod tests;

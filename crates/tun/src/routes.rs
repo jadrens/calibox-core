@@ -71,7 +71,7 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
     if !policy_enabled {
         ensure!(
             !config.auto_route_lan,
-            "enable-auto-route-lan requires auto-route or auto-redirect"
+            "auto-route-lan requires auto-route or auto-redirect"
         );
         ensure!(
             config.route_exclude_address.is_empty(),
@@ -297,7 +297,7 @@ fn plan_family_ops_for(
     // unmarked LAN/ULA router `:53` queries skip `suppress_prefixlength 0` and enter `TABLE_ID`
     // at priority 8800 (where explicit `route-exclude-address` `throw` routes and `fwmark`
     // upstream DNS bypass are still honored).
-    // Omitted when `enable-auto-route-lan` is true so LAN traffic also enters TUN.
+    // Omitted when `auto-route-lan` is true so LAN traffic also enters TUN.
     if !config.auto_route_lan {
         let mut suppress_main = base_rule(
             family,

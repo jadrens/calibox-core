@@ -28,7 +28,7 @@ const dirtlsHandshake: Diagram = {
     const server: Lane = {
       x: (client.x + origin.x) / 2,
       title: "DirTLS Server",
-      sub: { zh: "校验 splice-secret", en: "splice-secret" },
+      sub: { zh: "校验 dirtls.secret", en: "dirtls.secret" },
       tone: "green",
     };
     const lanes = [client, server, origin];
@@ -39,7 +39,7 @@ const dirtlsHandshake: Diagram = {
         sub: { zh: "≤ 350 ms", en: "≤ 350 ms" },
         tone: "neutral",
         msgs: [
-          { from: client, to: server, label: "ClientHello", sub: "splice-secret" },
+          { from: client, to: server, label: "ClientHello", sub: "dirtls.secret" },
           { from: server, to: origin, label: "ClientHello", sub: { zh: "转发至源站", en: "forwarded" } },
         ],
       },

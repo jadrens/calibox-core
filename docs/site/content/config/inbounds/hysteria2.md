@@ -30,10 +30,10 @@ inbounds:
     users:                                      # 至少一个
       - auth: '<auth password>'                 # 客户端的口令
       # - user: alice                           # 或引用顶层 users
-    # enable-udp: true                          # 转发 UDP．默认：true
+    # allow-udp: true                           # 转发 UDP．默认：true
     # udp-idle-timeout: 60                      # 秒，2-600．默认：60
     # ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
-    #   enable-zero-rtt: false                  # 接受首包中的数据．默认：false
+    #   send-earlydata: false                   # 接受首包中的数据．默认：false
     #   # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
     # <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
@@ -61,8 +61,8 @@ inbounds:
     #     # headers: { X-Custom: value }        # 用于 string．默认：无
     #     # dir: ./www                          # 用于 file，必填
     #     # url: 'http://127.0.0.1:8080'        # 用于 proxy：http、https 或 unix，必填
-    #     # enable-rewrite-host: false          # 用于 proxy，发送 url 的 Host．默认：false
-    #     # enable-x-forwarded: false           # 用于 proxy，添加 X-Forwarded-*．默认：false
+    #     # rewrite-host: false                 # 用于 proxy，发送 url 的 Host．默认：false
+    #     # x-forwarded: false                  # 用于 proxy，添加 X-Forwarded-*．默认：false
     #     # disable-cert-verify: false          # 用于 proxy．默认：false
 ```
 
@@ -88,7 +88,7 @@ Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [H
 
 认证用户列表．必填，不能为空．每一项填写 `auth: string`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `password`．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否允许通过 QUIC Datagram 转发 UDP．默认为 `true`．
 
@@ -175,8 +175,8 @@ security:
     # headers: { X-Custom: value }        # 用于 string．默认：无
     # dir: ./www                          # 用于 file，必填
     # url: 'http://127.0.0.1:8080'        # 用于 proxy：http、https 或 unix，必填
-    # enable-rewrite-host: false          # 用于 proxy，发送 url 的 Host．默认：false
-    # enable-x-forwarded: false           # 用于 proxy，添加 X-Forwarded-*．默认：false
+    # rewrite-host: false                 # 用于 proxy，发送 url 的 Host．默认：false
+    # x-forwarded: false                  # 用于 proxy，添加 X-Forwarded-*．默认：false
     # disable-cert-verify: false          # 用于 proxy．默认：false
 ```
 
@@ -187,7 +187,7 @@ security:
 | `'404'` | 404 页面 | |
 | `string` | 固定文本 | `content`、`status-code`（`200–599`，不能为 `233`，默认为 `200`）、`headers`（不能包含 `connection`、`transfer-encoding` 和 `content-length`） |
 | `file` | 静态网站 | `dir` |
-| `proxy` | 另一个网站 | `url`（支持 `http://`、`https://` 和 `unix:`）、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify` |
+| `proxy` | 另一个网站 | `url`（支持 `http://`、`https://` 和 `unix:`）、`rewrite-host`、`x-forwarded`、`disable-cert-verify` |
 
 ## `quic`
 
@@ -212,13 +212,13 @@ quic:
 
 ```yaml
 ext:                                      # 超出 Hysteria 2 基本协议的参数．默认：无
-  enable-zero-rtt: false                  # 接受首包中的数据．默认：false
+  send-earlydata: false                   # 接受首包中的数据．默认：false
   # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
 ```
 
 超出 Hysteria 2 基本协议的参数，对端不一定支持．
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 是否允许客户端使用 0-RTT．默认为 `false`．开启后，持有会话票据的客户端可以随 `ClientHello` 发送认证请求和首包数据．
 

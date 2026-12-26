@@ -29,11 +29,11 @@ outbounds:
     # control-url: https://controlplane.tailscale.com  # Set it for Headscale. Default: the server of Tailscale
     # state-dir: ./tailscale/tailnet                   # Keys of this device. Default: tailscale/<name> in data-dir
     # exit-node: home-server                           # Name | IP | auto:any. Default: none
-    # enable-accept-routes: true                       # Use the subnet routes of other devices. Default: true
-    # enable-ephemeral: false                          # Delete this device soon after it goes offline. Default: false
+    # accept-routes: true                              # Use the subnet routes of other devices. Default: true
+    # ephemeral: false                                 # Delete this device soon after it goes offline. Default: false
     # dns: ['tls://198.51.100.53']                     # For domains outside the tailnet. Default: see dns below
     # ca-file: ./certs/ca.pem                          # CA besides the built-in roots, for Headscale. Default: none
-    # enable-udp: true                                 # Default: true
+    # allow-udp: true                                  # Default: true
 
     <!-- quote: yaml-dial -->
 
@@ -102,11 +102,11 @@ The device through which addresses outside the tailnet are reached. Optional. Wi
 - Accepts the name of the device, its full name, its IP, or `auto:any`. The last one uses an exit node that is online, and prefers one whose relay is near.
 - The device must offer itself as an exit node, and an admin must have approved it.
 
-**`enable-accept-routes`**: `boolean`
+**`accept-routes`**: `boolean`
 
 Whether to use the subnet routes that other devices offer, such as `192.168.1.0/24`. Default value is `true`. This changes nothing on your system. Which connections come here is decided by [`route`](/docs/config/route/).
 
-**`enable-ephemeral`**: `boolean`
+**`ephemeral`**: `boolean`
 
 Whether the server should delete this device soon after it goes offline. Default value is `false`. Headscale ignores this option. Create the key there with `headscale preauthkeys create --ephemeral` instead.
 
@@ -130,7 +130,7 @@ The core has to send the domain and not an IP to this outbound for this. That is
 
 A PEM file with an additional CA for `control-url` and its relays, relative to the config file. Optional. Only needed if Headscale uses a certificate of a private CA.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`. With `false`, it does not carry pings either.
 

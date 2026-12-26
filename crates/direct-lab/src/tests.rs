@@ -192,7 +192,7 @@ fn config_parses_all_positions_and_rejects_invalid_values() {
 
     let full: DirectLabOptions = serde_json::from_str(
         r#"{
-            "enable-tfo": true,
+            "tfo": true,
             "happy-eyeballs": { "enable": true, "try-delay-ms": 150, "interleave": 2, "max-concurrent-try": 6 },
             "tcp-congestion": { "algorithm": "system" },
             "tls-record-clienthello-split": {
@@ -1745,9 +1745,8 @@ fn syn_bait_config_parsing_and_mutex_with_tfo() {
     assert_eq!(random_cfg.syn_bait.payload, SynBaitPayload::Random);
     assert_eq!(random_cfg.syn_bait.length, MAX_SYN_BAIT_LEN);
 
-    // Mutually exclusive with enable-tfo.
-    let mutex: DirectLabOptions =
-        serde_json::from_str(r#"{"enable-tfo":true,"syn-bait":true}"#).unwrap();
+    // Mutually exclusive with tfo.
+    let mutex: DirectLabOptions = serde_json::from_str(r#"{"tfo":true,"syn-bait":true}"#).unwrap();
     let err = mutex.validate().unwrap_err().to_string();
     assert!(err.contains("mutually exclusive"), "unexpected err: {err}");
 

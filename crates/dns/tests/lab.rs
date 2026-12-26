@@ -124,7 +124,7 @@ fn make_wire_a_query(name: &str, id: u16) -> Result<Vec<u8>> {
 async fn lab_split_labels_pointer_end_to_end() -> Result<()> {
     let (addr, captured, srv) = spawn_capturing_udp_server().await?;
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "fake-ip-filter": ["+.example.test"],
         "ns": [format!("lab://{addr}?strategy=split-labels-pointer")]
     }))?;
@@ -170,7 +170,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 1. Default dns.lab config (deep-pointer-chain depth 24) used by bare lab:// URL.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "fake-ip-filter": ["+.example.test"],
         "lab": {
             "strategy": "deep-pointer-chain",
@@ -194,7 +194,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 2. Per-URL override: padding-forward-pointer with custom padding=48.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "lab": {
             "strategy": "deep-pointer-chain",
             "padding-bytes": 16
@@ -216,7 +216,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 3. Per-URL override: multi-question-decoy with custom decoy.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "ns": [format!("lab://{addr}?strategy=multi-question-decoy&decoy=cdn.example.org")]
     }))?;
     let resolver = Resolver::new(cfg, "")?;
@@ -235,7 +235,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 4. Per-URL override: multi-question-qtype with q2-type=TXT.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "ns": [format!("lab://{addr}?strategy=multi-question-qtype&q2-type=TXT")]
     }))?;
     let resolver = Resolver::new(cfg, "")?;
@@ -256,7 +256,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 5. Per-URL override: domain-in-edns0.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "ns": [format!("lab://{addr}?strategy=domain-in-edns0")]
     }))?;
     let resolver = Resolver::new(cfg, "")?;
@@ -274,7 +274,7 @@ async fn lab_uses_dns_lab_defaults_and_url_overrides() -> Result<()> {
 
     // 6. Per-URL override: deep-pointer-chain with depth=22 overriding default 20.
     let cfg: Config = serde_json::from_value(json!({
-        "enable-ipv6": false,
+        "ipv6": false,
         "ns": [format!("lab://{addr}?strategy=deep-pointer-chain&depth=22")]
     }))?;
     let resolver = Resolver::new(cfg, "")?;

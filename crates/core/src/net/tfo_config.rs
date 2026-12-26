@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::{Map, Value};
 
-/// A `transport` setting whose `config` also takes `enable-tfo`.
+/// A `transport` setting whose `config` also takes `tfo`.
 ///
 /// ADTP and external plugins do not get it, because their connections are not made here. The
 /// Fake-TCP carriers of ADTP have an option of the same name in their own configuration.
@@ -25,11 +25,11 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for WithTfo<T> {
         let mut tfo = false;
         if own_tcp
             && let Some(Value::Object(config)) = transport.get_mut("config")
-            && let Some(value) = config.remove("enable-tfo")
+            && let Some(value) = config.remove("tfo")
         {
             tfo = value
                 .as_bool()
-                .ok_or_else(|| D::Error::custom("transport.config.enable-tfo must be a boolean"))?;
+                .ok_or_else(|| D::Error::custom("transport.config.tfo must be a boolean"))?;
             if config.is_empty() {
                 transport.remove("config");
             }

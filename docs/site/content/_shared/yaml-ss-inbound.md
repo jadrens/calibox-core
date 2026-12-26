@@ -6,4 +6,4 @@ inbounds:
     cipher: aes-128-gcm                         # 见下文 cipher．必填
     password: '<password>'                      # ss2022 填写 Base64 密钥
     # user: alice                               # 代替 password，引用顶层 users
-    # enable-udp: true                          # 原生 UDP 和 UoT．默认：true
+    # allow-udp: true                           # 原生 UDP 和 UoT．默认：true

@@ -27,9 +27,9 @@ pub struct Config {
     pub(crate) hostname: String,
     /// The loader fills this in.
     pub(crate) state_dir: PathBuf,
-    #[serde(default, rename = "enable-ephemeral")]
+    #[serde(default, rename = "ephemeral")]
     pub(crate) ephemeral: bool,
-    #[serde(default = "enabled", rename = "enable-accept-routes")]
+    #[serde(default = "enabled", rename = "accept-routes")]
     pub(crate) accept_routes: bool,
     #[serde(default)]
     pub(crate) exit_node: Option<String>,
@@ -37,7 +37,7 @@ pub struct Config {
     pub(crate) dns: Vec<String>,
     #[serde(default)]
     pub(crate) ca_file: Option<PathBuf>,
-    #[serde(default = "enabled", rename = "enable-udp")]
+    #[serde(default = "enabled", rename = "allow-udp")]
     pub(crate) udp: bool,
 }
 

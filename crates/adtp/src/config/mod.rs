@@ -49,8 +49,8 @@ pub struct ClientConfig {
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
     /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
-    pub enable_tfo: bool,
-    pub enable_zero_rtt: Option<bool>,
+    pub tfo: bool,
+    pub send_earlydata: Option<bool>,
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
     pub mode: AdtpMode,
@@ -112,8 +112,8 @@ impl Default for ClientConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
-            enable_tfo: false,
-            enable_zero_rtt: None,
+            tfo: false,
+            send_earlydata: None,
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
@@ -146,7 +146,7 @@ impl ClientConfig {
     /// Whether early data is on. On `adtp-udp-quic` it changes what the connection looks like, so
     /// it is off there unless asked for.
     pub fn zero_rtt(&self) -> bool {
-        self.enable_zero_rtt
+        self.send_earlydata
             .unwrap_or(self.carrier != CarrierKind::UdpQuic)
     }
 
@@ -168,7 +168,7 @@ impl ClientConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
-            enable_tfo: self.enable_tfo,
+            tfo: self.tfo,
             allow_udp_fallback: false,
             bind: self.bind.clone(),
         }
@@ -330,7 +330,7 @@ pub struct ServerConfig {
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
     /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
-    pub enable_tfo: bool,
+    pub tfo: bool,
     /// Accept plain `adtp-udp` packets alongside `ftcp-mode: driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
@@ -380,7 +380,7 @@ impl Default for ServerConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
-            enable_tfo: false,
+            tfo: false,
             allow_udp_fallback: false,
             allow_zero_rtt: true,
             replay_window_ms: 30_000,
@@ -427,7 +427,7 @@ impl ServerConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
-            enable_tfo: self.enable_tfo,
+            tfo: self.tfo,
             allow_udp_fallback: self.allow_udp_fallback,
             bind: self.bind.clone(),
         }

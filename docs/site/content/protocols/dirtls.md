@@ -9,7 +9,7 @@ sidebar_position: 2
 
 VLESS 是无状态的代理帧协议．DirTLS（`calibox-dirtls`、`calibox-reality`）位于其下层，负责传输与安全．
 
-DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．设置 `transport.config.ext.enable-dirtls: true` 后，DirTLS 在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
+DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．设置 `transport.config.ext.dirtls.enable: true` 后，DirTLS 在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
 
 ## 报文与封装结构
 
@@ -43,7 +43,7 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 
 ### ML-DSA-65、版本校验与指纹边界
 
-- `mldsa65-seed` / `mldsa65-verify`（OID `0.0` 扩展）、`ver-limit` 与 `client-ver`（默认为 `26.3.27`）仅作用于普通 REALITY 握手．ECH 拼接与原地升级由 `splice-secret` 认证，不携带 REALITY 版本号．
+- `mldsa65-seed` / `mldsa65-verify`（OID `0.0` 扩展）、`ver-limit` 与 `client-ver`（默认为 `26.3.27`）仅作用于普通 REALITY 握手．ECH 拼接与原地升级由 `dirtls.secret` 认证，不携带 REALITY 版本号．
 - Chrome 155 指纹与 `X25519MLKEM768`（`0x11ec`）同样仅作用于回落时新建的 REALITY `ClientHello`．该指纹包括 GREASE、17 个随机排列的扩展、ML-DSA 签名算法、`trust_anchors` `0xca34`、ALPS `0x44cd`、GREASE ECH `0xfe0d` 和假 CCS．
 
 ### XUDP 复用模型

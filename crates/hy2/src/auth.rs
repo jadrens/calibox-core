@@ -172,7 +172,7 @@ async fn peek_stream(
 
 // Keep the HTTP/3 control streams alive, but give subsequent bidirectional
 // streams directly to the HY2 frame reader once authentication succeeds.
-// With `enable-zero-rtt`, non-HTTP/3 `0x401` TCP streams arriving before `/auth`
+// With `send-earlydata`, non-HTTP/3 `0x401` TCP streams arriving before `/auth`
 // are held until `/auth` succeeds and handed back to `server` with their prefix.
 pub async fn server(
     conn: &Connection,
@@ -197,7 +197,7 @@ pub async fn server(
             accepted = conn.accept_bi(), if !accept_closed && h3_bi_tx.capacity() > 0 && peek_tasks.len() < MAX_EARLY_PENDING => {
                 match accepted {
                     Ok((send, recv)) => {
-                        if !config.ext.enable_zero_rtt {
+                        if !config.ext.send_earlydata {
                             let _ = h3_bi_tx.try_send(Ok(ServerBidi::new(send, recv, Bytes::new())));
                         } else {
                             let rx = authed_rx.clone();

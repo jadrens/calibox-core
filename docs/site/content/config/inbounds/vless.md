@@ -47,7 +47,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-tls-server -->
         # alpn: [h2, http/1.1]                      # 默认：无
-        # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical ws
@@ -65,7 +65,7 @@ tag: inbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical wss
@@ -87,7 +87,7 @@ tag: inbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
         tls:                                          # wss 必填
           <!-- quote: yaml-tls-server -->
           # alpn: [http/1.1]                          # 默认：无
@@ -113,7 +113,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-server -->
-        # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
         tls:                                          # 默认：无，使用明文 HTTP
           <!-- quote: yaml-tls-server -->
           alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
@@ -183,7 +183,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
@@ -220,7 +220,7 @@ VLESS 内层加密方式．默认为 `none`．
 - `<票据>`：客户端可以用 0-RTT 恢复的时长，如 `600s` 或 `100-500s`．
 - `<密钥>`：X25519 私钥或 ML-KEM-768 种子，使用 Base64URL 编码．多个密钥用 `.` 分隔．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否允许通过 XUDP 转发 UDP．默认为 `true`．
 
@@ -250,7 +250,7 @@ transport:
 
 以下字段可用于除 `adtp-*` 以外所有类型的 `config`：
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
 
@@ -344,7 +344,7 @@ transport:
   config:
     <!-- quote: yaml-tls-server -->
     # alpn: [h2, http/1.1]                      # 默认：无
-    # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`certs`**: `对象列表`
@@ -377,7 +377,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 **`path`**: `string`
@@ -414,7 +414,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
     tls:                                          # wss 必填
       <!-- quote: yaml-tls-server -->
       # alpn: [http/1.1]                          # 默认：无
@@ -445,7 +445,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-server -->
-    # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
     tls:                                          # 默认：无，使用明文 HTTP
       <!-- quote: yaml-tls-server -->
       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
@@ -478,20 +478,21 @@ TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`
 ```yaml
 flow: xtls-rprx-vision
 ext:
-  enable-dirtls: true                   # 启用 DirTLS
-  splice-secret: '<splice secret>'      # 两端相同
+  dirtls:
+    enable: true                        # 启用 DirTLS
+    secret: '<DirTLS secret>'           # 两端相同
   # <!-- quote: yaml-vision-seed -->
 ```
 
 `type: reality` 中不与主流协议兼容的参数．DirTLS 与 `vision-seed` 都需要用 `flow` 启用 Vision．
 
-**`enable-dirtls`**: `boolean`
+**`dirtls.enable`**: `boolean`
 
-是否启用 DirTLS．默认为 `false`，此时为标准 REALITY，与 Xray 互通．启用时两端都必须是 Calibox，并设置 `splice-secret`．
+是否启用 DirTLS．默认为 `false`，此时为标准 REALITY，与 Xray 互通．启用时两端都必须是 Calibox，并设置 `dirtls.secret`．
 
-**`splice-secret`**: `string`
+**`dirtls.secret`**: `string`
 
-DirTLS 的共享拼接密钥，两端必须一致．`enable-dirtls: true` 时必填．关闭 DirTLS 时可以保留，不起作用．
+DirTLS 的共享密钥，两端必须一致．`dirtls.enable: true` 时必填．关闭 DirTLS 时可以保留，不起作用．
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

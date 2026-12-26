@@ -55,9 +55,9 @@ pub enum Masquerade {
     #[serde(rename = "proxy", rename_all = "kebab-case")]
     Proxy {
         url: String,
-        #[serde(default, rename = "enable-rewrite-host")]
+        #[serde(default, rename = "rewrite-host")]
         rewrite_host: bool,
-        #[serde(default, rename = "enable-x-forwarded")]
+        #[serde(default, rename = "x-forwarded")]
         x_forwarded: bool,
         #[serde(default, rename = "disable-cert-verify")]
         insecure: bool,
@@ -155,7 +155,7 @@ impl Masquerade {
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Ext {
-    pub enable_zero_rtt: bool,
+    pub send_earlydata: bool,
     /// Ports to hop between, such as `20000-20100,443`. The server listens on them too.
     pub hop_ports: Option<String>,
     /// Seconds between hops, 30 unless set. Only for clients.

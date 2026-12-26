@@ -295,11 +295,11 @@ api:
 dns:
   enable: true
   listen: '{dns_addr}'
-  enable-ipv6: false
+  ipv6: false
   hosts:
     enable: true
-    enable-system: false
-    enable-config: true
+    use-system: false
+    use-config: true
     entries:
       mitm.test: 127.0.0.1
       passthrough.test: 127.0.0.1
@@ -742,11 +742,11 @@ api:
 dns:
   enable: true
   listen: '{dns_addr}'
-  enable-ipv6: false
+  ipv6: false
   hosts:
     enable: true
-    enable-system: false
-    enable-config: true
+    use-system: false
+    use-config: true
     entries:
       mitm.test: 127.0.0.1
       passthrough.test: 127.0.0.1
@@ -963,11 +963,11 @@ api:
 dns:
   enable: true
   listen: '{dns_addr}'
-  enable-ipv6: false
+  ipv6: false
   hosts:
     enable: true
-    enable-system: false
-    enable-config: true
+    use-system: false
+    use-config: true
     entries:
       mitm.test: 127.0.0.1
       first.test: 127.0.0.1

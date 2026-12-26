@@ -127,7 +127,7 @@ impl Default for SsTransport {
 pub struct Inbound {
     pub cipher: String,
     pub password: String,
-    #[serde(default = "default_udp", rename = "enable-udp")]
+    #[serde(default = "default_udp", rename = "allow-udp")]
     pub udp: bool,
     #[serde(default)]
     pub transport: WithTfo<OrAdtp<SsTransport, calibox_adtp::ServerConfig>>,
@@ -151,7 +151,7 @@ pub struct Proxy {
     pub port: u16,
     pub cipher: String,
     pub password: String,
-    #[serde(default = "default_udp", rename = "enable-udp")]
+    #[serde(default = "default_udp", rename = "allow-udp")]
     pub udp: bool,
     #[serde(default)]
     pub transport: WithTfo<OrAdtp<SsTransport, calibox_adtp::ClientConfig>>,

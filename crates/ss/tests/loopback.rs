@@ -147,7 +147,7 @@ fn strict_config() -> Result<()> {
         "password": ss2022_key,
         "transport": {
             "type": "tcp-plug-obfs",
-            "config": {"mode": "tls", "host": "example.com", "enable-tfo": true}
+            "config": {"mode": "tls", "host": "example.com", "tfo": true}
         },
         "udp-over-tcp": {"enabled": true, "version": 2}
     });

@@ -44,7 +44,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-tls-client -->
         # alpn: [h2, http/1.1]                      # Default: none
-        # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
 ```
 
 ```yaml typical ws
@@ -62,7 +62,7 @@ tag: outbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
 ```
 
 ```yaml typical wss
@@ -82,7 +82,7 @@ tag: outbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
         tls:                                          # Default: {}
           <!-- quote: yaml-tls-client -->
           # alpn: [http/1.1]                          # Default: none
@@ -106,7 +106,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-client -->
-        # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
         tls:                                          # Default: none, plain HTTP
           <!-- quote: yaml-tls-client -->
           alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -176,7 +176,7 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
 ```
 
 Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -246,7 +246,7 @@ How XUDP sessions are reused. Default value is `source`. Available values:
 
 The maximum number of XUDP sessions. Default value is `16`. The valid range is `1–65535`. This option is only valid when `xudp-reuse-mode` is set to `multi-session`.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 
@@ -276,7 +276,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*`:
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
 
@@ -319,7 +319,7 @@ The flow control mode. It must match the one that the server has for this user. 
 - `xtls-rprx-vision`: Vision, blocks UDP/443.
 - `xtls-rprx-vision-udp443`: Vision, allows UDP/443.
 
-**`enable-x25519mlkem768`**: `boolean`
+**`x25519mlkem768`**: `boolean`
 
 Whether to offer the X25519MLKEM768 hybrid key exchange first in the ClientHello. Default value is `true`.
 
@@ -358,7 +358,7 @@ transport:
   config:
     <!-- quote: yaml-tls-client -->
     # alpn: [h2, http/1.1]                      # Default: none
-    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`server-name`**: `string`
@@ -399,7 +399,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -434,7 +434,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
     tls:                                          # Default: {}
       <!-- quote: yaml-tls-client -->
       # alpn: [http/1.1]                          # Default: none
@@ -463,7 +463,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-client -->
-    # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
     tls:                                          # Default: none, plain HTTP
       <!-- quote: yaml-tls-client -->
       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -496,20 +496,21 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 ```yaml
 flow: xtls-rprx-vision
 ext:
-  enable-dirtls: true                   # Turn on DirTLS
-  splice-secret: '<splice secret>'      # Same on both ends
+  dirtls:
+    enable: true                        # Turn on DirTLS
+    secret: '<DirTLS secret>'           # Same on both ends
   # <!-- quote: yaml-vision-seed -->
 ```
 
 Settings of `type: reality` that are not compatible with mainstream protocols. DirTLS and `vision-seed` need Vision, which `flow` turns on.
 
-**`enable-dirtls`**: `boolean`
+**`dirtls.enable`**: `boolean`
 
-Whether to use DirTLS. Default value is `false`, which is standard REALITY and works with Xray. DirTLS needs Calibox on both ends and `splice-secret`.
+Whether to use DirTLS. Default value is `false`, which is standard REALITY and works with Xray. DirTLS needs Calibox on both ends and `dirtls.secret`.
 
-**`splice-secret`**: `string`
+**`dirtls.secret`**: `string`
 
-The shared splice secret of DirTLS. It must be the same on both ends. Required with `enable-dirtls: true`. It can stay in place while DirTLS is off, and then has no effect.
+The shared secret of DirTLS. It must be the same on both ends. Required with `dirtls.enable: true`. It can stay in place while DirTLS is off, and then has no effect.
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

@@ -151,7 +151,7 @@ pub fn prepare_with_listener(
     };
     let fallback = config.fallback.clone();
     let fallback_for_alpn = config.fallback_for_alpn.clone();
-    let enable_udp = config.enable_udp;
+    let allow_udp = config.allow_udp;
     let congestion: Option<Congestion> = config.congestion.map(|c| c.with_name("inbound", &name));
 
     Ok(async move {
@@ -175,7 +175,7 @@ pub fn prepare_with_listener(
                     name,
                     acceptor,
                     auth,
-                    enable_udp,
+                    allow_udp,
                     padding,
                     fallback,
                     fallback_for_alpn,
@@ -197,7 +197,7 @@ async fn handle_connection(
     inbound_name: String,
     acceptor: Option<TlsAcceptor>,
     auth: Arc<AuthTable>,
-    enable_udp: bool,
+    allow_udp: bool,
     padding: Arc<PaddingFactory>,
     fallback: Option<FallbackTarget>,
     fallback_for_alpn: Option<BTreeMap<String, FallbackTarget>>,
@@ -273,7 +273,7 @@ async fn handle_connection(
         inbound_name,
         peer,
         user_index,
-        enable_udp,
+        allow_udp,
         padding,
         handler,
     )

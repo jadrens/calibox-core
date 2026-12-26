@@ -359,7 +359,7 @@ pub struct Group {
     #[serde(rename = "type")]
     pub kind: String,
     pub proxies: Vec<String>,
-    #[serde(default, rename = "enable-hidden")]
+    #[serde(default, rename = "hide-and-seek")]
     pub hidden: Option<bool>,
     #[serde(default)]
     pub icon: Option<String>,
@@ -371,7 +371,7 @@ pub struct Group {
     pub interval: Option<GroupInterval>,
     #[serde(default)]
     pub timeout: Option<u64>,
-    #[serde(default, rename = "enable-lazy")]
+    #[serde(default, rename = "lazy-tester")]
     pub lazy: Option<bool>,
     #[serde(
         default,
@@ -1593,7 +1593,7 @@ impl Groups {
     }
 
     /// Resolve a group chain for an actual connection flow. Advances `round-robin`, updates
-    /// `sticky-sessions`, and triggers `enable-lazy` health checks when due.
+    /// `sticky-sessions`, and triggers `lazy-tester` health checks when due.
     pub fn chains_for_flow(&self, target: &str, flow: FlowKey<'_>) -> Result<Vec<String>> {
         let (path, wake) = self.chains_inner(target, flow, true, true)?;
         if wake && let Some(hook) = self.wake_hook.read().clone() {
@@ -2323,7 +2323,7 @@ mod tests {
             "name": "lazy-auto",
             "type": "url-test",
             "proxies": ["n1", "n2"],
-            "enable-lazy": true,
+            "lazy-tester": true,
             "interval": 60
         }))
         .unwrap();

@@ -19,10 +19,10 @@ dns:
 dns:
   enable: true                                # Default: true. All options below are optional
   # listen: '127.0.0.1:1053'                  # TCP and UDP listen address. Default: 127.0.0.1:1053
-  # enable-ipv6: true                         # Answer AAAA queries. Default: true
+  # ipv6: true                                # Answer AAAA queries. Default: true
   # mode: fake-ip                             # fake-ip | redir-host. Default: fake-ip
   # prefer: default                           # default | ipv4 | ipv6. Default: default
-  # enable-dns-hijack: true                   # Hijack port 53 traffic. Default: true
+  # hijack-dns: true                          # Hijack port 53 traffic. Default: true
   # interface-name: eth0                      # Interface for upstream sockets. Default: not bound
   # fake-ip-filter:                           # Domains that get real IPs. Default: []
   #   - '+.home.arpa'
@@ -48,14 +48,14 @@ dns:
   #   algorithm: reject                       # reject | fifo | lru | lfu. Default: reject
   #   ttl: 60                                 # TTL of answers in seconds. Default: 60
   #   retention: 86400                        # Seconds to keep a mapping, at least ttl. Default: 86400
-  #   enable-sliding: true                    # Renew a mapping when it is used. Default: true
+  #   auto-sliding: true                      # Renew a mapping when it is used. Default: true
   #   capacity: 65536                         # Maximum number of domains. Default: 65536
   #   restart-ttl: 60                         # Seconds to keep mappings after an exit. Default: 60
   #   database: ./fake-ip.sqlite              # Keep mappings in this file. Default: in memory
   # hosts:
   #   enable: false                           # Use the hosts table. Default: false
-  #   enable-system: false                    # Also use the system hosts file. Default: false
-  #   enable-config: true                     # Use entries. Default: true
+  #   use-system: false                       # Also use the system hosts file. Default: false
+  #   use-config: true                        # Use entries. Default: true
   #   entries:                                # Default: {}
   #     router.example.org: '198.51.100.1'
   # lab:                                      # Only for lab:// servers in ns
@@ -76,13 +76,13 @@ The built-in DNS server. It listens on TCP and UDP at the same address. The numb
 
 **`enable`**: `boolean`
 
-Whether to enable the DNS listener, Fake-IP allocation and `hosts`. Default value is `true`. `ns`, `base-ns`, `proxy-ns`, `update-ns` and `enable-dns-hijack` also work without it, see [the table](#enable-dns-hijack-matrix).
+Whether to enable the DNS listener, Fake-IP allocation and `hosts`. Default value is `true`. `ns`, `base-ns`, `proxy-ns`, `update-ns` and `hijack-dns` also work without it, see [the table](#hijack-dns-matrix).
 
 **`listen`**: `IP:port`
 
 The TCP and UDP address to listen on. Default value is `127.0.0.1:1053`. It must not conflict with an inbound or the API.
 
-**`enable-ipv6`**: `boolean`
+**`ipv6`**: `boolean`
 
 Whether to enable IPv6. Default value is `true`. When set to `false`, `ipv6-range` is cleared, `prefer: default` is used, and AAAA queries receive an empty `NOERROR` answer.
 
@@ -93,7 +93,7 @@ What clients get as the address of a domain. Default value is `fake-ip`. See the
 - `fake-ip`: an address from the [`fake-ip`](#dns-fake-ip) pools. The core restores the domain when a client connects to it.
 - `redir-host`: the real addresses, looked up with `ns`. The core remembers which domain each address was given for, so domain rules in `route` still work, and IP rules use the real address. The connection goes to the address the client chose, unless the [sniffer](/docs/config/sniffer/) overrides it. If domains share an address, the one that was looked up last counts; the sniffer can correct this.
 
-`redir-host` does not use `fake-ip`, `fake-ip-filter` and the `algorithm`, `enable-sliding`, `restart-ttl` and `database` options of `cache`.
+`redir-host` does not use `fake-ip`, `fake-ip-filter` and the `algorithm`, `auto-sliding`, `restart-ttl` and `database` options of `cache`.
 
 In both modes, the core remembers the domain of each real address it gave to a client, including domains in `fake-ip-filter` and `hosts`. It keeps up to `cache.capacity` addresses for `cache.retention` seconds, in memory only.
 
@@ -101,9 +101,9 @@ In both modes, the core remembers the domain of each real address it gave to a c
 
 Which addresses the core tries first when it connects to a domain itself, for `DIRECT` and for proxy servers. Available values: `default` (the order of the answer), `ipv4`, `ipv6`. Default value is `default`. Answers to clients are not changed.
 
-**`enable-dns-hijack`**: `boolean`
+**`hijack-dns`**: `boolean`
 
-Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `true`. With TUN, also set `ns` to servers other than `local` and `system`; see the [warning](#enable-dns-hijack-matrix).
+Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `true`. With TUN, also set `ns` to servers other than `local` and `system`; see the [warning](#hijack-dns-matrix).
 
 **`interface-name`**: `string`
 
@@ -251,7 +251,7 @@ dns:
     algorithm: lru
     ttl: 60
     retention: 86400
-    enable-sliding: true
+    auto-sliding: true
     capacity: 65536
     restart-ttl: 60
     database: ./fake-ip.sqlite
@@ -274,7 +274,7 @@ The TTL of DNS answers, in seconds. Default value is `60`. Must be `> 0`.
 
 How long a lease is kept, in seconds. Default value is `86400`. Must be `>= cache.ttl`.
 
-**`enable-sliding`**: `boolean`
+**`auto-sliding`**: `boolean`
 
 Whether a reverse lookup hit extends `retention`. Default value is `true`.
 
@@ -296,8 +296,8 @@ The path of the SQLite file, which uses WAL mode. Relative paths are resolved fr
 dns:
   hosts:
     enable: true
-    enable-system: false
-    enable-config: true
+    use-system: false
+    use-config: true
     entries:
       router.example.org: '198.51.100.1'
       dual.example.org: ['198.51.100.10', '2001:db8::10']
@@ -307,11 +307,11 @@ dns:
 
 Whether to enable the hosts table. Default value is `false`. When enabled, it takes precedence over Fake-IP.
 
-**`enable-system`**: `boolean`
+**`use-system`**: `boolean`
 
 Whether to load `/etc/hosts` at startup and on reload. On Android the file is `/system/etc/hosts`. Default value is `false`.
 
-**`enable-config`**: `boolean`
+**`use-config`**: `boolean`
 
 Whether to use `entries`. Default value is `true`. They override system hosts with the same name.
 
@@ -431,22 +431,22 @@ The bits to set with `flags-tc-z`. Default values are `true` and `false`. At lea
 
 The numbers of answer, authority and additional records in the header with `fake-counts`. Default values are `1`, `0` and `0`. At least one must be above `0` with this strategy.
 
-## `enable-dns-hijack` Matrix
+## `hijack-dns` Matrix
 
-| `enable` | `enable-dns-hijack` | Listener & Restore | Arbitrary Port 53 | TUN Local/Peer `:53` |
+| `enable` | `hijack-dns` | Listener & Restore | Arbitrary Port 53 | TUN Local/Peer `:53` |
 | :---: | :---: | --- | --- | --- |
 | `true` | `false` | On | Follows `route` | Built-in DNS |
 | `true` | `true` | On | Built-in DNS | Built-in DNS |
 | `false` | `false` | Off | Follows `route` | Untouched |
 | `false` | `true` | Off | Real IP via `ns` | Real IP via `ns` |
 
-> Warning: Avoid leaving `dns.ns` empty or setting it to `local` or `system` when TUN and `enable-dns-hijack: true` are both active. System lookups do not carry `routing-mark` and can loop.
+> Warning: Avoid leaving `dns.ns` empty or setting it to `local` or `system` when TUN and `hijack-dns: true` are both active. System lookups do not carry `routing-mark` and can loop.
 
 ## `systemd-resolved`
 
 On Linux, the core configures `systemd-resolved` when all of these conditions are met:
 
-- `proxy.tun.enable-auto-route: true` is set.
+- `proxy.tun.auto-route: true` is set.
 - `dns.enable: true` is set.
 - `/etc/resolv.conf` points to `127.0.0.53` or `127.0.0.54`.
 

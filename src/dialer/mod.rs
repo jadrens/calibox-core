@@ -37,7 +37,7 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
             ensure!(group.name != "GLOBAL", "GLOBAL cannot be a dialer group");
             ensure!(
                 !group.has_non_dialer_options(),
-                "dialer group {} only supports enable-hidden and switch-behavior",
+                "dialer group {} only supports hide-and-seek and switch-behavior",
                 group.name
             );
             if group.hidden.unwrap_or(true) {

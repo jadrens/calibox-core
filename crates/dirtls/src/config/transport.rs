@@ -47,25 +47,31 @@ where
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct RealityExt {
     #[serde(default)]
-    pub(super) enable_dirtls: bool,
-    /// Both sides of DirTLS need the same secret. It may stay here while DirTLS is off.
-    pub(super) splice_secret: Option<String>,
+    pub(super) dirtls: Dirtls,
     pub(super) vision_seed: Option<Seed>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) struct Dirtls {
+    pub(super) enable: bool,
+    /// Both sides need the same secret. It may stay here while DirTLS is off.
+    pub(super) secret: Option<String>,
 }
 
 impl RealityExt {
     pub(super) fn is_empty(&self) -> bool {
-        !self.enable_dirtls && self.splice_secret.is_none() && self.vision_seed.is_none()
+        !self.dirtls.enable && self.dirtls.secret.is_none() && self.vision_seed.is_none()
     }
 
-    /// The splice secret if DirTLS is on.
-    pub(super) fn dirtls(&mut self) -> Result<Option<String>> {
-        let secret = self.splice_secret.take();
+    /// The secret if DirTLS is on.
+    pub(super) fn dirtls_secret(&mut self) -> Result<Option<String>> {
+        let secret = self.dirtls.secret.take();
         ensure!(
-            !self.enable_dirtls || secret.is_some(),
-            "transport.config.ext.enable-dirtls requires splice-secret"
+            !self.dirtls.enable || secret.is_some(),
+            "transport.config.ext.dirtls needs a secret"
         );
-        Ok(secret.filter(|_| self.enable_dirtls))
+        Ok(secret.filter(|_| self.dirtls.enable))
     }
 }
 

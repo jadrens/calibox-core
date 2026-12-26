@@ -38,7 +38,7 @@ struct CompiledUser {
 struct ServerState {
     name: String,
     users: Arc<HashMap<Uuid, CompiledUser>>,
-    enable_udp: bool,
+    allow_udp: bool,
     auth_timeout: Duration,
     zero_rtt: bool,
     udp_idle_timeout: Duration,
@@ -98,7 +98,7 @@ pub fn prepare_with_interface(
     let state = ServerState {
         name,
         users: Arc::new(users),
-        enable_udp: config.enable_udp,
+        allow_udp: config.allow_udp,
         auth_timeout: config.effective_auth_timeout(),
         zero_rtt: config.zero_rtt_handshake,
         udp_idle_timeout: config.effective_udp_idle_timeout(),
@@ -276,7 +276,7 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
                 match data[1] {
                     CMD_HEARTBEAT => continue,
                     CMD_PACKET => {
-                        if !state.enable_udp {
+                        if !state.allow_udp {
                             continue;
                         }
                         let frame = match PacketFrame::decode_datagram(&data) {
@@ -424,7 +424,7 @@ async fn handle_uni_stream(
             Ok(())
         }
         CMD_PACKET => {
-            if !state.enable_udp {
+            if !state.allow_udp {
                 return Ok(());
             }
             let frame = PacketFrame::read_body_async(&mut uni).await?;
@@ -496,7 +496,7 @@ async fn handle_bi_stream(
 
     // Intercept sing/common/uot magic destinations on Connect streams.
     if let Some(uot_ver) = is_uot_magic(&target) {
-        if !state.enable_udp {
+        if !state.allow_udp {
             return Ok(());
         }
         return serve_uot_stream(client_stream, uot_ver, origin, state.handler.clone()).await;

@@ -81,7 +81,7 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
     let inbound: Inbound = serde_json::from_value(serde_json::json!({
         "cipher": "2022-blake3-aes-128-gcm",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "transport": {
             "type": "adtp-udp",
             "config": {
@@ -111,12 +111,12 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
         "port": listen_addr.port(),
         "cipher": "2022-blake3-aes-128-gcm",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "transport": {
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": true
+                "send-earlydata": true
             }
         }
     }))?;
@@ -200,13 +200,13 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
         "port": listen_addr.port(),
         "cipher": "2022-blake3-aes-128-gcm",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "udp-over-tcp": true,
         "transport": {
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": true
+                "send-earlydata": true
             }
         }
     }))?;
@@ -270,13 +270,13 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         .is_err()
     );
 
-    // Outbound: transport: adtp-udp + enable-udp: true + udp-over-tcp: false selects native ADTP datagrams
+    // Outbound: transport: adtp-udp + allow-udp: true + udp-over-tcp: false selects native ADTP datagrams
     let native_dgram_proxy: Proxy = serde_json::from_value(serde_json::json!({
         "server": "127.0.0.1",
         "port": 443,
         "cipher": "2022-blake3-aes-128-gcm",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "udp-over-tcp": false,
         "transport": {
             "type": "adtp-udp",
@@ -292,7 +292,7 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         "port": 443,
         "cipher": "2022-blake3-aes-128-gcm",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "udp-over-tcp-version": 3,
         "transport": {
             "type": "adtp-udp",
@@ -366,7 +366,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         let inbound: Inbound = serde_json::from_value(serde_json::json!({
             "cipher": cipher,
             "password": password,
-            "enable-udp": true
+            "allow-udp": true
         }))?;
         validate(kind, &inbound)?;
 
@@ -388,7 +388,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
             "port": listen_addr.port(),
             "cipher": cipher,
             "password": password,
-            "enable-udp": true
+            "allow-udp": true
         }))?;
         let outbound = outbound_with(kind, proxy, Default::default(), None)?;
 
@@ -443,7 +443,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         let inbound: Inbound = serde_json::from_value(serde_json::json!({
             "cipher": ss_cipher,
             "password": ss_pw,
-            "enable-udp": true,
+            "allow-udp": true,
             "transport": {
                 "type": "adtp-udp",
                 "config": {
@@ -473,7 +473,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
             "port": listen_addr.port(),
             "cipher": ss_cipher,
             "password": ss_pw,
-            "enable-udp": true,
+            "allow-udp": true,
             "transport": {
                 "type": "adtp-udp",
                 "config": {
@@ -544,7 +544,7 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
     let inbound: Inbound = serde_json::from_value(serde_json::json!({
         "cipher": "2022-blake3-chacha8-lite",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "transport": {
             "type": "adtp-udp",
             "config": {
@@ -574,13 +574,13 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
         "port": listen_addr.port(),
         "cipher": "2022-blake3-chacha8-lite",
         "password": ss_key,
-        "enable-udp": true,
+        "allow-udp": true,
         "transport": {
             "type": "adtp-udp",
             "config": {
                 "cipher": "none",
                 "psk": psk_hex,
-                "enable-zero-rtt": true,
+                "send-earlydata": true,
                 "mode": "fec",
                 "dial": 0,
                 "max-streams": 32
@@ -674,7 +674,7 @@ async fn ss_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
         let inbound: Inbound = serde_json::from_value(serde_json::json!({
             "cipher": cipher,
             "password": password,
-            "enable-udp": true,
+            "allow-udp": true,
             "transport": { "type": "adtp-udp", "config": { "replay-window-ms": 500 } }
         }))?;
         let serve = prepare_with_perf(
@@ -697,7 +697,7 @@ async fn ss_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
                 "port": path.port(),
                 "cipher": cipher,
                 "password": password,
-                "enable-udp": true,
+                "allow-udp": true,
                 "transport": { "type": "adtp-udp" }
             }))?;
             Ok(outbound_with(kind, proxy, Default::default(), None)?)

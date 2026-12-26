@@ -85,7 +85,6 @@ const SENSITIVE_KEYS: &[&str] = &[
     "private_key",
     "secret",
     "short-password",
-    "splice-secret",
     "token",
 ];
 
@@ -1735,7 +1734,7 @@ mod tests {
 
     #[test]
     fn redact_sensitive_handles_kebab_case_keys_and_hyphen_boundaries() {
-        let input = "access-token=tok1 api-key: k2 x-api-key=k3 private-key=\"pk4\" short-password=sp5 splice-secret=ss6 --password=pw7";
+        let input = "access-token=tok1 api-key: k2 x-api-key=k3 private-key=\"pk4\" short-password=sp5 secret=ss6 --password=pw7";
         let redacted = redact_sensitive(input);
         for secret in ["tok1", "k2", "k3", "pk4", "sp5", "ss6", "pw7"] {
             assert!(
@@ -1748,7 +1747,7 @@ mod tests {
         assert!(redacted.contains("x-api-key=[REDACTED]"));
         assert!(redacted.contains("private-key=\"[REDACTED]\""));
         assert!(redacted.contains("short-password=[REDACTED]"));
-        assert!(redacted.contains("splice-secret=[REDACTED]"));
+        assert!(redacted.contains(" secret=[REDACTED]"));
         assert!(redacted.contains("--password=[REDACTED]"));
     }
 

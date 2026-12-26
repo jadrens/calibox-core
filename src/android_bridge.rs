@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use calibox_config::Config;
+use calibox_config::{Config, version};
 use calibox_convert::{
     Format, Warnings, convert_clash, convert_nameservers,
     util::{ensure_object, insert_missing, is_empty_array},
@@ -1768,10 +1768,11 @@ fn validation_yaml_path(output: &Path) -> PathBuf {
 fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> Result<String> {
     ensure!(!raw.trim().is_empty(), "empty profile");
     ensure!(raw.len() <= MAX_PROFILE_BYTES, "oversized profile");
+    let raw = version::body(raw)?;
     let warnings = Warnings::default();
     // Xray and sing-box profiles become Clash profiles here, so an override always sees either
     // the Clash or the native form.
-    let mut root = calibox_convert::normalize(calibox_convert::parse_document(raw)?, &warnings)?;
+    let mut root = calibox_convert::normalize(calibox_convert::parse_document(&raw)?, &warnings)?;
     let root = &mut root;
 
     if let Some(override_text) = &opts.override_yaml
@@ -1783,7 +1784,16 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     let mut out = if Format::is_native(root) {
         adapt_native(root, opts)?
     } else {
-        convert_clash(root, &opts.convert_options(), &warnings)?
+        let converted = convert_clash(root, &opts.convert_options(), &warnings)?;
+        if version::VERSION == 1 {
+            converted
+        } else {
+            let text = to_yaml_string(&Value::Object(converted));
+            match calibox_convert::parse_document(&version::body(&text)?)? {
+                Value::Object(updated) => updated,
+                _ => bail!("the converted profile is not a mapping"),
+            }
+        }
     };
     for warning in warnings.take() {
         tracing::warn!("profile conversion: {warning}");
@@ -1798,7 +1808,7 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
         persist_obj.insert("runtime-config".to_owned(), json!(persist));
     }
 
-    let rendered = to_yaml_string(&Value::Object(out));
+    let rendered = version::header() + &to_yaml_string(&Value::Object(out));
     let mut cfg =
         Config::parse(validation_path, &rendered).context("adapted profile failed validation")?;
     let data_dir = opts
@@ -1926,14 +1936,14 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
     }
 
     let dns = ensure_object(&mut out, "dns")?;
-    dns.insert("enable-dns-hijack".to_owned(), json!(opts.dns_hijack));
+    dns.insert("hijack-dns".to_owned(), json!(opts.dns_hijack));
     if opts.defaults {
         dns.insert("enable".to_owned(), json!(true));
         insert_missing(dns, "mode", json!("fake-ip"));
         if opts.ipv6 {
-            insert_missing(dns, "enable-ipv6", json!(true));
+            insert_missing(dns, "ipv6", json!(true));
         } else {
-            dns.insert("enable-ipv6".to_owned(), json!(false));
+            dns.insert("ipv6".to_owned(), json!(false));
         }
         if is_empty_array(dns.get("ns")) {
             dns.insert(
@@ -1947,7 +1957,7 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
             dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
         }
     } else if !opts.ipv6 {
-        dns.insert("enable-ipv6".to_owned(), json!(false));
+        dns.insert("ipv6".to_owned(), json!(false));
     }
 
     if opts.vpn {
@@ -2051,12 +2061,12 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
         tun.insert("file-descriptor".to_owned(), json!(3));
         tun.insert("mtu".to_owned(), json!(DEFAULT_MTU));
         tun.insert("addresses".to_owned(), Value::Array(addresses));
-        tun.insert("enable-auto-route".to_owned(), json!(false));
-        tun.insert("enable-auto-redirect".to_owned(), json!(false));
-        tun.insert("enable-strict-route".to_owned(), json!(false));
-        tun.insert("enable-auto-route-lan".to_owned(), json!(false));
+        tun.insert("auto-route".to_owned(), json!(false));
+        tun.insert("auto-redirect".to_owned(), json!(false));
+        tun.insert("strict-route".to_owned(), json!(false));
+        tun.insert("auto-route-lan".to_owned(), json!(false));
         for key in [
-            "enable-endpoint-independent-nat",
+            "fullcone",
             "forward-icmp",
             "max-tcp-sessions",
             "max-udp-sessions",
@@ -2102,7 +2112,7 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
     } else {
         insert_missing(&mut tun, "stack", json!("mixed"));
     }
-    insert_missing(&mut tun, "enable-auto-route", json!(true));
+    insert_missing(&mut tun, "auto-route", json!(true));
     insert_missing(&mut tun, "routing-mark", json!(DEFAULT_ROUTING_MARK));
     if !opts.ipv6 {
         if let Some(Value::Array(addrs)) = tun.get_mut("addresses") {
@@ -2123,7 +2133,10 @@ fn apply_geox_updates(out: &mut Map<String, Value>, geox: &BTreeMap<String, Stri
     for kind in ["geoip", "geosite", "asn"] {
         if let Some(url) = geox.get(kind) {
             let updates = ensure_object(ensure_object(out, "config")?, "updates")?;
-            ensure_object(updates, kind)?.insert("url".to_owned(), json!(url));
+            let source = ensure_object(updates, kind)?;
+            if source.insert("url".to_owned(), json!(url)).is_none() {
+                source.entry("interval").or_insert(json!(0));
+            }
         }
     }
     Ok(())
@@ -2485,7 +2498,6 @@ route:
         let native_with_auto = r#"
 config:
   updates:
-    enable-auto: true
     geoip:
       url: 'https://old.example/geoip.dat'
       interval: 6h
@@ -2518,7 +2530,6 @@ route:
         )
         .unwrap();
         let preserved_cfg = Config::parse(Path::new("cfg.yaml"), &preserved_yaml).unwrap();
-        assert!(preserved_cfg.config.updates.enable_auto);
         assert_eq!(hours(&preserved_cfg), [("geoip", 6), ("geosite", 12)]);
         assert_eq!(
             preserved_cfg
@@ -2552,7 +2563,6 @@ rules:
         )
         .unwrap();
         let clash_geo_cfg = Config::parse(Path::new("cfg.yaml"), &clash_geo_yaml).unwrap();
-        assert!(clash_geo_cfg.config.updates.enable_auto);
         assert_eq!(
             hours(&clash_geo_cfg),
             [("geoip", 48), ("geosite", 48), ("asn", 48)]
@@ -2598,15 +2608,15 @@ outbounds:
 dns:
   enable: true
   mode: fake-ip
-  enable-ipv6: true
-  enable-dns-hijack: true
+  ipv6: true
+  hijack-dns: true
   ns: ['udp://223.5.5.5']
 proxy:
   tun:
     inbound: mixed-in
     stack: mixed
-    enable-auto-route: true
-    enable-endpoint-independent-nat: true
+    auto-route: true
+    fullcone: true
     forward-icmp: route
     max-tcp-sessions: 4096
     max-udp-sessions: 1024

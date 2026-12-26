@@ -20,7 +20,7 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -45,7 +45,7 @@ tag: outbounds
         mode: http                            # http | tls. Default: http
         host: cover.example.org               # Domain to show. Default: server
         uri: /                                # Path for http. Default: /
-        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -74,7 +74,7 @@ tag: outbounds
         tls: false                            # Default: false
         disable-cert-verify: false            # Accept any certificate. Default: false
         # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
-        # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -215,7 +215,7 @@ openssl rand -base64 16
 
 A reference to an entry in the top-level [`users`](/docs/config/users/), whose `password` is used. Optional. Cannot be used with `password`.
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 Whether to enable UDP. Default value is `true`.
 
@@ -256,7 +256,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
 
@@ -269,7 +269,7 @@ transport:
     mode: http                            # http | tls. Default: http
     host: cover.example.org               # Domain to show. Default: server
     uri: /                                # Path for http. Default: /
-    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`mode`**: `string`
@@ -306,7 +306,7 @@ transport:
     tls: false                            # Default: false
     disable-cert-verify: false            # Accept any certificate. Default: false
     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
-    # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
 ```
 
 **`host`**: `string`

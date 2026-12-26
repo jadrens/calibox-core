@@ -10,7 +10,7 @@
 
 本地绑定的地址与源端口．可选．
 
-**`enable-zero-rtt`**: `boolean`
+**`send-earlydata`**: `boolean`
 
 是否在握手完成前发送首包数据，使新连接少用一个 RTT．只包括以 TLS `ClientHello` 开头的流和 UDP 数据报，原因见[首包数据](/docs/protocols/adtp/#shou-bao-shu-ju-0-rtt)．默认为 `true`，在 `adtp-udp-quic` 上默认为 `false`，因为它会改变[连接的外形](/docs/protocols/adtp/#adtp-udp-quic-de-wei-zhuang)．
 

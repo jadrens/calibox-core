@@ -21,10 +21,11 @@ flow: xtls-rprx-vision                  # Vision，唯一可用的值．默认�
 #       rate: 1 MiB/s                   # 默认：不限速
 #       burst-rate: 2 MiB/s             # 默认：同 rate
 #     txcap: { rate: 16 Mbps }          # 发往访问者方向的限速．默认：无
-# enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
+# tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
 # tcp-congestion:                       # 默认：使用 DirTLS 时为以下值，否则为系统设置
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # 其他实现不支持的参数，需要 Vision．默认：无
-#   enable-dirtls: false                # 启用 DirTLS．默认：false
-#   splice-secret: '<splice secret>'    # 与客户端相同．启用 DirTLS 时必填
+#   dirtls:
+#     enable: false                     # 启用 DirTLS．默认：false
+#     secret: '<DirTLS secret>'         # 与客户端相同．启用 DirTLS 时必填
 #   <!-- quote: yaml-vision-seed -->

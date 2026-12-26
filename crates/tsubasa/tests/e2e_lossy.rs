@@ -450,7 +450,7 @@ async fn run_udp_loopback(obfs: bool) {
         password: Some("test-secret-password".into()),
         obfs,
         tail_repair: true,
-        enable_udp: true,
+        allow_udp: true,
         idle_timeout: Some(30),
         ..Default::default()
     };
@@ -467,7 +467,7 @@ async fn run_udp_loopback(obfs: bool) {
         password: "test-secret-password".into(),
         obfs,
         tail_repair: true,
-        enable_udp: true,
+        allow_udp: true,
         idle_timeout: Some(30),
         ..Default::default()
     };

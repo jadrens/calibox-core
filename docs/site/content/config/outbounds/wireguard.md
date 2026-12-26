@@ -33,7 +33,7 @@ outbounds:
     # mtu: 1420                                 # 隧道内的最大包长，1280-9000．默认：1420
     # persistent-keepalive: 0                   # 保活间隔秒数．默认：0，不发送
     # reserved: [0, 0, 0]                       # 三个字节，仅在服务商要求时填写．默认：[0, 0, 0]
-    # enable-udp: true                          # 默认：true
+    # allow-udp: true                           # 默认：true
     <!-- quote: yaml-dial -->
 ```
 
@@ -127,6 +127,6 @@ WireGuard 出站．它自带 TCP/IP 协议栈，不需要 root，也不创建网
 
 三个 `0–255` 的字节，用于替换每个报文的保留字节．默认为 `[0, 0, 0]`．仅在服务商要求时填写．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．

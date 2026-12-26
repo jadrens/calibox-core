@@ -33,7 +33,7 @@ inbounds:
       - uuid: '<uuid>'                          # 必填
         password: '<password>'                  # 默认：空
       # - user: alice                           # 或引用顶层 users
-    # enable-udp: true                          # 转发 UDP．默认：true
+    # allow-udp: true                           # 转发 UDP．默认：true
     # udp-idle-timeout: 60s                     # UDP 会话的空闲超时．默认：60s
     # auth-timeout: 3s                          # 必须在此时间内完成认证．默认：3s
     # congestion-control: cubic                 # cubic | bbr | new_reno．默认：cubic
@@ -72,7 +72,7 @@ TUIC v5 入站，基于 QUIC，监听 UDP 端口．客户端使用哪种 UDP 转
 
 用户列表．必填，不能为空．每一项填写 `uuid` 和可选的 `password`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)．`uuid` 不能重复．
 
-**`enable-udp`**: `boolean`
+**`allow-udp`**: `boolean`
 
 是否支持转发 UDP．默认为 `true`．
 

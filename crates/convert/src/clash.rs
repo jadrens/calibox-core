@@ -65,12 +65,10 @@ pub fn convert_clash(
         }
     }
     if let Some(unified) = yaml_bool(clash.get("unified-delay")) {
-        core_cfg.insert("enable-unified-delay".to_owned(), json!(unified));
+        core_cfg.insert("test-semirtt".to_owned(), json!(unified));
     }
     let mut clash_updates = Map::new();
-    if let Some(auto_geo) = yaml_bool(clash.get("geo-auto-update")) {
-        clash_updates.insert("enable-auto".to_owned(), json!(auto_geo));
-    }
+    let auto_geo = yaml_bool(clash.get("geo-auto-update")) == Some(true);
     let clash_geo_hours = match clash.get("geo-update-interval") {
         Some(Value::Number(n)) => n.as_u64(),
         Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
@@ -86,7 +84,9 @@ pub fn convert_clash(
                 .filter(|u| is_valid_clash_update_url(u));
             let Some(url) = url else { continue };
             let mut source = json!({ "url": url });
-            if let Some(hours) = clash_geo_hours {
+            if !auto_geo {
+                source["interval"] = json!(0);
+            } else if let Some(hours) = clash_geo_hours {
                 source["interval"] = json!(format!("{hours}h"));
             }
             clash_updates.insert(kind.to_owned(), source);
@@ -592,7 +592,7 @@ fn copy_tfo(
     }
     match transport["config"].as_object_mut() {
         Some(config) if !plugin => {
-            config.insert("enable-tfo".to_owned(), json!(true));
+            config.insert("tfo".to_owned(), json!(true));
         }
         _ => warnings.push(format!(
             "proxy {name:?}: ignored tfo; the plugin makes the connection"
@@ -686,7 +686,7 @@ fn convert_vless_proxy(
     dst.insert("port".to_owned(), json!(port));
     dst.insert("uuid".to_owned(), json!(uuid));
     if let Some(udp) = yaml_bool(src.get("udp")) {
-        dst.insert("enable-udp".to_owned(), json!(udp));
+        dst.insert("allow-udp".to_owned(), json!(udp));
     }
     if let Some(enc) = src
         .get("encryption")
@@ -755,8 +755,10 @@ fn convert_vless_proxy(
             sec_cfg.insert(
                 "ext".to_owned(),
                 json!({
-                "enable-dirtls": splice_enabled && flow.is_some(),
-                "splice-secret": splice_secret,
+                    "dirtls": {
+                        "enable": splice_enabled && flow.is_some(),
+                        "secret": splice_secret,
+                    },
                 }),
             );
         }
@@ -767,7 +769,7 @@ fn convert_vless_proxy(
             sec_cfg.insert("short-id".to_owned(), json!(sid));
         }
         if let Some(hybrid) = yaml_bool(reality.get("support-x25519mlkem768")) {
-            sec_cfg.insert("enable-x25519mlkem768".to_owned(), json!(hybrid));
+            sec_cfg.insert("x25519mlkem768".to_owned(), json!(hybrid));
         }
         if let Some(verify) = reality
             .get("mldsa65-verify")
@@ -1138,7 +1140,7 @@ fn convert_hy2_proxy(
         }
     }
     if let Some(udp) = yaml_bool(src.get("udp")) {
-        dst.insert("enable-udp".to_owned(), json!(udp));
+        dst.insert("allow-udp".to_owned(), json!(udp));
     }
     if let Some(skip) = skip_cert {
         tls.insert("disable-cert-verify".to_owned(), json!(skip));
@@ -1312,7 +1314,7 @@ fn convert_anytls_proxy(
     dst.insert("password".to_owned(), json!(password));
 
     if let Some(udp) = yaml_bool(src.get("udp")) {
-        dst.insert("enable-udp".to_owned(), json!(udp));
+        dst.insert("allow-udp".to_owned(), json!(udp));
     }
     if yaml_bool(src.get("tfo")) == Some(true) {
         warnings.push(format!(
@@ -1487,7 +1489,7 @@ fn convert_tuic_proxy(
         dst.insert("password".to_owned(), json!(pw));
     }
     if let Some(udp) = yaml_bool(src.get("udp")) {
-        dst.insert("enable-udp".to_owned(), json!(udp));
+        dst.insert("allow-udp".to_owned(), json!(udp));
     }
     // Match Mihomo (`adapter/outbound/tuic.go`): `udp-over-stream: true` takes precedence over `udp-relay-mode`.
     if uos {
@@ -1743,7 +1745,7 @@ fn convert_ss_proxy(
     dst.insert("cipher".to_owned(), json!(cipher));
     dst.insert("password".to_owned(), json!(password));
     if let Some(udp) = yaml_bool(src.get("udp")) {
-        dst.insert("enable-udp".to_owned(), json!(udp));
+        dst.insert("allow-udp".to_owned(), json!(udp));
     }
     if let Some(plugin) = src
         .get("plugin")
@@ -2062,11 +2064,9 @@ fn convert_groups(
             }
         };
         let hidden = if kind == "dialer" {
-            yaml_bool(group.get("hidden")).or_else(|| yaml_bool(group.get("enable-hidden")))
-        } else {
             yaml_bool(group.get("hidden"))
-                .or_else(|| yaml_bool(group.get("enable-hidden")))
-                .filter(|&b| b)
+        } else {
+            yaml_bool(group.get("hidden")).filter(|&b| b)
         };
         let icon = if kind != "dialer" {
             group
@@ -2115,10 +2115,8 @@ fn convert_groups(
                     warnings.push(format!("group {name:?}: ignored invalid timeout"));
                 }
             }
-            if let Some(lazy) =
-                yaml_bool(group.get("lazy")).or_else(|| yaml_bool(group.get("enable-lazy")))
-            {
-                options.insert("enable-lazy".to_owned(), json!(lazy));
+            if let Some(lazy) = yaml_bool(group.get("lazy")) {
+                options.insert("lazy-tester".to_owned(), json!(lazy));
             }
             if let Some(raw_exp) = group.get("expected-status").and_then(scalar_as_string) {
                 let trimmed = raw_exp.trim();
@@ -2287,7 +2285,7 @@ fn convert_groups(
             obj.insert("type".to_owned(), json!(g.kind));
             obj.insert("proxies".to_owned(), json!(g.proxies));
             if let Some(hidden) = g.hidden {
-                obj.insert("enable-hidden".to_owned(), json!(hidden));
+                obj.insert("hide-and-seek".to_owned(), json!(hidden));
             }
             if let Some(icon) = g.icon {
                 obj.insert("icon".to_owned(), json!(icon));
@@ -2544,8 +2542,8 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
             .or_else(|| yaml_bool(clash.get("ipv6")))
             .unwrap_or(true)
     };
-    dns.insert("enable-ipv6".to_owned(), json!(ipv6));
-    dns.insert("enable-dns-hijack".to_owned(), json!(opts.dns_hijack));
+    dns.insert("ipv6".to_owned(), json!(ipv6));
+    dns.insert("hijack-dns".to_owned(), json!(opts.dns_hijack));
 
     if let Some(raw_listen) = clash_dns
         .and_then(|d| d.get("listen"))
@@ -2670,7 +2668,7 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         if !entries.is_empty() {
             dns.insert(
                 "hosts".to_owned(),
-                json!({ "enable": true, "enable-config": true, "entries": entries }),
+                json!({ "enable": true, "use-config": true, "entries": entries }),
             );
         }
     }
@@ -2774,9 +2772,9 @@ fn convert_sniffer(value: Option<&Value>) -> Option<Map<String, Value>> {
     let mut dst = Map::new();
     for (src_key, dst_key) in [
         ("enable", "enable"),
-        ("parse-pure-ip", "enable-parse-pure-ip"),
-        ("force-dns-mapping", "enable-force-dns-mapping"),
-        ("override-destination", "enable-override-destination"),
+        ("parse-pure-ip", "parse-pure-ip"),
+        ("force-dns-mapping", "force-dns-mapping"),
+        ("override-destination", "override-dest"),
     ] {
         if let Some(b) = yaml_bool(src.get(src_key)) {
             dst.insert(dst_key.to_owned(), json!(b));
@@ -2823,7 +2821,7 @@ fn convert_sniffer(value: Option<&Value>) -> Option<Map<String, Value>> {
                 }
             }
             if let Some(ov) = yaml_bool(cfg_obj.get("override-destination")) {
-                proto_dst.insert("enable-override-destination".to_owned(), json!(ov));
+                proto_dst.insert("override-dest".to_owned(), json!(ov));
             }
             mapped.insert(key, Value::Object(proto_dst));
         }
@@ -2986,7 +2984,7 @@ proxies:
         assert_eq!(clash_conv.format, crate::Format::Clash);
         let node = &clash_conv.config["outbounds"][0];
         assert_eq!(node["type"], json!("anytls"));
-        assert_eq!(node["enable-udp"], json!(true));
+        assert_eq!(node["allow-udp"], json!(true));
         assert_eq!(node["min-idle-session"], json!(3));
         assert_eq!(node["idle-session-timeout"], json!(40));
         assert_eq!(node["disable-reuse"], json!(true));

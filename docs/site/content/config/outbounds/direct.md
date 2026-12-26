@@ -20,7 +20,7 @@ outbounds:
   - name: DIRECT                                # 名称，不能重复，DIRECT 覆盖内置节点．必填
     type: direct                                # 必填
     <!-- quote: yaml-bind -->
-    # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # 默认：系统设置
@@ -53,7 +53,7 @@ outbounds:
 
 覆盖进程级的 `SO_MARK`．可选．取值范围为 `1–2147483647`．
 
-**`enable-tfo`**: `boolean`
+**`tfo`**: `boolean`
 
 是否启用 TCP Fast Open．默认为 `false`．在 Linux 和 Android 上使用 `TCP_FASTOPEN_CONNECT`．
 
@@ -71,7 +71,7 @@ RFC 8305 双栈并发拨号参数．可选，默认启用．
 happy-eyeballs:
   enable: true
   try-delay-ms: 250
-  enable-prioritize-ipv6: true
+  ipver-prefer: ipv6
   interleave: 1
   max-concurrent-try: 4
 ```
@@ -84,9 +84,9 @@ happy-eyeballs:
 
 相邻两次并发尝试的间隔，单位为 ms．默认为 `250`，取值范围为 `10–5000`．
 
-**`enable-prioritize-ipv6`**: `boolean`
+**`ipver-prefer`**: `string`
 
-是否优先使用 IPv6，设为 `false` 时优先使用 IPv4．可选，省略时跟随 `dns.prefer`．
+先尝试哪种地址，可选值为 `ipv4` 和 `ipv6`．可选，省略时跟随 `dns.prefer`．
 
 **`interleave`**: `integer`
 

@@ -235,7 +235,7 @@ async fn check_dns_switches(enable: bool, hijack: bool) -> Result<()> {
 dns:
   enable: {enable}
   mode: fake-ip
-  enable-dns-hijack: {hijack}
+  hijack-dns: {hijack}
   proxy-ns: ['https://127.0.0.1:8443/private/dns-query']
   listen: '{resolver}'
   cache: {{database: leases.db}}
@@ -337,18 +337,18 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
         (", stack: gvisor", false),
         (", stak: mixed", false),
         (", stack: system, addresses: []", false),
-        (", enable-auto-route: true, addresses: []", false),
+        (", auto-route: true, addresses: []", false),
         (", route-exclude-address: [172.31.0.0/16]", false),
         (
-            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [0.0.0.0/0]",
+            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [0.0.0.0/0]",
             false,
         ),
         (
-            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: ['fd31::/64']",
+            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: ['fd31::/64']",
             false,
         ),
         (
-            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [172.31.0.0/16]",
+            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [172.31.0.0/16]",
             true,
         ),
         (
@@ -361,7 +361,7 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
         ),
         (", file-descriptor: 3, stack: mixed, addresses: []", false),
         (
-            ", file-descriptor: 3, stack: mixed, enable-auto-route: true",
+            ", file-descriptor: 3, stack: mixed, auto-route: true",
             false,
         ),
     ] {
@@ -868,7 +868,6 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
                     r#"config:
   data-dir: ./state
   updates:
-    enable-auto: true
     ui:
       url: 'http://{update_addr}/ui.zip'
       interval: 1s
@@ -926,16 +925,16 @@ route:
         assert!(ui_resp2.contains("<h1>auto-v2</h1>"), "got: {ui_resp2}");
         assert!(hits.load(Ordering::SeqCst) >= 2);
 
-        // 3. Hot-reloading enable-auto / interval with identical update URLs succeeds,
+        // 3. Hot-reloading interval with identical update URLs succeeds,
         //    whereas changing an update URL at runtime is still rejected.
         let reload_ok_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/ui.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'http://{update_addr}/ui.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let ok_body = serde_json::json!({ "payload": reload_ok_yaml }).to_string();
         api(api_addr, "PUT", "/configs", &ok_body).await?;
 
         let reload_bad_url_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/evil.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'http://{update_addr}/evil.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let bad_body = serde_json::json!({ "payload": reload_bad_url_yaml }).to_string();
         let mut conn = TcpStream::connect(api_addr).await?;

@@ -8,14 +8,21 @@ use std::{
 };
 use tokio::net::TcpStream;
 
+/// Which addresses to try first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IpVersion {
+    Ipv4,
+    Ipv6,
+}
+
 /// The `happy-eyeballs` section.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct HappyEyeballsOptions {
     pub enable: bool,
     pub try_delay_ms: u64,
-    #[serde(rename = "enable-prioritize-ipv6")]
-    pub prioritize_ipv6: Option<bool>,
+    pub ipver_prefer: Option<IpVersion>,
     pub interleave: usize,
     pub max_concurrent_try: usize,
 }
@@ -25,7 +32,7 @@ impl Default for HappyEyeballsOptions {
         Self {
             enable: true,
             try_delay_ms: 250,
-            prioritize_ipv6: None,
+            ipver_prefer: None,
             interleave: 1,
             max_concurrent_try: 4,
         }
@@ -55,7 +62,7 @@ impl HappyEyeballsOptions {
     pub fn resolve(&self) -> Option<HappyEyeballs> {
         self.enable.then(|| HappyEyeballs {
             try_delay: Duration::from_millis(self.try_delay_ms),
-            prioritize_ipv6: self.prioritize_ipv6,
+            prioritize_ipv6: self.ipver_prefer.map(|v| v == IpVersion::Ipv6),
             interleave: self.interleave,
             max_concurrent_try: self.max_concurrent_try,
         })

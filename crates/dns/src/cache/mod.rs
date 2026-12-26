@@ -37,7 +37,7 @@ pub struct Cache {
     pub ttl: u32,
     pub retention: u32,
     pub capacity: u32,
-    #[serde(rename(deserialize = "enable-sliding"))]
+    #[serde(rename(deserialize = "auto-sliding"))]
     pub sliding: bool,
     #[serde(rename = "restart-ttl", default = "default_restart_ttl")]
     pub restart_ttl: u32,

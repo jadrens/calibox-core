@@ -720,7 +720,7 @@ async fn bench_vless_over_adtp(
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": true
+                "send-earlydata": true
             }
         }
     }))?;
@@ -796,7 +796,7 @@ async fn bench_ss2022_over_adtp(
             "type": "adtp-udp",
             "config": {
                 "psk": psk_hex,
-                "enable-zero-rtt": true
+                "send-earlydata": true
             }
         }
     }))?;

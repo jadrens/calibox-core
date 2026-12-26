@@ -143,7 +143,7 @@ Different destinations are never mixed up. In `hy2`, the client also sends a ses
 ### What never reaches `route`
 
 - Traffic that bypasses TUN, such as `route-exclude-address`, `exclude-uid` and, by default, the local network.
-- DNS queries that the core answers itself, see [`enable-dns-hijack`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
+- DNS queries that the core answers itself, see [`hijack-dns`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
 - Connections of the core itself, such as those to proxy servers.
 
 If a rule is changed through the API, open connections keep their outbound. If another outbound is selected in a group, [`switch-behavior`](/docs/config/group/) decides what happens to them.
@@ -155,7 +155,7 @@ The first matching rule decides. Information is only looked up when a connection
 | Rules | Lookup | What happens |
 | --- | --- | --- |
 | Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | `none` | Only compares what is already known |
-| Domains, if the sniffer finds them and [`enable-override-destination`](/docs/config/sniffer/) is `false` | `sniff` | Reads the first data, unless it was already read |
+| Domains, if the sniffer finds them and [`override-dest`](/docs/config/sniffer/) is `false` | `sniff` | Reads the first data, unless it was already read |
 | `UID`, `FWMARK` | `find-socket` | Finds the local socket |
 | `GID` | `find-socket`, and without eBPF also `find-process` | Finds the socket, then its process if needed |
 | `PROCESS-*` | `find-socket`, `find-process` | Finds the socket, then its process |
@@ -226,7 +226,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 | --- | --- | --- | --- |
 | `http`, `https`, `socks5`, `mixed`, and TCP of `ss` and `vless` | Yes | Yes | See below |
 | `tproxy` | Yes | Yes | UDP: yes, Linux 5.19 or later. TCP: see below |
-| TUN | The TUN device, or the real interface with `enable-auto-redirect` | Yes | See below |
+| TUN | The TUN device, or the real interface with `auto-redirect` | Yes | See below |
 | `wireguard` | No | Yes, of the packet in the tunnel | No |
 | `hy2`, UDP of `ss`, ADTP transports | No | No | No |
 
@@ -240,7 +240,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 - The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. Only the protocols that your rules name are checked. [`perf.route.find-protocol`](/docs/config/perf/#perf-route) can change when. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - Over TCP: `tls`, `ssh`, `http`, `rdp`, `smb`, `mqtt` and `postgres`. Over UDP: `quic`, `dtls`, `wireguard` and `ntp`. Over both: `bittorrent`, `stun` and `dns`. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
-- DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
+- DNS queries that the core answers itself (`dns.hijack-dns`) never reach `route`.
 
 ### Who speaks first
 

@@ -33,7 +33,7 @@ A reload keeps the TUN device if its `device`, `mtu` and `addresses` did not cha
 
 Rules, groups and outbounds work on connections, not on single packets. The network stack first turns the IP packets of the TUN into TCP connections and UDP sessions. With `auto-redirect`, TCP does not pass through the TUN device: the firewall hands it to the core directly.
 
-With [`enable-dns-hijack`](/docs/config/dns/), the DNS module answers traffic to port 53. It also answers queries to the DNS addresses of the TUN itself. [`forward-icmp`](/docs/config/tun/#forward-icmp) decides whether pings are dropped, answered by the core, or go to the engine like connections.
+With [`hijack-dns`](/docs/config/dns/), the DNS module answers traffic to port 53. It also answers queries to the DNS addresses of the TUN itself. [`forward-icmp`](/docs/config/tun/#forward-icmp) decides whether pings are dropped, answered by the core, or go to the engine like connections.
 
 ## Connections
 

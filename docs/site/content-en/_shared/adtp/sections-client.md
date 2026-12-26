@@ -50,7 +50,7 @@ transport:
   <!-- quote: adtp/yaml-udp-quic-client -->
 ```
 
-Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. `psk` is required, `cipher` must not be `none`, and `enable-zero-rtt` is `false` by default. The clocks of this device and the server may differ by at most 5 minutes.
+Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. `psk` is required, `cipher` must not be `none`, and `send-earlydata` is `false` by default. The clocks of this device and the server may differ by at most 5 minutes.
 
 <!-- quote: adtp/fields-sni -->
 
