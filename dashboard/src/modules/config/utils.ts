@@ -2,13 +2,7 @@ import { t } from '~/misc/i18n';
 
 export type SelectOption = [string, string];
 
-export type PortFieldKey =
-  | 'port'
-  | 'socks-port'
-  | 'mixed-port'
-  | 'redir-port'
-  | 'tproxy-port'
-  | 'mitm-port';
+export type PortFieldKey = 'port' | 'socks-port' | 'mixed-port' | 'tproxy-port';
 
 export type PortField = {
   key: PortFieldKey;
@@ -19,9 +13,7 @@ export const PORT_FIELDS: PortField[] = [
   { key: 'mixed-port', label: 'Mixed Port' },
   { key: 'port', label: 'HTTP Port' },
   { key: 'socks-port', label: 'SOCKS5 Port' },
-  { key: 'redir-port', label: 'Redir Port' },
   { key: 'tproxy-port', label: 'TProxy Port' },
-  { key: 'mitm-port', label: 'MITM Port' },
 ];
 
 export const LOG_LEVEL_OPTIONS: SelectOption[] = [
@@ -46,7 +38,7 @@ export const FIND_PROCESS_OPTIONS: SelectOption[] = [
 
 export const DNS_MODE_OPTIONS: SelectOption[] = [
   ['fake-ip', 'Fake-IP'],
-  ['normal', 'Normal'],
+  ['redir-host', 'Redir-Host'],
 ];
 
 export const DNS_PREFER_OPTIONS: SelectOption[] = [
@@ -158,12 +150,13 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'dns.enable': 'dns_server_enable',
   'dns.dns-hijack': 'dns_hijack',
   'dns.ipv6': 'IPv6',
-  'dns.mode': 'mode',
+  'dns.mode': 'dns_mode',
   'dns.prefer': 'dns_prefer',
   'dns.cache.algorithm': 'dns_cache_algo',
   'dns.ns': 'dns_nameservers',
   'dns.base-ns': 'dns_base_ns',
   'dns.proxy-ns': 'dns_proxy_ns',
+  'dns.update-ns': 'dns_update_ns',
   'dns.fake-ip.ipv4-range': 'dns_fakeip_v4',
   'dns.fake-ip.ipv6-range': 'dns_fakeip_v6',
   'dns.fake-ip.mode': 'dns_fakeip_mode',

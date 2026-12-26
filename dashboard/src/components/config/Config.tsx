@@ -54,6 +54,7 @@ import { useConfigPage } from '~/modules/config/hooks';
 import {
   DNS_CACHE_ALGO_OPTIONS,
   DNS_FAKEIP_MODE_OPTIONS,
+  DNS_MODE_OPTIONS,
   DNS_PREFER_OPTIONS,
   DNS_RECORD_TYPES,
   FIND_PROCESS_OPTIONS,
@@ -483,7 +484,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
     Boolean(dns) &&
     cardVisible(
       'dns',
-      `dns nameserver ns base-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
+      `dns mode nameserver ns base-ns proxy-ns update-ns fake-ip redir-host ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
     );
   const showDnsQuery = cardVisible(
     'dns',
@@ -679,8 +680,6 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
               {activePorts.map((f) => (
                 <InfoItem key={f.key} label={f.label} value={configState[f.key]} />
               ))}
-              <InfoItem label={t('bind_address')} value={configState['bind-address']} />
-              <InfoItem label={t('interface_name')} value={configState['interface-name']} />
             </div>
           </div>
         ) : null}
@@ -790,7 +789,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                     <SegmentedControl
                       className={s0.segmentFit}
                       options={toSegments(TUN_STACK_OPTIONS)}
-                      value={(tun.stack ?? 'mixed').toLowerCase()}
+                      value={(tun.stack ?? 'smoltcp').toLowerCase()}
                       onChange={(value) => void handlePatchTun({ stack: value })}
                       label={t('tun_stack')}
                     />
@@ -917,6 +916,25 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
               <div className={s0.sectionWrap}>
                 <div>
                   <div className={s0.label}>
+                    {t('dns_mode')}
+                    <OverrideBadge
+                      overrideKey="dns.mode"
+                      overriddenMap={overriddenMap}
+                      disabled={isPatchingDns || isMutatingOverrides}
+                      onReset={(k) => void handleResetOverride(k)}
+                    />
+                  </div>
+                  <SegmentedControl
+                    className={s0.segmentFit}
+                    options={toSegments(DNS_MODE_OPTIONS)}
+                    value={(dns.mode ?? 'fake-ip').toLowerCase()}
+                    onChange={(value) => void handlePatchDns({ mode: value })}
+                    label={t('dns_mode')}
+                  />
+                </div>
+
+                <div>
+                  <div className={s0.label}>
                     {t('dns_prefer')}
                     <OverrideBadge
                       overrideKey="dns.prefer"
@@ -949,7 +967,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   <SegmentedControl
                     className={s0.segmentFit}
                     options={toSegments(DNS_CACHE_ALGO_OPTIONS)}
-                    value={(dns.cache?.algorithm ?? 'lru').toLowerCase()}
+                    value={(dns.cache?.algorithm ?? 'reject').toLowerCase()}
                     onChange={(value) => void handlePatchDns({ cache: { algorithm: value } })}
                     label={t('dns_cache_algo')}
                   />
@@ -1040,6 +1058,16 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   overriddenMap={overriddenMap}
                   onResetOverride={(k) => void handleResetOverride(k)}
                   onSave={(draft) => handlePatchDns({ 'proxy-ns': parseListInput(draft) })}
+                />
+                <EditableTextField
+                  label={t('dns_update_ns')}
+                  value={dns['update-ns']?.join(', ') ?? ''}
+                  placeholder="udp://223.5.5.5"
+                  disabled={isPatchingDns}
+                  overrideKey="dns.update-ns"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) => handlePatchDns({ 'update-ns': parseListInput(draft) })}
                 />
                 <EditableTextField
                   label={t('dns_fakeip_v4')}
