@@ -482,7 +482,7 @@ fn reality_without_vision() {
     let transport = &node(&c, "outbounds", "plain")["transport"];
     assert_eq!(transport["type"], "reality");
     assert!(transport["config"].get("flow").is_none());
-    assert!(transport["config"].get("ext").is_none());
+    assert_eq!(transport["config"]["ext"]["enable-dirtls"], false);
 
     let clash = |flow: &str| {
         run(&format!(
@@ -495,7 +495,7 @@ fn reality_without_vision() {
     let config = &node(&c, "outbounds", "a")["transport"]["config"];
     assert_eq!(
         config["ext"],
-        json!({ "splice-secret": "0123456789abcdef" })
+        json!({ "enable-dirtls": true, "splice-secret": "0123456789abcdef" })
     );
     assert!(warned(&clash("xtls-rprx-direct"), "unsupported flow"));
 }

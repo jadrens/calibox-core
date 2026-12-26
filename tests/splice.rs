@@ -85,7 +85,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ splice-secret: wiring-test }}
+        ext: {{ enable-dirtls: true, splice-secret: wiring-test }}
 route:
   - MATCH,v
 "#,

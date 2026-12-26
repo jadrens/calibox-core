@@ -744,17 +744,21 @@ fn convert_vless_proxy(
             }
         };
         let splice_enabled = yaml_bool(reality.get("enable-ech-splice")).unwrap_or(true);
-        if splice_enabled
-            && flow.is_some()
-            && let Some(splice_secret) = reality
-                .get("ech-splice-secret")
-                .or_else(|| src.get("ech-splice-secret"))
-                .or_else(|| reality.get("splice-secret"))
-                .or_else(|| src.get("splice-secret"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+        if let Some(splice_secret) = reality
+            .get("ech-splice-secret")
+            .or_else(|| src.get("ech-splice-secret"))
+            .or_else(|| reality.get("splice-secret"))
+            .or_else(|| src.get("splice-secret"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         {
-            sec_cfg.insert("ext".to_owned(), json!({ "splice-secret": splice_secret }));
+            sec_cfg.insert(
+                "ext".to_owned(),
+                json!({
+                "enable-dirtls": splice_enabled && flow.is_some(),
+                "splice-secret": splice_secret,
+                }),
+            );
         }
 
         if let Some(sid) = reality.get("short-id").and_then(scalar_as_string)

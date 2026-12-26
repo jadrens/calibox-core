@@ -297,7 +297,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ splice-secret: wrapper-test }}
+        ext: {{ enable-dirtls: true, splice-secret: wrapper-test }}
 groups:
   - {{name: pool, type: dialer, proxies: [a, DIRECT]}}
 route: [ 'MATCH,v' ]

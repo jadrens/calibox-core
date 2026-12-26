@@ -140,7 +140,7 @@ impl Server {
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
         match c.transport.kind {
-            InboundTransport::Reality(sec) => {
+            InboundTransport::Reality(mut sec) => {
                 let default_vision = vision(sec.flow.as_deref())?;
                 ensure!(
                     sec.xver <= 2,
@@ -155,7 +155,7 @@ impl Server {
                     .private_key
                     .as_deref()
                     .context("reality requires transport.config.private-key")?;
-                let splice_secret = sec.ext.splice_secret;
+                let splice_secret = sec.ext.dirtls()?;
                 let server_names = match (sec.server_name, sec.server_names) {
                     (Some(name), None) => vec![name],
                     (None, Some(names)) if !names.is_empty() => names,
@@ -272,7 +272,7 @@ impl Server {
                 let with_splice = splice_secret.is_some();
                 ensure!(
                     any_vision || !with_splice,
-                    "transport.config.ext.splice-secret requires a Vision flow"
+                    "transport.config.ext.enable-dirtls requires a Vision flow"
                 );
                 ensure!(
                     any_vision || !with_seed,

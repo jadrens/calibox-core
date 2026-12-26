@@ -191,7 +191,7 @@ def check():
                         "flow": "xtls-rprx-vision",
                         "target": f"{addr}:{cover}",
                         "private-key": private,
-                        "ext": {"splice-secret": secret, "vision-seed": seed},
+                        "ext": {"enable-dirtls": True, "splice-secret": secret, "vision-seed": seed},
                     },
                 },
             }
@@ -216,7 +216,7 @@ def check():
                         "server-name": "cover.test",
                         "flow": "xtls-rprx-vision",
                         "public-key": public,
-                        "ext": {"splice-secret": secret, "vision-seed": seed},
+                        "ext": {"enable-dirtls": True, "splice-secret": secret, "vision-seed": seed},
                     },
                 },
             }

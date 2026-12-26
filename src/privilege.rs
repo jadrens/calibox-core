@@ -1866,7 +1866,7 @@ inbounds:
   - name: hy2-in
     type: hy2
     listen: 0.0.0.0:1443
-    quic: { hop-ports: "10050-10060" }
+    ext: { hop-ports: "10050-10060" }
     users:
       - { name: u1, password: secret }
     tls:

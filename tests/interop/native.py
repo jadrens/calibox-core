@@ -428,7 +428,7 @@ def many_nodes():
                       'uuid': str(uuid.uuid4()),
                       'transport': {'type': 'reality', 'config': {
                           'public-key': encode(key.public_bytes_raw()), 'server-name': 'cover.test',
-                          'flow': 'xtls-rprx-vision', 'ext': {'splice-secret': secrets.token_hex(16)}}}})
+                          'flow': 'xtls-rprx-vision', 'ext': {'enable-dirtls': True, 'splice-secret': secrets.token_hex(16)}}}})
     config = {'dns': {'enable': False}, 'outbounds': nodes, 'route': ['MATCH,REJECT'],
               'inbounds': [{'name': 'app', 'type': 'socks5', 'listen': f'{LOCAL}:{port()}'}]}
     validate(config, True)
@@ -537,7 +537,7 @@ def vision():
                     'enable-tfo': True, 'server-name': 'cover.test', 'flow': 'xtls-rprx-vision',
                     'target': f'{LOCAL}:{cover.getsockname()[1]}',
                     'private-key': encode(sk.private_bytes_raw()), 'short-ids': [short_id],
-                    'ext': {'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
+                    'ext': {'enable-dirtls': True, 'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
                 },
             },
         }
@@ -548,7 +548,7 @@ def vision():
                 'config': {
                     'enable-tfo': True, 'server-name': 'cover.test', 'flow': 'xtls-rprx-vision',
                     'public-key': encode(sk.public_key().public_bytes_raw()), 'short-id': short_id,
-                    'ext': {'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
+                    'ext': {'enable-dirtls': True, 'splice-secret': splice_sec, 'vision-seed': {'packets': 2, 'regular-max': 48}},
                 },
             },
         }
@@ -557,12 +557,12 @@ def vision():
         for invalid in [{'packets': 65}, {'packets': 2, 'long-max': 2049}, {'scheme': ['private-marker']},
                         {'packets': 1, 'delay-max-ms': 101}, {'regular-min': 1, 'regular-max': 0, 'packets': 1}]:
             bad_tr = {'type': 'reality', 'config': outbound['transport']['config'] | {
-                'ext': {'splice-secret': splice_sec, 'vision-seed': invalid}}}
+                'ext': {'enable-dirtls': True, 'splice-secret': splice_sec, 'vision-seed': invalid}}}
             validate(dict(config, outbounds=[outbound | {'transport': bad_tr}]), False)
         for invalid in [{'vision-seed': {'packets': 2}}, {'transport': 'reality'},
                         {'transport': user_transport({'packets': 2}) | {'type': 'unsupported'}}]:
             validate(dict(config, outbounds=[outbound | invalid]), False)
-        no_seed_tr = {'type': 'reality', 'config': outbound['transport']['config'] | {'ext': {'splice-secret': splice_sec}}}
+        no_seed_tr = {'type': 'reality', 'config': outbound['transport']['config'] | {'ext': {'enable-dirtls': True, 'splice-secret': splice_sec}}}
         validate(dict(config, outbounds=[outbound | {'transport': no_seed_tr}]), True)
         for _ in range(24):
             threading.Thread(target=serve, daemon=True).start()

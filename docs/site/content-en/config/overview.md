@@ -497,7 +497,7 @@ inbounds:                                       # Inbound listener list (at leas
   #           vision-seed:                      # Override this user's Vision padding seed
   #             packets: 1                      # Packets processed in the padding phase (1..=64)
   #   transport:                                # Transport layer config (plain tcp when omitted)
-  #     type: reality                           # Transport type: reality (ext.splice-secret turns on DirTLS; remove ext for a standard Xray peer)
+  #     type: reality                           # Transport type: reality (ext.enable-dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision server parameters
   #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision                # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision
@@ -529,7 +529,8 @@ inbounds:                                       # Inbound listener list (at leas
   #             rate: 16 Mbps                   # Sustained rate limit
   #             burst-rate: 32 Mbps             # Burst token bucket rate
   #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
-  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (turns on DirTLS, same on both ends)
+  #         enable-dirtls: true                 # Whether to use DirTLS (default false)
+  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (same on both ends, may stay while DirTLS is off)
   #         vision-seed:                        # [optional] XTLS Vision handshake-phase length and timing padding
   #           packets: 2                        # Initial packets to pad (0..=64)
   #           regular-min: 8                    # Min random padding bytes for regular packets (0..=2048)
@@ -905,7 +906,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   # xudp-max-sessions: 16                   # [optional] Max concurrent UDP sessions per connection in multi-session mode (1..=65535, default 16)
   #   enable-udp: true                          # Relay UDP over XUDP (default true)
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
-  #     type: reality                           # Transport type: reality (ext.splice-secret turns on DirTLS; remove ext for a standard Xray peer)
+  #     type: reality                           # Transport type: reality (ext.enable-dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision client parameters
   #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision-udp443         # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision-udp443 (allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
@@ -917,7 +918,8 @@ outbounds:                                      # Outbound node list (DIRECT and
   #       # client-fingerprint: chrome          # [optional] Browser to emulate for the TLS fingerprint (currently only chrome, the default)
   #       # client-ver: '26.3.27'               # [optional] Client version written to the REALITY SessionId for server-side ver-limit checks
   #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)
-  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (turns on DirTLS, same on both ends)
+  #         enable-dirtls: true                 # Whether to use DirTLS (default false)
+  #         splice-secret: '<splice secret>'    # DirTLS zero-copy splice secret (same on both ends, may stay while DirTLS is off)
   #         vision-seed:                        # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
   #           packets: 2                        # Number of initial packets to pad
   #           regular-min: 8                    # Min padding bytes for regular packets

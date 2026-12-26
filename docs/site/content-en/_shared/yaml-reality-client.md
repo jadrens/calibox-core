@@ -10,5 +10,6 @@ flow: xtls-rprx-vision                  # Vision. xtls-rprx-vision-udp443 allows
 # tcp-congestion:                       # Default: these values with DirTLS, else the OS setting
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # Not in other implementations, needs Vision. Default: none
-#   splice-secret: '<splice secret>'    # Turns on DirTLS, same as on the server. Default: off
+#   enable-dirtls: false                # Turn on DirTLS. Default: false
+#   splice-secret: '<splice secret>'    # Same as on the server. Required with enable-dirtls
 #   <!-- quote: yaml-vision-seed -->

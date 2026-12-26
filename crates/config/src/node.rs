@@ -461,8 +461,9 @@ impl Node {
             && self
                 .options
                 .get("transport")
-                .and_then(|t| t.get("config")?.get("ext")?.get("splice-secret"))
-                .is_some_and(|secret| !secret.is_null())
+                .and_then(|t| t.get("config")?.get("ext")?.get("enable-dirtls"))
+                .and_then(Value::as_bool)
+                == Some(true)
     }
 
     /// Clears active TCP congestion control configuration at top-level

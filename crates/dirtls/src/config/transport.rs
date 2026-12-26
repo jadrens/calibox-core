@@ -1,5 +1,5 @@
 use crate::vision::{Seed, VISION_FLOW};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::Value;
 
@@ -46,9 +46,23 @@ where
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) struct RealityExt {
-    /// Turns on DirTLS. Both sides need the same secret.
+    #[serde(default)]
+    pub(super) enable_dirtls: bool,
+    /// Both sides of DirTLS need the same secret. It may stay here while DirTLS is off.
     pub(super) splice_secret: Option<String>,
     pub(super) vision_seed: Option<Seed>,
+}
+
+impl RealityExt {
+    /// The splice secret if DirTLS is on.
+    pub(super) fn dirtls(&mut self) -> Result<Option<String>> {
+        let secret = self.splice_secret.take();
+        ensure!(
+            !self.enable_dirtls || secret.is_some(),
+            "transport.config.ext.enable-dirtls requires splice-secret"
+        );
+        Ok(secret.filter(|_| self.enable_dirtls))
+    }
 }
 
 /// Whether `flow` turns on Vision. Without it, nothing leaves REALITY unencrypted.

@@ -10,5 +10,6 @@ flow: xtls-rprx-vision                  # Vision．xtls-rprx-vision-udp443 放�
 # tcp-congestion:                       # 默认：使用 DirTLS 时为以下值，否则为系统设置
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # 其他实现不支持的参数，需要 Vision．默认：无
-#   splice-secret: '<splice secret>'    # 启用 DirTLS，与服务端相同．默认：不启用
+#   enable-dirtls: false                # 启用 DirTLS．默认：false
+#   splice-secret: '<splice secret>'    # 与服务端相同．启用 DirTLS 时必填
 #   <!-- quote: yaml-vision-seed -->

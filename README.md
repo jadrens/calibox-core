@@ -133,7 +133,8 @@ inbounds:
         short-ids: [<short-id>]
         flow: xtls-rprx-vision
         ext:
-          splice-secret: <splice-secret>   # 启用 DirTLS
+          enable-dirtls: true
+          splice-secret: <splice-secret>
 
 route:
   - DST-GEOIP,LAN,REJECT
@@ -169,7 +170,8 @@ outbounds:
         short-id: <short-id>
         flow: xtls-rprx-vision
         ext:
-          splice-secret: <splice-secret>   # 启用 DirTLS
+          enable-dirtls: true
+          splice-secret: <splice-secret>
 
 groups:
   - name: proxy
@@ -203,7 +205,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 
 ## DirTLS
 
-通过普通 TLS 代理访问 HTTPS 网站时，数据会被加密两次，新建连接也要多等一次握手。DirTLS 基于 VLESS + REALITY，在目标网站使用 TLS 1.3 时直接复用网站自身的 TLS 连接，省去这两项开销。目标网站只支持 TLS 1.2 时，在原连接上升级为 REALITY。DirTLS 需要客户端和服务端都支持，官方版 Xray 不支持；与它互通时去掉 `ext`。
+通过普通 TLS 代理访问 HTTPS 网站时，数据会被加密两次，新建连接也要多等一次握手。DirTLS 基于 VLESS + REALITY，在目标网站使用 TLS 1.3 时直接复用网站自身的 TLS 连接，省去这两项开销。目标网站只支持 TLS 1.2 时，在原连接上升级为 REALITY。DirTLS 需要客户端和服务端都支持，官方版 Xray 不支持；与它互通时把 `enable-dirtls` 设为 `false`。
 
 同机回环测试，5 轮取中位数，CPU 为客户端与服务端之和：
 

@@ -1314,10 +1314,11 @@ fn ebpf_congestion_is_the_default_of_dirtls_only() {
         }))
         .uses_ebpf_congestion()
     };
-    let dirtls = json!({"splice-secret": "s"});
+    let dirtls = json!({"enable-dirtls": true, "splice-secret": "s"});
     assert!(uses(dirtls.clone(), json!(null)));
     assert!(!uses(json!({}), json!(null)));
     assert!(!uses(json!(null), json!(null)));
+    assert!(!uses(json!({"splice-secret": "s"}), json!(null)));
     assert!(uses(json!({}), json!({"algorithm": "bbr"})));
     assert!(!uses(dirtls.clone(), json!({"algorithm": "system"})));
     assert!(!uses(dirtls, json!({"prefer": "kernel"})));

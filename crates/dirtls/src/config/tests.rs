@@ -100,6 +100,7 @@ fn sample_full(
             server_name: Some(opts.outbound_server_name),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret.clone()),
                 vision_seed: None,
             },
@@ -129,6 +130,7 @@ fn sample_full(
             ver_limit: opts.ver_limit,
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret),
                 vision_seed: None,
             },
@@ -167,6 +169,7 @@ pub(crate) fn sample_with_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret.clone()),
                 vision_seed: None,
             },
@@ -189,6 +192,7 @@ pub(crate) fn sample_with_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret),
                 vision_seed: None,
             },
@@ -234,6 +238,7 @@ pub(crate) fn sample_with_xudp_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret.clone()),
                 vision_seed: None,
             },
@@ -256,6 +261,7 @@ pub(crate) fn sample_with_xudp_encryption(
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some(secret),
                 vision_seed: None,
             },
@@ -310,8 +316,9 @@ fn base_inbound(priv_b64: &str) -> Inbound {
         transport: InboundTransport::Reality(Box::new(InboundRealityConfig {
             private_key: Some(priv_b64.into()),
             server_name: Some("cover.example".into()),
-            flow: Some("xtls-rprx-vision-udp443".into()),
+            flow: Some("xtls-rprx-vision".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some("shared-secret-value".into()),
                 vision_seed: None,
             },
@@ -335,6 +342,7 @@ fn base_proxy(pub_b64: &str) -> Proxy {
             server_name: Some("cover.example".into()),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ext: RealityExt {
+                enable_dirtls: true,
                 splice_secret: Some("shared-secret-value".into()),
                 vision_seed: None,
             },
@@ -726,7 +734,7 @@ fn user_transconf_override_validation() {
                 "flow": "xtls-rprx-vision",
                 "private-key": priv_b64,
                 "server-name": "cover.example",
-                "ext": { "splice-secret": "shared-secret-value" },
+                "ext": { "enable-dirtls": true, "splice-secret": "shared-secret-value" },
                 "target": "127.0.0.1:443",
                 "short-id": "01"
             }
@@ -745,7 +753,7 @@ fn user_transconf_override_validation() {
                 "flow": "xtls-rprx-vision",
                 "public-key": pub_b64,
                 "server-name": "cover.example",
-                "ext": { "splice-secret": "shared-secret-value" },
+                "ext": { "enable-dirtls": true, "splice-secret": "shared-secret-value" },
                 "short-id": "01"
             }
         }
@@ -884,7 +892,7 @@ fn outbound_reality_allows_omitted_splice_secret_and_rejects_short() {
     let (_, pub_b64, _, _) = test_keys();
 
     let mut without_splice = base_proxy(&pub_b64);
-    without_splice.reality_cfg().ext.splice_secret = None;
+    without_splice.reality_cfg().ext = RealityExt::default();
     let outbound = Outbound::new(without_splice).unwrap();
     assert_eq!(outbound.reality().server_name, "cover.example");
 
@@ -948,11 +956,27 @@ fn reality_flow_and_ext() {
         assert!(reality.identity.is_none());
     }
     let vision = "xtls-rprx-vision";
-    let dirtls = json!({ "flow": vision, "ext": { "splice-secret": secret } });
+    let dirtls =
+        json!({ "flow": vision, "ext": { "enable-dirtls": true, "splice-secret": secret } });
     assert!(reality_client(dirtls.clone()).is_ok());
+    let identity = |config| match reality_client(config).unwrap().mode {
+        OutboundMode::Reality(reality) => reality.identity,
+        _ => unreachable!(),
+    };
+    assert!(identity(dirtls.clone()).is_some());
+    for off in [
+        json!({ "flow": vision, "ext": { "splice-secret": secret } }),
+        json!({ "ext": { "enable-dirtls": false, "splice-secret": secret } }),
+    ] {
+        assert!(identity(off.clone()).is_none());
+        assert!(
+            matches!(reality_server(off, json!({})).unwrap().mode, ServerMode::Reality(r) if r.identity.is_none())
+        );
+    }
     for bad in [
         json!({ "flow": "xtls-rprx-direct" }),
-        json!({ "ext": { "splice-secret": secret } }),
+        json!({ "flow": vision, "ext": { "enable-dirtls": true } }),
+        json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
         json!({ "ext": { "vision-seed": { "packets": 1 } } }),
         json!({ "flow": vision, "splice-secret": secret }),
         json!({ "flow": vision, "vision-seed": { "packets": 1 } }),
@@ -981,7 +1005,10 @@ fn reality_flow_and_ext() {
     }
     for (config, user) in [
         (json!({ "flow": "xtls-rprx-vision-udp443" }), json!({})),
-        (json!({ "ext": { "splice-secret": secret } }), json!({})),
+        (
+            json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
+            json!({}),
+        ),
         (
             json!({}),
             json!({ "ext": { "vision-seed": { "packets": 1 } } }),
@@ -996,7 +1023,7 @@ fn reality_flow_and_ext() {
         ),
         (
             json!({ "flow": vision }),
-            json!({ "ext": { "splice-secret": secret } }),
+            json!({ "ext": { "enable-dirtls": true, "splice-secret": secret } }),
         ),
     ] {
         assert!(

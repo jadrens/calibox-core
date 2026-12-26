@@ -25,5 +25,6 @@ flow: xtls-rprx-vision                  # Vision, the only value. Default: no Vi
 # tcp-congestion:                       # Default: these values with DirTLS, else the OS setting
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # Not in other implementations, needs Vision. Default: none
-#   splice-secret: '<splice secret>'    # Turns on DirTLS, same as in the client. Default: off
+#   enable-dirtls: false                # Turn on DirTLS. Default: false
+#   splice-secret: '<splice secret>'    # Same as in the client. Required with enable-dirtls
 #   <!-- quote: yaml-vision-seed -->

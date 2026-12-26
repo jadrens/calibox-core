@@ -496,15 +496,20 @@ The TLS settings. Optional. The fields are the same as `config` of [`type: tls`]
 ```yaml
 flow: xtls-rprx-vision
 ext:
-  splice-secret: '<splice secret>'      # Turns on DirTLS
+  enable-dirtls: true                   # Turn on DirTLS
+  splice-secret: '<splice secret>'      # Same on both ends
   # <!-- quote: yaml-vision-seed -->
 ```
 
-Settings of `type: reality` that are not compatible with mainstream protocols. All of them need Vision, which `flow` turns on.
+Settings of `type: reality` that are not compatible with mainstream protocols. DirTLS and `vision-seed` need Vision, which `flow` turns on.
+
+**`enable-dirtls`**: `boolean`
+
+Whether to use DirTLS. Default value is `false`, which is standard REALITY and works with Xray. DirTLS needs Calibox on both ends and `splice-secret`.
 
 **`splice-secret`**: `string`
 
-The shared splice secret, which turns on DirTLS. Both ends must run Calibox and use the same secret. If omitted, this is standard REALITY, which works with Xray.
+The shared splice secret of DirTLS. It must be the same on both ends. Required with `enable-dirtls: true`. It can stay in place while DirTLS is off, and then has no effect.
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

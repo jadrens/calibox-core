@@ -9,7 +9,7 @@ sidebar_position: 2
 
 VLESS 是无状态的代理帧协议．DirTLS（`calibox-dirtls`、`calibox-reality`）位于其下层，负责传输与安全．
 
-DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．设置 `transport.config.ext.splice-secret` 后，DirTLS 在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
+DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互通．设置 `transport.config.ext.enable-dirtls: true` 后，DirTLS 在此之上消除了 TLS 1.3 的双层加密和多余的 TCP 往返，并在 Linux 上分两阶段切换到 `splice(2)` 零拷贝．
 
 ## 报文与封装结构
 

@@ -101,15 +101,16 @@ impl Outbound {
         };
 
         let (udp443, mode) = match c.transport.kind {
-            OutboundTransport::Reality(sec) => {
+            OutboundTransport::Reality(mut sec) => {
                 let (vision, udp443) = match sec.flow.as_deref() {
                     Some("xtls-rprx-vision-udp443") => (true, true),
                     flow => vision(flow).map(|on| (on, !on))?,
                 };
-                let with_splice = sec.ext.splice_secret.is_some();
+                let splice_secret = sec.ext.dirtls()?;
+                let with_splice = splice_secret.is_some();
                 ensure!(
                     vision || !with_splice,
-                    "transport.config.ext.splice-secret requires a Vision flow"
+                    "transport.config.ext.enable-dirtls requires a Vision flow"
                 );
                 ensure!(
                     vision || sec.ext.vision_seed.is_none(),
@@ -136,9 +137,7 @@ impl Outbound {
                     .as_deref()
                     .map(mldsa65_verify)
                     .transpose()?;
-                let identity = sec
-                    .ext
-                    .splice_secret
+                let identity = splice_secret
                     .map(|secret| Identity::new(cover.clone(), secret, c.uuid))
                     .transpose()?
                     .map(Arc::new);

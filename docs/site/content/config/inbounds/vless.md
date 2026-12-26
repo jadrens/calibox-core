@@ -478,15 +478,20 @@ TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`
 ```yaml
 flow: xtls-rprx-vision
 ext:
-  splice-secret: '<splice secret>'      # 启用 DirTLS
+  enable-dirtls: true                   # 启用 DirTLS
+  splice-secret: '<splice secret>'      # 两端相同
   # <!-- quote: yaml-vision-seed -->
 ```
 
-`type: reality` 中不与主流协议兼容的参数．都需要用 `flow` 启用 Vision．
+`type: reality` 中不与主流协议兼容的参数．DirTLS 与 `vision-seed` 都需要用 `flow` 启用 Vision．
+
+**`enable-dirtls`**: `boolean`
+
+是否启用 DirTLS．默认为 `false`，此时为标准 REALITY，与 Xray 互通．启用时两端都必须是 Calibox，并设置 `splice-secret`．
 
 **`splice-secret`**: `string`
 
-DirTLS 的共享拼接密钥，设置后启用 DirTLS．两端都必须是 Calibox，且密钥一致．省略时为标准 REALITY，与 Xray 互通．
+DirTLS 的共享拼接密钥，两端必须一致．`enable-dirtls: true` 时必填．关闭 DirTLS 时可以保留，不起作用．
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

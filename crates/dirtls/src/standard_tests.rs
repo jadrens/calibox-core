@@ -613,7 +613,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
             "server": "127.0.0.1", "port": 443, "uuid": uuid,
             "transport": {
                 "type": "reality",
-                "config": { "public-key": pub_b64, "server-name": "cover.example", "flow": "xtls-rprx-vision", "ext": { "splice-secret": "sec" } }
+                "config": { "public-key": pub_b64, "server-name": "cover.example", "flow": "xtls-rprx-vision", "ext": { "enable-dirtls": true, "splice-secret": "sec" } }
             },
             "tls": { "disable-cert-verify": true }
         }),
@@ -719,7 +719,7 @@ fn strict_validation_rejects_mixed_or_invalid_configs() -> Result<()> {
                 "type": "reality",
                 "config": {
                     "private-key": priv_b64, "server-name": "cover.example",
-                    "flow": "xtls-rprx-vision", "ext": { "splice-secret": "sec" }, "target": "127.0.0.1:443"
+                    "flow": "xtls-rprx-vision", "ext": { "enable-dirtls": true, "splice-secret": "sec" }, "target": "127.0.0.1:443"
                 }
             },
             "tls": { "certs": [{ "cert": pem_lines(&cert_a), "key": pem_lines(&key_a) }] }

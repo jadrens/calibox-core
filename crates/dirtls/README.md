@@ -10,7 +10,8 @@ transport:
     # 入出站各自的 REALITY 字段集中在 transport.config
     flow: xtls-rprx-vision
     ext:                        # 不与主流协议兼容的参数
-      splice-secret: <共享密钥>  # 启用 DirTLS
+      enable-dirtls: true
+      splice-secret: <共享密钥>
       vision-seed:
         packets: 2
         scheme: ['0=128-256', 'stop=2']
@@ -20,7 +21,7 @@ transport:
 
 | 字段 | 作用域 | 说明 |
 | --- | --- | --- |
-| `transport.type` | 入站 / 出站 | `reality`（标准 REALITY，`flow` 启用 Vision，`ext.splice-secret` 启用 DirTLS 拼接）、`tls`（标准 TLS 1.2/1.3）、`ws`（WebSocket）、`wss`（TLS + WebSocket）、`xhttp`（Xray XHTTP）、`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`（ADTP 抗丢包多流复用传输）或 `tcp`（裸 TCP，默认） |
+| `transport.type` | 入站 / 出站 | `reality`（标准 REALITY，`flow` 启用 Vision，`ext.enable-dirtls` 启用 DirTLS 拼接）、`tls`（标准 TLS 1.2/1.3）、`ws`（WebSocket）、`wss`（TLS + WebSocket）、`xhttp`（Xray XHTTP）、`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`（ADTP 抗丢包多流复用传输）或 `tcp`（裸 TCP，默认） |
 | `transport.config` | 入站 / 出站 | 随 `transport.type` 变化；`tcp` 模式下须省略或为空 |
 | `encryption` / `decryption` | 出站 / 入站 | Xray v26 VLESS 后量子加密字符串 `mlkem768x25519plus.<native|xorpub|random>...` 或 `none`，支持全部传输模式 |
 
@@ -89,7 +90,7 @@ transport:
 
 直拨 VLESS 节点时，引擎用 `dns.proxy-ns` 解析 `server` 域名，IP 地址跳过解析。普通 TCP、Linux TCP splice、XUDP 新建隧道及升级失败后的重拨都使用当前引擎的解析器。复用已有 TCP 连接时无需重新解析。配置 `dialer-proxy` 时，上游接收原始 `server` 和 `port`。独立使用本库时可通过 `Outbound::with_upstream` 注入解析器，省略时直拨使用系统解析。
 
-- `transport.type: reality` 下的 REALITY / DirTLS / Vision 专属参数全部收口在 `transport.config` 中（节点顶层只保留 `listen`/`server`/`port`/`users`/`uuid`/`enable-udp`/`encryption`/`decryption`/`xudp-reuse-mode`/`xudp-max-sessions`）。两端都需要伪装域名。DirTLS 拼接需要两端设置相同的 `transport.config.ext.splice-secret`，并用 `flow` 启用 Vision；省略时为标准 REALITY。出站配置单个 `transport.config.server-name`；入站使用 `transport.config.server-name` 或非空 `transport.config.server-names` 数组（二选一互斥，逐项校验并规范化为小写、去除末尾根点）。ECH 拼接、原地升级和普通 REALITY 握手都按大小写无关且忽略末尾根点的域名集合匹配 SNI；普通 REALITY 握手的证书与回落分流使用实际命中的域名（不限于首项），SNI 不在集合内的连接走透明回落。`enable-udp` 默认开启。节点密钥和用户身份由部署者单独配置。
+- `transport.type: reality` 下的 REALITY / DirTLS / Vision 专属参数全部收口在 `transport.config` 中（节点顶层只保留 `listen`/`server`/`port`/`users`/`uuid`/`enable-udp`/`encryption`/`decryption`/`xudp-reuse-mode`/`xudp-max-sessions`）。两端都需要伪装域名。DirTLS 拼接需要两端设置 `transport.config.ext.enable-dirtls: true` 与相同的 `splice-secret`，并用 `flow` 启用 Vision；`enable-dirtls` 默认 `false`，此时为标准 REALITY，密钥可以保留。出站配置单个 `transport.config.server-name`；入站使用 `transport.config.server-name` 或非空 `transport.config.server-names` 数组（二选一互斥，逐项校验并规范化为小写、去除末尾根点）。ECH 拼接、原地升级和普通 REALITY 握手都按大小写无关且忽略末尾根点的域名集合匹配 SNI；普通 REALITY 握手的证书与回落分流使用实际命中的域名（不限于首项），SNI 不在集合内的连接走透明回落。`enable-udp` 默认开启。节点密钥和用户身份由部署者单独配置。
 - 出站在节点顶层配置 `server`、`port`、`uuid`，在 `transport.config` 下配置 `public-key`、`server-name` 及可选 `short-id`、`flow`、`ext`。可选 `transport.config.mldsa65-verify`（无填充 Base64URL 编码的 1952 字节 ML-DSA-65 公钥，用于校验服务端 REALITY 证书扩展）。`encryption` 默认 `none`，支持 Xray v26 的 VLESS 后量子加密字符串 `mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>[.<padding>...].<公钥...>`（Base64 RawURL 编码的 32 字节 X25519 公钥或 1184 字节 ML-KEM-768 封装密钥，支持多密钥级联）。省略 `transport.config.flow` 时不使用 Vision，REALITY 内承载标准 VLESS，全程加密、永不直传；`xtls-rprx-vision-udp443` 启用 Vision 并放行 UDP/443，`xtls-rprx-vision` 启用 Vision 并拒绝 UDP/443。
 - 入站在节点顶层配置 `listen` 与非空 `users` 数组，在 `transport.config` 下配置 `private-key`、`target`（`host:port`、本地端口或 Unix 套接字路径）。`transport.config` 还支持 `flow`、`ext`、`mldsa65-seed`（无填充 Base64URL 编码的 32 字节 ML-DSA-65 种子，不得与 `private-key` 相同）与 `ver-limit`（`{ enable, min, max }`，其中 `enable` 默认 `true`；`min`/`max` 为 1–3 段十进制数字如 `1.8.0` 或 `26.3.27`，每段 `0–255` 且校验 `min <= max`；仅 `enable: true` 时在握手期拦截）。`users[]` 每项需要 `uuid`，可在 `users[].transconf-override` 中覆盖 `flow` 与 `ext.vision-seed`（整体覆盖节点默认值）。入站 `transport.config.flow` 可省略（不使用 Vision）或为 `xtls-rprx-vision`，客户端的 flow 与该用户不一致时按非法请求处理，`decryption` 默认 `none`，支持 `mlkem768x25519plus.<native|xorpub|random>.<Ns|from-tos>[.<padding>...].<私钥...>`（Base64 RawURL 编码的 32 字节 X25519 私钥或 64 字节 FIPS 203 ML-KEM-768 seed）。启用 `encryption`/`decryption` 时自动绕过 dirtls 原始拼接与 Linux 内核直通 `splice(2)`，在 REALITY 传输层之上完成加密握手后再进行 VLESS/Vision/XUDP 转发；当内层为 TLS 1.3 时 Vision 仍正常发射并接收 `CommandPaddingDirect (0x02)`，但仅穿透 `EncryptedStream` 的 AEAD 记录封装（`random` 模式继续保留头部 `XorHalf` 混淆），保持外层 REALITY 加密不断开，与 Xray v26 的 `UnwrapRawConn` 语义一致。
 - `transport.config.mldsa65-seed` / `mldsa65-verify` 与 `transport.config.ver-limit` 只作用于普通 REALITY 握手（含原地升级失败后重拨的 REALITY 连接，以及启用 `encryption`/`decryption` 时的全部连接）。ECH 拼接与原地升级由 `splice-secret` 认证，不携带 REALITY 版本号，也不签发或校验 ML-DSA-65 扩展，与 Xray-core `ech_in_place_tls13.go` 一致。版本不在范围内的 REALITY 连接按未授权流量透明回落。本项目出站固定上报版本 `1.8.0`。

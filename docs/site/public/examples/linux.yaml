@@ -392,7 +392,7 @@ inbounds:                                       # 入站监听器列表（至少
   #           vision-seed:                      # 覆盖该用户的 Vision 填充种子
   #             packets: 1                      # 填充阶段处理包数（1..=64）
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
-  #     type: reality                           # 传输类型：reality（设置 ext.splice-secret 后启用 DirTLS；连接标准 Xray 时删去 ext）
+  #     type: reality                           # 传输类型：reality（ext.enable-dirtls 启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 服务端参数
   #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision                # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision
@@ -424,7 +424,8 @@ inbounds:                                       # 入站监听器列表（至少
   #             rate: 16 Mbps                   # 持续限速速率
   #             burst-rate: 32 Mbps             # 突发令牌桶速率
   #       ext:                                  # [可选] 不与主流协议兼容的参数（需要 Vision）
-  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（设置后启用 DirTLS，两端相同）
+  #         enable-dirtls: true                 # 是否启用 DirTLS（默认 false）
+  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（两端相同，关闭 DirTLS 时可保留）
   #         vision-seed:                        # [可选] XTLS Vision 握手期长度与时序填充参数
   #           packets: 2                        # 填充处理的初始数据包数（0..=64）
   #           regular-min: 8                    # 常规包最小随机填充字节数（0..=2048）
@@ -800,7 +801,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # xudp-max-sessions: 16                   # [可选] multi-session 模式单连接最大并发 UDP 会话数（1..=65535，默认 16）
   #   enable-udp: true                          # 是否启用 XUDP 转发 UDP（默认 true）
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
-  #     type: reality                           # 传输类型：reality（设置 ext.splice-secret 后启用 DirTLS；连接标准 Xray 时删去 ext）
+  #     type: reality                           # 传输类型：reality（ext.enable-dirtls 启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 客户端参数
   #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision-udp443         # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision-udp443（放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
@@ -812,7 +813,8 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #       # client-fingerprint: chrome          # [可选] TLS 指纹模拟浏览器（目前仅支持并默认 chrome）
   #       # client-ver: '26.3.27'               # [可选] 写入 REALITY SessionId 供服务端 ver-limit 校验的客户端版本号
   #       ext:                                  # [可选] 不与主流协议兼容的参数（需要 Vision）
-  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（设置后启用 DirTLS，两端相同）
+  #         enable-dirtls: true                 # 是否启用 DirTLS（默认 false）
+  #         splice-secret: '<共享拼接密钥>'           # DirTLS 零拷贝拼接共享密钥（两端相同，关闭 DirTLS 时可保留）
   #         vision-seed:                        # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
   #           packets: 2                        # 填充初始数据包数
   #           regular-min: 8                    # 常规包最小填充字节
