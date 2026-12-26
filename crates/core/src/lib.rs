@@ -10,6 +10,8 @@ pub use ingress::{Ingress, Tagged, invalidate_ingress_cache};
 pub use ingress::{interface_name, packet_info};
 pub mod net;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod netlink;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod nft;
 mod private_file;
 pub mod privilege;

@@ -6,21 +6,16 @@ use std::{
     ffi::CString,
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::ControlFlow,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use calibox_transport::netlink::{
+    AttrIter, NLM_F_ACK, NLM_F_REQUEST, dump as netlink_dump, nlmsg_align, open_socket, transact,
+};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
-const NLMSG_NOOP: u16 = 0x1;
-const NLMSG_ERROR: u16 = 0x2;
-const NLMSG_DONE: u16 = 0x3;
-
-const NLM_F_REQUEST: u16 = 0x001;
-const NLM_F_ACK: u16 = 0x004;
-const NLM_F_ROOT: u16 = 0x100;
-const NLM_F_MATCH: u16 = 0x200;
-const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_REPLACE: u16 = 0x100;
@@ -94,11 +89,6 @@ static SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn next_seq() -> u32 {
     SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-#[inline]
-const fn nlmsg_align(len: usize) -> usize {
-    (len + 3) & !3
 }
 
 pub(crate) fn if_index(name: &str) -> io::Result<u32> {
@@ -225,85 +215,19 @@ fn put_attr_str(buf: &mut Vec<u8>, rta_type: u16, s: &str) {
     put_attr(buf, rta_type, &bytes);
 }
 
-struct AttrIter<'a> {
-    rem: &'a [u8],
-}
-
-impl<'a> AttrIter<'a> {
-    fn new(rem: &'a [u8]) -> Self {
-        Self { rem }
-    }
-}
-
-impl<'a> Iterator for AttrIter<'a> {
-    type Item = (u16, &'a [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rem.len() < 4 {
-            return None;
-        }
-        let rta_len = u16::from_ne_bytes([self.rem[0], self.rem[1]]) as usize;
-        let rta_type = u16::from_ne_bytes([self.rem[2], self.rem[3]]) & 0x3fff;
-        if rta_len < 4 || rta_len > self.rem.len() {
-            self.rem = &[];
-            return None;
-        }
-        let payload = &self.rem[4..rta_len];
-        let step = nlmsg_align(rta_len).min(self.rem.len());
-        self.rem = &self.rem[step..];
-        Some((rta_type, payload))
-    }
-}
-
 pub(crate) struct NetlinkRoute {
     fd: OwnedFd,
 }
 
 impl NetlinkRoute {
     pub(crate) fn open() -> io::Result<Self> {
-        // SAFETY: standard AF_NETLINK socket creation.
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_ROUTE,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: raw is a newly opened descriptor owned exclusively here.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-        let tv = libc::timeval {
-            tv_sec: 2,
-            tv_usec: 0,
-        };
-        // SAFETY: valid timeval on live socket.
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&tv as *const libc::timeval).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-
-        // SAFETY: sockaddr_nl is plain C data safe to zero-init.
-        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        // SAFETY: binding kernel-assigned nl_pid.
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&local as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = open_socket(
+            libc::NETLINK_ROUTE,
+            libc::timeval {
+                tv_sec: 2,
+                tv_usec: 0,
+            },
+        )?;
         Ok(Self { fd })
     }
 
@@ -311,142 +235,27 @@ impl NetlinkRoute {
         let total = msg.len() as u32;
         msg[0..4].copy_from_slice(&total.to_ne_bytes());
         msg[8..12].copy_from_slice(&seq.to_ne_bytes());
-
-        // SAFETY: sockaddr_nl targeting kernel (nl_pid = 0).
-        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-
-        // SAFETY: fd is live and msg/kernel buffers are valid.
-        let sent = unsafe {
-            libc::sendto(
-                self.fd.as_raw_fd(),
-                msg.as_ptr().cast(),
-                msg.len(),
-                0,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
         let mut rx = vec![0u8; 16384];
-        loop {
-            // SAFETY: fd is live and rx is valid writable memory.
-            let n = unsafe { libc::recv(self.fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            let n = n as usize;
-            let mut off = 0usize;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
-                if len < 16 || off + len > n {
-                    break;
-                }
-                let nl_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
-                let nl_seq = u32::from_ne_bytes(rx[off + 8..off + 12].try_into().unwrap());
-                if nl_seq == seq {
-                    if nl_type == NLMSG_ERROR {
-                        if len < 20 {
-                            return Err(io::Error::other("truncated NLMSG_ERROR"));
-                        }
-                        let code = i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
-                        if code == 0 {
-                            return Ok(());
-                        }
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
-                    if nl_type == NLMSG_DONE {
-                        return Ok(());
-                    }
-                }
-                off += nlmsg_align(len);
-            }
-        }
+        transact(
+            &self.fd,
+            msg,
+            seq,
+            &mut rx,
+            "truncated NLMSG_ERROR",
+            |_, _| ControlFlow::Continue(()),
+        )
     }
 
     fn dump(&self, nl_type: u16, family: u8, hdr_len: usize) -> io::Result<Vec<(u16, Vec<u8>)>> {
-        let seq = next_seq();
-        let mut req = vec![0u8; 16 + hdr_len];
-        req[4..6].copy_from_slice(&nl_type.to_ne_bytes());
-        let flags = NLM_F_REQUEST | NLM_F_DUMP;
-        req[6..8].copy_from_slice(&flags.to_ne_bytes());
-        req[16] = family;
-        let total = req.len() as u32;
-        req[0..4].copy_from_slice(&total.to_ne_bytes());
-        req[8..12].copy_from_slice(&seq.to_ne_bytes());
-
-        // SAFETY: sockaddr_nl targeting kernel.
-        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-
-        // SAFETY: fd is live and req/kernel are valid.
-        let sent = unsafe {
-            libc::sendto(
-                self.fd.as_raw_fd(),
-                req.as_ptr().cast(),
-                req.len(),
-                0,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut out = Vec::new();
-        let mut rx = vec![0u8; 65536];
-        loop {
-            // SAFETY: fd is live and rx is valid writable memory.
-            let n = unsafe { libc::recv(self.fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            let n = n as usize;
-            if n == 0 {
-                break;
-            }
-            let mut off = 0usize;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
-                if len < 16 || off + len > n {
-                    break;
-                }
-                let msg_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
-                let msg_seq = u32::from_ne_bytes(rx[off + 8..off + 12].try_into().unwrap());
-                if msg_seq == seq {
-                    if msg_type == NLMSG_DONE {
-                        return Ok(out);
-                    }
-                    if msg_type == NLMSG_ERROR {
-                        if len < 20 {
-                            return Err(io::Error::other("truncated NLMSG_ERROR in dump"));
-                        }
-                        let code = i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
-                        if code == 0 {
-                            return Ok(out);
-                        }
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
-                    if msg_type != NLMSG_NOOP {
-                        out.push((msg_type, rx[off + 16..off + len].to_vec()));
-                    }
-                }
-                off += nlmsg_align(len);
-            }
-        }
-        Ok(out)
+        netlink_dump(
+            &self.fd,
+            next_seq(),
+            nl_type,
+            family,
+            hdr_len,
+            65536,
+            "truncated NLMSG_ERROR in dump",
+        )
     }
 
     fn encode_rule(&self, nl_type: u16, flags: u16, spec: &RuleSpec) -> Vec<u8> {

@@ -567,13 +567,7 @@ mod monitor {
             time::{Duration, Instant},
         };
 
-        const NLMSG_NOOP: u16 = 0x1;
-        const NLMSG_ERROR: u16 = 0x2;
-        const NLMSG_DONE: u16 = 0x3;
-        const NLM_F_REQUEST: u16 = 0x001;
-        const NLM_F_ROOT: u16 = 0x100;
-        const NLM_F_MATCH: u16 = 0x200;
-        const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+        use crate::netlink::{AttrIter, dump as netlink_dump_raw, nlmsg_align, open_socket};
 
         const RTM_NEWLINK: u16 = 16;
         const RTM_DELLINK: u16 = 17;
@@ -639,77 +633,14 @@ mod monitor {
 
         static SEQ: AtomicU32 = AtomicU32::new(1);
 
-        #[inline]
-        const fn nlmsg_align(len: usize) -> usize {
-            (len + 3) & !3
-        }
-
-        struct AttrIter<'a> {
-            rem: &'a [u8],
-        }
-
-        impl<'a> Iterator for AttrIter<'a> {
-            type Item = (u16, &'a [u8]);
-            fn next(&mut self) -> Option<Self::Item> {
-                if self.rem.len() < 4 {
-                    return None;
-                }
-                let rta_len = u16::from_ne_bytes([self.rem[0], self.rem[1]]) as usize;
-                let rta_type = u16::from_ne_bytes([self.rem[2], self.rem[3]]) & 0x3fff;
-                if rta_len < 4 || rta_len > self.rem.len() {
-                    self.rem = &[];
-                    return None;
-                }
-                let payload = &self.rem[4..rta_len];
-                let step = nlmsg_align(rta_len).min(self.rem.len());
-                self.rem = &self.rem[step..];
-                Some((rta_type, payload))
-            }
-        }
-
         fn open_query_socket() -> io::Result<OwnedFd> {
-            // SAFETY: standard AF_NETLINK socket creation.
-            let raw = unsafe {
-                libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_ROUTE,
-                )
-            };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: freshly created descriptor.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let tv = libc::timeval {
-                tv_sec: 1,
-                tv_usec: 0,
-            };
-            // SAFETY: valid timeval on live socket.
-            unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    (&tv as *const libc::timeval).cast(),
-                    size_of::<libc::timeval>() as libc::socklen_t,
-                );
-            }
-            // SAFETY: plain C struct zero-init.
-            let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            // SAFETY: binding kernel-assigned nl_pid.
-            if unsafe {
-                libc::bind(
-                    fd.as_raw_fd(),
-                    (&local as *const libc::sockaddr_nl).cast(),
-                    size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                )
-            } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(fd)
+            open_socket(
+                libc::NETLINK_ROUTE,
+                libc::timeval {
+                    tv_sec: 1,
+                    tv_usec: 0,
+                },
+            )
         }
 
         fn netlink_dump(
@@ -719,80 +650,15 @@ mod monitor {
             hdr_len: usize,
         ) -> io::Result<Vec<(u16, Vec<u8>)>> {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let mut req = vec![0u8; 16 + hdr_len];
-            req[4..6].copy_from_slice(&nl_type.to_ne_bytes());
-            let flags = NLM_F_REQUEST | NLM_F_DUMP;
-            req[6..8].copy_from_slice(&flags.to_ne_bytes());
-            req[16] = family;
-            let total = req.len() as u32;
-            req[0..4].copy_from_slice(&total.to_ne_bytes());
-            req[8..12].copy_from_slice(&seq.to_ne_bytes());
-
-            // SAFETY: sockaddr_nl targeting kernel.
-            let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            // SAFETY: fd is live and req/kernel are valid.
-            let sent = unsafe {
-                libc::sendto(
-                    fd.as_raw_fd(),
-                    req.as_ptr().cast(),
-                    req.len(),
-                    0,
-                    (&kernel as *const libc::sockaddr_nl).cast(),
-                    size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                )
-            };
-            if sent < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let mut out = Vec::new();
-            let mut rx = vec![0u8; 32768];
-            loop {
-                // SAFETY: fd is live and rx is valid writable memory.
-                let n = unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
-                if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
-                }
-                let n = n as usize;
-                if n == 0 {
-                    break;
-                }
-                let mut off = 0usize;
-                while off + 16 <= n {
-                    let len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
-                    if len < 16 || off + len > n {
-                        break;
-                    }
-                    let msg_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
-                    let msg_seq = u32::from_ne_bytes(rx[off + 8..off + 12].try_into().unwrap());
-                    if msg_seq == seq {
-                        if msg_type == NLMSG_DONE {
-                            return Ok(out);
-                        }
-                        if msg_type == NLMSG_ERROR {
-                            if len < 20 {
-                                return Err(io::Error::other("truncated NLMSG_ERROR"));
-                            }
-                            let code =
-                                i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
-                            if code == 0 {
-                                return Ok(out);
-                            }
-                            return Err(io::Error::from_raw_os_error(-code));
-                        }
-                        if msg_type != NLMSG_NOOP {
-                            out.push((msg_type, rx[off + 16..off + len].to_vec()));
-                        }
-                    }
-                    off += nlmsg_align(len);
-                }
-            }
-            Ok(out)
+            netlink_dump_raw(
+                fd,
+                seq,
+                nl_type,
+                family,
+                hdr_len,
+                32768,
+                "truncated NLMSG_ERROR",
+            )
         }
 
         fn is_virtual_tun_name(name: &str) -> bool {
@@ -825,9 +691,7 @@ mod monitor {
                     continue;
                 }
                 let mut ifname = None;
-                for (attr, val) in (AttrIter {
-                    rem: &payload[16..],
-                }) {
+                for (attr, val) in AttrIter::new(&payload[16..]) {
                     if attr == IFLA_IFNAME {
                         let nul = val.iter().position(|&b| b == 0).unwrap_or(val.len());
                         ifname = std::str::from_utf8(&val[..nul]).ok();
@@ -854,7 +718,7 @@ mod monitor {
                 let ifindex = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
                 let mut ifa_addr: Option<IpAddr> = None;
                 let mut ifa_local: Option<IpAddr> = None;
-                for (attr, val) in (AttrIter { rem: &payload[8..] }) {
+                for (attr, val) in AttrIter::new(&payload[8..]) {
                     match attr {
                         IFA_ADDRESS => {
                             if family == libc::AF_INET && val.len() == 4 {
@@ -910,9 +774,7 @@ mod monitor {
                     let mut gw_ip: Option<IpAddr> = None;
                     let mut oif: Option<u32> = None;
                     let mut prio: u32 = 0;
-                    for (attr, val) in (AttrIter {
-                        rem: &payload[12..],
-                    }) {
+                    for (attr, val) in AttrIter::new(&payload[12..]) {
                         match attr {
                             RTA_TABLE if val.len() == 4 => {
                                 eff_table = u32::from_ne_bytes(val.try_into().unwrap());
@@ -1040,9 +902,7 @@ mod monitor {
                 return true;
             }
             let mut eff_table = payload[4] as u32;
-            for (attr, val) in (AttrIter {
-                rem: &payload[12..],
-            }) {
+            for (attr, val) in AttrIter::new(&payload[12..]) {
                 if attr == RTA_TABLE && val.len() == 4 {
                     eff_table = u32::from_ne_bytes(val.try_into().unwrap());
                     break;

@@ -3,12 +3,17 @@ use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ops::ControlFlow;
+#[cfg(test)]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+use calibox_transport::netlink::{NLM_F_DUMP, NLM_F_REQUEST, open_socket, transact};
 
 /// Find the executable that owns a local TCP or UDP source socket.
 ///
@@ -44,10 +49,6 @@ const NETLINK_SOCK_DIAG: libc::c_int = 4;
 const TCPDIAG_GETSOCK: u16 = 18;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const INET_DIAG_MARK: u16 = 15;
-const NLMSG_ERROR: u16 = 0x2;
-const NLMSG_DONE: u16 = 0x3;
-const NLM_F_REQUEST: u16 = 0x001;
-const NLM_F_DUMP: u16 = 0x300;
 
 // Linux TCP states matching `"0A" | "06" | "07"` in `/proc/net/tcp*`.
 const TCP_TIME_WAIT: u8 = 6;
@@ -148,49 +149,13 @@ struct DiagClient {
 
 impl DiagClient {
     fn open() -> io::Result<Self> {
-        // SAFETY: standard AF_NETLINK NETLINK_SOCK_DIAG raw socket.
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                NETLINK_SOCK_DIAG,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: raw is newly opened and owned uniquely here.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 250_000,
-        };
-        // SAFETY: valid timeval on live socket.
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&tv as *const libc::timeval).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
-
-        // SAFETY: sockaddr_nl is plain C struct safe to zero-init.
-        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        // SAFETY: bind kernel-assigned port id.
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&local as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = open_socket(
+            NETLINK_SOCK_DIAG,
+            libc::timeval {
+                tv_sec: 0,
+                tv_usec: 250_000,
+            },
+        )?;
         Ok(Self { fd })
     }
 
@@ -273,75 +238,25 @@ impl DiagClient {
             req[24..72].copy_from_slice(id);
         }
 
-        // SAFETY: sockaddr_nl targeting kernel (nl_pid = 0).
-        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-
-        // SAFETY: fd is live and req/kernel are valid stack storage.
-        let sent = unsafe {
-            libc::sendto(
-                self.fd.as_raw_fd(),
-                req.as_ptr().cast(),
-                req.len(),
-                0,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
         let mut rx = [0u8; 16384];
-        loop {
-            // SAFETY: fd is live and rx is valid writable stack storage.
-            let n = unsafe { libc::recv(self.fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            let n = n as usize;
-            if n == 0 {
-                break;
-            }
-            let mut off = 0usize;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
-                if len < 16 || off + len > n {
-                    break;
-                }
-                let msg_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
-                let msg_seq = u32::from_ne_bytes(rx[off + 8..off + 12].try_into().unwrap());
-                if msg_seq == seq {
-                    if msg_type == NLMSG_DONE {
-                        return Ok(());
+        transact(
+            &self.fd,
+            &req,
+            seq,
+            &mut rx,
+            "truncated NLMSG_ERROR in sock_diag",
+            |msg_type, payload| {
+                if msg_type == kind && payload.len() >= 72 {
+                    if let Some(found) = Found::parse(payload) {
+                        each(found);
                     }
-                    if msg_type == NLMSG_ERROR {
-                        if len < 20 {
-                            return Err(io::Error::other("truncated NLMSG_ERROR in sock_diag"));
-                        }
-                        let code = i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
-                        if code == 0 {
-                            return Ok(());
-                        }
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
-                    if msg_type == kind && len >= 16 + 72 {
-                        if let Some(found) = Found::parse(&rx[off + 16..off + len]) {
-                            each(found);
-                        }
-                        if flags & NLM_F_DUMP == 0 {
-                            return Ok(());
-                        }
+                    if flags & NLM_F_DUMP == 0 {
+                        return ControlFlow::Break(());
                     }
                 }
-                off += (len + 3) & !3;
-            }
-        }
-        Ok(())
+                ControlFlow::Continue(())
+            },
+        )
     }
 }
 
