@@ -700,8 +700,9 @@ outbounds:
   - {{ name: bound, type: direct, bind-address: 127.0.0.1 }}
   - {{ name: lab, type: direct-lab }}
   - {{ name: proxy, type: socks5, server: 127.0.0.1, port: 9 }}
+  - {{ name: tunnel, type: lfp, server: 127.0.0.1, port: 9, uuid: 00000000-0000-4000-8000-000000000001, transport: {{ type: tcp }} }}
 groups:
-  - {{ name: turns, type: load-balance, strategy: round-robin, proxies: [proxy, plain] }}
+  - {{ name: turns, type: load-balance, strategy: round-robin, proxies: [plain, proxy] }}
 route:
   - DST-PORT,1,plain
   - DST-PORT,2,bound
@@ -709,6 +710,7 @@ route:
   - DST-PORT,4,proxy
   - DST-PORT,5,REJECT
   - DST-PORT,6,turns
+  - DST-PORT,8,tunnel
   - MATCH,DIRECT
 "#,
             dir.path().display()
@@ -721,8 +723,7 @@ route:
             (3, Path::Handler),
             (4, Path::Handler),
             (5, Path::Handler),
-            // Looking must not take the turn of a member.
-            (6, Path::Handler),
+            // Always the first member would be wrong.
             (6, Path::Handler),
             (7, Path::Kernel),
         ] {
@@ -733,6 +734,11 @@ route:
                 assert_eq!(engine.path(&flow, network).await, path, "{network} {port}");
             }
         }
+        let source = SocketAddr::from(([10, 213, 0, 2], 40000));
+        let target = Target::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8);
+        let flow = Flow::new(target, Origin::new("mixed-in", source));
+        assert_eq!(engine.path(&flow, "tcp").await, Path::Tunnel);
+        assert_eq!(engine.path(&flow, "udp").await, Path::Handler);
         Ok(())
     }
 

@@ -1577,6 +1577,15 @@ impl Groups {
         Ok(path)
     }
 
+    /// Whether the member depends on earlier connections, so that [`Self::peek_chains`] cannot
+    /// stand in for opening one.
+    pub fn takes_turns(&self, name: &str) -> bool {
+        self.groups.get(name).is_some_and(|meta| {
+            meta.kind == GroupKind::LoadBalance
+                && meta.strategy != LoadBalanceStrategy::ConsistentHashing
+        })
+    }
+
     /// Like [`Self::chains_for_flow`], but changes nothing.
     pub fn peek_chains(&self, target: &str, flow: FlowKey<'_>) -> Result<Vec<String>> {
         let (path, _) = self.chains_inner(target, flow, false, false)?;

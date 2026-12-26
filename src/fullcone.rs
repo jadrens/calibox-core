@@ -69,6 +69,13 @@ impl Handler for PacketHandler {
     async fn path(&self, flow: &Flow, network: &'static str) -> calibox_transport::Path {
         self.engine.path(flow, network).await
     }
+    async fn open_packets(
+        &self,
+        flow: Flow,
+        deliver: calibox_transport::Deliver,
+    ) -> Result<Option<Box<dyn calibox_transport::PacketFlow>>> {
+        self.engine.open_packets(flow, deliver).await
+    }
     async fn ping_icmp(
         &self,
         flow: Flow,

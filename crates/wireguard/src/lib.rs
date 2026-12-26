@@ -3,6 +3,7 @@
 mod config;
 mod dns;
 mod inbound;
+pub mod nat;
 mod outbound;
 mod stack;
 mod tunnel;

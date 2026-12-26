@@ -1,6 +1,8 @@
 //! The TCP/IP stack at the client end of the tunnel.
+use crate::nat::{self, Side};
 use anyhow::{Context as _, Result, bail, ensure};
 use calibox_transport::{
+    Deliver, PacketFlow,
     icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::Datagram,
 };
@@ -111,6 +113,14 @@ struct Closing {
 /// The target, and the number of the ping.
 type PingKey = (IpAddr, u16);
 
+/// A connection of somebody else, whose packets only pass through.
+struct Passing {
+    client: SocketAddr,
+    source: SocketAddr,
+    target: SocketAddr,
+    deliver: Deliver,
+}
+
 struct State {
     iface: Interface,
     device: Device,
@@ -118,6 +128,8 @@ struct State {
     ports: HashSet<u16>,
     closing: Vec<Closing>,
     pings: HashMap<PingKey, oneshot::Sender<IcmpEchoReply>>,
+    /// By the port in the tunnel.
+    passing: HashMap<u16, Passing>,
     closed: bool,
 }
 
@@ -158,6 +170,7 @@ impl Stack {
                 ports: HashSet::new(),
                 closing: Vec::new(),
                 pings: HashMap::new(),
+                passing: HashMap::new(),
                 closed: false,
             }),
             work: Notify::new(),
@@ -176,6 +189,20 @@ impl Stack {
             && let Some(ping) = state.pings.remove(&(from, reply.id))
         {
             let _ = ping.send(reply);
+            return;
+        }
+        if !state.passing.is_empty()
+            && let Some((from, to)) = nat::tcp_ends(packet)
+            && let Some(passing) = state.passing.get(&to.port())
+            && (from, to) == (passing.target, passing.source)
+        {
+            let (client, deliver) = (passing.client, passing.deliver.clone());
+            let mtu = state.device.mtu as u16;
+            drop(state);
+            let mut packet = packet.to_vec();
+            nat::rewrite_tcp(&mut packet, Side::Destination, to, client);
+            nat::limit_mss(&mut packet, mtu);
+            deliver(packet);
             return;
         }
         if state.device.incoming.len() < MAX_QUEUE {
@@ -223,7 +250,7 @@ impl Stack {
 
     pub fn is_idle(&self) -> bool {
         let state = self.state.lock();
-        state.pings.is_empty() && state.sockets.iter().next().is_none()
+        state.pings.is_empty() && state.passing.is_empty() && state.sockets.iter().next().is_none()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -340,6 +367,32 @@ impl Stack {
         })
     }
 
+    /// Lets the packets of a TCP connection from `client` through, with an address and a port of
+    /// this tunnel.
+    pub fn open_packets(
+        self: &Arc<Self>,
+        source: IpAddr,
+        target: SocketAddr,
+        client: SocketAddr,
+        deliver: Deliver,
+    ) -> Result<PassingFlow> {
+        let state = &mut *self.state.lock();
+        ensure!(!state.closed, "the tunnel is closed");
+        let source = SocketAddr::new(source, Self::take_port(state)?);
+        let passing = Passing {
+            client,
+            source,
+            target,
+            deliver,
+        };
+        state.passing.insert(source.port(), passing);
+        Ok(PassingFlow {
+            stack: self.clone(),
+            client,
+            source,
+        })
+    }
+
     pub fn bind_udp(self: &Arc<Self>, source: IpAddr, target: SocketAddr) -> Result<UdpFlow> {
         let state = &mut *self.state.lock();
         ensure!(!state.closed, "the tunnel is closed");
@@ -367,6 +420,43 @@ impl Stack {
                 SocketAddr::V6(_) => state.device.mtu - 48,
             },
         })
+    }
+}
+
+pub struct PassingFlow {
+    stack: Arc<Stack>,
+    client: SocketAddr,
+    source: SocketAddr,
+}
+
+impl PacketFlow for PassingFlow {
+    fn send(&self, mut packet: Vec<u8>) -> bool {
+        let mut state = self.stack.state.lock();
+        if state.closed {
+            return false;
+        }
+        let device = &mut state.device;
+        // TCP sends again what is lost here.
+        if packet.len() <= device.mtu
+            && device.outgoing.len() < MAX_QUEUE
+            && nat::rewrite_tcp(&mut packet, Side::Source, self.client, self.source)
+        {
+            nat::limit_mss(&mut packet, device.mtu as u16);
+            device.outgoing.push_back(packet);
+            drop(state);
+            self.stack.work.notify_one();
+        }
+        true
+    }
+}
+
+impl Drop for PassingFlow {
+    fn drop(&mut self) {
+        let mut state = self.stack.state.lock();
+        state.passing.remove(&self.source.port());
+        state.ports.remove(&self.source.port());
+        drop(state);
+        self.stack.work.notify_one();
     }
 }
 

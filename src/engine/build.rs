@@ -6,7 +6,7 @@ use calibox_config::{Config, FindMode, Level, LoadMode, Role};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
-use calibox_transport::Handler;
+use calibox_transport::{Handler, Path};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -229,7 +229,7 @@ impl Engine {
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
         let mut direct_udp_transform_nodes = HashSet::new();
         let mut quic_nodes = HashSet::new();
-        let mut kernel_nodes = direct_nodes.clone();
+        let mut packet_paths = HashMap::from([("DIRECT".to_owned(), Path::Kernel)]);
         let mut direct_binds = HashMap::from([(
             "DIRECT".to_owned(),
             calibox_transport::net::BindOptions::default(),
@@ -247,11 +247,12 @@ impl Engine {
             let is_plain = node.kind == "direct"
                 && node.option("tcp-congestion").is_none()
                 && calibox_outbound::node_bind_options(node) == Default::default();
-            if is_plain {
-                kernel_nodes.insert(node.name.clone());
-            } else {
-                kernel_nodes.remove(&node.name);
-            }
+            let path = match node.kind.as_str() {
+                _ if is_plain => Path::Kernel,
+                "wireguard" | "lfp" => Path::Tunnel,
+                _ => Path::Handler,
+            };
+            packet_paths.insert(node.name.clone(), path);
             match node.role() {
                 Role::Direct => {
                     let upstream = dns.direct_upstream();
@@ -678,7 +679,7 @@ impl Engine {
             groups,
             nodes,
             direct_nodes: Arc::new(direct_nodes),
-            kernel_nodes,
+            packet_paths: Arc::new(packet_paths),
             direct_udp_transform_nodes: Arc::new(direct_udp_transform_nodes),
             direct_binds,
             reject_nodes,

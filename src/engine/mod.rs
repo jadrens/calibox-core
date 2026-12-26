@@ -158,6 +158,8 @@ pub(crate) struct Dispatcher {
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    /// Outbounds that take packets as they are.
+    packet_paths: Arc<HashMap<String, calibox_transport::Path>>,
     direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
@@ -212,10 +214,10 @@ pub struct Engine {
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    /// Outbounds that take packets as they are.
+    packet_paths: Arc<HashMap<String, calibox_transport::Path>>,
     direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
-    /// Direct outbounds that do nothing the kernel cannot do.
-    kernel_nodes: HashSet<String>,
     reject_nodes: Arc<HashSet<String>>,
     /// What the outbounds can carry.
     levels: Arc<Levels>,
@@ -1091,6 +1093,7 @@ impl Engine {
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
+            packet_paths: self.packet_paths.clone(),
             direct_udp_transform_nodes: self.direct_udp_transform_nodes.clone(),
             direct_binds: self.direct_binds.clone(),
             reject_nodes: self.reject_nodes.clone(),

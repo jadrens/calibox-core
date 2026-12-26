@@ -7,7 +7,7 @@ use calibox_config::{FindMode, Level, Mode};
 use calibox_dns::Resolver;
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
-use calibox_transport::{Flow, Handler, Host, Stream};
+use calibox_transport::{Flow, Handler, Host, Path, Stream};
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
@@ -387,13 +387,24 @@ impl Dispatcher {
         }
     }
 
-    /// The outbound for a flow that is not opened here.
-    pub(super) async fn leaf(&self, mut flow: Flow, network: &'static str) -> Result<String> {
+    /// Which way the packets of a flow have to go, see [`Handler::path`].
+    pub(super) async fn path(&self, mut flow: Flow, network: &'static str) -> Result<Path> {
         ensure!(!flow.target.host.is_empty(), "invalid target");
         let pre = self.prepare_inner(&flow).await?;
         ensure!(!pre.is_fake_ip, "only the core can reach a Fake-IP");
         let decision = self.decide(&mut flow, pre, network, None, None, false);
-        Ok(decision.await?.chains.swap_remove(0))
+        let decision = decision.await?;
+        let (leaf, groups) = decision.chains.split_first().context("no outbound")?;
+        if groups.iter().any(|group| self.groups.takes_turns(group))
+            || self.flow_qos(&decision).is_some()
+        {
+            return Ok(Path::Handler);
+        }
+        Ok(match self.packet_paths.get(leaf) {
+            Some(Path::Tunnel) if network != "tcp" => Path::Handler,
+            Some(path) => *path,
+            None => Path::Handler,
+        })
     }
 
     pub(super) async fn dispatch(

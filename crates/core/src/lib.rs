@@ -45,11 +45,23 @@ pub struct TcpReply<'a> {
     pub err: &'a [u8],
 }
 
+/// Takes the packets that come back.
+pub type Deliver = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+/// A TCP connection between the client and the target whose packets go through a tunnel. Only
+/// addresses and ports are changed on the way. Dropping it frees the port in the tunnel.
+pub trait PacketFlow: Send + Sync {
+    /// Returns `false` if the connection cannot go on.
+    fn send(&self, packet: Vec<u8>) -> bool;
+}
+
 /// How an inbound that receives IP packets passes them on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
     /// The kernel can forward them unchanged, because the rules choose a plain `direct`.
     Kernel,
+    /// The outbound can carry them itself, see [`Handler::open_packets`].
+    Tunnel,
     /// As connections, through the other functions of the [`Handler`].
     Handler,
 }
@@ -139,6 +151,11 @@ pub trait Handler: Send + Sync {
     /// Which way the packets of a flow have to go. `network` is `tcp`, `udp`, `icmp` or `ip`.
     async fn path(&self, _flow: &Flow, _network: &'static str) -> Path {
         Path::Handler
+    }
+    /// Opens a TCP connection by its packets. Returns `None` if that is not possible, and then
+    /// [`Self::connect`] has to be used.
+    async fn open_packets(&self, _flow: Flow, _: Deliver) -> Result<Option<Box<dyn PacketFlow>>> {
+        Ok(None)
     }
     /// Sends a ping and waits for the answer. The ports of the flow are 0.
     async fn ping_icmp(

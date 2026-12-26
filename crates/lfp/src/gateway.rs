@@ -1,15 +1,15 @@
 //! The network interface of the server, and which tunnel has which of its addresses.
 use crate::{
     CLIENT_V4, CLIENT_V6, MTU, RESUME,
-    flows::{Flows, Ingress},
+    flows::{Flows, Ingress, Way},
     frame::Id,
     link::{Out, Queue},
-    nat::{self, Side},
     nft::Rules,
     sysctl::Forwarding,
 };
 use anyhow::{Context, Result, ensure};
-use calibox_transport::{CancellationToken, Handler, Path};
+use calibox_transport::{CancellationToken, Deliver, Handler};
+use calibox_wireguard::nat::{self, Side};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
@@ -155,7 +155,7 @@ struct Slot {
     replaced: CancellationToken,
 }
 
-pub(crate) struct Shared {
+struct Shared {
     device: AsyncDevice,
     pool: Pool,
     table: Mutex<Table>,
@@ -163,8 +163,8 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// Passes a packet to the tunnel that has its address.
-    pub(crate) fn deliver(&self, packet: &[u8]) {
-        let Some(ip) = nat::address(packet, Side::Destination) else {
+    fn deliver(&self, mut packet: Vec<u8>) {
+        let Some(ip) = nat::address(&packet, Side::Destination) else {
             return;
         };
         let Some(number) = self.pool.number(ip) else {
@@ -175,7 +175,6 @@ impl Shared {
         let Some(queue) = session.and_then(|session| session.queue.as_ref()) else {
             return;
         };
-        let mut packet = packet.to_vec();
         let client = match ip {
             IpAddr::V4(_) => CLIENT_V4.into(),
             IpAddr::V6(_) => CLIENT_V6.into(),
@@ -278,7 +277,14 @@ impl Gateway {
         let kept = session.flows.take();
         let kept = kept.filter(|(handler, _)| Arc::ptr_eq(handler, &ingress.handler));
         let (_, flows) = session.flows.insert(kept.unwrap_or_else(|| {
-            let flows = Flows::new(ingress.clone(), user);
+            // The gateway owns the tunnel, and with it these flows.
+            let shared = Arc::downgrade(&self.shared);
+            let deliver: Deliver = Arc::new(move |packet| {
+                if let Some(shared) = shared.upgrade() {
+                    shared.deliver(packet);
+                }
+            });
+            let flows = Flows::new(ingress.clone(), user, deliver);
             (ingress.handler.clone(), Arc::new(flows.into()))
         }));
         let flows = flows.clone();
@@ -309,7 +315,7 @@ async fn read(shared: Arc<Shared>) {
                 return;
             }
         };
-        shared.deliver(&buf[..len]);
+        shared.deliver(buf[..len].to_vec());
     }
 }
 
@@ -347,11 +353,16 @@ impl Attached {
             return;
         }
         let mut flows = self.flows.lock().await;
-        if flows.path(packet, own, target).await == Path::Handler {
-            flows.receive(packet.to_vec(), shared);
-            return;
+        match flows.way(packet, own, target).await {
+            Way::Kernel => drop(flows),
+            Way::Stack => return flows.receive(packet.to_vec()),
+            Way::Tunnel(passage) => {
+                if !passage.send(packet) {
+                    flows.receive(packet.to_vec());
+                }
+                return;
+            }
         }
-        drop(flows);
         if let Err(error) = shared.device.send(packet).await {
             tracing::debug!(%error, "the kernel refused a packet");
         }

@@ -192,6 +192,24 @@ async fn relay_inspected_tcp(
     Ok(())
 }
 
+struct CountedPackets {
+    inner: Box<dyn calibox_transport::PacketFlow>,
+    meter: Arc<crate::stats::Meter>,
+    close: calibox_transport::CancellationToken,
+    _switch: Option<crate::switch::SwitchGuard>,
+}
+
+impl calibox_transport::PacketFlow for CountedPackets {
+    fn send(&self, packet: Vec<u8>) -> bool {
+        let len = packet.len();
+        let sent = !self.close.is_cancelled() && self.inner.send(packet);
+        if sent {
+            self.meter.upload(len);
+        }
+        sent
+    }
+}
+
 #[async_trait::async_trait]
 impl Handler for Engine {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -768,15 +786,71 @@ impl Handler for Engine {
         if inspected || self.intercepts_dns(flow) {
             return Path::Handler;
         }
-        match self.dispatcher().leaf(flow.clone(), network).await {
-            Ok(leaf) if self.kernel_nodes.contains(&leaf) => Path::Kernel,
-            Ok(_) => Path::Handler,
+        let path = match self.dispatcher().path(flow.clone(), network).await {
+            Ok(path) => path,
             Err(error) => {
                 // It fails there again, and then the client hears of it.
                 tracing::debug!(%error, "no path for a packet");
                 Path::Handler
             }
+        };
+        // Packets cannot be slowed down one by one.
+        let limited = |account: Option<&Arc<Account>>| account.is_some_and(|a| !a.is_unlimited());
+        if path == Path::Tunnel && self.account(flow).map_or(true, limited) {
+            return Path::Handler;
         }
+        path
+    }
+    async fn open_packets(
+        &self,
+        mut flow: Flow,
+        deliver: calibox_transport::Deliver,
+    ) -> Result<Option<Box<dyn calibox_transport::PacketFlow>>> {
+        let account = self.account(&flow)?;
+        if account.is_some_and(|account| !account.is_unlimited()) {
+            return Ok(None);
+        }
+        let unlimited = account.and_then(|account| account.enter_unlimited_opt());
+        let dispatcher = self.dispatcher();
+        let pre = dispatcher.prepare(&flow).await?;
+        // The rules may put a domain there, but the packets are for this address.
+        let target = flow.target.clone();
+        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None);
+        let decision = decision.await?;
+        let chains = decision.chains.clone();
+        let user_name = decision.user_name.clone();
+        let close = self.stats.retired.child_token();
+        let meter = Arc::new(self.stats.open_for_flow(
+            flow.clone(),
+            decision,
+            "tcp",
+            unlimited,
+            user_name,
+            close.clone(),
+        ));
+        let switch = dispatcher.switches.register_tcp(
+            &chains,
+            dispatcher.dialers.entry_id(&chains[0]),
+            close.clone(),
+            meter.chains_handle(),
+        );
+        flow.target = target;
+        let received = meter.clone();
+        let deliver: calibox_transport::Deliver = Arc::new(move |packet: Vec<u8>| {
+            received.download(packet.len());
+            deliver(packet);
+        });
+        let node = dispatcher.nodes[&chains[0]].clone();
+        let opened = timeout(Duration::from_secs(15), node.open_packets(flow, deliver));
+        let Some(inner) = opened.await?? else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(CountedPackets {
+            inner,
+            meter,
+            close,
+            _switch: switch,
+        })))
     }
     async fn ping_icmp(
         &self,

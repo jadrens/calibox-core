@@ -1,17 +1,14 @@
 //! Which packets of a client the kernel forwards, and which have to become connections first.
-use crate::{
-    MTU,
-    gateway::Shared,
-    nat::{self, ICMP, ICMPV6, TCP, UDP},
-};
-use calibox_transport::{Flow, Handler, Origin, Path};
+use crate::MTU;
+use calibox_transport::{Deliver, Flow, Handler, Origin, PacketFlow, Path};
+use calibox_wireguard::nat::{self, ICMP, ICMPV6, TCP, UDP};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -24,7 +21,15 @@ const IDLE: Duration = Duration::from_secs(120);
 const MAX_KNOWN: usize = 8192;
 /// Packets that wait for the stack.
 const QUEUE: usize = 512;
+/// A connection that passes through a tunnel may be silent for so long, as RFC 5382 asks.
+const SILENT: Duration = Duration::from_secs(2 * 60 * 60 + 4 * 60);
+/// The same, once one side has closed it.
+const CLOSING: Duration = Duration::from_secs(4 * 60);
+const RESET: Duration = Duration::from_secs(10);
+const SWEEP: Duration = Duration::from_secs(10);
+const FIN: u8 = 1;
 const SYN: u8 = 2;
+const RST: u8 = 4;
 const ACK: u8 = 16;
 
 /// The sizes for connections that the kernel does not forward.
@@ -45,18 +50,129 @@ pub(crate) struct Ingress {
 /// The protocol, the port of the client or the number of the ping, and the target.
 type Key = (u8, u16, SocketAddr);
 
+/// What happens to a packet.
+#[derive(Clone)]
+pub(crate) enum Way {
+    Kernel,
+    /// It becomes part of a connection.
+    Stack,
+    Tunnel(Arc<Passage>),
+}
+
 struct Known {
-    path: Path,
+    way: Way,
+    /// The number of the packet that opened a TCP connection.
+    syn: Option<u32>,
     used: Instant,
+}
+
+enum Passing {
+    /// With the packet that opens the connection.
+    Opening(Vec<u8>),
+    Open(Box<dyn PacketFlow>),
+    Closed,
+}
+
+/// A TCP connection whose packets go through the tunnel of an outbound.
+pub(crate) struct Passage {
+    passing: Mutex<Passing>,
+    /// When the connection is forgotten.
+    ends: Mutex<Instant>,
+    limit: Mutex<Duration>,
+}
+
+impl Passage {
+    fn open(handler: Arc<dyn Handler>, flow: Flow, syn: Vec<u8>, deliver: Deliver) -> Arc<Self> {
+        let passage = Arc::new(Self {
+            passing: Mutex::new(Passing::Opening(syn)),
+            ends: Mutex::new(Instant::now() + SILENT),
+            limit: Mutex::new(SILENT),
+        });
+        let weak = Arc::downgrade(&passage);
+        let seen = weak.clone();
+        let deliver: Deliver = Arc::new(move |packet: Vec<u8>| {
+            if let Some(passage) = seen.upgrade() {
+                passage.saw(&packet);
+                deliver(packet);
+            }
+        });
+        tokio::spawn(async move {
+            let opened = handler.open_packets(flow, deliver).await;
+            let Some(passage) = weak.upgrade() else {
+                return;
+            };
+            let next = match opened {
+                Ok(Some(flow)) => Passing::Open(flow),
+                // The client sends its packet again, and then the stack answers.
+                Ok(None) => Passing::Closed,
+                Err(error) => {
+                    tracing::debug!(%error, "no tunnel for a connection");
+                    Passing::Closed
+                }
+            };
+            let before = std::mem::replace(&mut *passage.passing.lock(), next);
+            if let Passing::Opening(syn) = before {
+                passage.send(&syn);
+            }
+            drop(passage);
+            loop {
+                tokio::time::sleep(SWEEP).await;
+                let Some(passage) = weak.upgrade() else {
+                    return;
+                };
+                if *passage.ends.lock() < Instant::now() {
+                    *passage.passing.lock() = Passing::Closed;
+                    return;
+                }
+            }
+        });
+        passage
+    }
+
+    fn saw(&self, packet: &[u8]) {
+        let mut limit = self.limit.lock();
+        if let Some((TCP, start)) = nat::transport(packet)
+            && let Some(flags) = packet.get(start + 13)
+        {
+            if flags & RST != 0 {
+                *limit = RESET;
+            } else if flags & FIN != 0 {
+                *limit = CLOSING.min(*limit);
+            }
+        }
+        *self.ends.lock() = Instant::now() + *limit;
+    }
+
+    /// Returns `false` if the connection is gone.
+    pub(crate) fn send(&self, packet: &[u8]) -> bool {
+        let mut passing = self.passing.lock();
+        match &*passing {
+            Passing::Opening(_) => true,
+            Passing::Open(flow) => {
+                self.saw(packet);
+                let sent = flow.send(packet.to_vec());
+                if !sent {
+                    *passing = Passing::Closed;
+                }
+                sent
+            }
+            Passing::Closed => false,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(*self.passing.lock(), Passing::Closed)
+    }
 }
 
 /// The flows of one tunnel.
 pub(crate) struct Flows {
     ingress: Ingress,
     user: usize,
+    deliver: Deliver,
     known: HashMap<Key, Known>,
-    /// The path of the last fragmented packet, for the fragments that have no ports.
-    fragmented: Option<(IpAddr, Path)>,
+    /// The way of the last fragmented packet, for the fragments that have no ports.
+    fragmented: Option<(IpAddr, Way)>,
     stack: Option<Stack>,
 }
 
@@ -66,8 +182,8 @@ struct Packet {
     /// The port of the client, or the number of a ping.
     port: u16,
     target_port: u16,
-    /// It starts a TCP connection.
-    opens: bool,
+    /// The number of the packet, if it opens a TCP connection.
+    syn: Option<u32>,
 }
 
 impl Packet {
@@ -89,7 +205,11 @@ impl Packet {
             protocol,
             port,
             target_port,
-            opens: protocol == TCP && packet.get(start + 13)? & (SYN | ACK) == SYN,
+            syn: if protocol == TCP && packet.get(start + 13)? & (SYN | ACK) == SYN {
+                Some(u32::from(number(4)?) << 16 | u32::from(number(6)?))
+            } else {
+                None
+            },
         })
     }
 }
@@ -102,10 +222,12 @@ fn is_fragmented(packet: &[u8]) -> bool {
 }
 
 impl Flows {
-    pub(crate) fn new(ingress: Ingress, user: usize) -> Self {
+    /// `deliver` takes packets for the address of the tunnel.
+    pub(crate) fn new(ingress: Ingress, user: usize, deliver: Deliver) -> Self {
         Self {
             ingress,
             user,
+            deliver,
             known: HashMap::new(),
             fragmented: None,
             stack: None,
@@ -113,32 +235,32 @@ impl Flows {
     }
 
     /// `source` is the address that the server has given to the tunnel.
-    pub(crate) async fn path(&mut self, packet: &[u8], source: IpAddr, target: IpAddr) -> Path {
+    pub(crate) async fn way(&mut self, packet: &[u8], source: IpAddr, target: IpAddr) -> Way {
         let Some((protocol, start)) = nat::transport(packet) else {
-            return match self.fragmented {
-                Some((to, path)) if to == target => path,
-                _ => Path::Kernel,
+            return match &self.fragmented {
+                Some((to, way)) if *to == target => way.clone(),
+                _ => Way::Kernel,
             };
         };
-        let path = match Packet::read(packet, protocol, start) {
-            Some(first) => self.ask(&first, source, target).await,
-            None => Path::Kernel,
+        let way = match Packet::read(packet, protocol, start) {
+            Some(first) => self.ask(&first, packet, source, target).await,
+            None => Way::Kernel,
         };
         if is_fragmented(packet) {
-            self.fragmented = Some((target, path));
+            self.fragmented = Some((target, way.clone()));
         }
-        path
+        way
     }
 
-    async fn ask(&mut self, packet: &Packet, source: IpAddr, target: IpAddr) -> Path {
-        let target = SocketAddr::new(target, packet.target_port);
+    async fn ask(&mut self, packet: &Packet, bytes: &[u8], source: IpAddr, to: IpAddr) -> Way {
+        let target = SocketAddr::new(to, packet.target_port);
         let key = (packet.protocol, packet.port, target);
-        if !packet.opens
-            && let Some(known) = self.known.get_mut(&key)
+        if let Some(known) = self.known.get_mut(&key)
+            && (packet.syn.is_none() || packet.syn == known.syn)
             && (packet.protocol == TCP || known.used.elapsed() < IDLE)
         {
             known.used = Instant::now();
-            return known.path;
+            return known.way.clone();
         }
         let port = if packet.network == "icmp" {
             0
@@ -147,27 +269,46 @@ impl Flows {
         };
         let origin = Origin::new(self.ingress.inbound.clone(), SocketAddr::new(source, port));
         let flow = Flow::new(target, origin.user(self.user));
-        let path = self.ingress.handler.path(&flow, packet.network).await;
+        let handler = &self.ingress.handler;
+        let way = match handler.path(&flow, packet.network).await {
+            Path::Kernel => Way::Kernel,
+            Path::Tunnel if packet.syn.is_some() => {
+                let deliver = self.deliver.clone();
+                let passage = Passage::open(handler.clone(), flow, bytes.to_vec(), deliver);
+                Way::Tunnel(passage)
+            }
+            // In the middle of a connection it is too late for a tunnel. The stack refuses it.
+            Path::Tunnel | Path::Handler => Way::Stack,
+        };
         if self.known.len() >= MAX_KNOWN {
-            self.known.retain(|_, known| known.used.elapsed() < IDLE);
-            // Asking again costs time, but does no harm.
+            // Asking again costs time, but does no harm. Only open tunnels have to stay.
+            let is_open = |known: &Known| match &known.way {
+                Way::Tunnel(passage) => !passage.is_closed(),
+                _ => false,
+            };
+            self.known
+                .retain(|_, known| is_open(known) || known.used.elapsed() < IDLE);
             if self.known.len() >= MAX_KNOWN {
-                self.known.clear();
+                self.known.retain(|_, known| is_open(known));
             }
         }
-        let used = Instant::now();
-        self.known.insert(key, Known { path, used });
-        path
+        let known = Known {
+            way: way.clone(),
+            syn: packet.syn,
+            used: Instant::now(),
+        };
+        self.known.insert(key, known);
+        way
     }
 
     /// Gives a packet to the stack, which turns it into connections.
-    pub(crate) fn receive(&mut self, packet: Vec<u8>, gateway: &Arc<Shared>) {
+    pub(crate) fn receive(&mut self, packet: Vec<u8>) {
         if self
             .stack
             .as_ref()
             .is_none_or(|stack| stack.packets.is_closed())
         {
-            self.stack = Some(Stack::start(&self.ingress, self.user, gateway));
+            self.stack = Some(Stack::start(&self.ingress, self.user, &self.deliver));
         }
         if let Some(stack) = &self.stack {
             let _ = stack.packets.try_send(packet);
@@ -181,11 +322,11 @@ struct Stack {
 }
 
 impl Stack {
-    fn start(ingress: &Ingress, user: usize, gateway: &Arc<Shared>) -> Self {
+    fn start(ingress: &Ingress, user: usize, deliver: &Deliver) -> Self {
         let (packets, received) = mpsc::channel(QUEUE);
         let device = Device {
             packets: Mutex::new(received),
-            gateway: Arc::downgrade(gateway),
+            deliver: deliver.clone(),
         };
         let config = calibox_tun::Config {
             stack: calibox_tun::Stack::Smoltcp,
@@ -217,8 +358,7 @@ impl Drop for Stack {
 
 struct Device {
     packets: Mutex<Receiver<Vec<u8>>>,
-    /// The gateway owns the tunnel, and with it this stack.
-    gateway: Weak<Shared>,
+    deliver: Deliver,
 }
 
 fn copy(packet: &[u8], out: &mut [u8]) -> io::Result<usize> {
@@ -247,9 +387,7 @@ impl calibox_tun::PacketDevice for Device {
     }
 
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
-        if let Some(gateway) = self.gateway.upgrade() {
-            gateway.deliver(packet);
-        }
+        (self.deliver)(packet.to_vec());
         Ok(packet.len())
     }
 }
@@ -262,7 +400,21 @@ mod tests {
 
     /// Only port 80 and pings are for the kernel. Notes what it was asked.
     #[derive(Default)]
-    struct Rules(Mutex<Vec<(&'static str, Flow)>>);
+    struct Rules {
+        asked: Mutex<Vec<(&'static str, Flow)>>,
+        /// What went through the tunnel.
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        deliver: Mutex<Option<Deliver>>,
+    }
+
+    struct Tunnel(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl PacketFlow for Tunnel {
+        fn send(&self, packet: Vec<u8>) -> bool {
+            self.0.lock().push(packet);
+            true
+        }
+    }
 
     #[async_trait::async_trait]
     impl Handler for Rules {
@@ -270,12 +422,38 @@ mod tests {
             bail!("unused")
         }
         async fn path(&self, flow: &Flow, network: &'static str) -> Path {
-            self.0.lock().push((network, flow.clone()));
+            self.asked.lock().push((network, flow.clone()));
             match (network, flow.target.port) {
+                ("tcp", 22 | 23) => Path::Tunnel,
                 ("tcp", 80) | ("icmp", _) => Path::Kernel,
                 _ => Path::Handler,
             }
         }
+        async fn open_packets(
+            &self,
+            flow: Flow,
+            deliver: Deliver,
+        ) -> Result<Option<Box<dyn PacketFlow>>> {
+            if flow.target.port == 23 {
+                bail!("no tunnel");
+            }
+            *self.deliver.lock() = Some(deliver);
+            Ok(Some(Box::new(Tunnel(self.sent.clone()))))
+        }
+    }
+
+    fn flows(rules: &Arc<Rules>) -> (Flows, Receiver<Vec<u8>>) {
+        let ingress = Ingress {
+            inbound: "in".into(),
+            handler: rules.clone(),
+            buffers: Buffers {
+                tcp: 65536,
+                relay: 65536,
+            },
+        };
+        let (sender, delivered) = mpsc::channel(8);
+        let deliver: Deliver = Arc::new(move |packet| sender.try_send(packet).unwrap());
+        (Flows::new(ingress, 3, deliver), delivered)
     }
 
     const SOURCE: [u8; 4] = [10, 213, 0, 2];
@@ -294,9 +472,14 @@ mod tests {
     }
 
     fn tcp(port: u16, flags: u8) -> Vec<u8> {
+        numbered(port, flags, 1)
+    }
+
+    fn numbered(port: u16, flags: u8, number: u8) -> Vec<u8> {
         let mut header = vec![0; 20];
         header[..2].copy_from_slice(&40000u16.to_be_bytes());
         header[2..4].copy_from_slice(&port.to_be_bytes());
+        header[7] = number;
         header[13] = flags;
         packet(TCP, 0, &header)
     }
@@ -304,50 +487,99 @@ mod tests {
     #[tokio::test]
     async fn asks_once_for_each_flow() {
         let rules = Arc::new(Rules::default());
-        let ingress = Ingress {
-            inbound: "in".into(),
-            handler: rules.clone(),
-            buffers: Buffers {
-                tcp: 65536,
-                relay: 65536,
-            },
-        };
-        let mut flows = Flows::new(ingress, 3);
+        let (mut flows, _delivered) = flows(&rules);
         let udp = [&[0x9c, 0x40, 0, 53][..], &[0; 4]].concat();
         const MORE: u16 = 0x2000;
-        for (packet, path, asked) in [
-            (tcp(80, SYN), Path::Kernel, Some("tcp")),
-            (tcp(80, ACK), Path::Kernel, None),
-            (tcp(443, SYN), Path::Handler, Some("tcp")),
-            (tcp(443, ACK), Path::Handler, None),
-            // The same port again is a new connection.
-            (tcp(443, SYN), Path::Handler, Some("tcp")),
-            (packet(UDP, MORE, &udp), Path::Handler, Some("udp")),
+        for (packet, kernel, asked) in [
+            (tcp(80, SYN), true, Some("tcp")),
+            (tcp(80, ACK), true, None),
+            (tcp(443, SYN), false, Some("tcp")),
+            (tcp(443, ACK), false, None),
+            // Sent again, and then a new connection from the same port.
+            (tcp(443, SYN), false, None),
+            (numbered(443, SYN, 2), false, Some("tcp")),
+            (packet(UDP, MORE, &udp), false, Some("udp")),
             // A later fragment, which has no ports.
-            (packet(UDP, 1, &[7; 8]), Path::Handler, None),
-            (packet(UDP, 0, &udp), Path::Handler, None),
+            (packet(UDP, 1, &[7; 8]), false, None),
+            (packet(UDP, 0, &udp), false, None),
             (
                 packet(ICMP, 0, &[8, 0, 0, 0, 0, 9, 0, 1]),
-                Path::Kernel,
+                true,
                 Some("icmp"),
             ),
-            (
-                packet(ICMP, 0, &[8, 0, 0, 0, 0, 9, 0, 2]),
-                Path::Kernel,
-                None,
-            ),
-            (packet(ICMP, 0, &[3; 8]), Path::Kernel, None),
-            (packet(47, 0, &[0; 8]), Path::Handler, Some("ip")),
+            (packet(ICMP, 0, &[8, 0, 0, 0, 0, 9, 0, 2]), true, None),
+            (packet(ICMP, 0, &[3; 8]), true, None),
+            (packet(47, 0, &[0; 8]), false, Some("ip")),
         ] {
-            let found = flows.path(&packet, SOURCE.into(), TARGET.into()).await;
-            assert_eq!(found, path, "{packet:?}");
-            let last = rules.0.lock().pop();
+            let way = flows.way(&packet, SOURCE.into(), TARGET.into()).await;
+            assert_eq!(matches!(way, Way::Kernel), kernel, "{packet:?}");
+            assert!(!matches!(way, Way::Tunnel(_)));
+            let last = rules.asked.lock().pop();
             assert_eq!(last.as_ref().map(|(network, _)| *network), asked);
             if let Some((_, flow)) = last {
                 assert_eq!(flow.origin.client.user, Some(3));
                 assert_eq!(flow.origin.client.source.ip(), IpAddr::from(SOURCE));
                 assert_eq!(flow.target.host.ip(), Some(TARGET.into()));
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passes_connections_through_a_tunnel() {
+        let rules = Arc::new(Rules::default());
+        let (mut flows, mut delivered) = flows(&rules);
+        let mut send = async |packet: &[u8]| {
+            let way = flows.way(packet, SOURCE.into(), TARGET.into()).await;
+            let Way::Tunnel(passage) = way else {
+                return None;
+            };
+            let sent = passage.send(packet);
+            // Lets the task run that opens the tunnel.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Some(sent)
+        };
+        // The first one waits for the tunnel. The same again does not open another one.
+        for packet in [tcp(22, SYN), tcp(22, SYN), tcp(22, ACK)] {
+            assert_eq!(send(&packet).await, Some(true));
+        }
+        assert_eq!(rules.asked.lock().len(), 1);
+        assert_eq!(
+            *rules.sent.lock(),
+            [tcp(22, SYN), tcp(22, SYN), tcp(22, ACK)]
+        );
+        let deliver = rules.deliver.lock().take().unwrap();
+        deliver(tcp(22, ACK));
+        assert_eq!(delivered.recv().await, Some(tcp(22, ACK)));
+
+        // Without a tunnel, the stack gets the packet that is sent again.
+        assert_eq!(send(&tcp(23, SYN)).await, Some(true));
+        assert_eq!(send(&tcp(23, SYN)).await, Some(false));
+        // In the middle of an unknown connection.
+        assert_eq!(send(&numbered(22, SYN, 2)).await, Some(true));
+        flows.known.clear();
+        let packet = tcp(22, ACK);
+        let way = flows.way(&packet, SOURCE.into(), TARGET.into());
+        assert!(matches!(way.await, Way::Stack));
+    }
+
+    #[test]
+    fn forgets_closed_connections_sooner() {
+        let passage = Passage {
+            passing: Mutex::new(Passing::Closed),
+            ends: Mutex::new(Instant::now()),
+            limit: Mutex::new(SILENT),
+        };
+        for (flags, limit) in [
+            (ACK, SILENT),
+            (FIN | ACK, CLOSING),
+            (ACK, CLOSING),
+            (RST, RESET),
+            (FIN | ACK, RESET),
+        ] {
+            passage.saw(&tcp(22, flags));
+            assert_eq!(*passage.limit.lock(), limit);
+            let left = passage.ends.lock().duration_since(Instant::now());
+            assert!(left <= limit && left > limit - Duration::from_secs(5));
         }
     }
 }

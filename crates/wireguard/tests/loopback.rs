@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use calibox_transport::{
-    Flow, Handler, Origin, Stream, Target,
+    Deliver, Flow, Handler, Origin, Stream, Target,
     icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::{Association, Datagram},
 };
@@ -12,7 +12,7 @@ use hickory_proto::{
 };
 use serde_json::{Value, json};
 use std::{
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -586,4 +586,51 @@ async fn carries_pings() {
     }
     let error = ping("192.0.2.1", 0, 2000).await.unwrap().unwrap_err();
     assert!(error.to_string().contains("too large"), "{error}");
+}
+
+/// A TCP packet that opens a connection, with a segment size of 1460.
+fn syn(from: SocketAddrV4, to: SocketAddrV4) -> Vec<u8> {
+    fn check(data: &[u8]) -> [u8; 2] {
+        let words = data
+            .chunks(2)
+            .map(|word| u32::from(word[0]) << 8 | u32::from(word[1]));
+        let sum: u32 = words.sum();
+        let sum = (sum & 0xffff) + (sum >> 16);
+        (!((sum & 0xffff) + (sum >> 16)) as u16).to_be_bytes()
+    }
+    let ends = [from.ip().octets(), to.ip().octets()].concat();
+    let mut tcp = [from.port().to_be_bytes(), to.port().to_be_bytes()].concat();
+    tcp.extend([
+        0, 0, 0, 1, 0, 0, 0, 0, 0x60, 2, 0xff, 0xff, 0, 0, 0, 0, 2, 4, 5, 180,
+    ]);
+    let sum = check(&[&ends[..], &[0, 6, 0, 24], &tcp].concat());
+    tcp[16..18].copy_from_slice(&sum);
+    let mut ip = vec![0x45, 0, 0, 44, 0, 1, 0x40, 0, 64, 6, 0, 0];
+    ip.extend(ends);
+    let sum = check(&ip);
+    ip[10..12].copy_from_slice(&sum);
+    [ip, tcp].concat()
+}
+
+#[tokio::test]
+async fn passes_packets_of_other_connections() {
+    let setup = Setup::new().await;
+    let outbound = setup.outbound(json!({}));
+    let client: SocketAddrV4 = "10.213.0.2:40000".parse().unwrap();
+    let target: SocketAddrV4 = "93.184.216.34:80".parse().unwrap();
+    let flow = Flow::new(SocketAddr::from(target), Origin::new("test", client.into()));
+    let (sender, mut delivered) = mpsc::unbounded_channel();
+    let deliver: Deliver = Arc::new(move |packet| drop(sender.send(packet)));
+    let passing = outbound.open_packets(flow, deliver).await.unwrap().unwrap();
+    assert!(passing.send(syn(client, target)));
+    let answer = timeout(Duration::from_secs(5), delivered.recv());
+    let answer = answer.await.unwrap().unwrap();
+    let ends = calibox_wireguard::nat::tcp_ends(&answer).unwrap();
+    assert_eq!(ends, (target.into(), client.into()));
+    assert_eq!(answer[33] & 0x12, 0x12, "not an answer to the first packet");
+    // It confirms the first packet.
+    assert_eq!(answer[28..32], [0, 0, 0, 2]);
+
+    outbound.on_network_changed();
+    assert!(!passing.send(syn(client, target)));
 }

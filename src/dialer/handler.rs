@@ -58,6 +58,13 @@ impl Handler for Outbound {
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         self.current().handler.associate(flow).await
     }
+    async fn open_packets(
+        &self,
+        flow: Flow,
+        deliver: calibox_transport::Deliver,
+    ) -> Result<Option<Box<dyn calibox_transport::PacketFlow>>> {
+        self.current().handler.open_packets(flow, deliver).await
+    }
     async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
         self.current().handler.ping_icmp(flow, echo).await
     }

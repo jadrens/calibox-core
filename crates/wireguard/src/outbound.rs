@@ -2,7 +2,7 @@ use crate::{config::OutboundConfig, dns, stack::Stack, tunnel::Tunnel};
 use anyhow::{Context, Result, ensure};
 use calibox_dns::QueryNode;
 use calibox_transport::{
-    Flow, Handler, Stream, Upstream,
+    Deliver, Flow, Handler, PacketFlow, Stream, Upstream,
     icmp::{IcmpEchoReply, IcmpEchoRequest},
     net::HostResolver,
     udp::{Association, Connected},
@@ -207,6 +207,21 @@ impl Handler for Outbound {
         let open = self.tunnel().await?;
         let (source, target) = self.targets(&open, &flow).await?[0];
         Ok(Some(Box::new(open.tunnel.stack.bind_udp(source, target)?)))
+    }
+
+    async fn open_packets(
+        &self,
+        flow: Flow,
+        deliver: Deliver,
+    ) -> Result<Option<Box<dyn PacketFlow>>> {
+        if flow.target.host.ip().is_none() {
+            return Ok(None);
+        }
+        let open = self.tunnel().await?;
+        let (source, target) = self.targets(&open, &flow).await?[0];
+        let client = flow.origin.client.source;
+        let flow = (open.tunnel.stack).open_packets(source, target, client, deliver)?;
+        Ok(Some(Box::new(flow)))
     }
 
     async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {

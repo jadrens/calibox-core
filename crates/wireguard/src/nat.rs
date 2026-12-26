@@ -1,14 +1,14 @@
-//! Replaces one address of a packet and corrects the checksums. They are changed by the
+//! Replaces an address or a port of a packet and corrects the checksums. They are changed by the
 //! difference (RFC 1624), so a packet that arrived damaged stays damaged.
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
-pub(crate) const ICMP: u8 = 1;
-pub(crate) const TCP: u8 = 6;
-pub(crate) const UDP: u8 = 17;
-pub(crate) const ICMPV6: u8 = 58;
+pub const ICMP: u8 = 1;
+pub const TCP: u8 = 6;
+pub const UDP: u8 = 17;
+pub const ICMPV6: u8 = 58;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Side {
+pub enum Side {
     Source,
     Destination,
 }
@@ -22,7 +22,7 @@ impl Side {
     }
 }
 
-pub(crate) fn address(packet: &[u8], side: Side) -> Option<IpAddr> {
+pub fn address(packet: &[u8], side: Side) -> Option<IpAddr> {
     let v6 = match packet.first()? >> 4 {
         4 => false,
         6 => true,
@@ -68,7 +68,7 @@ fn correct(packet: &mut [u8], at: usize, old: u16, new: u16) {
 }
 
 /// The transport protocol and where its header starts. `None` in a later fragment.
-pub(crate) fn transport(packet: &[u8]) -> Option<(u8, usize)> {
+pub fn transport(packet: &[u8]) -> Option<(u8, usize)> {
     if packet.first()? >> 4 == 4 {
         let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
         let header = usize::from(packet[0] & 0xf) * 4;
@@ -97,7 +97,7 @@ pub(crate) fn transport(packet: &[u8]) -> Option<(u8, usize)> {
 }
 
 /// Puts `to` in place of `from`, which has to be the address on that side. Returns whether it was.
-pub(crate) fn rewrite(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr) -> bool {
+pub fn rewrite(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr) -> bool {
     rewrite_from(packet, side, from, to, true)
 }
 
@@ -157,6 +157,86 @@ fn rewrite_from(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr, may_quo
         }
     }
     true
+}
+
+/// The source and the destination of a TCP packet.
+pub fn tcp_ends(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+    let (TCP, start) = transport(packet)? else {
+        return None;
+    };
+    let port = |at| word(packet, start + at);
+    Some((
+        SocketAddr::new(address(packet, Side::Source)?, port(0)?),
+        SocketAddr::new(address(packet, Side::Destination)?, port(2)?),
+    ))
+}
+
+/// Puts `to` in place of `from` in a TCP packet. Returns whether it was there.
+pub fn rewrite_tcp(packet: &mut [u8], side: Side, from: SocketAddr, to: SocketAddr) -> bool {
+    let Some((source, destination)) = tcp_ends(packet) else {
+        return false;
+    };
+    let (found, field) = match side {
+        Side::Source => (source, 0),
+        Side::Destination => (destination, 2),
+    };
+    let Some((_, start)) = transport(packet) else {
+        return false;
+    };
+    if found != from || !rewrite(packet, side, from.ip(), to.ip()) {
+        return false;
+    }
+    packet[start + field..start + field + 2].copy_from_slice(&to.port().to_be_bytes());
+    correct(packet, start + 16, from.port(), to.port());
+    true
+}
+
+/// Makes both ends of a TCP connection send packets that fit in `mtu`.
+pub fn limit_mss(packet: &mut [u8], mtu: u16) {
+    const SYN: u8 = 2;
+    let headers = if packet.first().is_some_and(|b| b >> 4 == 4) {
+        40
+    } else {
+        60
+    };
+    let most = mtu.saturating_sub(headers);
+    let Some((TCP, start)) = transport(packet) else {
+        return;
+    };
+    let (Some(length), Some(flags)) = (packet.get(start + 12), packet.get(start + 13)) else {
+        return;
+    };
+    let end = (start + usize::from(length >> 4) * 4).min(packet.len());
+    if flags & SYN == 0 {
+        return;
+    }
+    let mut at = start + 20;
+    while at + 1 < end {
+        let len = usize::from(packet[at + 1]);
+        match packet[at] {
+            0 => return,
+            1 => at += 1,
+            2 if len == 4 && at + 4 <= end => {
+                let Some(old) = word(packet, at + 2).filter(|old| *old > most) else {
+                    return;
+                };
+                packet[at + 2..at + 4].copy_from_slice(&most.to_be_bytes());
+                // The sum counts words from the start of the header.
+                let place = |value: u16| match (at - start) % 2 {
+                    0 => value,
+                    _ => value.swap_bytes(),
+                };
+                correct(packet, start + 16, place(old), place(most));
+                return;
+            }
+            _ if len < 2 => return,
+            _ => at += len,
+        }
+    }
+}
+
+fn word(packet: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*packet.get(at..)?.first_chunk::<2>()?))
 }
 
 #[cfg(test)]
@@ -284,6 +364,63 @@ mod tests {
                 for len in 0..full.len() {
                     let _ = rewrite(&mut full[..len].to_vec(), Side::Source, client, pool);
                 }
+            }
+        }
+    }
+
+    /// The start of a connection, with `options` after the header.
+    fn syn(ends: [&str; 2], options: &[u8]) -> Vec<u8> {
+        let [from, to] = ends.map(|end| end.parse::<SocketAddr>().unwrap());
+        let mut body = vec![0; 20];
+        body[..2].copy_from_slice(&from.port().to_be_bytes());
+        body[2..4].copy_from_slice(&to.port().to_be_bytes());
+        body[12] = (5 + options.len() as u8 / 4) << 4;
+        body[13] = 2;
+        body.extend_from_slice(options);
+        packet(from.ip(), to.ip(), TCP, &body)
+    }
+
+    #[test]
+    fn replaces_the_ports_of_tcp() {
+        for [client, inside, remote] in [
+            ["10.213.0.2:40000", "10.7.0.2:51000", "93.184.216.34:443"],
+            [
+                "[fd00:1::2]:40000",
+                "[fd00:7::2]:51000",
+                "[2001:db8::1]:443",
+            ],
+        ] {
+            let [a, b, to] = [client, inside, remote].map(|end| end.parse().unwrap());
+            let mut out = syn([client, remote], &[]);
+            assert_eq!(tcp_ends(&out), Some((a, to)));
+            assert!(rewrite_tcp(&mut out, Side::Source, a, b));
+            assert_eq!(out, syn([inside, remote], &[]));
+            assert!(!rewrite_tcp(&mut out, Side::Source, a, b));
+            let mut back = syn([remote, inside], &[]);
+            assert!(rewrite_tcp(&mut back, Side::Destination, b, a));
+            assert_eq!(back, syn([remote, client], &[]));
+        }
+    }
+
+    #[test]
+    fn limits_the_segment_size() {
+        for (ends, most) in [
+            (["10.0.0.1:1", "10.0.0.2:2"], 1380u16),
+            (["[fd00::1]:1", "[fd00::2]:2"], 1360),
+        ] {
+            let [high, low] = most.to_be_bytes();
+            for (options, limited) in [
+                ([2, 4, 5, 180, 1, 1, 1, 0], [2, 4, high, low, 1, 1, 1, 0]),
+                // At an odd place.
+                ([1, 2, 4, 5, 180, 1, 1, 0], [1, 2, 4, high, low, 1, 1, 0]),
+                ([2, 4, 4, 0, 1, 1, 1, 0], [2, 4, 4, 0, 1, 1, 1, 0]),
+                // Broken lengths.
+                ([8, 0, 2, 4, 5, 180, 0, 0], [8, 0, 2, 4, 5, 180, 0, 0]),
+                ([1, 1, 1, 1, 1, 1, 2, 4], [1, 1, 1, 1, 1, 1, 2, 4]),
+            ] {
+                let mut packet = syn(ends, &options);
+                limit_mss(&mut packet, 1420);
+                assert_eq!(packet, syn(ends, &limited), "{options:?}");
             }
         }
     }

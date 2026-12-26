@@ -1,7 +1,7 @@
 //! Where a connection came from, apart from its source address.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::splice;
-use crate::{Flow, Handler, Path, Stream, TcpReply, TcpSession, icmp, udp};
+use crate::{Deliver, Flow, Handler, PacketFlow, Path, Stream, TcpReply, TcpSession, icmp, udp};
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -242,6 +242,13 @@ impl Handler for Tagged {
     }
     async fn path(&self, flow: &Flow, network: &'static str) -> Path {
         self.handler.path(&self.tag(flow.clone()), network).await
+    }
+    async fn open_packets(
+        &self,
+        flow: Flow,
+        deliver: Deliver,
+    ) -> Result<Option<Box<dyn PacketFlow>>> {
+        self.handler.open_packets(self.tag(flow), deliver).await
     }
     async fn ping_icmp(
         &self,

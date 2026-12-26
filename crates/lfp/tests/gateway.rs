@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use calibox_lfp::{Buffers, Outbound, Server};
 use calibox_transport::{
-    Flow, Handler, Origin, Path, Stream, Target, Upstream,
+    Deliver, Flow, Handler, Origin, PacketFlow, Path, Stream, Target, Upstream,
     icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::{Association, Connected},
 };
@@ -578,6 +578,50 @@ async fn cover() -> Result<SocketAddr> {
         }
     });
     Ok(address)
+}
+
+/// Sends TCP through another tunnel, packet by packet.
+struct Chained(Outbound);
+
+#[async_trait::async_trait]
+impl Handler for Chained {
+    async fn connect(&self, _: Flow) -> Result<Stream> {
+        anyhow::bail!("the tunnel was not used")
+    }
+    async fn path(&self, _: &Flow, _: &'static str) -> Path {
+        Path::Tunnel
+    }
+    async fn open_packets(
+        &self,
+        flow: Flow,
+        deliver: Deliver,
+    ) -> Result<Option<Box<dyn PacketFlow>>> {
+        self.0.open_packets(flow, deliver).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn passes_connections_through_another_tunnel() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let (exit, _exit) = server(tcp.clone(), json!({})).await?;
+    let rules = Arc::new(Chained(client(exit, tcp.clone(), USER)?));
+    let (entry, _entry) = serve_with(tcp.clone(), json!({}), rules).await?;
+    let line = Line::new(entry).await?;
+    let client = client(line.address, tcp, USER)?;
+
+    let data = fetch(&client, SITE, b'd').await?;
+    ensure!(data == pattern(DOWNLOAD), "the download is damaged");
+    let mut stream = open(&client, SITE, b'u').await?;
+    stream.write_all(&pattern(UPLOAD)).await?;
+    ensure!(stream.read_u8().await? == 1, "the upload is damaged");
+    // Nobody ended the connection on the way.
+    let (tcp, application) = round_trips(&client).await?;
+    let distance = DELAY.as_secs_f64() * 2000.;
+    println!("LFP in LFP: TCP {tcp:.1} ms, application {application:.1} ms");
+    assert!(tcp >= distance && (tcp - application).abs() < distance / 4.);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

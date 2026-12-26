@@ -97,11 +97,14 @@ LFP 服务端．直连的 IP 数据包由内核转发，LFP 自己不终结 TCP 
 | 选中的出站 | 处理方式 |
 | --- | --- |
 | `DIRECT`，以及没有设置网卡、源地址、`routing-mark` 和 `tcp-congestion` 的 `direct` | 由内核直接转发原始数据包．不计入流量统计和 `traffic-limit` |
+| `wireguard` 和 `lfp` | TCP 数据包直接送入该隧道，只改写地址和端口，不终结连接．UDP 和 ping 按下一行处理 |
 | 其他 | 先还原成 TCP 连接和 UDP 会话，再交给该出站，与 [TUN](/docs/config/tun/) 相同．网站测得的 TCP 延迟与 TLS 延迟不再一致 |
+
+[`qos`](/docs/config/qos/) 对该连接生效，或选中的 `load-balance` 组使用 `round-robin` 或 `sticky-sessions` 时，总是按最后一行处理．设置了 `traffic-limit` 的用户经 `wireguard` 和 `lfp` 出站时也是如此．
 
 此时只知道目标 IP．域名规则只有在服务端的 `dns` 解析过该域名时才会命中，协议规则不会命中．ping 按规则选择出站，不需要设置 `forward-icmp`．
 
-开启 `mitm` 时，所有 TCP 都按第二种方式处理．开启 `enable-dns-hijack` 时，发往端口 53 的流量也是如此．
+开启 `mitm` 时，所有 TCP 都按最后一行处理．开启 `enable-dns-hijack` 时，发往端口 53 的流量也是如此．
 
 ## 未知用户
 

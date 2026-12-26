@@ -10,8 +10,6 @@ mod gateway;
 #[cfg(target_os = "linux")]
 mod inbound;
 mod link;
-#[cfg(any(target_os = "linux", test))]
-mod nat;
 #[cfg(target_os = "linux")]
 mod nft;
 mod outbound;
