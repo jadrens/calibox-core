@@ -85,7 +85,7 @@ enum Singleflight<'a, K: Eq + Hash, V, R> {
     Hit(R),
     Lead {
         generation: u64,
-        _guard: InFlightGuard<'a, K, V>,
+        guard: InFlightGuard<'a, K, V>,
         tx: watch::Sender<FlightSlot<V>>,
     },
 }
@@ -266,14 +266,14 @@ impl<K: Eq + Hash + Clone, V> CacheStore<K, V> {
             }
         };
 
-        let _guard = InFlightGuard {
+        let guard = InFlightGuard {
             store: self,
             key,
             flight_id,
         };
         Ok(Singleflight::Lead {
             generation,
-            _guard,
+            guard,
             tx,
         })
     }
@@ -449,17 +449,13 @@ impl AnswerCache {
 
         match self
             .store
-            .singleflight(
-                key.clone(),
-                |ips, _| ips.clone(),
-                |msg| anyhow::anyhow!("{msg}").into(),
-            )
+            .singleflight(key, |ips, _| ips.clone(), |msg| anyhow::anyhow!("{msg}"))
             .await?
         {
             Singleflight::Hit(ips) => Ok(ips),
             Singleflight::Lead {
                 generation,
-                _guard,
+                guard,
                 tx,
             } => {
                 // Boxed: callers would hold its size even when the answer is cached.
@@ -469,7 +465,7 @@ impl AnswerCache {
                         if !addresses.is_empty() && !ttl.is_zero() {
                             self.store.insert_if_generation(
                                 generation,
-                                key,
+                                guard.key.clone(),
                                 addresses.clone(),
                                 Instant::now(),
                                 ttl,
@@ -553,7 +549,7 @@ impl MessageCache {
         match self
             .store
             .singleflight(
-                key.clone(),
+                key,
                 |(msg, inserted_at), now| prepare_cached_response(msg, *inserted_at, request, now),
                 |msg| anyhow::anyhow!("{msg}"),
             )
@@ -562,7 +558,7 @@ impl MessageCache {
             Singleflight::Hit(resp) => Ok(resp),
             Singleflight::Lead {
                 generation,
-                _guard,
+                guard,
                 tx,
             } => match exchange().await {
                 Ok(resp) => {
@@ -570,7 +566,7 @@ impl MessageCache {
                     if let Some(ttl) = response_cache_ttl(&resp) {
                         self.store.insert_if_generation(
                             generation,
-                            key,
+                            guard.key.clone(),
                             (resp.clone(), now),
                             now,
                             ttl,
