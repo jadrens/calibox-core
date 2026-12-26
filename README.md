@@ -17,8 +17,6 @@ calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux、Windows
 
 [文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [在线面板](https://cbox.calico.moe) · [配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
 
-[![Calibox 控制面板](docs/assets/dashboard.png)](https://jadrens.github.io/calibox-core/dashboard/)
-
 ```mermaid
 flowchart LR
   A["应用 / 局域网设备"] -->|"HTTP · SOCKS5 · TUN · TPROXY"| B
