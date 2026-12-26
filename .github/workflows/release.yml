@@ -142,7 +142,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for _ in {1..60}; do
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA" --jq '.workflow_runs[] | "\(.status) \(.conclusion)"')
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA" --jq '.workflow_runs[] | "\(.status) \(.conclusion)"')
             echo "${runs:-no run yet}"
             if grep -q ' success$' <<< "$runs"; then exit 0; fi
             if [ -n "$runs" ] && ! grep -qv '^completed' <<< "$runs"; then break; fi

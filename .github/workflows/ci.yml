@@ -1,6 +1,7 @@
 name: CI
 
 # main and dev run everything. Other branches run what they changed compared to main.
+# A push skips what already passed for the same commit, and what main is testing at that commit.
 # Only main saves build caches. The other branches start from them.
 # Run a test many times on a runner to look for random failures:
 #   gh workflow run ci.yml --ref <branch> -f repeat=<test name> -f package=calibox-dns
@@ -43,6 +44,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
       dashboard: ${{ steps.diff.outputs.dashboard }}
@@ -55,12 +59,16 @@ jobs:
           persist-credentials: false
       - id: diff
         env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
           REPEAT: ${{ inputs.repeat }}
           ALL: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == 'main' || github.ref_name == 'dev' }}
         run: |
           rust=false dashboard=false docs=false
           if [ -n "$REPEAT" ]; then
             :
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != main ] && [ "$(git rev-parse origin/main)" = "$GITHUB_SHA" ]; then
+            echo "main tests this commit"
           elif [ "$ALL" = true ]; then
             rust=true dashboard=true docs=true
           else
@@ -72,6 +80,18 @@ jobs:
             if changed '^docs/'; then docs=true; fi
             # The complete example is documentation, but the core checks it.
             if changed '^docs/site/public/examples/' || grep -qvE '^(docs|dashboard|\.github)/|\.md$|^$' <<< "$files"; then rust=true; fi
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            # The jobs that ran and passed, from successful runs of this commit. Skipped jobs do not count.
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[].id' |
+              while read -r run; do
+                gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | .name'
+              done) || passed=
+            ran() { grep -qxF "$1" <<< "$passed"; }
+            if ran dashboard; then dashboard=false; fi
+            if ran docs; then docs=false; fi
+            # main still runs when dependencies change, to save new build caches.
+            if ran 'test (core)' && { [ "$GITHUB_REF_NAME" != main ] || git diff --quiet "$BEFORE" HEAD -- Cargo.lock; }; then rust=false; fi
           fi
           printf '%s\n' "rust=$rust" "dashboard=$dashboard" "docs=$docs" | tee -a "$GITHUB_OUTPUT"
 
