@@ -35,6 +35,10 @@ case $system in
     triple=$cpu-unknown-linux-musl
     export "CC_${triple//-/_}=musl-gcc"
     export TARGET_LD="$(command -v musl-gcc) -static -Wl,--defsym=_dl_find_object=0"
+    # LuaJIT needs __clear_cache of libgcc on arm64.
+    if [ "$arch" = arm64 ]; then
+      export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$(gcc -print-libgcc-file-name)"
+    fi
     cargo build --release --locked --target "$triple" --bin calibox-core
     binary=$output/$triple/release/calibox-core
     if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
