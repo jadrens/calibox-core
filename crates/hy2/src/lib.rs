@@ -13,7 +13,8 @@ mod obfs;
 mod options;
 #[cfg(windows)]
 mod runtime;
-use options::{ClientTls, Masquerade, Quic, ServerTls, User};
+use calibox_transport::tls::ServerTls;
+use options::{ClientTls, Masquerade, Quic, User};
 mod client;
 mod server;
 mod tls;

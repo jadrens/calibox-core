@@ -16,6 +16,7 @@ pub use private_file::protect_database;
 pub mod splice;
 mod target;
 pub mod timer;
+pub mod tls;
 pub use target::{AddressFormat, Host, Target};
 pub mod udp;
 mod upstream;

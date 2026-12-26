@@ -3,10 +3,13 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 use calibox_link::{
-    tls::{self, Certificate, ClientTls, ServerTls, TlsAcceptorWrap, TlsConnectorWrap},
+    tls::{self, ClientTls, TlsAcceptorWrap, TlsConnectorWrap},
     ws::{self, Shutdown, WsConfig, WsOptions},
 };
-use calibox_transport::Stream;
+use calibox_transport::{
+    Stream,
+    tls::{Certificate, ServerTls},
+};
 use http::{Request, StatusCode};
 
 /// A response can still arrive after the request has ended.

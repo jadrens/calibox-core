@@ -1,7 +1,7 @@
 use crate::ClientTls;
 use anyhow::{Context, Result, ensure};
-use calibox_link::tls::{ServerTls, server_acceptor};
-use calibox_transport::Stream;
+use calibox_link::tls::server_acceptor;
+use calibox_transport::{Stream, tls::ServerTls};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::sync::Arc;
 

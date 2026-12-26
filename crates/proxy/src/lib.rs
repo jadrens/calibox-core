@@ -5,8 +5,9 @@ mod tls;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use calibox_link::tls::ServerTls;
-use calibox_transport::{ConnectOptions, Flow, Handler, Origin, Stream, Target, Upstream};
+use calibox_transport::{
+    ConnectOptions, Flow, Handler, Origin, Stream, Target, Upstream, tls::ServerTls,
+};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{

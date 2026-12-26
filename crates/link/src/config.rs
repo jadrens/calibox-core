@@ -1,9 +1,6 @@
-use crate::{
-    tls::{ClientTls, ServerTls},
-    ws::WsConfig,
-    xhttp::XhttpConfig,
-};
+use crate::{tls::ClientTls, ws::WsConfig, xhttp::XhttpConfig};
 use calibox_adtp::{CarrierKind, ClientConfig, ServerConfig};
+use calibox_transport::tls::ServerTls;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::Value;
 
