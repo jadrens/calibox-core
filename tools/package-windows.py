@@ -68,6 +68,8 @@ def main() -> None:
     if args.arch == "x86_64":
         files |= windivert()
     files["calibox-core.exe"] = args.exe.read_bytes()
+    if b"vcruntime140" in files["calibox-core.exe"].lower():
+        sys.exit("calibox-core.exe needs the Visual C++ runtime, which Windows does not come with")
     files["windows.yaml"] = (root / "examples/windows.yaml").read_bytes()
     for name in ("LICENSE", "NOTICE"):
         files[f"{name}.txt"] = (root / name).read_bytes()
