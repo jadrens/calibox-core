@@ -381,10 +381,6 @@ impl PacketDevice for &Device {
 
 pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     ensure!(
-        config.stack == Stack::Smoltcp,
-        "Windows Wintun currently supports only the smoltcp stack"
-    );
-    ensure!(
         !config.auto_redirect,
         "auto-redirect is supported only on Linux"
     );
@@ -425,6 +421,16 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     }
     if config.auto_route {
         ensure!(!addresses.is_empty(), "auto-route requires TUN addresses");
+    }
+    if config.stack != Stack::Smoltcp {
+        ensure!(
+            !addresses.is_empty(),
+            "system and mixed require a TUN address"
+        );
+        ensure!(
+            addresses.iter().all(|a| !a.addr().is_loopback()),
+            "system and mixed require non-loopback TUN addresses"
+        );
     }
     // Wintun adapters are created with a single IPv4 address; a second one
     // would be dropped silently and its traffic would go nowhere.
@@ -567,7 +573,25 @@ pub(crate) async fn open(config: &Config) -> Result<Device> {
         "tun-rs did not attach to verified wintun.dll"
     );
     drop(preloaded);
+    if config.stack != Stack::Smoltcp {
+        disable_interface_dad(sync_dev.if_index()?);
+    }
     Device::start(sync_dev, config.mtu, trusted)
+}
+
+fn disable_interface_dad(if_index: u32) {
+    for family in [AF_INET, AF_INET6] {
+        // SAFETY: zero-initialized plain data struct populated via GetIpInterfaceEntry.
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        row.Family = family;
+        row.InterfaceIndex = if_index;
+        if unsafe { GetIpInterfaceEntry(&mut row) } != NO_ERROR || row.DadTransmits == 0 {
+            continue;
+        }
+        row.DadTransmits = 0;
+        row.SitePrefixLength = 0;
+        let _ = unsafe { SetIpInterfaceEntry(&mut row) };
+    }
 }
 
 struct MibTableGuard(*mut MIB_IPFORWARD_TABLE2);
@@ -771,15 +795,15 @@ fn sweep_stale_split_routes(tun_name: &str, current_if_index: u32) {
             let Some(net) = row_prefix_to_ipnet(&row.DestinationPrefix) else {
                 continue;
             };
-            if !is_split_default_prefix(net) {
+            let row_luid = unsafe { row.InterfaceLuid.Value };
+            if !(is_split_default_prefix(net) || old_luid == Some(row_luid)) {
                 continue;
             }
-            let row_luid = unsafe { row.InterfaceLuid.Value };
             let iface_missing = interface_metric(family, row.InterfaceIndex).is_none();
             if iface_missing || old_luid == Some(row_luid) {
                 let rc = unsafe { DeleteIpForwardEntry2(row) };
                 if rc == NO_ERROR {
-                    tracing::info!(route = %net, if_index = row.InterfaceIndex, "cleaned stale Wintun split route");
+                    tracing::info!(route = %net, if_index = row.InterfaceIndex, "cleaned stale Wintun route");
                 }
             }
         }
@@ -987,13 +1011,31 @@ impl Routes {
 
     pub(crate) fn install(config: &Config, device: &Device) -> Result<Self> {
         let mut routes = Self::default();
+        let if_index = device.if_index();
+        let nets = validate(config)?;
+        if config.auto_route || config.stack != Stack::Smoltcp {
+            sweep_stale_split_routes(&config.device, if_index);
+        }
+        if config.stack != Stack::Smoltcp {
+            let mut v4_done = false;
+            let mut v6_done = false;
+            for net in &nets {
+                let is_v4 = net.addr().is_ipv4();
+                let done = if is_v4 { &mut v4_done } else { &mut v6_done };
+                if *done {
+                    continue;
+                }
+                *done = true;
+                let host_prefix = if is_v4 { 32 } else { 128 };
+                if net.prefix_len() == host_prefix {
+                    let peer = crate::stack::peer_ip_for_net(*net)?;
+                    routes.add_route(if_index, IpNet::from(peer), None)?;
+                }
+            }
+        }
         if !config.auto_route {
             return Ok(routes);
         }
-        let if_index = device.if_index();
-        sweep_stale_split_routes(&config.device, if_index);
-
-        let nets = validate(config)?;
         let has_v4 = nets.iter().any(|n| n.addr().is_ipv4());
         let has_v6 = nets.iter().any(|n| n.addr().is_ipv6());
         let excluded: Vec<IpNet> = config
@@ -1172,5 +1214,54 @@ mod tests {
         assert!(is_split_default_prefix("0.0.0.0/1".parse().unwrap()));
         assert!(is_split_default_prefix("8000::/1".parse().unwrap()));
         assert!(!is_split_default_prefix("10.0.0.0/8".parse().unwrap()));
+    }
+
+    #[test]
+    fn validate_accepts_system_and_mixed_stacks_and_enforces_address_constraints() {
+        for stack in [Stack::Smoltcp, Stack::Mixed, Stack::System] {
+            let cfg = Config {
+                stack,
+                addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
+                ..Config::default()
+            };
+            assert!(validate(&cfg).is_ok(), "{stack:?}");
+
+            let host_cfg = Config {
+                stack,
+                addresses: vec!["172.19.0.1/32".into(), "fdfe:dcba:9876::1/128".into()],
+                ..Config::default()
+            };
+            assert!(validate(&host_cfg).is_ok(), "{stack:?} host prefix");
+
+            let redirect_cfg = Config {
+                stack,
+                auto_redirect: true,
+                ..Config::default()
+            };
+            assert!(validate(&redirect_cfg).is_err(), "{stack:?} auto-redirect");
+        }
+
+        for stack in [Stack::Mixed, Stack::System] {
+            let empty = Config {
+                stack,
+                addresses: Vec::new(),
+                ..Config::default()
+            };
+            assert!(validate(&empty).is_err(), "{stack:?} empty addresses");
+
+            let lo4 = Config {
+                stack,
+                addresses: vec!["127.0.0.1/8".into()],
+                ..Config::default()
+            };
+            assert!(validate(&lo4).is_err(), "{stack:?} ipv4 loopback");
+
+            let lo6 = Config {
+                stack,
+                addresses: vec!["::1/128".into()],
+                ..Config::default()
+            };
+            assert!(validate(&lo6).is_err(), "{stack:?} ipv6 loopback");
+        }
     }
 }

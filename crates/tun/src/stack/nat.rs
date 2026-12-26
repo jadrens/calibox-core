@@ -7,6 +7,7 @@ use std::{
 
 const MAX_ENTRIES: usize = 32768;
 const IDLE: Duration = Duration::from_secs(90);
+pub(super) const SYN_TIMEOUT: Duration = Duration::from_secs(30);
 
 use super::Endpoints;
 
@@ -29,13 +30,32 @@ struct Entry {
 pub(super) struct Table {
     forward: HashMap<Endpoints, SocketAddr>,
     reverse: HashMap<SocketAddr, Entry>,
+    active: usize,
     cursor: u16,
 }
 
 impl Table {
+    fn evict_oldest_closed(&mut self) -> bool {
+        let Some(victim) = self
+            .reverse
+            .iter()
+            .filter(|(_, entry)| entry.state == State::Closed)
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(&peer, _)| peer)
+        else {
+            return false;
+        };
+        if let Some(entry) = self.reverse.remove(&victim)
+            && self.forward.get(&entry.original) == Some(&victim)
+        {
+            self.forward.remove(&entry.original);
+        }
+        true
+    }
+
     // Keep the target IP as peer when device-bound, or use a fixed on-link
-    // synthetic peer IP in inherited-fd mode so replies route back into the TUN.
-    // Allocate a separate port for every original four-tuple, even for UDP.
+    // synthetic peer IP in inherited-fd or Windows Wintun mode so replies route
+    // back into the TUN. Allocate a separate port for every original four-tuple.
     pub fn peer(
         &mut self,
         original: Endpoints,
@@ -56,7 +76,7 @@ impl Table {
         }
         if self.reverse.len() >= MAX_ENTRIES {
             self.expire(Instant::now());
-            if self.reverse.len() >= MAX_ENTRIES {
+            if self.reverse.len() >= MAX_ENTRIES && !self.evict_oldest_closed() {
                 return None;
             }
         }
@@ -78,6 +98,7 @@ impl Table {
                 dscp: None,
             },
         );
+        self.active += 1;
         Some(peer)
     }
 
@@ -108,14 +129,17 @@ impl Table {
     }
 
     pub fn close(&mut self, peer: SocketAddr) {
-        if let Some(entry) = self.reverse.get_mut(&peer) {
+        if let Some(entry) = self.reverse.get_mut(&peer)
+            && entry.state != State::Closed
+        {
             entry.state = State::Closed;
             entry.last_seen = Instant::now();
+            self.active -= 1;
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.reverse.len()
+    pub fn active_len(&self) -> usize {
+        self.active
     }
 
     pub fn has_opening(&self, original: Endpoints) -> bool {
@@ -126,9 +150,21 @@ impl Table {
     }
 
     pub fn expire(&mut self, now: Instant) {
+        self.expire_with(now, IDLE);
+    }
+
+    pub fn expire_with(&mut self, now: Instant, opening_idle: Duration) {
         self.reverse.retain(|peer, entry| {
-            if entry.state == State::Connected || now.duration_since(entry.last_seen) < IDLE {
+            let keep = match entry.state {
+                State::Connected => true,
+                State::Opening => now.saturating_duration_since(entry.last_seen) < opening_idle,
+                State::Closed => now.saturating_duration_since(entry.last_seen) < IDLE,
+            };
+            if keep {
                 return true;
+            }
+            if entry.state != State::Closed {
+                self.active -= 1;
             }
             if self.forward.get(&entry.original) == Some(peer) {
                 self.forward.remove(&entry.original);
@@ -261,5 +297,39 @@ mod tests {
         table.expire(Instant::now() + IDLE);
         assert_eq!(table.original(pv6_1), None);
         assert_eq!(table.original(pv6_2), None);
+    }
+
+    #[test]
+    fn closed_entries_release_active_slots_and_half_open_syns_expire_at_30s() {
+        let mut table = Table::default();
+        let peer_v4: IpAddr = "172.19.0.2".parse().unwrap();
+        let flow1 = Endpoints {
+            source: "172.19.0.1:51001".parse().unwrap(),
+            target: "198.51.100.10:443".parse().unwrap(),
+        };
+        let flow2 = Endpoints {
+            source: "172.19.0.1:51002".parse().unwrap(),
+            target: "198.51.100.10:443".parse().unwrap(),
+        };
+
+        let p1 = table.peer(flow1, Some(peer_v4), true).unwrap();
+        assert_eq!(table.active_len(), 1);
+        assert_eq!(table.accept(p1), Some(flow1));
+        assert_eq!(table.active_len(), 1);
+
+        // Closing immediately frees `active_len()` while keeping reverse translation for late packets.
+        table.close(p1);
+        table.close(p1);
+        assert_eq!(table.active_len(), 0);
+        assert_eq!(table.original(p1), Some(flow1));
+
+        // Half-open SYN occupies an active slot until `SYN_TIMEOUT` (30s), then expires while
+        // the closed entry (< 90s IDLE) remains available for TIME_WAIT packet translation.
+        let p2 = table.peer(flow2, Some(peer_v4), true).unwrap();
+        assert_eq!(table.active_len(), 1);
+        table.expire_with(Instant::now() + SYN_TIMEOUT, SYN_TIMEOUT);
+        assert_eq!(table.active_len(), 0);
+        assert_eq!(table.accept(p2), None);
+        assert_eq!(table.original(p1), Some(flow1));
     }
 }

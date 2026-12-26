@@ -564,6 +564,7 @@ pub async fn prepare(
     {
         let device = windows::open(&config).await?;
         let routes = windows::Routes::install(&config, &device)?;
+        let if_index = device.if_index();
         tracing::info!(
             device = %config.device,
             mtu = config.mtu,
@@ -574,7 +575,7 @@ pub async fn prepare(
         Ok(Box::pin(async move {
             let routes = routes;
             tokio::select! {
-                result = stack::run(&device, config, inbound, handler) => result,
+                result = stack::run_windows(&device, config, inbound, handler, if_index) => result,
                 () = routes.follow_default_route() => unreachable!("follows until cancelled"),
             }
         }))

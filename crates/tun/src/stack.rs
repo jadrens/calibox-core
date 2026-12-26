@@ -13,11 +13,14 @@ use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 
 pub(crate) mod frag;
 mod icmp;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod nat;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod system;
 mod tcp;
+
+#[cfg(target_os = "windows")]
+pub(crate) use system::peer_ip_for_net;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct Endpoints {
@@ -271,7 +274,7 @@ impl Dispatcher {
         self.icmp_limit
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     fn tcp_available(&self) -> bool {
         if self.tcp_slots.available_permits() > 0 {
             return true;
@@ -352,7 +355,34 @@ impl Dispatcher {
             .await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "windows")]
+    pub(crate) async fn tcp_direct(
+        &self,
+        _slot: OwnedSemaphorePermit,
+        mut client: tokio::net::TcpStream,
+        source: SocketAddr,
+        target: SocketAddr,
+        dscp: Option<u8>,
+    ) -> Result<()> {
+        let handler = calibox_transport::Tagged::accepted(&self.handler, &client);
+        let (mut upstream, close) =
+            timeout(TIMEOUT, handler.open_tcp(self.flow(source, target, dscp)))
+                .await
+                .context("TCP connect timeout")??;
+        let buf_size = self.relay_buffer_size;
+        close
+            .run_until_cancelled(copy_bidirectional_with_sizes(
+                &mut client,
+                &mut upstream,
+                buf_size,
+                buf_size,
+            ))
+            .await
+            .transpose()?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     pub(super) fn udp_with_key<K>(
         &self,
         sessions: &mut calibox_transport::udp::Sessions<K>,
@@ -514,6 +544,31 @@ pub(crate) async fn run_inherited(
     .await
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) async fn run_windows(
+    device: impl PacketDevice,
+    config: Config,
+    inbound: String,
+    handler: Arc<dyn Handler>,
+    if_index: u32,
+) -> Result<()> {
+    let dispatcher = Arc::new(
+        Dispatcher::new(inbound, handler, config.max_tcp_sessions)
+            .with_relay_buffer_size(config.relay_buffer_size)
+            .with_icmp_concurrency(config.icmp_concurrency),
+    );
+    run_inner(
+        device,
+        config,
+        dispatcher,
+        false,
+        Some(if_index),
+        tcp::Clock::Monotonic,
+        None,
+    )
+    .await
+}
+
 async fn run_with_mode<D: PacketDevice>(
     device: D,
     config: Config,
@@ -522,19 +577,59 @@ async fn run_with_mode<D: PacketDevice>(
     clock: tcp::Clock,
     wake_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<()> {
+    run_inner(
+        device,
+        config,
+        dispatcher,
+        inherited_fd,
+        None,
+        clock,
+        wake_rx,
+    )
+    .await
+}
+
+async fn run_inner<D: PacketDevice>(
+    device: D,
+    config: Config,
+    dispatcher: Arc<Dispatcher>,
+    inherited_fd: bool,
+    win_if_index: Option<u32>,
+    clock: tcp::Clock,
+    wake_rx: Option<tokio::sync::watch::Receiver<u64>>,
+) -> Result<()> {
     if config.stack != Stack::Smoltcp {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let _ = (clock, wake_rx);
-            return system::run(device, config, dispatcher, inherited_fd).await;
+            let _ = (win_if_index, clock, wake_rx);
+            return system::run(
+                device,
+                config,
+                dispatcher,
+                system::SystemMode::Linux { inherited_fd },
+            )
+            .await;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(target_os = "windows")]
         {
             let _ = (inherited_fd, clock, wake_rx);
-            bail!("system and mixed stacks are supported only on Linux and Android");
+            return system::run(
+                device,
+                config,
+                dispatcher,
+                system::SystemMode::Windows {
+                    if_index: win_if_index,
+                },
+            )
+            .await;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
+        {
+            let _ = (inherited_fd, win_if_index, clock, wake_rx);
+            bail!("system and mixed stacks are supported only on Linux, Android, and Windows");
         }
     }
-    let _ = inherited_fd;
+    let _ = (inherited_fd, win_if_index);
     let mut wake_rx = wake_rx;
     let mtu = config.mtu;
     let tcp_buf = config.tcp_buffer_size.unwrap_or(SMOLTCP_TCP_BUFFER_SIZE);
@@ -742,6 +837,17 @@ async fn write_fragmented(device: &impl PacketDevice, packet: Vec<u8>, mtu: u16)
         return write(device, &packet).await;
     }
     for frag in frag::fragment_if_needed(packet, mtu)? {
+        write(device, &frag).await?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+async fn write_slice(device: &impl PacketDevice, packet: &[u8], mtu: u16) -> Result<()> {
+    if packet.len() <= usize::from(mtu) {
+        return write(device, packet).await;
+    }
+    for frag in frag::fragment_if_needed(packet.to_vec(), mtu)? {
         write(device, &frag).await?;
     }
     Ok(())
