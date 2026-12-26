@@ -24,6 +24,7 @@ uuid = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 calibox-link = { path = "../link" }
+calibox-tun = { path = "../tun" }
 tun-rs = { version = "2.8", default-features = false, features = ["async_tokio", "interruptible"] }
 
 [dev-dependencies]

@@ -2,6 +2,8 @@
 //! never ends a TCP connection itself, so the round trip that a website measures with TCP is the
 //! same as the one it measures with TLS.
 mod config;
+#[cfg(target_os = "linux")]
+mod flows;
 mod frame;
 #[cfg(target_os = "linux")]
 mod gateway;
@@ -18,6 +20,8 @@ mod sysctl;
 mod varint;
 
 pub use config::{InboundConfig, OutboundConfig};
+#[cfg(target_os = "linux")]
+pub use flows::Buffers;
 #[cfg(target_os = "linux")]
 pub use inbound::Server;
 pub use outbound::Outbound;

@@ -537,7 +537,7 @@ mod icmp_e2e_tests {
 
     use anyhow::{Context, Result};
     use calibox_config::Config;
-    use calibox_transport::{Flow, Handler, Origin, Target, icmp::IcmpEchoRequest};
+    use calibox_transport::{Flow, Handler, Origin, Path, Target, icmp::IcmpEchoRequest};
     use hickory_proto::{
         op::{Message, MessageType, Query},
         rr::{Name, RData, Record, RecordType},
@@ -684,6 +684,55 @@ route:
         // No domain has this address.
         let unmapped = Ipv4Addr::from(u32::from(fake) + 100);
         assert!(ping(unmapped, 3).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_plain_direct_outbounds_are_for_the_kernel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: mixed-in, type: mixed, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: plain, type: direct }}
+  - {{ name: bound, type: direct, bind-address: 127.0.0.1 }}
+  - {{ name: lab, type: direct-lab }}
+  - {{ name: proxy, type: socks5, server: 127.0.0.1, port: 9 }}
+groups:
+  - {{ name: turns, type: load-balance, strategy: round-robin, proxies: [proxy, plain] }}
+route:
+  - DST-PORT,1,plain
+  - DST-PORT,2,bound
+  - DST-PORT,3,lab
+  - DST-PORT,4,proxy
+  - DST-PORT,5,REJECT
+  - DST-PORT,6,turns
+  - MATCH,DIRECT
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(TestPlatform), false, None)?);
+        for (port, path) in [
+            (1, Path::Kernel),
+            (2, Path::Handler),
+            (3, Path::Handler),
+            (4, Path::Handler),
+            (5, Path::Handler),
+            // Looking must not take the turn of a member.
+            (6, Path::Handler),
+            (6, Path::Handler),
+            (7, Path::Kernel),
+        ] {
+            let source = SocketAddr::from(([10, 213, 0, 2], 40000));
+            let target = Target::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+            let flow = Flow::new(target, Origin::new("mixed-in", source));
+            for network in ["tcp", "udp"] {
+                assert_eq!(engine.path(&flow, network).await, path, "{network} {port}");
+            }
+        }
         Ok(())
     }
 

@@ -387,8 +387,15 @@ impl Dispatcher {
         }
     }
 
-    /// `sniffed` is the result if the first data was already read. `detection` reads it when a rule
-    /// asks for the protocol or the domain.
+    /// The outbound for a flow that is not opened here.
+    pub(super) async fn leaf(&self, mut flow: Flow, network: &'static str) -> Result<String> {
+        ensure!(!flow.target.host.is_empty(), "invalid target");
+        let pre = self.prepare_inner(&flow).await?;
+        ensure!(!pre.is_fake_ip, "only the core can reach a Fake-IP");
+        let decision = self.decide(&mut flow, pre, network, None, None, false);
+        Ok(decision.await?.chains.swap_remove(0))
+    }
+
     pub(super) async fn dispatch(
         &self,
         flow: &mut Flow,
@@ -396,6 +403,21 @@ impl Dispatcher {
         network: &'static str,
         sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
+    ) -> Result<Decision> {
+        self.decide(flow, pre, network, sniffed, detection, true)
+            .await
+    }
+
+    /// `sniffed` is the result if the first data was already read. `detection` reads it when a rule
+    /// asks for the protocol or the domain. Without `opens`, this only looks.
+    async fn decide(
+        &self,
+        flow: &mut Flow,
+        pre: PreSniff,
+        network: &'static str,
+        sniffed: Option<SniffResult>,
+        detection: Option<Detection<'_>>,
+        opens: bool,
     ) -> Result<Decision> {
         let source = flow.origin.client.source;
         let routing = self.routing.load();
@@ -450,11 +472,11 @@ impl Dispatcher {
             source,
             peer,
             network,
-            // Without a port, nothing leads to the socket of a ping.
-            allowed: if network == "icmp" {
-                OwnerLookup::default()
-            } else {
+            // Without a port, nothing leads to the socket.
+            allowed: if matches!(network, "tcp" | "udp") {
                 self.lookup_wanted(OwnerLookup::ALL)
+            } else {
+                OwnerLookup::default()
             },
         };
         // The rest is looked up when a rule asks for it.
@@ -553,7 +575,11 @@ impl Dispatcher {
             port: flow.target.port,
             in_user: user_name.as_deref(),
         };
-        let chains = self.groups.chains_for_flow(&target, flow_key)?;
+        let chains = if opens {
+            self.groups.chains_for_flow(&target, flow_key)?
+        } else {
+            self.groups.peek_chains(&target, flow_key)?
+        };
         let name = &chains[0];
         // The domain that was used for routing: another one can share the address, and
         // can have been looked up since.
@@ -574,30 +600,32 @@ impl Dispatcher {
         if let Some(relookup) = &relookup {
             flow.target.host = relookup.host(self.direct_nodes.contains(name)).into();
         }
-        if let Some(sniffed_domain) = sniff_host.as_deref() {
-            tracing::debug!(
-                inbound=%flow.origin.client.inbound,
-                %source,
-                host=%flow.target.host,
-                protocol,
-                sniff_host=%sniffed_domain,
-                override_destination=override_dest,
-                port=flow.target.port,
-                network,
-                %target,
-                %name,
-                "route"
-            );
-        } else {
-            tracing::debug!(inbound=%flow.origin.client.inbound,%source,host=%flow.target.host,protocol,port=flow.target.port,network,%target,%name,"route");
-        }
-        calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
-        ensure!(!self.reject_nodes.contains(name), "route rejected");
-        if let Some(level) = self.levels.get(name)
-            && *level < Level::needed(network)
-        {
-            tracing::info!(inbound=%flow.origin.client.inbound, host=%flow.target.host, "{network} refused: {name} only carries {level:?}");
-            anyhow::bail!("{name} only carries {level:?}, not {network}");
+        if opens {
+            if let Some(sniffed_domain) = sniff_host.as_deref() {
+                tracing::debug!(
+                    inbound=%flow.origin.client.inbound,
+                    %source,
+                    host=%flow.target.host,
+                    protocol,
+                    sniff_host=%sniffed_domain,
+                    override_destination=override_dest,
+                    port=flow.target.port,
+                    network,
+                    %target,
+                    %name,
+                    "route"
+                );
+            } else {
+                tracing::debug!(inbound=%flow.origin.client.inbound,%source,host=%flow.target.host,protocol,port=flow.target.port,network,%target,%name,"route");
+            }
+            calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
+            ensure!(!self.reject_nodes.contains(name), "route rejected");
+            if let Some(level) = self.levels.get(name)
+                && *level < Level::needed(network)
+            {
+                tracing::info!(inbound=%flow.origin.client.inbound, host=%flow.target.host, "{network} refused: {name} only carries {level:?}");
+                anyhow::bail!("{name} only carries {level:?}, not {network}");
+            }
         }
         Ok(Decision {
             chains,

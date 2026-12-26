@@ -1577,6 +1577,12 @@ impl Groups {
         Ok(path)
     }
 
+    /// Like [`Self::chains_for_flow`], but changes nothing.
+    pub fn peek_chains(&self, target: &str, flow: FlowKey<'_>) -> Result<Vec<String>> {
+        let (path, _) = self.chains_inner(target, flow, false, false)?;
+        Ok(path)
+    }
+
     /// Resolve a group chain for an actual connection flow. Advances `round-robin`, updates
     /// `sticky-sessions`, and triggers `enable-lazy` health checks when due.
     pub fn chains_for_flow(&self, target: &str, flow: FlowKey<'_>) -> Result<Vec<String>> {

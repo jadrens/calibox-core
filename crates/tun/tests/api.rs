@@ -45,6 +45,7 @@ fn public_contract() {
         tcp_buffer_size,
         relay_buffer_size,
         icmp_concurrency,
+        user,
         checksum_fn,
         dns_enabled,
         dns_hijack,
@@ -54,6 +55,7 @@ fn public_contract() {
     assert_eq!(tcp_buffer_size, None);
     assert_eq!(relay_buffer_size, None);
     assert_eq!(icmp_concurrency, None);
+    assert_eq!(user, None);
     assert!(checksum_fn.is_none());
     assert!(!dns_enabled);
     assert!(!dns_hijack);

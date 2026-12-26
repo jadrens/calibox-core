@@ -3,15 +3,19 @@
 #![cfg(target_os = "linux")]
 
 use anyhow::{Context, Result, ensure};
-use calibox_lfp::{Outbound, Server};
-use calibox_transport::{Flow, Handler, Origin, Stream, Target, Upstream};
+use calibox_lfp::{Buffers, Outbound, Server};
+use calibox_transport::{
+    Flow, Handler, Origin, Path, Stream, Target, Upstream,
+    icmp::{IcmpEchoReply, IcmpEchoRequest},
+    udp::{Association, Connected},
+};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, UdpSocket},
     os::fd::AsRawFd,
     process::Command,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -32,6 +36,10 @@ const USER: &str = "00000000-0000-4000-8000-000000000001";
 const STRANGER: &str = "00000000-0000-4000-8000-000000000002";
 const DOWNLOAD: usize = 8 << 20;
 const UPLOAD: usize = 2 << 20;
+const BUFFERS: Buffers = Buffers {
+    tcp: 1 << 20,
+    relay: 1 << 16,
+};
 /// Between the client and the server, in each direction.
 const DELAY: Duration = Duration::from_millis(20);
 
@@ -208,7 +216,13 @@ async fn free_address() -> Result<SocketAddr> {
     Ok(TcpListener::bind("127.0.0.1:0").await?.local_addr()?)
 }
 
-async fn server(transport: Value, more: Value) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
+type Serving = (SocketAddr, JoinHandle<Result<()>>);
+
+async fn server(transport: Value, more: Value) -> Result<Serving> {
+    serve_with(transport, more, Arc::new(KernelOnly)).await
+}
+
+async fn serve_with(transport: Value, more: Value, rules: Arc<dyn Handler>) -> Result<Serving> {
     let mut config = json!({ "users": [{ "uuid": USER }], "transport": transport });
     config
         .as_object_mut()
@@ -216,7 +230,8 @@ async fn server(transport: Value, more: Value) -> Result<(SocketAddr, JoinHandle
         .extend(more.as_object().unwrap().clone());
     let address = free_address().await?;
     let server = Server::new("in", serde_json::from_value(config)?, None)?;
-    let serving = server.start(address, None).await?;
+    let serving = server.start(address, None, "in".into(), BUFFERS, rules);
+    let serving = serving.await?;
     Ok((address, tokio::spawn(serving)))
 }
 
@@ -258,6 +273,58 @@ async fn round_trips(client: &dyn Handler) -> Result<(f64, f64)> {
     let tcp = stream.read_u32().await?;
     let application = stream.read_u32().await?;
     Ok((f64::from(tcp) / 1000., f64::from(application) / 1000.))
+}
+
+struct KernelOnly;
+
+#[async_trait::async_trait]
+impl Handler for KernelOnly {
+    async fn connect(&self, _: Flow) -> Result<Stream> {
+        anyhow::bail!("the kernel forwards everything")
+    }
+    async fn path(&self, _: &Flow, _: &'static str) -> Path {
+        Path::Kernel
+    }
+}
+
+/// Leaves IPv6 to the kernel, and notes all other flows.
+#[derive(Default)]
+struct Proxy(Mutex<Vec<(&'static str, Flow)>>);
+
+impl Proxy {
+    fn note(&self, network: &'static str, flow: &Flow) {
+        self.0.lock().unwrap().push((network, flow.clone()));
+    }
+}
+
+#[async_trait::async_trait]
+impl Handler for Proxy {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        self.note("tcp", &flow);
+        Direct.connect(flow).await
+    }
+    async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+        self.note("udp", &flow);
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        socket.connect(flow.target.addr().unwrap()).await?;
+        Ok(Some(Box::new(Connected(socket))))
+    }
+    async fn ping_icmp(&self, flow: Flow, echo: IcmpEchoRequest) -> Result<IcmpEchoReply> {
+        self.note("icmp", &flow);
+        Ok(IcmpEchoReply {
+            id: echo.id,
+            seq: echo.seq,
+            ttl: 33,
+            payload: echo.payload,
+        })
+    }
+    async fn path(&self, flow: &Flow, _: &'static str) -> Path {
+        if flow.target.host.ip().unwrap().is_ipv6() {
+            Path::Kernel
+        } else {
+            Path::Handler
+        }
+    }
 }
 
 struct Direct;
@@ -338,7 +405,7 @@ async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
     }
 
     let ping = |host| {
-        let echo = calibox_transport::icmp::IcmpEchoRequest {
+        let echo = IcmpEchoRequest {
             id: 7,
             seq: 1,
             payload: pattern(1000),
@@ -415,7 +482,9 @@ async fn connections_survive_a_new_connection_to_the_server() -> Result<()> {
         "users": [{ "uuid": USER }], "transport": tcp, "allow-private": true,
     });
     let again = Server::new("in", serde_json::from_value(config)?, None)?;
-    tokio::spawn(again.start(address, None).await?);
+    let rules = Arc::new(KernelOnly);
+    let serving = again.start(address, None, "in".into(), BUFFERS, rules);
+    tokio::spawn(serving.await?);
     echo(4).await?;
     Ok(())
 }
@@ -509,4 +578,57 @@ async fn cover() -> Result<SocketAddr> {
         }
     });
     Ok(address)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn turns_packets_into_connections_for_other_outbounds() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let pool = json!({ "pool": ["10.213.0.0/16", "fd6c:6670:1::/64"] });
+    let rules = Arc::new(Proxy::default());
+    let (address, _serving) = serve_with(tcp.clone(), pool, rules.clone()).await?;
+    let client = client(address, tcp, USER)?;
+
+    assert_eq!(fetch(&client, SITE, b'p').await?, OWN.as_bytes());
+    let data = fetch(&client, SITE, b'd').await?;
+    ensure!(data == pattern(DOWNLOAD), "the download is damaged");
+    let mut stream = open(&client, SITE, b'u').await?;
+    stream.write_all(&pattern(UPLOAD)).await?;
+    ensure!(stream.read_u8().await? == 1, "the upload is damaged");
+
+    let mut udp = client.associate(flow(SITE)).await?.context("no UDP")?;
+    // The last one is sent in fragments.
+    for len in [1, 1200, 1900] {
+        udp.send(pattern(len)).await?;
+        let answer = timeout(Duration::from_secs(5), udp.recv()).await??;
+        assert_eq!(answer, pattern(len));
+    }
+    let echo = IcmpEchoRequest {
+        id: 7,
+        seq: 1,
+        payload: pattern(100),
+        ipv6: false,
+    };
+    let reply = timeout(Duration::from_secs(5), client.ping_icmp(flow(SITE), echo)).await??;
+    assert_eq!((reply.id, reply.seq, reply.ttl), (7, 1, 33));
+
+    let seen = std::mem::take(&mut *rules.0.lock().unwrap());
+    let networks: Vec<_> = seen.iter().map(|(network, _)| *network).collect();
+    assert_eq!(networks, ["tcp", "tcp", "tcp", "udp", "icmp"]);
+    for (network, flow) in seen {
+        assert_eq!(flow.target.host.text(), SITE);
+        let origin = flow.origin.client;
+        assert_eq!((&*origin.inbound, origin.user), ("in", Some(0)));
+        // The address that this tunnel has got, so that clients can be told apart.
+        assert_eq!(origin.source.ip().to_string(), "10.213.0.2", "{network}");
+    }
+
+    // At the same time, the kernel forwards what it can.
+    assert_eq!(fetch(&client, SITE_V6, b'p').await?, b"2001:db8::1");
+    assert!(rules.0.lock().unwrap().is_empty());
+    // Private networks stay out of reach on both ways.
+    let private = timeout(Duration::from_secs(1), client.connect(flow(PRIVATE)));
+    assert!(private.await.is_err() && rules.0.lock().unwrap().is_empty());
+    Ok(())
 }

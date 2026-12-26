@@ -124,6 +124,9 @@ pub struct Config {
     /// Startup-resolved in-flight TUN ICMP Echo concurrency limit (from `perf.tun-icmp-concurrency`).
     #[serde(skip)]
     pub icmp_concurrency: Option<usize>,
+    /// The user of all connections, by the index in the accounts of the inbound.
+    #[serde(skip)]
+    pub user: Option<usize>,
     /// Startup-resolved RFC 1071 checksum function pointer (from `perf.checksum`).
     #[serde(skip)]
     pub checksum_fn: Option<checksum::ChecksumFn>,
@@ -369,6 +372,7 @@ impl Default for Config {
             tcp_buffer_size: None,
             relay_buffer_size: None,
             icmp_concurrency: None,
+            user: None,
             checksum_fn: None,
             dns_enabled: false,
             dns_hijack: false,

@@ -109,10 +109,17 @@ fn vless(node: &Node, perf: ResolvedPerf) -> Result<Start> {
 
 #[cfg(target_os = "linux")]
 fn lfp(node: &Node, perf: ResolvedPerf) -> Result<Start> {
+    let buffers = calibox_lfp::Buffers {
+        tcp: calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes),
+        relay: perf.relay_buffer_bytes,
+    };
     let perf = calibox_link::adtp::perf(perf);
     let server = calibox_lfp::Server::new(&node.name, node.decode()?, Some(perf))?;
-    Ok(start(async move |bind: Bind, _| {
-        server.start(bind.addr, bind.interface.as_deref()).await
+    Ok(start(async move |bind: Bind, handler| {
+        let interface = bind.interface.as_deref();
+        server
+            .start(bind.addr, interface, bind.name, buffers, handler)
+            .await
     }))
 }
 

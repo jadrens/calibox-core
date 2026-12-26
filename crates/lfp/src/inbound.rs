@@ -1,6 +1,7 @@
 use crate::{
     HANDSHAKE, MTU, UNSENT_LIMIT,
     config::InboundConfig,
+    flows::{Buffers, Ingress},
     frame::{self, Addons, Id, Kind, Reader},
     gateway::{Attached, Gateway},
     link::{self, Out, Queue},
@@ -10,9 +11,9 @@ use bytes::BytesMut;
 use calibox_adtp::AdtpPerf;
 use calibox_dirtls::carrier::{self, Accepted, OnAccepted};
 use calibox_link::Listener;
-use calibox_transport::{CancellationToken, Stream};
+use calibox_transport::{CancellationToken, Handler, Stream};
 use ipnet::IpNet;
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWriteExt},
     time::timeout,
@@ -23,14 +24,16 @@ const SILENCE: Duration = Duration::from_secs(360);
 
 pub struct Server {
     carrier: carrier::Server,
-    users: HashSet<Id>,
+    /// With their index in the configuration.
+    users: HashMap<Id, usize>,
     pool: Vec<IpNet>,
     allow_private: bool,
 }
 
 struct Shared {
     gateway: Arc<Gateway>,
-    users: HashSet<Id>,
+    ingress: Ingress,
+    users: HashMap<Id, usize>,
     allow_private: bool,
 }
 
@@ -39,7 +42,9 @@ impl Server {
         config.check()?;
         Ok(Self {
             carrier: carrier::Server::new(name, config.transport, Some(UNSENT_LIMIT), adtp_perf)?,
-            users: config.users.iter().map(|u| u.uuid.into_bytes()).collect(),
+            users: (config.users.iter().enumerate())
+                .map(|(index, user)| (user.uuid.into_bytes(), index))
+                .collect(),
             pool: config.pool,
             allow_private: config.allow_private,
         })
@@ -50,10 +55,18 @@ impl Server {
         self,
         address: SocketAddr,
         interface: Option<&str>,
+        inbound: String,
+        buffers: Buffers,
+        handler: Arc<dyn Handler>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
         let listener: Listener = self.carrier.bind(address, interface).await?;
         let shared = Arc::new(Shared {
             gateway: Gateway::get(&self.pool)?,
+            ingress: Ingress {
+                inbound,
+                handler,
+                buffers,
+            },
             users: self.users,
             allow_private: self.allow_private,
         });
@@ -99,8 +112,10 @@ async fn serve(shared: &Shared, accepted: Accepted) -> Result<()> {
         },
         _ => None,
     };
-    let known = first.filter(|(user, _)| shared.users.contains(user));
-    let Some((user, session)) = known else {
+    let known = first
+        .as_ref()
+        .and_then(|(user, session)| Some((*user, *shared.users.get(user)?, *session)));
+    let Some((user, index, session)) = known else {
         let (stream, initial) = reader.into_parts();
         if let Some(fallback) = fallback
             && !initial.is_empty()
@@ -117,7 +132,9 @@ async fn serve(shared: &Shared, accepted: Accepted) -> Result<()> {
 
     let (queue, packets) = link::queue();
     let session = session.unwrap_or_else(rand::random);
-    let Some(attached) = shared.gateway.attach((user, session), queue.clone()) else {
+    let key = (user, session);
+    let ingress = &shared.ingress;
+    let Some(attached) = (shared.gateway).attach(key, index, queue.clone(), ingress) else {
         reject(reader.into_parts().0, frame::NO_ADDRESS).await?;
         bail!("pool has no free address");
     };

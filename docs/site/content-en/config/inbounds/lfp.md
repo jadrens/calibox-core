@@ -47,13 +47,11 @@ inbounds:
         #   - dest: '127.0.0.1:8443'
 ```
 
-An LFP server. It forwards the IP packets of its clients with the kernel and never ends a TCP connection itself, so websites measure the same delay with TCP and with TLS. See [LFP](/docs/protocols/lfp/) for how it works.
+An LFP server. The kernel forwards IP packets that go out directly. LFP does not end these TCP connections itself, so websites measure the same delay with TCP and with TLS. See [LFP](/docs/protocols/lfp/) for how it works.
 
 It needs Linux 5.2 or later, `/dev/net/tun` and `CAP_NET_ADMIN`. When it starts, it creates the interface `lfp0`, adds the nftables table `calibox_lfp0` and turns on IP forwarding. All of this is undone when it stops.
 
 > Note: If the firewall of the system does not allow forwarding, for example with Docker or `ufw`, let `lfp0` through: `iptables -I FORWARD -i lfp0 -j ACCEPT` and `iptables -I FORWARD -o lfp0 -j ACCEPT`.
-
-The kernel forwards the traffic of clients directly. It does not go through `route`, `dns` and `sniffer`, and does not count towards statistics or `traffic-limit`.
 
 **`name`**: `string`
 
@@ -91,6 +89,19 @@ For IPv6, add an IPv6 network, for example `[10.213.0.0/16, 'fd00:10::/64']`. Th
 **`allow-private`**: `boolean`
 
 Whether clients can reach the private networks of the server. Defaults to `false`. Clients can never reach the server itself, other clients and `169.254.0.0/16`.
+
+## Where traffic goes
+
+[`route`](/docs/config/route/) chooses an outbound with the first packet of each connection:
+
+| Chosen outbound | What happens |
+| --- | --- |
+| `DIRECT`, and `direct` without an interface, source address, `routing-mark` or `tcp-congestion` | The kernel forwards the packets unchanged. They do not count towards statistics or `traffic-limit` |
+| Any other | The packets are first turned into TCP connections and UDP sessions, which then use the outbound as with a [TUN](/docs/config/tun/). Websites no longer measure the same delay with TCP and with TLS |
+
+Only the destination IP is known at this point. Domain rules match only if the server's own `dns` has looked up the domain, and protocol rules never match. The rules also choose an outbound for pings, without `forward-icmp`.
+
+With `mitm`, all TCP is handled the second way. So is traffic to port 53 with `enable-dns-hijack`.
 
 ## Unknown users
 

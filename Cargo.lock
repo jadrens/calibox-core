@@ -810,6 +810,7 @@ dependencies = [
  "calibox-dns",
  "calibox-link",
  "calibox-transport",
+ "calibox-tun",
  "calibox-wireguard",
  "ipnet",
  "libc",

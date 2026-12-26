@@ -214,6 +214,8 @@ pub struct Engine {
     direct_nodes: Arc<HashSet<String>>,
     direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
+    /// Direct outbounds that do nothing the kernel cannot do.
+    kernel_nodes: HashSet<String>,
     reject_nodes: Arc<HashSet<String>>,
     /// What the outbounds can carry.
     levels: Arc<Levels>,

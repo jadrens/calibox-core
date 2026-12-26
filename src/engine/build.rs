@@ -229,6 +229,7 @@ impl Engine {
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
         let mut direct_udp_transform_nodes = HashSet::new();
         let mut quic_nodes = HashSet::new();
+        let mut kernel_nodes = direct_nodes.clone();
         let mut direct_binds = HashMap::from([(
             "DIRECT".to_owned(),
             calibox_transport::net::BindOptions::default(),
@@ -243,6 +244,14 @@ impl Engine {
         });
         for node in &cfg.outbounds {
             let label = node.protocol().map_or(node.kind.as_str(), |p| p.label);
+            let is_plain = node.kind == "direct"
+                && node.option("tcp-congestion").is_none()
+                && calibox_outbound::node_bind_options(node) == Default::default();
+            if is_plain {
+                kernel_nodes.insert(node.name.clone());
+            } else {
+                kernel_nodes.remove(&node.name);
+            }
             match node.role() {
                 Role::Direct => {
                     let upstream = dns.direct_upstream();
@@ -669,6 +678,7 @@ impl Engine {
             groups,
             nodes,
             direct_nodes: Arc::new(direct_nodes),
+            kernel_nodes,
             direct_udp_transform_nodes: Arc::new(direct_udp_transform_nodes),
             direct_binds,
             reject_nodes,

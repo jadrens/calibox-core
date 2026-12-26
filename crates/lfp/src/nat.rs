@@ -2,10 +2,10 @@
 //! difference (RFC 1624), so a packet that arrived damaged stays damaged.
 use std::net::IpAddr;
 
-const ICMP: u8 = 1;
-const TCP: u8 = 6;
-const UDP: u8 = 17;
-const ICMPV6: u8 = 58;
+pub(crate) const ICMP: u8 = 1;
+pub(crate) const TCP: u8 = 6;
+pub(crate) const UDP: u8 = 17;
+pub(crate) const ICMPV6: u8 = 58;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -68,7 +68,7 @@ fn correct(packet: &mut [u8], at: usize, old: u16, new: u16) {
 }
 
 /// The transport protocol and where its header starts. `None` in a later fragment.
-fn transport(packet: &[u8]) -> Option<(u8, usize)> {
+pub(crate) fn transport(packet: &[u8]) -> Option<(u8, usize)> {
     if packet.first()? >> 4 == 4 {
         let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
         let header = usize::from(packet[0] & 0xf) * 4;

@@ -761,6 +761,23 @@ impl Handler for Engine {
             },
         }
     }
+    async fn path(&self, flow: &Flow, network: &'static str) -> calibox_transport::Path {
+        use calibox_transport::Path;
+        // These need the whole connection.
+        let inspected = network == "tcp" && self.mitm.as_ref().is_some_and(|m| m.is_active());
+        if inspected || self.intercepts_dns(flow) {
+            return Path::Handler;
+        }
+        match self.dispatcher().leaf(flow.clone(), network).await {
+            Ok(leaf) if self.kernel_nodes.contains(&leaf) => Path::Kernel,
+            Ok(_) => Path::Handler,
+            Err(error) => {
+                // It fails there again, and then the client hears of it.
+                tracing::debug!(%error, "no path for a packet");
+                Path::Handler
+            }
+        }
+    }
     async fn ping_icmp(
         &self,
         flow: Flow,

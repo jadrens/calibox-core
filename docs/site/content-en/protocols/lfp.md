@@ -60,7 +60,7 @@ For a wrong UUID the server sends a reject frame. With REALITY that has `fallbac
 
 ## Addresses
 
-All clients use the same fixed addresses, `192.0.0.2` and `fd6c:6670::2`. The server replaces them with the private address of the tunnel, and the kernel then does NAT. No addresses have to be assigned in the configuration, clients cannot fake a source address, and several devices can share a UUID.
+All clients use the same fixed addresses, `192.0.0.2` and `fd6c:6670::2`. The server replaces them with the private address of the tunnel, and then follows `route`. The kernel does NAT for direct traffic; see [LFP inbound](/docs/config/inbounds/lfp/) for the rest. No addresses have to be assigned in the configuration, clients cannot fake a source address, and several devices can share a UUID.
 
 A client that connects again sends the same session ID. The server keeps the address for 60 seconds, so TCP connections in the tunnel survive a lost outer connection.
 

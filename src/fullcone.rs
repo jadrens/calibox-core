@@ -66,6 +66,9 @@ impl Handler for PacketHandler {
     async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
         self.engine.exchange(flow, payload).await
     }
+    async fn path(&self, flow: &Flow, network: &'static str) -> calibox_transport::Path {
+        self.engine.path(flow, network).await
+    }
     async fn ping_icmp(
         &self,
         flow: Flow,

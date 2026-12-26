@@ -47,13 +47,11 @@ inbounds:
         #   - dest: '127.0.0.1:8443'
 ```
 
-LFP 服务端．它用内核转发客户端的 IP 数据包，自己不终结 TCP 连接，因此网站测得的 TCP 延迟与 TLS 延迟一致．原理见 [LFP](/docs/protocols/lfp/)．
+LFP 服务端．直连的 IP 数据包由内核转发，LFP 自己不终结 TCP 连接，因此网站测得的 TCP 延迟与 TLS 延迟一致．原理见 [LFP](/docs/protocols/lfp/)．
 
 需要 Linux 5.2 及以上、`/dev/net/tun` 和 `CAP_NET_ADMIN`．启动时创建网卡 `lfp0`，添加 nftables 表 `calibox_lfp0`，并开启系统的 IP 转发．停止后全部恢复．
 
 > 注意：如果系统的防火墙默认禁止转发，例如安装了 Docker 或启用了 `ufw`，需要放行 `lfp0`：`iptables -I FORWARD -i lfp0 -j ACCEPT` 和 `iptables -I FORWARD -o lfp0 -j ACCEPT`．
-
-客户端的流量由内核直接转发，不经过 `route`、`dns` 和 `sniffer`，也不计入流量统计和 `traffic-limit`．
 
 **`name`**: `string`
 
@@ -91,6 +89,19 @@ LFP 服务端．它用内核转发客户端的 IP 数据包，自己不终结 TC
 **`allow-private`**: `boolean`
 
 是否允许客户端访问服务端所在的内网．默认为 `false`．无论如何设置，客户端都不能访问服务端本机、其他客户端和 `169.254.0.0/16`．
+
+## 流量去向
+
+每条连接的第一个数据包按 [`route`](/docs/config/route/) 选择出站：
+
+| 选中的出站 | 处理方式 |
+| --- | --- |
+| `DIRECT`，以及没有设置网卡、源地址、`routing-mark` 和 `tcp-congestion` 的 `direct` | 由内核直接转发原始数据包．不计入流量统计和 `traffic-limit` |
+| 其他 | 先还原成 TCP 连接和 UDP 会话，再交给该出站，与 [TUN](/docs/config/tun/) 相同．网站测得的 TCP 延迟与 TLS 延迟不再一致 |
+
+此时只知道目标 IP．域名规则只有在服务端的 `dns` 解析过该域名时才会命中，协议规则不会命中．ping 按规则选择出站，不需要设置 `forward-icmp`．
+
+开启 `mitm` 时，所有 TCP 都按第二种方式处理．开启 `enable-dns-hijack` 时，发往端口 53 的流量也是如此．
 
 ## 未知用户
 

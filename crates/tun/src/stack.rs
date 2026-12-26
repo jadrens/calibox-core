@@ -74,6 +74,7 @@ pub trait PacketDevice {
 
 pub(crate) struct Dispatcher {
     inbound: String,
+    user: Option<usize>,
     handler: Arc<dyn Handler>,
     tcp_slots: Arc<Semaphore>,
     icmp_slots: Arc<Semaphore>,
@@ -232,6 +233,7 @@ impl Dispatcher {
         };
         Self {
             inbound,
+            user: None,
             handler,
             tcp_limit,
             icmp_limit: MAX_INFLIGHT_ICMP,
@@ -246,6 +248,11 @@ impl Dispatcher {
         if let Some(size) = size {
             self.relay_buffer_size = size;
         }
+        self
+    }
+
+    pub(crate) fn with_user(mut self, user: Option<usize>) -> Self {
+        self.user = user;
         self
     }
 
@@ -295,7 +302,7 @@ impl Dispatcher {
                     dscp,
                     ..Default::default()
                 },
-                ..Origin::new(self.inbound.clone(), source)
+                ..Origin::new(self.inbound.clone(), source).user(self.user)
             },
         )
     }
@@ -488,6 +495,7 @@ pub async fn run(
 ) -> Result<()> {
     let dispatcher = Arc::new(
         Dispatcher::new(inbound, handler, config.max_tcp_sessions)
+            .with_user(config.user)
             .with_relay_buffer_size(config.relay_buffer_size)
             .with_icmp_concurrency(config.icmp_concurrency),
     );
@@ -519,6 +527,7 @@ pub(crate) async fn run_inherited(
 ) -> Result<()> {
     let dispatcher = Arc::new(
         Dispatcher::new(inbound, handler, config.max_tcp_sessions)
+            .with_user(config.user)
             .with_relay_buffer_size(config.relay_buffer_size)
             .with_icmp_concurrency(config.icmp_concurrency),
     );
@@ -543,6 +552,7 @@ pub(crate) async fn run_windows(
 ) -> Result<()> {
     let dispatcher = Arc::new(
         Dispatcher::new(inbound, handler, config.max_tcp_sessions)
+            .with_user(config.user)
             .with_relay_buffer_size(config.relay_buffer_size)
             .with_icmp_concurrency(config.icmp_concurrency),
     );

@@ -1,7 +1,7 @@
 //! Where a connection came from, apart from its source address.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::splice;
-use crate::{Flow, Handler, Stream, TcpReply, TcpSession, icmp, udp};
+use crate::{Flow, Handler, Path, Stream, TcpReply, TcpSession, icmp, udp};
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -239,6 +239,9 @@ impl Handler for Tagged {
     }
     async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
         self.handler.exchange(self.tag(flow), payload).await
+    }
+    async fn path(&self, flow: &Flow, network: &'static str) -> Path {
+        self.handler.path(&self.tag(flow.clone()), network).await
     }
     async fn ping_icmp(
         &self,
@@ -581,7 +584,7 @@ mod map_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_reads_accepted_interface_lazily_and_invalidates_on_network_change() {
-        use crate::{Origin, Target};
+        use crate::{Origin, Path, Target};
         use std::sync::Mutex;
         use tokio::net::{TcpListener, TcpStream};
         use windows_sys::Win32::NetworkManagement::{

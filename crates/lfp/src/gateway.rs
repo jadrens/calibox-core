@@ -1,6 +1,7 @@
 //! The network interface of the server, and which tunnel has which of its addresses.
 use crate::{
     CLIENT_V4, CLIENT_V6, MTU, RESUME,
+    flows::{Flows, Ingress},
     frame::Id,
     link::{Out, Queue},
     nat::{self, Side},
@@ -8,7 +9,7 @@ use crate::{
     sysctl::Forwarding,
 };
 use anyhow::{Context, Result, ensure};
-use calibox_transport::CancellationToken;
+use calibox_transport::{CancellationToken, Handler, Path};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
@@ -76,7 +77,11 @@ struct Session {
     generation: u64,
     queue: Option<Queue>,
     replaced: CancellationToken,
+    /// Kept while the inbound stays the same.
+    flows: Option<(Arc<dyn Handler>, SharedFlows)>,
 }
+
+type SharedFlows = Arc<tokio::sync::Mutex<Flows>>;
 
 #[derive(Default)]
 struct Table {
@@ -96,6 +101,7 @@ impl Table {
             generation: 0,
             queue: None,
             replaced: CancellationToken::new(),
+            flows: None,
         });
         self.by_key.insert(key, number);
         session.replaced.cancel();
@@ -149,10 +155,34 @@ struct Slot {
     replaced: CancellationToken,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     device: AsyncDevice,
     pool: Pool,
     table: Mutex<Table>,
+}
+
+impl Shared {
+    /// Passes a packet to the tunnel that has its address.
+    pub(crate) fn deliver(&self, packet: &[u8]) {
+        let Some(ip) = nat::address(packet, Side::Destination) else {
+            return;
+        };
+        let Some(number) = self.pool.number(ip) else {
+            return;
+        };
+        let table = self.table.lock();
+        let session = table.by_number.get(&number);
+        let Some(queue) = session.and_then(|session| session.queue.as_ref()) else {
+            return;
+        };
+        let mut packet = packet.to_vec();
+        let client = match ip {
+            IpAddr::V4(_) => CLIENT_V4.into(),
+            IpAddr::V6(_) => CLIENT_V6.into(),
+        };
+        nat::rewrite(&mut packet, Side::Destination, ip, client);
+        let _ = queue.try_send(Out::packet(packet));
+    }
 }
 
 pub(crate) struct Gateway {
@@ -234,15 +264,29 @@ impl Gateway {
 
     /// Gives the tunnel an address, or the one it had. Packets for it go to `queue`. Returns
     /// `None` if there is no free address.
-    pub(crate) fn attach(self: &Arc<Self>, key: Key, queue: Queue) -> Option<Attached> {
-        let slot = self
-            .shared
-            .table
-            .lock()
-            .attach(&self.shared.pool, key, queue)?;
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        key: Key,
+        user: usize,
+        queue: Queue,
+        ingress: &Ingress,
+    ) -> Option<Attached> {
+        let mut table = self.shared.table.lock();
+        let slot = table.attach(&self.shared.pool, key, queue)?;
+        let session = table.current(&slot)?;
+        // After a reload, connections through the old configuration are gone.
+        let kept = session.flows.take();
+        let kept = kept.filter(|(handler, _)| Arc::ptr_eq(handler, &ingress.handler));
+        let (_, flows) = session.flows.insert(kept.unwrap_or_else(|| {
+            let flows = Flows::new(ingress.clone(), user);
+            (ingress.handler.clone(), Arc::new(flows.into()))
+        }));
+        let flows = flows.clone();
+        drop(table);
         Some(Attached {
             gateway: self.clone(),
             slot,
+            flows,
         })
     }
 }
@@ -265,25 +309,7 @@ async fn read(shared: Arc<Shared>) {
                 return;
             }
         };
-        let packet = &buf[..len];
-        let Some(ip) = nat::address(packet, Side::Destination) else {
-            continue;
-        };
-        let Some(number) = shared.pool.number(ip) else {
-            continue;
-        };
-        let table = shared.table.lock();
-        let session = table.by_number.get(&number);
-        let Some(queue) = session.and_then(|session| session.queue.as_ref()) else {
-            continue;
-        };
-        let mut packet = packet.to_vec();
-        let client = match ip {
-            IpAddr::V4(_) => CLIENT_V4.into(),
-            IpAddr::V6(_) => CLIENT_V6.into(),
-        };
-        nat::rewrite(&mut packet, Side::Destination, ip, client);
-        let _ = queue.try_send(Out::packet(packet));
+        shared.deliver(&buf[..len]);
     }
 }
 
@@ -291,6 +317,7 @@ async fn read(shared: Arc<Shared>) {
 pub(crate) struct Attached {
     gateway: Arc<Gateway>,
     slot: Slot,
+    flows: SharedFlows,
 }
 
 impl Attached {
@@ -299,7 +326,7 @@ impl Attached {
         self.slot.replaced.cancelled().await;
     }
 
-    /// Sends a packet of the client to the internet.
+    /// Sends a packet of the client the way that the rules choose.
     pub(crate) async fn send(&self, packet: &mut [u8], allow_private: bool) {
         let shared = &self.gateway.shared;
         let Some(target) = nat::address(packet, Side::Destination) else {
@@ -319,6 +346,12 @@ impl Attached {
         if !may_reach(target, allow_private) || !nat::rewrite(packet, Side::Source, client, own) {
             return;
         }
+        let mut flows = self.flows.lock().await;
+        if flows.path(packet, own, target).await == Path::Handler {
+            flows.receive(packet.to_vec(), shared);
+            return;
+        }
+        drop(flows);
         if let Err(error) = shared.device.send(packet).await {
             tracing::debug!(%error, "the kernel refused a packet");
         }

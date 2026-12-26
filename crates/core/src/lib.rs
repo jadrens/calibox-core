@@ -45,6 +45,15 @@ pub struct TcpReply<'a> {
     pub err: &'a [u8],
 }
 
+/// How an inbound that receives IP packets passes them on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Path {
+    /// The kernel can forward them unchanged, because the rules choose a plain `direct`.
+    Kernel,
+    /// As connections, through the other functions of the [`Handler`].
+    Handler,
+}
+
 #[async_trait]
 pub trait Handler: Send + Sync {
     async fn connect(&self, flow: Flow) -> Result<Stream>;
@@ -126,6 +135,10 @@ pub trait Handler: Send + Sync {
     /// the network is not connected yet, unless `wait` is set.
     async fn query_dns(&self, _query: Vec<u8>, _any: bool, _wait: bool) -> Result<Option<Vec<u8>>> {
         anyhow::bail!("this outbound has no DNS of its own")
+    }
+    /// Which way the packets of a flow have to go. `network` is `tcp`, `udp`, `icmp` or `ip`.
+    async fn path(&self, _flow: &Flow, _network: &'static str) -> Path {
+        Path::Handler
     }
     /// Sends a ping and waits for the answer. The ports of the flow are 0.
     async fn ping_icmp(
