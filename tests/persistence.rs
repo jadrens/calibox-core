@@ -618,6 +618,7 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
             configs2["stats"],
             json!({
                 "persist": true,
+                "history": false,
                 "users": false,
                 "connections": false,
                 "apps": false
