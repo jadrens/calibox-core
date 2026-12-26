@@ -488,7 +488,8 @@ fn reality_without_vision() {
         run(&format!(
             "proxies:\n- {{name: a, type: vless, server: a.example, port: 443, \
              uuid: 00000000-0000-4000-8000-000000000001, servername: b.example, flow: {flow}, \
-             reality-opts: {{public-key: x, ech-splice-secret: 0123456789abcdef}}}}\nrules: []"
+             reality-opts: {{public-key: x, ech-splice-secret: 0123456789abcdef}}}}\n\
+             - {{name: ok, type: socks5, server: 192.0.2.1, port: 1080}}\nrules: []"
         ))
     };
     let c = clash("xtls-rprx-vision");
