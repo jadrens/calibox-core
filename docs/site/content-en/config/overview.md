@@ -482,6 +482,15 @@ inbounds:                                       # Inbound listener list (at leas
   #       preshared-key: '<Base64 key>'         # [optional] Preshared key (wg genpsk)
   #       persistent-keepalive: 0               # Keepalive interval (seconds, default 0, off)
 
+  # - name: local-lfp                           # [optional] LFP inbound (the kernel forwards IP packets, Linux only) [needs CAP_NET_ADMIN]
+  #   type: lfp                                 # Inbound type: lfp
+  #   listen: '0.0.0.0:443'                     # Listen address
+  #   users:                                    # Users (at least one)
+  #     - uuid: '<user UUID>'                   # User UUID (or user: alice to refer to a global user)
+  #   pool: [10.213.0.0/16]                     # Private networks for the tunnels (default [10.213.0.0/16], plus at most one IPv6 network)
+  #   allow-private: false                      # Whether clients can reach the server's private networks (default false)
+  #   transport: { type: tcp }                  # Transport, written as in the VLESS inbound (reality without flow and ext)
+
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
   #   type: vless                               # Inbound type: vless
   #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp / adtp-udp-obfs / adtp-udp-quic, Fake-TCP for adtp-ftcp, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
@@ -882,6 +891,15 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   persistent-keepalive: 0                   # Keepalive interval (seconds, default 0, off)
   #   reserved: [0, 0, 0]                       # Reserved bytes of each message (default all 0, only if the provider asks for it)
   #   enable-udp: true                          # Whether to enable UDP (default true)
+
+  # - name: upstream-lfp                        # [optional] LFP outbound (carries IP packets; websites measure the same TCP and TLS delay)
+  #   type: lfp                                 # Outbound type: lfp
+  #   server: lfp.example.org                   # Upstream server domain or IP
+  #   port: 443                                 # Upstream server port
+  #   uuid: '<user UUID>'                       # User UUID (or user: alice to refer to a global user)
+  #   dns: ['tls://1.1.1.1']                    # DNS to ask through the tunnel, written like dns.ns (optional, defaults to resolving with dns.proxy-ns)
+  #   enable-udp: true                          # Whether to enable UDP (default true)
+  #   transport: { type: tls }                  # Transport, written as in the VLESS outbound (reality without flow and ext)
 
   # - name: tailnet                             # [optional] Tailscale outbound (runs in user space, no network interface)
   #   type: tailscale                           # Outbound type: tailscale

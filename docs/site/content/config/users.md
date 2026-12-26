@@ -13,7 +13,7 @@ users:
     # username: alice-basic               # 用于 HTTP(S)、SOCKS5 和 Mixed．默认：同 name
     # short-password: '<short-password>'  # 用于 HTTP(S)、SOCKS5 和 Mixed．默认：同 password
     password: '<password>'                # 用于 HY2、TUIC、AnyTLS、SS 和 SS2022．默认：无
-    # uuid: '<vless-uuid>'                # 用于 VLESS 和 TUIC．默认：无
+    # uuid: '<vless-uuid>'                # 用于 VLESS、LFP 和 TUIC．默认：无
     # short-id: 'a1b2'                    # 用于 VLESS，0-16 位十六进制，位数为偶数．需要 uuid．默认：无
 ```
 
@@ -45,7 +45,7 @@ HY2、TUIC、AnyTLS、SS 和 SS2022 使用的密码，其中 SS2022 须填写 Ba
 
 **`uuid`**: `string`
 
-VLESS 和 TUIC 用户的 UUID．可选．
+VLESS、LFP 和 TUIC 用户的 UUID．可选．
 
 **`short-id`**: `string`
 
@@ -55,8 +55,8 @@ VLESS 用户的短标识．可选，必须与 `uuid` 同时使用．由偶数位
 
 ## 引用与共享配额
 
-- 多用户入站（`http`、`https`、`socks5`、`mixed`、`hy2`、`tuic`、`vless` 和 `anytls`）使用 `users: [{ user: alice }]`．
+- 多用户入站（`http`、`https`、`socks5`、`mixed`、`hy2`、`tuic`、`vless`、`lfp` 和 `anytls`）使用 `users: [{ user: alice }]`．
 - 出站和单账号入站（`ss` 和 `ss2022`）使用 `user: alice`，不能与内联凭据同时使用．
-- 多个入站引用同一用户时，共享同一份 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．
+- 多个入站引用同一用户时，共享同一份 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．`lfp` 入站的流量不计入．
 - 出站引用只用于认证，不扣减配额．
 - 重载时，如果 `name`、`id` 和 `traffic-limit` 都没有变化，累计流量会保留．

@@ -17,6 +17,7 @@ const FEATURED_SLUGS = new Set([
   "protocols/dirtls",
   "protocols/hysteria2",
   "protocols/shadowsocks",
+  "protocols/lfp",
   "other/cli",
   "other/benchmarks",
   "other/webapi",

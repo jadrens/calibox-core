@@ -1,0 +1,104 @@
+---
+title: LFP inbound
+sidebar_label: LFP
+sidebar_position: 14.085
+description: LFP server that forwards IP packets with the kernel.
+tag: inbounds
+---
+
+# LFP inbound
+
+```yaml typical
+inbounds:
+  - name: local-lfp
+    type: lfp
+    listen: '0.0.0.0:443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: reality
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # The website that other visitors see
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+```
+
+```yaml full
+inbounds:
+  - name: local-lfp                             # Unique name. Required
+    type: lfp                                   # Required
+    listen: '0.0.0.0:443'                       # IP:port or a list. Required
+    # interface-name: eth0                      # Bind to one interface. Default: not bound
+    users:                                      # At least one
+      - uuid: '<UUID>'                          # Must be unique
+      # - user: alice                           # Or refer to the top-level users
+    # pool: [10.213.0.0/16]                     # Private addresses for the tunnels. Default: [10.213.0.0/16]
+    # allow-private: false                      # Let clients reach the server's private networks. Default: false
+
+    transport:                                  # As in the VLESS inbound. Required
+      type: reality
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+        # fallbacks:                            # With them, a wrong uuid also falls back. Default: []
+        #   - dest: '127.0.0.1:8443'
+```
+
+An LFP server. It forwards the IP packets of its clients with the kernel and never ends a TCP connection itself, so websites measure the same delay with TCP and with TLS. See [LFP](/docs/protocols/lfp/) for how it works.
+
+It needs Linux 5.2 or later, `/dev/net/tun` and `CAP_NET_ADMIN`. When it starts, it creates the interface `lfp0`, adds the nftables table `calibox_lfp0` and turns on IP forwarding. All of this is undone when it stops.
+
+> Note: If the firewall of the system does not allow forwarding, for example with Docker or `ufw`, let `lfp0` through: `iptables -I FORWARD -i lfp0 -j ACCEPT` and `iptables -I FORWARD -o lfp0 -j ACCEPT`.
+
+The kernel forwards the traffic of clients directly. It does not go through `route`, `dns` and `sniffer`, and does not count towards statistics or `traffic-limit`.
+
+**`name`**: `string`
+
+Name of the inbound. Required and unique.
+
+**`type`**: `string`
+
+Must be `lfp`. Required.
+
+**`listen`**: `string or list of strings`
+
+Listen address as `IP:port`. Required. It can have [several ports](/docs/config/inbounds/#several-ports).
+
+**`interface-name`**: `string`
+
+Interface that the listening socket is bound to, `1–15` bytes. Optional. It does not change which interface packets are forwarded to.
+
+**`users`**: `list of objects`
+
+The users. Required, not empty. Each has a `uuid`, or a `user` that refers to the top-level [`users`](/docs/config/users/) and takes the `uuid` from there. Several devices can use the same UUID at the same time.
+
+**`transport`**: `object`
+
+The transport and its settings. Required. It can be `reality`, `tls`, `ws`, `wss`, `xhttp`, `tcp` or any `adtp-*`, written as in the [VLESS inbound](/docs/config/inbounds/vless/#transport).
+
+- `reality` cannot have `flow` and `ext`, which are only for VLESS.
+- LFP does not encrypt by itself. Use `tcp` and `ws` only in trusted networks or behind a reverse proxy that encrypts.
+
+**`pool`**: `list of strings`
+
+Private networks for the tunnels. Defaults to `[10.213.0.0/16]`. Takes one IPv4 network and at most one IPv6 network. They must not overlap with networks of the server.
+
+For IPv6, add an IPv6 network, for example `[10.213.0.0/16, 'fd00:10::/64']`. The server needs IPv6 access itself. This also turns on IPv6 forwarding, and changes `accept_ra` from `1` to `2` so that the server does not lose its own IPv6 address.
+
+**`allow-private`**: `boolean`
+
+Whether clients can reach the private networks of the server. Defaults to `false`. Clients can never reach the server itself, other clients and `169.254.0.0/16`.
+
+## Unknown users
+
+What happens with a wrong `uuid` depends on the `transport`:
+
+| `transport` | Result |
+| --- | --- |
+| `reality` with `fallbacks` | Goes to the matching fallback |
+| Any other | Is told that it was rejected, then disconnected |
+
+`reality` with a `target` but no `fallbacks` belongs to the second row. Connections that do not pass REALITY always go to `target`.

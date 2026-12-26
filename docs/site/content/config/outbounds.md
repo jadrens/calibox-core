@@ -28,6 +28,7 @@ outbounds:                                      # 默认：[]，只有 DIRECT �
 | `hy2` | [Hysteria 2](/docs/config/outbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/outbounds/tuic/) |
 | `vless` | [VLESS](/docs/config/outbounds/vless/) |
+| `lfp` | [LFP](/docs/config/outbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
 | `wireguard` | [WireGuard](/docs/config/outbounds/wireguard/) |
 | `tailscale` | [Tailscale](/docs/config/outbounds/tailscale/) |

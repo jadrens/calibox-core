@@ -484,6 +484,15 @@ inbounds:                                       # 入站监听器列表（至少
   #       preshared-key: '<Base64 密钥>'        # [可选] 预共享密钥（wg genpsk）
   #       persistent-keepalive: 0               # 保活间隔（秒，默认 0，不发送）
 
+  # - name: local-lfp                           # [可选] LFP 入站（由内核转发 IP 数据包，仅 Linux）[需要 CAP_NET_ADMIN]
+  #   type: lfp                                 # 入站协议类型：lfp
+  #   listen: '0.0.0.0:443'                     # 监听地址
+  #   users:                                    # 用户列表（至少一项）
+  #     - uuid: '<用户 UUID>'                   # 用户 UUID（也可写 user: alice 引用全局用户）
+  #   pool: [10.213.0.0/16]                     # 隧道使用的内网地址段（默认 [10.213.0.0/16]，可再加一个 IPv6 网段）
+  #   allow-private: false                      # 是否允许客户端访问服务端的内网（默认 false）
+  #   transport: { type: tcp }                  # 传输层，写法同 VLESS 入站（reality 不支持 flow 和 ext）
+
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
   #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp / adtp-udp-obfs / adtp-udp-quic 为 UDP，adtp-ftcp 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
@@ -884,6 +893,15 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   persistent-keepalive: 0                   # 保活间隔（秒，默认 0，不发送）
   #   reserved: [0, 0, 0]                       # 报文保留字节（默认全 0，仅在服务商要求时填写）
   #   enable-udp: true                          # 是否允许 UDP（默认 true）
+
+  # - name: upstream-lfp                        # [可选] LFP 出站（传输 IP 数据包，网站测得的 TCP 与 TLS 延迟一致）
+  #   type: lfp                                 # 出站类型：lfp
+  #   server: lfp.example.org                   # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   uuid: '<用户 UUID>'                       # 用户 UUID（或改用 user: alice 引用全局用户）
+  #   dns: ['tls://1.1.1.1']                    # 通过隧道查询的 DNS，语法同 dns.ns（可选，省略时由 dns.proxy-ns 解析域名）
+  #   enable-udp: true                          # 是否允许 UDP（默认 true）
+  #   transport: { type: tls }                  # 传输层，写法同 VLESS 出站（reality 不支持 flow 和 ext）
 
   # - name: tailnet                             # [可选] Tailscale 出站（用户态运行，不创建网卡）
   #   type: tailscale                           # 出站类型：tailscale

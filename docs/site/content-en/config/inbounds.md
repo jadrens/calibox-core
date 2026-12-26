@@ -29,6 +29,7 @@ A list of inbound listeners. Required. Must not be empty. Unknown fields are rej
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/inbounds/tuic/) |
 | `vless` | [VLESS](/docs/config/inbounds/vless/) |
+| `lfp` | [LFP](/docs/config/inbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
 

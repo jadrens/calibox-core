@@ -1,0 +1,69 @@
+---
+title: LFP
+sidebar_position: 5
+---
+
+# LFP
+
+LFP carries IP packets over a reliable byte stream. It is the same kind of protocol as VLESS: it only identifies the user, and leaves encryption and camouflage to the `transport` around it.
+
+## The problem it solves
+
+With VLESS and other L4 proxies, TCP connections end at the proxy server. A website gets its TCP acknowledgements from that server, but the answers of the TLS handshake from the real client. It therefore measures a much shorter delay with TCP than with TLS, and can tell that there is a proxy.
+
+An LFP server only forwards IP packets. The two ends of a TCP connection are the website and the client, which sends all acknowledgements itself. Both delays are then the same.
+
+| | TCP delay | TLS delay |
+| --- | --- | --- |
+| VLESS | Server ↔ website | Client ↔ server ↔ website |
+| LFP | Client ↔ server ↔ website | Client ↔ server ↔ website |
+
+LFP only removes the difference in delay. The TCP fingerprint that a website sees is that of the network stack in Calibox, which differs from common operating systems.
+
+## Frames
+
+Each frame starts with one byte:
+
+```text
+version (4 bits) | type (3 bits) | addon (1 bit)
+```
+
+The version is `1`. If `addon` is `1`, the total size of the addons follows in 2 bytes, then the addons, and only then the content. An addon consists of `id`, `length` and `value`. The first two are QUIC variable-length integers.
+
+| Type | Direction | Content |
+| --- | --- | --- |
+| `0` open | Client → server | UUID, 16 bytes |
+| `1` reject | Server → client | None. The reason is in an addon |
+| `2` data | Both | One IP packet. Its length is in the IP header |
+| `3` close | Both | None. Closes the whole tunnel |
+| `4` control | Both | None, only addons |
+
+| `id` | Addon | Value |
+| --- | --- | --- |
+| `1` | Padding | Any bytes |
+| `3` | Reason of a rejection | Integer: `1` for an unknown user, `2` for no free address |
+| `5` | MTU | Integer |
+| `7` / `9` | ping / pong | Integer, which a pong repeats |
+| `11` | Session ID | 16 random bytes |
+| `13` | The server carries IPv6 | Empty |
+
+A receiver skips unknown addons with an odd `id`, and disconnects if the `id` is even.
+
+## A connection
+
+1. The client finishes the handshake of the transport, sends the open frame and goes on with data without waiting for an answer.
+2. The server checks the UUID, picks a private address for the tunnel, and replies with the MTU and whether it carries IPv6.
+3. Both sides send IP packets. If nothing comes back, the client sends a ping, and connects again if that has no answer either.
+4. After 5 minutes without connections in the tunnel, the client sends a close frame.
+
+For a wrong UUID the server sends a reject frame. With REALITY that has `fallbacks`, the connection goes to the fallback instead and gets no LFP data at all. If the data is not LFP and there is no fallback, the server just disconnects.
+
+## Addresses
+
+All clients use the same fixed addresses, `192.0.0.2` and `fd6c:6670::2`. The server replaces them with the private address of the tunnel, and the kernel then does NAT. No addresses have to be assigned in the configuration, clients cannot fake a source address, and several devices can share a UUID.
+
+A client that connects again sends the same session ID. The server keeps the address for 60 seconds, so TCP connections in the tunnel survive a lost outer connection.
+
+## Queues
+
+If the transport runs over TCP, queued data adds delay and makes the retransmissions of the two TCP layers interfere. LFP keeps only short queues on both sides. A packet is dropped if it has waited for 200 ms or the queue is full, and TCP inside the tunnel then slows down. The outer socket holds at most 128 KiB of unsent data.

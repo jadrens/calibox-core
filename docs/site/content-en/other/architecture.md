@@ -15,7 +15,7 @@ For the steps of startup, and what connections and DNS queries go through, see [
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | Shared types, REALITY, groups, sniffing, rules and LuaJIT, bandwidth and priority, MITM and capture, WebAPI, conversion of Clash, Xray and sing-box files |
 | L1 Platform & Transport | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows sockets, process lookup and system proxy, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
-| L2 Config & Protocols | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, the shared transports (TLS, WebSocket, XHTTP, `adtp-*`), VLESS/DirTLS, SS/SS2022 |
+| L2 Config & Protocols | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss`, `calibox-lfp` | 15-block YAML schema, the shared transports (TLS, WebSocket, XHTTP, `adtp-*`), VLESS/DirTLS, SS/SS2022, LFP |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
 
@@ -37,7 +37,7 @@ The runtime follows these rules:
 
 The checks for port conflicts and `dialer-proxy`, the fallback without privileges, the dashboard and `users` read this from `PROTOCOLS` and need no change.
 
-A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARRIERS` in `crates/link/src/config.rs`. VLESS and Shadowsocks can then both use it.
+A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARRIERS` in `crates/link/src/config.rs`. VLESS, LFP and Shadowsocks can then all use it.
 
 ## Linux Capabilities
 

@@ -15,7 +15,7 @@ sidebar_position: 5
 | --- | --- | --- |
 | L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
 | L1 平台与基础传输 | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows 套接字、进程查询与系统代理，TUN，HTTP 与 SOCKS5，DNS，HY2，ADTP，WireGuard，Tailscale，eBPF 加载，拥塞控制与进程查找，`direct-lab`，Chrome 的 QUIC 握手 |
-| L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022 |
+| L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss`, `calibox-lfp` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022、LFP |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
 
@@ -37,7 +37,7 @@ sidebar_position: 5
 
 端口冲突检查、`dialer-proxy` 检查、权限降级、面板和 `users` 都从 `PROTOCOLS` 读取这些信息，不需要修改．
 
-新的 `adtp-*` 传输在同一文件的 `ADTP` 和 `crates/link/src/config.rs` 的 `CARRIERS` 中各加一行，VLESS 和 Shadowsocks 就都可以使用．
+新的 `adtp-*` 传输在同一文件的 `ADTP` 和 `crates/link/src/config.rs` 的 `CARRIERS` 中各加一行，VLESS、LFP 和 Shadowsocks 就都可以使用．
 
 ## Linux Capabilities 矩阵
 

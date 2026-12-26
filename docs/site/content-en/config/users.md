@@ -13,7 +13,7 @@ users:
     # username: alice-basic               # For HTTP(S), SOCKS5 and Mixed. Default: same as name
     # short-password: '<short-password>'  # For HTTP(S), SOCKS5 and Mixed. Default: same as password
     password: '<password>'                # For HY2, TUIC, AnyTLS, SS and SS2022. Default: none
-    # uuid: '<vless-uuid>'                # For VLESS and TUIC. Default: none
+    # uuid: '<vless-uuid>'                # For VLESS, LFP and TUIC. Default: none
     # short-id: 'a1b2'                    # For VLESS, 0-16 hex digits, even length. Needs uuid. Default: none
 ```
 
@@ -45,7 +45,7 @@ The password for HY2, TUIC, AnyTLS, SS and SS2022. For SS2022 it must be a Base6
 
 **`uuid`**: `string`
 
-The UUID for VLESS and TUIC. Optional.
+The UUID for VLESS, LFP and TUIC. Optional.
 
 **`short-id`**: `string`
 
@@ -55,7 +55,7 @@ Each user must set at least one of `password`, `short-password` and `uuid`.
 
 ## Reuse & Quotas
 
-- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `anytls`) use `users: [{ user: alice }]`.
+- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `lfp`, `anytls`) use `users: [{ user: alice }]`.
 - Outbounds and inbounds with a single key (`ss`, `ss2022`) use `user: alice`. It cannot be combined with inline credentials.
-- When several inbounds reference the same user, their TCP and UDP traffic counts towards one `traffic-limit`. Traffic of outbounds that reference the user is not counted.
+- When several inbounds reference the same user, their TCP and UDP traffic counts towards one `traffic-limit`. Traffic of outbounds that reference the user and of `lfp` inbounds is not counted.
 - An in-process reload keeps the counters if `name`, `id` and `traffic-limit` have not changed.

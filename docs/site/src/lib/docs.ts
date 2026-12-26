@@ -226,6 +226,13 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     description: "各加密方式的帧格式，以及 UDP over TCP．",
     tag: "SS",
   },
+  "protocols/lfp": {
+    category: "protocols",
+    order: 5,
+    title: "LFP",
+    description: "在可靠流上传输 IP 数据包，让 TCP 与 TLS 延迟一致．",
+    tag: "LFP",
+  },
   "other/cli": {
     category: "other",
     order: 1,
@@ -403,6 +410,13 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     title: "Shadowsocks",
     description: "Frame format of each cipher, and UDP over TCP.",
     tag: "SS",
+  },
+  "protocols/lfp": {
+    category: "protocols",
+    order: 5,
+    title: "LFP",
+    description: "IP packets over a reliable stream, with the same delay for TCP and TLS.",
+    tag: "LFP",
   },
   "other/cli": {
     category: "other",
