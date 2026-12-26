@@ -8,7 +8,14 @@ use calibox_dns::Resolver;
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
 use calibox_transport::{Flow, Handler, Host, Path, Stream};
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::{sync::oneshot, time::timeout};
 
 /// Reads the first data of the client when a rule asks for the protocol or the domain.
@@ -392,8 +399,35 @@ impl Dispatcher {
         ensure!(!flow.target.host.is_empty(), "invalid target");
         let pre = self.prepare_inner(&flow).await?;
         ensure!(!pre.is_fake_ip, "only the core can reach a Fake-IP");
-        let decision = self.decide(&mut flow, pre, network, None, None, false);
-        let decision = decision.await?;
+        let sniffing = self.routing.load().sniffing;
+        let asks = match network {
+            "tcp" if sniffing => {
+                if self.tcp_plan(&flow, &pre).is_some() {
+                    return Ok(Path::Handler);
+                }
+                self.tcp_detection(&flow, &pre).map(|plan| plan.domain())
+            }
+            "udp" if sniffing => {
+                if self.udp_plan(&flow, &pre).is_some() {
+                    return Ok(Path::Handler);
+                }
+                self.udp_detection(&flow, &pre).map(|plan| plan.domain())
+            }
+            _ => None,
+        };
+        // The data only comes once there is a connection. If a rule asks for it, stop here.
+        let asked = AtomicBool::new(false);
+        let detection = asks.map(|domain| {
+            Detection::new(domain, async {
+                asked.store(true, Relaxed);
+                anyhow::bail!("needs the data of the client")
+            })
+        });
+        let decision = self.decide(&mut flow, pre, network, None, detection, false);
+        let decision = match decision.await {
+            Err(_) if asked.load(Relaxed) => return Ok(Path::Handler),
+            decision => decision?,
+        };
         let (leaf, groups) = decision.chains.split_first().context("no outbound")?;
         if groups.iter().any(|group| self.groups.takes_turns(group))
             || self.flow_qos(&decision).is_some()
@@ -415,8 +449,28 @@ impl Dispatcher {
         sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Decision> {
-        self.decide(flow, pre, network, sniffed, detection, true)
-            .await
+        let decision = self.decide(flow, pre, network, sniffed, detection, true);
+        let decision = decision.await?;
+        let name = &decision.chains[0];
+        if self.reject_nodes.contains(name) {
+            if network != "icmp" {
+                let user = decision.user_name.clone();
+                let close = self.stats.retired.child_token();
+                let flow = flow.clone();
+                drop(
+                    self.stats
+                        .open_for_flow(flow, decision, network, None, user, close),
+                );
+            }
+            anyhow::bail!("route rejected");
+        }
+        if let Some(level) = self.levels.get(name)
+            && *level < Level::needed(network)
+        {
+            tracing::info!(inbound=%flow.origin.client.inbound, host=%flow.target.host, "{network} refused: {name} only carries {level:?}");
+            anyhow::bail!("{name} only carries {level:?}, not {network}");
+        }
+        Ok(decision)
     }
 
     /// `sniffed` is the result if the first data was already read. `detection` reads it when a rule
@@ -630,13 +684,6 @@ impl Dispatcher {
                 tracing::debug!(inbound=%flow.origin.client.inbound,%source,host=%flow.target.host,protocol,port=flow.target.port,network,%target,%name,"route");
             }
             calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
-            ensure!(!self.reject_nodes.contains(name), "route rejected");
-            if let Some(level) = self.levels.get(name)
-                && *level < Level::needed(network)
-            {
-                tracing::info!(inbound=%flow.origin.client.inbound, host=%flow.target.host, "{network} refused: {name} only carries {level:?}");
-                anyhow::bail!("{name} only carries {level:?}, not {network}");
-            }
         }
         Ok(Decision {
             chains,

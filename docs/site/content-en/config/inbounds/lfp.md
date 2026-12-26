@@ -96,15 +96,22 @@ Whether clients can reach the private networks of the server. Defaults to `false
 
 | Chosen outbound | What happens |
 | --- | --- |
-| `DIRECT`, and `direct` without an interface, source address, `routing-mark` or `tcp-congestion` | The kernel forwards the packets unchanged. They do not count towards statistics or `traffic-limit` |
+| `DIRECT`, and `direct` without an interface, source address, `routing-mark` or `tcp-congestion` | The kernel forwards the packets unchanged and the connection is not ended |
 | `wireguard` and `lfp` | TCP packets go straight into that tunnel. Only addresses and ports change, and the connection is not ended. UDP and pings are handled as in the next row |
 | Any other | The packets are first turned into TCP connections and UDP sessions, which then use the outbound as with a [TUN](/docs/config/tun/). Websites no longer measure the same delay with TCP and with TLS |
 
-The last row always applies if [`qos`](/docs/config/qos/) applies to the connection, or if a chosen `load-balance` group uses `round-robin` or `sticky-sessions`. It also applies to users with a `traffic-limit` whose traffic leaves through `wireguard` or `lfp`.
+The last row always applies if [`qos`](/docs/config/qos/) applies to the connection, or if a chosen `load-balance` group uses `round-robin` or `sticky-sessions`. It also applies to users with a `traffic-limit`.
 
-Only the destination IP is known at this point. Domain rules match only if the server's own `dns` has looked up the domain, and protocol rules never match. The rules also choose an outbound for pings, without `forward-icmp`.
+The first packet has a destination IP but no domain. With the [`sniffer`](/docs/config/sniffer/), TCP and UDP that has to be sniffed is handled as in the last row, so domain and protocol rules match:
+
+- `enable-override-destination: true` (default): all connections to the sniffed ports.
+- `enable-override-destination: false`: only connections for which a rule needs the domain or the protocol. Put IP and port rules first to leave more connections to the kernel.
+
+Without it, domain rules match only if the server's own `dns` has looked up the domain. The rules also choose an outbound for pings, without `forward-icmp`.
 
 With `mitm`, all TCP is handled as in the last row. So is traffic to port 53 with `enable-dns-hijack`.
+
+All TCP and UDP counts towards statistics and is shown in the list of connections. In the first two rows, the size of the packets counts, with IP headers and packets that were sent again. Pings and other protocols do not count.
 
 ## Unknown users
 

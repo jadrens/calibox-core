@@ -55,6 +55,13 @@ pub trait PacketFlow: Send + Sync {
     fn send(&self, packet: Vec<u8>) -> bool;
 }
 
+/// Counts the packets of a flow that the kernel forwards.
+pub trait PacketCount: Send + Sync {
+    /// Both return `false` once the flow has to end.
+    fn upload(&self, len: usize) -> bool;
+    fn download(&self, len: usize) -> bool;
+}
+
 /// How an inbound that receives IP packets passes them on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
@@ -151,6 +158,14 @@ pub trait Handler: Send + Sync {
     /// Which way the packets of a flow have to go. `network` is `tcp`, `udp`, `icmp` or `ip`.
     async fn path(&self, _flow: &Flow, _network: &'static str) -> Path {
         Path::Handler
+    }
+    /// Announces a flow for [`Path::Kernel`]. Returns `None` if it is not counted.
+    async fn count_packets(
+        &self,
+        _flow: Flow,
+        _network: &'static str,
+    ) -> Result<Option<Box<dyn PacketCount>>> {
+        Ok(None)
     }
     /// Opens a TCP connection by its packets. Returns `None` if that is not possible, and then
     /// [`Self::connect`] has to be used.

@@ -57,6 +57,6 @@ VLESS 用户的短标识．可选，必须与 `uuid` 同时使用．由偶数位
 
 - 多用户入站（`http`、`https`、`socks5`、`mixed`、`hy2`、`tuic`、`vless`、`lfp` 和 `anytls`）使用 `users: [{ user: alice }]`．
 - 出站和单账号入站（`ss` 和 `ss2022`）使用 `user: alice`，不能与内联凭据同时使用．
-- 多个入站引用同一用户时，共享同一份 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．`lfp` 入站的流量不计入．
+- 多个入站引用同一用户时，共享同一份 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．
 - 出站引用只用于认证，不扣减配额．
 - 重载时，如果 `name`、`id` 和 `traffic-limit` 都没有变化，累计流量会保留．

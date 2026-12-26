@@ -1,14 +1,14 @@
 //! Which packets of a client the kernel forwards, and which have to become connections first.
 use crate::MTU;
-use calibox_transport::{Deliver, Flow, Handler, Origin, PacketFlow, Path};
-use calibox_wireguard::nat::{self, ICMP, ICMPV6, TCP, UDP};
+use calibox_transport::{Deliver, Flow, Handler, Origin, PacketCount, PacketFlow, Path};
+use calibox_wireguard::nat::{self, ICMP, ICMPV6, Side, TCP, UDP};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -53,7 +53,8 @@ type Key = (u8, u16, SocketAddr);
 /// What happens to a packet.
 #[derive(Clone)]
 pub(crate) enum Way {
-    Kernel,
+    /// With the count, if there is one.
+    Kernel(Option<Arc<Passage>>),
     /// It becomes part of a connection.
     Stack,
     Tunnel(Arc<Passage>),
@@ -70,10 +71,14 @@ enum Passing {
     /// With the packet that opens the connection.
     Opening(Vec<u8>),
     Open(Box<dyn PacketFlow>),
+    Counted(Box<dyn PacketCount>),
+    /// Silent for too long.
+    Expired,
     Closed,
 }
 
-/// A TCP connection whose packets go through the tunnel of an outbound.
+/// A flow whose packets stay as they are: they go through the tunnel of an outbound, or the
+/// kernel forwards them and they are only counted.
 pub(crate) struct Passage {
     passing: Mutex<Passing>,
     /// When the connection is forgotten.
@@ -82,12 +87,39 @@ pub(crate) struct Passage {
 }
 
 impl Passage {
+    fn new(passing: Passing, limit: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            passing: Mutex::new(passing),
+            ends: Mutex::new(Instant::now() + limit),
+            limit: Mutex::new(limit),
+        })
+    }
+
+    fn count(count: Box<dyn PacketCount>, protocol: u8) -> Arc<Self> {
+        let limit = if protocol == TCP { SILENT } else { IDLE };
+        let passage = Self::new(Passing::Counted(count), limit);
+        tokio::spawn(Self::expire(Arc::downgrade(&passage)));
+        passage
+    }
+
+    async fn expire(passage: Weak<Self>) {
+        loop {
+            tokio::time::sleep(SWEEP).await;
+            let Some(passage) = passage.upgrade() else {
+                return;
+            };
+            if passage.is_over() {
+                return;
+            }
+            if *passage.ends.lock() < Instant::now() {
+                *passage.passing.lock() = Passing::Expired;
+                return;
+            }
+        }
+    }
+
     fn open(handler: Arc<dyn Handler>, flow: Flow, syn: Vec<u8>, deliver: Deliver) -> Arc<Self> {
-        let passage = Arc::new(Self {
-            passing: Mutex::new(Passing::Opening(syn)),
-            ends: Mutex::new(Instant::now() + SILENT),
-            limit: Mutex::new(SILENT),
-        });
+        let passage = Self::new(Passing::Opening(syn), SILENT);
         let weak = Arc::downgrade(&passage);
         let seen = weak.clone();
         let deliver: Deliver = Arc::new(move |packet: Vec<u8>| {
@@ -115,16 +147,7 @@ impl Passage {
                 passage.send(&syn);
             }
             drop(passage);
-            loop {
-                tokio::time::sleep(SWEEP).await;
-                let Some(passage) = weak.upgrade() else {
-                    return;
-                };
-                if *passage.ends.lock() < Instant::now() {
-                    *passage.passing.lock() = Passing::Closed;
-                    return;
-                }
-            }
+            Self::expire(weak).await;
         });
         passage
     }
@@ -156,12 +179,101 @@ impl Passage {
                 }
                 sent
             }
-            Passing::Closed => false,
+            Passing::Counted(count) => {
+                self.saw(packet);
+                let goes_on = count.upload(packet.len());
+                if !goes_on {
+                    *passing = Passing::Closed;
+                }
+                goes_on
+            }
+            Passing::Expired | Passing::Closed => false,
         }
     }
 
-    fn is_closed(&self) -> bool {
-        matches!(*self.passing.lock(), Passing::Closed)
+    /// Counts a packet from the kernel. Returns `false` if the flow was closed.
+    pub(crate) fn received(&self, packet: &[u8]) -> bool {
+        let mut passing = self.passing.lock();
+        if let Passing::Counted(count) = &*passing {
+            self.saw(packet);
+            if !count.download(packet.len()) {
+                *passing = Passing::Closed;
+            }
+        }
+        !matches!(*passing, Passing::Closed)
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(*self.passing.lock(), Passing::Expired | Passing::Closed)
+    }
+
+    /// Whether the rules have to be asked again for the flow. A TCP connection that was closed on
+    /// purpose stays closed.
+    fn is_forgotten(&self, protocol: u8) -> bool {
+        match *self.passing.lock() {
+            Passing::Expired => true,
+            Passing::Closed => protocol != TCP,
+            _ => false,
+        }
+    }
+}
+
+/// The flows of one tunnel that are counted, for the packets that the kernel sends back.
+#[derive(Default)]
+pub(crate) struct Counts(Mutex<Counted>);
+
+#[derive(Default)]
+struct Counted {
+    flows: HashMap<Key, Weak<Passage>>,
+    /// The sender and the flow of the last fragmented packet.
+    fragmented: Option<(IpAddr, Weak<Passage>)>,
+    /// When to look for flows that are gone.
+    limit: usize,
+}
+
+impl Counts {
+    fn set(&self, key: Key, way: &Way) {
+        let mut counted = self.0.lock();
+        let Way::Kernel(Some(passage)) = way else {
+            counted.flows.remove(&key);
+            return;
+        };
+        if counted.flows.len() >= counted.limit {
+            counted
+                .flows
+                .retain(|_, passage| passage.strong_count() > 0);
+            counted.limit = (counted.flows.len() * 2).max(64);
+        }
+        counted.flows.insert(key, Arc::downgrade(passage));
+    }
+
+    /// Returns `false` if the packet belongs to a flow that was closed.
+    pub(crate) fn received(&self, packet: &[u8]) -> bool {
+        let Some(from) = nat::address(packet, Side::Source) else {
+            return true;
+        };
+        let mut counted = self.0.lock();
+        let found = match nat::transport(packet) {
+            None => (counted.fragmented.as_ref())
+                .filter(|(sender, _)| *sender == from)
+                .map(|(_, passage)| passage.clone()),
+            Some((protocol @ (TCP | UDP), start)) => {
+                let Some([a, b, c, d]) = packet.get(start..).and_then(|p| p.first_chunk()) else {
+                    return true;
+                };
+                let sender = SocketAddr::new(from, u16::from_be_bytes([*a, *b]));
+                let key = (protocol, u16::from_be_bytes([*c, *d]), sender);
+                let found = counted.flows.get(&key).cloned();
+                if is_fragmented(packet) {
+                    counted.fragmented = found.clone().map(|passage| (from, passage));
+                }
+                found
+            }
+            Some(_) => None,
+        };
+        drop(counted);
+        let passage = found.and_then(|passage| passage.upgrade());
+        passage.is_none_or(|passage| passage.received(packet))
     }
 }
 
@@ -171,6 +283,7 @@ pub(crate) struct Flows {
     user: usize,
     deliver: Deliver,
     known: HashMap<Key, Known>,
+    counts: Arc<Counts>,
     /// The way of the last fragmented packet, for the fragments that have no ports.
     fragmented: Option<(IpAddr, Way)>,
     stack: Option<Stack>,
@@ -229,9 +342,14 @@ impl Flows {
             user,
             deliver,
             known: HashMap::new(),
+            counts: Arc::default(),
             fragmented: None,
             stack: None,
         }
+    }
+
+    pub(crate) fn counts(&self) -> Arc<Counts> {
+        self.counts.clone()
     }
 
     /// `source` is the address that the server has given to the tunnel.
@@ -239,12 +357,12 @@ impl Flows {
         let Some((protocol, start)) = nat::transport(packet) else {
             return match &self.fragmented {
                 Some((to, way)) if *to == target => way.clone(),
-                _ => Way::Kernel,
+                _ => Way::Kernel(None),
             };
         };
         let way = match Packet::read(packet, protocol, start) {
             Some(first) => self.ask(&first, packet, source, target).await,
-            None => Way::Kernel,
+            None => Way::Kernel(None),
         };
         if is_fragmented(packet) {
             self.fragmented = Some((target, way.clone()));
@@ -258,6 +376,7 @@ impl Flows {
         if let Some(known) = self.known.get_mut(&key)
             && (packet.syn.is_none() || packet.syn == known.syn)
             && (packet.protocol == TCP || known.used.elapsed() < IDLE)
+            && !matches!(&known.way, Way::Kernel(Some(count)) if count.is_forgotten(packet.protocol))
         {
             known.used = Instant::now();
             return known.way.clone();
@@ -271,7 +390,14 @@ impl Flows {
         let flow = Flow::new(target, origin.user(self.user));
         let handler = &self.ingress.handler;
         let way = match handler.path(&flow, packet.network).await {
-            Path::Kernel => Way::Kernel,
+            Path::Kernel => match handler.count_packets(flow, packet.network).await {
+                Ok(count) => Way::Kernel(count.map(|count| Passage::count(count, packet.protocol))),
+                // It fails there again, and then the client hears of it.
+                Err(error) => {
+                    tracing::debug!(%error, "cannot count a flow");
+                    Way::Stack
+                }
+            },
             Path::Tunnel if packet.syn.is_some() => {
                 let deliver = self.deliver.clone();
                 let passage = Passage::open(handler.clone(), flow, bytes.to_vec(), deliver);
@@ -281,9 +407,9 @@ impl Flows {
             Path::Tunnel | Path::Handler => Way::Stack,
         };
         if self.known.len() >= MAX_KNOWN {
-            // Asking again costs time, but does no harm. Only open tunnels have to stay.
+            // Asking again costs time, but does no harm. Only open connections have to stay.
             let is_open = |known: &Known| match &known.way {
-                Way::Tunnel(passage) => !passage.is_closed(),
+                Way::Tunnel(passage) | Way::Kernel(Some(passage)) => !passage.is_over(),
                 _ => false,
             };
             self.known
@@ -292,6 +418,7 @@ impl Flows {
                 self.known.retain(|_, known| is_open(known));
             }
         }
+        self.counts.set(key, &way);
         let known = Known {
             way: way.clone(),
             syn: packet.syn,
@@ -405,6 +532,7 @@ mod tests {
         /// What went through the tunnel.
         sent: Arc<Mutex<Vec<Vec<u8>>>>,
         deliver: Mutex<Option<Deliver>>,
+        count: Count,
     }
 
     struct Tunnel(Arc<Mutex<Vec<Vec<u8>>>>);
@@ -428,6 +556,16 @@ mod tests {
                 ("tcp", 80) | ("icmp", _) => Path::Kernel,
                 _ => Path::Handler,
             }
+        }
+        async fn count_packets(
+            &self,
+            _: Flow,
+            network: &'static str,
+        ) -> Result<Option<Box<dyn PacketCount>>> {
+            if network == "icmp" {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(self.count.clone())))
         }
         async fn open_packets(
             &self,
@@ -512,7 +650,7 @@ mod tests {
             (packet(47, 0, &[0; 8]), false, Some("ip")),
         ] {
             let way = flows.way(&packet, SOURCE.into(), TARGET.into()).await;
-            assert_eq!(matches!(way, Way::Kernel), kernel, "{packet:?}");
+            assert_eq!(matches!(way, Way::Kernel(_)), kernel, "{packet:?}");
             assert!(!matches!(way, Way::Tunnel(_)));
             let last = rules.asked.lock().pop();
             assert_eq!(last.as_ref().map(|(network, _)| *network), asked);
@@ -560,6 +698,73 @@ mod tests {
         let packet = tcp(22, ACK);
         let way = flows.way(&packet, SOURCE.into(), TARGET.into());
         assert!(matches!(way.await, Way::Stack));
+    }
+
+    /// Counts both directions until it is closed.
+    #[derive(Default, Clone)]
+    struct Count(Arc<Mutex<(usize, usize, bool)>>);
+
+    impl PacketCount for Count {
+        fn upload(&self, len: usize) -> bool {
+            let mut count = self.0.lock();
+            count.0 += len;
+            !count.2
+        }
+        fn download(&self, len: usize) -> bool {
+            let mut count = self.0.lock();
+            count.1 += len;
+            !count.2
+        }
+    }
+
+    fn back(mut packet: Vec<u8>) -> Vec<u8> {
+        packet[12..16].copy_from_slice(&TARGET);
+        packet[16..20].copy_from_slice(&SOURCE);
+        if packet[6..8] != [0, 1] {
+            let ports: [u8; 4] = *packet[20..].first_chunk().unwrap();
+            packet[20..22].copy_from_slice(&ports[2..]);
+            packet[22..24].copy_from_slice(&ports[..2]);
+        }
+        packet
+    }
+
+    #[tokio::test]
+    async fn counts_what_the_kernel_forwards() {
+        let rules = Arc::new(Rules::default());
+        let (mut flows, _delivered) = flows(&rules);
+        let counts = flows.counts();
+        let up = tcp(80, SYN);
+        let Way::Kernel(Some(passage)) = flows.way(&up, SOURCE.into(), TARGET.into()).await else {
+            panic!("not counted");
+        };
+        assert!(passage.send(&up) && passage.send(&up));
+        assert!(counts.received(&back(up.clone())));
+        // Not of this connection.
+        assert!(counts.received(&back(tcp(443, ACK))));
+        // A fragmented answer. The rest of it has no ports.
+        let mut first = back(up.clone());
+        first[6] = 0x20;
+        assert!(counts.received(&first));
+        let mut rest = first.clone();
+        rest[6..8].copy_from_slice(&[0, 1]);
+        assert!(counts.received(&rest));
+        assert_eq!(*rules.count.0.lock(), (80, 120, false));
+
+        rules.count.0.lock().2 = true;
+        assert!(!counts.received(&back(up.clone())));
+        assert!(!passage.send(&up));
+        // It stays closed, until the client opens a new one.
+        for (packet, closed) in [(tcp(80, ACK), true), (numbered(80, SYN, 2), false)] {
+            let way = flows.way(&packet, SOURCE.into(), TARGET.into()).await;
+            let Way::Kernel(Some(passage)) = way else {
+                panic!("not counted");
+            };
+            assert_eq!(passage.is_over(), closed);
+        }
+        // Pings are not counted.
+        let ping = packet(ICMP, 0, &[8, 0, 0, 0, 0, 9, 0, 1]);
+        let way = flows.way(&ping, SOURCE.into(), TARGET.into()).await;
+        assert!(matches!(way, Way::Kernel(None)));
     }
 
     #[test]

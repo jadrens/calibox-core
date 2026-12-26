@@ -1,7 +1,7 @@
 //! The network interface of the server, and which tunnel has which of its addresses.
 use crate::{
     CLIENT_V4, CLIENT_V6, MTU, RESUME,
-    flows::{Flows, Ingress, Way},
+    flows::{Counts, Flows, Ingress, Way},
     frame::Id,
     link::{Out, Queue},
     nft::Rules,
@@ -78,10 +78,16 @@ struct Session {
     queue: Option<Queue>,
     replaced: CancellationToken,
     /// Kept while the inbound stays the same.
-    flows: Option<(Arc<dyn Handler>, SharedFlows)>,
+    flows: Option<Kept>,
 }
 
 type SharedFlows = Arc<tokio::sync::Mutex<Flows>>;
+
+struct Kept {
+    handler: Arc<dyn Handler>,
+    flows: SharedFlows,
+    counts: Arc<Counts>,
+}
 
 #[derive(Default)]
 struct Table {
@@ -162,8 +168,8 @@ struct Shared {
 }
 
 impl Shared {
-    /// Passes a packet to the tunnel that has its address.
-    fn deliver(&self, mut packet: Vec<u8>) {
+    /// Passes a packet to the tunnel that has its address. Those of the kernel are counted.
+    fn deliver(&self, mut packet: Vec<u8>, from_kernel: bool) {
         let Some(ip) = nat::address(&packet, Side::Destination) else {
             return;
         };
@@ -172,9 +178,14 @@ impl Shared {
         };
         let table = self.table.lock();
         let session = table.by_number.get(&number);
-        let Some(queue) = session.and_then(|session| session.queue.as_ref()) else {
+        let Some(session) = session else { return };
+        let Some(queue) = &session.queue else { return };
+        if from_kernel
+            && let Some(kept) = &session.flows
+            && !kept.counts.received(&packet)
+        {
             return;
-        };
+        }
         let client = match ip {
             IpAddr::V4(_) => CLIENT_V4.into(),
             IpAddr::V6(_) => CLIENT_V6.into(),
@@ -275,19 +286,23 @@ impl Gateway {
         let session = table.current(&slot)?;
         // After a reload, connections through the old configuration are gone.
         let kept = session.flows.take();
-        let kept = kept.filter(|(handler, _)| Arc::ptr_eq(handler, &ingress.handler));
-        let (_, flows) = session.flows.insert(kept.unwrap_or_else(|| {
+        let kept = kept.filter(|kept| Arc::ptr_eq(&kept.handler, &ingress.handler));
+        let kept = session.flows.insert(kept.unwrap_or_else(|| {
             // The gateway owns the tunnel, and with it these flows.
             let shared = Arc::downgrade(&self.shared);
             let deliver: Deliver = Arc::new(move |packet| {
                 if let Some(shared) = shared.upgrade() {
-                    shared.deliver(packet);
+                    shared.deliver(packet, false);
                 }
             });
             let flows = Flows::new(ingress.clone(), user, deliver);
-            (ingress.handler.clone(), Arc::new(flows.into()))
+            Kept {
+                handler: ingress.handler.clone(),
+                counts: flows.counts(),
+                flows: Arc::new(flows.into()),
+            }
         }));
-        let flows = flows.clone();
+        let flows = kept.flows.clone();
         drop(table);
         Some(Attached {
             gateway: self.clone(),
@@ -315,7 +330,7 @@ async fn read(shared: Arc<Shared>) {
                 return;
             }
         };
-        shared.deliver(buf[..len].to_vec());
+        shared.deliver(buf[..len].to_vec(), true);
     }
 }
 
@@ -354,7 +369,12 @@ impl Attached {
         }
         let mut flows = self.flows.lock().await;
         match flows.way(packet, own, target).await {
-            Way::Kernel => drop(flows),
+            Way::Kernel(count) => {
+                if count.is_some_and(|count| !count.send(packet)) {
+                    return flows.receive(packet.to_vec());
+                }
+                drop(flows);
+            }
             Way::Stack => return flows.receive(packet.to_vec()),
             Way::Tunnel(passage) => {
                 if !passage.send(packet) {

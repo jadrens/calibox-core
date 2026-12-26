@@ -69,6 +69,13 @@ impl Handler for PacketHandler {
     async fn path(&self, flow: &Flow, network: &'static str) -> calibox_transport::Path {
         self.engine.path(flow, network).await
     }
+    async fn count_packets(
+        &self,
+        flow: Flow,
+        network: &'static str,
+    ) -> Result<Option<Box<dyn calibox_transport::PacketCount>>> {
+        self.engine.count_packets(flow, network).await
+    }
     async fn open_packets(
         &self,
         flow: Flow,

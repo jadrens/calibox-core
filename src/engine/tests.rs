@@ -742,6 +742,59 @@ route:
         Ok(())
     }
 
+    #[tokio::test]
+    async fn counts_direct_packets_and_rejected_connections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: mixed-in, type: mixed, listen: '127.0.0.1:1080' }}
+sniffer:
+  enable: true
+  enable-override-destination: false
+route:
+  - DST-PORT,8443,DIRECT
+  - DST-PORT,5,REJECT
+  - DOMAIN,example.org,REJECT
+  - MATCH,DIRECT
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(TestPlatform), false, None)?);
+        let flow = |port| {
+            let source = SocketAddr::from(([10, 213, 0, 2], 40000));
+            let target = Target::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+            Flow::new(target, Origin::new("mixed-in", source))
+        };
+        for network in ["tcp", "udp"] {
+            // The domain rule needs the data, unless another rule comes first.
+            assert_eq!(engine.path(&flow(443), network).await, Path::Handler);
+            assert_eq!(engine.path(&flow(8443), network).await, Path::Kernel);
+            assert_eq!(engine.path(&flow(22), network).await, Path::Kernel);
+
+            let count = engine.count_packets(flow(22), network).await?;
+            let count = count.context("not counted")?;
+            assert!(count.upload(100) && count.download(1000));
+            let shown = engine.stats.connections();
+            let shown = &shown["connections"][0];
+            assert_eq!(shown["upload"], 100);
+            assert_eq!(shown["download"], 1000);
+            assert_eq!(shown["chains"], serde_json::json!(["DIRECT"]));
+            drop(count);
+
+            let rejected = engine.count_packets(flow(5), network).await;
+            assert!(rejected.is_err());
+        }
+        assert!(engine.connect(flow(5)).await.is_err());
+        let shown = engine.stats.connections();
+        assert!(shown["outbounds"]["REJECT"].is_object(), "{shown}");
+        assert_eq!(shown["outbounds"]["DIRECT"]["download"], 2000);
+        assert_eq!(shown["connections"], serde_json::json!([]));
+        Ok(())
+    }
+
     #[test]
     fn refuses_rules_that_cannot_work() -> Result<()> {
         let dir = tempfile::tempdir()?;

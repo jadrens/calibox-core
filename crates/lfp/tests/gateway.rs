@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use calibox_lfp::{Buffers, Outbound, Server};
 use calibox_transport::{
-    Deliver, Flow, Handler, Origin, PacketFlow, Path, Stream, Target, Upstream,
+    Deliver, Flow, Handler, Origin, PacketCount, PacketFlow, Path, Stream, Target, Upstream,
     icmp::{IcmpEchoReply, IcmpEchoRequest},
     udp::{Association, Connected},
 };
@@ -15,7 +15,11 @@ use std::{
     net::{SocketAddr, UdpSocket},
     os::fd::AsRawFd,
     process::Command,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -578,6 +582,75 @@ async fn cover() -> Result<SocketAddr> {
         }
     });
     Ok(address)
+}
+
+#[derive(Default)]
+struct Counting {
+    up: AtomicUsize,
+    down: AtomicUsize,
+    closed: AtomicBool,
+}
+
+struct Count(Arc<Counting>);
+
+impl PacketCount for Count {
+    fn upload(&self, len: usize) -> bool {
+        self.0.up.fetch_add(len, Relaxed);
+        !self.0.closed.load(Relaxed)
+    }
+    fn download(&self, len: usize) -> bool {
+        self.0.down.fetch_add(len, Relaxed);
+        !self.0.closed.load(Relaxed)
+    }
+}
+
+struct CountedKernel(Arc<Counting>);
+
+#[async_trait::async_trait]
+impl Handler for CountedKernel {
+    async fn connect(&self, _: Flow) -> Result<Stream> {
+        anyhow::bail!("the kernel forwards everything")
+    }
+    async fn path(&self, _: &Flow, _: &'static str) -> Path {
+        Path::Kernel
+    }
+    async fn count_packets(
+        &self,
+        _: Flow,
+        _: &'static str,
+    ) -> Result<Option<Box<dyn PacketCount>>> {
+        Ok(Some(Box::new(Count(self.0.clone()))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn counts_and_closes_connections_in_the_kernel() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let counting = Arc::new(Counting::default());
+    let rules = Arc::new(CountedKernel(counting.clone()));
+    let (address, _serving) = serve_with(tcp.clone(), json!({}), rules).await?;
+    let client = client(address, tcp, USER)?;
+
+    let data = fetch(&client, SITE, b'd').await?;
+    ensure!(data == pattern(DOWNLOAD), "the download is damaged");
+    let down = counting.down.load(Relaxed);
+    // With the headers, and perhaps some packets that were sent again.
+    ensure!((DOWNLOAD..DOWNLOAD * 5 / 4).contains(&down), "{down}");
+    let mut stream = open(&client, SITE, b'u').await?;
+    stream.write_all(&pattern(UPLOAD)).await?;
+    ensure!(stream.read_u8().await? == 1, "the upload is damaged");
+    let up = counting.up.load(Relaxed);
+    ensure!(up >= UPLOAD, "{up}");
+
+    let mut stream = open(&client, SITE, b'r').await?;
+    stream.read_u8().await?;
+    counting.closed.store(true, Relaxed);
+    stream.write_all(b"!").await?;
+    let end = timeout(Duration::from_secs(5), stream.read_u8()).await?;
+    ensure!(end.is_err(), "the connection goes on");
+    Ok(())
 }
 
 /// Sends TCP through another tunnel, packet by packet.
