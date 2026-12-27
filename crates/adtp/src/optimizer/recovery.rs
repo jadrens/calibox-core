@@ -228,11 +228,12 @@ impl UtilityOptimizer {
         // On a full reliable stream a small repair share makes T_arq / y very
         // long. Once several recovery cycles overlap, ARQ can run alongside
         // new data. Keep the normal tail budget for bursts and mixed traffic.
+        let overlapping_windows = self.src_pkt_rate * t_arq >= 2.0 * f64::from(self.window_k);
         if self.recovery == RecoveryPolicy::Analytic
             && !datagrams_active
             && !self.last_app_limited
             && near_capacity
-            && loss < 0.03
+            && (loss < 0.03 || overlapping_windows)
             && self.l_burst < 2.0
             && self.busy_secs >= 4.0 * t_arq
         {

@@ -1529,6 +1529,63 @@ fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
     protected(|opt| opt.p_fast = 0.05);
 }
 
+#[test]
+fn sparse_peak_does_not_end_a_growing_bulk_startup() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.set_interval_app_limited(true);
+    opt.on_observation(window(120.0, 10_000_000.0, 0, 40));
+    for rate in [1e6, 2e6, 3e6, 4e6, 5e6] {
+        opt.on_observation(window(120.0, rate, 0, 200));
+        assert_eq!(opt.phase, OptPhase::ColdStart);
+    }
+    for _ in 0..3 {
+        opt.on_observation(window(120.0, 5e6, 0, 200));
+    }
+    assert_eq!(opt.phase, OptPhase::Steady);
+}
+
+#[test]
+fn standing_queue_drains_more_sharply_on_excess_loss() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.phase = OptPhase::Steady;
+    opt.rtt_count = 10;
+    opt.observe_min_rtt(120_000.0);
+    opt.has_bw_sample = true;
+    opt.push_bw_sample(12_500_000.0);
+    opt.p_base = 0.20;
+    opt.p_slow = 0.20;
+    opt.p_fast = 0.20;
+    opt.x = 0.85;
+    for _ in 0..3 {
+        opt.record_rtt_sample(200_000.0);
+    }
+    let mut surge = opt.clone();
+    let normal = opt.on_observation(window(200.0, 10e6, 200, 800));
+    let overloaded = surge.on_observation(window(200.0, 10e6, 350, 650));
+    assert!(opt.draining_queue && surge.draining_queue);
+    assert_eq!(normal.x, 0.85);
+    assert!(overloaded.x < normal.x);
+}
+
+#[test]
+fn bulk_can_overlap_retransmission_with_two_coding_windows() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.d0_us = 120_000.0;
+    opt.has_bw_sample = true;
+    opt.bw_est_bps = 1_000_000.0;
+    opt.src_byte_rate = 850_000.0;
+    opt.app_limited_ema = 0.1;
+    opt.busy_secs = 1.0;
+    opt.p_fast = 0.10;
+    opt.y = 0.2;
+    opt.src_pkt_rate = 600.0;
+    assert!(!opt.capacity_limited());
+    opt.src_pkt_rate = 700.0;
+    assert!(opt.capacity_limited());
+    opt.note_datagram_sent(Instant::now());
+    assert!(!opt.capacity_limited());
+}
+
 /// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.
 fn run_lagged_link(
     opt: &mut UtilityOptimizer,
