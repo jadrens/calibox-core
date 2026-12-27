@@ -150,11 +150,23 @@ impl Credential {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeneratedKeys {
     pub private_key: String,
     pub public_key: String,
     pub credential: String,
     pub uid: String,
+}
+
+impl fmt::Debug for GeneratedKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedKeys")
+            .field("private_key", &"<redacted>")
+            .field("public_key", &self.public_key)
+            .field("credential", &"<redacted>")
+            .field("uid", &self.uid)
+            .finish()
+    }
 }
 
 pub fn generate_keys() -> GeneratedKeys {

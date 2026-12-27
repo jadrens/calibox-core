@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ported from github.com/SUDOKU-ASCII/tsudoku/httpht/{token,client,server}.go (GPL-3.0).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -21,8 +22,7 @@ use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
 use rand::Rng;
 use rand::rngs::OsRng;
@@ -30,13 +30,13 @@ use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_rustls::TlsConnector;
 
 use crate::config::{
     ClientTls, FallbackTarget, build_client_tls_config, build_h3_client_config, strip_host_port,
 };
-use crate::crypto::{Shake256, random_bytes};
+use crate::crypto::{random_bytes, shake256_xor};
 use crate::quic::TunnelUdpSocket;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -52,6 +52,12 @@ const MAX_PUSH: usize = 256 * 1024;
 const MAX_BUFFER: usize = 1024 * 1024;
 const PULL_MIN: Duration = Duration::from_secs(20);
 const SESSION_IDLE: Duration = Duration::from_secs(60);
+const PUSH_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const PUSH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_CONN_IDLE: Duration = Duration::from_secs(75);
+const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const FALLBACK_BODY_IDLE: Duration = Duration::from_secs(120);
 const MAX_SESSIONS: usize = 1024;
 const PUSH_WINDOW: u32 = 16;
 const PUSHERS: usize = 4;
@@ -71,10 +77,7 @@ pub fn derive_token_key(server_key_text: &str) -> [u8; 32] {
 }
 
 fn mask_fields(k: &[u8; 32], nonce: &[u8], fields: &mut [u8]) {
-    let mut s = Shake256::new();
-    s.absorb(k);
-    s.absorb(nonce);
-    s.squeeze_xor(fields);
+    shake256_xor(&[k, nonce], fields);
 }
 
 fn token_tag(k: &[u8; 32], msg: &[u8]) -> [u8; TAG_SIZE] {
@@ -130,21 +133,104 @@ impl Token {
 
 pub fn is_http_prefix(prefix: &[u8]) -> bool {
     const METHODS: &[&[u8]] = &[
-        b"POST ",
         b"GET ",
+        b"POST ",
         b"HEAD ",
         b"PUT ",
         b"DELETE ",
         b"OPTIONS ",
         b"PATCH ",
-        b"CONNECT ",
-        b"TRACE ",
-        b"PRI * ",
     ];
-    METHODS.iter().any(|m| {
-        let n = prefix.len().min(m.len());
-        n > 0 && prefix[..n] == m[..n]
-    })
+    METHODS.iter().any(|m| prefix.starts_with(m))
+}
+
+struct IdleTimeoutIo<I> {
+    inner: I,
+    timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<I> IdleTimeoutIo<I> {
+    fn new(inner: I, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.timeout);
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    this.reset();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if this.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "sudoku httpht connection idle timeout",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.reset();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if this.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "sudoku httpht connection idle timeout",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 // ============================================================================
@@ -156,9 +242,11 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 struct ServerSessionState {
     up: VecDeque<u8>,
     early: HashMap<u32, Vec<u8>>,
+    early_bytes: usize,
+    inflight_pushes: HashSet<u32>,
     next_push_seq: u32,
     down: VecDeque<u8>,
-    pulls: u32,
+    next_pull_seq: u64,
     closed: bool,
     last_active: Instant,
     read_waker: Option<Waker>,
@@ -182,6 +270,8 @@ impl ServerSession {
             }
             st.closed = true;
             st.early.clear();
+            st.early_bytes = 0;
+            st.inflight_pushes.clear();
             (st.read_waker.take(), st.write_waker.take())
         };
         if let Some(w) = rw {
@@ -295,11 +385,26 @@ impl Drop for HttphtServerStream {
     }
 }
 
+struct InflightPushGuard<'a> {
+    sess: &'a ServerSession,
+    seq: u32,
+    armed: bool,
+}
+
+impl Drop for InflightPushGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.sess.state.lock().inflight_pushes.remove(&self.seq);
+        }
+    }
+}
+
 pub struct HttphtServer {
     token_key: [u8; 32],
     inbound_name: String,
     fallback: Option<FallbackTarget>,
     fallback_tls: Option<TlsConnector>,
+    fb_sem: Arc<Semaphore>,
     handler: Arc<dyn Handler>,
     sessions: Mutex<HashMap<[u8; 16], Arc<ServerSession>>>,
     accept_tx: mpsc::Sender<HttphtServerStream>,
@@ -310,6 +415,7 @@ impl HttphtServer {
         server_public_key_text: &str,
         inbound_name: String,
         fallback: Option<FallbackTarget>,
+        fb_sem: Arc<Semaphore>,
         handler: Arc<dyn Handler>,
     ) -> Result<(Arc<Self>, mpsc::Receiver<HttphtServerStream>)> {
         let fallback_tls = if let Some(fb) = &fallback
@@ -326,6 +432,7 @@ impl HttphtServer {
             inbound_name,
             fallback,
             fallback_tls,
+            fb_sem,
             handler,
             sessions: Mutex::new(HashMap::new()),
             accept_tx,
@@ -378,8 +485,12 @@ impl HttphtServer {
             let srv = Arc::clone(&self);
             async move { Ok::<_, Infallible>(srv.handle_request(req, peer).await) }
         });
-        let builder = AutoServerBuilder::new(TokioExecutor::new());
-        let _ = builder.serve_connection(TokioIo::new(io), svc).await;
+        let timed_io = IdleTimeoutIo::new(io, HTTP_CONN_IDLE);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HTTP_HEADER_TIMEOUT)
+            .serve_connection(TokioIo::new(timed_io), svc)
+            .await;
     }
 
     fn get_or_create_session(
@@ -390,7 +501,6 @@ impl HttphtServer {
     ) -> Option<Arc<ServerSession>> {
         let mut map = self.sessions.lock();
         if let Some(existing) = map.get(&sid) {
-            existing.state.lock().last_active = Instant::now();
             return Some(Arc::clone(existing));
         }
         if !allow_create || map.len() >= MAX_SESSIONS {
@@ -402,9 +512,11 @@ impl HttphtServer {
             state: Mutex::new(ServerSessionState {
                 up: VecDeque::new(),
                 early: HashMap::new(),
+                early_bytes: 0,
+                inflight_pushes: HashSet::new(),
                 next_push_seq: 0,
                 down: VecDeque::new(),
-                pulls: 0,
+                next_pull_seq: 0,
                 closed: false,
                 last_active: Instant::now(),
                 read_waker: None,
@@ -451,58 +563,103 @@ impl HttphtServer {
     ) -> Response<BoxBody> {
         let can_create = tok.seq == 0 || (tok.kind == KIND_PUSH && tok.seq < PUSH_WINDOW);
         let Some(sess) = self.get_or_create_session(tok.sid, can_create, peer) else {
-            return empty_status(StatusCode::NOT_FOUND);
+            return httpht_status(StatusCode::NOT_FOUND);
         };
         if tok.kind == KIND_PULL {
             return self.handle_pull(sess, tok.seq);
         }
 
+        {
+            let mut st = sess.state.lock();
+            if st.closed
+                || tok.seq.wrapping_sub(st.next_push_seq) >= PUSH_WINDOW
+                || st.early.contains_key(&tok.seq)
+                || !st.inflight_pushes.insert(tok.seq)
+            {
+                return httpht_status(StatusCode::BAD_REQUEST);
+            }
+        }
+        let mut inflight_guard = InflightPushGuard {
+            sess: &sess,
+            seq: tok.seq,
+            armed: true,
+        };
+
         let limited = Limited::new(req.into_body(), MAX_PUSH);
-        let Ok(collected) = limited.collect().await else {
-            return empty_status(StatusCode::BAD_REQUEST);
+        let Ok(Ok(collected)) = tokio::time::timeout(PUSH_BODY_TIMEOUT, limited.collect()).await
+        else {
+            return httpht_status(StatusCode::BAD_REQUEST);
         };
         let bytes = collected.to_bytes();
+        let wait_deadline = tokio::time::Instant::now() + PUSH_WAIT_TIMEOUT;
         loop {
             let notified = sess.up_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let outcome = {
                 let mut st = sess.state.lock();
-                st.last_active = Instant::now();
-                if st.closed || tok.seq.wrapping_sub(st.next_push_seq) >= PUSH_WINDOW {
+                if st.closed
+                    || tok.seq.wrapping_sub(st.next_push_seq) >= PUSH_WINDOW
+                    || st.early.contains_key(&tok.seq)
+                {
                     Some(Err(StatusCode::BAD_REQUEST))
-                } else if st.up.len() >= MAX_BUFFER {
-                    None
                 } else {
-                    st.early.insert(tok.seq, bytes.to_vec());
-                    while let Some(chunk) = {
-                        let seq = st.next_push_seq;
-                        st.early.remove(&seq)
-                    } {
-                        st.up.extend(&chunk);
-                        st.next_push_seq = st.next_push_seq.wrapping_add(1);
+                    let blocked = if tok.seq == st.next_push_seq {
+                        st.up.len() >= MAX_BUFFER
+                    } else {
+                        st.up.len().saturating_add(st.early_bytes) >= MAX_BUFFER
+                    };
+                    if blocked {
+                        None
+                    } else {
+                        st.last_active = Instant::now();
+                        st.inflight_pushes.remove(&tok.seq);
+                        inflight_guard.armed = false;
+                        st.early_bytes += bytes.len();
+                        st.early.insert(tok.seq, bytes.to_vec());
+                        while let Some(chunk) = {
+                            let seq = st.next_push_seq;
+                            st.early.remove(&seq)
+                        } {
+                            st.early_bytes = st.early_bytes.saturating_sub(chunk.len());
+                            st.up.extend(&chunk);
+                            st.next_push_seq = st.next_push_seq.wrapping_add(1);
+                        }
+                        let rw = st.read_waker.take();
+                        drop(st);
+                        if let Some(w) = rw {
+                            w.wake();
+                        }
+                        Some(Ok(()))
                     }
-                    let rw = st.read_waker.take();
-                    drop(st);
-                    if let Some(w) = rw {
-                        w.wake();
-                    }
-                    Some(Ok(()))
                 }
             };
             match outcome {
                 Some(Ok(())) => return ok_headers(Full::new(Bytes::new()).boxed()),
-                Some(Err(code)) => return empty_status(code),
-                None => notified.await,
+                Some(Err(code)) => return httpht_status(code),
+                None => {
+                    if tokio::time::timeout_at(wait_deadline, notified)
+                        .await
+                        .is_err()
+                    {
+                        drop(inflight_guard);
+                        sess.close();
+                        self.remove_session(&sess.sid);
+                        return httpht_status(StatusCode::BAD_REQUEST);
+                    }
+                }
             }
         }
     }
 
     fn handle_pull(&self, sess: Arc<ServerSession>, seq: u32) -> Response<BoxBody> {
+        let seq64 = seq as u64;
         {
             let mut st = sess.state.lock();
-            if seq < st.pulls {
-                return empty_status(StatusCode::NOT_FOUND);
+            if st.closed || seq64 < st.next_pull_seq {
+                return httpht_status(StatusCode::NOT_FOUND);
             }
-            st.pulls = seq + 1;
+            st.next_pull_seq = seq64 + 1;
             st.last_active = Instant::now();
         }
         sess.down_notify.notify_waiters();
@@ -514,9 +671,11 @@ impl HttphtServer {
                 tokio::time::Instant::now() + PULL_MIN + Duration::from_millis(jitter_ms);
             loop {
                 let notified = sess.down_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let chunk_and_waker = {
                     let mut st = sess.state.lock();
-                    if st.closed || st.pulls != seq + 1 {
+                    if st.closed || st.next_pull_seq != seq64 + 1 {
                         None
                     } else if !st.down.is_empty() {
                         let take = st.down.len().min(64 * 1024);
@@ -573,28 +732,27 @@ impl HttphtServer {
         let Some(fb) = &self.fallback else {
             return empty_status(StatusCode::NOT_FOUND);
         };
+        let Ok(fb_permit) = Arc::clone(&self.fb_sem).try_acquire_owned() else {
+            return empty_status(StatusCode::SERVICE_UNAVAILABLE);
+        };
         let flow = Flow::new(
             Target::new(fb.server.as_str(), fb.port),
             Origin::new(&self.inbound_name, peer),
         );
-        let Ok(tcp) = self.handler.connect(flow).await else {
-            return empty_status(StatusCode::BAD_GATEWAY);
-        };
-        let upstream_io: Stream = if let Some(connector) = &self.fallback_tls {
-            let Ok(sn) = ServerName::try_from(fb.server.clone()) else {
-                return empty_status(StatusCode::BAD_GATEWAY);
+        let dialed = tokio::time::timeout(FALLBACK_DIAL_TIMEOUT, async {
+            let tcp = self.handler.connect(flow).await?;
+            let upstream_io: Stream = if let Some(connector) = &self.fallback_tls {
+                let sn = ServerName::try_from(fb.server.clone())?;
+                let tls_stream = connector.connect(sn, tcp).await?;
+                Box::new(tls_stream)
+            } else {
+                tcp
             };
-            let Ok(tls_stream) = connector.connect(sn, tcp).await else {
-                return empty_status(StatusCode::BAD_GATEWAY);
-            };
-            Box::new(tls_stream)
-        } else {
-            tcp
-        };
-
-        let Ok((mut sender, conn)) =
-            hyper::client::conn::http1::handshake(TokioIo::new(upstream_io)).await
-        else {
+            let pair = hyper::client::conn::http1::handshake(TokioIo::new(upstream_io)).await?;
+            Ok::<_, anyhow::Error>(pair)
+        })
+        .await;
+        let Ok(Ok((mut sender, conn))) = dialed else {
             return empty_status(StatusCode::BAD_GATEWAY);
         };
         tokio::spawn(async move {
@@ -629,13 +787,15 @@ impl HttphtServer {
         {
             Ok(Ok(resp)) => {
                 let (rparts, rbody) = resp.into_parts();
-                // Stream upstream response body cleanly, terminating cleanly on upstream EOF/err.
-                let stream = futures_util::stream::unfold(rbody, |mut b| async move {
-                    match b.frame().await {
-                        Some(Ok(frame)) => Some((Ok(frame), b)),
-                        _ => None,
-                    }
-                });
+                let stream = futures_util::stream::unfold(
+                    (rbody, fb_permit),
+                    |(mut b, permit)| async move {
+                        match tokio::time::timeout(FALLBACK_BODY_IDLE, b.frame()).await {
+                            Ok(Some(Ok(frame))) => Some((Ok(frame), (b, permit))),
+                            _ => None,
+                        }
+                    },
+                );
                 Response::from_parts(rparts, StreamBody::new(stream).boxed())
             }
             _ => empty_status(StatusCode::BAD_GATEWAY),
@@ -644,8 +804,16 @@ impl HttphtServer {
 }
 
 fn ok_headers(body: BoxBody) -> Response<BoxBody> {
+    httpht_response(StatusCode::OK, body)
+}
+
+fn httpht_status(status: StatusCode) -> Response<BoxBody> {
+    httpht_response(status, Full::new(Bytes::new()).boxed())
+}
+
+fn httpht_response(status: StatusCode, body: BoxBody) -> Response<BoxBody> {
     let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
+    *resp.status_mut() = status;
     resp.headers_mut().insert(
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
@@ -1157,6 +1325,10 @@ impl ClientStreamShared {
         loop {
             let drained = self.rx_drained.notified();
             let done = self.done.notified();
+            tokio::pin!(drained);
+            tokio::pin!(done);
+            drained.as_mut().enable();
+            done.as_mut().enable();
             let outcome = {
                 let mut st = self.inner.lock();
                 if st.closed || st.err.is_some() {
@@ -1214,6 +1386,9 @@ impl HttphtClientStream {
         tokio::spawn(async move {
             let mut seq = 0u32;
             loop {
+                let done = s_pull.done.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
                 if s_pull.aborted.load(Ordering::Acquire) {
                     return;
                 }
@@ -1223,7 +1398,6 @@ impl HttphtClientStream {
                     seq,
                 }
                 .encode(&c_pull.token_key);
-                let done = s_pull.done.notified();
                 let res = tokio::select! {
                     r = c_pull.post_pull_once(&tok, &s_pull) => r,
                     _ = done => return,
@@ -1243,6 +1417,10 @@ impl HttphtClientStream {
                 loop {
                     let notified = s_push.tx_notify.notified();
                     let done = s_push.done.notified();
+                    tokio::pin!(notified);
+                    tokio::pin!(done);
+                    notified.as_mut().enable();
+                    done.as_mut().enable();
                     let job = {
                         let mut st = s_push.inner.lock();
                         if st.closed || st.err.is_some() {
@@ -1285,6 +1463,11 @@ impl HttphtClientStream {
                     }
                     .encode(&c_push.token_key);
                     let done_req = s_push.done.notified();
+                    tokio::pin!(done_req);
+                    done_req.as_mut().enable();
+                    if s_push.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
                     let res = tokio::select! {
                         r = c_push.post_push(&tok, payload) => r,
                         _ = done_req => return,

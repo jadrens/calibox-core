@@ -50,6 +50,7 @@ const PONG_TIMEOUT_NS: i64 = 30_000_000_000;
 const RETIRE_AFTER_NS: i64 = 60_000_000_000;
 
 struct StreamEntry {
+    is_dgram: bool,
     buf: VecDeque<u8>,
     unacked: usize,
     window: usize,
@@ -58,6 +59,7 @@ struct StreamEntry {
     out: VecDeque<u8>,
     queued: bool,
     fin_sent: bool,
+    fin_deferred: bool,
     fin_recv: bool,
     reset_recv: bool,
     closed: bool,
@@ -69,6 +71,7 @@ struct StreamEntry {
 impl StreamEntry {
     fn new(now_ns: i64, dgram_tx: Option<mpsc::Sender<Vec<u8>>>) -> Self {
         Self {
+            is_dgram: dgram_tx.is_some(),
             buf: VecDeque::new(),
             unacked: 0,
             window: INITIAL_WINDOW,
@@ -77,6 +80,7 @@ impl StreamEntry {
             out: VecDeque::new(),
             queued: false,
             fin_sent: false,
+            fin_deferred: false,
             fin_recv: false,
             reset_recv: false,
             closed: false,
@@ -101,12 +105,16 @@ struct SessionState {
     empty_since_ns: i64,
 }
 
-pub struct IncomingStream {
-    pub id: u32,
-    pub kind: u8,
-    pub addr: Vec<u8>,
-    pub stream: MuxStream,
-    pub dgram_rx: Option<mpsc::Receiver<Vec<u8>>>,
+pub enum IncomingStream {
+    Stream {
+        id: u32,
+        addr: Vec<u8>,
+        stream: MuxStream,
+    },
+    Datagram {
+        id: u32,
+        dgrams: ServerMuxDatagrams,
+    },
 }
 
 pub struct MuxSession {
@@ -414,6 +422,11 @@ impl MuxSession {
         Ok(())
     }
 
+    fn has_pending_writes(&self) -> bool {
+        let st = self.state.lock();
+        st.err.is_none() && (!st.urgent.is_empty() || !st.ready_queue.is_empty())
+    }
+
     fn schedule(&self, id: u32, entry: &Arc<Mutex<StreamEntry>>) {
         let mut st = self.state.lock();
         if st.err.is_some() {
@@ -421,7 +434,12 @@ impl MuxSession {
         }
         {
             let mut e = entry.lock();
-            if e.queued || e.out.is_empty() || e.credit == 0 {
+            if e.queued
+                || e.out.is_empty()
+                || e.credit == 0
+                || e.reset_recv
+                || (e.closed && !e.fin_deferred)
+            {
                 return;
             }
             e.queued = true;
@@ -465,48 +483,72 @@ impl MuxSession {
 
     fn gather_batch(&self, dst: &mut Vec<u8>) -> Vec<Waker> {
         let mut wakers = Vec::new();
-        let mut st = self.state.lock();
-        if st.err.is_some() {
-            return wakers;
-        }
-        dst.extend_from_slice(&st.urgent);
-        st.urgent.clear();
-        let limit = dst.len() + BATCH_SIZE;
-        while dst.len() < limit {
-            let Some((id, entry)) = st.ready_queue.pop_front() else {
-                break;
-            };
-            let more = {
-                let mut e = entry.lock();
-                let take = e.out.len().min(e.credit).min(MAX_PAYLOAD);
-                if take > 0 {
-                    dst.push(FRAME_DATA);
-                    dst.extend_from_slice(&id.to_be_bytes());
-                    dst.extend_from_slice(&(take as u16).to_be_bytes());
-                    let (a, b) = e.out.as_slices();
-                    if a.len() >= take {
-                        dst.extend_from_slice(&a[..take]);
-                    } else {
-                        dst.extend_from_slice(a);
-                        dst.extend_from_slice(&b[..take - a.len()]);
-                    }
-                    e.out.drain(..take);
-                    e.credit -= take;
-                    if let Some(w) = e.write_waker.take() {
-                        wakers.push(w);
-                    }
-                }
-                let still_ready = !e.out.is_empty() && e.credit > 0 && !e.closed;
-                e.queued = still_ready;
-                if e.out.is_empty() && e.fin_sent && !e.closed {
-                    // FIN frame was already queued when shutdown was requested after out drained,
-                    // or queue it now if deferred.
-                }
-                still_ready
-            };
-            if more {
-                st.ready_queue.push_back((id, entry));
+        let mut finished_deferred = Vec::new();
+        let now = self.now_ns();
+        let end_now = {
+            let mut st = self.state.lock();
+            if st.err.is_some() {
+                return wakers;
             }
+            dst.extend_from_slice(&st.urgent);
+            st.urgent.clear();
+            let limit = dst.len() + BATCH_SIZE;
+            while dst.len() < limit {
+                let Some((id, entry)) = st.ready_queue.pop_front() else {
+                    break;
+                };
+                let more = {
+                    let mut e = entry.lock();
+                    if e.reset_recv || (e.closed && !e.fin_deferred) {
+                        e.queued = false;
+                        false
+                    } else {
+                        let take = e.out.len().min(e.credit).min(MAX_PAYLOAD);
+                        if take > 0 {
+                            dst.push(FRAME_DATA);
+                            dst.extend_from_slice(&id.to_be_bytes());
+                            dst.extend_from_slice(&(take as u16).to_be_bytes());
+                            let (a, b) = e.out.as_slices();
+                            if a.len() >= take {
+                                dst.extend_from_slice(&a[..take]);
+                            } else {
+                                dst.extend_from_slice(a);
+                                dst.extend_from_slice(&b[..take - a.len()]);
+                            }
+                            e.out.drain(..take);
+                            e.credit -= take;
+                            if let Some(w) = e.write_waker.take() {
+                                wakers.push(w);
+                            }
+                        }
+                        if e.fin_deferred && e.out.is_empty() {
+                            e.fin_deferred = false;
+                            append_frame(dst, FRAME_FIN, id, &[], &[]);
+                            finished_deferred.push(id);
+                        }
+                        let still_ready = !e.out.is_empty() && e.credit > 0;
+                        e.queued = still_ready;
+                        still_ready
+                    }
+                };
+                if more {
+                    st.ready_queue.push_back((id, entry));
+                }
+            }
+            if !finished_deferred.is_empty() {
+                for id in finished_deferred {
+                    st.streams.remove(&id);
+                }
+                if st.streams.is_empty() {
+                    st.empty_since_ns = now;
+                }
+                st.retired && st.streams.is_empty() && st.err.is_none()
+            } else {
+                false
+            }
+        };
+        if end_now {
+            self.begin_graceful_end();
         }
         wakers
     }
@@ -516,35 +558,38 @@ impl MuxSession {
         loop {
             let notified = self.writer_wake.notified();
             let closed = self.done_notify.notified();
+            tokio::pin!(notified);
+            tokio::pin!(closed);
+            notified.as_mut().enable();
+            closed.as_mut().enable();
             if self.is_closed() {
                 let _ = writer.shutdown().await;
                 return;
             }
-            self.probe_before_write();
-            loop {
-                buf.clear();
-                let wakers = self.gather_batch(&mut buf);
-                for w in wakers {
-                    w.wake();
+            if self.has_pending_writes() {
+                self.probe_before_write();
+                loop {
+                    buf.clear();
+                    let wakers = self.gather_batch(&mut buf);
+                    for w in wakers {
+                        w.wake();
+                    }
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let Err(e) = writer.write_all(&buf).await {
+                        self.fail(&format!("sudoku mux write error: {e}"));
+                        return;
+                    }
                 }
-                if buf.is_empty() {
-                    break;
-                }
-                if let Err(e) = writer.write_all(&buf).await {
-                    self.fail(&format!("sudoku mux write error: {e}"));
+                if let Err(e) = writer.flush().await {
+                    self.fail(&format!("sudoku mux flush error: {e}"));
                     return;
                 }
-            }
-            if let Err(e) = writer.flush().await {
-                self.fail(&format!("sudoku mux flush error: {e}"));
-                return;
-            }
-            if buf.capacity() > 4 * BATCH_SIZE {
-                buf = Vec::with_capacity(BATCH_SIZE);
-            }
-            if self.is_closed() {
-                let _ = writer.shutdown().await;
-                return;
+                if buf.capacity() > 4 * BATCH_SIZE {
+                    buf = Vec::with_capacity(BATCH_SIZE);
+                }
+                continue;
             }
             tokio::select! {
                 _ = notified => {}
@@ -603,17 +648,21 @@ impl MuxSession {
         }
         match typ {
             FRAME_PING => {
+                if id != 0 || p.len() != 8 {
+                    return Err("sudoku mux: invalid ping frame");
+                }
                 self.control(FRAME_PONG, 0, p, &[]);
                 return Ok(());
             }
             FRAME_PONG => {
-                if p.len() == 8 {
-                    let sent = u64::from_be_bytes(p.try_into().unwrap()) as i64;
-                    self.sample_rtt(now_ns.saturating_sub(sent));
-                    let closing = self.closing_ping_ns.load(Ordering::Acquire);
-                    if closing != 0 && sent == closing {
-                        return Err("sudoku mux: retired session finished");
-                    }
+                if id != 0 || p.len() != 8 {
+                    return Err("sudoku mux: invalid pong frame");
+                }
+                let sent = u64::from_be_bytes(p.try_into().unwrap()) as i64;
+                self.sample_rtt(now_ns.saturating_sub(sent));
+                let closing = self.closing_ping_ns.load(Ordering::Acquire);
+                if closing != 0 && sent == closing {
+                    return Err("sudoku mux: retired session finished");
                 }
                 return Ok(());
             }
@@ -622,12 +671,14 @@ impl MuxSession {
                     return Err("sudoku mux: unexpected peer open frame");
                 };
                 let our_parity = if self.client { 1 } else { 0 };
-                if (id & 1) == our_parity || p.is_empty() {
+                if id == 0 || (id & 1) == our_parity || p.is_empty() {
                     return Err("sudoku mux: invalid open stream id or empty payload");
                 }
                 let kind = p[0];
+                if kind == KIND_DATAGRAM && p.len() > 1 {
+                    return Err("sudoku mux: non-empty datagram stream open address");
+                }
                 if kind >= KIND_EXPOSE {
-                    // Reverse proxy (KindExpose = 2) and unknown kinds are unsupported; reset cleanly.
                     self.control(FRAME_RESET, id, &[], &[]);
                     return Ok(());
                 }
@@ -650,27 +701,23 @@ impl MuxSession {
                     }
                     st.streams.insert(id, Arc::clone(&entry));
                 }
-                let incoming = IncomingStream {
-                    id,
-                    kind,
-                    addr: p[1..].to_vec(),
-                    stream: MuxStream {
-                        sess: Arc::clone(self),
+                let incoming = if let Some(rx) = dgram_rx {
+                    IncomingStream::Datagram {
                         id,
-                        entry: Arc::clone(&entry),
-                    },
-                    dgram_rx,
-                };
-                if tx.try_send(incoming).is_err() {
-                    {
-                        let mut e = entry.lock();
-                        e.closed = true;
-                        e.reset_recv = true;
-                        e.dgram_tx = None;
+                        dgrams: ServerMuxDatagrams::new(self, id, entry, rx),
                     }
-                    self.remove_stream(id);
-                    self.control(FRAME_RESET, id, &[], &[]);
-                }
+                } else {
+                    IncomingStream::Stream {
+                        id,
+                        addr: p[1..].to_vec(),
+                        stream: MuxStream {
+                            sess: Arc::clone(self),
+                            id,
+                            entry,
+                        },
+                    }
+                };
+                let _ = tx.try_send(incoming);
                 return Ok(());
             }
             _ => {}
@@ -695,10 +742,21 @@ impl MuxSession {
             FRAME_DATA => {
                 let waker = {
                     let mut e = entry.lock();
+                    if e.is_dgram {
+                        return Err("sudoku mux: data frame on datagram stream");
+                    }
+                    if e.fin_recv {
+                        return Err("sudoku mux: data frame after fin");
+                    }
                     if e.closed {
                         return Ok(());
                     }
-                    if e.fin_recv || e.buf.len().saturating_add(p.len()) > e.window {
+                    if e.buf
+                        .len()
+                        .saturating_add(e.unacked)
+                        .saturating_add(p.len())
+                        > e.window
+                    {
                         return Err("sudoku mux: stream receive window exceeded");
                     }
                     e.buf.extend(p);
@@ -713,7 +771,7 @@ impl MuxSession {
                     let mut e = entry.lock();
                     e.fin_recv = true;
                     e.dgram_tx = None;
-                    (e.read_waker.take(), e.fin_sent)
+                    (e.read_waker.take(), e.fin_sent && !e.fin_deferred)
                 };
                 if let Some(w) = waker {
                     w.wake();
@@ -726,6 +784,7 @@ impl MuxSession {
                 let (rw, ww) = {
                     let mut e = entry.lock();
                     e.reset_recv = true;
+                    e.fin_deferred = false;
                     e.out.clear();
                     e.dgram_tx = None;
                     e.wake_all()
@@ -745,6 +804,9 @@ impl MuxSession {
                 let inc = u32::from_be_bytes(p.try_into().unwrap()) as usize;
                 let (waker, schedule_now) = {
                     let mut e = entry.lock();
+                    if e.is_dgram {
+                        return Err("sudoku mux: window frame on datagram stream");
+                    }
                     let Some(next_credit) = e.credit.checked_add(inc) else {
                         return Err("sudoku mux: window credit overflow");
                     };
@@ -765,7 +827,13 @@ impl MuxSession {
                 }
             }
             FRAME_DGRAM => {
-                let tx = entry.lock().dgram_tx.clone();
+                let tx = {
+                    let e = entry.lock();
+                    if !e.is_dgram {
+                        return Err("sudoku mux: datagram frame on byte stream");
+                    }
+                    e.dgram_tx.clone()
+                };
                 if let Some(tx) = tx {
                     let _ = tx.try_send(p.to_vec());
                 }
@@ -780,6 +848,8 @@ impl MuxSession {
             let jitter_ms = OsRng.gen_range(0..TICK_MIN.as_millis() as u64);
             let sleep_dur = TICK_MIN + Duration::from_millis(jitter_ms);
             let closed = self.done_notify.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
             if self.is_closed() {
                 return;
             }
@@ -834,22 +904,6 @@ pub struct MuxStream {
 }
 
 impl MuxStream {
-    pub fn into_server_datagrams(
-        self,
-        sess: &Arc<MuxSession>,
-        id: u32,
-        dgram_rx: mpsc::Receiver<Vec<u8>>,
-    ) -> ServerMuxDatagrams {
-        let me = std::mem::ManuallyDrop::new(self);
-        let entry = Arc::clone(&me.entry);
-        // Drop the `Arc<MuxSession>` inside `me` without running `MuxStream::drop`.
-        unsafe {
-            std::ptr::drop_in_place(&raw const me.sess as *mut Arc<MuxSession>);
-            std::ptr::drop_in_place(&raw const me.entry as *mut Arc<Mutex<StreamEntry>>);
-        }
-        ServerMuxDatagrams::new(Arc::clone(sess), id, entry, dgram_rx)
-    }
-
     fn record_consumed(&self, e: &mut StreamEntry, n: usize) -> usize {
         e.unacked += n;
         if e.unacked < e.window / 4 {
@@ -864,8 +918,9 @@ impl MuxStream {
             && rtt > 0
             && elapsed * (e.window as i128) < (inc as i128) * 2 * (rtt as i128)
         {
-            inc += e.window;
-            e.window = (e.window * 2).min(MAX_WINDOW);
+            let next_window = (e.window * 2).min(MAX_WINDOW);
+            inc += next_window - e.window;
+            e.window = next_window;
         }
         e.epoch_ns = now;
         inc
@@ -933,12 +988,6 @@ impl AsyncWrite for MuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.sess.is_closed() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "sudoku mux: session closed",
-            )));
-        }
         let mut need_schedule = false;
         let res = {
             let mut e = self.entry.lock();
@@ -946,6 +995,12 @@ impl AsyncWrite for MuxStream {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "sudoku mux: stream reset by peer",
+                )));
+            }
+            if self.sess.is_closed() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "sudoku mux: session closed",
                 )));
             }
             if e.fin_sent || e.closed {
@@ -1037,31 +1092,45 @@ impl AsyncWrite for MuxStream {
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        let (send_reset, send_fin, already_removed) = {
+        let mut need_schedule = false;
+        let (send_reset, send_fin, remove_now) = {
             let mut e = self.entry.lock();
             if e.closed {
                 return;
             }
             e.closed = true;
             e.buf.clear();
-            e.out.clear();
             e.dgram_tx = None;
-            let graceful = e.fin_recv;
-            let fin_sent = e.fin_sent;
-            let reset_recv = e.reset_recv;
-            (
-                !graceful && !reset_recv,
-                graceful && !fin_sent && !reset_recv,
-                (graceful && fin_sent) || reset_recv,
-            )
+            if e.reset_recv {
+                e.out.clear();
+                (false, false, false)
+            } else if !e.fin_recv {
+                e.out.clear();
+                (true, false, true)
+            } else if e.fin_sent {
+                (false, false, false)
+            } else if e.out.is_empty() {
+                e.fin_sent = true;
+                (false, true, true)
+            } else {
+                e.fin_sent = true;
+                e.fin_deferred = true;
+                if e.credit > 0 && !e.queued {
+                    need_schedule = true;
+                }
+                (false, false, false)
+            }
         };
         if !self.sess.is_closed() {
+            if need_schedule {
+                self.sess.schedule(self.id, &self.entry);
+            }
             if send_reset {
                 self.sess.control(FRAME_RESET, self.id, &[], &[]);
             } else if send_fin {
                 self.sess.control(FRAME_FIN, self.id, &[], &[]);
             }
-            if !already_removed {
+            if remove_now {
                 self.sess.remove_stream(self.id);
             }
         }
@@ -1228,19 +1297,19 @@ pub struct ServerMuxDatagrams {
 }
 
 impl ServerMuxDatagrams {
-    pub(crate) fn new(
-        sess: Arc<MuxSession>,
+    fn new(
+        sess: &Arc<MuxSession>,
         id: u32,
         entry: Arc<Mutex<StreamEntry>>,
         rx: mpsc::Receiver<Vec<u8>>,
     ) -> Self {
         let guard = MuxDgramDropGuard {
-            sess: Arc::clone(&sess),
+            sess: Arc::clone(sess),
             id,
             entry,
         };
         Self {
-            sess,
+            sess: Arc::clone(sess),
             id,
             rx,
             _guard: guard,

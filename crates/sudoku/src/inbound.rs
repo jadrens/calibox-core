@@ -25,11 +25,12 @@ use crate::config::{FallbackTarget, Inbound, UdpMode};
 use crate::conn::SessionStream;
 use crate::handshake::ServerHandshake;
 use crate::httpht::{HttphtServer, HttphtServerStream, is_http_prefix};
-use crate::mux::{KIND_DATAGRAM, KIND_EXPOSE, KIND_STREAM, MuxSession, ServerMuxDatagrams};
+use crate::mux::{IncomingStream, MuxSession, ServerMuxDatagrams};
 use crate::quic::{ServerQuicDatagrams, serve_native_udp};
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 512;
 const MAX_ACTIVE_SESSIONS: usize = 4096;
+const MAX_HTTPHT_CONNS: usize = 1024;
 const MAX_ACTIVE_FALLBACKS: usize = 512;
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UDP_ASSOC_SESSIONS_CAP: usize = 256;
@@ -152,11 +153,17 @@ pub fn prepare_with_sockets(
         config.padding_rate,
     )?);
 
+    let hs_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let sess_sem = Arc::new(Semaphore::new(MAX_ACTIVE_SESSIONS));
+    let http_sem = Arc::new(Semaphore::new(MAX_HTTPHT_CONNS));
+    let fb_sem = Arc::new(Semaphore::new(MAX_ACTIVE_FALLBACKS));
+
     let (httpht_srv, httpht_rx) = if config.httpmask_enabled() {
         let (srv, rx) = HttphtServer::new(
             &hs.public_key_encoded(),
             name.clone(),
             config.fallback.clone(),
+            Arc::clone(&fb_sem),
             Arc::clone(&handler),
         )?;
         (Some(srv), Some(rx))
@@ -167,10 +174,6 @@ pub fn prepare_with_sockets(
     let allow_udp = config.allow_udp;
     let fallback = config.fallback.clone();
     let congestion: Option<Congestion> = config.congestion.map(|c| c.with_name("inbound", &name));
-
-    let hs_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
-    let sess_sem = Arc::new(Semaphore::new(MAX_ACTIVE_SESSIONS));
-    let fb_sem = Arc::new(Semaphore::new(MAX_ACTIVE_FALLBACKS));
 
     Ok(async move {
         let httpht_task = {
@@ -184,18 +187,18 @@ pub fn prepare_with_sockets(
                     return std::future::pending::<Result<()>>().await;
                 };
                 while let Some(stream) = rx.recv().await {
-                    let Ok(sess_permit) = Arc::clone(&sess_sem).try_acquire_owned() else {
-                        continue;
-                    };
                     let Ok(hs_permit) = Arc::clone(&hs_sem).try_acquire_owned() else {
                         continue;
                     };
                     let hs = Arc::clone(&hs);
                     let handler = Arc::clone(&handler);
+                    let sess_sem = Arc::clone(&sess_sem);
                     let inb = inb_name.clone();
                     tokio::spawn(async move {
-                        let _sess_permit = sess_permit;
-                        handle_httpht_session(stream, hs_permit, inb, allow_udp, hs, handler).await;
+                        handle_httpht_session(
+                            stream, hs_permit, sess_sem, inb, allow_udp, hs, handler,
+                        )
+                        .await;
                     });
                 }
                 Ok(())
@@ -207,6 +210,7 @@ pub fn prepare_with_sockets(
             let handler = Arc::clone(&handler);
             let hs_sem = Arc::clone(&hs_sem);
             let sess_sem = Arc::clone(&sess_sem);
+            let http_sem = Arc::clone(&http_sem);
             let fb_sem = Arc::clone(&fb_sem);
             let inb_name = name.clone();
             async move {
@@ -219,22 +223,21 @@ pub fn prepare_with_sockets(
                     if let Some(cc) = &congestion {
                         cc.apply(&tcp);
                     }
-                    let Ok(sess_permit) = Arc::clone(&sess_sem).try_acquire_owned() else {
-                        continue;
-                    };
                     let Ok(hs_permit) = Arc::clone(&hs_sem).try_acquire_owned() else {
                         continue;
                     };
                     let hs = Arc::clone(&hs);
                     let handler = Arc::clone(&handler);
+                    let sess_sem = Arc::clone(&sess_sem);
+                    let http_sem = Arc::clone(&http_sem);
                     let web = httpht_srv.clone();
                     let fb = fallback.clone();
                     let fb_sem = Arc::clone(&fb_sem);
                     let inb = inb_name.clone();
                     tokio::spawn(async move {
-                        let _sess_permit = sess_permit;
                         handle_tcp_connection(
-                            tcp, peer, hs_permit, inb, allow_udp, hs, web, fb, fb_sem, handler,
+                            tcp, peer, hs_permit, sess_sem, http_sem, inb, allow_udp, hs, web, fb,
+                            fb_sem, handler,
                         )
                         .await;
                     });
@@ -265,6 +268,7 @@ pub fn prepare_with_sockets(
 async fn handle_httpht_session(
     stream: HttphtServerStream,
     hs_permit: tokio::sync::OwnedSemaphorePermit,
+    sess_sem: Arc<Semaphore>,
     inbound_name: String,
     allow_udp: bool,
     hs: Arc<ServerHandshake>,
@@ -274,6 +278,9 @@ async fn handle_httpht_session(
     let accepted = SessionStream::accept_server(stream, &hs).await;
     drop(hs_permit);
     if let Ok((session_stream, acc)) = accepted {
+        let Ok(_sess_permit) = sess_sem.try_acquire_owned() else {
+            return;
+        };
         serve_mux_session(
             session_stream,
             inbound_name,
@@ -291,6 +298,8 @@ async fn handle_tcp_connection(
     tcp: TcpStream,
     peer: SocketAddr,
     hs_permit: tokio::sync::OwnedSemaphorePermit,
+    sess_sem: Arc<Semaphore>,
+    http_sem: Arc<Semaphore>,
     inbound_name: String,
     allow_udp: bool,
     hs: Arc<ServerHandshake>,
@@ -303,6 +312,9 @@ async fn handle_tcp_connection(
     drop(hs_permit);
     match res {
         Ok((session_stream, acc)) => {
+            let Ok(_sess_permit) = sess_sem.try_acquire_owned() else {
+                return;
+            };
             serve_mux_session(
                 session_stream,
                 inbound_name,
@@ -318,6 +330,9 @@ async fn handle_tcp_connection(
                 && !recorded.is_empty()
                 && is_http_prefix(&recorded)
             {
+                let Ok(_http_permit) = http_sem.try_acquire_owned() else {
+                    return;
+                };
                 let prefixed = PrefixedIo::new(recorded, tcp);
                 web.serve_connection(prefixed, peer).await;
                 return;
@@ -378,11 +393,11 @@ async fn serve_mux_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let (sess, mut incoming_rx) = MuxSession::server(session_stream);
+    let (_sess, mut incoming_rx) = MuxSession::server(session_stream);
     while let Some(inc) = incoming_rx.recv().await {
-        match inc.kind {
-            KIND_STREAM => {
-                let Ok(Some((target, rest))) = AddressFormat::SOCKS.split(&inc.addr) else {
+        match inc {
+            IncomingStream::Stream { addr, stream, .. } => {
+                let Ok(Some((target, rest))) = AddressFormat::SOCKS.split(&addr) else {
                     continue;
                 };
                 if !rest.is_empty() {
@@ -390,44 +405,23 @@ async fn serve_mux_session<S>(
                 }
                 let inb = inbound_name.clone();
                 let h = Arc::clone(&handler);
-                let stream: Stream = Box::new(inc.stream);
+                let stream: Stream = Box::new(stream);
                 tokio::spawn(async move {
                     relay_inbound_tcp(stream, target, inb, peer, user_index, h).await;
                 });
             }
-            KIND_DATAGRAM => {
+            IncomingStream::Datagram { dgrams, .. } => {
                 if !allow_udp {
                     continue;
                 }
-                let Some(dgram_rx) = inc.dgram_rx else {
-                    continue;
-                };
-                // Disarm `inc.stream` drop from resetting the datagram stream by unpacking entry.
-                let server_dgrams =
-                    extract_server_mux_datagrams(&sess, inc.id, inc.stream, dgram_rx);
-                let Some(dgrams) = server_dgrams else {
-                    continue;
-                };
                 let inb = inbound_name.clone();
                 let h = Arc::clone(&handler);
                 tokio::spawn(async move {
                     relay_inbound_mux_udp(dgrams, inb, peer, user_index, h).await;
                 });
             }
-            _ => {
-                let _ = KIND_EXPOSE;
-            }
         }
     }
-}
-
-fn extract_server_mux_datagrams(
-    sess: &Arc<MuxSession>,
-    id: u32,
-    stream: crate::mux::MuxStream,
-    dgram_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> Option<ServerMuxDatagrams> {
-    Some(stream.into_server_datagrams(sess, id, dgram_rx))
 }
 
 pub(crate) async fn relay_inbound_tcp(

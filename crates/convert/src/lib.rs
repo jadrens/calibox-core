@@ -218,6 +218,26 @@ fn normalize_as(doc: Value, format: Format, warnings: &Warnings) -> Result<Map<S
     Ok(root)
 }
 
+fn rfc3986_percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<String, Value>>> {
     let lines: Vec<&str> = text
         .lines()
@@ -246,7 +266,8 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
             ));
             continue;
         };
-        let server_key = u.username();
+        let server_key = rfc3986_percent_decode(u.username());
+        let private_key = rfc3986_percent_decode(pw);
         let Some(host) = u
             .host_str()
             .map(|h| h.trim_matches(['[', ']']))
@@ -267,17 +288,7 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
         };
         let name = u
             .fragment()
-            .and_then(|f| {
-                url::form_urlencoded::parse(f.as_bytes())
-                    .next()
-                    .map(|(k, v)| {
-                        if v.is_empty() {
-                            k.into_owned()
-                        } else {
-                            format!("{k}={v}")
-                        }
-                    })
-            })
+            .map(rfc3986_percent_decode)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(label);
 
@@ -286,11 +297,8 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
         proxy.insert("type".to_owned(), Value::String("sudoku".to_owned()));
         proxy.insert("server".to_owned(), Value::String(host.to_owned()));
         proxy.insert("port".to_owned(), Value::from(port));
-        proxy.insert(
-            "server-key".to_owned(),
-            Value::String(server_key.to_owned()),
-        );
-        proxy.insert("key".to_owned(), Value::String(pw.to_owned()));
+        proxy.insert("server-key".to_owned(), Value::String(server_key));
+        proxy.insert("key".to_owned(), Value::String(private_key));
 
         let mut skip = false;
         for (k, v) in u.query_pairs() {
@@ -313,36 +321,76 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
                 "table-type" => {
                     proxy.insert("table-type".to_owned(), Value::String(trimmed.to_owned()));
                 }
-                "conns" => {
-                    if let Ok(c) = trimmed.parse::<u64>() {
+                "conns" => match trimmed.parse::<u64>() {
+                    Ok(c) if (1..=64).contains(&c) => {
                         proxy.insert("conns".to_owned(), Value::from(c));
                     }
-                }
+                    _ => {
+                        warnings.push(format!(
+                            "proxy {name:?} skipped: invalid Sudoku conns {trimmed:?}"
+                        ));
+                        skip = true;
+                        break;
+                    }
+                },
                 "httpht" => {
-                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&v) {
-                        let enable = obj.get("enable").and_then(Value::as_bool).unwrap_or(false);
-                        if enable {
-                            let mut hm = Map::new();
-                            hm.insert("disable".to_owned(), Value::Bool(false));
-                            if let Some(raw_h) = obj.get("host").and_then(Value::as_str) {
-                                if let Ok(hu) = url::Url::parse(raw_h) {
-                                    hm.insert(
-                                        "tls".to_owned(),
-                                        Value::Bool(hu.scheme() == "https"),
-                                    );
-                                    if let Some(hh) = hu.host_str() {
-                                        let hval = match hu.port() {
-                                            Some(hp) => format!("{hh}:{hp}"),
-                                            None => hh.to_owned(),
-                                        };
-                                        hm.insert("host".to_owned(), Value::String(hval));
-                                    }
-                                } else {
-                                    hm.insert("host".to_owned(), Value::String(raw_h.to_owned()));
+                    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&v) else {
+                        warnings.push(format!(
+                            "proxy {name:?} skipped: invalid Sudoku httpht JSON parameter"
+                        ));
+                        skip = true;
+                        break;
+                    };
+                    let enable = obj.get("enable").and_then(Value::as_bool).unwrap_or(false);
+                    if enable {
+                        let mut hm = Map::new();
+                        hm.insert("disable".to_owned(), Value::Bool(false));
+                        if let Some(raw_h) = obj
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if raw_h.contains("://") {
+                                let Ok(hu) = url::Url::parse(raw_h) else {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: invalid Sudoku httpht.host URL"
+                                    ));
+                                    skip = true;
+                                    break;
+                                };
+                                if !matches!(hu.scheme(), "http" | "https") {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: unsupported Sudoku httpht.host scheme"
+                                    ));
+                                    skip = true;
+                                    break;
                                 }
+                                if hu.path() != "/" && !hu.path().is_empty() {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: non-root Sudoku httpht path is not supported"
+                                    ));
+                                    skip = true;
+                                    break;
+                                }
+                                hm.insert("tls".to_owned(), Value::Bool(hu.scheme() == "https"));
+                                let Some(hh) = hu.host_str() else {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: Sudoku httpht.host missing hostname"
+                                    ));
+                                    skip = true;
+                                    break;
+                                };
+                                let hval = match hu.port() {
+                                    Some(hp) => format!("{hh}:{hp}"),
+                                    None => hh.to_owned(),
+                                };
+                                hm.insert("host".to_owned(), Value::String(hval));
+                            } else {
+                                hm.insert("host".to_owned(), Value::String(raw_h.to_owned()));
                             }
-                            proxy.insert("httpmask".to_owned(), Value::Object(hm));
                         }
+                        proxy.insert("httpmask".to_owned(), Value::Object(hm));
                     }
                 }
                 "expose" => {
@@ -352,7 +400,14 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
                     skip = true;
                     break;
                 }
-                _ => {}
+                "mode" | "rules" | "dns" | "listen" | "log" => {}
+                other => {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: unknown Sudoku link parameter {other:?}"
+                    ));
+                    skip = true;
+                    break;
+                }
             }
         }
         if !skip {

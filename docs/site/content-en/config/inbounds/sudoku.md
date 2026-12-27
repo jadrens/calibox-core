@@ -58,8 +58,16 @@ Downlink padding symbol rate in `[0, 1]`. Default value is `0`. Values up to `0.
 
 **`httpmask.enable`**: `boolean`
 
-Also accept `httpht` HTTP-masked sessions on the TCP listener. Default value is `false`. Terminate HTTPS / HTTP/3 at a front-end reverse proxy or CDN when serving TLS `httpmask` clients.
+Also accept `httpht` HTTP-masked sessions on the TCP listener. Disabled when `httpmask` is omitted; `enable` defaults to `true` when the `httpmask` block is present. The inbound speaks plain HTTP/1.1; terminate HTTPS / HTTP/3 at a front-end reverse proxy or CDN when serving TLS `httpmask` clients.
 
 **`allow-udp`**: `boolean`
 
 Allow UDP relay for authenticated clients. Default value is `true`.
+
+**`tfo`**: `'off'` | `'on'` | `'auto'`
+
+TCP Fast Open mode on the listener socket. Default value is `'off'`.
+
+**`tcp-congestion`**: `string`
+
+TCP congestion control algorithm (for example `'bbr'` or `'cubic'`). Optional.

@@ -41,12 +41,16 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
 use crate::crypto::{ed25519_public_from_seed, ed25519_self_signed_cert};
-use crate::handshake::{ClientHandshake, PendingClientHello, ServerHandshake, udp_pad};
+use crate::handshake::{
+    CLIENT_HELLO_TIMEOUT, ClientHandshake, PendingClientHello, ServerHandshake, udp_pad,
+};
 use crate::mux::{KIND_DATAGRAM, KIND_EXPOSE, KIND_STREAM, MAX_PAYLOAD};
 use crate::packet::Packets;
 
 const QUIC_IDLE: Duration = Duration::from_secs(30);
 const PEER_IDLE: Duration = Duration::from_secs(60);
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_HELLO_RETRIES: u8 = 8;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEP_MIN: Duration = Duration::from_secs(10);
 const QUIC_INITIAL_MTU: u16 = 1452;
@@ -863,6 +867,8 @@ impl QuicDgramWriter {
             let mut out = Vec::with_capacity(4096);
             loop {
                 let notified = w_worker.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let mut q = q_worker.lock();
                     if q.closed || q.err.is_some() {
@@ -928,23 +934,80 @@ impl Drop for QuicDgramWriter {
     }
 }
 
+pub(crate) struct QuicDgramReader {
+    recv: quinn::RecvStream,
+    hdr: [u8; 2],
+    hdr_pos: usize,
+    buf: Vec<u8>,
+    body_len: Option<usize>,
+    body_pos: usize,
+}
+
+impl QuicDgramReader {
+    pub(crate) fn new(recv: quinn::RecvStream) -> Self {
+        Self {
+            recv,
+            hdr: [0u8; 2],
+            hdr_pos: 0,
+            buf: Vec::with_capacity(2048),
+            body_len: None,
+            body_pos: 0,
+        }
+    }
+
+    pub(crate) async fn read_message(&mut self) -> Result<Option<&[u8]>> {
+        while self.body_len.is_none() {
+            match self.recv.read(&mut self.hdr[self.hdr_pos..]).await? {
+                None if self.hdr_pos == 0 => return Ok(None),
+                None => bail!("sudoku QUIC datagram truncated length header"),
+                Some(0) => continue,
+                Some(k) => {
+                    self.hdr_pos += k;
+                    if self.hdr_pos == 2 {
+                        let n = u16::from_be_bytes(self.hdr) as usize;
+                        if n > MAX_PAYLOAD {
+                            bail!("sudoku QUIC datagram message exceeds {MAX_PAYLOAD}");
+                        }
+                        if self.buf.len() < n {
+                            self.buf.resize(n, 0);
+                        }
+                        self.body_len = Some(n);
+                        self.body_pos = 0;
+                    }
+                }
+            }
+        }
+        let n = self.body_len.expect("body_len set");
+        while self.body_pos < n {
+            match self.recv.read(&mut self.buf[self.body_pos..n]).await? {
+                None => bail!("sudoku QUIC datagram truncated payload"),
+                Some(0) => continue,
+                Some(k) => self.body_pos += k,
+            }
+        }
+        self.hdr_pos = 0;
+        self.body_len = None;
+        self.body_pos = 0;
+        Ok(Some(&self.buf[..n]))
+    }
+}
+
+impl Drop for QuicDgramReader {
+    fn drop(&mut self) {
+        let _ = self.recv.stop(VarInt::from_u32(0));
+    }
+}
+
 pub struct QuicDatagramSendHalf {
     writer: Arc<QuicDgramWriter>,
     target_wire: Vec<u8>,
 }
 
 pub struct QuicDatagramRecvHalf {
-    recv: quinn::RecvStream,
-    buf: Vec<u8>,
+    reader: QuicDgramReader,
     target_addr: Option<SocketAddr>,
     last_peer: Option<SocketAddr>,
     _writer: Arc<QuicDgramWriter>,
-}
-
-impl Drop for QuicDatagramRecvHalf {
-    fn drop(&mut self) {
-        let _ = self.recv.stop(VarInt::from_u32(0));
-    }
 }
 
 pub struct QuicDatagrams {
@@ -971,8 +1034,7 @@ impl QuicDatagrams {
                 target_wire,
             }),
             recv_half: Some(QuicDatagramRecvHalf {
-                recv,
-                buf: Vec::with_capacity(2048),
+                reader: QuicDgramReader::new(recv),
                 target_addr,
                 last_peer: None,
                 _writer: writer,
@@ -998,17 +1060,10 @@ impl DatagramSend for QuicDatagramSendHalf {
 impl DatagramRecv for QuicDatagramRecvHalf {
     async fn recv(&mut self) -> Result<Vec<u8>> {
         loop {
-            let mut len_hdr = [0u8; 2];
-            self.recv.read_exact(&mut len_hdr).await?;
-            let n = u16::from_be_bytes(len_hdr) as usize;
-            if n > MAX_PAYLOAD {
-                bail!("sudoku QUIC datagram message exceeds {MAX_PAYLOAD}");
-            }
-            if self.buf.len() < n {
-                self.buf.resize(n, 0);
-            }
-            self.recv.read_exact(&mut self.buf[..n]).await?;
-            let Ok(Some((src_target, payload))) = AddressFormat::SOCKS.split(&self.buf[..n]) else {
+            let Some(frame) = self.reader.read_message().await? else {
+                bail!("sudoku QUIC datagram stream closed");
+            };
+            let Ok(Some((src_target, payload))) = AddressFormat::SOCKS.split(frame) else {
                 continue;
             };
             self.last_peer = match (self.target_addr, src_target.addr()) {
@@ -1055,42 +1110,23 @@ impl Datagram for QuicDatagrams {
 
 pub struct ServerQuicDatagrams {
     writer: Arc<QuicDgramWriter>,
-    recv: quinn::RecvStream,
-    buf: Vec<u8>,
-}
-
-impl Drop for ServerQuicDatagrams {
-    fn drop(&mut self) {
-        let _ = self.recv.stop(VarInt::from_u32(0));
-    }
+    reader: QuicDgramReader,
 }
 
 impl ServerQuicDatagrams {
     pub fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
             writer: QuicDgramWriter::new(send, None),
-            recv,
-            buf: Vec::with_capacity(2048),
+            reader: QuicDgramReader::new(recv),
         }
     }
 
     pub async fn recv_addressed(&mut self) -> Result<Option<(Target, Vec<u8>)>> {
         loop {
-            let mut len_hdr = [0u8; 2];
-            match self.recv.read_exact(&mut len_hdr).await {
-                Ok(()) => {}
-                Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
-            let n = u16::from_be_bytes(len_hdr) as usize;
-            if n > MAX_PAYLOAD {
-                bail!("sudoku server QUIC datagram exceeds {MAX_PAYLOAD}");
-            }
-            if self.buf.len() < n {
-                self.buf.resize(n, 0);
-            }
-            self.recv.read_exact(&mut self.buf[..n]).await?;
-            if let Ok(Some((target, payload))) = AddressFormat::SOCKS.split(&self.buf[..n]) {
+            let Some(frame) = self.reader.read_message().await? else {
+                return Ok(None);
+            };
+            if let Ok(Some((target, payload))) = AddressFormat::SOCKS.split(frame) {
                 return Ok(Some((target, payload.to_vec())));
             }
         }
@@ -1168,14 +1204,25 @@ impl AsyncUdpSocket for PeerVirtualSocket {
 }
 
 struct UdpPeerEntry {
-    hello: Vec<u8>,
-    reply: Vec<u8>,
+    hello_cache: Option<(Vec<u8>, Vec<u8>)>,
+    hello_retries: u8,
+    created: Instant,
     packets: Arc<Packets>,
     in_tx: mpsc::Sender<Vec<u8>>,
     seen: Instant,
     seq: u64,
+    handshake_done: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     endpoint: quinn::Endpoint,
     accept_task: JoinHandle<()>,
+}
+
+impl UdpPeerEntry {
+    fn is_live(&self, now: Instant) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && !self.in_tx.is_closed()
+            && now.saturating_duration_since(self.seen) <= PEER_IDLE
+    }
 }
 
 impl Drop for UdpPeerEntry {
@@ -1233,32 +1280,52 @@ pub async fn serve_native_udp(
     });
 
     let mut peers: HashMap<SocketAddr, UdpPeerEntry> = HashMap::new();
-    let mut last_swept = Instant::now();
     let seq_gen = AtomicU64::new(0);
+    let mut sweep_tick = tokio::time::interval(PEER_SWEEP_INTERVAL);
+    sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let res: Result<()> = async {
         loop {
-            let (pkt, raw_from) = match recv_from(&socket).await {
-                Ok(pair) => pair,
-                Err(e) if is_transient_udp_error(&e) => continue,
-                Err(e) => return Err(e.into()),
+            let (pkt, raw_from) = tokio::select! {
+                recv_res = recv_from(&socket) => match recv_res {
+                    Ok(pair) => pair,
+                    Err(e) if is_transient_udp_error(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+                _ = sweep_tick.tick() => {
+                    let now = Instant::now();
+                    peers.retain(|_, p| {
+                        if p.handshake_done.load(Ordering::Acquire) {
+                            p.hello_cache = None;
+                        }
+                        p.is_live(now)
+                    });
+                    continue;
+                }
             };
             let key_addr = canonical_addr(raw_from);
             let now = Instant::now();
 
-            if now.duration_since(last_swept) > PEER_IDLE {
-                peers
-                    .retain(|_, p| now.duration_since(p.seen) <= PEER_IDLE && !p.in_tx.is_closed());
-                last_swept = now;
-            }
-
             if let Some(peer) = peers.get_mut(&key_addr) {
-                if pkt == peer.hello {
-                    // Retransmitted ClientHello from the exact same peer address: resend cached ServerHello.
-                    let _ = out_tx.try_send((raw_from, peer.reply.clone()));
-                    continue;
-                }
-                if !peer.in_tx.is_closed() {
+                if !peer.is_live(now) {
+                    peers.remove(&key_addr);
+                } else {
+                    if peer.handshake_done.load(Ordering::Acquire) {
+                        peer.hello_cache = None;
+                    }
+                    if let Some((hello, reply)) = &peer.hello_cache
+                        && pkt == *hello
+                    {
+                        if now.saturating_duration_since(peer.created) <= CLIENT_HELLO_TIMEOUT
+                            && peer.hello_retries < MAX_HELLO_RETRIES
+                        {
+                            peer.hello_retries += 1;
+                            let _ = out_tx.try_send((raw_from, reply.clone()));
+                        } else {
+                            peer.hello_cache = None;
+                        }
+                        continue;
+                    }
                     if let Some(quic_pkt) = peer.packets.decode(&pkt)
                         && !quic_pkt.is_empty()
                     {
@@ -1268,19 +1335,14 @@ pub async fn serve_native_udp(
                     }
                     continue;
                 }
-                // Previous peer endpoint closed; allow a fresh authenticated ClientHello below.
-                peers.remove(&key_addr);
             }
 
-            // Unknown source address: anti-amplification rule — reply ONLY to a cryptographically
-            // authenticated, fresh, non-replayed ClientHello. Everything else is dropped silently.
             let Ok(accepted) = hs.accept_packet(&pkt) else {
                 continue;
             };
 
             if peers.len() >= MAX_UDP_PEERS {
-                peers
-                    .retain(|_, p| now.duration_since(p.seen) <= PEER_IDLE && !p.in_tx.is_closed());
+                peers.retain(|_, p| p.is_live(now));
                 if peers.len() >= MAX_UDP_PEERS
                     && let Some(lru_addr) = peers.iter().min_by_key(|(_, p)| p.seq).map(|(k, _)| *k)
                 {
@@ -1320,10 +1382,8 @@ pub async fn serve_native_udp(
                 continue;
             };
 
-            // Send authenticated ServerHello reply.
             let _ = out_tx.try_send((raw_from, accepted.reply.clone()));
 
-            // Feed any trailing datagram bytes attached after ClientHello.
             if !accepted.rest.is_empty()
                 && let Some(first_quic) = packets.decode(&accepted.rest)
                 && !first_quic.is_empty()
@@ -1331,36 +1391,47 @@ pub async fn serve_native_udp(
                 let _ = in_tx.try_send(first_quic);
             }
 
+            let handshake_done = Arc::new(AtomicBool::new(false));
+            let closed = Arc::new(AtomicBool::new(false));
+            let hs_done_task = Arc::clone(&handshake_done);
+            let closed_task = Arc::clone(&closed);
             let ep_accept = endpoint.clone();
             let inb_name = inbound_name.clone();
             let h_clone = Arc::clone(&handler);
             let user_idx = accepted.user_index;
             let accept_task = tokio::spawn(async move {
-                while let Some(incoming) = ep_accept.accept().await {
-                    let Ok(conn) = tokio::time::timeout(DIAL_TIMEOUT, incoming).await else {
-                        continue;
+                let accepted_conn =
+                    match tokio::time::timeout(DIAL_TIMEOUT, ep_accept.accept()).await {
+                        Ok(Some(incoming)) => {
+                            match tokio::time::timeout(DIAL_TIMEOUT, incoming).await {
+                                Ok(Ok(conn)) => Some(conn),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
                     };
-                    let Ok(conn) = conn else {
-                        continue;
-                    };
-                    let inb = inb_name.clone();
-                    let h = Arc::clone(&h_clone);
-                    tokio::spawn(async move {
-                        serve_quic_connection(conn, raw_from, inb, user_idx, allow_udp, h).await;
-                    });
+                if let Some(conn) = accepted_conn {
+                    hs_done_task.store(true, Ordering::Release);
+                    serve_quic_connection(conn, raw_from, inb_name, user_idx, allow_udp, h_clone)
+                        .await;
                 }
+                closed_task.store(true, Ordering::Release);
+                ep_accept.close(0u32.into(), b"");
             });
 
             let seq = seq_gen.fetch_add(1, Ordering::Relaxed);
             peers.insert(
                 key_addr,
                 UdpPeerEntry {
-                    hello: pkt,
-                    reply: accepted.reply,
+                    hello_cache: Some((pkt, accepted.reply)),
+                    hello_retries: 0,
+                    created: now,
                     packets,
                     in_tx,
                     seen: now,
                     seq,
+                    handshake_done,
+                    closed,
                     endpoint,
                     accept_task,
                 },

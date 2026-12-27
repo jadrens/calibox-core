@@ -2,12 +2,14 @@
 // Ported from github.com/SUDOKU-ASCII/tsudoku/sudoku/packed.go (GPL-3.0).
 
 use anyhow::{Result, bail, ensure};
+use rand::RngCore;
+use rand::rngs::StdRng;
 
 use super::grid::GRID_COUNT;
 use super::layout::{Layout, le40, number, ranks};
 use super::padder::Padder;
 use super::stream::Stream;
-use crate::crypto::{Csprng, below};
+use crate::crypto::{below, new_rng};
 
 pub const EPOCH_SYMBOLS: usize = 1 << 14;
 const CHUNK: usize = 256;
@@ -82,13 +84,13 @@ pub struct PackedEncoder {
     pool: [u16; 768],
     pads: usize,
     left: usize,
-    rng: Csprng,
+    rng: StdRng,
     pd: Padder,
 }
 
 impl PackedEncoder {
     pub fn new(keys: Keys<'_>, dir: Dir, layout: Layout, padding_rate: f64) -> Self {
-        let mut rng = Csprng::new();
+        let mut rng = new_rng();
         let x = rng.next_u64();
         let mut enc = Self {
             grid: keys.mapping(dir, "tsudoku packed"),

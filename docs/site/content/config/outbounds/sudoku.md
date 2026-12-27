@@ -62,7 +62,7 @@ outbounds:
 
 **`table-type`**: `'prefer-ascii'` | `'prefer-entropy'`
 
-会话的数独字节布局．默认为 `'prefer-ascii'`（兼容别名 `prefer_ascii`）；设为 `'prefer-entropy'`（兼容别名 `prefer_entropy`）时，握手和会话全程使用低熵 ASCII 布局，服务端无需额外配置即可自动识别．
+会话的数独字节布局．默认为 `'prefer-ascii'`；设为 `'prefer-entropy'` 时，握手和会话全程使用低熵 ASCII 布局，服务端无需额外配置即可自动识别．
 
 **`httpmask`**: `object`
 
@@ -74,4 +74,12 @@ outbounds:
 
 **`tls`**: `object`
 
-当 `httpmask.tls` 为 `true` 时生效的 TLS 客户端校验选项：`server-name`、`alpn`、`ca-file`、`ca`、`pin-sha256`、`client-cert-file`、`client-key-file`、`ech-config`、`disable-sni`、`disable-cert-verify`．
+当 `httpmask.tls` 为 `true` 时生效的 TLS 客户端校验选项：`server-name`、`alpn`、`ca-file`、`ca`、`pin-sha256`、`client-cert-file`、`client-key-file`、`client-cert`、`client-key`、`ech-config`、`disable-sni`、`disable-cert-verify`．
+
+**`allow-udp`**: `boolean`
+
+是否允许通过本出站转发 UDP 流量．默认为 `true`．
+
+**`tfo`**: `'off'` | `'on'` | `'auto'` / **`happy-eyeballs`**: `object` / **`tcp-congestion`**: `string`
+
+出站 TCP 连接的 Fast Open、Happy Eyeballs 与拥塞控制参数．可选．

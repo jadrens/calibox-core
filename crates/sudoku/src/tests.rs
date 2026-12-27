@@ -5,17 +5,18 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_transport::udp::{Association, Connected};
 use calibox_transport::{Flow, Handler, Origin, Stream, Target};
-use quinn::crypto::rustls::QuicServerConfig;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::version::TLS13;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 
 use crate::codec::{
     ALPHABET, AsciiTable, Datagrams, Dir, Keys, Layout, PackedDecoder, PackedEncoder,
@@ -27,15 +28,20 @@ use crate::config::{
 };
 use crate::conn::SessionStream;
 use crate::handshake::{
-    ClientHandshake, MAX_SKEW_MS, ProbeReader, ServerHandshake, Transcript, shake_xor,
+    ClientHandshake, MAX_PROBE_BYTES, MAX_SKEW_MS, ProbeReader, ReplayCache, ServerHandshake,
+    Transcript, shake_xor,
 };
-use crate::httpht::{Token, derive_token_key};
+use crate::httpht::{HttphtServer, KIND_PULL, KIND_PUSH, Token, derive_token_key, is_http_prefix};
 use crate::inbound::prepare_with_interface;
 use crate::keys::{PrivateKey, PublicKey, derive_keys, generate_keys};
 use crate::link::{LinkConfig, format_link, parse_link};
-use crate::mux::{KIND_EXPOSE, MuxSession};
+use crate::mux::{
+    FRAME_DATA, FRAME_OPEN, FRAME_PING, IncomingStream, KIND_DATAGRAM, KIND_EXPOSE, KIND_STREAM,
+    MAX_PAYLOAD, MuxSession,
+};
 use crate::outbound::Outbound;
 use crate::packet::Packets;
+use crate::quic::QuicDgramReader;
 
 fn unhex(s: &str) -> Vec<u8> {
     let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -1058,8 +1064,13 @@ async fn tsumux_unsupported_expose_kind_is_reset_cleanly() -> Result<()> {
     // while keeping normal streams on the same session healthy.
     let _ = KIND_EXPOSE;
     let mut valid = cli_sess.open_stream(&[1, 127, 0, 0, 1, 0, 80])?;
-    let accepted = incoming.recv().await.unwrap();
-    let mut srv_side = accepted.stream;
+    let IncomingStream::Stream {
+        stream: mut srv_side,
+        ..
+    } = incoming.recv().await.unwrap()
+    else {
+        panic!("expected byte stream");
+    };
     valid.write_all(b"mux-ok").await?;
     valid.flush().await?;
     let mut got = [0u8; 6];
@@ -1071,5 +1082,560 @@ async fn tsumux_unsupported_expose_kind_is_reset_cleanly() -> Result<()> {
     let mut scratch = [0u8; 16];
     let n = pr.read_some(&mut scratch).await?;
     assert_eq!(&pr.recorded[..n], b"hello");
+    Ok(())
+}
+
+#[test]
+fn replay_cache_capacity_and_expiry() {
+    let cache = ReplayCache::with_limits(4, Duration::from_secs(250));
+    let t0 = Instant::now();
+    for i in 0..4u8 {
+        assert!(!cache.check_and_record_at(&[i; 16], t0));
+    }
+    let t1 = t0 + Duration::from_secs(1);
+    for i in 10..20u8 {
+        assert!(cache.check_and_record_at(&[i; 16], t1));
+    }
+    for i in 0..4u8 {
+        assert!(cache.check_and_record_at(&[i; 16], t1));
+    }
+    let t_expired = t0 + Duration::from_secs(251);
+    assert!(!cache.check_and_record_at(&[42; 16], t_expired));
+}
+
+#[tokio::test]
+async fn client_hello_verifier_byte_limit() {
+    let srv_keys = generate_keys();
+    let usr_keys = generate_keys();
+    let server =
+        ServerHandshake::new(&srv_keys.private_key, &[(usr_keys.credential, 0)], 0.0).unwrap();
+    let client = ClientHandshake::new(
+        &srv_keys.public_key,
+        &usr_keys.private_key,
+        0.0,
+        Layout::Dense,
+    )
+    .unwrap();
+
+    let (_hello, _c2s, mut verifier) = client.start_hello_verifier(0).unwrap();
+    let padding = vec![b' '; MAX_PROBE_BYTES + 64];
+    assert!(verifier.feed(&padding).is_err());
+
+    let (hello_ok, _c2s_ok, mut verifier_ok) = client.start_hello_verifier(0).unwrap();
+    let accepted = server.accept_packet(&hello_ok).unwrap();
+    let mut coalesced = accepted.reply.clone();
+    coalesced.extend(std::iter::repeat_n(b'A', 20_000));
+    let (used, keys) = verifier_ok.feed(&coalesced).unwrap();
+    assert_eq!(used, accepted.reply.len());
+    assert!(keys.is_some());
+
+    let (c_io, mut s_io) = tokio::io::duplex(32 * 1024);
+    let mut cli_stream = SessionStream::connect_client(c_io, &client).unwrap();
+    tokio::spawn(async move {
+        let _ = s_io.write_all(&vec![b' '; MAX_PROBE_BYTES + 64]).await;
+    });
+    let mut out = [0u8; 8];
+    assert!(cli_stream.read(&mut out).await.is_err());
+}
+
+#[test]
+fn packet_hello_reply_bound_and_empty_messages() {
+    let srv_keys = generate_keys();
+    let usr_keys = generate_keys();
+    let server =
+        ServerHandshake::new(&srv_keys.private_key, &[(usr_keys.credential, 0)], 0.8).unwrap();
+    let client = ClientHandshake::new(
+        &srv_keys.public_key,
+        &usr_keys.private_key,
+        0.0,
+        Layout::Dense,
+    )
+    .unwrap();
+
+    for _ in 0..32 {
+        let pending = client.start_hello(0).unwrap();
+        let accepted = server.accept_packet(&pending.wire_hello).unwrap();
+        assert!(accepted.reply.len() <= pending.wire_hello.len() * 3);
+        let verified = client
+            .verify_server_hello_packet(&pending, &accepted.reply)
+            .unwrap();
+        assert_eq!(verified.s2c, accepted.s2c);
+    }
+
+    let c2s = [0x21u8; 32];
+    let s2c = [0x22u8; 32];
+    let client_pkts = Packets::new_client(&c2s, Layout::Dense, 0.0);
+    assert!(client_pkts.encode(&[]).is_empty());
+
+    let server_pkts = Packets::new_server(&c2s, &s2c, [0x23; 32], Layout::Dense, 0.0);
+    let tables = Arc::new(Datagrams::new(
+        Keys {
+            up: &c2s,
+            down: &s2c,
+        },
+        Dir::Up,
+        Layout::Dense,
+    ));
+    let mut enc = tables.encoder(0.0);
+    let mut empty_single = Vec::new();
+    enc.append(&mut empty_single, &[0]);
+    assert!(server_pkts.decode(&empty_single).is_none());
+
+    let mut frag0 = Vec::new();
+    enc.append(&mut frag0, &[0x20, 0x00, 0x01]);
+    let mut frag1 = Vec::new();
+    enc.append(&mut frag1, &[0x21, 0x00, 0x01]);
+    assert!(server_pkts.decode(&frag0).is_none());
+    assert!(server_pkts.decode(&frag1).is_none());
+}
+
+#[test]
+fn http_prefix_and_link_fragment_rules() {
+    for valid in [
+        &b"GET / HTTP/1.1\r\n"[..],
+        b"POST /tok HTTP/1.1\r\n",
+        b"HEAD / HTTP/1.1\r\n",
+        b"PUT / HTTP/1.1\r\n",
+        b"DELETE / HTTP/1.1\r\n",
+        b"OPTIONS * HTTP/1.1\r\n",
+        b"PATCH / HTTP/1.1\r\n",
+    ] {
+        assert!(is_http_prefix(valid));
+    }
+    for invalid in [
+        &b""[..],
+        b"G",
+        b"PO",
+        b"GET",
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        b"CONNECT example.com:443 HTTP/1.1\r\n",
+        b"TRACE / HTTP/1.1\r\n",
+    ] {
+        assert!(!is_http_prefix(invalid));
+    }
+
+    let srv = generate_keys();
+    let usr = generate_keys();
+    let link = format!(
+        "sudoku://{}:{}@198.51.100.10:443#HK+01%26Edge",
+        srv.public_key, usr.private_key
+    );
+    let parsed = parse_link(&link).unwrap();
+    assert_eq!(parsed.name.as_deref(), Some("HK+01&Edge"));
+}
+
+fn write_raw_mux_frame(dst: &mut Vec<u8>, typ: u8, id: u32, payload: &[u8]) {
+    dst.push(typ);
+    dst.extend_from_slice(&id.to_be_bytes());
+    dst.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    dst.extend_from_slice(payload);
+}
+
+#[tokio::test]
+async fn mux_window_accounting_and_frame_checks() -> Result<()> {
+    // 1. Unacked bytes still count toward the peer's granted receive window.
+    let (mut raw_cli, srv_io) = tokio::io::duplex(512 * 1024);
+    let (srv_sess, mut incoming) = MuxSession::server(srv_io);
+
+    let mut wire = Vec::new();
+    write_raw_mux_frame(
+        &mut wire,
+        FRAME_OPEN,
+        1,
+        &[KIND_STREAM, 1, 127, 0, 0, 1, 0, 80],
+    );
+    let chunk = vec![0x61u8; MAX_PAYLOAD];
+    for _ in 0..13 {
+        write_raw_mux_frame(&mut wire, FRAME_DATA, 1, &chunk);
+    }
+    raw_cli.write_all(&wire).await?;
+
+    let IncomingStream::Stream { mut stream, .. } = incoming.recv().await.unwrap() else {
+        panic!("expected byte stream");
+    };
+    let mut partial = vec![0u8; 60_000];
+    stream.read_exact(&mut partial).await?;
+
+    let mut extra = Vec::new();
+    for _ in 0..4 {
+        write_raw_mux_frame(&mut extra, FRAME_DATA, 1, &chunk);
+    }
+    raw_cli.write_all(&extra).await?;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !srv_sess.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("session should close when peer exceeds remaining window credit");
+
+    // 2. Malformed ping length ends the session.
+    let (mut raw_cli2, srv_io2) = tokio::io::duplex(8192);
+    let (srv_sess2, _inc2) = MuxSession::server(srv_io2);
+    let mut bad_ping = Vec::new();
+    write_raw_mux_frame(&mut bad_ping, FRAME_PING, 0, &[0u8; 16]);
+    raw_cli2.write_all(&bad_ping).await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !srv_sess2.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("session should close on invalid ping payload size");
+
+    // 3. Data frame on a datagram stream ends the session.
+    let (mut raw_cli3, srv_io3) = tokio::io::duplex(8192);
+    let (srv_sess3, mut inc3) = MuxSession::server(srv_io3);
+    let mut dgram_violation = Vec::new();
+    write_raw_mux_frame(&mut dgram_violation, FRAME_OPEN, 1, &[KIND_DATAGRAM]);
+    write_raw_mux_frame(&mut dgram_violation, FRAME_DATA, 1, b"not-allowed");
+    raw_cli3.write_all(&dgram_violation).await?;
+    let _held = inc3.recv().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !srv_sess3.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("session should close on data frame over datagram stream");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_drop_flushes_pending_bytes_after_peer_fin() -> Result<()> {
+    let (a, b) = tokio::io::duplex(128 * 1024);
+    let (srv_sess, mut incoming) = MuxSession::server(b);
+    let cli_sess = MuxSession::client(a);
+
+    let mut cli_stream = cli_sess.open_stream(&[1, 127, 0, 0, 1, 0, 80])?;
+    let srv_task = tokio::spawn(async move {
+        let IncomingStream::Stream {
+            stream: mut srv_stream,
+            ..
+        } = incoming.recv().await.unwrap()
+        else {
+            panic!("expected byte stream");
+        };
+        let mut req = Vec::new();
+        srv_stream.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"ping");
+        let reply = vec![0x5au8; 48 * 1024];
+        srv_stream.write_all(&reply).await.unwrap();
+        drop(srv_stream);
+        let _keep = srv_sess;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+
+    cli_stream.write_all(b"ping").await?;
+    cli_stream.shutdown().await?;
+    let mut got = Vec::new();
+    cli_stream.read_to_end(&mut got).await?;
+    assert_eq!(got.len(), 48 * 1024);
+    assert!(got.iter().all(|&b| b == 0x5a));
+    srv_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_blocked_write_wakes_on_session_close() -> Result<()> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (_srv_sess, mut incoming) = MuxSession::server(b);
+    let cli_sess = MuxSession::client(a);
+
+    let mut cli_stream = cli_sess.open_stream(&[1, 127, 0, 0, 1, 0, 80])?;
+    let _held_server_stream = incoming.recv().await.unwrap();
+
+    let sess_closer = Arc::clone(&cli_sess);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        sess_closer.close();
+    });
+
+    let huge = vec![0x33u8; 512 * 1024];
+    let res = tokio::time::timeout(Duration::from_secs(2), cli_stream.write_all(&huge))
+        .await
+        .expect("blocked mux write must wake when session closes");
+    assert!(res.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_datagram_reader_resumes_across_cancellation() -> Result<()> {
+    let (cert_der, key_der, _) = crate::crypto::ed25519_self_signed_cert(&[0x77; 32])?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+        )?;
+    let server_cfg =
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls)?));
+    let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap())?;
+    let addr = server_ep.local_addr()?;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(cert_der))?;
+    let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls)?));
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+    client_ep.set_default_client_config(client_cfg);
+
+    let srv_task = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (mut send, _recv) = conn.accept_bi().await.unwrap();
+        send.write_all(&[0x00]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        send.write_all(&[0x05, b'h', b'e']).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        send.write_all(b"llo").await.unwrap();
+        send.finish().unwrap();
+        conn.closed().await;
+    });
+
+    let conn = client_ep.connect(addr, "localhost")?.await?;
+    let (mut c_send, c_recv) = conn.open_bi().await?;
+    c_send.write_all(&[0]).await?;
+    let mut reader = QuicDgramReader::new(c_recv);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), reader.read_message())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), reader.read_message())
+            .await
+            .is_err()
+    );
+    let msg = reader.read_message().await?.unwrap().to_vec();
+    assert_eq!(msg, b"hello");
+    assert!(reader.read_message().await?.is_none());
+
+    conn.close(0u32.into(), b"done");
+    let _ = srv_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn httpht_push_duplicates_ordering_and_pull_bounds() -> Result<()> {
+    let srv_keys = generate_keys();
+    let tk = derive_token_key(&srv_keys.public_key);
+    let backend: Arc<dyn Handler> = Arc::new(LoopbackBackend);
+    let fb_sem = Arc::new(Semaphore::new(16));
+    let (srv, mut accept_rx) = HttphtServer::new(
+        &srv_keys.public_key,
+        "test-httpht".into(),
+        None,
+        fb_sem,
+        backend,
+    )?;
+
+    let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+    let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let srv_run = Arc::clone(&srv);
+    tokio::spawn(async move {
+        srv_run.serve_connection(srv_io, peer).await;
+    });
+
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(cli_io)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let sid = [0x99u8; 16];
+    let send_post = |sender: &mut hyper::client::conn::http1::SendRequest<
+        http_body_util::Full<bytes::Bytes>,
+    >,
+                     kind: u8,
+                     seq: u32,
+                     body: &'static [u8]| {
+        let tok = Token { sid, kind, seq }.encode(&tk);
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!("/{tok}"))
+            .header("Host", "example.test")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(body)))
+            .unwrap();
+        sender.send_request(req)
+    };
+
+    // Out-of-order push seq=1 accepted once; duplicate seq=1 while seq=0 is still missing gets 400.
+    let r1 = send_post(&mut sender, KIND_PUSH, 1, b"SECOND").await?;
+    assert_eq!(r1.status(), http::StatusCode::OK);
+    assert_eq!(
+        r1.headers()
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let _ = http_body_util::BodyExt::collect(r1.into_body()).await;
+
+    let r1_dup = send_post(&mut sender, KIND_PUSH, 1, b"OVERWRITE").await?;
+    assert_eq!(r1_dup.status(), http::StatusCode::BAD_REQUEST);
+    let _ = http_body_util::BodyExt::collect(r1_dup.into_body()).await;
+
+    let r0 = send_post(&mut sender, KIND_PUSH, 0, b"FIRST-").await?;
+    assert_eq!(r0.status(), http::StatusCode::OK);
+    let _ = http_body_util::BodyExt::collect(r0.into_body()).await;
+
+    let mut accepted_stream = accept_rx.recv().await.unwrap();
+    let mut assembled = [0u8; 12];
+    accepted_stream.read_exact(&mut assembled).await?;
+    assert_eq!(&assembled, b"FIRST-SECOND");
+
+    // Pull with seq = u32::MAX must not overflow or wrap back to 0.
+    let (cli_pull, srv_pull) = tokio::io::duplex(16 * 1024);
+    let srv_run2 = Arc::clone(&srv);
+    tokio::spawn(async move {
+        srv_run2.serve_connection(srv_pull, peer).await;
+    });
+    let (mut pull_sender, pull_conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(cli_pull)).await?;
+    tokio::spawn(async move {
+        let _ = pull_conn.await;
+    });
+    let p_max = send_post(&mut pull_sender, KIND_PULL, u32::MAX, b"").await?;
+    assert_eq!(p_max.status(), http::StatusCode::OK);
+
+    // Repeating seq = 0 or u32::MAX on another connection must be rejected with 404.
+    let p_zero = send_post(&mut sender, KIND_PULL, 0, b"").await?;
+    assert_eq!(p_zero.status(), http::StatusCode::NOT_FOUND);
+    let _ = http_body_util::BodyExt::collect(p_zero.into_body()).await;
+
+    let p_max_dup = send_post(&mut sender, KIND_PULL, u32::MAX, b"").await?;
+    assert_eq!(p_max_dup.status(), http::StatusCode::NOT_FOUND);
+    let _ = http_body_util::BodyExt::collect(p_max_dup.into_body()).await;
+
+    drop(accepted_stream);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn httpht_backpressure_wait_has_bounded_timeout() -> Result<()> {
+    let srv_keys = generate_keys();
+    let tk = derive_token_key(&srv_keys.public_key);
+    let backend: Arc<dyn Handler> = Arc::new(LoopbackBackend);
+    let fb_sem = Arc::new(Semaphore::new(8));
+    let (srv, mut accept_rx) = HttphtServer::new(
+        &srv_keys.public_key,
+        "test-httpht-timeout".into(),
+        None,
+        fb_sem,
+        backend,
+    )?;
+
+    let (cli_io, srv_io) = tokio::io::duplex(512 * 1024);
+    let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+    tokio::spawn(async move {
+        srv.serve_connection(srv_io, peer).await;
+    });
+
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(cli_io)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let sid = [0x44u8; 16];
+    let block = bytes::Bytes::from(vec![0x7au8; 256 * 1024]);
+    let mut held_stream = None;
+    for seq in 0..4u32 {
+        let tok = Token {
+            sid,
+            kind: KIND_PUSH,
+            seq,
+        }
+        .encode(&tk);
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!("/{tok}"))
+            .header("Host", "example.test")
+            .body(http_body_util::Full::new(block.clone()))?;
+        let resp = sender.send_request(req).await?;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+        if held_stream.is_none() {
+            held_stream = accept_rx.recv().await;
+        }
+    }
+    let _stalled_reader = held_stream.expect("session created");
+
+    // `up` is now at MAX_BUFFER (1 MiB) with no reader draining it; the next push must time out
+    // cleanly rather than waiting without bound.
+    let tok5 = Token {
+        sid,
+        kind: KIND_PUSH,
+        seq: 4,
+    }
+    .encode(&tk);
+    let req5 = http::Request::builder()
+        .method("POST")
+        .uri(format!("/{tok5}"))
+        .header("Host", "example.test")
+        .body(http_body_util::Full::new(bytes::Bytes::from_static(
+            b"overflow",
+        )))?;
+    let resp5 = tokio::time::timeout(Duration::from_secs(45), sender.send_request(req5))
+        .await
+        .expect("stalled push wait must terminate within timeout")?;
+    assert_eq!(resp5.status(), http::StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_udp_hello_retransmit_budget_and_cleanup() -> Result<()> {
+    let srv_keys = generate_keys();
+    let usr_keys = generate_keys();
+    let hs = Arc::new(ServerHandshake::new(
+        &srv_keys.private_key,
+        &[(usr_keys.credential, 0)],
+        0.0,
+    )?);
+    let client_hs = ClientHandshake::new(
+        &srv_keys.public_key,
+        &usr_keys.private_key,
+        0.0,
+        Layout::Dense,
+    )?;
+
+    let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let srv_addr = srv_sock.local_addr()?;
+    let backend: Arc<dyn Handler> = Arc::new(LoopbackBackend);
+    let srv_task = tokio::spawn(crate::quic::serve_native_udp(
+        srv_sock,
+        "udp-in".into(),
+        true,
+        hs,
+        backend,
+    ));
+
+    let cli_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let pending = client_hs.start_hello(0)?;
+    let mut buf = [0u8; 2048];
+
+    // Initial hello + 8 retransmissions succeed (total 9 replies); further repeats are dropped.
+    for _ in 0..9 {
+        cli_sock.send_to(&pending.wire_hello, srv_addr).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli_sock.recv_from(&mut buf))
+            .await
+            .expect("expected cached server hello reply")?;
+        assert!(n > 0);
+    }
+
+    cli_sock.send_to(&pending.wire_hello, srv_addr).await?;
+    let capped =
+        tokio::time::timeout(Duration::from_millis(120), cli_sock.recv_from(&mut buf)).await;
+    assert!(capped.is_err());
+
+    srv_task.abort();
     Ok(())
 }

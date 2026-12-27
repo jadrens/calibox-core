@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ported from github.com/SUDOKU-ASCII/tsudoku/session/{symmetric,handshake}.go (GPL-3.0).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
+use rand::Rng;
+use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, warn};
 
 use crate::codec::{AsciiDecoder, AsciiDecoderState, AsciiTable, Layout, layout_of};
-use crate::crypto::{Shake256, random_bytes, x25519_dh, x25519_public};
+use crate::crypto::{random_bytes, shake256_xor, x25519_dh, x25519_public};
 use crate::keys::{Credential, PrivateKey, PublicKey, Uid};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -28,8 +30,8 @@ pub const PROBE_FIRST_TIMEOUT: Duration = Duration::from_secs(1);
 pub const PROBE_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(15);
-const REPLAY_ROTATE: Duration = Duration::from_secs(240);
-const MAX_REPLAY_ENTRIES: usize = 65_536;
+const REPLAY_WINDOW: Duration = Duration::from_secs(250);
+const MAX_REPLAY_ENTRIES: usize = 262_144;
 
 #[derive(Clone)]
 pub struct Transcript {
@@ -90,15 +92,11 @@ impl Transcript {
 }
 
 pub fn shake_xor(k: &[u8; 32], label: &str, data: &mut [u8]) {
-    let mut s = Shake256::new();
-    s.absorb(label.as_bytes());
-    s.absorb(k);
-    s.squeeze_xor(data);
+    shake256_xor(&[label.as_bytes(), k], data);
 }
 
 fn extensions(prefix: usize, max_pad: usize) -> Vec<u8> {
-    let r = random_bytes::<1>()[0] as usize;
-    let n = r % (max_pad + 1);
+    let n = OsRng.gen_range(0..=max_pad);
     let mut b = vec![0u8; prefix + 2 + n];
     b[prefix] = 0;
     b[prefix + 1] = n as u8;
@@ -123,12 +121,13 @@ fn now_unix_ms() -> i64 {
 }
 
 struct ReplayState {
-    cur: HashSet<[u8; 16]>,
-    prev: HashSet<[u8; 16]>,
-    rotated: Instant,
+    seen: HashSet<[u8; 16]>,
+    order: VecDeque<([u8; 16], Instant)>,
 }
 
 pub struct ReplayCache {
+    cap: usize,
+    window: Duration,
     inner: Mutex<ReplayState>,
 }
 
@@ -140,34 +139,47 @@ impl Default for ReplayCache {
 
 impl ReplayCache {
     pub fn new() -> Self {
+        Self::with_limits(MAX_REPLAY_ENTRIES, REPLAY_WINDOW)
+    }
+
+    pub(crate) fn with_limits(cap: usize, window: Duration) -> Self {
         Self {
+            cap,
+            window,
             inner: Mutex::new(ReplayState {
-                cur: HashSet::new(),
-                prev: HashSet::new(),
-                rotated: Instant::now(),
+                seen: HashSet::new(),
+                order: VecDeque::new(),
             }),
         }
     }
 
     pub fn check_and_record(&self, key_prefix: &[u8]) -> bool {
+        self.check_and_record_at(key_prefix, Instant::now())
+    }
+
+    pub(crate) fn check_and_record_at(&self, key_prefix: &[u8], now: Instant) -> bool {
+        if key_prefix.len() < 16 {
+            return true;
+        }
         let mut key = [0u8; 16];
         key.copy_from_slice(&key_prefix[..16]);
         let mut st = self.inner.lock();
-        let now = Instant::now();
-        if now.duration_since(st.rotated) > REPLAY_ROTATE {
-            let prev = std::mem::take(&mut st.cur);
-            st.prev = prev;
-            st.rotated = now;
+        while let Some(&(old_key, ts)) = st.order.front() {
+            if now.saturating_duration_since(ts) > self.window {
+                st.order.pop_front();
+                st.seen.remove(&old_key);
+            } else {
+                break;
+            }
         }
-        if st.prev.contains(&key) || st.cur.contains(&key) {
+        if st.seen.contains(&key) {
             return true;
         }
-        if st.cur.len() >= MAX_REPLAY_ENTRIES {
-            let prev = std::mem::take(&mut st.cur);
-            st.prev = prev;
-            st.rotated = now;
+        if st.seen.len() >= self.cap {
+            return true;
         }
-        st.cur.insert(key);
+        st.seen.insert(key);
+        st.order.push_back((key, now));
         false
     }
 }
@@ -202,6 +214,7 @@ pub struct ServerHelloVerifier {
     e_priv: [u8; 32],
     transcript: Transcript,
     dec: AsciiDecoderState,
+    wire_used: usize,
     header: [u8; 34],
     header_got: usize,
     k3: Option<[u8; 32]>,
@@ -210,15 +223,21 @@ pub struct ServerHelloVerifier {
 }
 
 impl ServerHelloVerifier {
-    pub fn feed(&mut self, src: &[u8]) -> Result<(usize, Option<[u8; 32]>)> {
+    pub fn feed(&mut self, src: &[u8]) -> Result<(usize, Option<([u8; 32], [u8; 32])>)> {
         let mut total_used = 0usize;
         if self.header_got < self.header.len() {
+            let budget = MAX_PROBE_BYTES.saturating_sub(self.wire_used);
+            let slice = &src[..src.len().min(budget)];
             let (n, used) =
                 self.dec
-                    .decode(&self.down, &mut self.header[self.header_got..], src)?;
+                    .decode(&self.down, &mut self.header[self.header_got..], slice)?;
             self.header_got += n;
+            self.wire_used += used;
             total_used += used;
             if self.header_got < self.header.len() {
+                if self.wire_used >= MAX_PROBE_BYTES {
+                    bail!("sudoku: server hello exceeded {MAX_PROBE_BYTES} bytes");
+                }
                 return Ok((total_used, None));
             }
             let mut f_pub = [0u8; 32];
@@ -250,13 +269,19 @@ impl ServerHelloVerifier {
         {
             let rem = &src[total_used..];
             if !rem.is_empty() {
+                let budget = MAX_PROBE_BYTES.saturating_sub(self.wire_used);
+                let slice = &rem[..rem.len().min(budget)];
                 let (n, used) =
                     self.dec
-                        .decode(&self.down, &mut self.body[self.body_got..], rem)?;
+                        .decode(&self.down, &mut self.body[self.body_got..], slice)?;
                 self.body_got += n;
+                self.wire_used += used;
                 total_used += used;
             }
             if self.body_got < self.body.len() {
+                if self.wire_used >= MAX_PROBE_BYTES {
+                    bail!("sudoku: server hello exceeded {MAX_PROBE_BYTES} bytes");
+                }
                 return Ok((total_used, None));
             }
             let ext_len = self.body.len() - TAG_SIZE;
@@ -267,7 +292,9 @@ impl ServerHelloVerifier {
             }
             self.transcript.absorb(&self.body);
             debug!("sudoku: client server-hello verified (ext_len={ext_len})");
-            return Ok((total_used, Some(self.transcript.key("s2c"))));
+            let s2c = self.transcript.key("s2c");
+            let export = self.transcript.key("export");
+            return Ok((total_used, Some((s2c, export))));
         }
 
         Ok((total_used, None))
@@ -313,19 +340,24 @@ impl ClientHandshake {
         max_pad: usize,
     ) -> Result<(Vec<u8>, [u8; 32], ServerHelloVerifier)> {
         let pending = self.start_hello(max_pad)?;
-        let verifier = ServerHelloVerifier {
-            down: AsciiTable::new(&self.server_pub, "tsudoku ascii down"),
+        let verifier = self.verifier_for(&pending);
+        Ok((pending.wire_hello, pending.c2s, verifier))
+    }
+
+    fn verifier_for(&self, pending: &PendingClientHello) -> ServerHelloVerifier {
+        ServerHelloVerifier {
+            down: self.down.clone(),
             user_priv: *self.user_priv.as_bytes(),
             e_priv: pending.e_priv,
-            transcript: pending.transcript,
+            transcript: pending.transcript.clone(),
             dec: AsciiDecoderState::new(self.layout),
+            wire_used: 0,
             header: [0u8; 34],
             header_got: 0,
             k3: None,
             body: Vec::new(),
             body_got: 0,
-        };
-        Ok((pending.wire_hello, pending.c2s, verifier))
+        }
     }
 
     pub fn start_hello(&self, max_pad: usize) -> Result<PendingClientHello> {
@@ -377,88 +409,17 @@ impl ClientHandshake {
         pending: &PendingClientHello,
         pkt: &[u8],
     ) -> Result<VerifiedServerHello> {
-        let mut dec = self.down.decoder(self.layout);
-        let mut header = [0u8; 34];
-        let (got, mut used) = dec.decode(&mut header, pkt)?;
-        if got < 34 {
+        if pkt.is_empty() || pkt.len() > MAX_PROBE_BYTES {
+            bail!("sudoku: invalid server hello packet length");
+        }
+        let mut verifier = self.verifier_for(pending);
+        let (used, Some((s2c, export))) = verifier.feed(pkt)? else {
             bail!("sudoku: truncated server hello");
-        }
-        let mut t = pending.transcript.clone();
-        let mut f_pub = [0u8; 32];
-        f_pub.copy_from_slice(&header[..32]);
-        t.absorb(&f_pub);
-        let (Some(ee), Some(se)) = (
-            x25519_dh(&pending.e_priv, &f_pub),
-            x25519_dh(self.user_priv.as_bytes(), &f_pub),
-        ) else {
-            bail!("sudoku: handshake failed");
         };
-        t.mix(&ee);
-        let k3 = t.mix(&se);
-        t.absorb(&header[32..34]);
-        let mut head = [header[32], header[33]];
-        shake_xor(&k3, "head", &mut head);
-        let ext_len = u16::from_be_bytes(head) as usize;
-        if ext_len > MAX_BODY {
-            bail!("sudoku: handshake failed");
-        }
-        let mut body_and_tag = vec![0u8; ext_len + TAG_SIZE];
-        let (got_body, used_body) = dec.decode(&mut body_and_tag, &pkt[used..])?;
-        used += used_body;
-        if got_body < body_and_tag.len() {
-            bail!("sudoku: truncated server hello body");
-        }
-        let expected_tag = t.tag(&k3, &body_and_tag[..ext_len]);
-        if !bool::from(expected_tag.ct_eq(&body_and_tag[ext_len..])) {
-            bail!("sudoku: handshake failed");
-        }
-        t.absorb(&body_and_tag);
         Ok(VerifiedServerHello {
-            s2c: t.key("s2c"),
-            export: t.key("export"),
+            s2c,
+            export,
             rest: pkt[used..].to_vec(),
-        })
-    }
-
-    pub async fn verify_server_hello_stream<R: AsyncRead + Unpin>(
-        &self,
-        pending: &PendingClientHello,
-        reader: &mut R,
-    ) -> Result<VerifiedServerHello> {
-        let mut ar = AsyncAsciiReader::with_layout(&self.down, self.layout);
-        let mut header = [0u8; 34];
-        ar.read_full(reader, &mut header).await?;
-
-        let mut t = pending.transcript.clone();
-        let mut f_pub = [0u8; 32];
-        f_pub.copy_from_slice(&header[..32]);
-        t.absorb(&f_pub);
-        let (Some(ee), Some(se)) = (
-            x25519_dh(&pending.e_priv, &f_pub),
-            x25519_dh(self.user_priv.as_bytes(), &f_pub),
-        ) else {
-            bail!("sudoku: handshake failed");
-        };
-        t.mix(&ee);
-        let k3 = t.mix(&se);
-        t.absorb(&header[32..34]);
-        let mut head = [header[32], header[33]];
-        shake_xor(&k3, "head", &mut head);
-        let ext_len = u16::from_be_bytes(head) as usize;
-        if ext_len > MAX_BODY {
-            bail!("sudoku: handshake failed");
-        }
-        let mut body_and_tag = vec![0u8; ext_len + TAG_SIZE];
-        ar.read_full(reader, &mut body_and_tag).await?;
-        let expected_tag = t.tag(&k3, &body_and_tag[..ext_len]);
-        if !bool::from(expected_tag.ct_eq(&body_and_tag[ext_len..])) {
-            bail!("sudoku: handshake failed");
-        }
-        t.absorb(&body_and_tag);
-        Ok(VerifiedServerHello {
-            s2c: t.key("s2c"),
-            export: t.key("export"),
-            rest: ar.into_rest(),
         })
     }
 }
@@ -601,6 +562,10 @@ impl ServerHandshake {
         if got_body < body_and_tag.len() {
             bail!("sudoku: truncated client hello body");
         }
+        let max_wire = hello.len().saturating_mul(3);
+        let max_hints = (max_wire.saturating_sub(4) as f64 / (1.0 + self.rate)) as usize;
+        let amp_pad = (max_hints / 4).saturating_sub(52);
+        let pad_cap = udp_pad(self.rate).min(amp_pad);
         self.finish_accept(
             user,
             &k2,
@@ -609,7 +574,7 @@ impl ServerHandshake {
             &mut body_and_tag,
             layout,
             hello[used..].to_vec(),
-            udp_pad(self.rate),
+            pad_cap,
         )
     }
 
@@ -760,45 +725,6 @@ impl<'a> AsyncAsciiReader<'a> {
             raw: Vec::new(),
             off: 0,
         }
-    }
-
-    fn with_layout(table: &'a AsciiTable, layout: Layout) -> Self {
-        Self {
-            table,
-            decoder: Some(table.decoder(layout)),
-            layout: Some(layout),
-            raw: Vec::new(),
-            off: 0,
-        }
-    }
-
-    async fn read_full<R: AsyncRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        let mut got = 0usize;
-        let mut tmp = [0u8; 4096];
-        while got < dst.len() {
-            if self.off >= self.raw.len() {
-                let n = reader.read(&mut tmp).await?;
-                if n == 0 {
-                    bail!("sudoku: unexpected EOF reading handshake");
-                }
-                self.raw.clear();
-                self.raw.extend_from_slice(&tmp[..n]);
-                self.off = 0;
-            }
-            let dec = self.decoder.get_or_insert_with(|| {
-                let l = layout_of(self.raw[self.off]);
-                self.layout = Some(l);
-                self.table.decoder(l)
-            });
-            let (n, used) = dec.decode(&mut dst[got..], &self.raw[self.off..])?;
-            got += n;
-            self.off += used;
-        }
-        Ok(())
     }
 
     async fn read_full_probe<R: AsyncRead + Unpin>(

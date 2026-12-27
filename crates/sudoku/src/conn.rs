@@ -249,7 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SessionStream<S> {
                         pending.verifier.feed(&this.raw_in[this.raw_pos..])
                     };
                     match feed_res {
-                        Ok((used, Some(s2c))) => {
+                        Ok((used, Some((s2c, _export)))) => {
                             this.raw_pos += used;
                             if this.raw_pos >= this.raw_in.len() {
                                 this.raw_in.clear();

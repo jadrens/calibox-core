@@ -1085,6 +1085,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shake",
  "shaped-rustls",
  "subtle",
  "tempfile",

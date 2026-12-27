@@ -2,200 +2,31 @@
 // Ported from github.com/SUDOKU-ASCII/tsudoku (GPL-3.0). See ../THIRD-PARTY.md.
 
 use aws_lc_rs::signature::{ED25519_PUBLIC_KEY_LEN, Ed25519KeyPair, KeyPair};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::rngs::{OsRng, StdRng};
+use rand::{RngCore, SeedableRng};
+use shake::Shake256;
+use shake::digest::{ExtendableOutput, Update, XofReader};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const SHAKE256_RATE: usize = 136;
-
-const RC: [u64; 24] = [
-    0x0000_0000_0000_0001,
-    0x0000_0000_0000_8082,
-    0x8000_0000_0000_808a,
-    0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a,
-    0x0000_0000_0000_0088,
-    0x0000_0000_8000_8009,
-    0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b,
-    0x8000_0000_0000_008b,
-    0x8000_0000_0000_8089,
-    0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002,
-    0x8000_0000_0000_0080,
-    0x0000_0000_0000_800a,
-    0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8080,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8008,
-];
-
-const RHO: [u32; 24] = [
-    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
-
-const PI: [usize; 24] = [
-    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
-
-fn keccak_f1600(st: &mut [u64; 25]) {
-    for &rc in &RC {
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
-        }
-        for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-            for y in (0..25).step_by(5) {
-                st[y + x] ^= d;
-            }
-        }
-        let mut cur = st[1];
-        for i in 0..24 {
-            let j = PI[i];
-            let tmp = st[j];
-            st[j] = cur.rotate_left(RHO[i]);
-            cur = tmp;
-        }
-        for y in (0..25).step_by(5) {
-            let t = [st[y], st[y + 1], st[y + 2], st[y + 3], st[y + 4]];
-            for x in 0..5 {
-                st[y + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
-            }
-        }
-        st[0] ^= rc;
+pub fn shake256_xor(parts: &[&[u8]], dst: &mut [u8]) {
+    let mut hasher = Shake256::default();
+    for part in parts {
+        hasher.update(part);
     }
-}
-
-pub struct Shake256 {
-    state: [u64; 25],
-    buf: [u8; SHAKE256_RATE],
-    pos: usize,
-    squeezing: bool,
-}
-
-impl Default for Shake256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Shake256 {
-    pub fn new() -> Self {
-        Self {
-            state: [0u64; 25],
-            buf: [0u8; SHAKE256_RATE],
-            pos: 0,
-            squeezing: false,
-        }
-    }
-
-    pub fn absorb(&mut self, mut data: &[u8]) {
-        debug_assert!(!self.squeezing);
-        while !data.is_empty() {
-            let take = (SHAKE256_RATE - self.pos).min(data.len());
-            for i in 0..take {
-                self.buf[self.pos + i] ^= data[i];
-            }
-            self.pos += take;
-            data = &data[take..];
-            if self.pos == SHAKE256_RATE {
-                self.xor_buf_into_state();
-                keccak_f1600(&mut self.state);
-                self.buf = [0u8; SHAKE256_RATE];
-                self.pos = 0;
-            }
-        }
-    }
-
-    fn finalize(&mut self) {
-        self.buf[self.pos] ^= 0x1f;
-        self.buf[SHAKE256_RATE - 1] ^= 0x80;
-        self.xor_buf_into_state();
-        keccak_f1600(&mut self.state);
-        self.export_state_to_buf();
-        self.pos = 0;
-        self.squeezing = true;
-    }
-
-    pub fn squeeze_xor(&mut self, mut dst: &mut [u8]) {
-        if !self.squeezing {
-            self.finalize();
-        }
-        while !dst.is_empty() {
-            if self.pos == SHAKE256_RATE {
-                keccak_f1600(&mut self.state);
-                self.export_state_to_buf();
-                self.pos = 0;
-            }
-            let take = (SHAKE256_RATE - self.pos).min(dst.len());
-            for i in 0..take {
-                dst[i] ^= self.buf[self.pos + i];
-            }
-            self.pos += take;
-            dst = &mut dst[take..];
-        }
-    }
-
-    fn xor_buf_into_state(&mut self) {
-        for (i, chunk) in self.buf.chunks_exact(8).enumerate() {
-            self.state[i] ^= u64::from_le_bytes(chunk.try_into().unwrap());
-        }
-    }
-
-    fn export_state_to_buf(&mut self) {
-        for (i, chunk) in self.buf.chunks_exact_mut(8).enumerate() {
-            chunk.copy_from_slice(&self.state[i].to_le_bytes());
+    let mut reader = hasher.finalize_xof();
+    let mut block = [0u8; 136];
+    for chunk in dst.chunks_mut(block.len()) {
+        let n = chunk.len();
+        reader.read(&mut block[..n]);
+        for (d, &m) in chunk.iter_mut().zip(&block[..n]) {
+            *d ^= m;
         }
     }
 }
 
-#[derive(Clone)]
-pub struct Csprng {
-    words: [u64; 4],
-    idx: usize,
-}
-
-impl Default for Csprng {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Csprng {
-    pub fn new() -> Self {
-        let mut r = Self {
-            words: [0u64; 4],
-            idx: 4,
-        };
-        r.refill();
-        r
-    }
-
-    fn refill(&mut self) {
-        let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
-        for (i, chunk) in raw.chunks_exact(8).enumerate() {
-            self.words[i] = u64::from_le_bytes(chunk.try_into().unwrap());
-        }
-        self.idx = 0;
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        if self.idx >= 4 {
-            self.refill();
-        }
-        let v = self.words[self.idx];
-        self.idx += 1;
-        v
-    }
+pub fn new_rng() -> StdRng {
+    StdRng::from_rng(OsRng).expect("OS RNG available")
 }
 
 #[inline]

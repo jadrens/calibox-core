@@ -1941,15 +1941,19 @@ proxies:
 
     #[test]
     fn converts_sudoku_share_links() {
-        let link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?padding-rate=0.1&udp=off&low-entropy=true#hk-sudoku";
-        let out = convert(link, None, &Options::default()).unwrap();
+        let link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?padding-rate=0.1&udp=off&low-entropy=true#hk+sudoku%2601";
+        let bad_path_link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?httpht=%7B%22enable%22%3Atrue%2C%22host%22%3A%22https%3A%2F%2Fcdn.example.com%2Fsub%22%7D#bad-path";
+        let input = format!("{link}\n{bad_path_link}");
+        let out = convert(&input, None, &Options::default()).unwrap();
         let nodes = out.config["outbounds"].as_array().unwrap();
-        let node = nodes.iter().find(|n| n["name"] == "hk-sudoku").unwrap();
+        let node = nodes.iter().find(|n| n["name"] == "hk+sudoku&01").unwrap();
         assert_eq!(node["type"], json!("sudoku"));
         assert_eq!(node["server"], json!("203.0.113.7"));
         assert_eq!(node["port"], json!(443));
         assert_eq!(node["udp-mode"], json!("off"));
         assert_eq!(node["table-type"], json!("prefer-entropy"));
+        assert!(nodes.iter().all(|n| n["name"] != "bad-path"));
+        assert!(out.warnings.iter().any(|w| w.contains("bad-path")));
     }
 }
 

@@ -7,9 +7,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use calibox_sudoku::{derive_keys, generate_keys};
 use rand::{RngCore, rngs::OsRng};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const USAGE: &str = "calibox-core keygen [sudoku|reality|wireguard] [options]
@@ -26,59 +26,6 @@ enum Kind {
     Sudoku,
     Reality,
     Wireguard,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct SudokuOutput {
-    pub private_key: String,
-    pub public_key: String,
-    pub credential: String,
-    pub uid: String,
-}
-
-pub fn sudoku_from_raw(raw: [u8; 32]) -> Result<SudokuOutput> {
-    let secret = StaticSecret::from(raw);
-    let public = PublicKey::from(&secret);
-    let pub_bytes = *public.as_bytes();
-    ensure!(
-        pub_bytes.iter().fold(0u8, |a, &b| a | b) != 0,
-        "non-contributory X25519 private key"
-    );
-    let digest = Sha256::digest(raw);
-    let mut cred = [0u8; 40];
-    cred[..8].copy_from_slice(&digest[..8]);
-    cred[8..].copy_from_slice(&pub_bytes);
-    let mut uid = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut uid, "{b:02x}");
-    }
-    Ok(SudokuOutput {
-        private_key: URL_SAFE_NO_PAD.encode(raw),
-        public_key: URL_SAFE_NO_PAD.encode(pub_bytes),
-        credential: URL_SAFE_NO_PAD.encode(cred),
-        uid,
-    })
-}
-
-pub fn sudoku_derive(encoded_private_key: &str) -> Result<SudokuOutput> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(encoded_private_key.trim())
-        .map_err(|_| anyhow::anyhow!("invalid Sudoku private-key: expected 43-char base64url"))?;
-    let raw: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid Sudoku private-key: expected 32 bytes"))?;
-    sudoku_from_raw(raw)
-}
-
-pub fn sudoku_generate() -> SudokuOutput {
-    loop {
-        let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
-        if let Ok(out) = sudoku_from_raw(raw) {
-            return out;
-        }
-    }
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
@@ -121,8 +68,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     match kind.unwrap_or(Kind::Sudoku) {
         Kind::Sudoku => {
             let out = match resolved_input.as_deref() {
-                Some(k) => sudoku_derive(k)?,
-                None => sudoku_generate(),
+                Some(k) => derive_keys(k)?,
+                None => generate_keys(),
             };
             if as_json {
                 println!(
@@ -219,16 +166,19 @@ mod tests {
 
     #[test]
     fn sudoku_keygen_roundtrip_and_redaction() {
-        let generated = sudoku_generate();
-        let derived = sudoku_derive(&generated.private_key).unwrap();
-        assert_eq!(generated, derived);
+        let generated = generate_keys();
+        let derived = derive_keys(&generated.private_key).unwrap();
+        assert_eq!(generated.private_key, derived.private_key);
+        assert_eq!(generated.public_key, derived.public_key);
+        assert_eq!(generated.credential, derived.credential);
+        assert_eq!(generated.uid, derived.uid);
         assert_eq!(generated.private_key.len(), 43);
         assert_eq!(generated.public_key.len(), 43);
         assert_eq!(generated.credential.len(), 54);
         assert_eq!(generated.uid.len(), 16);
 
         let secret_probe = "super-secret-bad-key-material";
-        let err = sudoku_derive(secret_probe).unwrap_err().to_string();
+        let err = derive_keys(secret_probe).unwrap_err().to_string();
         assert!(!err.contains(secret_probe));
     }
 }

@@ -58,8 +58,16 @@ inbounds:
 
 **`httpmask.enable`**: `boolean`
 
-是否在同一 TCP 端口接受 `httpht` HTTP 封装请求．默认为 `false`．`httpmask` 在入站侧接受明文 HTTP/1.1 或 h2c；如需对外提供 HTTPS 或 HTTP/3，请在前端放置 Nginx、Caddy 或 CDN 终止 TLS 后反代到本入站．
+是否在同一 TCP 端口接受 `httpht` HTTP 封装请求．省略 `httpmask` 块时不启用；写下 `httpmask` 块时 `enable` 默认为 `true`．`httpmask` 在入站侧接受明文 HTTP/1.1；如需对外提供 HTTPS 或 HTTP/3，请在前端放置 Nginx、Caddy 或 CDN 终止 TLS 后反代到本入站．
 
 **`allow-udp`**: `boolean`
 
 是否允许转发客户端的 UDP 目标流量．默认为 `true`．
+
+**`tfo`**: `'off'` | `'on'` | `'auto'`
+
+监听套接字的 TCP Fast Open 设置．默认为 `'off'`．
+
+**`tcp-congestion`**: `string`
+
+TCP 拥塞控制算法（例如 `'bbr'`、`'cubic'`）．可选．

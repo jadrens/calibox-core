@@ -130,15 +130,18 @@ impl Packets {
     }
 
     pub fn encode(&self, msg: &[u8]) -> Vec<Vec<u8>> {
+        if msg.is_empty() {
+            return Vec::new();
+        }
         let mut tx = self.tx.lock();
+        let TxState { enc, id, plain } = &mut *tx;
         let mut out = Vec::new();
         if 1 + msg.len() <= self.room {
-            tx.plain.clear();
-            tx.plain.push(0);
-            tx.plain.extend_from_slice(msg);
+            plain.clear();
+            plain.push(0);
+            plain.extend_from_slice(msg);
             let mut wire = Vec::new();
-            let plain = tx.plain.clone();
-            tx.enc.append(&mut wire, &plain);
+            enc.append(&mut wire, plain);
             out.push(wire);
             return out;
         }
@@ -151,19 +154,18 @@ impl Packets {
             return out;
         }
         let piece = msg.len().div_ceil(n);
-        tx.id = tx.id.wrapping_add(1);
-        let id = tx.id;
+        *id = id.wrapping_add(1);
+        let msg_id = *id;
         out.reserve(n);
         for i in 0..n {
             let start = i * piece;
             let end = ((i + 1) * piece).min(msg.len());
-            tx.plain.clear();
-            tx.plain.push(((n << 4) | i) as u8);
-            tx.plain.extend_from_slice(&id.to_be_bytes());
-            tx.plain.extend_from_slice(&msg[start..end]);
+            plain.clear();
+            plain.push(((n << 4) | i) as u8);
+            plain.extend_from_slice(&msg_id.to_be_bytes());
+            plain.extend_from_slice(&msg[start..end]);
             let mut wire = Vec::new();
-            let plain = tx.plain.clone();
-            tx.enc.append(&mut wire, &plain);
+            enc.append(&mut wire, plain);
             out.push(wire);
         }
         out
@@ -182,6 +184,9 @@ impl Packets {
         }
         let b = &plain[..n];
         if b[0] == 0 {
+            if b.len() <= 1 {
+                return None;
+            }
             return Some(b[1..].to_vec());
         }
         let count = (b[0] >> 4) as usize;
@@ -211,6 +216,9 @@ impl Packets {
         }
         let completed = rx.pending.remove(&id)?;
         let total_len: usize = completed.parts[..count].iter().map(Vec::len).sum();
+        if total_len == 0 {
+            return None;
+        }
         let mut full = Vec::with_capacity(total_len);
         for part in &completed.parts[..count] {
             full.extend_from_slice(part);

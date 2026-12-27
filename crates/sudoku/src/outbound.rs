@@ -82,7 +82,7 @@ impl Outbound {
         let httpht = if httpmask_enabled {
             let hm = config.httpmask.as_ref().expect("httpmask enabled");
             Some(HttphtClient::new(
-                &config.server_key,
+                config.server_key.trim(),
                 config.server.clone(),
                 config.port,
                 config.effective_http_host(),
@@ -137,21 +137,6 @@ impl Outbound {
             {
                 sess.close();
             }
-        }
-    }
-
-    async fn reset_all(&self) {
-        for slot in &self.slots {
-            let mut guard = slot.lock().await;
-            if let Some(sess) = guard.take() {
-                sess.close();
-            }
-        }
-        if let Some(httpht) = &self.httpht {
-            httpht.reset().await;
-        }
-        if let Some(quic) = &self.quic {
-            quic.reset().await;
         }
     }
 
@@ -281,6 +266,5 @@ impl Handler for Outbound {
 impl Drop for Outbound {
     fn drop(&mut self) {
         self.close_all_sync();
-        let _ = Self::reset_all;
     }
 }

@@ -4,12 +4,14 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
+use rand::RngCore;
+use rand::rngs::StdRng;
 
 use super::grid::GRID_COUNT;
 use super::layout::{Layout, base93, group_via, le40, number, ranks};
 use super::packed::{Dir, Keys};
 use super::padder::Padder;
-use crate::crypto::{Csprng, below};
+use crate::crypto::{below, new_rng};
 
 #[derive(Clone)]
 pub struct Datagrams {
@@ -43,7 +45,7 @@ impl Datagrams {
     }
 
     pub fn encoder(self: &Arc<Self>, padding_rate: f64) -> DatagramEncoder {
-        let mut rng = Csprng::new();
+        let mut rng = new_rng();
         let x = rng.next_u64();
         DatagramEncoder {
             tables: Arc::clone(self),
@@ -130,7 +132,7 @@ impl Datagrams {
 
 pub struct DatagramEncoder {
     tables: Arc<Datagrams>,
-    rng: Csprng,
+    rng: StdRng,
     pd: Padder,
 }
 

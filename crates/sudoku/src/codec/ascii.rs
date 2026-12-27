@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use rand::RngCore;
+use rand::rngs::StdRng;
 
 use super::grid::{GRID_COUNT, Grid, grids};
 use super::layout::Layout;
 use super::padder::Padder;
 use super::stream::Stream;
-use crate::crypto::{Csprng, below};
+use crate::crypto::{below, new_rng};
 
 const IS_PAD: u8 = 64;
 const NOT_HINT: u8 = 0xff;
@@ -185,7 +187,7 @@ impl AsciiTable {
     }
 
     pub fn encoder(&self, layout: Layout, padding_rate: f64) -> AsciiEncoder<'_> {
-        let mut r = Csprng::new();
+        let mut r = new_rng();
         let x = r.next_u64();
         AsciiEncoder {
             table: self,
@@ -210,7 +212,7 @@ pub struct AsciiEncoder<'a> {
     table: &'a AsciiTable,
     layout: Layout,
     lead: bool,
-    rng: Csprng,
+    rng: StdRng,
     pad: Padder,
 }
 

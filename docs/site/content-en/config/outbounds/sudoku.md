@@ -62,7 +62,7 @@ Uplink padding symbol rate in `[0, 1]`. Default value is `0`.
 
 **`table-type`**: `'prefer-ascii'` | `'prefer-entropy'`
 
-Wire byte layout. Default value is `'prefer-ascii'` (alias `prefer_ascii`). `'prefer-entropy'` (alias `prefer_entropy`) uses the low-entropy ASCII layout for both the handshake and session data; the server detects either layout automatically.
+Wire byte layout. Default value is `'prefer-ascii'`. `'prefer-entropy'` uses the low-entropy ASCII layout for both the handshake and session data; the server detects either layout automatically.
 
 **`httpmask`**: `object`
 
@@ -74,4 +74,12 @@ Optional HTTP tunnel (`httpht`):
 
 **`tls`**: `object`
 
-Client TLS verification options when `httpmask.tls` is `true`: `server-name`, `alpn`, `ca-file`, `ca`, `pin-sha256`, `client-cert-file`, `client-key-file`, `ech-config`, `disable-sni`, and `disable-cert-verify`.
+Client TLS verification options when `httpmask.tls` is `true`: `server-name`, `alpn`, `ca-file`, `ca`, `pin-sha256`, `client-cert-file`, `client-key-file`, `client-cert`, `client-key`, `ech-config`, `disable-sni`, and `disable-cert-verify`.
+
+**`allow-udp`**: `boolean`
+
+Allow UDP relay over this outbound. Default value is `true`.
+
+**`tfo`**: `'off'` | `'on'` | `'auto'` / **`happy-eyeballs`**: `object` / **`tcp-congestion`**: `string`
+
+TCP Fast Open, Happy Eyeballs, and TCP congestion control settings for outbound connections. Optional.

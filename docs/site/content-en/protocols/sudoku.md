@@ -21,7 +21,7 @@ It interoperates with official `tsudoku` and Mihomo's Sudoku v2 implementation.
 - **HTTP mask (`httpmask`)**: Tunnels sessions over HTTP/1.1, HTTP/2, or HTTP/3 requests when traversing reverse proxies or CDNs.
 - **Silent probe fallback (`fallback`)**: When a connection fails authentication, clock-skew checks, or replay detection, the server sends no bytes of its own and relays the buffered prefix and remaining stream directly to `fallback`.
 
-> Note: Sudoku clue encoding and padding add fixed bandwidth and CPU overhead (at least `1.25x` on session data before `padding-rate`). Keep system clocks on both ends within 60 seconds. No encoding scheme can guarantee resistance against every network censor.
+> Note: Sudoku clue encoding and padding add fixed bandwidth and CPU overhead (at least `1.25x` on session data before `padding-rate`). Keep system clocks on both ends within 120 seconds. No encoding scheme can guarantee resistance against every network censor.
 
 ## Generating Keys
 
