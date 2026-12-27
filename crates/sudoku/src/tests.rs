@@ -441,6 +441,56 @@ fn transcript_absorb_two_matches_single_hash_input() {
     assert_ne!(t_two.h, t_split.h);
 }
 
+#[tokio::test]
+async fn stream_client_handshake_is_zero_rtt_against_silent_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv_keys = generate_keys();
+    let user_a = generate_keys();
+    let server = ServerHandshake::new(
+        &srv_keys.private_key,
+        &[(user_a.credential.clone(), 0)],
+        0.1,
+    )
+    .unwrap();
+    let client = ClientHandshake::new(
+        &srv_keys.public_key,
+        &user_a.private_key,
+        0.1,
+        Layout::Dense,
+    )
+    .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+    // Server accepts the hello without sending its reply until the client sends
+    // application data (mirrors upstream tsudoku server 0-RTT behavior).
+    let srv_task = tokio::spawn(async move {
+        let (mut srv_stream, _acc) = crate::conn::SessionStream::accept_server(server_io, &server)
+            .await
+            .map_err(|(e, _, _)| e)
+            .unwrap();
+        let mut buf = [0u8; 5];
+        srv_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        srv_stream.write_all(b"world").await.unwrap();
+        srv_stream.flush().await.unwrap();
+    });
+
+    let mut cli_stream = crate::conn::SessionStream::connect_client(client_io, &client).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        cli_stream.write_all(b"hello").await.unwrap();
+        cli_stream.flush().await.unwrap();
+        let mut reply = [0u8; 5];
+        cli_stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"world");
+    })
+    .await
+    .expect("0-RTT client handshake must not deadlock waiting for server hello before write");
+
+    srv_task.await.unwrap();
+}
+
 // ============================================================================
 // 4. End-to-End Transport Tests (TCP, UoT, Native UDP QUIC, httpht H1/H2/H3,
 //    Fallback, Multi-User, Bulk Bidirectional Transfer, Half-Close, Cancel)

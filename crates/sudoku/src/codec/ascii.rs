@@ -259,6 +259,40 @@ impl AsciiEncoder<'_> {
     }
 }
 
+pub struct AsciiDecoderState {
+    layout: Layout,
+    set: GridSet,
+    hint: usize,
+}
+
+impl AsciiDecoderState {
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            set: GridSet::default(),
+            hint: 0,
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        table: &AsciiTable,
+        dst: &mut [u8],
+        src: &[u8],
+    ) -> Result<(usize, usize)> {
+        let mut dec = AsciiDecoder {
+            table,
+            layout: self.layout,
+            set: self.set,
+            hint: self.hint,
+        };
+        let res = dec.decode(dst, src);
+        self.set = dec.set;
+        self.hint = dec.hint;
+        res
+    }
+}
+
 pub struct AsciiDecoder<'a> {
     table: &'a AsciiTable,
     layout: Layout,

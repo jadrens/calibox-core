@@ -1,26 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ported from github.com/SUDOKU-ASCII/tsudoku/session/conn.go (GPL-3.0).
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use anyhow::{Context as _, Result};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use anyhow::Result;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tracing::warn;
 
 use crate::codec::{Dir, Keys, Layout, PackedDecoder, PackedEncoder};
 use crate::handshake::{
     AcceptedSession, CLIENT_HELLO_TIMEOUT, ClientHandshake, ProbeReader, ServerHandshake,
+    ServerHelloVerifier,
 };
 
 const MAX_WRITE_CHUNK: usize = 32 * 1024;
 const MAX_OUT_BUF: usize = 64 * 1024;
 const READ_SCRATCH: usize = 32 * 1024;
 
+struct PendingClientState {
+    verifier: ServerHelloVerifier,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    c2s: [u8; 32],
+    layout: Layout,
+}
+
 pub struct SessionStream<S> {
     inner: S,
     enc: PackedEncoder,
     dec: PackedDecoder,
+    pending_hello: Option<PendingClientState>,
     out_buf: Vec<u8>,
     out_pos: usize,
     raw_in: Vec<u8>,
@@ -32,31 +43,27 @@ pub struct SessionStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SessionStream<S> {
-    pub async fn connect_client(mut inner: S, hs: &ClientHandshake) -> Result<(Self, [u8; 32])> {
-        let pending = hs.start_hello(255)?;
-        tokio::time::timeout(CLIENT_HELLO_TIMEOUT, async {
-            inner
-                .write_all(&pending.wire_hello)
-                .await
-                .context("sudoku: write client hello")?;
-            inner.flush().await.context("sudoku: flush client hello")?;
-            hs.verify_server_hello_stream(&pending, &mut inner).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("sudoku: client handshake timed out"))?
-        .map(|verified| {
-            let keys = Keys {
-                up: &pending.c2s,
-                down: &verified.s2c,
-            };
-            let layout = hs.layout();
-            let enc = PackedEncoder::new(keys, Dir::Up, layout, hs.padding_rate());
-            let dec = PackedDecoder::new(keys, Dir::Down, layout);
-            (
-                Self::from_parts(inner, enc, dec, Vec::new(), verified.rest),
-                verified.export,
-            )
-        })
+    /// Starts a client session without blocking on the server hello (0-RTT).
+    /// The client hello is queued in `out_buf` so it travels with the first write,
+    /// and the server hello is verified lazily on the first read.
+    pub fn connect_client(inner: S, hs: &ClientHandshake) -> Result<Self> {
+        let (wire_hello, c2s, verifier) = hs.start_hello_verifier(255)?;
+        let zero = [0u8; 32];
+        let keys = Keys {
+            up: &c2s,
+            down: &zero,
+        };
+        let layout = hs.layout();
+        let enc = PackedEncoder::new(keys, Dir::Up, layout, hs.padding_rate());
+        let dec = PackedDecoder::new(keys, Dir::Down, layout);
+        let mut s = Self::from_parts(inner, enc, dec, wire_hello, Vec::new());
+        s.pending_hello = Some(PendingClientState {
+            verifier,
+            deadline: Box::pin(tokio::time::sleep(CLIENT_HELLO_TIMEOUT)),
+            c2s,
+            layout,
+        });
+        Ok(s)
     }
 
     pub async fn accept_server(
@@ -130,6 +137,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionStream<S> {
             inner,
             enc,
             dec,
+            pending_hello: None,
             out_buf: initial_out,
             out_pos: 0,
             raw_in: initial_raw_in,
@@ -234,6 +242,79 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SessionStream<S> {
         }
 
         loop {
+            if this.pending_hello.is_some() {
+                if this.raw_pos < this.raw_in.len() {
+                    let feed_res = {
+                        let pending = this.pending_hello.as_mut().expect("checked");
+                        pending.verifier.feed(&this.raw_in[this.raw_pos..])
+                    };
+                    match feed_res {
+                        Ok((used, Some(s2c))) => {
+                            this.raw_pos += used;
+                            if this.raw_pos >= this.raw_in.len() {
+                                this.raw_in.clear();
+                                this.raw_pos = 0;
+                            }
+                            let pending = this.pending_hello.take().expect("checked");
+                            let keys = Keys {
+                                up: &pending.c2s,
+                                down: &s2c,
+                            };
+                            this.dec = PackedDecoder::new(keys, Dir::Down, pending.layout);
+                        }
+                        Ok((used, None)) => {
+                            this.raw_pos += used;
+                            if this.raw_pos >= this.raw_in.len() {
+                                this.raw_in.clear();
+                                this.raw_pos = 0;
+                            }
+                        }
+                        Err(err) => {
+                            this.pending_hello = None;
+                            warn!("sudoku: client handshake verification failed: {err}");
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                err.to_string(),
+                            )));
+                        }
+                    }
+                }
+                if this.pending_hello.is_some() {
+                    if this.eof {
+                        this.pending_hello = None;
+                        warn!("sudoku: unexpected EOF awaiting server hello");
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "sudoku: unexpected EOF awaiting server hello",
+                        )));
+                    }
+                    let pending = this.pending_hello.as_mut().expect("checked");
+                    if pending.deadline.as_mut().poll(cx).is_ready() {
+                        this.pending_hello = None;
+                        warn!("sudoku: client handshake timed out awaiting server hello");
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "sudoku: client handshake timed out",
+                        )));
+                    }
+                    let mut scratch = [0u8; READ_SCRATCH];
+                    let mut rbuf = ReadBuf::new(&mut scratch);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                        Poll::Ready(Ok(())) => {
+                            let filled = rbuf.filled();
+                            if filled.is_empty() {
+                                this.eof = true;
+                            } else {
+                                this.raw_in.extend_from_slice(filled);
+                            }
+                            continue;
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+
             if let Err(err) = this.decode_available_raw() {
                 if this.drain_plain(buf) > 0 {
                     this.pending_err = Some(err);

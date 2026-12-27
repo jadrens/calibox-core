@@ -11,8 +11,9 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tracing::{debug, warn};
 
-use crate::codec::{AsciiDecoder, AsciiTable, Layout, layout_of};
+use crate::codec::{AsciiDecoder, AsciiDecoderState, AsciiTable, Layout, layout_of};
 use crate::crypto::{Shake256, random_bytes, x25519_dh, x25519_public};
 use crate::keys::{Credential, PrivateKey, PublicKey, Uid};
 
@@ -195,6 +196,84 @@ pub struct VerifiedServerHello {
     pub rest: Vec<u8>,
 }
 
+pub struct ServerHelloVerifier {
+    down: AsciiTable,
+    user_priv: [u8; 32],
+    e_priv: [u8; 32],
+    transcript: Transcript,
+    dec: AsciiDecoderState,
+    header: [u8; 34],
+    header_got: usize,
+    k3: Option<[u8; 32]>,
+    body: Vec<u8>,
+    body_got: usize,
+}
+
+impl ServerHelloVerifier {
+    pub fn feed(&mut self, src: &[u8]) -> Result<(usize, Option<[u8; 32]>)> {
+        let mut total_used = 0usize;
+        if self.header_got < self.header.len() {
+            let (n, used) =
+                self.dec
+                    .decode(&self.down, &mut self.header[self.header_got..], src)?;
+            self.header_got += n;
+            total_used += used;
+            if self.header_got < self.header.len() {
+                return Ok((total_used, None));
+            }
+            let mut f_pub = [0u8; 32];
+            f_pub.copy_from_slice(&self.header[..32]);
+            self.transcript.absorb(&f_pub);
+            let (Some(ee), Some(se)) = (
+                x25519_dh(&self.e_priv, &f_pub),
+                x25519_dh(&self.user_priv, &f_pub),
+            ) else {
+                warn!("sudoku: client handshake rejected (invalid server ephemeral key)");
+                bail!("sudoku: handshake failed");
+            };
+            self.transcript.mix(&ee);
+            let k3 = self.transcript.mix(&se);
+            self.transcript.absorb(&self.header[32..34]);
+            let mut head = [self.header[32], self.header[33]];
+            shake_xor(&k3, "head", &mut head);
+            let ext_len = u16::from_be_bytes(head) as usize;
+            if ext_len > MAX_BODY {
+                warn!("sudoku: client handshake rejected (server extension too large: {ext_len})");
+                bail!("sudoku: handshake failed");
+            }
+            self.k3 = Some(k3);
+            self.body = vec![0u8; ext_len + TAG_SIZE];
+        }
+
+        if let Some(k3) = self.k3
+            && self.body_got < self.body.len()
+        {
+            let rem = &src[total_used..];
+            if !rem.is_empty() {
+                let (n, used) =
+                    self.dec
+                        .decode(&self.down, &mut self.body[self.body_got..], rem)?;
+                self.body_got += n;
+                total_used += used;
+            }
+            if self.body_got < self.body.len() {
+                return Ok((total_used, None));
+            }
+            let ext_len = self.body.len() - TAG_SIZE;
+            let expected_tag = self.transcript.tag(&k3, &self.body[..ext_len]);
+            if !bool::from(expected_tag.ct_eq(&self.body[ext_len..])) {
+                warn!("sudoku: client handshake rejected (server hello tag mismatch)");
+                bail!("sudoku: handshake failed");
+            }
+            self.transcript.absorb(&self.body);
+            debug!("sudoku: client server-hello verified (ext_len={ext_len})");
+            return Ok((total_used, Some(self.transcript.key("s2c"))));
+        }
+
+        Ok((total_used, None))
+    }
+}
+
 impl ClientHandshake {
     pub fn new(
         server_key: &str,
@@ -227,6 +306,26 @@ impl ClientHandshake {
 
     pub fn padding_rate(&self) -> f64 {
         self.rate
+    }
+
+    pub fn start_hello_verifier(
+        &self,
+        max_pad: usize,
+    ) -> Result<(Vec<u8>, [u8; 32], ServerHelloVerifier)> {
+        let pending = self.start_hello(max_pad)?;
+        let verifier = ServerHelloVerifier {
+            down: AsciiTable::new(&self.server_pub, "tsudoku ascii down"),
+            user_priv: *self.user_priv.as_bytes(),
+            e_priv: pending.e_priv,
+            transcript: pending.transcript,
+            dec: AsciiDecoderState::new(self.layout),
+            header: [0u8; 34],
+            header_got: 0,
+            k3: None,
+            body: Vec::new(),
+            body_got: 0,
+        };
+        Ok((pending.wire_hello, pending.c2s, verifier))
     }
 
     pub fn start_hello(&self, max_pad: usize) -> Result<PendingClientHello> {
@@ -557,9 +656,11 @@ impl ServerHandshake {
         uid_bytes.copy_from_slice(&head[..8]);
         let body_len = u16::from_be_bytes([head[8], head[9]]) as usize;
         let Some(user) = self.users.get(&Uid(uid_bytes)) else {
+            debug!("sudoku: server handshake rejected (unknown user)");
             bail!("sudoku: handshake failed");
         };
         if !(8..=MAX_BODY).contains(&body_len) {
+            debug!("sudoku: server handshake rejected (invalid body len: {body_len})");
             bail!("sudoku: handshake failed");
         }
         let k2 = t.mix(&user.ss);
@@ -581,6 +682,7 @@ impl ServerHandshake {
         let body_len = body_and_tag.len() - TAG_SIZE;
         let expected_tag = t.tag(k2, &body_and_tag[..body_len]);
         if !bool::from(expected_tag.ct_eq(&body_and_tag[body_len..])) {
+            debug!("sudoku: server handshake rejected (client hello tag mismatch)");
             bail!("sudoku: handshake failed");
         }
         t.absorb(body_and_tag);
@@ -588,9 +690,11 @@ impl ServerHandshake {
         let sent_ms = u64::from_be_bytes(body_and_tag[..8].try_into().unwrap()) as i64;
         let diff_ms = now_unix_ms().saturating_sub(sent_ms);
         if !(-MAX_SKEW_MS..=MAX_SKEW_MS).contains(&diff_ms) {
+            debug!("sudoku: server handshake rejected (clock skew {diff_ms}ms)");
             bail!("sudoku: handshake failed");
         }
         if self.replay.check_and_record(&e_pub[..16]) {
+            debug!("sudoku: server handshake rejected (replayed client hello)");
             bail!("sudoku: handshake failed");
         }
         let c2s = t.key("c2s");

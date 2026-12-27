@@ -9,7 +9,7 @@ pub mod packed;
 pub mod padder;
 pub mod stream;
 
-pub use ascii::{AsciiDecoder, AsciiEncoder, AsciiTable, layout_of};
+pub use ascii::{AsciiDecoder, AsciiDecoderState, AsciiEncoder, AsciiTable, layout_of};
 pub use datagram::{DatagramEncoder, Datagrams};
 pub use grid::{GRID_COUNT, Grid, grids};
 pub use layout::{ALPHABET, Layout, TEMPLATES};

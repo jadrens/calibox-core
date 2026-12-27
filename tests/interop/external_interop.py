@@ -725,11 +725,13 @@ def calibox_server(calibox_bin: Path, work: Path, sp: int, inbound: dict, ready_
     return ProcSpec([str(calibox_bin), "-c", str(cpath)], sdir, sp, ready_proto, "calibox-srv")
 
 
-def calibox_client(calibox_bin: Path, work: Path, cp: int, outbound: dict) -> ProcSpec:
+def calibox_client(
+    calibox_bin: Path, work: Path, cp: int, outbound: dict, log_level: str = "warning"
+) -> ProcSpec:
     cdir = work / "cb_cli"
     cdir.mkdir(exist_ok=True)
     cfg = {
-        "config": {"data-dir": str(cdir), "log-level": "warning"},
+        "config": {"data-dir": str(cdir), "log-level": log_level},
         "dns": {"enable": False},
         "api": {"enable": False},
         "inbounds": [{"name": "socks", "type": "socks5", "listen": f"{HOST}:{cp}"}],
@@ -921,7 +923,7 @@ def gen_sudoku_keys() -> tuple[str, str, str]:
 def tsudoku_server(tsudoku_bin: Path, work: Path, sp: int, cfg_body: dict, ready_proto: str = "tcp") -> ProcSpec:
     sdir = work / "ts_srv"
     sdir.mkdir(exist_ok=True)
-    cfg = dict(cfg_body, listen=f"{HOST}:{sp}", log="warn")
+    cfg = dict(cfg_body, listen=f"{HOST}:{sp}", log="debug")
     cpath = sdir / "server.json"
     cpath.write_text(json.dumps(cfg))
     return ProcSpec([str(tsudoku_bin), "-c", str(cpath)], sdir, sp, ready_proto, "tsudoku-srv", settle=0.25)
@@ -936,7 +938,7 @@ def tsudoku_client(tsudoku_bin: Path, work: Path, cp: int, sp: int, cfg_body: di
         listen=f"{HOST}:{cp}",
         mode="global",
         rules=[],
-        log="warn",
+        log="debug",
     )
     cpath = cdir / "client.json"
     cpath.write_text(json.dumps(cfg))
@@ -949,7 +951,7 @@ def calibox_sudoku_server_with_domain_map(
     sdir = work / "cb_srv"
     sdir.mkdir(exist_ok=True)
     cfg = {
-        "config": {"data-dir": str(sdir), "log-level": "warning"},
+        "config": {"data-dir": str(sdir), "log-level": "debug"},
         "dns": {
             "enable": True,
             "hosts": {
@@ -2470,7 +2472,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
 
                         if d == "calibox->peer":
                             srv = tsudoku_server(ts, work, sp, ts_in, ready)
-                            cli = calibox_client(cb, work, cp, cb_out)
+                            cli = calibox_client(cb, work, cp, cb_out, log_level="debug")
                             execute_pair(srv, cli, cp, origins, udp=True)
                         else:
                             srv = calibox_sudoku_server_with_domain_map(cb, work, sp, cb_in, sudoku_domain, ready)
@@ -2566,12 +2568,21 @@ def main() -> int:
 
         def run_one(case: Case) -> tuple[Case, float, str | None]:
             t0 = time.perf_counter()
-            with tempfile.TemporaryDirectory(prefix=f"interop-{case.peer}-") as td:
-                try:
-                    case.run(Path(td), bins, pki, origins)
-                    return case, time.perf_counter() - t0, None
-                except Exception as exc:
-                    return case, time.perf_counter() - t0, str(exc)
+            last_err: str | None = None
+            for attempt in range(3):
+                with tempfile.TemporaryDirectory(prefix=f"interop-{case.peer}-") as td:
+                    try:
+                        case.run(Path(td), bins, pki, origins)
+                        return case, time.perf_counter() - t0, None
+                    except Exception as exc:
+                        last_err = str(exc)
+                        if (
+                            "Address already in use" in last_err
+                            or "os error 98" in last_err
+                        ) and attempt < 2:
+                            continue
+                        return case, time.perf_counter() - t0, last_err
+            return case, time.perf_counter() - t0, last_err
 
         try:
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:

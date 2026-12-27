@@ -158,14 +158,27 @@ impl Outbound {
     async fn dial_mux_session(&self) -> Result<Arc<MuxSession>> {
         if let Some(httpht) = &self.httpht {
             let carrier = httpht.open_stream();
-            let (session_stream, _) = SessionStream::connect_client(carrier, &self.hs).await?;
+            let session_stream = SessionStream::connect_client(carrier, &self.hs).map_err(|e| {
+                tracing::warn!(
+                    "sudoku outbound '{}' httpht handshake init failed: {e}",
+                    self.name
+                );
+                e
+            })?;
             Ok(MuxSession::client(session_stream))
         } else {
             let tcp = self
                 .upstream
                 .tcp(&self.config.server, self.config.port, &self.connect_opts)
-                .await?;
-            let (session_stream, _) = SessionStream::connect_client(tcp, &self.hs).await?;
+                .await
+                .map_err(|e| {
+                    tracing::warn!("sudoku outbound '{}' TCP dial failed: {e}", self.name);
+                    e
+                })?;
+            let session_stream = SessionStream::connect_client(tcp, &self.hs).map_err(|e| {
+                tracing::warn!("sudoku outbound '{}' handshake init failed: {e}", self.name);
+                e
+            })?;
             Ok(MuxSession::client(session_stream))
         }
     }
