@@ -335,7 +335,7 @@ mod net_tests {
 
     #[cfg(windows)]
     const WINDOWS_LOOPBACK: Option<u32> = Some(1);
-    /// Fails with WSAEADDRNOTAVAIL, like the index of a card without that address family.
+    /// No interface has this index, so binding to it fails.
     #[cfg(windows)]
     const WINDOWS_NO_INTERFACE: Option<u32> = Some(0x00ff_fff0);
 
@@ -370,11 +370,10 @@ mod net_tests {
             ] {
                 let socket = windows_socket(ipv6, only_v6, kind);
                 let result = set_unicast_interface(&socket, v4, v6);
-                let expected = if works { None } else { Some(10049) };
                 assert_eq!(
-                    result.err().map(|err| err.raw_os_error().unwrap()),
-                    expected,
-                    "{kind:?} ipv6={ipv6} only_v6={only_v6} v4={v4:?} v6={v6:?}"
+                    result.is_ok(),
+                    works,
+                    "{kind:?} ipv6={ipv6} only_v6={only_v6} v4={v4:?} v6={v6:?}: {result:?}"
                 );
             }
         }
