@@ -183,7 +183,7 @@ impl Receiver {
         }
     }
 
-    async fn decode(&mut self, mut frame: &[u8]) -> Result<Option<Packet>> {
+    pub(crate) async fn decode(&mut self, mut frame: &[u8]) -> Result<Option<Packet>> {
         ensure!(frame.len() >= 9, "truncated HY2 UDP header");
         let session = frame.get_u32();
         let packet_id = frame.get_u16();

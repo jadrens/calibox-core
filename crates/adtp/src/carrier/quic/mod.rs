@@ -333,3 +333,41 @@ impl PacketCarrier for QuicCarrier {
         }))
     }
 }
+
+#[doc(hidden)]
+pub(crate) fn fuzz_entry(data: &[u8]) {
+    let _ = packet::is_long(data);
+    let _ = packet::connection_ids_of(data);
+    if let Some(long) = packet::parse_long(data) {
+        let dcid = &data[long.dcid.clone()];
+        let keys_c = packet::InitialKeys::client(dcid);
+        let _ = keys_c.open(data, long.body.clone());
+        let keys_s = packet::InitialKeys::server(dcid);
+        let _ = keys_s.open(data, long.body);
+    }
+    for f in packet::frames(data).take(64) {
+        if f.is_none() {
+            break;
+        }
+    }
+    let mut cs = crypto_stream::CryptoStream::default();
+    let _ = cs.add(data);
+    let _ = cs.message();
+
+    let _ = tls::read_client_hello(data);
+    if data.len() <= 4096 {
+        let _ = tls::ServerHello::parse(data.to_vec());
+    }
+
+    let veil = veil::Veil::new(&[0x5A; 32], true);
+    let mut scratch = data.to_vec();
+    let _ = veil.open(b"fuzzdcid", &mut scratch);
+    let mut scratch2 = data.to_vec();
+    let _ = veil.unhide(b"fuzzdcid", &mut scratch2);
+    let mut scratch3 = data.to_vec();
+    let _ = veil.open_short(&mut scratch3, CID);
+
+    if data.len() <= 4096 {
+        let _ = shape::Shape::read(&[data.to_vec()], &[0x42; CID]);
+    }
+}

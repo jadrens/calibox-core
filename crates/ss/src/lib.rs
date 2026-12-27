@@ -750,3 +750,38 @@ mod tests {
         Ok(())
     }
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let mut address = data;
+        let _ = poll_once(calibox_transport::AddressFormat::SOCKS.read(&mut address));
+
+        for with_addr in [false, true] {
+            let mut rest = data;
+            for _ in 0..16 {
+                match uot::try_parse_frame(rest, with_addr) {
+                    Ok(Some((consumed, _, _))) if consumed > 0 && consumed <= rest.len() => {
+                        rest = &rest[consumed..];
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}

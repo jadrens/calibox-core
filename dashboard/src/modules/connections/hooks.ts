@@ -11,6 +11,7 @@ import { retrieveGroupNamesFrom } from '~/modules/proxies/utils';
 import { RULES_QUERY_KEY } from '~/modules/rules/hooks';
 import {
   closedConnectionsState,
+  connectionsBackendKeyAtom,
   connectionsState,
   connectionsTotalState,
   FormattedConn,
@@ -66,16 +67,40 @@ export function useConnectionsStream(apiConfig: ClashAPIConfig, sourceMap: Sourc
   const [closedConns, setClosedConns] = useAtom(closedConnectionsState);
   const [isRefreshPaused, setIsRefreshPaused] = useAtom(isRefreshPausedState);
   const [total, setTotal] = useAtom(connectionsTotalState);
+  const [backendKey, setBackendKey] = useAtom(connectionsBackendKeyAtom);
   const [reConnectCount, setReConnectCount] = useState(0);
   const prevConnsRef = useRef<FormattedConn[]>(conns);
+  const isRefreshPausedRef = useRef(isRefreshPaused);
+  isRefreshPausedRef.current = isRefreshPaused;
+  const sourceMapRef = useRef(sourceMap);
+  sourceMapRef.current = sourceMap;
+  const apiConfigRef = useRef(apiConfig);
+  apiConfigRef.current = apiConfig;
+  const nextBackendKey = `${apiConfig.baseURL}|${apiConfig.secret ?? ''}`;
+
+  useEffect(() => {
+    if (backendKey !== null && backendKey !== nextBackendKey) {
+      prevConnsRef.current = [];
+      setConns([]);
+      setClosedConns([]);
+      setTotal({ download: 0, upload: 0 });
+    }
+    if (backendKey !== nextBackendKey) {
+      setBackendKey(nextBackendKey);
+    }
+  }, [backendKey, nextBackendKey, setBackendKey, setClosedConns, setConns, setTotal]);
 
   const toggleIsRefreshPaused = useCallback(() => {
-    setIsRefreshPaused((value) => !value);
+    setIsRefreshPaused((value) => {
+      const next = !value;
+      isRefreshPausedRef.current = next;
+      return next;
+    });
   }, [setIsRefreshPaused]);
 
   const closeAllConnections = useCallback(() => {
-    connAPI.closeAllConnections(apiConfig);
-  }, [apiConfig]);
+    connAPI.closeAllConnections(apiConfigRef.current);
+  }, []);
 
   const read = useCallback(
     ({
@@ -92,13 +117,13 @@ export function useConnectionsStream(apiConfig: ClashAPIConfig, sourceMap: Sourc
       // connections are still detected against it on the first message after
       // resuming (speeds may spike for that one tick since the byte delta
       // spans the whole gap)
-      if (isRefreshPaused || document.hidden) return;
+      if (isRefreshPausedRef.current || document.hidden) return;
 
       const prevConnsKv = arrayToIdKv(prevConnsRef.current);
       const now = Date.now();
       const nextConnections =
         connections?.map((item: ConnectionItem) =>
-          formatConnectionDataItem(item, prevConnsKv, now, sourceMap),
+          formatConnectionDataItem(item, prevConnsKv, now, sourceMapRef.current),
         ) ?? [];
 
       const nextIds = new Set<string>();
@@ -123,12 +148,12 @@ export function useConnectionsStream(apiConfig: ClashAPIConfig, sourceMap: Sourc
         setConns(nextConnections);
       }
     },
-    [isRefreshPaused, setClosedConns, setConns, setTotal, sourceMap],
+    [setClosedConns, setConns, setTotal],
   );
 
   useEffect(() => {
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = connAPI.fetchData(apiConfig, read, () => {
+    const unsubscribe = connAPI.fetchData(apiConfigRef.current, read, () => {
       retryTimer = setTimeout(() => {
         setReConnectCount((prev) => prev + 1);
       }, 1000);
@@ -137,7 +162,7 @@ export function useConnectionsStream(apiConfig: ClashAPIConfig, sourceMap: Sourc
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       unsubscribe?.();
     };
-  }, [apiConfig, read, reConnectCount]);
+  }, [nextBackendKey, read, reConnectCount]);
 
   return {
     conns,

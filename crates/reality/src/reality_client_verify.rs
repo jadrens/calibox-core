@@ -43,7 +43,15 @@ pub fn extract_certificate_der(certificate_message: &[u8]) -> io::Result<&[u8]> 
         ));
     }
     let context_len = certificate_message[pos] as usize;
-    pos += 1 + context_len;
+    pos = pos
+        .checked_add(1 + context_len)
+        .filter(|&p| p <= certificate_message.len())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Certificate message truncated at context",
+            )
+        })?;
 
     // certificate_list length (3 bytes)
     if pos + 3 > certificate_message.len() {
@@ -52,16 +60,25 @@ pub fn extract_certificate_der(certificate_message: &[u8]) -> io::Result<&[u8]> 
             "Certificate message truncated at list length",
         ));
     }
-    let _list_len = u32::from_be_bytes([
+    let list_len = u32::from_be_bytes([
         0,
         certificate_message[pos],
         certificate_message[pos + 1],
         certificate_message[pos + 2],
     ]) as usize;
     pos += 3;
+    let list_end = pos
+        .checked_add(list_len)
+        .filter(|&end| end <= certificate_message.len())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Certificate list extends past Certificate message",
+            )
+        })?;
 
     // First certificate entry: cert_data length (3 bytes)
-    if pos + 3 > certificate_message.len() {
+    if pos + 3 > list_end {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Certificate message truncated at cert length",
@@ -75,14 +92,17 @@ pub fn extract_certificate_der(certificate_message: &[u8]) -> io::Result<&[u8]> 
     ]) as usize;
     pos += 3;
 
-    if pos + cert_len > certificate_message.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Certificate message truncated at cert data",
-        ));
-    }
+    let cert_end = pos
+        .checked_add(cert_len)
+        .filter(|&end| end <= list_end)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Certificate message truncated at cert data",
+            )
+        })?;
 
-    Ok(&certificate_message[pos..pos + cert_len])
+    Ok(&certificate_message[pos..cert_end])
 }
 
 /// Verify the HMAC signature embedded in the REALITY certificate
@@ -338,4 +358,23 @@ pub fn verify_certificate_mldsa65(
             "Certificate ML-DSA-65 verification failed",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_certificate_der_rejects_cert_overflowing_declared_list() {
+        // Handshake type 0x0b (Certificate), body len 12, context len 0,
+        // certificate_list_len = 4, but cert_len = 6 (overflows list_end while fitting buffer).
+        let msg = [
+            0x0b, 0x00, 0x00, 12,   // handshake header
+            0x00, // request context len = 0
+            0x00, 0x00, 0x04, // certificate_list_len = 4
+            0x00, 0x00, 0x06, // cert_len = 6 (> 4 - 3)
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        ];
+        assert!(extract_certificate_der(&msg).is_err());
+    }
 }

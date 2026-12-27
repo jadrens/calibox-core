@@ -44,6 +44,12 @@ impl Seed {
             ..Self::default()
         }
     }
+    pub(crate) fn with_scheme(scheme: Vec<String>) -> Self {
+        Self {
+            scheme,
+            ..Self::default()
+        }
+    }
     pub fn checked(mut self) -> Result<Self> {
         ensure!(
             self.packets <= 64 && (self.packets > 0 || !self.scheme.is_empty()),

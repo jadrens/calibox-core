@@ -1499,3 +1499,55 @@ mod tests {
         Ok(())
     }
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+    use hickory_proto::op::Message;
+    use std::time::Duration;
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let _ = server::failure_response(data);
+        if let Ok(msg) = Message::from_vec(data) {
+            for strategy in [
+                DnsLabStrategy::DeepPointerChain,
+                DnsLabStrategy::ForwardPointer,
+                DnsLabStrategy::PaddingForwardPointer,
+                DnsLabStrategy::DomainInEdns0,
+                DnsLabStrategy::SplitLabelsPointer,
+                DnsLabStrategy::Q2PointsToQ1,
+                DnsLabStrategy::FalsifyQdcount,
+                DnsLabStrategy::MultiQuestionQtype,
+                DnsLabStrategy::MultiQuestionDecoy,
+                DnsLabStrategy::FlagsTcZ,
+                DnsLabStrategy::FakeCounts,
+                DnsLabStrategy::NonStandardOpcode,
+            ] {
+                let cfg = DnsLabConfig {
+                    strategy,
+                    ..DnsLabConfig::default()
+                };
+                if let Ok(wire) = build_lab_dns_query(&msg, &cfg) {
+                    let _ = Message::from_vec(&wire);
+                }
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(data) {
+            let _ =
+                upstream::UpstreamPool::for_tunnel(&[text.to_owned()], Duration::from_millis(500));
+            let lines: Vec<String> = text.lines().take(32).map(str::to_owned).collect();
+            if let Ok(nf) = filter::NameFilter::new(lines) {
+                for line in text.lines().take(8) {
+                    let _ = nf.matches(line);
+                }
+            }
+            let hosts_cfg = Hosts {
+                enable: true,
+                use_system: true,
+                use_config: false,
+                entries: Default::default(),
+            };
+            let _ = hosts::HostTable::new(&hosts_cfg, text);
+        }
+    }
+}

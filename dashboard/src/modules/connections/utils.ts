@@ -371,6 +371,27 @@ function getOutboundType(node: string): string {
   return 'Proxy';
 }
 
+function sameChains(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function deriveChainFields(chainList: string[]) {
+  const chainNode = chainList[0] ?? '';
+  const chainGroup = chainList.length > 1 ? chainList[chainList.length - 1] : '';
+  return {
+    rawChains: chainList,
+    chains: modifyChains(chainList),
+    chainNode,
+    chainGroup,
+    chainsFull: formatFullChain(chainList),
+    outboundType: getOutboundType(chainNode),
+  };
+}
+
 export function formatConnectionDataItem(
   item: ConnectionItem,
   prevKv: Record<string, FormattedConn>,
@@ -379,15 +400,32 @@ export function formatConnectionDataItem(
 ): FormattedConn {
   const { id, upload, download, start, chains, rule, rulePayload, metadata } = item;
   const prev = prevKv[id];
+  const chainList = Array.isArray(chains) ? chains : [];
 
   if (prev) {
-    return {
+    const nextBase: FormattedConn = {
       ...prev,
       upload,
       download,
       start: now - prev.startTime,
       downloadSpeedCurr: download - prev.download,
       uploadSpeedCurr: upload - prev.upload,
+    };
+    // switch-behavior: trans-conn 热切节点或切换前置 dialer 时，内核在同一连接 id 上实时更新 chains
+    if (sameChains(prev.rawChains, chainList)) {
+      return nextBase;
+    }
+    if (
+      prev.rawChains === undefined &&
+      prev.chainNode === (chainList[0] ?? '') &&
+      prev.chainsFull === formatFullChain(chainList)
+    ) {
+      nextBase.rawChains = chainList;
+      return nextBase;
+    }
+    return {
+      ...nextBase,
+      ...deriveChainFields(chainList),
     };
   }
 
@@ -406,9 +444,6 @@ export function formatConnectionDataItem(
   const host2 = host || destinationIP;
   const source = `${sourceIP}:${sourcePort}`;
   const startTime = new Date(start).valueOf();
-  const chainList = Array.isArray(chains) ? chains : [];
-  const chainNode = chainList[0] ?? '';
-  const chainGroup = chainList.length > 1 ? chainList[chainList.length - 1] : '';
 
   return {
     id,
@@ -416,11 +451,7 @@ export function formatConnectionDataItem(
     download,
     start: now - startTime,
     startTime,
-    chains: modifyChains(chainList),
-    chainNode,
-    chainGroup,
-    chainsFull: formatFullChain(chainList),
-    outboundType: getOutboundType(chainNode),
+    ...deriveChainFields(chainList),
     rule: !rulePayload ? rule : `${rule} :: ${rulePayload}`,
     geosite: (/^geosite$/i.test(rule) && rulePayload) || '',
     ...metadata,

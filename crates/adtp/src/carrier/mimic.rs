@@ -1373,3 +1373,14 @@ fn single_frame_requires_exact_nonempty_length() {
         assert_eq!(single_frame(data), None);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub(crate) fn fuzz_entry(data: &[u8]) {
+    let _ = parse_datagram(data, 12345, 443);
+    let _ = single_frame(data);
+    if let Ok(sec) = extract_elf_section(data, "tc/egress") {
+        let _ = count_port_patch_sites(sec);
+    }
+    let _ = extract_elf_section(data, "tc/ingress");
+}

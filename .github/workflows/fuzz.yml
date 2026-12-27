@@ -1,0 +1,149 @@
+name: Fuzz Parsers
+
+on:
+  push:
+    branches-ignore: ['bench/**']
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Single fuzz target to run (empty runs all targets)
+        default: ''
+      seconds:
+        description: Fuzzing duration per target in seconds
+        default: '60'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: ${{ github.ref_name != 'main' && github.ref_name != 'dev' }}
+
+env:
+  RUST_VERSION: 1.96.0
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fuzz: ${{ steps.diff.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: diff
+        env:
+          ALL: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_name == 'main' || github.ref_name == 'dev' }}
+        run: |
+          fuzz=false
+          if [ "$ALL" = true ]; then
+            fuzz=true
+          else
+            files=$(git diff --name-only origin/main...HEAD)
+            echo "$files"
+            if grep -qE '^(crates/|fuzz/|Cargo\.(toml|lock)$|\.github/workflows/fuzz\.yml$)' <<< "$files"; then
+              fuzz=true
+            fi
+          fi
+          echo "fuzz=$fuzz" | tee -a "$GITHUB_OUTPUT"
+
+  format:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rustfmt
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt && rustup default "$RUST_VERSION"
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --all --check
+
+  fuzz:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - reality_tls
+          - dirtls_wire
+          - adtp_wire
+          - faketcp_packet
+          - sniffer
+          - dns_packet
+          - convert_sub
+          - proxy_wire
+    steps:
+      - name: Skip non-matching target on filtered dispatch
+        id: filter
+        env:
+          ONLY: ${{ inputs.target }}
+          CURRENT: ${{ matrix.target }}
+        run: |
+          if [ -n "$ONLY" ] && [ "$ONLY" != "$CURRENT" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.filter.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - name: Install Rust nightly & cargo-fuzz
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          rustup toolchain install nightly --profile minimal --component llvm-tools-preview
+          rustup default nightly
+      - uses: taiki-e/install-action@v2
+        if: steps.filter.outputs.run == 'true'
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        if: steps.filter.outputs.run == 'true'
+        with:
+          workspaces: fuzz
+          key: fuzz-${{ matrix.target }}
+          save-if: ${{ github.ref_name == 'main' || github.event_name == 'schedule' }}
+      - name: Run libFuzzer target
+        if: steps.filter.outputs.run == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SECONDS: ${{ inputs.seconds }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$INPUT_SECONDS" ]; then
+            secs="$INPUT_SECONDS"
+          elif [ "$EVENT" = "schedule" ]; then
+            secs=180
+          else
+            secs=30
+          fi
+          # cargo-fuzz comes as a musl binary and would build for musl, which has no sanitizers.
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" -- \
+            -max_total_time="$secs" \
+            -timeout=10 \
+            -rss_limit_mb=2048
+      - name: Upload crash artifacts
+        if: failure() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

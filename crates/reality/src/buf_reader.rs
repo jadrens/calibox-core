@@ -15,6 +15,10 @@ impl<'a> BufReader<'a> {
         self.pos
     }
 
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     pub fn read_u8(&mut self) -> std::io::Result<u8> {
         if self.pos >= self.buf.len() {
             return Err(std::io::Error::new(
@@ -56,26 +60,34 @@ impl<'a> BufReader<'a> {
         Ok(value)
     }
 
-    pub fn read_slice(&mut self, len: usize) -> std::io::Result<&[u8]> {
-        if self.pos + len > self.buf.len() {
+    pub fn read_slice(&mut self, len: usize) -> std::io::Result<&'a [u8]> {
+        let Some(end) = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.buf.len())
+        else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Read past end of buffer",
             ));
-        }
-        let slice = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        };
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
 
     pub fn skip(&mut self, amount: usize) -> std::io::Result<()> {
-        if self.pos + amount > self.buf.len() {
+        let Some(end) = self
+            .pos
+            .checked_add(amount)
+            .filter(|&end| end <= self.buf.len())
+        else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Read past end of buffer",
             ));
-        }
-        self.pos += amount;
+        };
+        self.pos = end;
         Ok(())
     }
 }
