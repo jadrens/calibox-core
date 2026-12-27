@@ -267,6 +267,8 @@ Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender 
 
 By default, FEC startup uses the spacing of the first ACKs to limit pacing. After two loss-free observation windows without a decoding deficit, the sender can retire that limit if it sees no significant queue, jitter or policing. When the first queued window delivers at least the initial flight size, its delivery rate can limit startup pacing. Conservative startup, an explicit `probe-limit-percent` and `legacy` retain their existing behavior.
 
+After a series of loss-free short requests, a non-legacy FEC sender may still lack a bandwidth estimate. If the first large window loses at least half its packets in long bursts with little queuing or jitter, the sender temporarily limits pacing to the measured delivery rate to keep extra repair packets from worsening the overload.
+
 With the default `analytic` policy, a backlogged reliable stream can stop proactive repairs after four retransmission cycles estimated from the base RTT. This requires at least two FEC windows of data per cycle and either near-capacity traffic or a standing queue. Saturated streams with less than 3% loss can also switch early based on the measured RTT. Recent datagrams, thin traffic and bursts of loss prevent an early switch.
 
 On paths with loss throughout startup and a recent loss baseline of at least 15%, the sender slows down to drain a queue without repeatedly cutting its rate solely because loss exceeds 15%. Loss more than five percentage points above baseline or a detected policer retains the original backoff behavior.
