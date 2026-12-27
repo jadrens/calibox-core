@@ -17,7 +17,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 
 它和 [Xray](https://github.com/XTLS/Xray-core)、[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 属于同一类软件，支持常见的代理协议，并另外实现了三个自研协议：
 
-- **[DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)**：消除 TLS in TLS 特征，减少握手往返和重复加密。
+- **[DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)**：消除 TLS in TLS 特征，减少握手往返和重复加密。[配置方法](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/#qi-yong-dirtls)。
 - **[ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)**：用于丢包高，或对 UDP 限速的线路。
 - **[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)**：极其轻量的 L3 代理协议，避免因 TCP 和 TLS 握手延迟不一致而被识别为代理。
 
@@ -205,50 +205,72 @@ route:
 
 ## 性能
 
-以下 calibox-core 的数据均来自 [GitHub Actions 的同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)（2026-12-27），取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。
+数据来自 GitHub Actions，取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。ADTP 的数据来自 [2026-12-28 的运行](https://github.com/jadrens/calibox-core/actions/runs/52140782820)，DirTLS 的数据来自 [2026-12-27 的运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)，其余见各节。
 
 ### ADTP 与 tsubasa
 
-[tsubasa](https://github.com/AFK-in-RL/tsubasa) 是同类的抗丢包隧道。测试采用它的方法：RTT 120 ms，双向随机丢包，**丢包之后仍有 100 Mbit/s 可用**。单位为 Mbit/s：
+[tsubasa](https://github.com/AFK-in-RL/tsubasa) 是同类的抗丢包隧道。测试采用它的方法，两者在同一台机器上运行：往返延迟 120 ms，上行和下行各自随机丢包，**丢包之后仍有 100 Mbit/s 可用**。ADTP 使用 `fec` 模式和 AES-128，tsubasa 使用流模式，每档测 6 轮。
 
-| 单向丢包 | ADTP `fec` | ADTP `retransmit` | tsubasa（同机实测） | tsubasa（官方数据） | WireGuard + BBR |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 0% | 85.7 | **94.5** | 92.6 | 89.8 | 83.1 |
-| 1% | 89.6 | **93.0** | 91.4 | 88.3 | 70.9 |
-| 5% | 89.0 | **91.8** | 87.6 | 87.8 | 56.3 |
-| 10% | 88.8 | **90.5** | 86.6 | 86.8 | 46.6 |
-| 20% | **84.9** | 82.8 | 80.5 | 84.7 | 1.4 |
-| 30% | **83.3** | 29.2 | 75.1 | 82.4 | 0.2 |
+单连接下载速度（Mbit/s）：
 
-- 表中 tsubasa 为流模式，默认加密；ADTP 默认不加密，`fec` 开启 AES-128 后为 78.5–88.3 Mbit/s。
-- 已知问题：丢包达到 5% 时，`fec` 模式的 UDP 偶尔会卡顿数秒，tsubasa 的 TUN 模式没有出现。
+| 每个方向的丢包率 | ADTP<br>UDP | tsubasa<br>UDP | ADTP<br>QUIC 伪装 | tsubasa<br>QUIC 伪装 | ADTP<br>Fake-TCP | tsubasa<br>Fake-TCP |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | 92.6 | 92.6 | 92.1 | **92.6** | 91.6 | **92.0** |
+| 1% | 90.4 | **91.7** | 90.6 | **91.4** | 90.4 | **90.9** |
+| 5% | **89.0** | 88.5 | 88.9 | **89.1** | 89.3 | **90.3** |
+| 10% | **87.4** | 86.1 | **87.8** | 85.7 | 86.0 | **89.5** |
+| 20% | **86.4** | 81.4 | **84.5** | 81.7 | 81.1 | **87.6** |
+| 30% | **80.3** | 75.9 | **77.6** | 75.5 | 81.0 | **84.7** |
+
+- 丢包不超过 5% 时两者基本持平。丢包更高时，ADTP 的 UDP 和 QUIC 更快，tsubasa 的 Fake-TCP 更快。
+- 使用 Fake-TCP 时，ADTP 每 GB 的 CPU 用量不到 tsubasa 的一半。
+- ADTP 在高丢包下波动更大：20% 丢包时，Fake-TCP 有一轮只有 32.7 Mbit/s。30% 丢包时，64 KiB 小文件的响应时间为 249–334 ms，tsubasa 为 155–174 ms。
+
+转发 UDP 数据（每秒 200 个 500 字节的报文），tsubasa 使用 TUN 模式：
+
+| 每个方向的丢包率 | ADTP<br>99% 延迟 | tsubasa<br>99% 延迟 | ADTP<br>实际发送量 | tsubasa<br>实际发送量 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0% | 60 ms | 60 ms | **1.21 倍** | 1.28 倍 |
+| 1% | 61 ms | **60 ms** | **1.32 倍** | 1.86 倍 |
+| 5% | 104 ms | **60 ms** | **1.51 倍** | 2.45 倍 |
+| 10% | 104 ms | **65 ms** | **1.68 倍** | 3.00 倍 |
+| 20% | 117 ms | **70 ms** | **1.97 倍** | 3.58 倍 |
+| 30% | 196 ms | **70 ms** | **2.07 倍** | 4.63 倍 |
+
+两者都能补回几乎全部丢失的报文。tsubasa 发送更多冗余数据，延迟更低；ADTP 更省流量。
 
 ### 与 Concord 比较
 
-[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者没有在同一台机器上测过，下表是各自相对 mihomo 的变化，Concord 一列取自其[官方数据](https://github.com/concord-net/concord/blob/main/docs/performance.md)：
+[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者在同一台机器上交替运行，被测内核只用 1 个 CPU，Concord 为官方发布的 `v0.1.1+3`。整套测试跑了两次（[第一次](https://github.com/jadrens/calibox-core/actions/runs/52142932858)、[第二次](https://github.com/jadrens/calibox-core/actions/runs/52142937236)，2026-12-28），分到的机器快慢不同。calibox 使用的是 [`perf/tcp-relay`](https://github.com/jadrens/calibox-core/tree/perf/tcp-relay) 分支，其中的转发优化还没有合并。下表是 calibox 相对 Concord 的变化，斜线前后分别是两次的结果：
 
-| 相对 mihomo | 直连：calibox | 直连：Concord | SS AES-128：calibox | SS AES-128：Concord |
-| --- | ---: | ---: | ---: | ---: |
-| 单连接下载吞吐 | 持平 | 持平 | +17% | **+31%** |
-| 下载 CPU（每 GB） | 持平 | −5% | −14% | −20% |
-| 每秒新建连接 | 持平 | **+37%** | +8% | **+24%** |
-| 新建连接 CPU | **−23%** | −20% | **−27%** | −15% |
-| 下载时的峰值内存 | **−54%** | −40% | **−56%** | −49% |
+| calibox 相对 Concord | 直连 | SS AES-128 |
+| --- | ---: | ---: |
+| 单连接下载吞吐 | 持平 | 持平 / **+26%** |
+| 下载 CPU（每 GB） | 持平 | 持平 / **−21%** |
+| 上传 CPU（每 GB） | 持平 | 持平 / **−29%** |
+| 每秒新建连接 | **+17% / +12%** | **+12% / +16%** |
+| 新建连接 CPU | **−13% / −14%** | **−14% / −16%** |
+| 64 字节请求的 CPU | +5% / +3% | 持平 / **−8%** |
+| 下载时的峰值内存 | **−19% / −21%** | **−20% / −19%** |
 
-两边的硬件（x86_64 与 arm64）、CPU 分配和 mihomo 版本都不同，只能看大致水平。
+- “持平”指差值的 95% 置信区间包含 0。
+- 直连转发小数据包时，calibox 每次请求多用 3%–5% 的 CPU。
+- 第一次运行的直连下载和上传，以及两次运行的 SS 上传，瓶颈都不在被测内核，所以没有列出上传吞吐。
 
 ### 吞吐和内存
 
-被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端：
+calibox-core 同样使用上述分支。被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端，单连接下载。五个协议分在不同的机器上测（[同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52145276534)，2026-12-28），所以只能横向比较：
 
-| | calibox-core | mihomo | sing-box | Xray |
-| --- | ---: | ---: | ---: | ---: |
-| HTTPS 下载（Gbps） | **13.0** | 7.9 | 7.8 | 5.9 |
-| SS2022 AES-128 下载（Gbps） | **9.2** | 5.7 | 7.7 | 7.2 |
-| SS AES-128 下载（Gbps） | 7.6 | 6.6 | 6.5 | **12.9** |
-| SOCKS5 下载（Gbps） | 35.4 | 60.1 | **73.4** | 30.4 |
-| 空闲内存（MiB） | **19–23** | 41–44 | 51–53 | 30–32 |
-| 1000 个连接的内存（MiB） | **30–60** | 63–119 | 67–121 | 89–218 |
+| | calibox-core | Concord | mihomo | sing-box | Xray |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SS2022 AES-128 下载（Gbps） | **9.9** | 9.6 | 5.9 | 7.9 | 7.6 |
+| SS AES-128 下载（Gbps） | **7.4** | 6.2 | 3.0 | 3.3 | 7.0 |
+| HTTPS 下载（Gbps） | 5.7 | **8.5** | 4.0 | 3.9 | 3.1 |
+| SOCKS5 下载（Gbps） | 11.8 | 29.9 | 29.6 | **31.5** | 10.9 |
+| 空闲内存（MiB） | **20–23** | 24–27 | 41–44 | 51–52 | 30–31 |
+| 1000 个连接的内存（MiB） | 31–43 | 33–39 | 62–108 | 67–122 | 72–130 |
+
+SOCKS5 下载时，各内核都没有用满分到的 CPU，这一行只供参考。
 
 ### DirTLS
 

@@ -133,7 +133,7 @@ pub struct Config {
     /// Whether the root engine's built-in DNS server (`dns.enable`) is enabled.
     #[serde(skip)]
     pub dns_enabled: bool,
-    /// Whether the root engine's built-in DNS port-53 hijack (`dns.enable && dns.hijack-dns`) is enabled.
+    /// Whether the root engine's built-in DNS port-53 hijack (`dns.hijack-dns`) is enabled.
     #[serde(skip)]
     pub dns_hijack: bool,
     /// Active Fake-IP CIDR ranges from `dns.fake-ip` so `auto-redirect` never excludes Fake-IP routes.

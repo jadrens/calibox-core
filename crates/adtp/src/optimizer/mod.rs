@@ -889,7 +889,25 @@ impl UtilityOptimizer {
             && instant_loss > (self.startup_min_loss.unwrap_or(0.0) * 3.0 + 0.08).max(0.14)
             && prev_smoothed_raw > 1_200_000.0
             && raw_rate_sample <= prev_smoothed_raw * 1.03;
-        let policer_cliff = policer_cliff || raw_wall_cliff;
+        // Short responses can leave the first bulk flight marked app-limited.
+        // If most of that large flight disappears in long runs without a queue,
+        // the initial pacer has likely overrun a shallow bucket. No measured
+        // bandwidth exists yet to support the usual relative-rate checks.
+        let startup_overrun = v2
+            && self.phase == OptPhase::ColdStart
+            && !self.has_bw_sample
+            && !self.resuming_from_cache
+            && !is_ultra_low_rtt
+            && !is_high_jitter
+            && clean_history
+            && self.clean_pkts >= 128
+            && unqueued
+            && instant_q_us < 4_500.0
+            && obs.phys_received >= 128
+            && instant_loss >= 0.50
+            && obs.burst_len >= 4.0
+            && obs.delivery_rate_bps >= 1_200_000.0;
+        let policer_cliff = policer_cliff || raw_wall_cliff || startup_overrun;
 
         let startup_random_high = eff_q_us < 4_000.0
             && rate_growing
@@ -1109,7 +1127,15 @@ impl UtilityOptimizer {
                 } else {
                     rate_sample
                 };
-                let cap = (base_delivery * 0.992).max(prev_bw * 0.85);
+                let cap = if startup_overrun {
+                    // The initial estimate is a preset, so it cannot floor the cap.
+                    self.push_bw_sample(obs.delivery_rate_bps);
+                    self.g_max_bps = obs.delivery_rate_bps;
+                    self.has_bw_sample = true;
+                    obs.delivery_rate_bps * 0.992
+                } else {
+                    (base_delivery * 0.992).max(prev_bw * 0.85)
+                };
                 self.clamp_bw_window(cap);
                 self.policer_bw_cap_bps = Some(cap);
                 self.policer_cap_rtts = 40;
@@ -1422,7 +1448,14 @@ impl UtilityOptimizer {
         }
 
         if guardrail_triggered {
-            if v2 && self.p_base >= 0.02 && !congestive_loss_surge {
+            // Keep draining a standing queue, but reserve repeated multiplicative
+            // cuts for loss above the pre-window baseline. On a path already
+            // losing 20%, the absolute 15% trigger fires on every queued RTT.
+            let baseline_loss = self.startup_min_loss.is_some_and(|loss| loss >= 0.015)
+                && self.w_max_ratio.is_none()
+                && p_comp >= 0.15
+                && instant_loss <= p_comp + 0.05;
+            if v2 && self.p_base >= 0.02 && (!congestive_loss_surge || baseline_loss) {
                 let target_x = if standing_q_us > q_thresh_us * 1.8 {
                     0.85
                 } else {

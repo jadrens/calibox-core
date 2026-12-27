@@ -526,3 +526,234 @@ async fn disable_sni_keeps_certificate_verification() -> Result<()> {
     server_task.abort();
     Ok(())
 }
+
+#[test]
+fn client_assoc_id_wraparound_skips_active_entries_and_detects_exhaustion() {
+    use crate::client::alloc_unique_assoc_id;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU16;
+
+    let next = AtomicU16::new(u16::MAX);
+    let mut active = HashMap::new();
+    active.insert(1u16, ());
+    active.insert(2u16, ());
+
+    // 65535 is free, then wraps 0 -> skips 1 & 2 -> returns 3 without overwriting 1 or 2.
+    assert_eq!(alloc_unique_assoc_id(&next, &active).unwrap(), u16::MAX);
+    assert_eq!(alloc_unique_assoc_id(&next, &active).unwrap(), 3);
+
+    let full: HashMap<u16, ()> = (1..=u16::MAX).map(|id| (id, ())).collect();
+    assert!(alloc_unique_assoc_id(&next, &full).is_err());
+}
+
+#[tokio::test]
+async fn slow_udp_associate_neither_blocks_other_flows_nor_duplicates_session_and_preserves_pre_auth_packets()
+-> Result<()> {
+    use crate::config::{QuicTuning, build_client_tls, build_transport_config};
+    use crate::protocol::derive_auth_token;
+    use bytes::Bytes;
+
+    struct SlowAssociateHandler {
+        slow_started: Arc<tokio::sync::Notify>,
+        slow_release: Arc<tokio::sync::Notify>,
+        slow_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Handler for SlowAssociateHandler {
+        async fn connect(&self, _flow: Flow) -> Result<Stream> {
+            bail!("unused")
+        }
+
+        async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+            if flow.target.port == 9001 {
+                self.slow_calls.fetch_add(1, Ordering::AcqRel);
+                self.slow_started.notify_waiters();
+                self.slow_release.notified().await;
+            }
+            let (tx, rx) = mpsc::channel(64);
+            Ok(Some(Box::new(EchoAssociation {
+                tx,
+                rx,
+                peer: flow.target.addr(),
+            })))
+        }
+    }
+
+    let uuid = Uuid::new_v4();
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_release = Arc::new(tokio::sync::Notify::new());
+    let slow_calls = Arc::new(AtomicUsize::new(0));
+    let (cert, key) = generate_self_signed();
+    let inbound = Inbound {
+        users: vec![User {
+            name: Some("u".into()),
+            uuid: uuid.to_string(),
+            password: "pw".into(),
+        }],
+        tls: ServerTls {
+            certs: vec![Certificate {
+                cert: Some(cert.clone()),
+                key: Some(key),
+                cert_file: None,
+                key_file: None,
+                server_names: None,
+            }],
+            alpn: None,
+            client_ca_file: None,
+            client_ca: None,
+        },
+        allow_udp: true,
+        congestion_control: CongestionControl::Bbr,
+        auth_timeout: Some(Duration::from_secs(3)),
+        zero_rtt_handshake: false,
+        heartbeat: Some(Duration::from_secs(2)),
+        udp_idle_timeout: Some(Duration::from_secs(10)),
+        idle_timeout: Some(Duration::from_secs(15)),
+        keep_alive_period: None,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        max_concurrent_streams: None,
+        initial_packet_size: None,
+        disable_path_mtu_discovery: false,
+    };
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = sock.local_addr()?;
+    drop(sock);
+    let server_fut = prepare(
+        addr,
+        "tuic-b5".into(),
+        inbound,
+        Arc::new(SlowAssociateHandler {
+            slow_started: slow_started.clone(),
+            slow_release: slow_release.clone(),
+            slow_calls: slow_calls.clone(),
+        }),
+    )?;
+    let server_task = tokio::spawn(server_fut);
+
+    // 1. Slow `associate()` on port 9001 must not head-of-line block port 5353 on the same QUIC connection,
+    //    and a 3-packet burst to `(assoc_1, port 9001)` must create only ONE backend association!
+    let out = Outbound::new(make_proxy(
+        addr,
+        cert.clone(),
+        uuid,
+        "pw",
+        Some(UdpRelayMode::Native),
+        false,
+        CongestionControl::Bbr,
+        false,
+    ))?;
+    let slow_flow = Flow::new(
+        Target::from("127.0.0.1:9001".parse::<SocketAddr>()?),
+        calibox_transport::Origin::new("test", addr),
+    );
+    let fast_flow = Flow::new(
+        Target::from("127.0.0.1:5353".parse::<SocketAddr>()?),
+        calibox_transport::Origin::new("test", addr),
+    );
+
+    let mut slow_assoc = out.associate(slow_flow).await?.unwrap();
+    let started_wait = slow_started.notified();
+    slow_assoc.send(b"p1".to_vec()).await?;
+    slow_assoc.send(b"p2".to_vec()).await?;
+    slow_assoc.send(b"p3".to_vec()).await?;
+    tokio::time::timeout(Duration::from_secs(2), started_wait).await?;
+
+    // While `slow_assoc`'s server-side `associate()` is still blocked, `fast_assoc` completes immediately.
+    let mut fast_assoc = out.associate(fast_flow).await?.unwrap();
+    fast_assoc.send(b"fast-ping".to_vec()).await?;
+    let fast_reply = tokio::time::timeout(Duration::from_millis(800), fast_assoc.recv()).await??;
+    assert_eq!(fast_reply, b"fast-ping");
+
+    slow_release.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), slow_assoc.recv()).await??,
+        b"p1"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), slow_assoc.recv()).await??,
+        b"p2"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), slow_assoc.recv()).await??,
+        b"p3"
+    );
+    assert_eq!(
+        slow_calls.load(Ordering::Acquire),
+        1,
+        "burst packets to same (assoc_id, target) must create only one session"
+    );
+    drop((slow_assoc, fast_assoc, out));
+
+    // 2. Packets (both fragmented QUIC datagram and QUIC uni-stream) arriving BEFORE `CMD_AUTHENTICATE`
+    //    must be preserved and delivered once authentication succeeds!
+    let proxy_cfg = make_proxy(
+        addr,
+        cert,
+        uuid,
+        "pw",
+        Some(UdpRelayMode::Native),
+        false,
+        CongestionControl::Bbr,
+        false,
+    );
+    let client_crypto = Arc::new(build_client_tls(&proxy_cfg.tls, false)?);
+    let transport_cfg = Arc::new(build_transport_config(&QuicTuning::from_proxy(&proxy_cfg))?);
+    let mut client_cfg = quinn::ClientConfig::new(client_crypto);
+    client_cfg.transport_config(transport_cfg);
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(client_cfg);
+    let conn = endpoint.connect(addr, "localhost")?.await?;
+
+    let dst = Address::Socket("127.0.0.1:5354".parse()?);
+    let pre_dgram_payload = vec![0x5Au8; 2000];
+    for raw in fragment_packet(11, 1, &dst, &pre_dgram_payload, 1000)? {
+        conn.send_datagram(Bytes::from(raw))?;
+    }
+    let uni_frame = PacketFrame {
+        assoc_id: 12,
+        pkt_id: 2,
+        frag_total: 1,
+        frag_id: 0,
+        address: dst,
+        payload: b"pre-auth-uni".to_vec(),
+    }
+    .encode()?;
+    let mut uni_send = conn.open_uni().await?;
+    uni_send.write_all(&uni_frame).await?;
+    uni_send.finish()?;
+
+    // Delay Authenticate slightly so both pre-auth packets reach the server first.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let token = derive_auth_token(&conn, &uuid, "pw")?;
+    let mut auth_uni = conn.open_uni().await?;
+    auth_uni
+        .write_all(&encode_authenticate(&uuid, &token))
+        .await?;
+    auth_uni.finish()?;
+
+    let mut defrag = Defragmenter::default();
+    let got_dgram = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let d = conn.read_datagram().await?;
+            let f = PacketFrame::decode_datagram(&d)?;
+            if let Some(pkt) = defrag.push(f)? {
+                return Ok::<_, anyhow::Error>(pkt);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(got_dgram.assoc_id, 11);
+    assert_eq!(got_dgram.payload, pre_dgram_payload);
+
+    let mut reply_uni = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni()).await??;
+    let mut hdr = [0u8; 2];
+    reply_uni.read_exact(&mut hdr).await?;
+    let got_uni = PacketFrame::read_body_async(&mut reply_uni).await?;
+    assert_eq!(got_uni.assoc_id, 12);
+    assert_eq!(got_uni.payload, b"pre-auth-uni");
+
+    server_task.abort();
+    Ok(())
+}

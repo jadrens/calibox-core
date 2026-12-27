@@ -133,6 +133,21 @@ pub trait Handler: Send + Sync {
     ) -> Result<Option<tokio::net::TcpStream>> {
         Ok(Some(client))
     }
+    /// Same as [`Self::relay_direct_tcp`], invoking `on_dial(true)` or `on_dial(false)`
+    /// once when the outbound accepts ownership and finishes its initial TCP dial.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_direct_tcp_observed(
+        &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: TcpReply<'_>,
+        meter: Option<&dyn splice::Meter>,
+        _on_dial: &(dyn Fn(bool) + Sync),
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        self.relay_direct_tcp(client, flow, prefix, reply, meter)
+            .await
+    }
     /// Optionally reuse a UDP endpoint across authenticated tunnels. Implementations
     /// must scope the opaque ID by inbound and authenticated user before sharing.
     fn udp_endpoint(self: Arc<Self>, _id: [u8; 8]) -> Option<Arc<dyn Handler>> {

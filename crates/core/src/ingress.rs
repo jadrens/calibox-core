@@ -232,6 +232,20 @@ impl Handler for Tagged {
             .relay_direct_tcp(client, self.tag(flow), prefix, reply, meter)
             .await
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_direct_tcp_observed(
+        &self,
+        client: TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: TcpReply<'_>,
+        meter: Option<&dyn splice::Meter>,
+        on_dial: &(dyn Fn(bool) + Sync),
+    ) -> Result<Option<TcpStream>> {
+        self.handler
+            .relay_direct_tcp_observed(client, self.tag(flow), prefix, reply, meter, on_dial)
+            .await
+    }
     fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
         let handler = self.handler.clone().udp_endpoint(id)?;
         Some(Self::wrap(handler, self.ingress.clone()))

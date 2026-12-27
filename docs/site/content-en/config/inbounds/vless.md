@@ -8,6 +8,39 @@ tag: inbounds
 
 # VLESS inbound
 
+```yaml typical dirtls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # Website shown to others
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+        flow: xtls-rprx-vision
+        ext:                                    # DirTLS, on both ends. Leave ext out to work with Xray
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # Same as on the client
+```
+
+```yaml full dirtls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality
+      config:
+        # Other options are those of reality
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # Website shown to others
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+        flow: xtls-rprx-vision
+        ext:                                    # DirTLS, on both ends. Leave ext out to work with Xray
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # Same as on the client
+```
+
 ```yaml typical reality
 <!-- quote: yaml-vless-inbound-typical -->
     transport:
@@ -188,6 +221,8 @@ tag: inbounds
 
 A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS](/docs/protocols/vless/) and [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
+> Tip: turn on DirTLS if both ends are Calibox. It leaves no trace of TLS in TLS, and lowers delay and encryption cost. [Turn on DirTLS](/docs/protocols/dirtls/#turn-on-dirtls) shows how to generate the keys and check that it works.
+
 **`name`**: `string`
 
 The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
@@ -238,7 +273,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 | `type` | Use |
 | --- | --- |
-| [`reality`](#type-reality) | Borrows a real site's TLS handshake, so no certificate is needed. Works with Xray. DirTLS can be turned on when both ends run Calibox |
+| [`reality`](#type-reality) | Borrows a real site's TLS handshake, so no certificate is needed. Works with Xray. [DirTLS can be turned on](/docs/protocols/dirtls/#turn-on-dirtls) when both ends run Calibox |
 | [`tls`](#type-tls) | TLS with your own certificate |
 | [`ws`](#type-ws) | WebSocket without TLS, for use behind a reverse proxy or CDN |
 | [`wss`](#type-wss) | WebSocket over TLS |
@@ -263,6 +298,10 @@ transport:
     private-key: '<X25519 private key>'
     short-ids: ['<short id>']
     flow: xtls-rprx-vision
+    ext:                                # DirTLS, on both ends. Leave ext out to work with Xray
+      dirtls:
+        enable: true
+        secret: '<DirTLS secret>'           # Same as on the client
 ```
 
 ```yaml full

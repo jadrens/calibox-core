@@ -228,13 +228,18 @@ impl UtilityOptimizer {
         // On a full reliable stream a small repair share makes T_arq / y very
         // long. Once several recovery cycles overlap, ARQ can run alongside
         // new data. Keep the normal tail budget for bursts and mixed traffic.
+        // A standing queue lengthens the measured RTT. It cannot increase
+        // the number of coding windows that fit on the unqueued path.
+        let base_arq = 1.25 * self.d0_us / 1_000_000.0;
+        let bulk = self.has_bw_sample
+            && self.src_pkt_rate * base_arq >= 2.0 * f64::from(self.window_k)
+            && (near_capacity || !self.last_unqueued)
+            && self.busy_secs >= 4.0 * base_arq;
         if self.recovery == RecoveryPolicy::Analytic
             && !datagrams_active
             && !self.last_app_limited
-            && near_capacity
-            && loss < 0.03
             && self.l_burst < 2.0
-            && self.busy_secs >= 4.0 * t_arq
+            && (bulk || (near_capacity && loss < 0.03 && self.busy_secs >= 4.0 * t_arq))
         {
             return true;
         }
