@@ -272,7 +272,7 @@ fn handshakes_with_chrome_fingerprint() {
         // The in-place server answers a browser hello with its first
         // suite and first usable group, skipping GREASE.
         let keys = InPlace::new(&[1; 32], &[2; 32], &hello).unwrap();
-        let mut server = RealityServerConnection::in_place(&hello, [9; 32], keys).unwrap();
+        let mut server = RealityServerConnection::in_place(&hello, keys).unwrap();
         let flight = flush_server(&mut server);
         let (group, _) = extract_server_key_share(&flight).unwrap();
         assert_eq!(group, if hybrid { 0x11ec } else { 0x001d });

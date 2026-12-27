@@ -259,6 +259,10 @@ impl Server {
             InboundTransport::Reality(mut sec) => {
                 let default_vision = vision(sec.flow.as_deref())?;
                 let mut server = sec.server()?;
+                ensure!(
+                    sec.ext.ech_limit()?.is_none(),
+                    "dirtls max-ech and ech-overflow are options of the client"
+                );
                 let splice_secret = sec.ext.dirtls_secret()?;
                 let accounts = c.users;
                 let with_seed = sec.ext.vision_seed.is_some();
@@ -299,7 +303,7 @@ impl Server {
                             user.uuid,
                         )?;
                         ensure!(
-                            tags.insert(account.user, index).is_none(),
+                            tags.insert(account.user, account.member(index)).is_none(),
                             "ambiguous dirtls user tag"
                         );
                         identity.get_or_insert(account);

@@ -13,4 +13,6 @@ flow: xtls-rprx-vision                  # Vision. xtls-rprx-vision-udp443 allows
 #   dirtls:
 #     enable: false                     # Turn on DirTLS. Default: false
 #     secret: '<DirTLS secret>'         # Same as on the server. Required with dirtls.enable
+#     max-ech: 240                      # Largest ECH payload after splicing, in bytes. Default: 240
+#     ech-overflow: reality-chrome      # What happens above it. reality-chrome | ignore. Default: reality-chrome
 #   <!-- quote: yaml-vision-seed -->

@@ -337,6 +337,7 @@ mod tests {
             client_pub.as_ref(),
             "test.example",
             None,
+            None,
         )
         .unwrap();
         client_hello[39..71].fill(0);

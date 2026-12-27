@@ -43,16 +43,25 @@ impl Handler for Route {
 
 /// A TLS 1.3 ClientHello as an application would send it.
 fn client_hello() -> Result<Vec<u8>> {
+    client_hello_with(Some(144))
+}
+
+pub(crate) fn client_hello_with(ech_payload: Option<usize>) -> Result<Vec<u8>> {
+    client_hello_to("origin.example", ech_payload)
+}
+
+fn client_hello_to(name: &str, ech_payload: Option<usize>) -> Result<Vec<u8>> {
     let mut hello = Vec::new();
-    RealityClientConnection::new(RealityClientConfig {
+    let config = RealityClientConfig {
         public_key: [9; 32],
         short_id: [0; 8],
-        server_name: "origin.example".into(),
+        server_name: name.into(),
         cipher_suites: vec![],
         mldsa65_verify: None,
         client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
-    })?
-    .write_tls(&mut hello)?;
+    };
+    RealityClientConnection::with_ech_payload(config, true, Default::default(), ech_payload)?
+        .write_tls(&mut hello)?;
     Ok(hello)
 }
 
@@ -112,8 +121,10 @@ async fn flows_with(
     count: usize,
 ) -> Result<Outcome> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
-    let hello = client_hello()?;
-    let expected = hello.clone();
+    // The server takes a second copy of a ClientHello for a replay.
+    let hellos = (0..count).map(|_| client_hello_with(opts.app_ech.or(Some(144))));
+    let hellos = hellos.collect::<Result<Vec<_>>>()?;
+    let expected = hellos.clone();
     let reply = answer.clone();
     let route = Arc::new(Route {
         origin: origin.local_addr()?,
@@ -127,10 +138,10 @@ async fn flows_with(
             let (mut socket, _) = origin.accept().await?;
             let (expected, reply, seen) = (expected.clone(), reply.clone(), seen.clone());
             tokio::spawn(async move {
-                let mut got = vec![0; expected.len()];
+                let mut got = vec![0; expected[0].len()];
                 socket.read_exact(&mut got).await?;
                 // The origin sees the application's ClientHello, not the masked one.
-                assert!(got == expected);
+                assert!(expected.contains(&got));
                 seen.fetch_add(1, Ordering::SeqCst);
                 socket.write_all(&reply).await?;
                 let mut data = [0; 4096];
@@ -253,14 +264,14 @@ async fn flows_with(
     });
 
     let mut got = vec![0; answer.len()];
-    for _ in 0..count {
+    for hello in &hellos {
         let mut app = outbound
             .connect(Flow::new(
                 Target::new("origin.example", 443),
                 Origin::new("test", "127.0.0.1:9".parse()?),
             ))
             .await?;
-        app.write_all(&hello).await?;
+        app.write_all(hello).await?;
         timeout(Duration::from_secs(10), app.read_exact(&mut got)).await??;
         assert!(got == answer);
         for round in 0..3u8 {
@@ -427,39 +438,29 @@ async fn damaged_upgrade_falls_back_to_a_new_reality_connection() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn both_ends_derive_the_same_upgrade_keys() -> Result<()> {
-    use crate::splice::Identity;
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let identity = Identity::new(
-        "cover.example".into(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-    )?;
-    let tags = std::collections::HashMap::from([(identity.user, 0)]);
-    let sealed = identity.mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &PublicKey::from(&private),
-    )?;
-    let opened = identity.open(&sealed.record, &private, &tags)?;
-    let keys = opened.upgrade.expect("the client announces the upgrade");
-    assert_eq!(keys.tag, sealed.upgrade.tag);
-    assert_eq!(keys.vision, sealed.upgrade.vision);
-    assert_eq!(
-        opened.ephemeral,
-        PublicKey::from(&StaticSecret::from(sealed.ephemeral)).to_bytes()
-    );
-    // Another connection gets other keys.
-    let again = identity.mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &PublicKey::from(&private),
-    )?;
-    assert_ne!(again.upgrade.tag, sealed.upgrade.tag);
+/// Neither a TLS 1.3 nor an older origin makes the client dial a second time, and the ECH
+/// payload has the size that the application's one leads to.
+#[tokio::test]
+async fn large_ech_payloads_travel_inside_reality() -> Result<()> {
+    let mut modern = server_hello(0x1301, true);
+    modern.extend([20, 3, 3, 0, 1, 1]);
+    let mut legacy = server_hello(0xc02f, false);
+    legacy.extend(b"certificate and the rest");
+    for answer in [modern, legacy] {
+        for (app, wire, target) in [(144, 176, 0), (208, 240, 0), (240, 144, 1)] {
+            let opts = SampleOptions {
+                app_ech: Some(app),
+                ..Default::default()
+            };
+            let outcome = flow_with(answer.clone(), Redial::None, opts).await?;
+            assert!(outcome.answer == answer);
+            assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
+            assert_eq!((outcome.origin, outcome.target), (1, target));
+            let extensions = client_hello_extensions(&outcome.client_wire[0]);
+            let ech = extensions.iter().find(|(kind, _)| *kind == 0xfe0d).unwrap();
+            assert_eq!(ech.1.len(), 42 + wire);
+        }
+    }
     Ok(())
 }
 
@@ -1010,7 +1011,7 @@ mod client_splice_tests {
 
         let mut server_flight = server_hello(0x1301, true);
         server_flight.extend([20, 3, 3, 0, 1, 1]);
-        let hello = client_hello()?;
+        let hello = client_hello_to("bad-mac.example", Some(144))?;
 
         let server_flight_c = server_flight.clone();
         let hello_len = hello.len();
@@ -1269,7 +1270,6 @@ mod client_splice_tests {
 
         let mut server_flight = server_hello(0x1301, true);
         server_flight.extend([20, 3, 3, 0, 1, 1]);
-        let hello = client_hello()?;
         let mut burst = vec![20, 3, 3, 0, 1, 1];
         for _ in 0..4 {
             burst.extend([23, 3, 3, 0x40, 0x00]);
@@ -1299,7 +1299,7 @@ mod client_splice_tests {
                 Origin::new("socks", "127.0.0.1:12345".parse().unwrap()),
             );
             let mut stream = outbound.connect(flow).await?;
-            stream.write_all(&hello).await?;
+            stream.write_all(&client_hello_to(host, Some(144))?).await?;
             let mut got_sh = vec![0u8; server_flight.len()];
             timeout(Duration::from_secs(5), stream.read_exact(&mut got_sh)).await??;
             assert_eq!(got_sh, server_flight);
@@ -1342,7 +1342,6 @@ mod client_splice_tests {
 
         let mut server_flight = server_hello(0x1301, true);
         server_flight.extend([20, 3, 3, 0, 1, 1]);
-        let hello = client_hello()?;
         let mut burst = vec![20, 3, 3, 0, 1, 1];
         for _ in 0..4 {
             burst.extend([23, 3, 3, 0x40, 0x00]);
@@ -1383,7 +1382,7 @@ mod client_splice_tests {
             });
 
             let mut app = TcpStream::connect(local_addr).await?;
-            app.write_all(&hello).await?;
+            app.write_all(&client_hello_to(host, Some(144))?).await?;
             let mut got_sh = vec![0u8; server_flight.len()];
             timeout(Duration::from_secs(5), app.read_exact(&mut got_sh)).await??;
             assert_eq!(got_sh, server_flight);

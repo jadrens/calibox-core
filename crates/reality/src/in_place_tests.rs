@@ -48,14 +48,12 @@ struct Peers {
 }
 
 fn peers(masked: &[u8], client_keys: InPlace, server_keys: InPlace) -> std::io::Result<Peers> {
-    let private = [0x55; 32];
-    let public = x25519(&private, &BASE)?;
-    let mut server = RealityServerConnection::in_place(masked, public, server_keys)?;
+    let mut server = RealityServerConnection::in_place(masked, server_keys)?;
     let mut flight = Vec::new();
     while server.wants_write() {
         server.write_tls(&mut flight)?;
     }
-    let client = RealityClientConnection::in_place(masked, private, client_keys)?;
+    let client = RealityClientConnection::in_place(masked, client_keys)?;
     Ok(Peers {
         client,
         server,
@@ -229,8 +227,8 @@ fn server_needs_a_usable_offer() {
     let at = 76;
     assert_eq!(suites[at..at + 4], [0, 2, 0x13, 0x01]);
     suites[at + 3] = 0x04;
-    assert!(RealityServerConnection::in_place(&suites, [9; 32], keys.clone()).is_err());
+    assert!(RealityServerConnection::in_place(&suites, keys.clone()).is_err());
     // Truncated hello.
-    assert!(RealityServerConnection::in_place(&masked[..60], [9; 32], keys.clone()).is_err());
-    assert!(RealityClientConnection::in_place(&masked[..40], [9; 32], keys).is_err());
+    assert!(RealityServerConnection::in_place(&masked[..60], keys.clone()).is_err());
+    assert!(RealityClientConnection::in_place(&masked[..40], keys).is_err());
 }

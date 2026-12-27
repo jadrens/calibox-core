@@ -6,7 +6,11 @@ use super::{
     tcp_cc::tcp_congestion,
     transport::{Dirtls, RealityExt},
 };
-use crate::{Outbound, OutboundMode, Server, ServerMode, xudp::XudpReuseMode};
+use crate::{
+    Outbound, OutboundMode, Server, ServerMode,
+    splice::{EchLimit, EchOverflow},
+    xudp::XudpReuseMode,
+};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use calibox_link::OrAdtp;
@@ -22,6 +26,8 @@ pub(crate) struct SampleOptions {
     pub mldsa65_verify: Option<String>,
     pub ver_limit: Option<VerLimit>,
     pub client_ver: Option<String>,
+    /// ECH payload size in the application's ClientHello.
+    pub app_ech: Option<usize>,
 }
 
 impl Default for SampleOptions {
@@ -35,6 +41,7 @@ impl Default for SampleOptions {
             mldsa65_verify: None,
             ver_limit: None,
             client_ver: None,
+            app_ech: None,
         }
     }
 }
@@ -103,6 +110,7 @@ fn sample_full(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret.clone()),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -135,6 +143,7 @@ fn sample_full(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -176,6 +185,7 @@ pub(crate) fn sample_with_encryption(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret.clone()),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -201,6 +211,7 @@ pub(crate) fn sample_with_encryption(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -249,6 +260,7 @@ pub(crate) fn sample_with_xudp_encryption(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret.clone()),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -274,6 +286,7 @@ pub(crate) fn sample_with_xudp_encryption(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -333,6 +346,7 @@ fn base_inbound(priv_b64: &str) -> Inbound {
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some("shared-secret-value".into()),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -359,6 +373,7 @@ fn base_proxy(pub_b64: &str) -> Proxy {
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some("shared-secret-value".into()),
+                    ..Default::default()
                 },
                 vision_seed: None,
             },
@@ -988,6 +1003,41 @@ fn reality_flow_and_ext() {
         assert!(
             matches!(reality_server(off, json!({})).unwrap().mode, ServerMode::Reality(r) if r.identity.is_none())
         );
+    }
+    let with = |options: serde_json::Value| {
+        let mut config = dirtls.clone();
+        let all = config["ext"]["dirtls"].as_object_mut().unwrap();
+        all.extend(options.as_object().unwrap().clone());
+        config
+    };
+    for (options, max, overflow) in [
+        (json!({}), 240, EchOverflow::RealityChrome),
+        (json!({ "max-ech": 144 }), 144, EchOverflow::RealityChrome),
+        (
+            json!({ "ech-overflow": "reality-chrome" }),
+            240,
+            EchOverflow::RealityChrome,
+        ),
+        (
+            json!({ "max-ech": 400, "ech-overflow": "ignore" }),
+            400,
+            EchOverflow::Ignore,
+        ),
+    ] {
+        let OutboundMode::Reality(reality) = reality_client(with(options.clone())).unwrap().mode
+        else {
+            unreachable!()
+        };
+        assert_eq!(reality.ech, EchLimit { max, overflow }, "{options}");
+        let server = reality_server(with(options.clone()), json!({}));
+        assert_eq!(server.is_ok(), options == json!({}), "{options}");
+    }
+    for options in [
+        json!({ "max-ech": 143 }),
+        json!({ "max-ech": 16001 }),
+        json!({ "ech-overflow": "drop" }),
+    ] {
+        assert!(reality_client(with(options.clone())).is_err(), "{options}");
     }
     for bad in [
         json!({ "flow": "xtls-rprx-direct" }),

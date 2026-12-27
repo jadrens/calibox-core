@@ -1,6 +1,7 @@
 //! VLESS with dirtls splice and automatic REALITY/Vision fallback.
 #![forbid(unsafe_code)]
 mod adtp_udp;
+mod block;
 pub mod carrier;
 mod config;
 #[cfg(test)]
@@ -18,6 +19,7 @@ mod guard;
 mod hello;
 mod io;
 mod mlkem_seed;
+mod names;
 mod outbound;
 mod probe;
 mod proxy_protocol;
@@ -25,10 +27,11 @@ mod relay;
 mod server;
 mod splice;
 #[cfg(test)]
+mod splice_tests;
+#[cfg(test)]
 mod standard_tests;
 #[cfg(test)]
 mod tests;
-mod tokens;
 mod transport;
 #[cfg(test)]
 mod upgrade_tests;

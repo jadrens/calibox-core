@@ -7,7 +7,7 @@ use crate::{
         server_hello,
     },
     relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
-    splice::Identity,
+    splice::{Identity, Member},
     transport::{self, Connection, Transport},
     vision::Seed,
     vless,
@@ -64,7 +64,7 @@ pub(crate) struct RealityServer {
     pub(crate) identity: Option<Identity>,
     pub(crate) private: StaticSecret,
     pub(crate) recent: Mutex<HashMap<[u8; 32], Instant>>,
-    pub(crate) tags: HashMap<[u8; 2], usize>,
+    pub(crate) tags: HashMap<[u8; 2], Member>,
     pub(crate) reality: RealityServerConfig,
     pub(crate) target: fallback::TargetAddr,
     pub(crate) xver: u8,
@@ -635,20 +635,12 @@ impl Server {
     /// Answers a splice attempt with this server's own handshake. The client
     /// then reads the origin, or the end of the stream, through REALITY. A
     /// connection closed without a ServerHello would make it redial instead.
-    async fn upgrade_in_place(
-        client: TcpStream,
-        hello: &[u8],
-        ephemeral: [u8; 32],
-        keys: Option<InPlace>,
-    ) -> Result<Transport> {
-        let conn = keys
-            .context("client offers no in-place upgrade")
-            .and_then(|keys| Ok(RealityServerConnection::in_place(hello, ephemeral, keys)?));
-        let conn = match conn {
+    async fn upgrade_in_place(client: TcpStream, hello: &[u8], keys: InPlace) -> Result<Transport> {
+        let conn = match RealityServerConnection::in_place(hello, keys) {
             Ok(conn) => conn,
             Err(error) => {
                 close_gracefully(client).await;
-                return Err(error);
+                return Err(error.into());
             }
         };
         let transport = timeout(HANDSHAKE, Connection::Server(conn).handshake(client)).await??;
@@ -677,7 +669,7 @@ impl Server {
             if self.decryption.is_none()
                 && let Some(identity) = &r.identity
                 && let Ok(opened) = identity.open(hello_bytes, &r.private, &r.tags)
-                && Self::remember(r, opened.ephemeral).is_ok()
+                && Self::remember(r, opened.nonce).is_ok()
             {
                 let deadline = tokio::time::Instant::now() + SPLICE_ANSWER;
                 let mut open = handler.open_tcp(Flow::new(
@@ -695,18 +687,14 @@ impl Server {
                     .users
                     .values()
                     .find(|user| user.index == opened.user)
-                    .and_then(|user| user.seed.clone());
-                let (id, keys, seed) = match (opened.upgrade, seed) {
-                    (Some(keys), Some(seed)) => (keys.vision, Some(keys), seed),
-                    _ => (Id::default(), None, Seed::default()),
-                };
+                    .and_then(|user| user.seed.clone())
+                    .context("a dirtls user needs Vision")?;
+                let (id, keys) = (opened.upgrade.vision, opened.upgrade);
                 let (mut stream, close) = match session {
                     Ok(Ok(session)) => session,
                     // The target failed, or it is still being dialed.
                     session => {
-                        let transport =
-                            Self::upgrade_in_place(client, hello_bytes, opened.ephemeral, keys)
-                                .await;
+                        let transport = Self::upgrade_in_place(client, hello_bytes, keys).await;
                         let (session, transport) = match (session, transport) {
                             (Ok(session), transport) => (session, transport),
                             (Err(_), Ok(transport)) => (open.await, Ok(transport)),
@@ -750,9 +738,7 @@ impl Server {
                         // The origin connection and its first bytes are kept, also when
                         // it sent an alert or nothing: a second connection would get the
                         // same answer, and the client reads this one through Vision.
-                        let transport =
-                            Self::upgrade_in_place(client, hello_bytes, opened.ephemeral, keys)
-                                .await?;
+                        let transport = Self::upgrade_in_place(client, hello_bytes, keys).await?;
                         vless::upgraded(transport, stream, id, seed, false, &response).await
                     })
                     .await

@@ -945,6 +945,8 @@ outbounds:                                      # Outbound node list (DIRECT and
   #         dirtls:
   #           enable: true                      # Whether to use DirTLS (default false)
   #           secret: '<DirTLS secret>'         # DirTLS secret (same on both ends, may stay while DirTLS is off)
+  #           max-ech: 240                      # [optional] Largest ECH payload after splicing, in bytes (144..=16000, default 240)
+  #           ech-overflow: reality-chrome      # [optional] What happens above it: reality-chrome (default) | ignore
   #         vision-seed:                        # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
   #           packets: 2                        # Number of initial packets to pad
   #           regular-min: 8                    # Min padding bytes for regular packets

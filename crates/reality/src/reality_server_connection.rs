@@ -74,6 +74,15 @@ enum HandshakeState {
         client_handshake_traffic_secret: Vec<u8>,
         master_secret: Vec<u8>,
         cipher_suite: CipherSuite,
+        /// X25519 key of an in-place upgrade. The client's part follows its Finished.
+        exchange: Option<[u8; 32]>,
+    },
+    /// In-place upgrade that waits for the client's X25519 key
+    AwaitingExchange {
+        client_app_secret: Vec<u8>,
+        server_app_secret: Vec<u8>,
+        cipher_suite: CipherSuite,
+        private: [u8; 32],
     },
     /// Handshake complete, ready for application data
     Complete,
@@ -234,6 +243,11 @@ impl RealityServerConnection {
                         break;
                     }
                 }
+                HandshakeState::AwaitingExchange { .. } => {
+                    if !self.process_exchange()? {
+                        break;
+                    }
+                }
                 HandshakeState::Complete => {
                     self.process_application_data()?;
                     break;
@@ -304,10 +318,9 @@ impl RealityServerConnection {
     }
 
     /// Answers the splice `masked` ClientHello record of a client that set
-    /// the in-place flag. `ephemeral` is the X25519 public key of its splice
-    /// mask. The flight is ready to write on return; the origin is never
+    /// the in-place flag. The flight is ready to write on return; the origin is never
     /// contacted for it.
-    pub fn in_place(masked: &[u8], ephemeral: [u8; 32], keys: InPlace) -> io::Result<Self> {
+    pub fn in_place(masked: &[u8], keys: InPlace) -> io::Result<Self> {
         let offer = Offer::parse(masked)?;
         let cipher_suite = CipherSuite::from_id(offer.suite)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported suite"))?;
@@ -324,7 +337,7 @@ impl RealityServerConnection {
         conn.handshake_state = HandshakeState::ClientHelloValidated {
             info: ClientHelloInfo {
                 session_id: offer.session_id,
-                client_public_key: ephemeral,
+                client_public_key: [0; 32],
                 client_hybrid_share: None,
                 auth_key: keys.auth,
                 cipher_suite,
@@ -539,8 +552,7 @@ impl RealityServerConnection {
                 key_share.resize(MLKEM768_CIPHERTEXT_LEN, 0);
                 rng.fill_bytes(&mut key_share);
             }
-            let exchange = x25519(&our_private_bytes, &info.client_public_key)?;
-            tls_shared_secret = keys.secret(&exchange, cipher_suite.hash_len())?;
+            tls_shared_secret = keys.secret(cipher_suite.hash_len())?;
             *group
         } else if let Some(share) = &info.client_hybrid_share {
             let (mlkem, peer) = share.split_at(MLKEM768_ENCAPSULATION_KEY_LEN);
@@ -727,6 +739,7 @@ impl RealityServerConnection {
             client_handshake_traffic_secret: hs_keys.client_handshake_traffic_secret.clone(),
             master_secret: hs_keys.master_secret,
             cipher_suite,
+            exchange: info.in_place.is_some().then_some(our_private_bytes),
         };
 
         Ok(())
@@ -810,17 +823,20 @@ impl RealityServerConnection {
             master_secret,
             cipher_suite,
             handshake_hash_with_server_finished,
+            exchange,
         ) = match &self.handshake_state {
             HandshakeState::ServerHelloSent {
                 client_handshake_traffic_secret,
                 master_secret,
                 cipher_suite,
                 handshake_hash_with_server_finished,
+                exchange,
             } => (
                 client_handshake_traffic_secret,
                 master_secret,
                 *cipher_suite,
                 handshake_hash_with_server_finished,
+                *exchange,
             ),
             _ => unreachable!(),
         };
@@ -896,17 +912,76 @@ impl RealityServerConnection {
             handshake_hash_with_server_finished,
         )?;
 
+        self.ciphertext_read_buf.consume(total_record_len);
+        if let Some(private) = exchange {
+            self.handshake_state = HandshakeState::AwaitingExchange {
+                client_app_secret,
+                server_app_secret,
+                cipher_suite,
+                private,
+            };
+            return Ok(true);
+        }
+        self.complete(cipher_suite, &client_app_secret, &server_app_secret)?;
+        Ok(true)
+    }
+
+    /// Reads the client's X25519 key from its first application record
+    fn process_exchange(&mut self) -> io::Result<bool> {
+        let HandshakeState::AwaitingExchange {
+            client_app_secret,
+            server_app_secret,
+            cipher_suite,
+            private,
+        } = &self.handshake_state
+        else {
+            unreachable!()
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid key exchange record");
+        if self.ciphertext_read_buf.len() < TLS_RECORD_HEADER_SIZE {
+            return Ok(false);
+        }
+        let len = self.ciphertext_read_buf.get_u16_be(3).ok_or_else(invalid)?;
+        let end = TLS_RECORD_HEADER_SIZE + len as usize;
+        if self.ciphertext_read_buf[0] != CONTENT_TYPE_APPLICATION_DATA || end > 512 {
+            return Err(invalid());
+        }
+        if self.ciphertext_read_buf.len() < end {
+            return Ok(false);
+        }
+        let mut record = self.ciphertext_read_buf[TLS_RECORD_HEADER_SIZE..end].to_vec();
+        let (key, iv) = derive_traffic_keys(client_app_secret, *cipher_suite)?;
+        let key = AeadKey::new(*cipher_suite, &key)?;
+        let (kind, share) =
+            RecordDecryptor::new(&key, &iv, &mut 0).decrypt_record_in_place(&mut record, len)?;
+        if kind != CONTENT_TYPE_APPLICATION_DATA || share.len() != 32 {
+            return Err(invalid());
+        }
+        let exchange = x25519(private, share)?;
+        let suite = *cipher_suite;
+        let client = in_place::renew(suite, client_app_secret, &exchange);
+        let server = in_place::renew(suite, server_app_secret, &exchange);
+        self.ciphertext_read_buf.consume(end);
+        self.complete(suite, &client, &server)?;
+        Ok(true)
+    }
+
+    fn complete(
+        &mut self,
+        cipher_suite: CipherSuite,
+        client_app_secret: &[u8],
+        server_app_secret: &[u8],
+    ) -> io::Result<()> {
         // Derive application traffic keys
         let (client_app_key_bytes, client_app_iv) =
-            derive_traffic_keys(&client_app_secret, cipher_suite)?;
+            derive_traffic_keys(client_app_secret, cipher_suite)?;
         let (server_app_key_bytes, server_app_iv) =
-            derive_traffic_keys(&server_app_secret, cipher_suite)?;
+            derive_traffic_keys(server_app_secret, cipher_suite)?;
 
         // Create cached AeadKey objects to avoid per-record key setup overhead
         let client_app_key = AeadKey::new(cipher_suite, &client_app_key_bytes)?;
         let server_app_key = AeadKey::new(cipher_suite, &server_app_key_bytes)?;
 
-        self.ciphertext_read_buf.consume(total_record_len);
         self.app_read_key = Some(client_app_key);
         self.app_read_iv = Some(client_app_iv);
         self.app_write_key = Some(server_app_key);
@@ -916,7 +991,7 @@ impl RealityServerConnection {
         self.cipher_suite = Some(cipher_suite);
         self.handshake_state = HandshakeState::Complete;
 
-        Ok(true)
+        Ok(())
     }
 
     /// Decrypt application data using TLS 1.3 keys

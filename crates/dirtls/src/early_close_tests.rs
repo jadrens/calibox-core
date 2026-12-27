@@ -182,15 +182,16 @@ fn records(mut data: &[u8]) -> Vec<usize> {
 
 fn client_hello() -> Result<Vec<u8>> {
     let mut hello = Vec::new();
-    RealityClientConnection::new(RealityClientConfig {
+    let config = RealityClientConfig {
         public_key: [9; 32],
         short_id: [0; 8],
         server_name: "origin.example".into(),
         cipher_suites: vec![],
         mldsa65_verify: None,
         client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
-    })?
-    .write_tls(&mut hello)?;
+    };
+    RealityClientConnection::with_ech_payload(config, true, Default::default(), Some(144))?
+        .write_tls(&mut hello)?;
     Ok(hello)
 }
 
@@ -464,12 +465,12 @@ async fn client_that_leaves_ends_the_splice_attempt() -> Result<()> {
     let OutboundMode::Reality(r) = &outbound.mode else {
         bail!("not REALITY")
     };
-    let sealed = r.identity.as_ref().unwrap().mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &r.client.public,
-    )?;
+    let hello = client_hello()?;
+    let identity = r.identity.as_ref().unwrap();
+    let masked = identity.mask(&hello, "origin.example", 443, &r.client.public, r.ech)?;
+    let crate::splice::Masked::Splice(sealed) = masked else {
+        bail!("not spliced")
+    };
     let mut client = TcpStream::connect(server).await?;
     client.write_all(&sealed.record).await?;
     sleep(Duration::from_millis(300)).await;

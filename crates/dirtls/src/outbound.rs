@@ -10,7 +10,7 @@ use crate::{
         ActivityIo, HalfCloseActivity, is_upstream_reset_error, join_half_close,
         observe_splice_verdict, prefix, split_client_hello,
     },
-    splice::Identity,
+    splice::{EchLimit, Identity, Masked},
     transport::{Connection, Transport},
     vision::Seed,
     vless, xudp,
@@ -74,11 +74,12 @@ pub(crate) struct RealityClient {
 }
 
 impl RealityClient {
-    pub(crate) async fn connect(&self, socket: Stream) -> Result<Transport> {
-        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
+    pub(crate) async fn connect(&self, socket: Stream, ech: Option<usize>) -> Result<Transport> {
+        let conn = Connection::Client(RealityClientConnection::with_ech_payload(
             self.config.clone(),
             self.hybrid,
             self.fingerprint,
+            ech,
         )?);
         Ok(conn.resume(socket, &[]).await?)
     }
@@ -88,6 +89,7 @@ impl RealityClient {
 pub(crate) struct RealityOutbound {
     pub(crate) client: RealityClient,
     pub(crate) identity: Option<Arc<Identity>>,
+    pub(crate) ech: EchLimit,
     /// Without Vision, REALITY only carries a standard VLESS connection.
     pub(crate) vision: bool,
     pub(crate) seed: Seed,
@@ -184,6 +186,8 @@ enum ProbeStep {
         response: Vec<u8>,
     },
     Splice(Vec<u8>),
+    /// Nothing was sent yet. The connection goes on with REALITY and an ECH payload of this size.
+    Reality(Option<usize>),
     Refused,
 }
 
@@ -512,8 +516,13 @@ impl Outbound {
         let Some(identity) = &r.identity else {
             return Ok(None);
         };
-        let Ok(sealed) = identity.mask(hello_part, host, port, &r.client.public) else {
-            return Ok(None);
+        let sealed = match identity.mask(hello_part, host, port, &r.client.public, r.ech) {
+            Ok(Masked::Splice(sealed)) => *sealed,
+            Ok(Masked::Reality(ech)) => {
+                rec.event("ech_overflow", || format!("payload={ech:?}"));
+                return Ok(Some(ProbeStep::Reality(ech)));
+            }
+            Err(_) => return Ok(None),
         };
         let probe_started = Instant::now();
         upstream.write_all(&sealed.record).await?;
@@ -533,11 +542,7 @@ impl Outbound {
             && sealed.upgrade.matches(&response[..first])
         {
             let id = sealed.upgrade.vision;
-            let conn = RealityClientConnection::in_place(
-                &sealed.record,
-                sealed.ephemeral,
-                sealed.upgrade,
-            )?;
+            let conn = RealityClientConnection::in_place(&sealed.record, sealed.upgrade)?;
             return Ok(Some(ProbeStep::Upgrade { conn, id, response }));
         }
         if kind == guard::Kind::Tls13 {
@@ -601,8 +606,11 @@ impl Outbound {
                 rec.event("in_place_upgrade", || "failed".into());
                 let direct = r.guards.legacy.lookup(host, port, Instant::now()).is_none();
                 let upstream = timeout(DIAL, self.dial()).await??;
-                let stream =
-                    timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target))).await??;
+                let stream = timeout(
+                    HANDSHAKE,
+                    self.fallback_reality(r, upstream, Some(target), None),
+                )
+                .await??;
                 on_ready();
                 let res =
                     vless::relay(stream, app, self.id, r.seed.clone(), true, direct, original)
@@ -620,20 +628,25 @@ impl Outbound {
         r: &RealityOutbound,
         upstream: Stream,
         target: &Target,
+        ech: Option<usize>,
         rec: &mut FlowRecorder,
     ) -> Result<vless::VlessStream> {
-        let stream =
-            match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target))).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    rec.set_error(&err);
-                    return Err(err);
-                }
-                Err(err) => {
-                    rec.set_error(&err);
-                    return Err(err.into());
-                }
-            };
+        let stream = match timeout(
+            HANDSHAKE,
+            self.fallback_reality(r, upstream, Some(target), ech),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                rec.set_error(&err);
+                return Err(err);
+            }
+            Err(err) => {
+                rec.set_error(&err);
+                return Err(err.into());
+            }
+        };
         tracing::debug!("dirtls REALITY fallback negotiated");
         Ok(stream)
     }
@@ -678,9 +691,11 @@ impl Outbound {
                     let mut replay = original;
                     replay.extend_from_slice(&tracked.sent);
                     let upstream = timeout(DIAL, redial()).await??;
-                    let stream =
-                        timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(target)))
-                            .await??;
+                    let stream = timeout(
+                        HANDSHAKE,
+                        self.fallback_reality(r, upstream, Some(target), None),
+                    )
+                    .await??;
                     let res =
                         vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
                             .await;
@@ -732,6 +747,7 @@ impl Outbound {
         if !hello_part.is_empty() {
             rec.set_client_hello(hello_part);
         }
+        let mut ech = None;
         if !skip
             && let Some(step) =
                 Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
@@ -778,6 +794,7 @@ impl Outbound {
                         .spliced_tcp(client, upstream, host, port, trailing, meter, &mut rec)
                         .await;
                 }
+                ProbeStep::Reality(size) => ech = size,
                 ProbeStep::Refused => {
                     drop(upstream);
                     upstream = timeout(DIAL, self.dial_tcp()).await??;
@@ -787,7 +804,7 @@ impl Outbound {
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = self
-            .negotiate_fallback_reality(r, Box::new(upstream), &flow.target, &mut rec)
+            .negotiate_fallback_reality(r, Box::new(upstream), &flow.target, ech, &mut rec)
             .await?;
         if let Some(m) = meter
             && !original.is_empty()
@@ -839,7 +856,7 @@ impl Outbound {
         let Opened { mut stream, early } = match &self.mode {
             OutboundMode::Standard(link) => link.open().await?,
             OutboundMode::Reality(r) => Opened {
-                stream: Box::new(r.client.connect(self.dial().await?).await?),
+                stream: Box::new(r.client.connect(self.dial().await?, None).await?),
                 early: None,
             },
         };
@@ -871,7 +888,9 @@ impl Outbound {
     pub(crate) async fn open_mux(&self) -> Result<(vless::VlessStream, Option<Seed>)> {
         match &self.mode {
             OutboundMode::Reality(r) if r.vision => {
-                let stream = self.fallback_reality(r, self.dial().await?, None).await?;
+                let stream = self
+                    .fallback_reality(r, self.dial().await?, None, None)
+                    .await?;
                 Ok((stream, Some(r.seed.clone())))
             }
             _ => {
@@ -886,8 +905,9 @@ impl Outbound {
         r: &RealityOutbound,
         socket: Stream,
         tcp: Option<&Target>,
+        ech: Option<usize>,
     ) -> Result<vless::VlessStream> {
-        let stream = r.client.connect(socket).await?;
+        let stream = r.client.connect(socket, ech).await?;
         let mut stream = if let Some(enc) = &self.encryption {
             vless::VlessStream::Encrypted(Box::new(enc.handshake(stream).await?))
         } else {
@@ -915,6 +935,7 @@ impl Outbound {
         if !hello_part.is_empty() {
             rec.set_client_hello(hello_part);
         }
+        let mut ech = None;
         if !skip
             && let Some(step) =
                 Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
@@ -947,6 +968,7 @@ impl Outbound {
                         .spliced(r, app, upstream, host, port, trailing, &mut rec)
                         .await;
                 }
+                ProbeStep::Reality(size) => ech = size,
                 ProbeStep::Refused => {
                     drop(upstream);
                     upstream = timeout(DIAL, self.dial()).await??;
@@ -956,7 +978,7 @@ impl Outbound {
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = self
-            .negotiate_fallback_reality(r, upstream, &flow.target, &mut rec)
+            .negotiate_fallback_reality(r, upstream, &flow.target, ech, &mut rec)
             .await?;
         self.relay_vless_fallback(
             r,

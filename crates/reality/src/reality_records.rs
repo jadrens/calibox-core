@@ -134,6 +134,17 @@ impl<'a> RecordEncryptor<'a> {
         Ok(())
     }
 
+    /// Encrypts one record of application data that is `target_record_size` bytes long.
+    pub fn encrypt_padded(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        target_record_size: usize,
+    ) -> io::Result<()> {
+        let kind = CONTENT_TYPE_APPLICATION_DATA;
+        self.encrypt_record_with_padding(&mut data.to_vec(), out, kind, target_record_size)
+    }
+
     /// Encrypt a close_notify alert.
     #[inline]
     pub fn encrypt_close_notify(&mut self, out: &mut Vec<u8>) -> io::Result<()> {

@@ -1,4 +1,4 @@
-// dirtls interop with jadrens/Xray-core, transport/internet/reality (MPL-2.0).
+// From jadrens/Xray-core, transport/internet/reality (MPL-2.0).
 use anyhow::{Context, Result, ensure};
 use std::io::Read;
 pub const ECH: u16 = 0xfe0d;
@@ -171,6 +171,7 @@ pub fn check_server_hello(mut body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Hello {
     prefix: Vec<u8>,
     pub extensions: Vec<(u16, Vec<u8>)>,
@@ -217,6 +218,11 @@ impl Hello {
         }
         ensure!(tls13, "TLS 1.3 required");
         Ok(Self { prefix, extensions })
+    }
+    /// Chrome starts its cipher suites with a GREASE value, Firefox does not.
+    pub fn starts_with_grease(&self) -> bool {
+        let at = 46 + self.prefix[43] as usize;
+        matches!(self.prefix.get(at..at + 2), Some(&[a, b]) if a == b && a & 15 == 10)
     }
     pub fn find(&self, ty: u16) -> Option<usize> {
         self.extensions.iter().position(|(t, _)| *t == ty)

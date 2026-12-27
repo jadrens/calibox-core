@@ -89,7 +89,7 @@ impl Client {
             ClientMode::Reality(reality) => {
                 let (server, port) = (&self.server, self.port);
                 let socket = self.upstream.tcp(server, port, &self.options).await?;
-                Ok(Box::new(reality.connect(socket).await?))
+                Ok(Box::new(reality.connect(socket, None).await?))
             }
             ClientMode::Link(link) => Ok(link.open().await?.stream),
         }
