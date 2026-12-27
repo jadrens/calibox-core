@@ -32,7 +32,7 @@ If the UUID is unknown or the request is invalid, the server passes the connecti
 | --- | --- | --- |
 | `tcp` | None | Raw TCP, the default without `transport` |
 | `tls` | TLS | Needs your own certificate |
-| `reality` | TLS 1.3 | Borrows the handshake of a real website, see [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) |
+| `reality` | TLS 1.3 | Borrows the handshake of a real website, see [REALITY / Vision / DirTLS](/docs/protocols/dirtls/). DirTLS is a switch of it, see [Turn on DirTLS](/docs/protocols/dirtls/#turn-on-dirtls) |
 | `ws` / `wss` | None / TLS | WebSocket |
 | `xhttp` | Optional TLS | Carried in ordinary HTTP requests |
 | `adtp-*` | Optional | For links with high packet loss, see [ADTP](/docs/protocols/adtp/) |

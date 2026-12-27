@@ -27,7 +27,7 @@ A list of outbound nodes. `DIRECT` and `REJECT` are built in and always availabl
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/outbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/outbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/outbounds/tuic/) |
-| `vless` | [VLESS](/docs/config/outbounds/vless/) |
+| `vless` | [VLESS](/docs/config/outbounds/vless/), with REALITY and [DirTLS](/docs/protocols/dirtls/#turn-on-dirtls) |
 | `lfp` | [LFP](/docs/config/outbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
 | `tsubasa` | [Tsubasa](/docs/config/outbounds/tsubasa/) |
