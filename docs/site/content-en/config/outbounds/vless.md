@@ -522,7 +522,7 @@ The largest ECH payload after splicing, in bytes. DirTLS makes the ECH payload o
 
 What happens above `max-ech`. Default value is `reality-chrome`.
 
-- `reality-chrome`: Uses a REALITY connection that looks like Chrome, with an ECH payload of `144` bytes, the smallest size of Chrome. Applications whose ECH payload does not have one of Chrome's sizes, such as Firefox, also use REALITY.
+- `reality-chrome`: Uses a REALITY connection that looks like Chrome, with an ECH payload of `144` bytes, the smallest size of Chrome. Applications other than Chrome, such as Firefox, and ECH payloads without one of Chrome's sizes also use REALITY, with a random one of Chrome's four sizes.
 - `ignore`: Splices all the same, without regard to `max-ech`. This saves a round trip, but the sizes are ones that Chrome never sends.
 
 Both options are only for outbounds. Targets that do not fit in `32` bytes, such as very long domains, always use REALITY.

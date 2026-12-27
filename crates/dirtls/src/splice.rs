@@ -201,7 +201,7 @@ impl Identity {
             }
             let len = ext.len() - ECH_HEADER;
             let size = len + SHARED;
-            let chrome = CHROME.contains(&len);
+            let chrome = CHROME.contains(&len) && hello.starts_with_grease();
             // The size only depends on the one that the application chose. Another rule would
             // make some sizes more common than others.
             let instead = chrome.then(|| if size > CHROME[3] { CHROME[0] } else { size });

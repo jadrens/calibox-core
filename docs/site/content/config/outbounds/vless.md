@@ -521,7 +521,7 @@ DirTLS 的共享密钥，两端必须一致．`dirtls.enable: true` 时必填．
 
 超过 `max-ech` 时的处理．默认为 `reality-chrome`．
 
-- `reality-chrome`：改用 REALITY 连接，外观与 Chrome 相同，ECH 载荷为 Chrome 的最小长度 `144`．应用的 ECH 载荷不是 Chrome 的长度时（例如 Firefox），也改用 REALITY．
+- `reality-chrome`：改用 REALITY 连接，外观与 Chrome 相同，ECH 载荷为 Chrome 的最小长度 `144`．应用不是 Chrome（例如 Firefox），或 ECH 载荷不是 Chrome 的长度时，也改用 REALITY，载荷为 Chrome 四种长度中随机的一种．
 - `ignore`：照常拼接，不受 `max-ech` 限制．少一次往返，但会出现 Chrome 没有的长度．
 
 这两项只用于出站．无论如何设置，放不进 `32` 字节的目标都改用 REALITY，例如很长的域名．

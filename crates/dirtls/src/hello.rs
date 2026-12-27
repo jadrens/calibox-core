@@ -219,6 +219,11 @@ impl Hello {
         ensure!(tls13, "TLS 1.3 required");
         Ok(Self { prefix, extensions })
     }
+    /// Chrome starts its cipher suites with a GREASE value, Firefox does not.
+    pub fn starts_with_grease(&self) -> bool {
+        let at = 46 + self.prefix[43] as usize;
+        matches!(self.prefix.get(at..at + 2), Some(&[a, b]) if a == b && a & 15 == 10)
+    }
     pub fn find(&self, ty: u16) -> Option<usize> {
         self.extensions.iter().position(|(t, _)| *t == ty)
     }

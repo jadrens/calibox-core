@@ -162,7 +162,12 @@ fn large_payloads_follow_the_limit() -> Result<()> {
     let limit = |max, overflow| EchLimit { max, overflow };
     let chrome = limit(240, EchOverflow::RealityChrome);
     let ignore = limit(240, EchOverflow::Ignore);
-    let firefox = client_hello_with(Some(255))?;
+    let firefox = |size| -> Result<_> {
+        let mut raw = hello(Some(size), Some(NAME))?;
+        let ciphers = 46 + raw[43] as usize;
+        raw[ciphers..ciphers + 2].copy_from_slice(&[0x13, 0x01]);
+        Ok(raw)
+    };
     for (hello, host, limit, expected) in [
         (hello(Some(208), Some(NAME))?, NAME, chrome, Ok(240)),
         (hello(Some(240), Some(NAME))?, NAME, chrome, Err(Some(144))),
@@ -203,8 +208,10 @@ fn large_payloads_follow_the_limit() -> Result<()> {
             limit(272, EchOverflow::RealityChrome),
             Ok(272),
         ),
-        (firefox.clone(), NAME, chrome, Err(None)),
-        (firefox, NAME, ignore, Ok(287)),
+        (firefox(255)?, NAME, chrome, Err(None)),
+        (firefox(240)?, NAME, chrome, Err(None)),
+        (firefox(144)?, NAME, chrome, Err(None)),
+        (firefox(255)?, NAME, ignore, Ok(287)),
     ] {
         let got = match pair.mask(&hello, host, 443, limit)? {
             Masked::Splice(sealed) => {
