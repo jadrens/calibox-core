@@ -476,6 +476,15 @@ inbounds:                                       # 入站监听器列表（至少
   #     disable-gso: false                      # 是否禁用 UDP GSO 批量发包卸载（默认 false）
   #     disable-chrome-parrot: true             # Chrome QUIC 指纹模拟开关（仅客户端支持开启，服务端须保持 true 或省略）
 
+  # - name: local-tsubasa                       # [可选] Tsubasa v2 入站（需编译期启用 --features tsubasa）
+  #   type: tsubasa                             # 入站协议类型：tsubasa
+  #   listen: '0.0.0.0:443'                     # 监听地址（UDP / Linux FakeTCP）
+  #   password: '<共享口令>'                    # 共享口令（或配置 users: [{ name, password }]）
+  #   transport: auto                           # 传输层：udp（默认）| faketcp | auto（faketcp/auto 仅限 Linux）[需 CAP_NET_RAW + CAP_NET_ADMIN]
+  #   look: quic                                # 伪装模式：none（默认）| quic | tls（服务端自动识别客户端封装）
+  #   look-site: 'cover.example.org:443'        # [可选] 陌生 UDP/TCP 探测流量无损回落目标（省略时采用客户端声明的公共 SNI:443）
+  #   allow-udp: true                           # 是否允许转发 UDP（默认 true）
+
   # - name: local-wg                            # [可选] WireGuard 入站（用户态运行，不创建网卡）
   #   type: wireguard                           # 入站协议类型：wireguard
   #   listen: '0.0.0.0:51820'                   # 监听地址（UDP）
@@ -885,6 +894,16 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #     disable-path-mtu-discovery: false       # 是否禁用 PMTU 探测（默认 false）
   #     disable-gso: false                      # 是否禁用 UDP GSO（默认 false）
   #     disable-chrome-parrot: false            # 是否禁用 Chrome QUIC 握手参数模拟（客户端默认 false 即开启模拟）
+
+  # - name: upstream-tsubasa                    # [可选] Tsubasa v2 出站（需编译期启用 --features tsubasa）
+  #   type: tsubasa                             # 出站类型：tsubasa
+  #   server: edge.example.org                  # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   password: '<共享口令>'                    # 共享口令
+  #   transport: auto                           # 传输层：udp（默认）| faketcp | auto（faketcp 支持 Linux 与 Windows x86_64）
+  #   look: quic                                # 伪装模式：none（默认）| quic | tls
+  #   look-name: cover.example.org              # [可选] 伪装握手的 SNI 域名（默认取 server）
+  #   allow-udp: true                           # 是否允许 UDP（默认 true）
 
   # - name: upstream-wg                         # [可选] WireGuard 出站（用户态运行，不创建网卡）
   #   type: wireguard                           # 出站类型：wireguard

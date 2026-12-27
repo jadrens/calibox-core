@@ -6,17 +6,17 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::cc::{Ack, Estimator};
 use crate::crypto::{CAP_PQ, DATA_OVERHEAD, MAX_PATHS, Session, parse_counter};
 use crate::fec::{self, Repair, SYM_LEN_HDR};
-use crate::mimic::ShortHeader;
+use crate::mimic::{RECORD_OVERHEAD, RecordShaper, ShortHeader};
 use crate::obfs::{OVERHEAD as OBFS_OVERHEAD, Obfuscator};
 use crate::ports::MAX_PORTS;
 use crate::pq;
@@ -58,12 +58,24 @@ pub const PROBE_HDR: usize = 7;
 pub const FIELD_REPORT: u8 = 0x01;
 /// Field tag: list of seen declaration `(tag u8, version u16 BE)` tuples.
 pub const FIELD_SEEN: u8 = 0x02;
+/// Lowest declaration field tag (`0x10..=0x19` are all versioned declarations).
+pub const FIELD_DECL_LO: u8 = 0x10;
+/// Highest declaration field tag.
+pub const FIELD_DECL_HI: u8 = 0x19;
+const N_DECL: usize = (FIELD_DECL_HI - FIELD_DECL_LO + 1) as usize;
 /// Field tag (declaration): drop window and largest UDP payload (`ver u16 | low u16 | high u16 | largest u16`).
 pub const FIELD_SIZES: u8 = 0x11;
+/// Field tag (declaration): client carry path count and flags (`ver u16 | carry u8`).
+pub const FIELD_CARRY: u8 = 0x12;
 /// Field tag (declaration): server port list (`ver u16 | n * port u16`).
 pub const FIELD_PORTS: u8 = 0x13;
 /// Field tag (declaration): report interval requested by the sender (`ver u16 BE | interval_us u32 BE`).
 pub const FIELD_REPORTS_WANTED: u8 = 0x17;
+
+/// Bit in [`FIELD_CARRY`] requesting server traffic on the FakeTCP path standing apart.
+pub const CARRY_ALONE: u8 = 0x80;
+/// Bit in [`FIELD_CARRY`] indicating path exploration with a single server port.
+pub const CARRY_FEW: u8 = 0x40;
 
 /// Fixed length of a `FIELD_REPORT` value (bytes).
 pub const ACK_LEN: usize = 37;
@@ -73,6 +85,8 @@ const REPORT_TLV_LEN: usize = 2 + ACK_LEN;
 const REPORTS_WANTED_TLV_LEN: usize = 2 + 6;
 /// Wire bytes needed for one `FIELD_SIZES` declaration TLV: `tag(1) + len(1) + ver(2) + lo(2) + hi(2) + largest(2)`.
 const SIZES_TLV_LEN: usize = 2 + 8;
+/// Wire bytes needed for one `FIELD_CARRY` declaration TLV: `tag(1) + len(1) + ver(2) + carry(1)`.
+const CARRY_TLV_LEN: usize = 2 + 3;
 /// Wire bytes needed for one `FIELD_SEEN` TLV containing a single `(tag, ver)` pair.
 const SEEN_ONE_TLV_LEN: usize = 2 + 3;
 /// Total field budget reserved from `max_stream_payload()` so a report,
@@ -102,6 +116,7 @@ pub enum WireShaper {
     None,
     Obfs(Arc<Obfuscator>),
     QuicShort(Arc<ShortHeader>),
+    TlsRecord(Arc<RecordShaper>),
 }
 
 impl WireShaper {
@@ -111,6 +126,7 @@ impl WireShaper {
             Self::None => 0,
             Self::Obfs(_) => OBFS_OVERHEAD,
             Self::QuicShort(sh) => sh.overhead(),
+            Self::TlsRecord(_) => RECORD_OVERHEAD,
         }
     }
 
@@ -127,6 +143,7 @@ impl WireShaper {
                     9
                 }
             }
+            Self::TlsRecord(_) => RECORD_OVERHEAD,
         }
     }
 
@@ -136,6 +153,7 @@ impl WireShaper {
             Self::None => plain.to_vec(),
             Self::Obfs(obfs) => obfs.wrap(plain),
             Self::QuicShort(sh) => sh.wrap(plain),
+            Self::TlsRecord(rs) => rs.wrap(plain),
         }
     }
 
@@ -145,6 +163,7 @@ impl WireShaper {
             Self::None => Some(wire.to_vec()),
             Self::Obfs(obfs) => obfs.unwrap(wire),
             Self::QuicShort(sh) => sh.unwrap(wire),
+            Self::TlsRecord(rs) => rs.unwrap(wire),
         }
     }
 
@@ -189,6 +208,8 @@ pub struct OpenOutcome {
     pub declared_sizes: Option<(Window, u16)>,
     /// Set when the peer declared a newer `FIELD_PORTS` list.
     pub declared_ports: Option<Vec<u16>>,
+    /// Set when the peer declared a newer `FIELD_CARRY` `(carry_count, alone)`.
+    pub declared_carry: Option<(u8, bool)>,
 }
 
 struct RxState {
@@ -201,6 +222,7 @@ struct RxState {
     told_packets: u64,
     report_owed: bool,
     retold: bool,
+    unanswered_since: Option<Instant>,
 }
 
 struct PathState {
@@ -210,14 +232,24 @@ struct PathState {
 }
 
 struct Declarations {
-    peer_want_ver: Option<u16>,
-    peer_sizes_ver: Option<u16>,
-    peer_ports_ver: Option<u16>,
+    peer_decl_vers: [Option<u16>; N_DECL],
     sizes_ver: u16,
     ports_ver: u16,
+    carry_ver: u16,
     pending_sizes: Option<(u16, Window, u16)>,
     pending_ports: Option<(u16, Vec<u16>)>,
+    pending_carry: Option<(u16, u8)>,
     seen_queue: VecDeque<(u8, u16)>,
+}
+
+impl Declarations {
+    fn queue_seen(&mut self, tag: u8, ver: u16) {
+        if let Some(existing) = self.seen_queue.iter_mut().find(|(t, _)| *t == tag) {
+            existing.1 = ver;
+        } else {
+            self.seen_queue.push_back((tag, ver));
+        }
+    }
 }
 
 fn is_newer_ver(ver: u16, prev: Option<u16>) -> bool {
@@ -243,6 +275,7 @@ fn default_sizing(max_udp_payload: usize, shaper_ov: usize) -> sizing::Params {
 pub struct Link {
     session: Arc<Session>,
     shaper: WireShaper,
+    path_shapers: Vec<RwLock<WireShaper>>,
     paths: Vec<PathState>,
     sizing: Mutex<sizing::Params>,
     on_report: Mutex<Option<ReportCallback>>,
@@ -251,6 +284,14 @@ pub struct Link {
     peer_report_every_ns: AtomicU64,
     /// True until the peer acknowledges our `FIELD_REPORTS_WANTED` declaration.
     want_reports_unacked: AtomicBool,
+    /// Minimum wire length for the first standalone packet on each path (`PadWords`).
+    pad_words: AtomicUsize,
+    /// Bitmask of paths awaiting their initial `pad_words` standalone packet.
+    greet_mask: AtomicU32,
+    /// `path + 1` of a FakeTCP path standing apart from UDP paths (`0` = none).
+    apart_path: AtomicI32,
+    /// Whether traffic should use `apart_path` exclusively (`CarryAlone`).
+    alone: AtomicBool,
 }
 
 impl Link {
@@ -297,29 +338,40 @@ impl Link {
                     told_packets: 0,
                     report_owed: false,
                     retold: false,
+                    unanswered_since: None,
                 }),
                 active: AtomicBool::new(i == 0),
             });
         }
 
+        let mut path_shapers = Vec::with_capacity(MAX_PATHS);
+        for _ in 0..MAX_PATHS {
+            path_shapers.push(RwLock::new(shaper.clone()));
+        }
+
         Self {
             session,
             shaper,
+            path_shapers,
             paths,
             sizing: Mutex::new(sizing_params),
             on_report: Mutex::new(None),
             decls: Mutex::new(Declarations {
-                peer_want_ver: None,
-                peer_sizes_ver: None,
-                peer_ports_ver: None,
+                peer_decl_vers: [None; N_DECL],
                 sizes_ver: 0,
                 ports_ver: 0,
+                carry_ver: 0,
                 pending_sizes: None,
                 pending_ports: None,
+                pending_carry: None,
                 seen_queue: VecDeque::new(),
             }),
             peer_report_every_ns: AtomicU64::new(0),
             want_reports_unacked: AtomicBool::new(true),
+            pad_words: AtomicUsize::new(0),
+            greet_mask: AtomicU32::new(0),
+            apart_path: AtomicI32::new(0),
+            alone: AtomicBool::new(false),
         }
     }
 
@@ -331,6 +383,59 @@ impl Link {
         &self.shaper
     }
 
+    /// Overrides the [`WireShaper`] used on `path` (for multi-wire sessions mixing UDP and FakeTCP).
+    pub fn set_path_shaper(&self, path: u8, shaper: WireShaper) {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        *self.path_shapers[idx].write() = shaper;
+        let params = *self.sizing.lock();
+        self.set_sizing(params);
+    }
+
+    /// Returns a clone of the [`WireShaper`] configured for `path`.
+    pub fn path_shaper(&self, path: u8) -> WireShaper {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.path_shapers[idx].read().clone()
+    }
+
+    fn max_shaper_overhead(&self) -> usize {
+        let mut max_ov = self.shaper.overhead();
+        for ps in &self.path_shapers {
+            max_ov = max_ov.max(ps.read().overhead());
+        }
+        max_ov
+    }
+
+    fn path_overhead(&self, path_idx: usize) -> usize {
+        DATA_OVERHEAD
+            + self.path_shapers[path_idx.min(MAX_PATHS - 1)]
+                .read()
+                .overhead()
+    }
+
+    /// Enables or disables `path` individually without touching other path slots.
+    pub fn set_path_active(&self, path: u8, active: bool) {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.paths[idx].active.store(active, Ordering::Release);
+        if active
+            && self.pad_words.load(Ordering::Acquire) > 0
+            && matches!(*self.path_shapers[idx].read(), WireShaper::QuicShort(_))
+        {
+            self.greet_mask
+                .fetch_or(1u32 << (idx.min(31)), Ordering::AcqRel);
+        }
+    }
+
+    /// Total wire bytes authenticated across all paths of this session.
+    pub fn total_rx_bytes(&self) -> u64 {
+        self.paths.iter().map(|ps| ps.rx.lock().bytes).sum()
+    }
+
+    /// Total authenticated packet count received on `path`.
+    pub fn path_rx_packets(&self, path: u8) -> u64 {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.paths[idx].rx.lock().packets
+    }
+
     /// Reports whether non-KEM frames are permitted on this session.
     pub fn is_ready(&self) -> bool {
         !self.session.has_cap(CAP_PQ) || self.session.is_upgraded()
@@ -339,9 +444,84 @@ impl Link {
     /// Activates paths `0..n.clamp(1, MAX_PATHS)`.
     pub fn set_active_paths(&self, n: usize) {
         let count = n.clamp(1, MAX_PATHS);
+        let mut greet = 0u32;
         for (i, ps) in self.paths.iter().enumerate() {
-            ps.active.store(i < count, Ordering::Release);
+            let open = i < count;
+            ps.active.store(open, Ordering::Release);
+            if open && i > 0 {
+                greet |= 1u32 << i;
+            }
         }
+        if self.pad_words.load(Ordering::Acquire) > 0 && greet != 0 {
+            self.greet_mask.fetch_or(greet, Ordering::AcqRel);
+        }
+    }
+
+    /// Configures minimum wire size for the first standalone control packet on each path
+    /// (`73` bytes on client / `250..=500` bytes on server under QUIC mimicry).
+    pub fn set_pad_words(&self, n: usize) {
+        self.pad_words.store(n, Ordering::Release);
+        if n > 0 {
+            self.greet_mask.fetch_or(1, Ordering::AcqRel);
+        }
+    }
+
+    fn take_greeting(&self, path: u8) -> usize {
+        let bit = 1u32 << (path.min(31));
+        if (self.greet_mask.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
+            self.pad_words.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    /// Marks `path` (typically a FakeTCP flow on a dual-wire `auto` server) as standing apart
+    /// from UDP paths, carrying traffic only when `alone` is true or no other path is active.
+    pub fn set_apart(&self, path: Option<u8>, alone: bool) {
+        let encoded = path.map_or(0, |p| i32::from(p) + 1);
+        self.apart_path.store(encoded, Ordering::Release);
+        self.alone.store(alone, Ordering::Release);
+    }
+
+    /// Switches whether traffic prefers the path standing apart (`true`) or normal paths (`false`).
+    pub fn set_alone(&self, alone: bool) {
+        self.alone.store(alone, Ordering::Release);
+    }
+
+    /// Reports whether `path` is currently marked as standing apart.
+    pub fn is_apart(&self, path: u8) -> bool {
+        self.apart_path.load(Ordering::Acquire) == i32::from(path) + 1
+    }
+
+    /// Returns the path currently standing apart, if any.
+    pub fn apart_path(&self) -> Option<u8> {
+        let enc = self.apart_path.load(Ordering::Acquire);
+        (enc > 0).then(|| (enc - 1) as u8)
+    }
+
+    /// Returns an inactive path index (`0..MAX_PATHS`), if any is free.
+    pub fn spare_path(&self) -> Option<u8> {
+        self.paths
+            .iter()
+            .enumerate()
+            .find(|(_, ps)| !ps.active.load(Ordering::Acquire))
+            .map(|(i, _)| i as u8)
+    }
+
+    /// Reports whether `path` is active.
+    pub fn is_path_active(&self, path: u8) -> bool {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.paths[idx].active.load(Ordering::Acquire)
+    }
+
+    /// Reports whether traffic sent on `path` has gone unanswered for at least `threshold`.
+    pub fn path_silent(&self, path: u8, now: Instant, threshold: Duration) -> bool {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.paths[idx]
+            .rx
+            .lock()
+            .unanswered_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= threshold)
     }
 
     /// Returns the estimator for `path` (clamped to `0..MAX_PATHS`).
@@ -350,14 +530,24 @@ impl Link {
         Arc::clone(&self.paths[idx].estimator)
     }
 
-    /// Selects the active path with the lowest observed loss.
+    /// Selects the active path with the lowest observed loss, honoring `apart` / `alone`.
     pub fn active_path(&self) -> u8 {
-        let mut best_path = 0u8;
+        let apart_enc = self.apart_path.load(Ordering::Acquire);
+        let apart_idx = (apart_enc > 0).then(|| (apart_enc - 1) as usize);
+        if let Some(ap) = apart_idx
+            && ap < self.paths.len()
+            && self.paths[ap].active.load(Ordering::Acquire)
+            && self.alone.load(Ordering::Acquire)
+        {
+            return ap as u8;
+        }
+
+        let mut best_path: Option<u8> = None;
         let mut best_loss = f64::INFINITY;
         let mut any_sampled = false;
 
         for (i, ps) in self.paths.iter().enumerate() {
-            if !ps.active.load(Ordering::Acquire) {
+            if !ps.active.load(Ordering::Acquire) || apart_idx == Some(i) {
                 continue;
             }
             let (loss, known) = ps.estimator.loss();
@@ -365,14 +555,17 @@ impl Link {
                 if !any_sampled || loss < best_loss {
                     any_sampled = true;
                     best_loss = loss;
-                    best_path = i as u8;
+                    best_path = Some(i as u8);
                 }
             } else if !any_sampled && best_loss.is_infinite() {
-                best_path = i as u8;
+                best_path = Some(i as u8);
                 best_loss = 1.0;
             }
         }
-        best_path
+        if let Some(p) = best_path {
+            return p;
+        }
+        apart_idx.map_or(0, |ap| ap as u8)
     }
 
     /// Returns the estimator for the currently preferred active path.
@@ -386,16 +579,17 @@ impl Link {
 
     /// Updates sizing parameters (drop window, policy, max wire MTU).
     pub fn set_sizing(&self, mut params: sizing::Params) {
-        let shaper_ov = self.shaper.overhead();
+        let shaper_ov = self.max_shaper_overhead();
         params.overhead = DATA_OVERHEAD + shaper_ov;
         params.max_wire = params.max_wire.clamp(
             DATA_OVERHEAD + shaper_ov + STREAM_HDR + 1,
             sizing::MAX_UDP_PAYLOAD,
         );
-        let mss = params.effective_max_wire().saturating_sub(shaper_ov);
+        let eff_max = params.effective_max_wire();
         *self.sizing.lock() = params;
-        for ps in &self.paths {
-            ps.estimator.sizes(mss);
+        for (idx, ps) in self.paths.iter().enumerate() {
+            let path_ov = self.path_shapers[idx].read().overhead();
+            ps.estimator.sizes(eff_max.saturating_sub(path_ov));
         }
     }
 
@@ -456,18 +650,34 @@ impl Link {
         }
     }
 
+    /// Queues a `FIELD_CARRY` declaration (`carry_count | flags`) until acknowledged via `FIELD_SEEN`.
+    pub fn declare_carry(&self, carry: u8) {
+        let mut d = self.decls.lock();
+        if let Some((_, prev)) = d.pending_carry
+            && prev == carry
+        {
+            return;
+        }
+        d.carry_ver = d.carry_ver.wrapping_add(1).max(1);
+        let ver = d.carry_ver;
+        d.pending_carry = Some((ver, carry));
+    }
+
     /// Returns whether a report or declaration is currently owed on any path.
     pub fn report_owed(&self) -> bool {
         if self.paths.iter().any(|ps| ps.rx.lock().report_owed) {
             return true;
         }
         let d = self.decls.lock();
-        !d.seen_queue.is_empty() || d.pending_sizes.is_some() || d.pending_ports.is_some()
+        !d.seen_queue.is_empty()
+            || d.pending_sizes.is_some()
+            || d.pending_ports.is_some()
+            || d.pending_carry.is_some()
     }
 
     /// Wire overhead added around a stream-layer packet (crypto + shaper + `FRAME_STREAM` header).
     pub fn stream_overhead(&self) -> usize {
-        DATA_OVERHEAD + self.shaper.overhead() + STREAM_HDR
+        DATA_OVERHEAD + self.max_shaper_overhead() + STREAM_HDR
     }
 
     /// Maximum stream-layer packet size that fits inside one UDP datagram with room for fields.
@@ -510,14 +720,14 @@ impl Link {
         plain.extend_from_slice(&token.to_be_bytes());
         plain.extend_from_slice(pkt);
 
-        let room = self.room_behind(plain.len());
+        let room = self.room_behind_on(path_idx, plain.len());
         let fields_start = plain.len();
         let has_fields = self.append_pending_fields(&mut plain, room, now, true, Some(path_idx));
 
         // Drop-window evasion: pad with zero bytes before trailing fields so the
         // receiver ignores them after decoding `FRAME_STREAM`'s explicit length.
         let params = *self.sizing.lock();
-        let cur_wire = params.overhead + plain.len();
+        let cur_wire = self.path_overhead(path_idx) + plain.len();
         if let Some(target_wire) = params.pad_wire_len(cur_wire) {
             let need = target_wire.saturating_sub(cur_wire);
             if need > 0 {
@@ -594,17 +804,39 @@ impl Link {
     /// Builds and seals a standalone `FRAME_NONE` report packet if any path owes
     /// a report or any declaration/seen reply is pending.
     pub fn seal_report(&self, now: Instant) -> Result<Option<Vec<u8>>> {
+        self.seal_report_on(self.active_path(), now)
+    }
+
+    /// Like [`Link::seal_report`] on an explicit `path`, applying first-packet greeting padding
+    /// and drop-window lifting when configured.
+    pub fn seal_report_on(&self, path: u8, now: Instant) -> Result<Option<Vec<u8>>> {
         if !self.is_ready() {
             return Ok(None);
         }
+        let path_idx = (path as usize).min(MAX_PATHS - 1);
         let mut plain = Vec::with_capacity(1 + FIELDS_RESERVE + 140);
         plain.push(FRAME_NONE);
 
-        let room = self.room_behind(plain.len());
-        if !self.append_pending_fields(&mut plain, room, now, false, None) {
+        let params = *self.sizing.lock();
+        let overhead = self.path_overhead(path_idx);
+        let max_room = params.max_wire.saturating_sub(overhead + 3);
+        let fields_start = plain.len();
+        if !self.append_pending_fields(&mut plain, max_room, now, false, Some(path_idx)) {
             return Ok(None);
         }
-        Ok(Some(self.seal_plain(0, &plain, true, now)?))
+
+        let least = self.take_greeting(path_idx as u8);
+        let mut cur_wire = overhead + plain.len();
+        let mut pad = least.saturating_sub(cur_wire);
+        cur_wire += pad;
+        if let Some(target_wire) = params.pad_wire_len(cur_wire) {
+            pad += target_wire.saturating_sub(cur_wire);
+        }
+        if pad > 0 {
+            plain.splice(fields_start..fields_start, std::iter::repeat_n(0u8, pad));
+        }
+
+        Ok(Some(self.seal_plain(path_idx as u8, &plain, true, now)?))
     }
 
     /// Seals a phase-1 `FRAME_NONE` confirmation packet on path `0` (sent after
@@ -635,7 +867,14 @@ impl Link {
             FRAME_KEEPALIVE
         });
 
-        let room = self.room_behind(plain.len());
+        let least = self.take_greeting(path_idx as u8);
+        let overhead = self.path_overhead(path_idx);
+        let pad = least.saturating_sub(overhead + 1);
+        if pad > 0 {
+            plain.resize(1 + pad, 0);
+        }
+
+        let room = self.room_behind_on(path_idx, plain.len());
         self.append_pending_fields(&mut plain, room, now, false, Some(path_idx));
 
         self.seal_plain(path_idx as u8, &plain, true, now)
@@ -658,11 +897,33 @@ impl Link {
         self.open_inner(&inner, wire_size, now)
     }
 
+    /// Unwraps `wire` using `path`'s configured [`WireShaper`] and decodes the inner packet.
+    pub fn open_packet_on_path(&self, path: u8, wire: &[u8], now: Instant) -> Result<OpenOutcome> {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        let wire_size = wire.len();
+        let inner = self.path_shapers[idx]
+            .read()
+            .unwrap(wire)
+            .ok_or_else(|| anyhow::anyhow!("link: shaped packet too short"))?;
+        self.open_inner(&inner, wire_size, now)
+    }
+
     /// Opens an already-unwrapped data packet (useful on multi-user servers that
     /// already unwrapped the packet to identify the session).
     pub fn open_unwrapped(&self, inner: &[u8], now: Instant) -> Result<OpenOutcome> {
         let wire_size = self.shaper.recv_overhead() + inner.len();
         self.open_inner(inner, wire_size, now)
+    }
+
+    /// Like [`Link::open_unwrapped`], with an explicit outer wire overhead (`recv_overhead`)
+    /// for multi-wire servers where UDP and FakeTCP paths carry different shapers.
+    pub fn open_unwrapped_with_overhead(
+        &self,
+        inner: &[u8],
+        recv_overhead: usize,
+        now: Instant,
+    ) -> Result<OpenOutcome> {
+        self.open_inner(inner, recv_overhead + inner.len(), now)
     }
 
     fn open_inner(&self, inner: &[u8], wire_size: usize, now: Instant) -> Result<OpenOutcome> {
@@ -715,6 +976,7 @@ impl Link {
             };
             rx.packets += 1;
             rx.bytes += wire_size as u64;
+            rx.unanswered_since = None;
 
             let interval = self.effective_report_interval();
             let periodic_due = frame_type != FRAME_NONE
@@ -732,6 +994,7 @@ impl Link {
         let mut seen_reply_needed = false;
         let mut declared_sizes: Option<(Window, u16)> = None;
         let mut declared_ports: Option<Vec<u16>> = None;
+        let mut declared_carry: Option<(u8, bool)> = None;
 
         if !fields.is_empty() {
             let mut cur = fields;
@@ -743,6 +1006,72 @@ impl Link {
                 }
                 let val = &cur[2..2 + len];
                 cur = &cur[2 + len..];
+
+                if (FIELD_DECL_LO..=FIELD_DECL_HI).contains(&tag) && val.len() >= 2 {
+                    let ver = u16::from_be_bytes([val[0], val[1]]);
+                    let slot = (tag - FIELD_DECL_LO) as usize;
+                    let is_new = {
+                        let mut d = self.decls.lock();
+                        let newer = is_newer_ver(ver, d.peer_decl_vers[slot]);
+                        if newer {
+                            d.peer_decl_vers[slot] = Some(ver);
+                        }
+                        let ack_ver = d.peer_decl_vers[slot].unwrap_or(ver);
+                        d.queue_seen(tag, ack_ver);
+                        newer
+                    };
+                    if is_new || frame_type == FRAME_NONE {
+                        seen_reply_needed = true;
+                    }
+                    if is_new {
+                        let body_val = &val[2..];
+                        match tag {
+                            FIELD_SIZES if body_val.len() >= 6 => {
+                                let low = u16::from_be_bytes([body_val[0], body_val[1]]);
+                                let high = u16::from_be_bytes([body_val[2], body_val[3]]);
+                                let largest = u16::from_be_bytes([body_val[4], body_val[5]]);
+                                declared_sizes = Some((
+                                    Window {
+                                        lo: low as usize,
+                                        hi: high as usize,
+                                    },
+                                    largest,
+                                ));
+                            }
+                            FIELD_CARRY if !body_val.is_empty() => {
+                                let raw = body_val[0];
+                                let count = raw & !(CARRY_ALONE | CARRY_FEW);
+                                let alone = (raw & CARRY_ALONE) != 0;
+                                declared_carry = Some((count, alone));
+                            }
+                            FIELD_PORTS if body_val.len().is_multiple_of(2) => {
+                                let mut ports = Vec::with_capacity(body_val.len() / 2);
+                                for chunk in body_val.chunks_exact(2) {
+                                    let p = u16::from_be_bytes([chunk[0], chunk[1]]);
+                                    if p != 0 && ports.len() < MAX_PORTS {
+                                        ports.push(p);
+                                    }
+                                }
+                                if !ports.is_empty() {
+                                    declared_ports = Some(ports);
+                                }
+                            }
+                            FIELD_REPORTS_WANTED if body_val.len() >= 4 => {
+                                let interval_us =
+                                    u32::from_be_bytes(body_val[..4].try_into().unwrap());
+                                if interval_us > 0 {
+                                    let clamped_ns = (interval_us as u64)
+                                        .saturating_mul(1_000)
+                                        .clamp(1_000_000, 250_000_000);
+                                    self.peer_report_every_ns
+                                        .store(clamped_ns, Ordering::Release);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
 
                 match tag {
                     FIELD_REPORT if val.len() >= ACK_LEN => {
@@ -783,6 +1112,13 @@ impl Link {
                                         d.pending_sizes = None;
                                     }
                                 }
+                                FIELD_CARRY => {
+                                    if let Some((pv, _)) = d.pending_carry
+                                        && pv == dver
+                                    {
+                                        d.pending_carry = None;
+                                    }
+                                }
                                 FIELD_PORTS => {
                                     if let Some((pv, _)) = &d.pending_ports
                                         && *pv == dver
@@ -794,64 +1130,6 @@ impl Link {
                             }
                             s = &s[3..];
                         }
-                    }
-                    FIELD_SIZES if val.len() >= 8 => {
-                        let ver = u16::from_be_bytes([val[0], val[1]]);
-                        let low = u16::from_be_bytes([val[2], val[3]]);
-                        let high = u16::from_be_bytes([val[4], val[5]]);
-                        let largest = u16::from_be_bytes([val[6], val[7]]);
-                        let mut d = self.decls.lock();
-                        if is_newer_ver(ver, d.peer_sizes_ver) {
-                            d.peer_sizes_ver = Some(ver);
-                            declared_sizes = Some((
-                                Window {
-                                    lo: low as usize,
-                                    hi: high as usize,
-                                },
-                                largest,
-                            ));
-                        }
-                        let ack_ver = d.peer_sizes_ver.unwrap_or(ver);
-                        d.seen_queue.push_back((FIELD_SIZES, ack_ver));
-                        seen_reply_needed = true;
-                    }
-                    FIELD_PORTS if val.len() >= 2 && (val.len() - 2).is_multiple_of(2) => {
-                        let ver = u16::from_be_bytes([val[0], val[1]]);
-                        let mut ports = Vec::with_capacity((val.len() - 2) / 2);
-                        for chunk in val[2..].chunks_exact(2) {
-                            let p = u16::from_be_bytes([chunk[0], chunk[1]]);
-                            if p != 0 && ports.len() < MAX_PORTS {
-                                ports.push(p);
-                            }
-                        }
-                        let mut d = self.decls.lock();
-                        if is_newer_ver(ver, d.peer_ports_ver) {
-                            d.peer_ports_ver = Some(ver);
-                            if !ports.is_empty() {
-                                declared_ports = Some(ports);
-                            }
-                        }
-                        let ack_ver = d.peer_ports_ver.unwrap_or(ver);
-                        d.seen_queue.push_back((FIELD_PORTS, ack_ver));
-                        seen_reply_needed = true;
-                    }
-                    FIELD_REPORTS_WANTED if val.len() >= 6 => {
-                        let ver = u16::from_be_bytes([val[0], val[1]]);
-                        let interval_us = u32::from_be_bytes(val[2..6].try_into().unwrap());
-                        let mut d = self.decls.lock();
-                        if is_newer_ver(ver, d.peer_want_ver) {
-                            d.peer_want_ver = Some(ver);
-                            if interval_us > 0 {
-                                let clamped_ns = (interval_us as u64)
-                                    .saturating_mul(1_000)
-                                    .clamp(1_000_000, 250_000_000);
-                                self.peer_report_every_ns
-                                    .store(clamped_ns, Ordering::Release);
-                            }
-                        }
-                        let ack_ver = d.peer_want_ver.unwrap_or(ver);
-                        d.seen_queue.push_back((FIELD_REPORTS_WANTED, ack_ver));
-                        seen_reply_needed = true;
                     }
                     _ => {}
                 }
@@ -942,6 +1220,7 @@ impl Link {
             report_due: report_due || seen_reply_needed,
             declared_sizes,
             declared_ports,
+            declared_carry,
         })
     }
 
@@ -954,10 +1233,14 @@ impl Link {
         }
     }
 
-    fn room_behind(&self, plain_len: usize) -> usize {
-        let overhead = DATA_OVERHEAD + self.shaper.overhead();
-        let max_wire = self.sizing.lock().max_wire;
-        max_wire.saturating_sub(overhead + plain_len + 2)
+    fn room_behind_on(&self, path_idx: usize, plain_len: usize) -> usize {
+        let params = *self.sizing.lock();
+        let overhead = self.path_overhead(path_idx);
+        let mut room = params.max_wire.saturating_sub(overhead + plain_len + 2);
+        if params.win.is_active() && overhead + plain_len < params.win.lo {
+            room = room.min(params.win.lo.saturating_sub(overhead + plain_len + 3));
+        }
+        room
     }
 
     fn append_pending_fields(
@@ -1034,6 +1317,22 @@ impl Link {
             plain.extend_from_slice(&(win.hi.min(u16::MAX as usize) as u16).to_be_bytes());
             plain.extend_from_slice(&largest.to_be_bytes());
             appended += SIZES_TLV_LEN;
+        }
+
+        // 3.5. Send pending FIELD_CARRY declaration if room permits.
+        let pending_carry = {
+            let d = self.decls.lock();
+            d.pending_carry
+        };
+        if let Some((ver, carry)) = pending_carry
+            && appended + CARRY_TLV_LEN <= room
+        {
+            ensure_started(plain, &mut fields_start);
+            plain.push(FIELD_CARRY);
+            plain.push(3);
+            plain.extend_from_slice(&ver.to_be_bytes());
+            plain.push(carry);
+            appended += CARRY_TLV_LEN;
         }
 
         // 4. Send pending FIELD_PORTS declaration if room permits.
@@ -1128,7 +1427,13 @@ impl Link {
     fn seal_plain(&self, path: u8, plain: &[u8], filler: bool, now: Instant) -> Result<Vec<u8>> {
         let (ctr, sealed) = self.session.seal(path, plain)?;
         let idx = (path as usize).min(MAX_PATHS - 1);
-        let wire = self.shaper.wrap(&sealed);
+        let wire = self.path_shapers[idx].read().wrap(&sealed);
+        {
+            let mut rx = self.paths[idx].rx.lock();
+            if rx.unanswered_since.is_none() {
+                rx.unanswered_since = Some(now);
+            }
+        }
         self.paths[idx]
             .estimator
             .on_send(ctr, wire.len(), filler, now);

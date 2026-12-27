@@ -2,7 +2,8 @@
 
 //! Share-link parsing and formatting for `tsubasa://` URIs.
 //!
-//! Translates `AFK-in-RL/tsubasa`'s `subscribe/subscribe.go`.
+//! Translates `AFK-in-RL/tsubasa`'s `subscribe/subscribe.go`. Error messages never echo
+//! the raw URI so passwords cannot leak into logs.
 
 use std::fmt::Write as _;
 
@@ -17,10 +18,12 @@ pub struct LinkConfig {
     pub host: String,
     pub port: u16,
     pub password: String,
+    pub transport: String,
     pub obfs: bool,
     pub obfs_prefix: String,
     pub look: String,
     pub look_name: String,
+    pub hello: String,
     pub ports: Vec<u16>,
     pub pq: bool,
     pub mtu: Option<usize>,
@@ -41,15 +44,15 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
         None => (without_frag, ""),
     };
     let authority = authority.split_once('/').map_or(authority, |(h, _)| h);
-    ensure!(!authority.is_empty(), "subscribe: missing host in {uri:?}");
+    ensure!(!authority.is_empty(), "subscribe: the link has no host");
 
     let (password, host_port) = match authority.rsplit_once('@') {
         Some((user, hp)) => (percent_decode(user, false)?, hp),
         None => (String::new(), authority),
     };
     let (host, port) = split_host_port(host_port)?;
-    ensure!(!host.is_empty(), "subscribe: missing host in {uri:?}");
-    ensure!(port != 0, "subscribe: port must be nonzero in {uri:?}");
+    ensure!(!host.is_empty(), "subscribe: the link has no host");
+    ensure!(port != 0, "subscribe: port must be nonzero");
 
     let mut cfg = LinkConfig {
         host,
@@ -68,6 +71,9 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
         let val = percent_decode(raw_v, true)?;
 
         match key.as_str() {
+            "transport" => {
+                cfg.transport = val.trim().to_ascii_lowercase();
+            }
             "obfs" => {
                 let low = val.to_ascii_lowercase();
                 match low.as_str() {
@@ -87,7 +93,7 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
             "obfs-prefix" | "obfs_prefix" => {
                 let low = val.to_ascii_lowercase();
                 match low.as_str() {
-                    "" | "none" | "tls" => cfg.obfs_prefix = low,
+                    "" | "none" | "tls" | "auto" => cfg.obfs_prefix = low,
                     other => bail!("subscribe: bad obfs prefix {other:?}"),
                 }
             }
@@ -99,6 +105,13 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
                 }
             }
             "sni" | "look-name" | "look_name" => cfg.look_name = val,
+            "hello" => {
+                let low = val.trim().to_ascii_lowercase();
+                match low.as_str() {
+                    "" | "browser" => cfg.hello = low,
+                    other => bail!("subscribe: bad hello {other:?}"),
+                }
+            }
             "ports" => {
                 if !val.trim().is_empty() {
                     cfg.ports = parse_port_range(&val)?;
@@ -143,8 +156,27 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
         }
     }
 
+    if cfg.transport == "tcp" {
+        cfg.transport = "udp".to_owned();
+        if cfg.look == "tls" {
+            cfg.look = "quic".to_owned();
+        }
+    }
+    match cfg.transport.as_str() {
+        "" | "udp" | "faketcp" | "faketcp-auto" | "auto" => {}
+        other => bail!("subscribe: bad transport {other:?}"),
+    }
+
     cfg.obfs =
         explicit_obfs_bool.unwrap_or(!cfg.obfs_prefix.is_empty() && cfg.obfs_prefix != "none");
+
+    let eff_transport = if cfg.transport.is_empty() {
+        "udp"
+    } else if cfg.transport == "auto" {
+        "faketcp-auto"
+    } else {
+        cfg.transport.as_str()
+    };
 
     if !cfg.look.is_empty() {
         ensure!(
@@ -157,6 +189,17 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
             "subscribe: look={} takes the obfuscation's place; link has both",
             cfg.look
         );
+        match cfg.look.as_str() {
+            "quic" => ensure!(
+                matches!(eff_transport, "udp" | "faketcp-auto"),
+                "subscribe: look=quic is for udp or faketcp-auto, not {eff_transport:?}"
+            ),
+            "tls" => ensure!(
+                eff_transport == "faketcp",
+                "subscribe: look=tls is for faketcp, not {eff_transport:?}"
+            ),
+            _ => {}
+        }
     }
 
     Ok(cfg)
@@ -179,6 +222,9 @@ pub fn format_link(cfg: &LinkConfig) -> String {
     let _ = write!(out, ":{}", cfg.port);
 
     let mut params: Vec<(&str, String)> = Vec::new();
+    if !cfg.transport.is_empty() && cfg.transport != "udp" {
+        params.push(("transport", cfg.transport.clone()));
+    }
     if cfg.obfs {
         let prefix = if cfg.obfs_prefix.is_empty() || cfg.obfs_prefix == "none" {
             "tls"
@@ -192,6 +238,9 @@ pub fn format_link(cfg: &LinkConfig) -> String {
     }
     if !cfg.look_name.is_empty() {
         params.push(("sni", cfg.look_name.clone()));
+    }
+    if !cfg.hello.is_empty() {
+        params.push(("hello", cfg.hello.clone()));
     }
     if !cfg.ports.is_empty() {
         params.push(("ports", format_ports(&cfg.ports)));
@@ -229,24 +278,24 @@ pub fn format_link(cfg: &LinkConfig) -> String {
 fn split_host_port(host_port: &str) -> Result<(String, u16)> {
     let (host, port_s) = if let Some(after_open) = host_port.strip_prefix('[') {
         let Some((h, tail)) = after_open.split_once(']') else {
-            bail!("subscribe: unterminated IPv6 host in {host_port:?}");
+            bail!("subscribe: unterminated IPv6 host");
         };
         let Some(p) = tail.strip_prefix(':') else {
-            bail!("subscribe: server must be host:port in {host_port:?}");
+            bail!("subscribe: server must be host:port");
         };
         (h.to_owned(), p)
     } else {
         let Some((h, p)) = host_port.rsplit_once(':') else {
-            bail!("subscribe: server must be host:port in {host_port:?}");
+            bail!("subscribe: server must be host:port");
         };
         if h.contains(':') {
-            bail!("subscribe: IPv6 host must be bracketed in {host_port:?}");
+            bail!("subscribe: IPv6 host must be bracketed");
         }
         (h.to_owned(), p)
     };
     let port: u16 = port_s
         .parse()
-        .map_err(|_| anyhow::anyhow!("subscribe: bad port {port_s:?} in {host_port:?}"))?;
+        .map_err(|_| anyhow::anyhow!("subscribe: bad port {port_s:?}"))?;
     Ok((host, port))
 }
 
@@ -359,6 +408,32 @@ mod tests {
         assert!(uri.contains("[2001:db8::1]:443"));
         let parsed = parse_link(&uri).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn round_trip_faketcp_tls_and_errors_never_leak_password() {
+        let cfg = LinkConfig {
+            host: "edge.example.com".to_owned(),
+            port: 443,
+            password: "top-secret-password".to_owned(),
+            transport: "faketcp".to_owned(),
+            look: "tls".to_owned(),
+            look_name: "www.example.com".to_owned(),
+            hello: "browser".to_owned(),
+            ..LinkConfig::default()
+        };
+        let uri = format_link(&cfg);
+        let parsed = parse_link(&uri).unwrap();
+        assert_eq!(parsed, cfg);
+
+        // look=tls on udp must fail.
+        assert!(
+            parse_link("tsubasa://pw@1.2.3.4:443?transport=udp&look=tls&sni=example.com").is_err()
+        );
+        // Error messages must never contain the URI's password.
+        let bad = parse_link("tsubasa://super_secret_pw@1.2.3.4:notaport");
+        let msg = bad.unwrap_err().to_string();
+        assert!(!msg.contains("super_secret_pw"));
     }
 
     #[test]
