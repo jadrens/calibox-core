@@ -107,7 +107,7 @@ Outer AES-256-CTR obfuscation, 5-byte prefix mode (`auto`, `none`, `tls`; defaul
 Browser handshake mimicry:
 
 - `look: quic`: Chrome QUIC Initial / Handshake mimicry over UDP (multi-range ACKs, post-handshake completion flight, and zeroed `ShortHeader` spin bit), and browser TLS 1.3 segment mimicry on FakeTCP paths.
-- `look: tls`: browser TLS 1.3 handshake and ApplicationData record mimicry, only for `transport: faketcp`. Use `look: quic` with `transport: auto`.
+- `look: tls`: browser TLS 1.3 handshake and ApplicationData record mimicry, only for `transport: faketcp` (rewritten to `look: quic` with a warning when falling back to `udp` under unprivileged policy). Use `look: quic` with `transport: auto`.
 - `look-name`: SNI domain sent in the ClientHello; defaults to `server`.
 - `hello: browser`: optional. Sends two distinct X25519 key shares on the very first handshake instead of probing first contact in 310/312 one-key compatibility mode (once a server announces `CAP_TWO_KEYS`, two-key mode is remembered automatically).
 

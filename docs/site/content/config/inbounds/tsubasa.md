@@ -81,7 +81,7 @@ Tsubasa v2 入站（实验特性，仅在编译期启用 `--features tsubasa` �
 
 - `udp`：仅监听 UDP 端口．
 - `faketcp`：仅监听 Linux FakeTCP（使用内核监听套接字配合 `SO_ATTACH_FILTER` 与 `TCP_REPAIR` 接管已认证连接，不修改主机防火墙规则）．需要 Linux 以及 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`；在非 Linux 平台上配置会在校验阶段直接报错．
-- `auto`：同时在同一端口监听 UDP 和 Linux FakeTCP，供 `transport: auto` 客户端按链路质量无缝切换；若 TCP 端口已被本机其他服务占用则仅通过 UDP 提供服务．权限不足时按 [`config.on-unprivileged`](/docs/config/config/#on-unprivileged) 退回 `udp`．
+- `auto`：同时在同一端口监听 UDP 和 Linux FakeTCP，供 `transport: auto` 客户端按链路质量无缝切换；若 TCP 端口已被本机其他服务占用则仅通过 UDP 提供服务．权限不足时按 [`config.on-unprivileged`](/docs/config/config/#on-unprivileged) 退回 `udp`（退回 `udp` 时若原配置为 `look: tls`，会自动改写为 `look: quic` 并输出告警）．
 
 **`ports`**: `string`
 
@@ -109,7 +109,7 @@ Linux 下每个 UDP 端口通过 `SO_REUSEPORT` 并行接收的协程数．可�
 
 **`look-site`**: `string`
 
-未通过认证的陌生连接转发目标（`host:port`）．UDP 下按 3 倍放大上限转发 QUIC 探测包；FakeTCP 下将未认证的内核 TCP 连接从首字节起无损转交给该站点，不暴露代理身份．省略时，FakeTCP 会回落到已认证客户端握手中声明的公共互联网 `SNI:443`（自动拒绝私网、回环及保留地址）．
+未通过认证的陌生连接转发目标（`host:port`）．UDP 下按 3 倍放大上限转发陌生 QUIC 长头与短头探测包（已认证用户刚过期的残留短头包会被直接丢弃，不会外泄给该站点）；FakeTCP 下将未认证的内核 TCP 连接从首字节起无损转交给该站点，不暴露代理身份．若填写域名，其 DNS 解析结果必须是公网全局单播地址（解析到私网、回环或保留地址会被拒绝）；管理员直接填写 IP 字面量（包括 `127.0.0.1:8443` 或 `[::1]:8443` 等本机反代地址）仍然允许．省略时，服务端会自动回落到已认证客户端握手中声明的公共互联网 `SNI:443`（解析结果带有效期缓存，自动拒绝私网、回环及保留地址；陌生 UDP 短头包仅在已有未过期的缓存地址时转发，不会在收包路径触发 DNS 解析）．
 
 **`mtu` / `window` / `policy`**: `integer` / `string` / `string`
 
