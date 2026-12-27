@@ -3958,8 +3958,26 @@ route:
         Ok(())
     }
 
-    #[tokio::test]
-    async fn open_tcp_mitm_capture_records_dial_outcomes_and_ignores_client_cancel() -> Result<()> {
+    /// The capture needs more stack than a test thread has in debug builds.
+    fn with_large_stack(
+        test: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || runtime.block_on(test))?
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn open_tcp_mitm_capture_records_dial_outcomes_and_ignores_client_cancel() -> Result<()> {
+        with_large_stack(captured_dial_outcomes())
+    }
+
+    async fn captured_dial_outcomes() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir()?;
@@ -3999,9 +4017,8 @@ config:
   data-dir: '{}'
 dns:
   enable: false
-mitm:
-  capture:
-    enable: true
+capture:
+  enable: true
 inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
 outbounds:
@@ -4032,7 +4049,8 @@ route:
                 Target::new("127.0.0.1", 9999),
                 Origin::new("local", format!("127.0.0.1:{}", 41000 + i).parse()?),
             );
-            let (stream, _close) = engine.open_tcp(flow).await?;
+            let (mut stream, _close) = engine.open_tcp(flow).await?;
+            stream.write_all(b"ping").await?;
             tokio::time::sleep(Duration::from_millis(20)).await;
             drop(stream);
         }
@@ -4072,8 +4090,13 @@ route:
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[tokio::test]
-    async fn relay_tcp_records_dial_outcomes_across_splice_mitm_and_dirtls() -> Result<()> {
+    #[test]
+    fn relay_tcp_records_dial_outcomes_across_splice_mitm_and_dirtls() -> Result<()> {
+        with_large_stack(relayed_dial_outcomes())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relayed_dial_outcomes() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         async fn socket_pair() -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
@@ -4133,7 +4156,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ dirtls: {{ enable: true, secret: b1-test }} }}
+        ext: {{ dirtls: {{ enable: true, secret: relay-test }} }}
   - name: dirtls-live
     type: vless
     server: 127.0.0.1
@@ -4145,7 +4168,7 @@ outbounds:
         server-name: example.com
         public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
         flow: xtls-rprx-vision
-        ext: {{ dirtls: {{ enable: true, secret: b1-test }} }}
+        ext: {{ dirtls: {{ enable: true, secret: relay-test }} }}
 groups:
   - name: fb-stall
     type: fallback
@@ -4264,13 +4287,13 @@ config:
   data-dir: '{}'
 dns:
   enable: false
-mitm:
-  capture:
-    enable: true
+capture:
+  enable: true
 inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
 outbounds:
   - {{ name: dead, type: socks5, server: 127.0.0.1, port: {dead_port} }}
+  - {{ name: stall, type: socks5, server: 127.0.0.1, port: {stall_port} }}
   - {{ name: good, type: socks5, server: 127.0.0.1, port: {good_port} }}
 groups:
   - name: fb-mitm
@@ -4278,6 +4301,7 @@ groups:
     max-failed-times: 2
     proxies: [dead, good]
 route:
+  - DST-PORT,9006,stall
   - MATCH,fb-mitm
 "#,
             dir_mitm.path().display()
@@ -4299,6 +4323,24 @@ route:
             );
         }
         assert_eq!(engine_mitm.groups.resolve("fb-mitm")?, "good");
+
+        // 6. A client that resets ends the dial of a captured connection.
+        let (mut app, accepted) = socket_pair().await?;
+        let flow = Flow::new(
+            Target::new("127.0.0.1", 9006),
+            Origin::new("local", app.local_addr()?),
+        );
+        app.write_all(b"raw").await?;
+        let engine_mitm = Arc::new(engine_mitm);
+        let task = tokio::spawn({
+            let engine = engine_mitm.clone();
+            async move { engine.relay_tcp(accepted, flow, socks_reply).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        app.set_zero_linger()?;
+        drop(app);
+        let _ = timeout(Duration::from_secs(2), task).await?;
         Ok(())
     }
 }

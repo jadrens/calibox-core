@@ -483,7 +483,14 @@ async fn handle_uni_stream(
                 conn.close(ERROR_AUTH_FAILED.into(), b"unknown user");
                 bail!("unknown tuic uuid: {uuid}");
             };
-            let expected = derive_auth_token(&conn, &user.uuid, &user.password)?;
+            let expected = match derive_auth_token(&conn, &user.uuid, &user.password) {
+                Ok(expected) => expected,
+                Err(error) => {
+                    let _ = auth_tx.send(AuthStatus::Failed);
+                    conn.close(ERROR_AUTH_FAILED.into(), b"auth error");
+                    return Err(error);
+                }
+            };
             if !verify_auth_token(&expected, &received_token) {
                 let _ = auth_tx.send(AuthStatus::Failed);
                 conn.close(ERROR_AUTH_FAILED.into(), b"invalid token");
@@ -594,7 +601,8 @@ fn dispatch_udp_packet(
     next_session_seq: &Arc<AtomicU64>,
     next_pkt_id: &Arc<AtomicU16>,
 ) -> Result<()> {
-    let tx = {
+    // Queued under the lock, so that no later packet overtakes the first one.
+    let queued = {
         let mut map = udp_sessions.lock();
         if let Some(existing) = map
             .get(&assoc_id)
@@ -602,7 +610,7 @@ fn dispatch_udp_packet(
             .filter(|s| !s.tx.is_closed())
         {
             *existing.last_active.lock() = Instant::now();
-            existing.tx.clone()
+            existing.tx.try_send(payload)
         } else {
             let seq = next_session_seq.fetch_add(1, Ordering::Relaxed);
             let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(256);
@@ -702,20 +710,21 @@ fn dispatch_udp_packet(
                 }
             });
 
+            let queued = tx.try_send(payload);
             map.entry(assoc_id).or_default().insert(
                 target,
                 TargetUdpSession {
                     seq,
-                    tx: tx.clone(),
+                    tx,
                     last_active,
                     worker_task,
                 },
             );
-            tx
+            queued
         }
     };
 
-    match tx.try_send(payload) {
+    match queued {
         Ok(()) => Ok(()),
         Err(mpsc::error::TrySendError::Full(_)) => {
             tracing::debug!(assoc_id, "tuic udp flow queue full, dropping packet");

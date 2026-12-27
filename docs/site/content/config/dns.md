@@ -442,7 +442,7 @@ dns:
 | `false` | `false` | 关闭 | 走 `route` | 不接管 |
 | `false` | `true` | 关闭 | 查 `ns` 返回真实 IP | 查 `ns` 返回真实 IP |
 
-> 注意：同时开启 TUN 和 `hijack-dns: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．
+> 注意：同时开启 TUN 和 `hijack-dns: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．`enable: false` 时若 `ns` 是这样的，TUN 不接管系统的 DNS 设置．
 
 ## `systemd-resolved` 接管
 

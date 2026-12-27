@@ -1282,7 +1282,10 @@ fn build_tun_settings(
     tun: &calibox_config::Tun,
     cfg: &Config,
     perf: calibox_config::ResolvedPerf,
+    dns_to_system: bool,
 ) -> calibox_tun::Config {
+    // Without a pool or an upstream, the answers would come from the resolver that is redirected.
+    let hijack = cfg.dns.dns_hijack && (cfg.dns.enable || !dns_to_system);
     tun.options
         .clone()
         .with_perf(
@@ -1294,7 +1297,7 @@ fn build_tun_settings(
         )
         .with_icmp_concurrency(perf.tun_icmp_concurrency)
         .with_dns_enabled(cfg.dns.enable)
-        .with_dns_hijack(cfg.dns.dns_hijack)
+        .with_dns_hijack(hijack)
         .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges())
 }
 
@@ -1358,7 +1361,7 @@ impl reload::Generation for Services {
             servers.push(("inbound", Box::pin(service)));
         }
         if let Some(tun) = &cfg.proxy.tun {
-            let settings = build_tun_settings(tun, cfg, perf);
+            let settings = build_tun_settings(tun, cfg, perf, engine.dns.hijacks_to_system());
             let name = tun.inbound.clone();
             let handler = calibox_transport::Tagged::wrap(
                 packet_handler(engine.clone(), settings.endpoint_independent_nat),
@@ -1874,18 +1877,21 @@ dns:
   ns: ['1.1.1.1']
 proxy:
   tun:
+    inbound: local
     auto-route: true
-outbounds:
-  - {{ name: d, type: direct }}
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
 route:
-  - MATCH,d
+  - MATCH,DIRECT
 "#
             );
             let cfg = Config::parse(Path::new("test.yaml"), &yaml).unwrap();
             let tun = cfg.proxy.tun.as_ref().unwrap();
-            let settings = build_tun_settings(tun, &cfg, cfg.perf.resolve());
+            let settings = build_tun_settings(tun, &cfg, cfg.perf.resolve(), false);
             assert_eq!(settings.dns_enabled, enable);
             assert_eq!(settings.dns_hijack, hijack);
+            let settings = build_tun_settings(tun, &cfg, cfg.perf.resolve(), true);
+            assert_eq!(settings.dns_hijack, enable && hijack);
         }
     }
 }

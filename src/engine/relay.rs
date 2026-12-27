@@ -399,7 +399,13 @@ impl Handler for Engine {
             }
         };
         if account.as_ref().is_some_and(|a| !a.is_unlimited()) || self.intercepts_dns(&flow) {
-            let (mut upstream, close) = match self.open_tcp(flow).await {
+            let opened = tokio::select! {
+                () = calibox_transport::splice::wait_client_abort(&client, !reply.ok.is_empty()) => {
+                    return Ok(());
+                }
+                res = self.open_tcp(flow) => res,
+            };
+            let (mut upstream, close) = match opened {
                 Ok(session) => session,
                 Err(error) => {
                     if !reply.err.is_empty() {
@@ -566,10 +572,13 @@ impl Handler for Engine {
                             let dial_disp = self.dispatcher();
                             let leaf = chains[0].clone();
                             let dial_close = close.clone();
+                            let watched = calibox_transport::splice::duplicate(&c)?;
                             let connect = move || async move {
-                                let stream = dial_disp
-                                    .dial_tcp_node(&*n, f, &leaf, &dial_close)
-                                    .await?
+                                let stream = tokio::select! {
+                                    () = calibox_transport::splice::wait_client_abort(&watched, false) => None,
+                                    res = dial_disp.dial_tcp_node(&*n, f, &leaf, &dial_close) => res?,
+                                };
+                                let stream = stream
                                     .ok_or_else(|| anyhow::anyhow!("TCP connection cancelled"))?;
                                 Ok(match m {
                                     Some(m) => stats.wrap_with_meter(stream, m),

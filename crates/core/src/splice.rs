@@ -87,6 +87,11 @@ pub fn shutdown_write(socket: &TcpStream) -> io::Result<()> {
     }
 }
 
+/// A second handle of the same socket, to watch it while the first one is in use elsewhere.
+pub fn duplicate(socket: &TcpStream) -> io::Result<TcpStream> {
+    TcpStream::from_std(socket2::SockRef::from(socket).try_clone()?.into())
+}
+
 /// Resolves once `client` aborts during an outbound dial: any EOF/error before the
 /// inbound handshake reply is sent, or a socket reset (`RST`) afterwards.
 pub async fn wait_client_abort(client: &TcpStream, before_reply: bool) {

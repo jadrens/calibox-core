@@ -187,7 +187,9 @@ impl Session {
     }
 
     async fn fail_pending_syn_stream(&self, stream_id: u32) {
-        self.syn_watchers.lock().remove(&stream_id);
+        if self.syn_watchers.lock().remove(&stream_id).is_none() {
+            return;
+        }
         let removed = self.streams.lock().remove(&stream_id);
         if let Some(st) = removed {
             let _ = st

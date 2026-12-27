@@ -440,7 +440,7 @@ The numbers of answer, authority and additional records in the header with `fake
 | `false` | `false` | Off | Follows `route` | Untouched |
 | `false` | `true` | Off | Real IP via `ns` | Real IP via `ns` |
 
-> Warning: Avoid leaving `dns.ns` empty or setting it to `local` or `system` when TUN and `hijack-dns: true` are both active. System lookups do not carry `routing-mark` and can loop.
+> Warning: Avoid leaving `dns.ns` empty or setting it to `local` or `system` when TUN and `hijack-dns: true` are both active. System lookups do not carry `routing-mark` and can loop. With `enable: false` and such an `ns`, TUN leaves the DNS settings of the system alone.
 
 ## `systemd-resolved`
 
