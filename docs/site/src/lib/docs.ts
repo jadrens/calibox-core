@@ -16,7 +16,12 @@ export interface DocMeta {
   slug: string;
   slugParts: string[];
   category: DocCategory;
+  /** Name of the section, or of the category for pages without one. */
   categoryLabel: string;
+  /** Name of the section within the category, or "". */
+  section: string;
+  /** The traffic a proxy protocol carries, such as `L4UT`, or "". */
+  level: string;
   order: number;
   title: string;
   /** `sidebar_label`, or the title. */
@@ -75,6 +80,19 @@ export const DOC_CATEGORIES: readonly CategoryInfo[] = DOC_CATEGORIES_ZH;
 
 export function getDocCategories(locale: Locale = "zh"): readonly CategoryInfo[] {
   return locale === "en" ? DOC_CATEGORIES_EN : DOC_CATEGORIES_ZH;
+}
+
+/** Sections within a category, by the `section` in the front matter of a page. */
+const DOC_SECTIONS: Record<string, Record<Locale, string>> = {
+  wrapper: { zh: "外包装协议", en: "Wrapper protocols" },
+  proxy: { zh: "代理协议", en: "Proxy protocols" },
+};
+
+function getSectionLabel(id: unknown, locale: Locale, relPath: string): string {
+  if (id === undefined) return "";
+  const section = DOC_SECTIONS[String(id)];
+  if (!section) throw new Error(`${relPath}: unknown section ${String(id)}`);
+  return section[locale];
 }
 
 type OverrideEntry = {
@@ -207,9 +225,16 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
   },
   "protocols/dirtls": {
     category: "protocols",
+    order: 1.5,
+    title: "REALITY / Vision / DirTLS",
+    description: "借用真实网站的握手、避免重复加密，以及直接复用网站的 TLS 连接．",
+    tag: "REALITY",
+  },
+  "protocols/vless": {
+    category: "protocols",
     order: 2,
-    title: "VLESS / DirTLS",
-    description: "协议分层、三种握手路径和 splice 零拷贝．",
+    title: "VLESS",
+    description: "请求和应答的格式、内层加密和 UDP 复用．",
     tag: "VLESS",
   },
   "protocols/hysteria2": {
@@ -392,9 +417,16 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
   },
   "protocols/dirtls": {
     category: "protocols",
+    order: 1.5,
+    title: "REALITY / Vision / DirTLS",
+    description: "Borrowing a real website's handshake, avoiding double encryption, and reusing the website's TLS connection.",
+    tag: "REALITY",
+  },
+  "protocols/vless": {
+    category: "protocols",
     order: 2,
-    title: "VLESS / DirTLS",
-    description: "Protocol layers, the three handshake paths and splice zero-copy.",
+    title: "VLESS",
+    description: "Request and response format, inner encryption and UDP multiplexing.",
     tag: "VLESS",
   },
   "protocols/hysteria2": {
@@ -539,6 +571,8 @@ function readDocFile(relPath: string, locale: Locale): Doc {
   const category = override?.category ?? inferCategory(slug);
   const categoryInfo = categoryMap.get(category) ?? categories[0];
 
+  const section = getSectionLabel(data.section, locale, relPath);
+
   const headingMatch = content.match(/^#\s+(.+)$/m);
   const title =
     typeof data.title === "string" && data.title.trim()
@@ -567,7 +601,9 @@ function readDocFile(relPath: string, locale: Locale): Doc {
     slug,
     slugParts,
     category,
-    categoryLabel: categoryInfo.label,
+    categoryLabel: section || categoryInfo.label,
+    section,
+    level: typeof data.level === "string" ? data.level : "",
     order,
     title,
     sidebarLabel,
@@ -607,6 +643,8 @@ export function getAllDocs(locale: Locale = "zh"): DocMeta[] {
     sidebarLabel: doc.sidebarLabel,
     category: doc.category,
     categoryLabel: doc.categoryLabel,
+    section: doc.section,
+    level: doc.level,
     order: doc.order,
     title: doc.title,
     description: doc.description,

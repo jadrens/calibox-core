@@ -50,7 +50,7 @@ inbounds:
       # alpn: [h3]                                # 默认：不协商
 ```
 
-TUIC v5 入站，基于 QUIC，监听 UDP 端口．客户端使用哪种 UDP 转发方式，服务端都会自动适应．
+TUIC v5 入站，基于 QUIC，监听 UDP 端口．客户端使用哪种 UDP 转发方式，服务端都会自动适应．协议介绍见 [TUIC](/docs/protocols/tuic/)．
 
 **`name`**: `string`
 

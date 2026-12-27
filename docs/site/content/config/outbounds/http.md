@@ -21,7 +21,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-通过上游 HTTP/1.1 `CONNECT` 代理转发，不支持 UDP．
+通过上游 HTTP/1.1 `CONNECT` 代理转发，不支持 UDP．协议介绍见 [HTTP](/docs/protocols/http/)．
 
 **`name`**: `string`
 

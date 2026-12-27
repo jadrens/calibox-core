@@ -17,7 +17,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-SOCKS5 代理，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．握手超时为 `30s`．每个控制连接最多有 `64` 个 UDP 目标会话，会话空闲 `60s` 后回收．
+SOCKS5 代理，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．握手超时为 `30s`．每个控制连接最多有 `64` 个 UDP 目标会话，会话空闲 `60s` 后回收．协议介绍见 [SOCKS5](/docs/protocols/socks5/)．
 
 **`name`**: `string`
 

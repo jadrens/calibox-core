@@ -129,10 +129,6 @@ const dirtlsHandshake: Diagram = {
     let fy = bottom + 26;
     const notes: L[] = [
       {
-        zh: "Linux 裸 TCP：下行立即 splice(2)，上行在 Healthy 后切换。",
-        en: "Linux bare TCP: downstream splice(2) at once, upstream after Healthy.",
-      },
-      {
         zh: "mldsa65-*、ver-limit、client-ver 仅作用于普通 REALITY 握手（路径 C 与 PQ 模式）。",
         en: "mldsa65-*, ver-limit and client-ver apply only to plain REALITY (Path C, PQ mode).",
       },

@@ -1,9 +1,15 @@
 ---
 title: Hysteria 2
 sidebar_position: 3
+section: proxy
+level: L4UT
 ---
 
 # Hysteria 2
+
+Hysteria 2 is a loss-tolerant proxy protocol based on QUIC, usually used to get more out of poor links with high packet loss. When both ends set their bandwidth, it uses Brutal congestion control, which sends at the configured rate instead of slowing down sharply on loss as traditional algorithms do.
+
+All of its traffic runs over UDP. Networks in mainland China often apply heavy QoS limits to UDP, which often shows up as connections that drop from time to time. Sustained heavy UDP traffic can also be mistaken for a DDoS attack by the server provider, whose protection may then throttle the server or cut it off for a while. For these reasons it is often kept as a backup, next to a protocol based on TCP.
 
 ## Definition
 

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 256" width="760" height="256" role="img" aria-label="AnyTLS authentication, frames and padding">
+<text x="0" y="28" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">Authentication</text>
+<text x="0" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">packet 0</text>
+<path d="M122 4 H402.2  V56  H122 Q116 56 116 50 V10 Q116 4 122 4 Z" fill="#2e2a3a" stroke="none" stroke-width="1"/>
+<path d="M402.2 4 H521.5  V56  H402.2  V4  Z" fill="#2c2d30" stroke="none" stroke-width="1"/>
+<path d="M521.5 4 H754 Q760 4 760 10 V50 Q760 56 754 56 H521.5  V4  Z" fill="#352d22" stroke="none" stroke-width="1"/>
+<rect x="116" y="4" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="402.2" y1="4" x2="402.2" y2="56" stroke="#55585f" stroke-width="1"/>
+<line x1="521.5" y1="4" x2="521.5" y2="56" stroke="#55585f" stroke-width="1"/>
+<text x="259.1" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#c3b2ea">SHA-256</text>
+<text x="259.1" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">32B · of the password</text>
+<text x="461.9" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e8e4df">Len</text>
+<text x="461.9" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">2B</text>
+<text x="640.7" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#dcbb8f">Padding</text>
+<text x="640.7" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">30B by default</text>
+<text x="0" y="104" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">Later packets</text>
+<text x="0" y="121" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">sized by rules</text>
+<path d="M122 80 H502.4  V132  H122 Q116 132 116 126 V86 Q116 80 122 80 Z" fill="#22322b" stroke="none" stroke-width="1"/>
+<path d="M502.4 80 H754 Q760 80 760 86 V126 Q760 132 754 132 H502.4  V80  Z" fill="#352d22" stroke="none" stroke-width="1"/>
+<rect x="116" y="80" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="502.4" y1="80" x2="502.4" y2="132" stroke="#55585f" stroke-width="1"/>
+<text x="309.2" y="104" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#86d0ad">Data frame</text>
+<text x="309.2" y="121" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">proxied content</text>
+<text x="631.2" y="104" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#dcbb8f">Padding frame</text>
+<text x="631.2" y="121" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">dropped by the receiver</text>
+<path d="M116 132 L116 176 M502.4 132 L760 176" fill="none" stroke="#7d828c" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="0" y="200" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">Frame</text>
+<text x="0" y="217" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">7-byte header</text>
+<path d="M122 176 H209.3  V228  H122 Q116 228 116 222 V182 Q116 176 122 176 Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M209.3 176 H368  V228  H209.3  V176  Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M368 176 H461.3  V228  H368  V176  Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M461.3 176 H754 Q760 176 760 182 V222 Q760 228 754 228 H461.3  V176  Z" fill="#22322b" stroke="none" stroke-width="1"/>
+<rect x="116" y="176" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="209.3" y1="176" x2="209.3" y2="228" stroke="#55585f" stroke-width="1"/>
+<line x1="368" y1="176" x2="368" y2="228" stroke="#55585f" stroke-width="1"/>
+<line x1="461.3" y1="176" x2="461.3" y2="228" stroke="#55585f" stroke-width="1"/>
+<text x="162.7" y="200" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">Cmd</text>
+<text x="162.7" y="217" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">1B</text>
+<text x="288.7" y="200" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">Stream ID</text>
+<text x="288.7" y="217" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">4B</text>
+<text x="414.7" y="200" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">Len</text>
+<text x="414.7" y="217" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">2B</text>
+<text x="610.7" y="200" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#86d0ad">Data</text>
+<text x="610.7" y="217" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">≤ 65535B</text>
+<text x="116" y="250" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">All of this travels inside the outer TLS. Stream IDs tell apart the requests on a connection.</text>
+</svg>

@@ -40,7 +40,7 @@ outbounds:
     #   # alpn: [h2]                                # 须与服务端一致．默认：不发送
 ```
 
-AnyTLS 出站，基于 TCP 和 TLS．多个请求共用连接，数据包按服务端下发的规则填充，以隐藏长度特征．
+AnyTLS 出站，基于 TCP 和 TLS．多个请求共用连接，数据包按服务端下发的规则填充，以隐藏长度特征．协议细节见 [AnyTLS](/docs/protocols/anytls/)．
 
 **`name`**: `string`
 

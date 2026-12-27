@@ -40,7 +40,7 @@ outbounds:
     #   # alpn: [h2]                                # Must match the server. Default: not sent
 ```
 
-Connects to an AnyTLS server over TCP and TLS. Requests share connections, and packets are padded by the rules of the server to hide their lengths.
+Connects to an AnyTLS server over TCP and TLS. Requests share connections, and packets are padded by the rules of the server to hide their lengths. For the protocol, see [AnyTLS](/docs/protocols/anytls/).
 
 **`name`**: `string`
 

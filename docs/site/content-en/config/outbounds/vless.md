@@ -179,7 +179,7 @@ tag: outbounds
         tfo: false                            # TCP Fast Open, Linux and Android. Default: false
 ```
 
-Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
+Connects to a VLESS server. See [VLESS](/docs/protocols/vless/) and [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
 **`name`**: `string`
 

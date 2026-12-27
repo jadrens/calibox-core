@@ -37,7 +37,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-WireGuard 出站．它自带 TCP/IP 协议栈，不需要 root，也不创建网卡或修改系统路由．支持 TCP、UDP 和 ping．
+WireGuard 出站．它自带 TCP/IP 协议栈，不需要 root，也不创建网卡或修改系统路由．支持 TCP、UDP 和 ping．协议介绍见 [WireGuard](/docs/protocols/wireguard/)．
 
 > 注意：在有丢包的线路上，上传速度低于操作系统自带的 WireGuard．[WireGuard 入站](/docs/config/inbounds/wireguard/)的客户端下载时也是如此．
 

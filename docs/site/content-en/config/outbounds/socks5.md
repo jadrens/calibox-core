@@ -21,7 +21,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-Connects through an upstream SOCKS5 proxy. Supports TCP `CONNECT` and `UDP ASSOCIATE`. With `dialer-proxy`, UDP only works if that outbound supports UDP.
+Connects through an upstream SOCKS5 proxy. Supports TCP `CONNECT` and `UDP ASSOCIATE`. With `dialer-proxy`, UDP only works if that outbound supports UDP. For the protocol, see [SOCKS5](/docs/protocols/socks5/).
 
 **`name`**: `string`
 
