@@ -227,6 +227,11 @@ def start_proxy(stack, work, variant, data, rtt, log_dir):
         for leg in (server_cfg["inbounds"][0], client_cfg["outbounds"][0]):
             reality = leg["streamSettings"]["realitySettings"]
             del reality["enable-ech-splice"], reality["spliceSecret"]
+        # Xray 26.12 only takes the flat form.
+        out = client_cfg["outbounds"][0]
+        [server] = out["settings"].pop("vnext")
+        [user] = server.pop("users")
+        out["settings"] |= server | user
     if rtt:
         listener, port = listen()
         spawn(stack, relay, listener, srv[2], rtt)
@@ -234,7 +239,7 @@ def start_proxy(stack, work, variant, data, rtt, log_dir):
         if engine == "calibox":
             client_cfg["outbounds"][0]["port"] = port
         else:
-            client_cfg["outbounds"][0]["settings"]["vnext"][0]["port"] = port
+            client_cfg["outbounds"][0]["settings"]["port"] = port
     for p, cfg in zip(paths, (server_cfg, client_cfg)):
         p.write_text(json.dumps(cfg))
 
