@@ -543,7 +543,23 @@ fn selector(value: &str) -> Result<(String, bool)> {
     Ok((code.to_ascii_lowercase(), value.starts_with('!')))
 }
 
+/// Databases that were installed with the program are used when the data directory has none.
 fn find_file(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
+    static PROGRAM_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let program_dir =
+        PROGRAM_DIR.get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.to_path_buf()));
+    find_in(dir, program_dir.as_deref(), names)
+}
+
+fn find_in(dir: &Path, program_dir: Option<&Path>, names: &[&str]) -> Result<Option<PathBuf>> {
+    if let Some(path) = list_file(dir, names)? {
+        return Ok(Some(path));
+    }
+    // Not every program folder can be read.
+    Ok(program_dir.and_then(|dir| list_file(dir, names).ok()?))
+}
+
+fn list_file(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
     let files = match fs::read_dir(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         entries => entries
@@ -1049,5 +1065,30 @@ mod validate_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn databases_beside_the_program_are_the_fallback() {
+        let (data, program) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let find = || find_in(data.path(), Some(program.path()), &["geosite.dat"]).unwrap();
+        assert_eq!(find(), None);
+        fs::write(program.path().join("geosite.dat"), "installed").unwrap();
+        assert_eq!(find(), Some(program.path().join("geosite.dat")));
+        fs::write(data.path().join("GeoSite.dat"), "updated").unwrap();
+        assert_eq!(find(), Some(data.path().join("GeoSite.dat")));
+        assert_eq!(
+            find_in(
+                data.path(),
+                Some(&program.path().join("none")),
+                &["geoip.dat"]
+            )
+            .unwrap(),
+            None
+        );
     }
 }
