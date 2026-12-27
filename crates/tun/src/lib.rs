@@ -133,7 +133,7 @@ pub struct Config {
     /// Whether the root engine's built-in DNS server (`dns.enable`) is enabled.
     #[serde(skip)]
     pub dns_enabled: bool,
-    /// Whether the root engine's built-in DNS port-53 hijack (`dns.enable && dns.hijack-dns`) is enabled.
+    /// Whether the root engine's built-in DNS port-53 hijack (`dns.hijack-dns`) is enabled.
     #[serde(skip)]
     pub dns_hijack: bool,
     /// Active Fake-IP CIDR ranges from `dns.fake-ip` so `auto-redirect` never excludes Fake-IP routes.
@@ -419,11 +419,7 @@ fn prepare_linux_device(
         endpoint_independent_nat = config.endpoint_independent_nat,
         "TUN started"
     );
-    let dispatcher = Arc::new(
-        stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_relay_buffer_size(config.relay_buffer_size)
-            .with_icmp_concurrency(config.icmp_concurrency),
-    );
+    let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config);
     Ok(Box::pin(async move {
         let _routes_guard = routes;
         if let Some(redirect) = redirect {

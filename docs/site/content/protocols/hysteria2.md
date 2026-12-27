@@ -42,7 +42,7 @@ Hysteria 2（`calibox-hy2`）是基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`�
 
 ### Brutal 拥塞控制与丢包补偿
 
-速率单位沿用 Xray 的 1024 进制，即 `1 Mbps = 131072 B/s`，下限为 `0.5 Mbps`．
+比特率按 SI 1000 进制换算（`1 Mbps = 125000 B/s`，1024 进制用 `kibps` / `mibps` / `gibps`），下限为 `65536 B/s`（约 `525 kbps`）．
 
 - `brutal`：发送速率取 `min(本端 up, 对端通告 down)`．任一值缺失，或对端通告 `auto`/`0` 时，该方向回落到标准 BBR．
 - `force-brutal`：忽略对端的下行通告，始终按本端 `up` 发送．

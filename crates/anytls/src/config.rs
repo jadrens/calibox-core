@@ -210,11 +210,7 @@ fn deserialize_duration_opt<'de, D: Deserializer<'de>>(
         }
 
         fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-            Ok(if v == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(v))
-            })
+            Ok(Some(Duration::from_secs(v)))
         }
 
         fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
@@ -255,6 +251,9 @@ pub fn parse_go_duration(input: &str) -> std::result::Result<Duration, String> {
         let val: f64 = s[..num_end]
             .parse()
             .map_err(|e| format!("invalid duration number in '{input}': {e}"))?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(format!("invalid duration number in '{input}'"));
+        }
         s = &s[num_end..];
         let unit_end = s
             .find(|c: char| c.is_ascii_digit() || c == '.')

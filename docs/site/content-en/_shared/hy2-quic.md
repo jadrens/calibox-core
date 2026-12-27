@@ -10,7 +10,7 @@ The BBR profile. This option is only valid when `congestion` is set to `bbr`. Av
 
 The Brutal settings. This option is only valid when `congestion` is set to `brutal` or `force-brutal`. Fields:
 
-- `up`, `down`: the rates, such as `64 Mbps`. At least one is required, and `force-brutal` requires `up`. The minimum is `0.5 Mbps`.
+- `up`, `down`: the rates, such as `64 Mbps` (`1 Mbps = 125000 B/s`; a plain integer is bytes per second). At least one is required, and `force-brutal` requires `up`. The minimum is `65536 B/s` (about `525 kbps`).
 - `disable-loss-compensation`: whether to stop sending faster to make up for loss. Default value is `false`.
 
 **`cwnd`**: `integer`

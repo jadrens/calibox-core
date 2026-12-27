@@ -137,8 +137,8 @@ pub fn convert_clash(
             continue;
         };
         let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        let hy2_with_ports =
-            obj.get("type").and_then(Value::as_str) == Some("hy2") && obj.get("ports").is_some();
+        let hy2_with_ports = obj.get("type").and_then(Value::as_str) == Some("hy2")
+            && obj.get("ext").and_then(|e| e.get("hop-ports")).is_some();
         if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
             && (hy2_with_ports
                 || dialer == node_name
@@ -574,15 +574,22 @@ fn normalize_proxy_type(raw: &str) -> String {
     }
 }
 
+fn parse_tfo_value(raw: Option<&Value>) -> Option<Value> {
+    match raw? {
+        Value::String(s) if s.trim().eq_ignore_ascii_case("auto") => Some(json!("auto")),
+        v => yaml_bool(Some(v)).map(Value::Bool),
+    }
+}
+
 fn copy_tfo(
     name: &str,
     src: &Map<String, Value>,
     dst: &mut Map<String, Value>,
     warnings: &Warnings,
 ) {
-    if yaml_bool(src.get("tfo")) != Some(true) {
+    let Some(tfo_val) = parse_tfo_value(src.get("tfo")).filter(|v| *v != Value::Bool(false)) else {
         return;
-    }
+    };
     let transport = dst
         .entry("transport")
         .or_insert_with(|| json!({ "type": "tcp" }));
@@ -592,7 +599,7 @@ fn copy_tfo(
     }
     match transport["config"].as_object_mut() {
         Some(config) if !plugin => {
-            config.insert("tfo".to_owned(), json!(true));
+            config.insert("tfo".to_owned(), tfo_val);
         }
         _ => warnings.push(format!(
             "proxy {name:?}: ignored tfo; the plugin makes the connection"
@@ -1316,10 +1323,8 @@ fn convert_anytls_proxy(
     if let Some(udp) = yaml_bool(src.get("udp")) {
         dst.insert("allow-udp".to_owned(), json!(udp));
     }
-    if yaml_bool(src.get("tfo")) == Some(true) {
-        warnings.push(format!(
-            "proxy {name:?}: ignored tfo; AnyTLS does not support TCP Fast Open"
-        ));
+    if let Some(tfo) = parse_tfo_value(src.get("tfo")) {
+        dst.insert("tfo".to_owned(), tfo);
     }
     if let Some(meta) = src
         .get("client-metadata")
@@ -2940,10 +2945,23 @@ mod tests {
                     "idle_session_timeout": "1m",
                     "min_idle_session": 2,
                     "client_metadata": "custom/1.0",
+                    "tcp_fast_open": true,
                     "tls": {
                         "enabled": true,
                         "server_name": "sni.example.com",
                         "alpn": ["h2", "http/1.1"],
+                        "insecure": true
+                    }
+                },
+                {
+                    "type": "anytls",
+                    "tag": "anytls-tfo-auto",
+                    "server": "edge2.example.com",
+                    "server_port": 443,
+                    "password": "test-secret-password",
+                    "tcp_fast_open": "auto",
+                    "tls": {
+                        "enabled": true,
                         "insecure": true
                     }
                 }
@@ -2951,11 +2969,13 @@ mod tests {
         }"#;
         let converted = crate::convert(sb, None, &Options::default()).unwrap();
         assert_eq!(converted.format, crate::Format::SingBox);
+        assert!(converted.warnings.is_empty(), "{:?}", converted.warnings);
         let out = &converted.config["outbounds"][0];
         assert_eq!(out["type"], json!("anytls"));
         assert_eq!(out["server"], json!("edge.example.com"));
         assert_eq!(out["port"], json!(443));
         assert_eq!(out["password"], json!("test-secret-password"));
+        assert_eq!(out["tfo"], json!(true));
         assert_eq!(out["idle-session-check-interval"], json!(45));
         assert_eq!(out["idle-session-timeout"], json!(60));
         assert_eq!(out["min-idle-session"], json!(2));
@@ -2963,6 +2983,7 @@ mod tests {
         assert_eq!(out["tls"]["server-name"], json!("sni.example.com"));
         assert_eq!(out["tls"]["alpn"], json!(["h2", "http/1.1"]));
         assert_eq!(out["tls"]["disable-cert-verify"], json!(true));
+        assert_eq!(converted.config["outbounds"][1]["tfo"], json!("auto"));
 
         let clash_yaml = r#"
 proxies:
@@ -2976,15 +2997,24 @@ proxies:
     skip-cert-verify: false
     fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     udp: true
+    tfo: true
     min-idle-session: 3
     idle-session-timeout: 40
     disable-reuse: true
+  - name: anytls-clash-auto
+    type: anytls
+    server: 198.51.100.11
+    port: 8443
+    password: test-clash-secret
+    tfo: auto
 "#;
         let clash_conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
         assert_eq!(clash_conv.format, crate::Format::Clash);
+        assert!(clash_conv.warnings.is_empty(), "{:?}", clash_conv.warnings);
         let node = &clash_conv.config["outbounds"][0];
         assert_eq!(node["type"], json!("anytls"));
         assert_eq!(node["allow-udp"], json!(true));
+        assert_eq!(node["tfo"], json!(true));
         assert_eq!(node["min-idle-session"], json!(3));
         assert_eq!(node["idle-session-timeout"], json!(40));
         assert_eq!(node["disable-reuse"], json!(true));
@@ -2993,6 +3023,42 @@ proxies:
             node["tls"]["pin-sha256"],
             json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+        assert_eq!(clash_conv.config["outbounds"][1]["tfo"], json!("auto"));
+    }
+
+    #[test]
+    fn hy2_with_hop_ports_strips_incompatible_dialer_proxy() {
+        let clash_yaml = r#"
+proxies:
+  - name: transit
+    type: socks5
+    server: 192.0.2.1
+    port: 1080
+    udp: true
+  - name: hy2-hop
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    ports: 20000-20010
+    password: secret
+    dialer-proxy: transit
+  - name: hy2-fixed
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: secret
+    dialer-proxy: transit
+"#;
+        let conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
+        let outbounds = conv.config["outbounds"].as_array().unwrap();
+        let hop = outbounds.iter().find(|n| n["name"] == "hy2-hop").unwrap();
+        assert_eq!(hop["ext"]["hop-ports"], json!("20000-20010"));
+        assert!(
+            hop.get("dialer-proxy").is_none(),
+            "HY2 node with hop-ports must strip incompatible dialer-proxy"
+        );
+        let fixed = outbounds.iter().find(|n| n["name"] == "hy2-fixed").unwrap();
+        assert_eq!(fixed["dialer-proxy"], json!("transit"));
     }
 
     #[test]

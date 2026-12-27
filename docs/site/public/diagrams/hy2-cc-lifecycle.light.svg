@@ -43,7 +43,7 @@
 <rect x="387" y="326" width="3" height="84" rx="1.5" fill="#a993d8" stroke="none" stroke-width="1"/>
 <text x="403" y="341" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#6b52a8">丢包补偿 · Parrot</text>
 <rect x="404" y="359" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
-<text x="415" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">5×1s 桶，≥ 50 样本，上限 +25%</text>
+<text x="415" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">5×1s 桶，≥ 50 样本，上限 2.5×（60%）</text>
 <rect x="404" y="379" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
 <text x="415" y="384" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">send-earlydata → 关闭 Parrot</text>
 <rect x="404" y="399" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>

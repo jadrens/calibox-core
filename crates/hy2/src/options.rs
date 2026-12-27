@@ -165,8 +165,16 @@ pub struct Ext {
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 struct Brutal {
-    up: Option<String>,
-    down: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "calibox_transport::units::deserialize_opt_bit_rate"
+    )]
+    up: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "calibox_transport::units::deserialize_opt_bit_rate"
+    )]
+    down: Option<u64>,
     disable_loss_compensation: Option<bool>,
 }
 
@@ -231,7 +239,7 @@ impl Tuning {
 
 impl Quic {
     pub fn brutal(&self) -> Result<Option<crate::brutal::Policy>> {
-        use crate::brutal::{Policy, bandwidth};
+        use crate::brutal::{Policy, check_rate};
         let mode = self.congestion.as_deref().unwrap_or("bbr");
         if !matches!(mode, "brutal" | "force-brutal") {
             ensure!(
@@ -242,13 +250,13 @@ impl Quic {
         }
         let brutal = self.brutal.as_ref();
         let up = brutal
-            .and_then(|b| b.up.as_deref())
-            .map(bandwidth)
+            .and_then(|b| b.up)
+            .map(check_rate)
             .transpose()?
             .unwrap_or(0);
         let down = brutal
-            .and_then(|b| b.down.as_deref())
-            .map(bandwidth)
+            .and_then(|b| b.down)
+            .map(check_rate)
             .transpose()?
             .unwrap_or(0);
         let force = mode == "force-brutal";

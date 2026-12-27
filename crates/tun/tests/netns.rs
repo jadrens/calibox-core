@@ -161,6 +161,7 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         max_tcp_sessions: 0,
         max_udp_sessions: 0,
         file_descriptor: None,
+        user: Some(3),
         ..Config::default()
     };
     let svc2 = prepare(redirect_cfg, "redir-in".into(), redirect_handler.clone()).await?;
@@ -190,6 +191,7 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         let flows = redirect_handler.flows.lock().unwrap();
         assert_eq!(flows.len(), 1);
         assert_eq!(flows[0].origin.client.inbound, "redir-in");
+        assert_eq!(flows[0].origin.client.user, Some(3));
         assert_eq!(flows[0].target.host, "198.51.100.88");
         assert_eq!(flows[0].target.port, 443);
     }

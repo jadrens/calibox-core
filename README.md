@@ -2,6 +2,7 @@
   <img src="docs/assets/calibox-icon.svg" width="96" height="96" alt="calibox-core">
 </p>
 <h1 align="center">calibox-core</h1>
+<p align="center"><a href="https://github.com/jadrens/calibox"><strong>Calibox</strong></a> 的内核。想要图形界面，请直接下载 <a href="https://github.com/jadrens/calibox/releases">Calibox 客户端</a>（Android、Windows、Linux）</p>
 <p align="center">
   <a href="https://jadrens.github.io/calibox-core/"><img src="https://img.shields.io/badge/Docs-Online-0A66C2" alt="Online Docs"></a>
   <a href="https://jadrens.github.io/calibox-core/dashboard/"><img src="https://img.shields.io/badge/Dashboard-Demo-7C4DFF" alt="Dashboard demo"></a>
@@ -194,7 +195,7 @@ route:
 
 </details>
 
-各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的示例见 [`linux.yaml`](examples/linux.yaml) 和 [`windows.yaml`](examples/windows.yaml)。
+各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的参考示例见 [`linux.yaml`](examples/linux.yaml)，Windows 桌面客户端示例见 [`windows.yaml`](examples/windows.yaml)。
 
 ### 4. 打开面板
 
@@ -265,7 +266,7 @@ DirTLS 需要两端都使用 calibox-core；与 Xray 互通时使用 REALITY + V
 
 ## Android
 
-Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/calibox.h`](include/calibox.h) 传入 `VpnService` 的 `tun_fd` 并注册回调。本仓库不包含 App。
+Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/calibox.h`](include/calibox.h) 传入 `VpnService` 的 `tun_fd` 并注册回调。本仓库不包含 App，现成的 App 见 [Calibox](https://github.com/jadrens/calibox)。
 
 ## 参与贡献
 
@@ -283,4 +284,4 @@ Copyright 2026 Jadren
 本项目采用 [GNU General Public License v3.0](LICENSE) 或其更新版本（GPL-3.0-or-later）。改编、移植和参考的其他项目，以及内核态代码的许可证，见[第三方代码与参考](THIRD-PARTY.md)。
 
 > [!WARNING]
-> **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
+> **`alpha-v0.1.0` 之后发布的安装包不可商用，** 因为它们包含 `tsubasa`。`crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。从源码编译时默认不含它，加上 `--features tsubasa` 才会包含。包含它的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。

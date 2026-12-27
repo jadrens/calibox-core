@@ -14,18 +14,21 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::net::UdpSocket;
 
+use aes::Aes128;
+
 use crate::crypto::{Psk, ReplayCache, Session};
 use crate::mimic::clienthello::{
-    ECH_NONCE_LEN, ECH_PAYLOAD_LENS, ParsedClientHello, build_client_hello, build_server_hello,
+    ECH_NONCE_LEN, ECH_PAYLOAD_LENS, EXT_PRE_SHARED_KEY, ParsedClientHello,
+    SUITE_AES_256_GCM_SHA384, build_quic_client_hello, build_server_hello_with_ticket,
     check_server_hello, choose_suite, chrome_transport_params, parse_client_hello,
     parse_server_hello,
 };
 use crate::mimic::quic::{
-    AEAD_TAG_LEN, CryptoAssembler, QuicFrame, SHORT_CONN_ID_LEN, ShortHeader, append_ack_frame,
-    append_crypto_frame, assemble_client_initial, conn_id_for, derive_initial_secrets,
-    handshake_header_len, handshake_hp, initial_header_overhead, initial_packet, long_header_cids,
-    open_handshake_packet, parse_frames, parse_handshake_header, parse_initial_header,
-    seal_handshake_packet,
+    AEAD_TAG_LEN, CryptoAssembler, QuicFrame, SHORT_CONN_ID_LEN, ShortHeader, ack_frame,
+    append_ack_ranges, append_crypto_frame, assemble_client_initial_with_front, conn_id_for,
+    derive_initial_secrets, draw_front, handshake_header_len, handshake_hp,
+    initial_header_overhead, initial_packet, long_header_cids, open_handshake_packet, parse_frames,
+    parse_handshake_header, parse_initial_header, seal_handshake_packet,
 };
 use crate::pq::{self, HybridAccept, HybridInit, HybridInitiator, HybridReply, PathJoin};
 
@@ -118,14 +121,31 @@ pub struct MimicDialer {
     x25519: [u8; 32],
     hybrid: Option<HybridInitiator>,
     next_pn: u64,
+    front: usize,
+    server_scid: Option<Vec<u8>>,
+    heard: Vec<u64>,
+    suite: u16,
+    hp: Option<Aes128>,
     inits: Vec<Vec<u8>>,
     hs: Vec<Vec<u8>>,
 }
 
 impl MimicDialer {
-    /// Prepares a new mimic handshake targeting `look_name` with the given `shape`.
+    /// Prepares a new mimic handshake targeting `look_name` with the given `shape`
+    /// using distinct X25519 key shares (`one_key = false`).
     pub fn new(psk: &Psk, caps: u64, look_name: &str, shape: Shape) -> Result<Self> {
-        Self::new_inner(psk, caps, look_name, shape, None)
+        Self::new_inner(psk, caps, look_name, shape, None, false)
+    }
+
+    /// Prepares a new mimic handshake, choosing `one_key = true` for <= 312.25 server compatibility.
+    pub fn new_with_mode(
+        psk: &Psk,
+        caps: u64,
+        look_name: &str,
+        shape: Shape,
+        one_key: bool,
+    ) -> Result<Self> {
+        Self::new_inner(psk, caps, look_name, shape, None, one_key)
     }
 
     /// Prepares a mimic `PathJoin` handshake (`fieldPath = 3`) for adding an extra `path`
@@ -137,7 +157,19 @@ impl MimicDialer {
         shape: Shape,
         join: PathJoin,
     ) -> Result<Self> {
-        Self::new_inner(psk, caps, look_name, shape, Some(join))
+        Self::new_inner(psk, caps, look_name, shape, Some(join), false)
+    }
+
+    /// Prepares a mimic `PathJoin` handshake with explicit `one_key` compatibility selection.
+    pub fn new_for_path_with_mode(
+        psk: &Psk,
+        caps: u64,
+        look_name: &str,
+        shape: Shape,
+        join: PathJoin,
+        one_key: bool,
+    ) -> Result<Self> {
+        Self::new_inner(psk, caps, look_name, shape, Some(join), one_key)
     }
 
     fn new_inner(
@@ -146,6 +178,7 @@ impl MimicDialer {
         look_name: &str,
         shape: Shape,
         path_join: Option<PathJoin>,
+        one_key: bool,
     ) -> Result<Self> {
         ensure!(
             shape.datagram >= 1200,
@@ -166,12 +199,14 @@ impl MimicDialer {
         ech_payload.extend_from_slice(&init.sealed);
 
         let params = chrome_transport_params();
-        let hello = build_client_hello(
+        let hello = build_quic_client_hello(
             look_name,
             &init.kem_key,
             &init.x25519,
             &ech_payload,
             &params,
+            one_key,
+            None,
         )?;
         let (ch, _) = parse_client_hello(&hello)?;
 
@@ -184,6 +219,11 @@ impl MimicDialer {
             x25519: init.x25519,
             hybrid: Some(hybrid),
             next_pn: 1,
+            front: draw_front(),
+            server_scid: None,
+            heard: Vec::new(),
+            suite: 0,
+            hp: None,
             inits: Vec::new(),
             hs: Vec::new(),
         })
@@ -194,16 +234,52 @@ impl MimicDialer {
     /// May be called again to retransmit with incremented packet numbers.
     pub fn initial_datagrams(&mut self) -> Result<Vec<Vec<u8>>> {
         let secrets = derive_initial_secrets(&self.dcid)?;
-        let flight = assemble_client_initial(
+        let flight = assemble_client_initial_with_front(
             &secrets.client,
             &self.dcid,
+            &[],
             &[],
             &self.hello,
             self.shape.datagram,
             self.next_pn,
+            self.front,
         )?;
         self.next_pn += flight.len() as u64;
         Ok(flight)
+    }
+
+    /// Builds the client's post-handshake completion flight (`Initial ACK`, `Handshake ACK`,
+    /// `Handshake Finished`) matching Chrome 159 packet sizes (`PROTOCOL.md` §8.2, `SecondFlight`).
+    pub fn second_flight(&mut self) -> Result<Vec<Vec<u8>>> {
+        let Some(ref hp) = self.hp else {
+            return Ok(Vec::new());
+        };
+        let server_scid = self.server_scid.as_deref().unwrap_or(&[]);
+        let secrets = derive_initial_secrets(&self.dcid)?;
+        let make_hs = |pn: u32, frame_bytes: usize| -> Result<Vec<u8>> {
+            let mut body = vec![0u8; frame_bytes + 16 - 3];
+            OsRng.fill_bytes(&mut body);
+            let hdr_len = handshake_header_len(server_scid, &[]);
+            seal_handshake_packet(hp, server_scid, &[], pn, &body, hdr_len + body.len())
+        };
+        const ACK_BYTES: usize = 5;
+        let mut finished_bytes = 3 + 4 + 32;
+        if self.suite == SUITE_AES_256_GCM_SHA384 {
+            finished_bytes += 16;
+        }
+        let ack = ack_frame(&self.heard);
+        let first = initial_packet(
+            &secrets.client,
+            server_scid,
+            &[],
+            self.next_pn,
+            &ack,
+            self.shape.datagram,
+        )?;
+        let second = make_hs(0, ACK_BYTES)?;
+        let fin = make_hs(1, finished_bytes)?;
+        self.next_pn += 1;
+        Ok(vec![first, second, fin])
     }
 
     /// Feeds one received UDP datagram from the server for a `PathJoin` handshake.
@@ -232,9 +308,7 @@ impl MimicDialer {
     }
 
     fn take_matched_reply(&mut self, pkt: &[u8]) -> Option<HybridReply> {
-        if self.hybrid.is_none() {
-            return None;
-        }
+        self.hybrid.as_ref()?;
         let mut added = false;
         let mut rem = pkt;
         while !rem.is_empty() {
@@ -273,9 +347,12 @@ impl MimicDialer {
             let Ok(h) = parse_initial_header(init_pkt) else {
                 continue;
             };
-            let Ok((_, _, payload)) = secrets.server.open(init_pkt, h.pn_offset, -1) else {
+            let Ok((_, pn, payload)) = secrets.server.open(init_pkt, h.pn_offset, -1) else {
                 continue;
             };
+            if self.heard.len() < MAX_HELD_INITIALS && !self.heard.contains(&pn) {
+                self.heard.push(pn);
+            }
             let Ok(frames) = parse_frames(&payload) else {
                 continue;
             };
@@ -333,13 +410,23 @@ impl MimicDialer {
                 let sealed_end = body.len() - HELLO_TAIL_LEN;
                 let mut nonce = [0u8; ECH_NONCE_LEN];
                 nonce.copy_from_slice(&body[..ECH_NONCE_LEN]);
-                found = Some(HybridReply {
+                let candidate = HybridReply {
                     x25519: eph_s,
                     kem_cipher: kem_cipher.clone(),
                     nonce,
                     sealed: body[ECH_NONCE_LEN..sealed_end].to_vec(),
-                });
-                break;
+                };
+                if self
+                    .hybrid
+                    .as_ref()
+                    .is_some_and(|hi| hi.can_open(&candidate))
+                {
+                    self.server_scid = Some(h.scid.to_vec());
+                    self.suite = sh.suite;
+                    self.hp = Some(hp);
+                    found = Some(candidate);
+                    break;
+                }
             }
             if let Some(reply) = found {
                 matched = Some(reply);
@@ -359,11 +446,12 @@ pub struct AcceptOutcome {
     pub short_header: ShortHeader,
     pub reply_datagrams: Vec<Vec<u8>>,
     pub dcid: Vec<u8>,
+    pub sni: String,
 }
 
 /// Outcome of feeding a datagram to [`MimicAcceptor::on_datagram`].
 pub enum MimicOutcome {
-    Session(AcceptOutcome),
+    Session(Box<AcceptOutcome>),
     PathJoin {
         user_idx: usize,
         join: PathJoin,
@@ -399,7 +487,7 @@ struct FlightState {
     held: Vec<Vec<u8>>,
     answer: Option<Vec<Vec<u8>>>,
     sent_at: Option<Instant>,
-    largest_pn: u64,
+    pns: Vec<u64>,
     packets_seen: usize,
     received_bytes: u64,
     sent_bytes: u64,
@@ -520,7 +608,8 @@ impl MimicAcceptor {
         let secrets = derive_initial_secrets(first_hdr.dcid)
             .map_err(|_| MimicError::NotOurs(vec![pkt.to_vec()]))?;
 
-        let mut parsed_initials: Vec<(u64, Vec<(u64, Vec<u8>)>)> = Vec::new();
+        type ParsedInitial = (u64, Vec<(u64, Vec<u8>)>);
+        let mut parsed_initials: Vec<ParsedInitial> = Vec::new();
         let mut off = 0usize;
         while off < pkt.len() {
             let Ok(h) = parse_initial_header(&pkt[off..]) else {
@@ -552,7 +641,7 @@ impl MimicAcceptor {
         let hdr = first_hdr;
 
         let key = FlightKey::new(peer, hdr.dcid);
-        let (stream, largest_pn) = {
+        let (stream, pns) = {
             let mut st = self.state.lock();
             if st
                 .flights
@@ -573,7 +662,7 @@ impl MimicAcceptor {
                         held: Vec::new(),
                         answer: None,
                         sent_at: None,
-                        largest_pn: 0,
+                        pns: Vec::new(),
                         packets_seen: 0,
                         received_bytes: 0,
                         sent_bytes: 0,
@@ -606,7 +695,9 @@ impl MimicAcceptor {
                 return Err(MimicError::NotOurs(held));
             }
             for (pn, crypto_chunks) in parsed_initials {
-                f.largest_pn = f.largest_pn.max(pn);
+                if !f.pns.contains(&pn) {
+                    f.pns.push(pn);
+                }
                 for (offset, data) in crypto_chunks {
                     if !f.assembler.add(offset, &data) {
                         f.not_ours = true;
@@ -615,7 +706,7 @@ impl MimicAcceptor {
                     }
                 }
             }
-            (f.assembler.contiguous(), f.largest_pn)
+            (f.assembler.contiguous(), f.pns.clone())
         };
 
         let mark_not_ours = || -> Vec<Vec<u8>> {
@@ -653,9 +744,10 @@ impl MimicAcceptor {
         let Some(suite) = choose_suite(&ch.cipher_suites) else {
             return Err(MimicError::NotOurs(mark_not_ours()));
         };
-        let Some((x25519, kem_key, ech_payload, _)) = ch.extract_mimic_fields() else {
+        let Some((x25519, kem_key, ech_payload, sni)) = ch.extract_mimic_fields() else {
             return Err(MimicError::NotOurs(mark_not_ours()));
         };
+        let ticket = ch.extension(EXT_PRE_SHARED_KEY).is_some();
         let mut init_nonce = [0u8; ECH_NONCE_LEN];
         init_nonce.copy_from_slice(&ech_payload[..ECH_NONCE_LEN]);
         let init = HybridInit {
@@ -690,12 +782,17 @@ impl MimicAcceptor {
                 // Version mismatch refusal (sid = 0): still reply with a well-formed Initial+Handshake.
                 let server_psk = &self.psks[0];
                 let server_scid = [0u8; SHORT_CONN_ID_LEN];
-                let sh =
-                    build_server_hello(&ch.session_id, suite, &refusal.kem_cipher, &refusal.x25519)
-                        .map_err(|_| MimicError::Malformed)?;
+                let sh = build_server_hello_with_ticket(
+                    &ch.session_id,
+                    suite,
+                    &refusal.kem_cipher,
+                    &refusal.x25519,
+                    ticket,
+                )
+                .map_err(|_| MimicError::Malformed)?;
                 let mut init_frames = Vec::with_capacity(sh.len() + 16);
-                append_ack_frame(&mut init_frames, largest_pn);
-                append_crypto_frame(&mut init_frames, 0, &sh, 0, 2);
+                append_ack_ranges(&mut init_frames, &pns);
+                append_crypto_frame(&mut init_frames, 0, &sh, 0, 0);
                 let init_overhead = initial_header_overhead(hdr.scid, &server_scid);
                 let init_size = self
                     .shape
@@ -756,7 +853,7 @@ impl MimicAcceptor {
                 user_idx,
                 reply,
                 session,
-            } => (user_idx, reply, Some(session), None),
+            } => (user_idx, reply, Some(*session), None),
             HybridAccept::PathJoin {
                 user_idx,
                 reply,
@@ -772,11 +869,17 @@ impl MimicAcceptor {
         };
         let server_scid = conn_id_for(server_psk, sid_for_cid, path_for_cid);
 
-        let sh = build_server_hello(&ch.session_id, suite, &reply.kem_cipher, &reply.x25519)
-            .map_err(|_| MimicError::Malformed)?;
+        let sh = build_server_hello_with_ticket(
+            &ch.session_id,
+            suite,
+            &reply.kem_cipher,
+            &reply.x25519,
+            ticket,
+        )
+        .map_err(|_| MimicError::Malformed)?;
         let mut init_frames = Vec::with_capacity(sh.len() + 16);
-        append_ack_frame(&mut init_frames, largest_pn);
-        append_crypto_frame(&mut init_frames, 0, &sh, 0, 2);
+        append_ack_ranges(&mut init_frames, &pns);
+        append_crypto_frame(&mut init_frames, 0, &sh, 0, 0);
 
         let init_overhead = initial_header_overhead(hdr.scid, &server_scid);
         let min_init_size = init_overhead + init_frames.len().max(4) + AEAD_TAG_LEN;
@@ -848,13 +951,14 @@ impl MimicAcceptor {
         };
 
         if let Some(session) = maybe_session {
-            Ok(Some(MimicOutcome::Session(AcceptOutcome {
+            Ok(Some(MimicOutcome::Session(Box::new(AcceptOutcome {
                 user_idx,
                 session,
                 short_header: ShortHeader::new(server_psk, false),
                 reply_datagrams,
                 dcid: hdr.dcid.to_vec(),
-            })))
+                sni,
+            }))))
         } else {
             Ok(Some(MimicOutcome::PathJoin {
                 user_idx,
@@ -1149,6 +1253,34 @@ mod tests {
         let (client_sess, client_sh) = client_done.expect("dialer should finish handshake");
         let server_sess = outcome.session;
         let server_sh = outcome.short_header;
+
+        // Client's second flight sends 3 Chrome 159 completion packets (1250B, 39B, 73B/89B),
+        // and the server acceptor swallows them silently by issued SCID.
+        let second = dialer.second_flight().unwrap();
+        assert_eq!(second.len(), 3);
+        assert_eq!(second[0].len(), DEFAULT_DATAGRAM_SIZE);
+        assert_eq!(second[1].len(), 39);
+        assert!(second[2].len() == 73 || second[2].len() == 89);
+        for pkt in &second {
+            assert!(acceptor.on_datagram(peer, pkt).unwrap().is_none());
+        }
+
+        // Server's Initial packet must acknowledge BOTH client Initial packets (PN 1 and PN 2).
+        let secrets = derive_initial_secrets(&outcome.dcid).unwrap();
+        let shdr = parse_initial_header(&outcome.reply_datagrams[0]).unwrap();
+        let (_, _, spayload) = secrets
+            .server
+            .open(&outcome.reply_datagrams[0], shdr.pn_offset, -1)
+            .unwrap();
+        let sframes = parse_frames(&spayload).unwrap();
+        assert!(sframes.iter().any(|f| matches!(
+            f,
+            QuicFrame::Ack {
+                largest: 2,
+                first_range: 1,
+                ..
+            }
+        )));
 
         assert_eq!(client_sess.id(), server_sess.id());
 

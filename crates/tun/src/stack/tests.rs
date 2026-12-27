@@ -588,3 +588,47 @@ async fn drops_tcp_packets_with_corrupted_ip_or_tcp_checksum() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn dispatcher_from_config_propagates_user_to_flows() {
+    struct UserRecorder(std::sync::Mutex<Option<Option<usize>>>);
+
+    #[async_trait]
+    impl Handler for UserRecorder {
+        async fn connect(&self, _flow: Flow) -> Result<Stream> {
+            unreachable!()
+        }
+
+        async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
+            *self.0.lock().unwrap() = Some(flow.origin.client.user);
+            Ok(payload)
+        }
+    }
+
+    let (host, device) = UnixDatagram::pair().unwrap();
+    let handler = Arc::new(UserRecorder(std::sync::Mutex::new(None)));
+    let config = Config {
+        user: Some(7),
+        ..Config::default()
+    };
+    let dispatcher = Dispatcher::from_config("lfp-in".into(), handler.clone(), &config);
+    let service = run_with_dispatcher(device, config, dispatcher);
+
+    let send_recv = async {
+        let mut request = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+            .udp(32000, 53)
+            .write(&mut request, b"query")
+            .unwrap();
+        host.send(&request).await.unwrap();
+        let mut reply = [0; 128];
+        let n = host.recv(&mut reply).await.unwrap();
+        assert!(n > 0);
+    };
+
+    tokio::select! {
+        result = service => panic!("service stopped: {result:?}"),
+        result = timeout(Duration::from_secs(3), send_recv) => result.unwrap(),
+    }
+    assert_eq!(*handler.0.lock().unwrap(), Some(Some(7)));
+}

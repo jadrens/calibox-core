@@ -442,14 +442,14 @@ dns:
 | `false` | `false` | 关闭 | 走 `route` | 不接管 |
 | `false` | `true` | 关闭 | 查 `ns` 返回真实 IP | 查 `ns` 返回真实 IP |
 
-> 注意：同时开启 TUN 和 `hijack-dns: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．
+> 注意：同时开启 TUN 和 `hijack-dns: true` 时，请不要将 `dns.ns` 留空，或设为 `local`、`system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．`enable: false` 时若 `ns` 是这样的，TUN 不接管系统的 DNS 设置．
 
 ## `systemd-resolved` 接管
 
 在 Linux 上，同时满足以下条件时，内核会接管 `systemd-resolved`：
 
 - `proxy.tun.auto-route: true`．
-- `dns.enable: true`．
+- `dns.enable: true` 或 `dns.hijack-dns: true`．
 - `/etc/resolv.conf` 指向 `127.0.0.53` 或 `127.0.0.54`．
 
-之后系统的所有查询都会发送到内置 DNS．内核通过 D-Bus 完成设置，不需要 `resolvectl`．`systemd-resolved` 重启后会重新设置，正常退出时还原．
+之后系统的所有查询都会发往 TUN 并由内核接管．内核通过 D-Bus 完成设置，不需要 `resolvectl`．`systemd-resolved` 重启后会重新设置，正常退出时还原．

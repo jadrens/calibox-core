@@ -371,6 +371,28 @@ pub fn shutdown_write(socket: &TcpStream) -> io::Result<()> {
     }
 }
 
+/// A second handle of the same socket, to watch it while the first one is in use elsewhere.
+pub fn duplicate(socket: &TcpStream) -> io::Result<TcpStream> {
+    TcpStream::from_std(socket2::SockRef::from(socket).try_clone()?.into())
+}
+
+/// Resolves once `client` aborts during an outbound dial: any EOF/error before the
+/// inbound handshake reply is sent, or a socket reset (`RST`) afterwards.
+pub async fn wait_client_abort(client: &TcpStream, before_reply: bool) {
+    let mut buf = [0u8; 1];
+    match client.peek(&mut buf).await {
+        Ok(0) if before_reply => return,
+        Err(_) => return,
+        Ok(_) => {}
+    }
+    if matches!(client.ready(Interest::ERROR).await, Ok(r) if r.is_error())
+        && !matches!(client.take_error(), Ok(None))
+    {
+        return;
+    }
+    std::future::pending::<()>().await
+}
+
 fn transfer(from: &impl AsRawFd, to: &impl AsRawFd, len: usize) -> io::Result<usize> {
     loop {
         // SAFETY: both ends remain borrowed, one end is a pipe, offsets are unused.

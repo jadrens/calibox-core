@@ -1486,6 +1486,46 @@ fn h1_node_tcp_congestion_helpers() {
     }));
     assert!(!system_obj.has_tcp_congestion());
     assert!(!system_obj.tcp_congestion_requires_ebpf());
+
+    // Implicit DirTLS default and explicitly written DirTLS default match on every helper.
+    for congestion in [
+        None,
+        Some(json!({})),
+        Some(json!({ "algorithm": "bbr" })),
+        Some(json!({
+            "algorithm": "bbr",
+            "prefer": "ebpf",
+            "bbr-profile": "standard",
+            "warm-start": true,
+            "ecn": "auto"
+        })),
+    ] {
+        let mut cfg_map = serde_json::Map::from_iter([(
+            "ext".to_owned(),
+            json!({"dirtls": { "enable": true, "secret": "s" }}),
+        )]);
+        if let Some(c) = congestion {
+            cfg_map.insert("tcp-congestion".to_owned(), c);
+        }
+        let mut node = node_from_json(json!({
+            "name": "dirtls-default",
+            "type": "vless",
+            "transport": { "type": "reality", "config": cfg_map }
+        }));
+        assert!(node.has_tcp_congestion());
+        assert!(node.tcp_congestion_requires_ebpf());
+        assert!(node.uses_ebpf_congestion());
+        assert!(node.has_default_dirtls_tcp_congestion());
+        assert!(node.clear_tcp_congestion());
+        assert!(!node.has_tcp_congestion());
+        assert!(!node.uses_ebpf_congestion());
+        assert!(!node.has_default_dirtls_tcp_congestion());
+        assert_eq!(
+            node.options["transport"]["config"]["tcp-congestion"],
+            json!({ "algorithm": "system" })
+        );
+        assert!(!node.clear_tcp_congestion());
+    }
 }
 
 // ---- H10 regression tests ----
