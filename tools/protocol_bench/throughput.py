@@ -343,6 +343,24 @@ def wait_proxy_ready(loadgen, cpus, listen, crr_port):
         time.sleep(0.1)
 
 
+def hold(port, target):
+    s = socket.create_connection((HOST, port), timeout=10)
+    try:
+        s.sendall(b"\x05\x01\x00")
+        reply = s.recv(2, socket.MSG_WAITALL)
+        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(HOST) + target.to_bytes(2, "big"))
+        reply += s.recv(10, socket.MSG_WAITALL)
+        if len(reply) != 12 or reply[3] != 0:
+            raise OSError(f"SOCKS5 failed: {reply!r}")
+        s.sendall(bytes(64))
+        if len(s.recv(64, socket.MSG_WAITALL)) != 64:
+            raise OSError("no echo")
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
 def classify_bottleneck(kind, res, layout):
     core_c = res["core_cores"]
     server_c = res["server_cores"]
@@ -488,6 +506,16 @@ def trial(name, protocol, args, origin, layout, folder):
         row["crr_errors"] = crr["errors"]
         attach_process_cpu(row, "crr", crr, layout)
 
+        held = []
+        try:
+            for _ in range(args.held):
+                held.append(hold(listen, origin.ports["rr"]))
+            time.sleep(1.5)
+            row["held_mib"] = core.mib("VmRSS")
+        finally:
+            for s in held:
+                s.close()
+
         row["trial_peak_mib"] = core.mib("VmHWM")
         return row
     finally:
@@ -506,6 +534,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--secs", type=float, default=3.0)
     ap.add_argument("--conns", type=int, default=1500)
+    ap.add_argument("--held", type=int, default=1000)
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()

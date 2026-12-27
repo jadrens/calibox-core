@@ -109,6 +109,7 @@ def throughput(rows):
         ("rr_p99_us", "64B request/response p99, us", 1, "rr"),
         ("rr_cpu_us_per_tx", "64B request/response core CPU, us/tx", 2, "rr"),
         ("idle_mib", "Memory, idle (VmRSS), MiB", 1, None),
+        ("held_mib", "Memory, 1000 open connections (VmRSS), MiB", 1, None),
     ]
     workloads = [
         ("down", "Download (1 flow)"),

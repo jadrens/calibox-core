@@ -2,7 +2,7 @@ name: Protocol Benchmark
 
 # Compares protocols and proxy cores on the same runner:
 # - Throughput, upload, new connections, 64B RR, CPU attribution and peak memory against
-#   Concord v0.1.1+3 and mihomo (tools/protocol_bench/throughput.py)
+#   Concord v0.1.1+3, mihomo, sing-box and Xray (tools/protocol_bench/throughput.py)
 # - CPU call-graph profiling (perf record -g) and syscall counting (strace -c -f) for
 #   calibox-core (with symbols) vs Concord v0.1.1+3 (tools/protocol_bench/profile_run.py)
 # - Optional extra suites (extra_suites=true): lossy path (loss.py) and DirTLS (dirtls_bench.py)
@@ -167,11 +167,11 @@ jobs:
     needs: build
     name: throughput ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        protocol: [direct, ss-aes-128-gcm]
+        protocol: [direct, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -195,6 +195,7 @@ jobs:
             --bins bin \
             --loadgen bin/protocol-bench-loadgen \
             --protocols ${{ matrix.protocol }} \
+            --cores calibox concord mihomo sing-box xray \
             --rounds "$ROUNDS" \
             --out throughput-${{ matrix.protocol }}.json
       - uses: actions/upload-artifact@v4
