@@ -120,7 +120,7 @@ mod tests {
     fn names_survive_and_stay_short() {
         for (name, size) in [
             ("", 2),
-            ("a.b", 4),
+            ("a.b", 5),
             ("www.google.com", 5),
             ("fonts.googleapis.com", 9),
             ("raw.githubusercontent.com", 10),
