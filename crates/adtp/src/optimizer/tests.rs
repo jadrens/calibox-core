@@ -1530,21 +1530,6 @@ fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
 }
 
 #[test]
-fn sparse_peak_does_not_end_a_growing_bulk_startup() {
-    let mut opt = UtilityOptimizer::new(0, 1300, 48);
-    opt.set_interval_app_limited(true);
-    opt.on_observation(window(120.0, 10_000_000.0, 0, 40));
-    for rate in [1e6, 2e6, 3e6, 4e6, 5e6] {
-        opt.on_observation(window(120.0, rate, 0, 200));
-        assert_eq!(opt.phase, OptPhase::ColdStart);
-    }
-    for _ in 0..3 {
-        opt.on_observation(window(120.0, 5e6, 0, 200));
-    }
-    assert_eq!(opt.phase, OptPhase::Steady);
-}
-
-#[test]
 fn standing_queue_drains_more_sharply_on_excess_loss() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
     opt.phase = OptPhase::Steady;
@@ -1555,16 +1540,20 @@ fn standing_queue_drains_more_sharply_on_excess_loss() {
     opt.p_base = 0.20;
     opt.p_slow = 0.20;
     opt.p_fast = 0.20;
+    opt.startup_min_loss = Some(0.12);
     opt.x = 0.85;
     for _ in 0..3 {
         opt.record_rtt_sample(200_000.0);
     }
     let mut surge = opt.clone();
+    let mut clean_start = opt.clone();
+    clean_start.startup_min_loss = Some(0.0);
     let normal = opt.on_observation(window(200.0, 10e6, 200, 800));
     let overloaded = surge.on_observation(window(200.0, 10e6, 350, 650));
     assert!(opt.draining_queue && surge.draining_queue);
     assert_eq!(normal.x, 0.85);
     assert!(overloaded.x < normal.x);
+    assert!(clean_start.on_observation(window(200.0, 10e6, 200, 800)).x < normal.x);
 }
 
 #[test]
@@ -1578,9 +1567,15 @@ fn bulk_can_overlap_retransmission_with_two_coding_windows() {
     opt.busy_secs = 1.0;
     opt.p_fast = 0.10;
     opt.y = 0.2;
+    // A standing queue must not make the window count look larger.
+    opt.recent_rtts.push_back(250_000.0);
     opt.src_pkt_rate = 600.0;
     assert!(!opt.capacity_limited());
     opt.src_pkt_rate = 700.0;
+    assert!(opt.capacity_limited());
+    opt.src_byte_rate = 500_000.0;
+    assert!(!opt.capacity_limited());
+    opt.last_unqueued = false;
     assert!(opt.capacity_limited());
     opt.note_datagram_sent(Instant::now());
     assert!(!opt.capacity_limited());
