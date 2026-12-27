@@ -8,9 +8,10 @@ sidebar_position: 1
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
+calibox-core keygen [sudoku|reality|wireguard] [options]
 ```
 
-Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration).
+Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration), and `keygen` under [Generating Keys](#generating-keys).
 
 ## Options
 
@@ -104,6 +105,21 @@ Some parts of the input change:
 | TUN settings | Not converted |
 
 What is left out is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
+
+## Generating Keys
+
+```sh
+calibox-core keygen sudoku
+calibox-core keygen sudoku --private-key - < user.key
+```
+
+Generates a [Sudoku](/docs/protocols/sudoku/) key pair and user credential (`private-key`, `public-key`, `credential`, and `uid`), or an X25519 key pair for `reality` or `wireguard`. Defaults to `sudoku` when the protocol name is omitted.
+
+| Option | Description |
+| --- | --- |
+| `--private-key <key>` | Derive the public key and credential from an existing private key (`-` reads standard input). |
+| `--json` | Print JSON output. |
+| `-h`, `--help` | Print the usage and exit. |
 
 ## Signals
 

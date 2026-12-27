@@ -218,12 +218,173 @@ fn normalize_as(doc: Value, format: Format, warnings: &Warnings) -> Result<Map<S
     Ok(root)
 }
 
+fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<String, Value>>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty()
+        || !lines
+            .iter()
+            .all(|l| l.starts_with("sudoku://") || l.starts_with("tsudoku://"))
+    {
+        return None;
+    }
+
+    let mut proxies = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let label = format!("sudoku-{}", idx + 1);
+        let Ok(u) = url::Url::parse(line) else {
+            warnings.push(format!("link #{}: skipped invalid Sudoku URL", idx + 1));
+            continue;
+        };
+        let Some(pw) = u.password().filter(|s| !s.is_empty()) else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing server-key or private-key",
+                idx + 1
+            ));
+            continue;
+        };
+        let server_key = u.username();
+        let Some(host) = u
+            .host_str()
+            .map(|h| h.trim_matches(['[', ']']))
+            .filter(|h| !h.is_empty())
+        else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing host",
+                idx + 1
+            ));
+            continue;
+        };
+        let Some(port) = u.port().filter(|&p| p > 0) else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing port",
+                idx + 1
+            ));
+            continue;
+        };
+        let name = u
+            .fragment()
+            .and_then(|f| {
+                url::form_urlencoded::parse(f.as_bytes())
+                    .next()
+                    .map(|(k, v)| {
+                        if v.is_empty() {
+                            k.into_owned()
+                        } else {
+                            format!("{k}={v}")
+                        }
+                    })
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(label);
+
+        let mut proxy = Map::new();
+        proxy.insert("name".to_owned(), Value::String(name.clone()));
+        proxy.insert("type".to_owned(), Value::String("sudoku".to_owned()));
+        proxy.insert("server".to_owned(), Value::String(host.to_owned()));
+        proxy.insert("port".to_owned(), Value::from(port));
+        proxy.insert(
+            "server-key".to_owned(),
+            Value::String(server_key.to_owned()),
+        );
+        proxy.insert("key".to_owned(), Value::String(pw.to_owned()));
+
+        let mut skip = false;
+        for (k, v) in u.query_pairs() {
+            let trimmed = v.trim().trim_matches('"');
+            match k.as_ref() {
+                "padding-rate" => {
+                    proxy.insert("padding-rate".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "udp" | "udp-mode" => {
+                    proxy.insert("udp-mode".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "low-entropy" => {
+                    let tt = match trimmed {
+                        "true" | "1" => "prefer-entropy",
+                        "false" | "0" => "prefer-ascii",
+                        _ => trimmed,
+                    };
+                    proxy.insert("table-type".to_owned(), Value::String(tt.to_owned()));
+                }
+                "table-type" => {
+                    proxy.insert("table-type".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "conns" => {
+                    if let Ok(c) = trimmed.parse::<u64>() {
+                        proxy.insert("conns".to_owned(), Value::from(c));
+                    }
+                }
+                "httpht" => {
+                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&v) {
+                        let enable = obj.get("enable").and_then(Value::as_bool).unwrap_or(false);
+                        if enable {
+                            let mut hm = Map::new();
+                            hm.insert("disable".to_owned(), Value::Bool(false));
+                            if let Some(raw_h) = obj.get("host").and_then(Value::as_str) {
+                                if let Ok(hu) = url::Url::parse(raw_h) {
+                                    hm.insert(
+                                        "tls".to_owned(),
+                                        Value::Bool(hu.scheme() == "https"),
+                                    );
+                                    if let Some(hh) = hu.host_str() {
+                                        let hval = match hu.port() {
+                                            Some(hp) => format!("{hh}:{hp}"),
+                                            None => hh.to_owned(),
+                                        };
+                                        hm.insert("host".to_owned(), Value::String(hval));
+                                    }
+                                } else {
+                                    hm.insert("host".to_owned(), Value::String(raw_h.to_owned()));
+                                }
+                            }
+                            proxy.insert("httpmask".to_owned(), Value::Object(hm));
+                        }
+                    }
+                }
+                "expose" => {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: Sudoku reverse proxy expose is not supported"
+                    ));
+                    skip = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !skip {
+            proxies.push(Value::Object(proxy));
+        }
+    }
+
+    if proxies.is_empty() {
+        return Some(Err(anyhow::anyhow!("no valid Sudoku v2 links found")));
+    }
+    let mut root = Map::new();
+    root.insert("proxies".to_owned(), Value::Array(proxies));
+    Some(Ok(root))
+}
+
 /// Converts a configuration. `format` is detected when `None`.
 pub fn convert(text: &str, format: Option<Format>, opts: &Options) -> Result<Conversion> {
     ensure!(!text.trim().is_empty(), "empty configuration");
+    let warnings = Warnings::default();
+    if matches!(format, None | Some(Format::Clash))
+        && let Some(res) = try_parse_sudoku_links(text, &warnings)
+    {
+        let root = res?;
+        let config = convert_clash(&root, opts, &warnings)?;
+        return Ok(Conversion {
+            format: Format::Clash,
+            config,
+            warnings: warnings.take(),
+        });
+    }
     let doc = parse_document(text)?;
     let format = format.unwrap_or_else(|| Format::detect(&doc));
-    let warnings = Warnings::default();
     let root = normalize_as(doc, format, &warnings)?;
     let config = match format {
         Format::Calibox => root,

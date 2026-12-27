@@ -30,6 +30,7 @@ outbounds:                                      # 默认：[]，只有 DIRECT �
 | `vless` | [VLESS](/docs/config/outbounds/vless/) |
 | `lfp` | [LFP](/docs/config/outbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
+| `sudoku` | [Sudoku](/docs/config/outbounds/sudoku/) |
 | `tsubasa` | [Tsubasa](/docs/config/outbounds/tsubasa/) |
 | `wireguard` | [WireGuard](/docs/config/outbounds/wireguard/) |
 | `tailscale` | [Tailscale](/docs/config/outbounds/tailscale/) |
@@ -41,7 +42,7 @@ outbounds:                                      # 默认：[]，只有 DIRECT �
 | 级别 | 流量 | 出站 |
 | --- | --- | --- |
 | `L4T` | TCP | `http`、`https`，以及设置了 `allow-udp: false` 的节点 |
-| `L4UT` | TCP 和 UDP | `socks5`、`ss`、`ss2022`、`hy2`、`tuic`、`vless`、`anytls`、`tsubasa` |
+| `L4UT` | TCP 和 UDP | `socks5`、`ss`、`ss2022`、`hy2`、`tuic`、`vless`、`anytls`、`sudoku`、`tsubasa` |
 | `L3` | TCP、UDP 和 ping | `direct`、`direct-lab`、`wireguard`、`tailscale`、`lfp` |
 
 规则选中的出站级别不足时，该流量会被拒绝．见[何时检查规则](/docs/config/route/#he-shi-jian-cha-gui-ze)．

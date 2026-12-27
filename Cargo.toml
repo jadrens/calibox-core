@@ -38,6 +38,11 @@ calibox-webapi = { path = "crates/webapi" }
 calibox-tun = { path = "crates/tun" }
 calibox-inbound = { path = "crates/inbound" }
 calibox-outbound = { path = "crates/outbound" }
+calibox-sudoku = { path = "crates/sudoku" }
+base64 = "0.22"
+rand = "0.8"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 time = { version = "0.3", features = ["formatting"] }

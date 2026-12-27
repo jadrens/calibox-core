@@ -186,6 +186,7 @@ jobs:
           -p calibox-group
           -p calibox-dns
           -p calibox-proxy
+          -p calibox-sudoku
           -p calibox-webapi
       - name: DirTLS config tests
         run: cargo test --lib --locked -p calibox-dirtls config::tests
@@ -324,6 +325,10 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends python3-cryptography
           }
+      - name: Set up Go for pinned tsudoku build
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
       - name: Cache external official binaries
         uses: actions/cache@v4
         with:
@@ -361,6 +366,9 @@ jobs:
       - name: Interop with shadowsocks-rust
         if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer shadowsocks-rust --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with tsudoku
+        if: ${{ !cancelled() }}
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer tsudoku --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
 
   repeat:
     if: inputs.repeat != ''

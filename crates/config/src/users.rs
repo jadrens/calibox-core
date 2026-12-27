@@ -2,9 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 type Options = Map<String, Value>;
 
@@ -26,6 +29,10 @@ pub struct User {
     uuid: Option<String>,
     #[serde(default, deserialize_with = "credential")]
     short_id: Option<String>,
+    #[serde(default, deserialize_with = "credential")]
+    sudoku_key: Option<String>,
+    #[serde(default, deserialize_with = "credential")]
+    sudoku_credential: Option<String>,
 }
 
 // Default type errors can include the offending value.
@@ -165,6 +172,44 @@ fn valid_short_id(s: &str) -> bool {
             && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn decode_sudoku_private_key(raw: &str) -> Result<([u8; 8], String)> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw.trim())
+        .map_err(|_| anyhow::anyhow!("invalid user sudoku-key"))?;
+    let key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid user sudoku-key"))?;
+    let secret = StaticSecret::from(key);
+    let public = X25519Public::from(&secret);
+    ensure!(
+        public.as_bytes().iter().fold(0u8, |a, &b| a | b) != 0,
+        "invalid user sudoku-key"
+    );
+    let digest = Sha256::digest(key);
+    let mut uid = [0u8; 8];
+    uid.copy_from_slice(&digest[..8]);
+    let mut cred = [0u8; 40];
+    cred[..8].copy_from_slice(&uid);
+    cred[8..].copy_from_slice(public.as_bytes());
+    Ok((uid, URL_SAFE_NO_PAD.encode(cred)))
+}
+
+fn decode_sudoku_credential(raw: &str) -> Result<[u8; 8]> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw.trim())
+        .map_err(|_| anyhow::anyhow!("invalid user sudoku-credential"))?;
+    let cred: [u8; 40] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid user sudoku-credential"))?;
+    ensure!(
+        cred[8..].iter().fold(0u8, |a, &b| a | b) != 0,
+        "invalid user sudoku-credential"
+    );
+    let mut uid = [0u8; 8];
+    uid.copy_from_slice(&cred[..8]);
+    Ok(uid)
+}
+
 impl User {
     fn validate(&self) -> Result<()> {
         ensure!(valid_label(&self.name), "invalid user name");
@@ -181,7 +226,11 @@ impl User {
             "invalid username"
         );
         ensure!(
-            self.password.is_some() || self.short_password.is_some() || self.uuid.is_some(),
+            self.password.is_some()
+                || self.short_password.is_some()
+                || self.uuid.is_some()
+                || self.sudoku_key.is_some()
+                || self.sudoku_credential.is_some(),
             "user has no credentials"
         );
         for password in [&self.password, &self.short_password].into_iter().flatten() {
@@ -193,6 +242,26 @@ impl User {
         if let Some(id) = &self.short_id {
             ensure!(self.uuid.is_some(), "short-id requires a uuid");
             ensure!(valid_short_id(id), "invalid user short-id");
+        }
+        let derived_sudoku = self
+            .sudoku_key
+            .as_deref()
+            .map(decode_sudoku_private_key)
+            .transpose()?;
+        let explicit_sudoku_uid = self
+            .sudoku_credential
+            .as_deref()
+            .map(decode_sudoku_credential)
+            .transpose()?;
+        if let (Some((uid_a, cred_a)), Some(uid_b), Some(raw_cred)) = (
+            &derived_sudoku,
+            explicit_sudoku_uid,
+            self.sudoku_credential.as_deref(),
+        ) {
+            ensure!(
+                *uid_a == uid_b && cred_a == raw_cred.trim(),
+                "user sudoku-key and sudoku-credential do not match"
+            );
         }
         Ok(())
     }
@@ -260,9 +329,17 @@ impl<'a> Directory<'a> {
             .and_then(|protocol| protocol.login)
             .context("user references unsupported for this protocol")?;
         ensure!(
-            !["auth", "username", "password", "short-password", "uuid"]
-                .iter()
-                .any(|key| options.contains_key(*key)),
+            ![
+                "auth",
+                "username",
+                "password",
+                "short-password",
+                "uuid",
+                "credential",
+            ]
+            .iter()
+            .any(|key| options.contains_key(*key))
+                && (inbound || login != Login::Sudoku || !options.contains_key("private-key")),
             "user references conflict with node credentials"
         );
 
@@ -344,6 +421,7 @@ pub(crate) enum Login {
     Vless,
     Tuic,
     Anytls,
+    Sudoku,
 }
 
 impl Login {
@@ -375,6 +453,25 @@ impl Login {
                 let password = user.password.as_ref().context("user requires a password")?;
                 fields.insert("password".into(), json!(password));
             }
+            Self::Sudoku => {
+                if in_list {
+                    let cred = match (&user.sudoku_credential, &user.sudoku_key) {
+                        (Some(c), _) => c.trim().to_owned(),
+                        (None, Some(k)) => decode_sudoku_private_key(k)?.1,
+                        (None, None) => {
+                            bail!("user requires a sudoku-credential or sudoku-key")
+                        }
+                    };
+                    fields.insert("credential".into(), json!(cred));
+                    fields.insert("name".into(), json!(&user.name));
+                } else {
+                    let key = user
+                        .sudoku_key
+                        .as_ref()
+                        .context("user requires a sudoku-key")?;
+                    fields.insert("private-key".into(), json!(key.trim()));
+                }
+            }
             Self::Vless => {
                 let uuid = user.uuid.as_ref().context("user requires a uuid")?;
                 fields.insert("uuid".into(), json!(uuid));
@@ -398,6 +495,7 @@ impl Login {
             Basic(&'a str, &'a str),
             Hy2(&'a str),
             Anytls(&'a str),
+            Sudoku([u8; 8]),
             Vless(Uuid),
             Tuic(Uuid),
         }
@@ -414,6 +512,11 @@ impl Login {
                 Self::Basic => Identity::Basic(required("username")?, required("password")?),
                 Self::Hy2 => Identity::Hy2(required("auth")?),
                 Self::Anytls => Identity::Anytls(required("password")?),
+                Self::Sudoku => {
+                    let uid = decode_sudoku_credential(required("credential")?)
+                        .with_context(|| format!("invalid credential at users[{index}]"))?;
+                    Identity::Sudoku(uid)
+                }
                 Self::Vless => {
                     ensure!(
                         entry.get("short-id").is_none() && entry.get("short-ids").is_none(),

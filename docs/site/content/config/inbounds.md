@@ -31,6 +31,7 @@ inbounds:                        # 必填，至少一个入站
 | `vless` | [VLESS](/docs/config/inbounds/vless/) |
 | `lfp` | [LFP](/docs/config/inbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
+| `sudoku` | [Sudoku](/docs/config/inbounds/sudoku/) |
 | `tsubasa` | [Tsubasa](/docs/config/inbounds/tsubasa/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
 
