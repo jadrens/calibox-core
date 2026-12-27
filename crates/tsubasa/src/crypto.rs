@@ -37,8 +37,12 @@ pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 /// Capability bit: relay hop status reporting.
 pub const CAP_HOPS: u64 = 1 << 6;
+/// Capability bit: distinct X25519 keys in hybrid and standalone `key_share` entries.
+pub const CAP_TWO_KEYS: u64 = 1 << 16;
+/// Capability bit: TLS 1.3 handshake answer over FakeTCP may be cut at any segment boundary.
+pub const CAP_ANY_CUT: u64 = 1 << 20;
 /// Default capabilities announced by this build.
-pub const CAPABILITIES: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM;
+pub const CAPABILITIES: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT;
 
 /// Minimum wire length of a generated handshake datagram.
 pub const HANDSHAKE_MIN_LEN: usize = 128;
@@ -328,7 +332,10 @@ pub(crate) fn append_hs_fields_with_path(
     }
 }
 
-pub(crate) fn parse_hs_fields_with_path(data: &[u8]) -> Option<(Vec<u8>, u64, Option<(u32, u8)>)> {
+pub(crate) type ParsedHsFieldsOwned = (Vec<u8>, u64, Option<(u32, u8)>);
+type ParsedHsFieldsRef<'a> = (&'a [u8], u64, Option<(u32, u8)>);
+
+pub(crate) fn parse_hs_fields_with_path(data: &[u8]) -> Option<ParsedHsFieldsOwned> {
     parse_fields_with_path(data).map(|(versions, caps, path)| (versions.to_vec(), caps, path))
 }
 
@@ -347,7 +354,7 @@ fn parse_fields(buf: &[u8]) -> Option<(&[u8], u64)> {
     parse_fields_with_path(buf).map(|(versions, caps, _)| (versions, caps))
 }
 
-fn parse_fields_with_path(mut buf: &[u8]) -> Option<(&[u8], u64, Option<(u32, u8)>)> {
+fn parse_fields_with_path(mut buf: &[u8]) -> Option<ParsedHsFieldsRef<'_>> {
     let mut versions: &[u8] = &[];
     let mut caps = 0u64;
     let mut path_join: Option<(u32, u8)> = None;
@@ -623,6 +630,10 @@ impl Default for ReplayCache {
     }
 }
 
+/// Outcome of multi-PSK Handshake-Init verification, optionally carrying an encrypted refusal packet.
+pub type AcceptInitResult =
+    std::result::Result<(usize, Vec<u8>, Session), (anyhow::Error, Option<Vec<u8>>)>;
+
 impl ReplayCache {
     /// Creates an empty replay cache.
     pub fn new() -> Self {
@@ -679,7 +690,7 @@ impl ReplayCache {
         psks: &[Psk],
         pkt: &[u8],
         server_caps: u64,
-    ) -> std::result::Result<(usize, Vec<u8>, Session), (anyhow::Error, Option<Vec<u8>>)> {
+    ) -> AcceptInitResult {
         self.accept_init_versions(psks, pkt, server_caps, MIN_VERSION, VERSION, unix_now())
     }
 
@@ -717,7 +728,7 @@ impl ReplayCache {
         min_version: u8,
         max_version: u8,
         now_unix: u64,
-    ) -> std::result::Result<(usize, Vec<u8>, Session), (anyhow::Error, Option<Vec<u8>>)> {
+    ) -> AcceptInitResult {
         if pkt.len() < HS_INIT_MIN {
             return Err((CryptoError::ShortPacket.into(), None));
         }
@@ -883,6 +894,11 @@ impl Session {
     /// Returns the capabilities announced by the peer in the handshake.
     pub fn peer_caps(&self) -> u64 {
         self.peer_caps
+    }
+
+    /// Reports whether the peer announced any bit in `cap`.
+    pub fn peer_announced(&self, cap: u64) -> bool {
+        (self.peer_caps & cap) != 0
     }
 
     /// Returns the capabilities announced by both ends.

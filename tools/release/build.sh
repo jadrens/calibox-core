@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds one target and puts its release files in dist/.
+# Builds one target and puts its release files in dist/. They contain tsubasa, so they must not be
+# used commercially. See NOTICE.
 #   tools/release/build.sh <linux|windows|android>-<x86_64|arm64>
 # Linux and Windows build on a machine of the same system and processor, Android on Linux x86-64.
 set -euo pipefail
@@ -23,11 +24,12 @@ mkdir -p dist
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
+cat crates/tsubasa/NOTICE <(echo) crates/tsubasa/LICENSE > "$stage/LICENSE-tsubasa"
 
 pack() {
   mkdir "$stage/$name"
   install -m 755 "$1" "$stage/$name/calibox-core"
-  install -m 644 LICENSE NOTICE "${@:2}" "$stage/$name/"
+  install -m 644 LICENSE NOTICE "$stage/LICENSE-tsubasa" "${@:2}" "$stage/$name/"
   tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
 }
 
@@ -40,7 +42,7 @@ case $system in
     if [ "$arch" = arm64 ]; then
       export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$(gcc -print-libgcc-file-name)"
     fi
-    cargo build --release --locked --target "$triple" --bin calibox-core
+    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
     binary=$output/$triple/release/calibox-core
     if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
     pack "$binary" examples/linux.yaml tools/release/calibox-core.service
@@ -60,7 +62,7 @@ case $system in
     printf 'ifneq ($(findstring luajit-build/src,$(CURDIR)),)\n.DEFAULT_GOAL := libluajit.a\nendif\n' > "$stage/luajit.mk"
     export MAKEFILES=$stage/luajit.mk
     export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$("$clang" --print-libgcc-file-name)"
-    cargo build --release --locked --target "$triple" --bin calibox-core
+    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
     "$bin/llvm-strip" -o "$stage/calibox-core" "$output/$triple/release/calibox-core"
     pack "$stage/calibox-core"
     ;;
@@ -70,7 +72,7 @@ case $system in
     if cl=$(command -v cl.exe); then PATH=$(dirname "$cl"):$PATH; fi
     # Windows does not come with the runtime library of Visual C++, so it goes into the program.
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
-    cargo build --release --locked --target "$triple" --bin calibox-core
+    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
     python tools/package-windows.py --arch "$arch" "$output/$triple/release/calibox-core.exe" "dist/$name.zip"
     ;;
   *) echo "unknown target $target" >&2; exit 1 ;;

@@ -95,7 +95,7 @@ The capability bitmask for dynamic algorithm negotiation. Default value is `7`.
 
 **`supported-versions`**: `list of integers`
 
-The ADTP protocol versions accepted during negotiation. Default value is `[1]`.
+The ADTP protocol versions accepted during negotiation. Default value is `[2]`.
 
 **`perf`**: `object`
 

@@ -98,7 +98,7 @@ Some parts of the input change:
 
 | Input | Result |
 | --- | --- |
-| VMess, Trojan and TUIC nodes, gRPC transports, and other things the core does not support | Left out |
+| VMess and Trojan nodes, gRPC transports, and other things the core does not support | Left out |
 | REALITY without Vision, in Xray and sing-box files | Left out |
 | A node whose upstream hop is left out | Left out too, not dialed directly |
 | TUN settings | Not converted |

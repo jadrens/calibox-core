@@ -188,6 +188,7 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库目录（相对本配置文件解析，默认 .）
   mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
+  mode-switch-behavior: reset-conn              # 切换 mode 时已有连接的处理：reset-conn（默认，断开重连）| keep-conn（保留原出站）
   log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
   persist:                                      # 保存到 data-dir 中数据库的内容
     test-history: false                         # 节点与策略组测速记录，保存到 history.db（每目标最多 10 条，默认 false）
@@ -234,8 +235,8 @@ api:                                            # REST/WebSocket 控制接口与
 #     traffic-limit: 10GiB                      # 可选收发合计流量硬配额（正整数字节或带 B/KB..PB/KiB..PiB 单位字符串，省略不限额）
 #     username: 'alice-basic'                   # 可选 HTTP(S)/SOCKS5/Mixed 用户名（省略时默认取 name）
 #     short-password: 'shortpasswd'             # 可选 HTTP(S)/SOCKS5/Mixed 优先使用的短口令（省略时回退使用 password）
-#     password: 'passwd'                        # 可选通用口令（用于 HY2、SS、SS2022 或 Basic/SOCKS5 回退；SS2022 填 Base64 密钥）
-#     uuid: '<VLESS UUID>'                      # 可选 VLESS 用户 UUID
+#     password: 'passwd'                        # 可选通用口令（用于 HY2、TUIC、AnyTLS、SS、SS2022 或 Basic/SOCKS5 回退；SS2022 填 Base64 密钥）
+#     uuid: '<用户 UUID>'                       # 可选用户 UUID（用于 VLESS、TUIC、LFP）
 #     short-id: '<REALITY 短标识>'               # 可选 REALITY 专属 short-id（偶数位十六进制，0..=16 字符，须配合 uuid）
 
 inbounds:                                       # 入站监听器列表（至少配置一项）
@@ -317,17 +318,17 @@ inbounds:                                       # 入站监听器列表（至少
     #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
     #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
     # transport:                                # [变体 5/6/7] 承载于 ADTP（Adaptive Datagram Transport Protocol）抗丢包多流复用传输层
-    #   type: adtp-udp                          # 传输类型四选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC 的 UDP，必须设置 psks 且 cipher 不为 none，无需特权）| adtp-ftcp（Fake-TCP，仅支持 Linux，方式由 ftcp-mode 选择）[需 root 或 ftcp-mode 所列权限]
+    #   type: adtp-udp                          # 传输类型四选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC 的 UDP，必须设置 psks 且 cipher 不为 none，无需特权）| adtp-ftcp（Fake-TCP，仅支持 Linux 和 Windows，方式由 ftcp-mode 选择）[需 root / 管理员或 ftcp-mode 所列权限]
     #   config:                                 # ADTP 服务端配置
     #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
     #     # obfs-password: '<口令>'             # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
     #     # target: 'www.example.com:443'       # [仅 adtp-udp-quic，可选] 向陌生人展示的 HTTP/3 网站，host:port 或本地端口（省略时不回应）
-    #     # ftcp-mode: auto                     # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+，需 CAP_BPF + CAP_NET_ADMIN] | tun [仅 IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
-    #     # driver-type: default                # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
-    #     # driver-iface: eth0                  # [可选，仅 ftcp-mode 可能选中 driver 时] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
-    #     # ebpf-object: built-in               # [可选，仅 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
-    #     # allow-udp-fallback: false           # [可选，只能与 ftcp-mode: driver 一起使用] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
+    #     # ftcp-mode: auto                     # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
+    #     # driver-type: default                # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，Linux 用 eBPF，Windows 用 WinDivert 或 ftcp-win.sys）| ebpf（仅 Linux）
+    #     # driver-iface: eth0                  # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [可选，仅 Linux 且只能与 ftcp-mode: driver 一起使用] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
     #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
@@ -367,6 +368,9 @@ inbounds:                                       # 入站监听器列表（至少
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
     #     #   max-window: 64                    # 最大编码窗口包数（1..=64，默认 64）
+    #     #   recovery: analytic                # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
+    #     #   overhead-price-milli: 250         # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
+    #     #   exogenous-delay-filter: true      # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
     #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
@@ -376,6 +380,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   up-bps: 13107200                  # brutal / brutal-guarded 目标发送速率（字节/秒，默认 13107200 约 100 Mbps）
     #     #   down-bps: 26214400                # brutal / brutal-guarded 目标接收速率（字节/秒，默认 26214400 约 200 Mbps）
     #     #   guard-delay-ms: 45                # brutal-guarded 排队时延护栏毫秒数（1..=5000，默认 45）
+    #     max-rate-bps: 0                       # 本端发送速率上限（字节/秒，0 表示不限制，非零范围 16384..=400000000，默认 0）
     #     mtu:                                  # ADTP 报文 MTU 预算
     #       initial: 1380                       # 初始探测 MTU（>= 1200，默认 1380）
     #       max: 1460                           # 最大允许 MTU（initial..=9000，默认 1460）
@@ -395,7 +400,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     algo-switch-caps: 7                   # 动态算法协商能力位掩码（默认 7）
     #     path-cache-capacity: 256              # 按对端 IP 缓存路径历史画像的容量（0 禁用，默认 256）
     #     path-cache-ttl-secs: 1800             # 路径历史画像缓存过期秒数（默认 1800）
-    #     supported-versions: [1]               # 允许协商的 ADTP 协议版本号列表（默认 [1]）
+    #     supported-versions: [2]               # 允许协商的 ADTP 协议版本号列表（默认 [2]）
 
   # - name: local-ss2022                        # [可选] Shadowsocks 2022 入站
   #   type: ss2022                              # 入站协议类型：ss2022（SIP022 抗重放 AEAD 及 Calibox 专有高速变体）
@@ -462,7 +467,7 @@ inbounds:                                       # 入站监听器列表（至少
   #     # brutal:                               # Brutal 速率参数（仅 congestion: brutal / force-brutal 有效）
   #     #   up: 64 Mbps                         # 本端发送目标带宽（force-brutal 必填；brutal 模式下 up/down 至少填一项）
   #     #   down: 32 Mbps                       # 通告给对端的本端接收带宽上限
-  #     #   disable-loss-compensation: false    # 是否关闭丢包速率补偿（默认 false，补偿上限 25%）
+  #     #   disable-loss-compensation: false    # 是否关闭丢包速率补偿（默认 false，最多补偿 60% 丢包，即 2.5 倍速率）
   #     init-stream-receive-window: 1048576     # 单流初始接收窗口字节数（0 用默认，非零 >= 16384 且 <= max）
   #     max-stream-receive-window: 1048576      # 单流最大接收窗口字节数（0 用默认，非零 >= 16384）
   #     init-connection-receive-window: 8388608 # 连接初始接收窗口字节数（0 用默认，非零 >= 16384 且 <= max）
@@ -475,6 +480,70 @@ inbounds:                                       # 入站监听器列表（至少
   #     disable-path-mtu-discovery: false       # 是否禁用路径 MTU 探测（默认 false）
   #     disable-gso: false                      # 是否禁用 UDP GSO 批量发包卸载（默认 false）
   #     disable-chrome-parrot: true             # Chrome QUIC 指纹模拟开关（仅客户端支持开启，服务端须保持 true 或省略）
+
+  # - name: local-tuic                          # [可选] TUIC v5（QUIC）入站
+  #   type: tuic                                # 入站协议类型：tuic
+  #   listen: '127.0.0.1:17898'                 # 监听 UDP 地址与端口（支持端口列表/区间） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定 UDP 监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   users:                                    # 客户端认证用户列表（至少一项，uuid 不可重复）
+  #     - uuid: '<用户 UUID>'                   # 用户 UUID（必填）
+  #       password: '<口令>'                    # 用户口令（可选，默认空字符串）
+  #       # name: alice                         # [可选] 计费/规则用户名标识
+  #     # - user: alice                         # [变体] 引用全局 users 中的用户 uuid 与 password
+  #   allow-udp: true                           # 是否允许转发 UDP（默认 true，自动适应 native Datagram / quic 单向流 / UoT）
+  #   udp-idle-timeout: 60s                     # UDP 会话空闲超时（整数秒或如 30s/1m 时长字符串，默认 60s）
+  #   auth-timeout: 3s                          # 客户端完成认证的超时上限（默认 3s）
+  #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
+  #   zero-rtt-handshake: false                 # 是否允许 QUIC 0-RTT 握手（默认 false）
+  #   heartbeat: 10s                            # TUIC 心跳帧发送间隔（默认 10s）
+  #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
+  #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）
+  #   stream-receive-window: 8MiB               # 单流接收窗口（整数字节或带单位字符串，默认 8MiB）
+  #   connection-receive-window: 20MiB          # 连接级接收窗口（整数字节或带单位字符串，默认 20MiB）
+  #   max-concurrent-streams: 1024              # 单连接允许对端同时打开的最大流数（默认 1024）
+  #   # initial-packet-size: 1200               # [可选] 初始 QUIC 包大小（>= 1200）
+  #   disable-path-mtu-discovery: false         # 是否关闭路径 MTU 探测（默认 false）
+  #   tls:                                      # 服务端 TLS 证书配置（必填，字段同 local-hy2.tls）
+  #     alpn: [h3]                              # 可选 ALPN 列表（默认不限制，建议与客户端一致如 [h3]）
+  #     # client-ca-file: ./certs/client-ca.pem # [可选] 开启客户端证书校验（mTLS）的 CA 文件（或内联 client-ca）
+  #     certs:                                  # 服务端证书列表（至少一项）
+  #       - cert-file: ./certs/fullchain.pem    # 证书链 PEM 路径（或内联 cert）
+  #         key-file: ./certs/key.pem           # 私钥 PEM 路径（或内联 key）
+
+  # - name: local-anytls                        # [可选] AnyTLS（TCP/TLS 多路复用与长度填充）入站
+  #   type: anytls                              # 入站协议类型：anytls
+  #   listen: '127.0.0.1:17889'                 # 监听 TCP 地址与端口（支持端口列表/区间） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   users:                                    # 客户端认证用户列表（至少一项，password 不可重复）
+  #     - password: '<口令>'                    # 客户端认证口令（必填）
+  #       # name: alice                         # [可选] 计费/规则用户名标识
+  #     # - user: alice                         # [变体] 引用全局 users 中的用户 password
+  #   allow-udp: true                           # 是否允许经 UoT 转发 UDP（默认 true）
+  #   tfo: false                                # 是否启用 TCP Fast Open（true / false / auto）（默认 false）
+  #   # tcp-congestion:                         # [可选] 已接受 TCP 连接拥塞控制（仅 Linux/Android，字段同 direct.tcp-congestion）
+  #   #   algorithm: bbr                        # 拥塞算法：bbr（默认）| brutal | system
+  #   # padding-scheme:                         # [可选] 下发给客户端的自定义填充规则行（省略使用协议默认规则）
+  #   #   - 'stop=8'
+  #   #   - '0=30-30'
+  #   #   - '1=100-400'
+  #   # fallback: '127.0.0.1:8080'              # [可选] 认证失败时透明转发的回落地址（'host:port' 或 { server, port }，省略直接断开）
+  #   # fallback-for-alpn:                      # [可选] 按协商出的 ALPN 选择回落地址（须配置 tls）
+  #   #   h2: '127.0.0.1:8081'
+  #   tls:                                      # 服务端 TLS 配置（省略时为明文，仅用于前置 TLS 反代之后）
+  #     # alpn: [h2, http/1.1]                  # [可选] ALPN 协议列表
+  #     # client-ca-file: ./certs/client-ca.pem # [可选] mTLS 客户端根证书文件（或内联 client-ca）
+  #     certs:                                  # 服务端证书列表（至少一项）
+  #       - cert-file: ./certs/fullchain.pem    # 证书链 PEM 路径（或内联 cert）
+  #         key-file: ./certs/key.pem           # 私钥 PEM 路径（或内联 key）
+
+  # - name: local-tsubasa                       # [可选] Tsubasa v2 入站（需编译期启用 --features tsubasa）
+  #   type: tsubasa                             # 入站协议类型：tsubasa
+  #   listen: '0.0.0.0:443'                     # 监听地址（UDP / Linux FakeTCP）
+  #   password: '<共享口令>'                    # 共享口令（或配置 users: [{ name, password }]）
+  #   transport: auto                           # 传输层：udp（默认）| faketcp | auto（faketcp/auto 仅限 Linux）[需 CAP_NET_RAW + CAP_NET_ADMIN]
+  #   look: quic                                # 伪装模式：none（默认）| quic | tls（服务端自动识别客户端封装）
+  #   look-site: 'cover.example.org:443'        # [可选] 陌生 UDP/TCP 探测流量无损回落目标（省略时采用客户端声明的公共 SNI:443）
+  #   allow-udp: true                           # 是否允许转发 UDP（默认 true）
 
   # - name: local-wg                            # [可选] WireGuard 入站（用户态运行，不创建网卡）
   #   type: wireguard                           # 入站协议类型：wireguard
@@ -763,17 +832,18 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy、tcp-congestion 互斥）
-  #   #   type: adtp-udp                        # 传输类型四选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC，必须设置 sni、psk 且 cipher 不为 none）| adtp-ftcp（Fake-TCP，仅支持 Linux，方式由 ftcp-mode 选择）[需 root 或 ftcp-mode 所列权限]
+  #   #   type: adtp-udp                        # 传输类型四选一：adtp-udp（标准 UDP）| adtp-udp-obfs（用 obfs-password 加扰整个报文的 UDP，无需特权）| adtp-udp-quic（外形为 QUIC，必须设置 sni、psk 且 cipher 不为 none）| adtp-ftcp（Fake-TCP，仅支持 Linux 和 Windows，方式由 ftcp-mode 选择）[需 root / 管理员或 ftcp-mode 所列权限]
   #   #   config:                               # ADTP 客户端配置
   #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64位hex或Base64>'          # [可选] 32 字节预共享密钥（cipher != none 时必填）
   #   #     # sni: www.example.com              # [仅 adtp-udp-quic，必填] 伪装的 ClientHello 中的服务器名
   #   #     # obfs-password: '<口令>'         # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
+  #   #     # server-addr: '192.0.2.20:8443'    # [可选] 直接连接该 IP:port，忽略节点顶层 server 与 port
   #   #     # bind-addr: '0.0.0.0:0'            # [可选] 本地绑定地址与源端口
-  #   #     # ftcp-mode: auto                   # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+，需 CAP_BPF + CAP_NET_ADMIN] | tun [仅 IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
-  #   #     # driver-type: default              # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，自动选择）| ebpf，目前两者都使用 eBPF
-  #   #     # driver-iface: eth0                # [可选，仅 ftcp-mode 可能选中 driver 时] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
-  #   #     # ebpf-object: built-in             # [可选，仅 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
+  #   #     # ftcp-mode: auto                   # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
+  #   #     # driver-type: default              # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，Linux 用 eBPF，Windows 用 WinDivert 或 ftcp-win.sys）| ebpf（仅 Linux）
+  #   #     # driver-iface: eth0                # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
+  #   #     # ebpf-object: built-in             # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
   #   #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
@@ -810,6 +880,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # fec:                              # [可选] FEC 细粒度配置
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
   #   #     #   max-window: 64                  # 最大编码窗口包数（1..=64，默认 64）
+  #   #     #   recovery: analytic              # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
+  #   #     #   overhead-price-milli: 250       # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
+  #   #     #   exogenous-delay-filter: true    # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
   #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
@@ -819,6 +892,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded 发送速率（B/s，默认 13107200）
   #   #     #   down-bps: 26214400              # brutal / brutal-guarded 接收速率（B/s，默认 26214400）
   #   #     #   guard-delay-ms: 45              # brutal-guarded 时延护栏毫秒数（1..=5000，默认 45）
+  #   #     max-rate-bps: 0                     # 本端发送速率上限（字节/秒，0 表示不限制，非零范围 16384..=400000000，默认 0）
   #   #     mtu: { initial: 1380, max: 1460 }   # 初始（默认 1380）与最大 MTU（默认 1460，范围 1200..=9000）
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [可选] 单节点按字段覆盖全局 perf
   #   #     max-streams: 256                    # 单 ADTP 连接并发流上限（>= 1，默认 256）
@@ -834,7 +908,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
   #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
   #   #     protocol-version: 2                 # 客户端提议的 ADTP 协议版本（默认 2）
-  #   #     supported-versions: [1]             # 客户端支持的 ADTP 协议版本列表（默认 [1]）
+  #   #     supported-versions: [2]             # 客户端支持的 ADTP 协议版本列表（默认 [2]）
 
   # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站
   #   type: ss2022                              # 出站类型：ss2022
@@ -885,6 +959,73 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #     disable-path-mtu-discovery: false       # 是否禁用 PMTU 探测（默认 false）
   #     disable-gso: false                      # 是否禁用 UDP GSO（默认 false）
   #     disable-chrome-parrot: false            # 是否禁用 Chrome QUIC 握手参数模拟（客户端默认 false 即开启模拟）
+
+  # - name: upstream-tuic                       # [可选] TUIC v5（QUIC）出站（支持通用绑定与 dialer-proxy 字段）
+  #   type: tuic                                # 出站类型：tuic
+  #   server: tuic.example.org                  # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器 UDP 端口（1..=65535）
+  #   uuid: '<用户 UUID>'                       # 用户 UUID（或改用 user: alice 引用全局用户）
+  #   password: '<认证口令>'                    # 用户口令（可选，默认空字符串；与 user 引用互斥）
+  #   allow-udp: true                           # 是否启用 UDP 转发（默认 true）
+  #   udp-relay-mode: native                    # UDP 转发模式：native（默认，QUIC Datagram）| quic（每包单向流）；与 udp-over-stream: true 互斥
+  #   # udp-over-stream: false                  # [变体] 是否通过单条双向流（UoT）转发 UDP（默认 false；设为 true 时须省略 udp-relay-mode）
+  #   # udp-over-stream-version: 2              # [可选] 配合 udp-over-stream: true 指定协议版本：1 | 2（默认 2）
+  #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
+  #   zero-rtt-handshake: false                 # 是否启用 QUIC 0-RTT 握手（默认 false）
+  #   heartbeat: 10s                            # TUIC 心跳帧间隔（整数秒或时长字符串，默认 10s）
+  #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
+  #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）
+  #   stream-receive-window: 8MiB               # 单流接收窗口（默认 8MiB）
+  #   connection-receive-window: 20MiB          # 连接级接收窗口（默认 20MiB）
+  #   max-concurrent-streams: 1024              # 单连接允许对端并发打开的最大流数（默认 1024）
+  #   # initial-packet-size: 1200               # [可选] 初始 QUIC 包大小（>= 1200）
+  #   disable-path-mtu-discovery: false         # 是否关闭路径 MTU 探测（默认 false）
+  #   tls:                                      # 到服务器的 TLS 设置（可选）
+  #     server-name: tuic.example.org           # TLS SNI 主机名（省略时取 server）
+  #     alpn: [h3]                              # 自定义 ALPN 列表（须与服务端一致，省略时不发送 ALPN）
+  #     # ca-file: ./certs/ca.pem               # [可选] 自定义根证书 PEM 路径（或内联 ca 数组）
+  #     # client-cert-file: ./certs/client.pem  # [可选] mTLS 客户端证书文件（或内联 client-cert）
+  #     # client-key-file: ./certs/client.key   # [可选] mTLS 客户端私钥文件（或内联 client-key）
+  #     # ech-config: '<Base64 ECHConfigList>'  # [可选] 标准 TLS ECH 配置
+  #     # disable-cert-verify: false            # [可选] 是否跳过服务端证书校验（默认 false）
+  #     # disable-sni: false                    # [可选] 是否不发送 TLS SNI 扩展（默认 false）
+  #     # pin-sha256: '<叶证书 SHA-256 摘要>'   # [可选] 附加校验叶证书 SHA-256 指纹（单个字符串或列表）
+
+  # - name: upstream-anytls                     # [可选] AnyTLS（TCP/TLS 多路复用与长度填充）出站（支持通用绑定与 dialer-proxy 字段）
+  #   type: anytls                              # 出站类型：anytls
+  #   server: anytls.example.org                # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器 TCP 端口（1..=65535）
+  #   password: '<认证口令>'                    # 认证口令（或改用 user: alice 引用全局用户）
+  #   allow-udp: true                           # 是否启用 UDP 转发（默认 true）
+  #   idle-session-check-interval: 30s          # 空闲会话巡检间隔（整数秒或时长字符串，默认 30s）
+  #   idle-session-timeout: 30s                 # 空闲会话关闭超时（默认 30s）
+  #   min-idle-session: 0                       # 巡检时至少保留的空闲会话数（默认 0）
+  #   # client-metadata: 'calibox/0.1.0'        # [可选] 握手上报的客户端标识字符串（默认 calibox/<版本>）
+  #   disable-reuse: false                      # 是否禁用连接复用、每条请求新建连接（默认 false）
+  #   # happy-eyeballs:                         # [可选] 双栈并发拨号参数（字段同 DIRECT.happy-eyeballs，默认启用）
+  #   #   enable: true
+  #   # tcp-congestion:                         # [可选] 出站 TCP 连接拥塞控制（字段同 DIRECT.tcp-congestion）
+  #   #   algorithm: bbr
+  #   tls:                                      # 客户端 TLS 参数（可选；AnyTLS 出站始终启用 TLS）
+  #     server-name: anytls.example.org         # TLS SNI 主机名（省略时取 server）
+  #     # alpn: [h2, http/1.1]                  # [可选] 自定义 ALPN 列表（省略时不发送 ALPN）
+  #     # ca-file: ./certs/ca.pem               # [可选] 自定义根证书 PEM 路径（或内联 ca 数组）
+  #     # client-cert-file: ./certs/client.pem  # [可选] mTLS 客户端证书文件（或内联 client-cert）
+  #     # client-key-file: ./certs/client.key   # [可选] mTLS 客户端私钥文件（或内联 client-key）
+  #     # ech-config: '<Base64 ECHConfigList>'  # [可选] 标准 TLS ECH 配置
+  #     # disable-cert-verify: false            # [可选] 是否跳过服务端证书校验（默认 false）
+  #     # disable-sni: false                    # [可选] 是否不发送 TLS SNI 扩展（默认 false）
+  #     # pin-sha256: '<叶证书 SHA-256 摘要>'   # [可选] 附加校验叶证书 SHA-256 指纹（单个字符串或列表）
+
+  # - name: upstream-tsubasa                    # [可选] Tsubasa v2 出站（需编译期启用 --features tsubasa）
+  #   type: tsubasa                             # 出站类型：tsubasa
+  #   server: edge.example.org                  # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   password: '<共享口令>'                    # 共享口令
+  #   transport: auto                           # 传输层：udp（默认）| faketcp | auto（faketcp 支持 Linux 与 Windows x86_64）
+  #   look: quic                                # 伪装模式：none（默认）| quic | tls
+  #   look-name: cover.example.org              # [可选] 伪装握手的 SNI 域名（默认取 server）
+  #   allow-udp: true                           # 是否允许 UDP（默认 true）
 
   # - name: upstream-wg                         # [可选] WireGuard 出站（用户态运行，不创建网卡）
   #   type: wireguard                           # 出站类型：wireguard
@@ -940,7 +1081,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）
   #       # mldsa65-verify: '<ML-DSA-65 公钥>'  # [可选] 1952 字节 Base64URL 后量子服务端证书验签公钥
   #       short-id: '<短标识>'                  # REALITY short-id（偶数位十六进制，0..=16 字符）
-  #       x25519mlkem768: true                  # 是否在 ClientHello 优先提供 X25519MLKEM768 混合后量子密钥交换（默认 false）
+  #       x25519mlkem768: true                  # 是否在 ClientHello 优先提供 X25519MLKEM768 混合后量子密钥交换（默认 true）
   #       # client-fingerprint: chrome          # [可选] TLS 指纹模拟浏览器（目前仅支持并默认 chrome）
   #       # client-ver: '26.3.27'               # [可选] 写入 REALITY SessionId 供服务端 ver-limit 校验的客户端版本号
   #       ext:                                  # [可选] 不与主流协议兼容的参数（需要 Vision）

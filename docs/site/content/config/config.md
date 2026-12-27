@@ -234,7 +234,7 @@ config:
 
 **`tcp-cc`**: `string`
 
-平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．Windows 的出站需要管理员权限和 [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion)，入站总是受此项影响．
+平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．未设置此字段时，DirTLS 的默认 `bbr` 按 `kernel-default` 回退，其余情况同 `default`；显式设为 `error` 时同样报错．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．Windows 的出站需要管理员权限和 [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion)，入站总是受此项影响．
 
 > 提示：每次降级都会产生一条警告．警告会写入日志，由 `--check` 打印，也可以通过 `GET /warnings` 查询．
 
@@ -279,6 +279,4 @@ config:
 
 数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．
 
-重载可以更改数据库的来源，但不能更改 `core` 和 `ui` 的来源．
-
-> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改 `interval`，但不能修改 `url`，也不能增减更新源，这些修改需要重启．
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改所有更新源的 `interval`，也可以增减数据库更新源（`geoip`、`geosite`、`asn`）或修改其 `url`；但不能增减 `core` 和 `ui` 或修改它们的 `url`，这些修改需要重启．

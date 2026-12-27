@@ -121,7 +121,7 @@ ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`i
 
 **`supported-versions`**: `整数列表`
 
-允许协商的 ADTP 协议版本号列表．默认为 `[1]`．
+允许协商的 ADTP 协议版本号列表．默认为 `[2]`．
 
 **`perf`**: `object`
 

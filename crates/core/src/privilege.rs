@@ -249,6 +249,17 @@ impl Capabilities {
         self.linux_ftcp_tun && self.net_raw && self.net_admin
     }
 
+    /// Tsubasa FakeTCP client: Linux raw TCP socket (`CAP_NET_RAW`) or Windows WinDivert.
+    pub const fn can_tsubasa_faketcp_client(&self) -> bool {
+        (self.linux_ftcp_tun && self.net_raw)
+            || (self.windows_ftcp && self.net_admin && self.windows_windivert)
+    }
+
+    /// Tsubasa FakeTCP server: Linux raw TCP socket (`CAP_NET_RAW`) + `TCP_REPAIR` (`CAP_NET_ADMIN`).
+    pub const fn can_tsubasa_faketcp_server(&self) -> bool {
+        self.linux_ftcp_tun && self.net_raw && self.net_admin
+    }
+
     pub const fn can_open_tun(&self) -> bool {
         self.inherited_tun_fd || (self.net_admin && self.tun_device)
     }

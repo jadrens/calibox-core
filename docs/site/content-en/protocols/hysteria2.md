@@ -35,7 +35,7 @@ Hysteria 2 (`calibox-hy2`) is a proxy protocol over QUIC / HTTP/3, built on `xra
 
 ## Core Mechanisms
 
-**Brutal congestion control** uses 1024-base rates with a minimum of `0.5 Mbps`.
+**Brutal congestion control** uses SI 1000-base bit rates (`1 Mbps = 125000 B/s`, or `kibps` / `mibps` / `gibps` for 1024-base) with a minimum of `65536 B/s` (about `525 kbps`).
 
 - `brutal` paces at `min(local up, peer down)`. If a rate is missing, auto, or 0, it falls back to BBR.
 - `force-brutal` ignores the peer `down`.
