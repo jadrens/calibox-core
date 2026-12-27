@@ -494,7 +494,8 @@ impl ConnDriver {
                 fec_max_window,
                 fec_fixed_redundancy_bps,
                 last_redundancy_bps,
-                rtt_window_active,
+                last_source_at,
+                last_delivery_at,
                 rtt_window_start,
                 interval_goodput_bytes,
                 interval_delivery_bytes,
@@ -509,13 +510,22 @@ impl ConnDriver {
                 tx_src_bytes,
                 ..
             } => {
-                let stale_idle_dur =
-                    Duration::from_micros(srtt_us.clamp(4_000, 500_000).saturating_mul(2));
-                if !*rtt_window_active
-                    || (*interval_goodput_bytes < 6 * 1024
-                        && now.saturating_duration_since(*rtt_window_start) > stale_idle_dur)
+                let stale_idle_dur = Duration::from_micros(srtt_us.max(4_000).saturating_mul(2));
+                // A download keeps generating ACKs for window updates and
+                // their repairs. After the request has drained, those tiny
+                // samples say nothing about the capacity for the next upload.
+                // ARQ, PMTUD and the path RTT have already processed this ACK.
+                if last_source_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > stale_idle_dur)
                 {
-                    *rtt_window_active = true;
+                    return;
+                }
+                // A slow sender may deliver less than 6 KiB in two RTTs. Age
+                // the gap between deliveries, not the entire observation:
+                // otherwise the timeout below never closes a low-rate window.
+                if last_delivery_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > stale_idle_dur)
+                {
                     *rtt_window_start = now;
                     *interval_goodput_bytes = 0;
                     *interval_delivery_bytes = 0;
@@ -526,6 +536,9 @@ impl ConnDriver {
                     *interval_burst_sum = 0.0;
                     *interval_burst_cnt = 0;
                     *interval_rank_deficit = 0;
+                }
+                if outcome.physical_acked_wire_bytes > 0 || outcome.fec_recovered_bytes > 0 {
+                    *last_delivery_at = Some(now);
                 }
                 if self.path.arq.rtt.has_sample() {
                     optimizer.observe_min_rtt(min_rtt_us as f64);

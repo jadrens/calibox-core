@@ -151,7 +151,8 @@ impl ConnDriver {
                 }
             }
             ModeController::Fec {
-                rtt_window_active,
+                last_source_at,
+                last_delivery_at,
                 rtt_window_start,
                 optimizer,
                 tx_src_pkts,
@@ -162,11 +163,12 @@ impl ConnDriver {
                 if has_data_frame {
                     optimizer.on_resume_sent(wire_len as u64);
                 }
-                if !*rtt_window_active && ack_eliciting {
-                    *rtt_window_active = true;
-                    *rtt_window_start = sent_at;
-                }
                 if has_new_data {
+                    *last_source_at = Some(sent_at);
+                    if last_delivery_at.is_none() {
+                        *last_delivery_at = Some(sent_at);
+                        *rtt_window_start = sent_at;
+                    }
                     *tx_src_pkts = tx_src_pkts.saturating_add(1);
                     *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);
                     *selective_fec_budget_bytes =

@@ -269,6 +269,8 @@ By default, FEC startup uses the spacing of the first ACKs to limit pacing. Afte
 
 With the default `analytic` policy, a continuously backlogged reliable stream using most of the path can stop proactive repairs after four estimated retransmission cycles when estimated loss is below 3%. Recent datagrams, thin traffic and burst losses prevent this early switch. The sender re-evaluates the decision as traffic and loss change.
 
+When a connection carries UDP after a download, FEC estimates uplink capacity separately for each path. After two smoothed RTTs without new data, acknowledgments of control traffic such as window updates still inform loss detection and RTT tracking but no longer set the sending rate. At low rates, the idle check uses the gap between deliveries so that a steady trickle of small packets can complete a sampling window.
+
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
 ### Optional Multi-Socket & Port Hopping
