@@ -316,7 +316,10 @@ impl Endpoint {
         custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
     ) -> Self {
         let mut context = Context::new(role);
-        context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        context.set_replay_attack_policy(match role {
+            ServerType::Server => ReplayAttackPolicy::Reject,
+            ServerType::Local => ReplayAttackPolicy::Ignore,
+        });
         Self {
             context: Arc::new(context),
             config,

@@ -209,17 +209,24 @@ mod vpn {
     use std::{
         io,
         os::fd::RawFd,
-        sync::{Arc, RwLock},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, Ordering},
+        },
     };
     type Protect = dyn Fn(RawFd) -> io::Result<()> + Send + Sync;
     static PROTECT: RwLock<Option<Arc<Protect>>> = RwLock::new(None);
+    static HAS_PROTECT: AtomicBool = AtomicBool::new(false);
 
     pub struct Protection {
         _private: (),
     }
     impl Drop for Protection {
         fn drop(&mut self) {
-            let old = PROTECT.write().unwrap().take();
+            let mut current = PROTECT.write().unwrap();
+            let old = current.take();
+            HAS_PROTECT.store(false, Ordering::Release);
+            drop(current);
             drop(old);
         }
     }
@@ -232,9 +239,13 @@ mod vpn {
             ));
         }
         *current = Some(callback);
+        HAS_PROTECT.store(true, Ordering::Release);
         Ok(Protection { _private: () })
     }
     pub(super) fn protect(fd: RawFd) -> io::Result<()> {
+        if !HAS_PROTECT.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let callback = PROTECT.read().unwrap().clone();
         if let Some(callback) = callback {
             callback(fd)?;

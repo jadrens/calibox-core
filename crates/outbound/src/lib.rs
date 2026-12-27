@@ -88,13 +88,14 @@ impl Direct {
 #[async_trait::async_trait]
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let (host, port) = (flow.target.host.text(), flow.target.port);
-        self.upstream.tcp(&host, port, &self.options).await
+        self.upstream.tcp_target(&flow.target, &self.options).await
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        let (host, port) = (flow.target.host.text(), flow.target.port);
-        let socket = self.upstream.udp(&host, port, &self.options).await?;
+        let socket = self
+            .upstream
+            .udp_target(&flow.target, &self.options)
+            .await?;
         Ok(Some(socket))
     }
 }

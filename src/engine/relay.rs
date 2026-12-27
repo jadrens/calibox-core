@@ -124,7 +124,8 @@ async fn relay_inspected_tcp(
         upstream.flush().await?;
     }
     let buf = dispatcher.relay_buffer_size;
-    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf, buf).await?;
+    calibox_transport::relay::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf, buf)
+        .await?;
     Ok(())
 }
 
@@ -356,7 +357,7 @@ impl Handler for Engine {
             }
             let buf = self.relay_buffer_size;
             close
-                .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                .run_until_cancelled(calibox_transport::relay::copy_bidirectional_with_sizes(
                     &mut client,
                     &mut upstream,
                     buf,
@@ -577,30 +578,34 @@ impl Handler for Engine {
             let outcome = match stage {
                 TcpTransportStage::DirectRelay => {
                     // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
-                    let c = client.take().expect("client available");
-                    let f = flow.as_ref().expect("flow available").clone();
-                    let n = node.as_ref().expect("node available");
-                    let splice_meter = meter
-                        .as_ref()
-                        .map(|m| m as &dyn calibox_transport::splice::Meter);
-                    let maybe_client = close
-                        .run_until_cancelled(n.relay_direct_tcp(
-                            c,
-                            f,
-                            &prefix,
-                            pending_reply,
-                            splice_meter,
-                        ))
-                        .await;
-                    let Some(res) = maybe_client else {
-                        return Ok(());
-                    };
-                    match res? {
-                        Some(c) => {
-                            client = Some(c);
-                            StageOutcome::Continue
+                    if is_direct {
+                        StageOutcome::Continue
+                    } else {
+                        let c = client.take().expect("client available");
+                        let f = flow.as_ref().expect("flow available").clone();
+                        let n = node.as_ref().expect("node available");
+                        let splice_meter = meter
+                            .as_ref()
+                            .map(|m| m as &dyn calibox_transport::splice::Meter);
+                        let maybe_client = close
+                            .run_until_cancelled(n.relay_direct_tcp(
+                                c,
+                                f,
+                                &prefix,
+                                pending_reply,
+                                splice_meter,
+                            ))
+                            .await;
+                        let Some(res) = maybe_client else {
+                            return Ok(());
+                        };
+                        match res? {
+                            Some(c) => {
+                                client = Some(c);
+                                StageOutcome::Continue
+                            }
+                            None => StageOutcome::Handled,
                         }
-                        None => StageOutcome::Handled,
                     }
                 }
                 TcpTransportStage::DirectSplice => {
@@ -610,39 +615,47 @@ impl Handler for Engine {
                     if is_direct
                         && let Some(raw_up) = ((*up).as_mut() as &mut dyn std::any::Any)
                             .downcast_mut::<tokio::net::TcpStream>()
-                        && let Ok(up_pipe) =
-                            calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
-                        && let Ok(down_pipe) =
-                            calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
                     {
                         tracing::debug!("client DIRECT TCP splice");
                         let c_ref: &tokio::net::TcpStream = &*c;
                         let up_ref: &tokio::net::TcpStream = &*raw_up;
-                        match meter.as_ref() {
+                        let cap = self.splice_pipe_size;
+                        let spliced = match meter.as_ref() {
                             Some(m) => {
                                 close
-                                    .run_until_cancelled(async {
-                                        tokio::try_join!(
-                                            up_pipe.copy(c_ref, up_ref, |n| m.upload(n)),
-                                            down_pipe.copy(up_ref, c_ref, |n| m.download(n))
-                                        )
-                                    })
+                                    .run_until_cancelled(
+                                        calibox_transport::splice::copy_bidirectional(
+                                            c_ref,
+                                            up_ref,
+                                            cap,
+                                            |n| m.upload(n),
+                                            |n| m.download(n),
+                                        ),
+                                    )
                                     .await
-                                    .transpose()?;
                             }
                             None => {
                                 close
-                                    .run_until_cancelled(async {
-                                        tokio::try_join!(
-                                            up_pipe.copy(c_ref, up_ref, |_| {}),
-                                            down_pipe.copy(up_ref, c_ref, |_| {})
-                                        )
-                                    })
+                                    .run_until_cancelled(
+                                        calibox_transport::splice::copy_bidirectional(
+                                            c_ref,
+                                            up_ref,
+                                            cap,
+                                            |_| {},
+                                            |_| {},
+                                        ),
+                                    )
                                     .await
-                                    .transpose()?;
                             }
+                        };
+                        let Some(res) = spliced else {
+                            return Ok(());
+                        };
+                        if res?.is_some() {
+                            StageOutcome::Handled
+                        } else {
+                            StageOutcome::Continue
                         }
-                        StageOutcome::Handled
                     } else {
                         StageOutcome::Continue
                     }
@@ -657,12 +670,14 @@ impl Handler for Engine {
                     };
                     let buf = self.relay_buffer_size;
                     close
-                        .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
-                            &mut c,
-                            &mut tracked,
-                            buf,
-                            buf,
-                        ))
+                        .run_until_cancelled(
+                            calibox_transport::relay::copy_bidirectional_with_sizes(
+                                &mut c,
+                                &mut tracked,
+                                buf,
+                                buf,
+                            ),
+                        )
                         .await
                         .transpose()?;
                     StageOutcome::Handled

@@ -1,11 +1,13 @@
 use std::{
+    cell::RefCell,
+    future::Future,
     io,
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 
@@ -15,7 +17,7 @@ use calibox_transport::{Handler, Stream};
 use rand::Rng;
 use shadowsocks::{
     context::SharedContext,
-    crypto::CipherKind,
+    crypto::{CipherKind, v1::Cipher},
     relay::{
         Address,
         tcprelay::{
@@ -25,16 +27,548 @@ use shadowsocks::{
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, Sleep, sleep, timeout_at},
 };
 
 use crate::{Endpoint, SETUP_TIMEOUT, from_address, inbound_flow, plugin::ServerPlugin, uot};
 
 const MAX_CONNECTIONS: usize = 1024;
 const IDLE: Duration = Duration::from_secs(600);
+const AEAD_V1_MAX_PACKET: usize = 0x3FFF;
+const AEAD_V1_MAX_BATCH_FRAMES: usize = 8;
+const WIRE_BUF_CAP: usize = 148 * 1024;
+const WIRE_POOL_MAX: usize = 8;
+const LAZY_HEADER_DELAY: Duration = Duration::from_millis(2);
+
+thread_local! {
+    static WIRE_BUF_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn checkout_wire_buf() -> Box<[u8]> {
+    WIRE_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| vec![0u8; WIRE_BUF_CAP].into_boxed_slice())
+}
+
+#[inline]
+fn checkin_wire_buf(buf: Box<[u8]>) {
+    if buf.len() == WIRE_BUF_CAP {
+        WIRE_BUF_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < WIRE_POOL_MAX {
+                pool.push(buf);
+            }
+        });
+    }
+}
+
+struct AeadV1Stream<S> {
+    inner: S,
+    context: SharedContext,
+    method: CipherKind,
+    key: [u8; 32],
+    key_len: usize,
+    salt_len: usize,
+    tag_len: usize,
+    check_replay: bool,
+
+    tx_cipher: Cipher,
+    tx_salt: [u8; 32],
+    tx_salt_sent: bool,
+    pending_header: [u8; 260],
+    pending_header_len: u16,
+    header_timer: Option<Pin<Box<Sleep>>>,
+    read_waker: Option<Waker>,
+    tx_buf: Option<Box<[u8]>>,
+    tx_pos: usize,
+    tx_len: usize,
+    tx_in_flight_plain: usize,
+
+    rx_cipher: Option<Cipher>,
+    pending_replay_salt: Option<[u8; 32]>,
+    rx_buf: Option<Box<[u8]>>,
+    rx_head: usize,
+    rx_plain_end: usize,
+    rx_tail: usize,
+    rx_pending_len: Option<usize>,
+    rx_eof: bool,
+}
+
+impl<S> AeadV1Stream<S> {
+    fn new_client(
+        inner: S,
+        context: SharedContext,
+        method: CipherKind,
+        raw_key: &[u8],
+        target: &Address,
+    ) -> Self {
+        let mut hdr = [0u8; 260];
+        let hdr_len = {
+            let mut slice = &mut hdr[..];
+            target.write_to_buf(&mut slice);
+            (260 - slice.len()) as u16
+        };
+        let mut s = Self::new_common(inner, context, method, raw_key, false);
+        s.pending_header = hdr;
+        s.pending_header_len = hdr_len;
+        s
+    }
+
+    fn new_server(inner: S, context: SharedContext, method: CipherKind, raw_key: &[u8]) -> Self {
+        Self::new_common(inner, context, method, raw_key, true)
+    }
+
+    fn new_common(
+        inner: S,
+        context: SharedContext,
+        method: CipherKind,
+        raw_key: &[u8],
+        check_replay: bool,
+    ) -> Self {
+        let salt_len = method.salt_len();
+        let tag_len = method.tag_len();
+        let mut key = [0u8; 32];
+        key[..raw_key.len()].copy_from_slice(raw_key);
+        let mut tx_salt = [0u8; 32];
+        context.generate_nonce(method, &mut tx_salt[..salt_len], check_replay);
+        let tx_cipher = Cipher::new(method, raw_key, &tx_salt[..salt_len]);
+        Self {
+            inner,
+            context,
+            method,
+            key,
+            key_len: raw_key.len(),
+            salt_len,
+            tag_len,
+            check_replay,
+            tx_cipher,
+            tx_salt,
+            tx_salt_sent: false,
+            pending_header: [0u8; 260],
+            pending_header_len: 0,
+            header_timer: None,
+            read_waker: None,
+            tx_buf: None,
+            tx_pos: 0,
+            tx_len: 0,
+            tx_in_flight_plain: 0,
+            rx_cipher: None,
+            pending_replay_salt: None,
+            rx_buf: None,
+            rx_head: 0,
+            rx_plain_end: 0,
+            rx_tail: 0,
+            rx_pending_len: None,
+            rx_eof: false,
+        }
+    }
+
+    #[inline]
+    fn encode_frame(
+        cipher: &mut Cipher,
+        tag_len: usize,
+        dst: &mut [u8],
+        w: &mut usize,
+        a: &[u8],
+        b: &[u8],
+    ) {
+        let plain_len = a.len() + b.len();
+        debug_assert!(plain_len <= AEAD_V1_MAX_PACKET);
+        dst[*w..*w + 2].copy_from_slice(&(plain_len as u16).to_be_bytes());
+        cipher.encrypt_packet(&mut dst[*w..*w + 2 + tag_len]);
+        *w += 2 + tag_len;
+        dst[*w..*w + a.len()].copy_from_slice(a);
+        dst[*w + a.len()..*w + plain_len].copy_from_slice(b);
+        cipher.encrypt_packet(&mut dst[*w..*w + plain_len + tag_len]);
+        *w += plain_len + tag_len;
+    }
+
+    fn take_pending_header(&mut self) -> Option<([u8; 260], usize)> {
+        if self.pending_header_len == 0 {
+            return None;
+        }
+        let len = usize::from(std::mem::take(&mut self.pending_header_len));
+        self.header_timer = None;
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        Some((self.pending_header, len))
+    }
+
+    fn queue_standalone_header(&mut self) {
+        let Some((hdr, len)) = self.take_pending_header() else {
+            return;
+        };
+        let mut out = checkout_wire_buf();
+        let mut w = 0usize;
+        if !self.tx_salt_sent {
+            out[..self.salt_len].copy_from_slice(&self.tx_salt[..self.salt_len]);
+            w += self.salt_len;
+            self.tx_salt_sent = true;
+        }
+        Self::encode_frame(
+            &mut self.tx_cipher,
+            self.tag_len,
+            &mut out,
+            &mut w,
+            &hdr[..len],
+            &[],
+        );
+        self.tx_buf = Some(out);
+        self.tx_pos = 0;
+        self.tx_len = w;
+        self.tx_in_flight_plain = 0;
+    }
+
+    #[inline]
+    fn release_rx_if_empty(&mut self) {
+        if self.rx_head == self.rx_tail {
+            self.rx_head = 0;
+            self.rx_plain_end = 0;
+            self.rx_tail = 0;
+            if let Some(buf) = self.rx_buf.take() {
+                checkin_wire_buf(buf);
+            }
+        }
+    }
+
+    fn decode_available(&mut self, out: &mut ReadBuf<'_>) -> io::Result<()> {
+        let Some(buf) = self.rx_buf.as_deref_mut() else {
+            return Ok(());
+        };
+        if self.rx_head < self.rx_plain_end {
+            let avail = self.rx_plain_end - self.rx_head;
+            let take = avail.min(out.remaining());
+            out.put_slice(&buf[self.rx_head..self.rx_head + take]);
+            self.rx_head += take;
+            if out.remaining() == 0 {
+                return Ok(());
+            }
+        }
+
+        if self.rx_cipher.is_none() {
+            if self.rx_tail - self.rx_head < self.salt_len {
+                return Ok(());
+            }
+            let salt = &buf[self.rx_head..self.rx_head + self.salt_len];
+            self.rx_cipher = Some(Cipher::new(self.method, &self.key[..self.key_len], salt));
+            if self.check_replay {
+                let mut saved = [0u8; 32];
+                saved[..self.salt_len].copy_from_slice(salt);
+                self.pending_replay_salt = Some(saved);
+            }
+            self.rx_head += self.salt_len;
+            self.rx_plain_end = self.rx_head;
+        }
+
+        let len_hdr = 2 + self.tag_len;
+        while out.remaining() > 0 {
+            let frame_len = match self.rx_pending_len {
+                Some(len) => len,
+                None => {
+                    if self.rx_tail - self.rx_head < len_hdr {
+                        break;
+                    }
+                    let cipher = self.rx_cipher.as_mut().expect("rx cipher initialized");
+                    if !cipher.decrypt_packet(&mut buf[self.rx_head..self.rx_head + len_hdr]) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Shadowsocks AEAD decrypt length failed",
+                        ));
+                    }
+                    let len =
+                        u16::from_be_bytes([buf[self.rx_head], buf[self.rx_head + 1]]) as usize;
+                    if len > AEAD_V1_MAX_PACKET {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Shadowsocks AEAD frame exceeds 0x3FFF",
+                        ));
+                    }
+                    self.rx_head += len_hdr;
+                    self.rx_plain_end = self.rx_head;
+                    self.rx_pending_len = Some(len);
+                    len
+                }
+            };
+
+            let data_len = frame_len + self.tag_len;
+            if self.rx_tail - self.rx_head < data_len {
+                break;
+            }
+            let cipher = self.rx_cipher.as_mut().expect("rx cipher initialized");
+            if !cipher.decrypt_packet(&mut buf[self.rx_head..self.rx_head + data_len]) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Shadowsocks AEAD decrypt data failed",
+                ));
+            }
+            self.rx_pending_len = None;
+            if let Some(salt) = self.pending_replay_salt.take() {
+                self.context
+                    .check_nonce_replay(self.method, &salt[..self.salt_len])?;
+            }
+
+            if out.remaining() >= frame_len {
+                out.put_slice(&buf[self.rx_head..self.rx_head + frame_len]);
+                self.rx_head += data_len;
+                self.rx_plain_end = self.rx_head;
+            } else {
+                let k = out.remaining();
+                out.put_slice(&buf[self.rx_head..self.rx_head + k]);
+                let old_head = self.rx_head;
+                buf.copy_within(
+                    old_head + k..old_head + frame_len,
+                    old_head + k + self.tag_len,
+                );
+                self.rx_head = old_head + k + self.tag_len;
+                self.rx_plain_end = old_head + data_len;
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AeadV1Stream<S> {
+    fn poll_drain_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.tx_pos < self.tx_len {
+            let slice = &self.tx_buf.as_ref().expect("tx_buf present")[self.tx_pos..self.tx_len];
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, slice))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Shadowsocks AEAD write zero",
+                )));
+            }
+            self.tx_pos += n;
+        }
+        if self.tx_len > 0 {
+            self.tx_pos = 0;
+            self.tx_len = 0;
+            if let Some(buf) = self.tx_buf.take() {
+                checkin_wire_buf(buf);
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S> Drop for AeadV1Stream<S> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.tx_buf.take() {
+            checkin_wire_buf(buf);
+        }
+        if let Some(buf) = self.rx_buf.take() {
+            checkin_wire_buf(buf);
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AeadV1Stream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if this.pending_header_len > 0 {
+            let timer = this
+                .header_timer
+                .get_or_insert_with(|| Box::pin(sleep(LAZY_HEADER_DELAY)));
+            match timer.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if !this
+                        .read_waker
+                        .as_ref()
+                        .is_some_and(|w| w.will_wake(cx.waker()))
+                    {
+                        this.read_waker = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(()) => {
+                    this.header_timer = None;
+                    if this.tx_len == 0 {
+                        this.queue_standalone_header();
+                    }
+                }
+            }
+        }
+
+        if this.pending_header_len == 0 && this.tx_in_flight_plain == 0 && this.tx_pos < this.tx_len
+        {
+            ready!(this.poll_drain_tx(cx))?;
+            ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        }
+
+        let before = out.filled().len();
+        this.decode_available(out)?;
+        if out.remaining() == 0 {
+            this.release_rx_if_empty();
+            return Poll::Ready(Ok(()));
+        }
+
+        while !this.rx_eof {
+            if out.filled().len() > before && out.remaining() < AEAD_V1_MAX_PACKET {
+                break;
+            }
+
+            let buf = this.rx_buf.get_or_insert_with(checkout_wire_buf);
+            let unread = this.rx_tail - this.rx_head;
+            if unread == 0 {
+                this.rx_head = 0;
+                this.rx_plain_end = 0;
+                this.rx_tail = 0;
+            } else if this.rx_head > 0 && buf.len() - this.rx_tail < AEAD_V1_MAX_PACKET + 64 {
+                buf.copy_within(this.rx_head..this.rx_tail, 0);
+                this.rx_head = 0;
+                this.rx_plain_end = 0;
+                this.rx_tail = unread;
+            }
+
+            let space = buf.len() - this.rx_tail;
+            let mut rbuf = ReadBuf::new(&mut buf[this.rx_tail..]);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => {
+                    this.release_rx_if_empty();
+                    return if out.filled().len() > before {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(err)) => {
+                    this.release_rx_if_empty();
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(())) => {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        this.rx_eof = true;
+                        break;
+                    }
+                    let filled_all = n == space;
+                    this.rx_tail += n;
+                    this.decode_available(out)?;
+                    // Part of a frame is not the end: the next read registers the waker.
+                    if out.remaining() == 0 || (!filled_all && out.filled().len() > before) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        this.release_rx_if_empty();
+        if out.filled().len() > before {
+            return Poll::Ready(Ok(()));
+        }
+        if this.rx_pending_len.is_some() || this.rx_tail > this.rx_head {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AeadV1Stream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+
+        if this.tx_pos < this.tx_len {
+            if this.tx_in_flight_plain > 0 && buf.len() < this.tx_in_flight_plain {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Shadowsocks AsyncWrite retry buffer shrank",
+                )));
+            }
+            ready!(this.poll_drain_tx(cx))?;
+            if this.tx_in_flight_plain > 0 {
+                return Poll::Ready(Ok(std::mem::take(&mut this.tx_in_flight_plain)));
+            }
+        }
+
+        let to_consume = buf.len().min(AEAD_V1_MAX_PACKET * AEAD_V1_MAX_BATCH_FRAMES);
+        let mut out = checkout_wire_buf();
+        let mut w = 0usize;
+        if !this.tx_salt_sent {
+            out[..this.salt_len].copy_from_slice(&this.tx_salt[..this.salt_len]);
+            w += this.salt_len;
+            this.tx_salt_sent = true;
+        }
+        let mut consumed = 0usize;
+        if let Some((hdr, hdr_len)) = this.take_pending_header() {
+            let first_take = to_consume.min(AEAD_V1_MAX_PACKET - hdr_len);
+            Self::encode_frame(
+                &mut this.tx_cipher,
+                this.tag_len,
+                &mut out,
+                &mut w,
+                &hdr[..hdr_len],
+                &buf[..first_take],
+            );
+            consumed += first_take;
+        }
+        while consumed < to_consume {
+            let chunk_len = (to_consume - consumed).min(AEAD_V1_MAX_PACKET);
+            Self::encode_frame(
+                &mut this.tx_cipher,
+                this.tag_len,
+                &mut out,
+                &mut w,
+                &buf[consumed..consumed + chunk_len],
+                &[],
+            );
+            consumed += chunk_len;
+        }
+        this.tx_buf = Some(out);
+        this.tx_pos = 0;
+        this.tx_len = w;
+        this.tx_in_flight_plain = consumed;
+
+        ready!(this.poll_drain_tx(cx))?;
+        Poll::Ready(Ok(std::mem::take(&mut this.tx_in_flight_plain)))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.tx_pos < this.tx_len {
+            ready!(this.poll_drain_tx(cx))?;
+        }
+        if this.pending_header_len > 0 {
+            this.queue_standalone_header();
+            ready!(this.poll_drain_tx(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.tx_pos < this.tx_len {
+            ready!(this.poll_drain_tx(cx))?;
+        }
+        if this.pending_header_len > 0 {
+            this.queue_standalone_header();
+            ready!(this.poll_drain_tx(cx))?;
+        }
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
 
 fn aead_2022_header_len(method: CipherKind, stream_ty: StreamType) -> Option<usize> {
     if !method.is_aead_2022() {
@@ -204,6 +738,25 @@ async fn handle_server_stream(
             .unwrap_or(Ok(()));
     }
     let method = endpoint.config.method();
+    if method.is_aead() && !method.is_aead_2022() {
+        let mut client = AeadV1Stream::new_server(
+            transport,
+            endpoint.context.clone(),
+            method,
+            endpoint.config.key(),
+        );
+        let target = from_address(&timeout_at(deadline, Address::read_from(&mut client)).await??);
+        if let Some(uot_version) = uot::magic_version(&target) {
+            ensure!(udp_enabled, "Shadowsocks UDP disabled");
+            return uot::serve_stream(client, uot_version, &name, source, handler).await;
+        }
+        let flow = inbound_flow(&name, source, target)?;
+        let (upstream, close) = timeout_at(deadline, handler.open_tcp(flow)).await??;
+        return close
+            .run_until_cancelled(relay(client, AEAD_V1_MAX_PACKET, upstream))
+            .await
+            .unwrap_or(Ok(()));
+    }
     let transport = wrap_header_buffer(transport, method, StreamType::Server);
     let mut client = ProxyServerStream::from_stream(
         endpoint.context.clone(),
@@ -463,11 +1016,8 @@ async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
     max_chunk: usize,
     upstream: Stream,
 ) -> Result<()> {
-    // Match CopyBuffer capacity to the cipher's max write chunk so full reads
-    // do not split into a max-size chunk plus a 1-byte tail chunk (e.g. 65536 -> 65535 + 1).
     let buf_size = match max_chunk {
-        65535 => 65535,
-        16383 => 16383 * 4,
+        65535 | 16383 => calibox_transport::relay::DEFAULT_RELAY_BUF,
         _ => 65536,
     };
     let activity = Arc::new(AtomicU64::new(0));
@@ -501,7 +1051,7 @@ async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     tokio::select! {
-        result = tokio::io::copy_bidirectional_with_sizes(&mut tracked_client, &mut tracked_upstream, buf_size, buf_size) => {
+        result = calibox_transport::relay::copy_bidirectional_with_sizes(&mut tracked_client, &mut tracked_upstream, buf_size, buf_size) => {
             result?;
             Ok(())
         }
@@ -539,39 +1089,217 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
         .await?;
         return Ok(watch_early(client, early));
     }
-    let socket = wrap_header_buffer(socket, config.method(), StreamType::Client);
+    let method = config.method();
+    if method.is_aead() && !method.is_aead_2022() {
+        let client = AeadV1Stream::new_client(
+            socket,
+            endpoint.context.clone(),
+            method,
+            config.key(),
+            &target,
+        );
+        return Ok(watch_early(client, early));
+    }
+    let socket = wrap_header_buffer(socket, method, StreamType::Client);
     let stream = CryptoStream::from_stream_with_identity(
         &endpoint.context,
         socket,
         StreamType::Client,
-        config.method(),
+        method,
         config.key(),
         config.identity_keys(),
         None,
     );
-    let mut client = ClientStream {
+    let client = ClientStream {
         stream,
         context: endpoint.context.clone(),
         in_flight: None,
-        max_chunk: max_write_chunk(config.method()),
-        salt_verified: !config.method().is_aead_2022(),
+        max_chunk: max_write_chunk(method),
+        salt_verified: !method.is_aead_2022(),
     };
+    Ok(watch_early(
+        LazySs2022Stream::new(client, target, method.is_aead_2022()),
+        early,
+    ))
+}
 
-    // Send the destination before returning, including for server-first protocols.
-    // SIP022 requires nonzero padding when the first chunk carries no application data.
-    let mut header = Vec::with_capacity(target.serialized_len() + 2);
-    target.write_to_buf(&mut header);
-    if config.method().is_aead_2022() {
-        let mut rng = rand::rng();
-        let len: u16 = rng.random_range(1..=900);
-        header.extend_from_slice(&len.to_be_bytes());
-        let start = header.len();
-        header.resize(start + usize::from(len), 0);
-        rng.fill(&mut header[start..]);
+struct LazySs2022Stream {
+    inner: ClientStream,
+    pending_target: Option<Address>,
+    is_2022: bool,
+    first_frame: Vec<u8>,
+    first_plain_len: Option<usize>,
+    header_timer: Option<Pin<Box<Sleep>>>,
+    read_waker: Option<Waker>,
+}
+
+impl LazySs2022Stream {
+    fn new(inner: ClientStream, target: Address, is_2022: bool) -> Self {
+        Self {
+            inner,
+            pending_target: Some(target),
+            is_2022,
+            first_frame: Vec::new(),
+            first_plain_len: None,
+            header_timer: None,
+            read_waker: None,
+        }
     }
-    client.write_all(&header).await?;
-    client.flush().await?;
-    Ok(watch_early(client, early))
+
+    fn prepare_standalone_header(&mut self) {
+        let Some(target) = self.pending_target.take() else {
+            return;
+        };
+        self.header_timer = None;
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        let mut header = Vec::with_capacity(target.serialized_len() + 2 + 900);
+        target.write_to_buf(&mut header);
+        if self.is_2022 {
+            let mut rng = rand::rng();
+            let len: u16 = rng.random_range(1..=900);
+            header.extend_from_slice(&len.to_be_bytes());
+            let start = header.len();
+            header.resize(start + usize::from(len), 0);
+            rng.fill(&mut header[start..]);
+        }
+        self.first_frame = header;
+        self.first_plain_len = Some(0);
+    }
+
+    fn poll_drain_first(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
+        let Some(plain_len) = self.first_plain_len else {
+            return Poll::Ready(Ok(None));
+        };
+        match Pin::new(&mut self.inner.stream)
+            .poll_write_encrypted(cx, &self.first_frame)
+            .map_err(io::Error::from)
+        {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    self.first_frame.clear();
+                    self.first_plain_len = None;
+                }
+                Poll::Ready(Err(err))
+            }
+            Poll::Ready(Ok(_)) => {
+                self.first_frame.clear();
+                self.first_plain_len = None;
+                Poll::Ready(Ok(Some(plain_len)))
+            }
+        }
+    }
+}
+
+impl AsyncRead for LazySs2022Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending_target.is_some() {
+            let timer = this
+                .header_timer
+                .get_or_insert_with(|| Box::pin(sleep(LAZY_HEADER_DELAY)));
+            match timer.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if !this
+                        .read_waker
+                        .as_ref()
+                        .is_some_and(|w| w.will_wake(cx.waker()))
+                    {
+                        this.read_waker = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(()) => {
+                    this.header_timer = None;
+                    if this.first_plain_len.is_none() {
+                        this.prepare_standalone_header();
+                    }
+                }
+            }
+        }
+        if this.first_plain_len == Some(0) {
+            ready!(this.poll_drain_first(cx))?;
+            ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LazySs2022Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if let Some(prev_plain) = this.first_plain_len {
+            if prev_plain > 0 && buf.len() < prev_plain {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Shadowsocks AsyncWrite retry buffer shrank",
+                )));
+            }
+            if let Some(reported) = ready!(this.poll_drain_first(cx))?
+                && reported > 0
+            {
+                return Poll::Ready(Ok(reported));
+            }
+        }
+        if let Some(target) = this.pending_target.take() {
+            this.header_timer = None;
+            if let Some(waker) = this.read_waker.take() {
+                waker.wake();
+            }
+            let pad_field = if this.is_2022 { 2 } else { 0 };
+            let hdr_len = target.serialized_len() + pad_field;
+            let take = buf.len().min(this.inner.max_chunk.saturating_sub(hdr_len));
+            let mut frame = Vec::with_capacity(hdr_len + take);
+            target.write_to_buf(&mut frame);
+            if this.is_2022 {
+                frame.extend_from_slice(&0u16.to_be_bytes());
+            }
+            frame.extend_from_slice(&buf[..take]);
+            this.first_frame = frame;
+            this.first_plain_len = Some(take);
+            let reported = ready!(this.poll_drain_first(cx))?.expect("first_frame armed");
+            return Poll::Ready(Ok(reported));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.first_plain_len.is_some() {
+            ready!(this.poll_drain_first(cx))?;
+        }
+        if this.pending_target.is_some() {
+            this.prepare_standalone_header();
+            ready!(this.poll_drain_first(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.first_plain_len.is_some() {
+            ready!(this.poll_drain_first(cx))?;
+        }
+        if this.pending_target.is_some() {
+            this.prepare_standalone_header();
+            ready!(this.poll_drain_first(cx))?;
+        }
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
 }
 
 fn watch_early<S>(stream: S, gate: Option<calibox_adtp::EarlyGate>) -> Stream
@@ -600,19 +1328,35 @@ impl AsyncRead for ClientStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let start = buf.filled().len();
-        ready!(Pin::new(&mut this.stream).poll_read_decrypted(cx, &this.context, buf))
-            .map_err(io::Error::from)?;
-        if !this.salt_verified
-            && let Some(received) = this.stream.received_request_nonce()
-        {
-            if received != this.stream.sent_nonce() {
-                buf.set_filled(start);
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SS2022 response salt mismatch",
-                )));
+        while buf.remaining() > 0 {
+            let before = buf.filled().len();
+            match Pin::new(&mut this.stream).poll_read_decrypted(cx, &this.context, buf) {
+                Poll::Pending => {
+                    return if buf.filled().len() > start {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
+                Poll::Ready(Ok(())) => {
+                    if !this.salt_verified
+                        && let Some(received) = this.stream.received_request_nonce()
+                    {
+                        if received != this.stream.sent_nonce() {
+                            buf.set_filled(start);
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SS2022 response salt mismatch",
+                            )));
+                        }
+                        this.salt_verified = true;
+                    }
+                    if buf.filled().len() == before {
+                        break;
+                    }
+                }
             }
-            this.salt_verified = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -1165,5 +1909,255 @@ mod tests {
         })
         .await
         .expect("relay tasks did not finish cleanly");
+    }
+
+    struct CountingDuplex {
+        inner: tokio::io::DuplexStream,
+        reads: Arc<AtomicU64>,
+        writes: Arc<AtomicU64>,
+        max_write: usize,
+    }
+
+    impl AsyncRead for CountingDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let res = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+            if res.is_ok() && buf.filled().len() > before {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Poll::Ready(res)
+        }
+    }
+
+    impl AsyncWrite for CountingDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let cap = buf.len().min(self.max_write);
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &buf[..cap]))?;
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn aead_v1_waits_for_the_rest_of_a_frame() {
+        let method = CipherKind::AES_128_GCM;
+        let key = [0x24u8; 16];
+        let context = |role| SharedContext::new(SsContext::new(role));
+        let (c_raw, mut wire) = tokio::io::duplex(64 * 1024);
+        let target = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut client = AeadV1Stream::new_client(
+            c_raw,
+            context(shadowsocks::config::ServerType::Local),
+            method,
+            &key,
+            &target,
+        );
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        wire.read_to_end(&mut bytes).await.unwrap();
+
+        let (mut slow, s_raw) = tokio::io::duplex(1);
+        let sent = bytes.clone();
+        tokio::spawn(async move {
+            slow.write_all(&sent).await.unwrap();
+        });
+        let mut server = AeadV1Stream::new_server(
+            s_raw,
+            context(shadowsocks::config::ServerType::Server),
+            method,
+            &key,
+        );
+        assert_eq!(Address::read_from(&mut server).await.unwrap(), target);
+        let mut data = Vec::new();
+        server.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"hello");
+
+        // Cut off inside a frame.
+        let (mut cut, s_raw) = tokio::io::duplex(64 * 1024);
+        cut.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
+        drop(cut);
+        let mut server = AeadV1Stream::new_server(
+            s_raw,
+            context(shadowsocks::config::ServerType::Server),
+            method,
+            &key,
+        );
+        let error = server.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn aead_v1_coalesces_header_and_multi_frame_batches_in_place() {
+        let method = CipherKind::AES_128_GCM;
+        let key = [0x24u8; 16];
+        let client_ctx = SharedContext::new(SsContext::new(shadowsocks::config::ServerType::Local));
+        let server_ctx =
+            SharedContext::new(SsContext::new(shadowsocks::config::ServerType::Server));
+
+        let (c_raw, s_raw) = tokio::io::duplex(512 * 1024);
+        let c_reads = Arc::new(AtomicU64::new(0));
+        let c_writes = Arc::new(AtomicU64::new(0));
+        let counted_c = CountingDuplex {
+            inner: c_raw,
+            reads: c_reads.clone(),
+            writes: c_writes.clone(),
+            max_write: usize::MAX,
+        };
+
+        let target = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut client = AeadV1Stream::new_client(counted_c, client_ctx, method, &key, &target);
+        let mut server = AeadV1Stream::new_server(s_raw, server_ctx, method, &key);
+
+        // Lazy header: zero writes before payload arrives.
+        assert_eq!(c_writes.load(Ordering::Relaxed), 0);
+
+        // 1-byte crr write coalesces salt + target address + 1B payload into ONE transport write.
+        client.write_all(b"Q").await.unwrap();
+        assert_eq!(c_writes.load(Ordering::Relaxed), 1);
+
+        // 8 full AEAD frames (8 * 16383 = 131064 bytes) coalesce into ONE transport write (0 tail frames).
+        let bulk: Vec<u8> = (0..AEAD_V1_MAX_PACKET * 8)
+            .map(|i| (i.wrapping_mul(13) & 0xff) as u8)
+            .collect();
+        let written = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write(cx, &bulk))
+            .await
+            .unwrap();
+        assert_eq!(written, bulk.len());
+        assert_eq!(c_writes.load(Ordering::Relaxed), 2);
+
+        let got_target = Address::read_from(&mut server).await.unwrap();
+        assert_eq!(got_target, target);
+        let mut first_byte = [0u8; 1];
+        server.read_exact(&mut first_byte).await.unwrap();
+        assert_eq!(&first_byte, b"Q");
+        let mut got_bulk = vec![0u8; bulk.len()];
+        server.read_exact(&mut got_bulk).await.unwrap();
+        assert_eq!(got_bulk, bulk);
+
+        // Server writes 8 full frames in ONE write; client reads & decrypts all 8 frames in ONE read.
+        let reply: Vec<u8> = (0..AEAD_V1_MAX_PACKET * 8)
+            .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+            .collect();
+        let srv_written = std::future::poll_fn(|cx| Pin::new(&mut server).poll_write(cx, &reply))
+            .await
+            .unwrap();
+        assert_eq!(srv_written, reply.len());
+
+        let mut client_out = vec![0u8; reply.len()];
+        let mut rbuf = ReadBuf::new(&mut client_out);
+        std::future::poll_fn(|cx| Pin::new(&mut client).poll_read(cx, &mut rbuf))
+            .await
+            .unwrap();
+        assert_eq!(rbuf.filled(), &reply[..]);
+        assert_eq!(c_reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn aead_v1_short_writes_immediate_flush_half_close_and_server_first() {
+        let method = CipherKind::AES_128_GCM;
+        let key = [0x77u8; 16];
+        let client_ctx = SharedContext::new(SsContext::new(shadowsocks::config::ServerType::Local));
+        let mut server_raw_ctx = SsContext::new(shadowsocks::config::ServerType::Server);
+        server_raw_ctx.set_replay_attack_policy(shadowsocks::config::ReplayAttackPolicy::Reject);
+        let server_ctx = SharedContext::new(server_raw_ctx);
+
+        let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+        let counted_c = CountingDuplex {
+            inner: c_raw,
+            reads: Arc::new(AtomicU64::new(0)),
+            writes: Arc::new(AtomicU64::new(0)),
+            max_write: 73,
+        };
+
+        let target = Address::DomainNameAddress("ssh.example.test".into(), 22);
+        let expected_target = target.clone();
+        let mut client = AeadV1Stream::new_client(counted_c, client_ctx, method, &key, &target);
+        let mut server = AeadV1Stream::new_server(s_raw, server_ctx, method, &key);
+
+        let srv_task = tokio::spawn(async move {
+            // Server-speaks-first: server reads destination header and sends banner BEFORE client writes.
+            let got = Address::read_from(&mut server).await.unwrap();
+            assert_eq!(got, expected_target);
+            server.write_all(b"SSH-2.0-Calibox\r\n").await.unwrap();
+
+            // Receive 40 KiB under 73-byte short writes followed by client half-close.
+            let mut req = Vec::new();
+            server.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req.len(), 40_000);
+            server.write_all(&req[..1024]).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        // Client reads banner without writing anything first; lazy header timer flushes automatically.
+        let mut banner = [0u8; 17];
+        timeout(Duration::from_millis(500), client.read_exact(&mut banner))
+            .await
+            .expect("server-speaks-first lazy header stalled")
+            .unwrap();
+        assert_eq!(&banner, b"SSH-2.0-Calibox\r\n");
+
+        let payload: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+        client.write_all(&payload).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, &payload[..1024]);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aead_v1_server_rejects_replayed_salt() {
+        let method = CipherKind::AES_128_GCM;
+        let key = [0x99u8; 16];
+        let mut server_raw_ctx = SsContext::new(shadowsocks::config::ServerType::Server);
+        server_raw_ctx.set_replay_attack_policy(shadowsocks::config::ReplayAttackPolicy::Reject);
+        let server_ctx = SharedContext::new(server_raw_ctx);
+
+        let salt = [0x33u8; 16];
+        let mut cipher = Cipher::new(method, &key, &salt);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&salt);
+        let mut hdr = Vec::new();
+        Address::SocketAddress("127.0.0.1:80".parse().unwrap()).write_to_buf(&mut hdr);
+        let mut w = wire.len();
+        wire.resize(w + 2 + 16 + hdr.len() + 16, 0);
+        AeadV1Stream::<tokio::io::DuplexStream>::encode_frame(
+            &mut cipher,
+            16,
+            &mut wire,
+            &mut w,
+            &hdr,
+            &[],
+        );
+
+        let (mut tx1, rx1) = tokio::io::duplex(4096);
+        tx1.write_all(&wire).await.unwrap();
+        drop(tx1);
+        let mut srv1 = AeadV1Stream::new_server(rx1, server_ctx.clone(), method, &key);
+        assert!(Address::read_from(&mut srv1).await.is_ok());
+
+        let (mut tx2, rx2) = tokio::io::duplex(4096);
+        tx2.write_all(&wire).await.unwrap();
+        drop(tx2);
+        let mut srv2 = AeadV1Stream::new_server(rx2, server_ctx, method, &key);
+        assert!(Address::read_from(&mut srv2).await.is_err());
     }
 }

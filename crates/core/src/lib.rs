@@ -16,6 +16,7 @@ pub mod nft;
 mod private_file;
 pub mod privilege;
 pub use private_file::protect_database;
+pub mod relay;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 mod target;
@@ -101,7 +102,7 @@ pub trait Handler: Send + Sync {
             tokio::io::AsyncWriteExt::write_all(&mut client, reply.ok).await?;
         }
         close
-            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+            .run_until_cancelled(relay::copy_bidirectional_with_sizes(
                 &mut client,
                 &mut upstream,
                 65536,

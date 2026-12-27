@@ -100,8 +100,11 @@ def check_kernel_symbols():
 
 
 def helper_cpus(all_cpus, layout):
-    busy = set(layout["core"])
-    rest = [c for c in all_cpus if c not in busy]
+    used = set(layout["core"]) | set(layout["server"]) | set(layout["client"]) | set(layout["origin"])
+    idle = [c for c in all_cpus if c not in used]
+    if idle:
+        return set(idle)
+    rest = [c for c in all_cpus if c not in set(layout["core"])]
     return set(rest) if rest else set(all_cpus)
 
 
@@ -285,7 +288,47 @@ def run_perf_case(perf_bin, name, protocol, workload, args, origin, layout, tool
         text = rep.stdout if rep.stdout.strip() else (rep.stdout + "\n" + rep.stderr)
         lines = text.splitlines()[:60]
         unresolved_kernel = any("[kernel.kallsyms]" in ln and "[unknown]" in ln for ln in lines)
+
+        flat_rep = subprocess.run(
+            [
+                perf_bin,
+                "report",
+                "--stdio",
+                "--no-children",
+                "--show-nr-samples",
+                "-g",
+                "none",
+                "--percent-limit",
+                "0.1",
+                "-i",
+                str(perf_data),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        flat_text = (
+            flat_rep.stdout
+            if flat_rep.stdout.strip()
+            else (flat_rep.stdout + "\n" + flat_rep.stderr)
+        )
+        flat_headers = []
+        flat_syms = []
+        for ln in flat_text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                if any(k in s for k in ("Samples:", "Event count", "Overhead")):
+                    flat_headers.append(ln)
+                continue
+            flat_syms.append(ln)
+            if len(flat_syms) >= 40:
+                break
+
         return {
+            "flat40": "\n".join([*flat_headers, *flat_syms]),
             "top60": "\n".join(lines),
             "unresolved_kernel_frames": unresolved_kernel,
             "load": load,
@@ -390,7 +433,7 @@ def main():
 
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
-    all_cpus = sorted(os.sched_getaffinity(0))[:4]
+    all_cpus = sorted(os.sched_getaffinity(0))
     layout = cpu_layout(all_cpus, args.protocol)
     tool_cpus = helper_cpus(all_cpus, layout)
 

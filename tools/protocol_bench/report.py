@@ -221,7 +221,7 @@ def profiles(items):
         "up": "Upload (1 flow)",
         "crr": "New connections (1500 conns, c=16, 1B)",
     }
-    print("## Profile: `perf record -g` (前 60 行) 与 `strace -c -f` 系统调用计数\n")
+    print("## Profile: `perf record -g` (平铺前 40 符号 + 调用图前 60 行) 与 `strace -c -f` 系统调用计数\n")
     print(
         "- `calibox` 使用开启符号表的 release 构建（未 strip）；`concord` 为官方 `v0.1.1+3` 发布二进制（上游默认 strip 用户态符号，保留动态符号与内核态采样）。\n"
     )
@@ -289,7 +289,10 @@ def profiles(items):
                 if "perf" in case:
                     p = case["perf"]
                     extra = "（检测到未解析的 `[kernel.kallsyms] [unknown]` 内核帧）" if p.get("unresolved_kernel_frames") else ""
-                    print(f"##### `perf report` 前 60 行 — `{c}` ({proto} / {wl}){extra}\n")
+                    if p.get("flat40"):
+                        print(f"##### `perf report -g none` 平铺前 40 符号 — `{c}` ({proto} / {wl}){extra}\n")
+                        print(f"```text\n{p['flat40']}\n```\n")
+                    print(f"##### `perf report` 调用图前 60 行 — `{c}` ({proto} / {wl}){extra}\n")
                     print(f"```text\n{p['top60']}\n```\n")
 
 

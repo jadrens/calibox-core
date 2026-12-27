@@ -45,10 +45,14 @@ def cpu_layout(cpus, protocol):
         client_cpus = {cpus[1 % len(cpus)]}
         origin_cpus = {cpus[2 % len(cpus)]}
         server_cpus = set()
+    elif len(cpus) >= 5:
+        client_cpus = {cpus[1]}
+        origin_cpus = {cpus[2]}
+        server_cpus = set(cpus[3:])
     else:
         client_cpus = {cpus[1 % len(cpus)]}
         origin_cpus = {cpus[1 % len(cpus)]}
-        server_cpus = set(cpus[2:4]) if len(cpus) >= 3 else {cpus[-1]}
+        server_cpus = set(cpus[2:]) if len(cpus) >= 3 else {cpus[-1]}
     return {
         "core": core_cpus,
         "server": server_cpus,
@@ -367,6 +371,8 @@ def classify_bottleneck(kind, res, layout):
 
     if has_server and server_u >= max(0.85, core_u - 0.05):
         return False, f"server ({server_c:.2f}/{len(layout['server'])}c)"
+    if has_server and kind in ("down", "up") and server_c >= 0.92 and core_u < 0.85:
+        return False, f"server 1-flow 1-core ceiling ({server_c:.2f}c, core {core_c:.2f}c)"
     if shared_load and load_u >= max(0.85, core_u - 0.05):
         return False, f"client+origin ({client_c + origin_c:.2f}/{len(layout['client'])}c)"
     if client_u >= max(0.85, core_u - 0.05):
@@ -510,7 +516,7 @@ def main():
 
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
-    cpus = sorted(os.sched_getaffinity(0))[:4]
+    cpus = sorted(os.sched_getaffinity(0))
     cores = tuple(dict.fromkeys(args.cores))
     rows = []
 
