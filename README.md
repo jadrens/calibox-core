@@ -205,7 +205,7 @@ route:
 
 ## 性能
 
-以下 calibox-core 的数据均来自 [GitHub Actions 的同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)（2026-12-27），取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。
+除“与 Concord 比较”外，以下 calibox-core 的数据均来自 [GitHub Actions 的同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)（2026-12-27），取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。
 
 ### ADTP 与 tsubasa
 
@@ -225,17 +225,21 @@ route:
 
 ### 与 Concord 比较
 
-[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者没有在同一台机器上测过，下表是各自相对 mihomo 的变化，Concord 一列取自其[官方数据](https://github.com/concord-net/concord/blob/main/docs/performance.md)：
+[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者在同一台机器上交替运行，被测内核只用 1 个 CPU，Concord 为官方发布的 `v0.1.1+3`。整套测试跑了两次（[第一次](https://github.com/jadrens/calibox-core/actions/runs/52142932858)、[第二次](https://github.com/jadrens/calibox-core/actions/runs/52142937236)，2026-12-28），分到的机器快慢不同。下表是 calibox 相对 Concord 的变化，斜线前后分别是两次的结果：
 
-| 相对 mihomo | 直连：calibox | 直连：Concord | SS AES-128：calibox | SS AES-128：Concord |
-| --- | ---: | ---: | ---: | ---: |
-| 单连接下载吞吐 | 持平 | 持平 | +17% | **+31%** |
-| 下载 CPU（每 GB） | 持平 | −5% | −14% | −20% |
-| 每秒新建连接 | 持平 | **+37%** | +8% | **+24%** |
-| 新建连接 CPU | **−23%** | −20% | **−27%** | −15% |
-| 下载时的峰值内存 | **−54%** | −40% | **−56%** | −49% |
+| calibox 相对 Concord | 直连 | SS AES-128 |
+| --- | ---: | ---: |
+| 单连接下载吞吐 | 持平 | 持平 / **+26%** |
+| 下载 CPU（每 GB） | 持平 | 持平 / **−21%** |
+| 上传 CPU（每 GB） | 持平 | 持平 / **−29%** |
+| 每秒新建连接 | **+17% / +12%** | **+12% / +16%** |
+| 新建连接 CPU | **−13% / −14%** | **−14% / −16%** |
+| 64 字节请求的 CPU | +5% / +3% | 持平 / **−8%** |
+| 下载时的峰值内存 | **−19% / −21%** | **−20% / −19%** |
 
-两边的硬件（x86_64 与 arm64）、CPU 分配和 mihomo 版本都不同，只能看大致水平。
+- “持平”指差值的 95% 置信区间包含 0。
+- 直连转发小数据包时，calibox 每次请求多用 3%–5% 的 CPU。
+- 第一次运行的直连下载和上传，以及两次运行的 SS 上传，瓶颈都不在被测内核，所以没有列出上传吞吐。
 
 ### 吞吐和内存
 
