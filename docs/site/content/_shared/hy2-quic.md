@@ -10,7 +10,7 @@ BBR 档位．可选值为 `standard`、`aggressive` 和 `conservative`．默认�
 
 Brutal 参数．仅当拥塞控制算法为 `brutal` 或 `force-brutal` 时有效．
 
-- `up` 和 `down`：上下行速率，如 `64 Mbps`，最小为 `0.5 Mbps`．至少填写一项，使用 `force-brutal` 时必须填写 `up`．
+- `up` 和 `down`：上下行速率，如 `64 Mbps`（`1 Mbps = 125000 B/s`，纯整数为字节每秒），最小为 `65536 B/s`（约 `525 kbps`）．至少填写一项，使用 `force-brutal` 时必须填写 `up`．
 - `disable-loss-compensation`：是否关闭丢包补偿．默认为 `false`．
 
 **`cwnd`**: `integer`

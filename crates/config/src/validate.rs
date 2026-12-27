@@ -144,115 +144,38 @@ impl Config {
         Ok(())
     }
 
-    /// Fails if two listeners need the same port. Returns the UDP ports in use.
-    fn reserve_ports(&self) -> Result<Vec<PortRange<'_>>> {
-        let mut tcp_addresses = Vec::new();
-        let mut udp_addresses = Vec::new();
+    /// Fails if two listeners need the same port. Returns the reserved port map.
+    fn reserve_ports(&self) -> Result<PortTracker> {
+        let mut ports = PortTracker::default();
         if self.dns.enable {
             ensure!(self.dns.listen.port() != 0, "DNS port must be nonzero");
-            tcp_addresses.push((
+            let _ = ports.try_reserve(
                 None,
                 self.dns.listen.ip(),
+                true,
+                true,
                 self.dns.listen.port(),
-                self.dns.listen.port(),
-            ));
-            udp_addresses.push((
-                None,
-                self.dns.listen.ip(),
-                self.dns.listen.port(),
-                self.dns.listen.port(),
-            ));
+            );
         }
         for i in &self.inbounds {
-            let iface = i.node.interface_name.as_deref();
-            let (uses_tcp, uses_udp) = i.node.listen_networks();
-            if uses_tcp {
-                ensure!(
-                    reserve_port_range(
-                        &mut tcp_addresses,
-                        iface,
-                        i.listen.ip(),
-                        i.listen.port(),
-                        i.listen.port()
-                    ),
-                    "conflicting listen address {}",
-                    i.listen
-                );
-            }
-            if uses_udp {
-                ensure!(
-                    reserve_port_range(
-                        &mut udp_addresses,
-                        iface,
-                        i.listen.ip(),
-                        i.listen.port(),
-                        i.listen.port()
-                    ),
-                    "conflicting listen address {}",
-                    i.listen
-                );
-            }
-            if let Some(spec) = i.node.hop_ports() {
-                for (first, last) in parse_hop_port_ranges(spec)? {
-                    let listen_port = i.listen.port();
-                    if first <= listen_port && listen_port <= last {
-                        if first < listen_port {
-                            ensure!(
-                                reserve_port_range(
-                                    &mut udp_addresses,
-                                    iface,
-                                    i.listen.ip(),
-                                    first,
-                                    listen_port - 1
-                                ),
-                                "conflicting listen address {} (hop-ports)",
-                                i.listen
-                            );
-                        }
-                        if listen_port < last {
-                            ensure!(
-                                reserve_port_range(
-                                    &mut udp_addresses,
-                                    iface,
-                                    i.listen.ip(),
-                                    listen_port + 1,
-                                    last
-                                ),
-                                "conflicting listen address {} (hop-ports)",
-                                i.listen
-                            );
-                        }
-                    } else {
-                        ensure!(
-                            reserve_port_range(
-                                &mut udp_addresses,
-                                iface,
-                                i.listen.ip(),
-                                first,
-                                last
-                            ),
-                            "conflicting listen address {} (hop-ports)",
-                            i.listen
-                        );
-                    }
+            match ports.try_reserve_inbound(i)? {
+                Ok(()) => {}
+                Err(InboundPortConflict::Listen) => {
+                    anyhow::bail!("conflicting listen address {}", i.listen);
+                }
+                Err(InboundPortConflict::HopPorts) => {
+                    anyhow::bail!("conflicting listen address {} (hop-ports)", i.listen);
                 }
             }
         }
         if self.api.enable {
             let api = self.api.listen;
             ensure!(
-                api.port() != 0
-                    && reserve_port_range(
-                        &mut tcp_addresses,
-                        None,
-                        api.ip(),
-                        api.port(),
-                        api.port()
-                    ),
+                api.port() != 0 && ports.try_reserve(None, api.ip(), true, false, api.port()),
                 "invalid API listen address"
             );
         }
-        Ok(udp_addresses)
+        Ok(ports)
     }
 
     /// Decides which modes every `adtp-ftcp` node may try with these privileges. `auto` also
@@ -260,7 +183,7 @@ impl Config {
     /// was left out and why.
     pub fn settle_ftcp_modes(&mut self, caps: &Capabilities) -> Result<Vec<String>> {
         let tun_taken = self.ftcp_tun_conflicts()?;
-        let udp_ports = self.reserve_ports()?;
+        let ports = self.reserve_ports()?;
         let mut settled = Vec::new();
         let mut notes = Vec::new();
         for (key, node) in self.nodes() {
@@ -276,8 +199,7 @@ impl Config {
                     let inbound = &self.inbounds[i];
                     let port = inbound.listen.port();
                     let iface = node.interface_name.as_deref();
-                    let range = (iface, inbound.listen.ip(), port, port);
-                    udp_ports.iter().any(|other| ports_collide(other, &range))
+                    ports.has_udp_conflict(iface, inbound.listen.ip(), port, port)
                 }
                 NodeKey::Outbound(_) => false,
             };
@@ -611,26 +533,158 @@ fn interfaces_collide(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-/// The interface, the address, and the first and last port.
-type PortRange<'a> = (Option<&'a str>, std::net::IpAddr, u16, u16);
-
-fn ports_collide(a: &PortRange<'_>, b: &PortRange<'_>) -> bool {
-    a.2 <= b.3 && b.2 <= a.3 && interfaces_collide(a.0, b.0) && ips_collide(a.1, b.1)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundPortConflict {
+    Listen,
+    HopPorts,
 }
 
-fn reserve_port_range<'a>(
-    existing: &mut Vec<PortRange<'a>>,
-    iface: Option<&'a str>,
+struct PortRange {
+    iface: Option<String>,
+    ip: std::net::IpAddr,
+    first: u16,
+    last: u16,
+}
+
+/// Tracks reserved TCP and UDP listen port ranges across interfaces and IP addresses.
+#[derive(Default)]
+pub struct PortTracker {
+    tcp: Vec<PortRange>,
+    udp: Vec<PortRange>,
+}
+
+impl PortTracker {
+    pub fn has_tcp_conflict(
+        &self,
+        iface: Option<&str>,
+        ip: std::net::IpAddr,
+        first: u16,
+        last: u16,
+    ) -> bool {
+        range_conflicts(&self.tcp, iface, ip, first, last)
+    }
+
+    pub fn has_udp_conflict(
+        &self,
+        iface: Option<&str>,
+        ip: std::net::IpAddr,
+        first: u16,
+        last: u16,
+    ) -> bool {
+        range_conflicts(&self.udp, iface, ip, first, last)
+    }
+
+    pub fn try_reserve(
+        &mut self,
+        iface: Option<&str>,
+        ip: std::net::IpAddr,
+        uses_tcp: bool,
+        uses_udp: bool,
+        port: u16,
+    ) -> bool {
+        if uses_tcp && self.has_tcp_conflict(iface, ip, port, port) {
+            return false;
+        }
+        if uses_udp && self.has_udp_conflict(iface, ip, port, port) {
+            return false;
+        }
+        if uses_tcp {
+            self.tcp.push(PortRange {
+                iface: iface.map(str::to_owned),
+                ip,
+                first: port,
+                last: port,
+            });
+        }
+        if uses_udp {
+            self.udp.push(PortRange {
+                iface: iface.map(str::to_owned),
+                ip,
+                first: port,
+                last: port,
+            });
+        }
+        true
+    }
+
+    pub fn try_reserve_inbound(
+        &mut self,
+        inbound: &Inbound,
+    ) -> Result<std::result::Result<(), InboundPortConflict>> {
+        let iface = inbound.node.interface_name.as_deref();
+        let ip = inbound.listen.ip();
+        let listen_port = inbound.listen.port();
+        let (uses_tcp, uses_udp) = inbound.node.listen_networks();
+
+        let mut hop_subranges = Vec::new();
+        if let Some(spec) = inbound.node.hop_ports() {
+            for (first, last) in parse_hop_port_ranges(spec)? {
+                if first <= listen_port && listen_port <= last {
+                    if first < listen_port {
+                        hop_subranges.push((first, listen_port - 1));
+                    }
+                    if listen_port < last {
+                        hop_subranges.push((listen_port + 1, last));
+                    }
+                } else {
+                    hop_subranges.push((first, last));
+                }
+            }
+        }
+
+        if (uses_tcp && self.has_tcp_conflict(iface, ip, listen_port, listen_port))
+            || (uses_udp && self.has_udp_conflict(iface, ip, listen_port, listen_port))
+        {
+            return Ok(Err(InboundPortConflict::Listen));
+        }
+        if hop_subranges
+            .iter()
+            .any(|&(first, last)| self.has_udp_conflict(iface, ip, first, last))
+        {
+            return Ok(Err(InboundPortConflict::HopPorts));
+        }
+
+        if uses_tcp {
+            self.tcp.push(PortRange {
+                iface: iface.map(str::to_owned),
+                ip,
+                first: listen_port,
+                last: listen_port,
+            });
+        }
+        if uses_udp {
+            self.udp.push(PortRange {
+                iface: iface.map(str::to_owned),
+                ip,
+                first: listen_port,
+                last: listen_port,
+            });
+        }
+        for (first, last) in hop_subranges {
+            self.udp.push(PortRange {
+                iface: iface.map(str::to_owned),
+                ip,
+                first,
+                last,
+            });
+        }
+        Ok(Ok(()))
+    }
+}
+
+fn range_conflicts(
+    existing: &[PortRange],
+    iface: Option<&str>,
     ip: std::net::IpAddr,
     first: u16,
     last: u16,
 ) -> bool {
-    let range = (iface, ip, first, last);
-    if existing.iter().any(|other| ports_collide(other, &range)) {
-        return false;
-    }
-    existing.push(range);
-    true
+    existing.iter().any(|other| {
+        other.first <= last
+            && first <= other.last
+            && interfaces_collide(other.iface.as_deref(), iface)
+            && ips_collide(other.ip, ip)
+    })
 }
 
 fn parse_hop_port_ranges(spec: &str) -> Result<Vec<(u16, u16)>> {
