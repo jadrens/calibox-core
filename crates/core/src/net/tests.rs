@@ -9,6 +9,8 @@ mod net_tests {
     use super::super::PRESSURE_LOCK;
     use super::*;
     use crate::net::io::{accept_error_is_fatal, pressure, record_result, resolve_udp_buffer_size};
+    #[cfg(windows)]
+    use crate::net::socket::set_unicast_interface;
 
     #[cfg(unix)]
     #[test]
@@ -329,6 +331,97 @@ mod net_tests {
         let res = tokio::time::timeout(Duration::from_millis(200), sock.recv_from(&mut buf)).await;
         // Must time out cleanly rather than returning WSAECONNRESET (10054).
         assert!(res.is_err(), "expected clean timeout, got {res:?}");
+    }
+
+    #[cfg(windows)]
+    const WINDOWS_LOOPBACK: Option<u32> = Some(1);
+    /// Fails with WSAEADDRNOTAVAIL, like the index of a card without that address family.
+    #[cfg(windows)]
+    const WINDOWS_NO_INTERFACE: Option<u32> = Some(0x00ff_fff0);
+
+    #[cfg(windows)]
+    fn windows_socket(ipv6: bool, only_v6: bool, kind: socket2::Type) -> socket2::Socket {
+        let domain = if ipv6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let socket = socket2::Socket::new(domain, kind, None).unwrap();
+        if ipv6 {
+            socket.set_only_v6(only_v6).unwrap();
+        }
+        socket
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_interface_fails_only_for_the_family_of_the_socket() {
+        let (lo, none) = (WINDOWS_LOOPBACK, WINDOWS_NO_INTERFACE);
+        for kind in [socket2::Type::STREAM, socket2::Type::DGRAM] {
+            // (IPv6, only IPv6, index for IPv4, index for IPv6, works)
+            for (ipv6, only_v6, v4, v6, works) in [
+                (false, false, lo, none, true),
+                (false, false, none, lo, false),
+                (true, true, none, lo, true),
+                (true, true, lo, none, false),
+                (true, false, lo, lo, true),
+                (true, false, none, lo, false),
+                (true, false, lo, none, false),
+            ] {
+                let socket = windows_socket(ipv6, only_v6, kind);
+                let result = set_unicast_interface(&socket, v4, v6);
+                let expected = if works { None } else { Some(10049) };
+                assert_eq!(
+                    result.err().map(|err| err.raw_os_error().unwrap()),
+                    expected,
+                    "{kind:?} ipv6={ipv6} only_v6={only_v6} v4={v4:?} v6={v6:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sockets_connect_through_their_interface() {
+        let (lo, none) = (WINDOWS_LOOPBACK, WINDOWS_NO_INTERFACE);
+        for (listen, target, ipv6, v4, v6) in [
+            ("127.0.0.1:0", "127.0.0.1", false, lo, none),
+            ("[::1]:0", "::1", true, none, lo),
+            ("127.0.0.1:0", "::ffff:127.0.0.1", true, lo, lo),
+        ] {
+            let listener = std::net::TcpListener::bind(listen).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let target = SocketAddr::new(target.parse().unwrap(), port);
+            let socket = windows_socket(ipv6, v4 == none, socket2::Type::STREAM);
+            set_unicast_interface(&socket, v4, v6).unwrap();
+            socket.connect(&target.into()).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_interface_name_connects_over_loopback() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        let bind = BindOptions::default().with_interface(Some("loopback_0"));
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            connect_addresses_with_bind(&[addr], false, None, &bind)
+                .await
+                .unwrap();
+
+            let server = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+            let client = udp_socket_with_bind(ip.is_ipv4(), &bind).unwrap();
+            client
+                .send_to(b"ping", server.local_addr().unwrap())
+                .unwrap();
+            let mut buf = [0u8; 8];
+            let (n, _) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+        }
     }
 
     #[test]
