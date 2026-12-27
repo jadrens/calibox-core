@@ -27,7 +27,7 @@ outbounds:                                      # 默认：[]，只有 DIRECT �
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/outbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/outbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/outbounds/tuic/) |
-| `vless` | [VLESS](/docs/config/outbounds/vless/) |
+| `vless` | [VLESS](/docs/config/outbounds/vless/)，包括 REALITY 和 [DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls) |
 | `lfp` | [LFP](/docs/config/outbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
 | `tsubasa` | [Tsubasa](/docs/config/outbounds/tsubasa/) |

@@ -28,6 +28,39 @@ tag: outbounds
         <!-- quote: yaml-reality-client -->
 ```
 
+```yaml typical dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # Same as on the server
+```
+
+```yaml full dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        # Other options are those of reality
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # Same as on the server
+            max-ech: 240                        # Largest ECH payload after splicing, in bytes. Default: 240
+            ech-overflow: reality-chrome        # reality-chrome | ignore. Default: reality-chrome
+```
+
 ```yaml typical tls
 <!-- quote: yaml-vless-outbound-typical -->
     transport:
@@ -266,7 +299,7 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 | `type` | Use |
 | --- | --- |
-| [`reality`](#type-reality) | Borrows a real site's TLS handshake, so no certificate is needed. Works with Xray. DirTLS can be turned on when both ends run Calibox |
+| [`reality`](#type-reality) | Borrows a real site's TLS handshake, so no certificate is needed. Works with Xray. [DirTLS can be turned on](/docs/protocols/dirtls/#turn-on-dirtls) when both ends run Calibox |
 | [`tls`](#type-tls) | Ordinary TLS |
 | [`ws`](#type-ws) | WebSocket without TLS |
 | [`wss`](#type-wss) | WebSocket over TLS |

@@ -28,7 +28,7 @@ A list of inbound listeners. Required. Must not be empty. Unknown fields are rej
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/inbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/inbounds/tuic/) |
-| `vless` | [VLESS](/docs/config/inbounds/vless/) |
+| `vless` | [VLESS](/docs/config/inbounds/vless/), with REALITY and [DirTLS](/docs/protocols/dirtls/#turn-on-dirtls) |
 | `lfp` | [LFP](/docs/config/inbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
 | `tsubasa` | [Tsubasa](/docs/config/inbounds/tsubasa/) |
