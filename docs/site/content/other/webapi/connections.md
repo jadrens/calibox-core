@@ -40,12 +40,18 @@ tag: API
         "sourceIP": "127.0.0.1",
         "sourcePort": "47660",
         "host": "api.example.org",
-        "destinationIP": "",
+        "destinationIP": "192.0.2.10",
         "destinationPort": "80",
         "sniffHost": "",
         "process": "curl",
         "processPath": "/usr/bin/curl",
-        "uid": 1000
+        "uid": 1000,
+        "gid": 1000,
+        "mark": null,
+        "user": null,
+        "protocol": "http",
+        "asn": 64500,
+        "asName": "Example Net"
       }
     }
   ]
@@ -65,9 +71,13 @@ tag: API
 | `metadata.type`、`metadata.inboundName` | 入站名称 |
 | `metadata.sourceIP`、`sourcePort` | 客户端的地址 |
 | `metadata.host`、`destinationPort` | 目标的域名或 IP，以及端口 |
-| `metadata.destinationIP` | `host` 是 IP 时为目标地址，否则为空 |
+| `metadata.destinationIP` | 目标的 IP．`host` 是域名且没有规则解析过它时为空 |
 | `metadata.sniffHost` | [嗅探器](/docs/config/sniffer/)得到的域名．未找到，或因没有规则需要而未读取时为空 |
 | `metadata.process`、`processPath`、`uid` | 发起连接的应用．未知或[未查询](/docs/config/perf/#perf-route)时为空或 `null` |
+| `metadata.gid`、`mark` | 套接字的组 ID 和标记．未知或未查询时为 `null` |
+| `metadata.user` | 流量计入的用户，或 `null` |
+| `metadata.protocol` | [识别](/docs/config/perf/#find-protocol)出的协议，如 `tls`．没有规则需要且 `find-protocol` 不是 `always` 时为 `null` |
+| `metadata.asn`、`asName` | `destinationIP` 所属的自治系统．需要已加载 ASN 数据，即 [`load-asndata`](/docs/config/perf/#load-asndata) 为 `always`，或已有规则用过它 |
 
 `interval` 超出范围时返回 `400`，普通 HTTP 请求也一样．`stats.connections` 和 `stats.apps` 都关闭时，不列出连接．
 

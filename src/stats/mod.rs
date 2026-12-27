@@ -117,13 +117,16 @@ pub struct Decision {
     pub seen: Seen,
 }
 
-/// What else is known, for the capture.
-#[derive(Clone, Copy, Debug, Default)]
+/// What else is known about a connection, only to show it.
+#[derive(Clone, Debug, Default)]
 pub struct Seen {
     pub gid: Option<u32>,
     pub mark: Option<u32>,
     pub protocol: Option<&'static str>,
     pub ip: Option<std::net::IpAddr>,
+    /// The autonomous system of `ip`.
+    pub asn: Option<u32>,
+    pub as_name: Option<String>,
 }
 
 /// With `proxy-relookup`, the destination depends on the outbound.
@@ -190,6 +193,7 @@ impl Connection {
             .target
             .host
             .ip()
+            .or(self.route.seen.ip)
             .map_or_else(String::new, |ip| ip.to_string());
         json!({
             "id": id.to_string(),
@@ -200,6 +204,12 @@ impl Connection {
                 "process": self.route.process.as_deref().unwrap_or_default(),
                 "processPath": self.route.path.as_ref().and_then(|p| p.to_str()).unwrap_or_default(),
                 "uid": self.route.uid,
+                "gid": self.route.seen.gid,
+                "mark": self.route.seen.mark,
+                "user": self.route.user_name.as_deref(),
+                "protocol": self.route.seen.protocol,
+                "asn": self.route.seen.asn,
+                "asName": self.route.seen.as_name,
                 "inboundName": self.flow.origin.client.inbound,
                 "host": self.flow.target.host.text(),
                 "destinationIP": destination_ip,

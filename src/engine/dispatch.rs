@@ -709,11 +709,15 @@ impl Dispatcher {
             }
             calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
         }
+        let system = route_ip.and_then(|ip| self.router.autonomous_system(ip));
+        let (asn, as_name) = system.unzip();
         let seen = Seen {
             gid: owner.gid,
             mark: owner.mark,
             protocol,
             ip: route_ip,
+            asn,
+            as_name: as_name.flatten(),
         };
         Ok(Decision {
             chains,
@@ -756,9 +760,7 @@ impl Dispatcher {
         network: &'static str,
         end: Arc<End>,
     ) -> ConnectionGuard {
-        let seen = decision.seen;
-        let system = seen.ip.and_then(|ip| self.router.autonomous_system(ip));
-        let (asn, as_name) = system.unzip();
+        let seen = &decision.seen;
         let rule = decision.rule.as_ref().map(|rule| match &*rule.payload {
             "" => rule.kind.clone(),
             payload => format!("{}:{payload}", rule.kind),
@@ -776,8 +778,8 @@ impl Dispatcher {
             "mark": seen.mark,
             "protocol": seen.protocol,
             "destination_ip": seen.ip,
-            "asn": asn,
-            "as_name": as_name.flatten(),
+            "asn": seen.asn,
+            "as_name": seen.as_name,
         }));
         ConnectionGuard::new(
             capture.store().clone(),

@@ -40,12 +40,18 @@ Returns the active connections and the traffic totals. A normal HTTP request get
         "sourceIP": "127.0.0.1",
         "sourcePort": "47660",
         "host": "api.example.org",
-        "destinationIP": "",
+        "destinationIP": "192.0.2.10",
         "destinationPort": "80",
         "sniffHost": "",
         "process": "curl",
         "processPath": "/usr/bin/curl",
-        "uid": 1000
+        "uid": 1000,
+        "gid": 1000,
+        "mark": null,
+        "user": null,
+        "protocol": "http",
+        "asn": 64500,
+        "asName": "Example Net"
       }
     }
   ]
@@ -65,9 +71,13 @@ Returns the active connections and the traffic totals. A normal HTTP request get
 | `metadata.type`, `metadata.inboundName` | Name of the inbound |
 | `metadata.sourceIP`, `sourcePort` | Address of the client |
 | `metadata.host`, `destinationPort` | Destination, a domain or an IP, and its port |
-| `metadata.destinationIP` | Destination if `host` is an IP, otherwise empty |
+| `metadata.destinationIP` | IP address of the destination. Empty if `host` is a domain that no rule resolved |
 | `metadata.sniffHost` | Domain found by the [sniffer](/docs/config/sniffer/). Empty if none was found, or if it was not read because no rule needed it |
 | `metadata.process`, `processPath`, `uid` | The app that opened the connection. Empty or `null` if unknown or [not looked up](/docs/config/perf/#perf-route) |
+| `metadata.gid`, `mark` | Group ID and mark of the socket. `null` if unknown or not looked up |
+| `metadata.user` | The user that the traffic counts for, or `null` |
+| `metadata.protocol` | The [detected](/docs/config/perf/#find-protocol) protocol, such as `tls`. `null` if no rule needs it and `find-protocol` is not `always` |
+| `metadata.asn`, `asName` | The autonomous system of `destinationIP`. Needs loaded ASN data: [`load-asndata`](/docs/config/perf/#load-asndata) is `always`, or a rule has used it |
 
 An `interval` out of range gives `400`, also without a WebSocket. With both `stats.connections` and `stats.apps` off, connections are not listed.
 

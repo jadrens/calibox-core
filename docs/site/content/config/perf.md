@@ -347,7 +347,7 @@ perf:
 - 如果连接的目标是 [Fake-IP](/docs/config/dns/)，且其域名已经无法查到，则始终在匹配规则之前读取．
 - `sniffer.enable: false` 时，无论此项为何值都不会读取．
 - `global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会识别．
-- `log-level: debug` 时，协议会写入日志．Web 面板和 API 不显示协议．
+- `log-level: debug` 时，协议会写入日志．[连接接口](/docs/other/webapi/connections/)也会返回协议．
 
 **`find-server-first-protocol`**: `string`
 
@@ -355,7 +355,7 @@ perf:
 
 **`load-asndata`**: `string`
 
-何时加载 [ASN 数据库](/docs/config/route/#asn-shu-ju-ku)．默认为 `on-demand`．
+何时加载 [ASN 数据库](/docs/config/route/#asn-shu-ju-ku)．默认为 `on-demand`．设为 `always` 时，即使没有规则使用，也会加载已有的数据库，用于在连接和抓包记录中显示目标的 ASN．
 
 **`load-geoip`**: `string`
 

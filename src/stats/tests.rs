@@ -721,3 +721,33 @@ fn runtime_scope_leaves_out_stored_totals() {
         next.detailed_stats()["uploadTotal"]
     );
 }
+
+#[test]
+fn connections_show_all_that_was_looked_up() {
+    let stats = Arc::new(Stats::default());
+    let mut route = decision("DIRECT");
+    route.seen = Seen {
+        gid: Some(100),
+        mark: Some(7),
+        protocol: Some("tls"),
+        ip: Some("192.0.2.9".parse().unwrap()),
+        asn: Some(64500),
+        as_name: Some("Example Net".into()),
+    };
+    let mut flow = flow();
+    flow.target.host = "example.org".into();
+    let _meter = stats.open(flow, route, "tcp");
+    let snapshot = stats.connections();
+    let metadata = &snapshot["connections"][0]["metadata"];
+    assert_eq!(metadata["host"], "example.org");
+    assert_eq!(metadata["destinationIP"], "192.0.2.9");
+    assert_eq!(metadata["protocol"], "tls");
+    assert_eq!(
+        (&metadata["gid"], &metadata["mark"]),
+        (&json!(100), &json!(7))
+    );
+    assert_eq!(
+        (&metadata["asn"], &metadata["asName"]),
+        (&json!(64500), &json!("Example Net"))
+    );
+}
