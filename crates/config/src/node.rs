@@ -155,6 +155,13 @@ impl Node {
             );
             return (adtp.fake_tcp, !adtp.fake_tcp || driver);
         }
+        if self.kind == "tsubasa" {
+            return match self.tsubasa_transport().ok().flatten() {
+                Some("faketcp") => (true, false),
+                Some("auto") => (true, true),
+                _ => (false, true),
+            };
+        }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {
             Network::Tcp => (true, false),
             Network::Udp => (false, true),
@@ -227,6 +234,62 @@ impl Node {
 
     pub fn uses_adtp_transport(&self) -> bool {
         self.adtp_transport().is_some()
+    }
+
+    /// Returns the configured `transport` string (`"udp"`, `"faketcp"`, or `"auto"`) for a
+    /// `tsubasa` node, or `Ok(None)` for all other protocols.
+    pub fn tsubasa_transport(&self) -> Result<Option<&str>> {
+        if self.kind != "tsubasa" {
+            return Ok(None);
+        }
+        match self.options.get("transport") {
+            None => Ok(Some("udp")),
+            Some(Value::String(s)) if matches!(s.as_str(), "udp" | "faketcp" | "auto") => {
+                Ok(Some(s.as_str()))
+            }
+            Some(_) => anyhow::bail!(
+                "tsubasa '{}' transport must be 'udp', 'faketcp', or 'auto'",
+                self.name
+            ),
+        }
+    }
+
+    pub(crate) fn validate_tsubasa(&self, inbound: bool) -> Result<()> {
+        let Some(transport) = self.tsubasa_transport()? else {
+            return Ok(());
+        };
+        if inbound {
+            #[cfg(not(target_os = "linux"))]
+            ensure!(
+                transport == "udp",
+                "tsubasa inbound '{}' transport '{}' is only supported on Linux",
+                self.name,
+                transport
+            );
+        } else {
+            ensure!(
+                self.dialer_proxy.is_none(),
+                "tsubasa outbound '{}' does not support dialer-proxy",
+                self.name
+            );
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+            ensure!(
+                transport != "faketcp",
+                "tsubasa outbound '{}' transport 'faketcp' is only supported on Linux and Windows x86_64",
+                self.name
+            );
+        }
+        let _ = transport;
+        Ok(())
+    }
+
+    pub fn set_tsubasa_transport_udp(&mut self) -> bool {
+        if self.kind != "tsubasa" {
+            return false;
+        }
+        self.options
+            .insert("transport".into(), Value::String("udp".into()));
+        true
     }
 
     fn transport_config(&self) -> Option<&Map<String, Value>> {

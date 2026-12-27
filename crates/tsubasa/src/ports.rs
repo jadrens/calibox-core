@@ -382,22 +382,30 @@ impl BatchSocket {
         sock: &tokio::net::UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, usize)> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::mem::ManuallyDrop;
-            use std::os::fd::{AsRawFd, FromRawFd};
+        loop {
+            let res = {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::mem::ManuallyDrop;
+                    use std::os::fd::{AsRawFd, FromRawFd};
 
-            sock.async_io(tokio::io::Interest::READABLE, || {
-                let borrowed =
-                    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
-                recv_gro_linux(&borrowed, buf, true).map(|(n, addr, seg)| (n, addr.unwrap(), seg))
-            })
-            .await
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (n, addr) = sock.recv_from(buf).await?;
-            Ok((n, addr, 0))
+                    sock.async_io(tokio::io::Interest::READABLE, || {
+                        let borrowed =
+                            ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                        recv_gro_linux(&borrowed, buf, true)
+                            .map(|(n, addr, seg)| (n, addr.unwrap(), seg))
+                    })
+                    .await
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    sock.recv_from(buf).await.map(|(n, addr)| (n, addr, 0))
+                }
+            };
+            match res {
+                Err(err) if crate::mtu::is_msg_size_err(&err) => continue,
+                other => return other,
+            }
         }
     }
 
@@ -407,22 +415,29 @@ impl BatchSocket {
         sock: &tokio::net::UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, usize)> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::mem::ManuallyDrop;
-            use std::os::fd::{AsRawFd, FromRawFd};
+        loop {
+            let res = {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::mem::ManuallyDrop;
+                    use std::os::fd::{AsRawFd, FromRawFd};
 
-            sock.async_io(tokio::io::Interest::READABLE, || {
-                let borrowed =
-                    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
-                recv_gro_linux(&borrowed, buf, false).map(|(n, _, seg)| (n, seg))
-            })
-            .await
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let n = sock.recv(buf).await?;
-            Ok((n, 0))
+                    sock.async_io(tokio::io::Interest::READABLE, || {
+                        let borrowed =
+                            ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                        recv_gro_linux(&borrowed, buf, false).map(|(n, _, seg)| (n, seg))
+                    })
+                    .await
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    sock.recv(buf).await.map(|n| (n, 0))
+                }
+            };
+            match res {
+                Err(err) if crate::mtu::is_msg_size_err(&err) => continue,
+                other => return other,
+            }
         }
     }
 }

@@ -534,6 +534,15 @@ inbounds:                                       # Inbound listener list (at leas
   #       - cert-file: ./certs/fullchain.pem    # Certificate chain PEM path (or inline cert)
   #         key-file: ./certs/key.pem           # Private key PEM path (or inline key)
 
+  # - name: local-tsubasa                       # [optional] Tsubasa v2 inbound (requires --features tsubasa build)
+  #   type: tsubasa                             # Inbound type: tsubasa
+  #   listen: '0.0.0.0:443'                     # Listen address (UDP / Linux FakeTCP)
+  #   password: '<shared password>'             # Shared password (or users: [{ name, password }])
+  #   transport: auto                           # Transport: udp (default) | faketcp | auto (faketcp/auto Linux only) [needs CAP_NET_RAW + CAP_NET_ADMIN]
+  #   look: quic                                # Mimicry mode: none (default) | quic | tls (server auto-detects client framing)
+  #   look-site: 'cover.example.org:443'        # [optional] Cover target for stranger UDP/TCP connections (defaults to learned public SNI:443)
+  #   allow-udp: true                           # Whether to relay inner UDP (default true)
+
   # - name: local-wg                            # [optional] WireGuard inbound (runs in user space, no network interface)
   #   type: wireguard                           # Inbound type: wireguard
   #   listen: '0.0.0.0:51820'                   # Listen address (UDP)
@@ -1005,6 +1014,16 @@ outbounds:                                      # Outbound node list (DIRECT and
   #     # disable-cert-verify: false            # [optional] Skip server certificate verification (default false)
   #     # disable-sni: false                    # [optional] Do not send the TLS SNI extension (default false)
   #     # pin-sha256: '<leaf SHA-256 hex>'      # [optional] Also pin the leaf certificate SHA-256 fingerprint (string or list)
+
+  # - name: upstream-tsubasa                    # [optional] Tsubasa v2 outbound (requires --features tsubasa build)
+  #   type: tsubasa                             # Outbound type: tsubasa
+  #   server: edge.example.org                  # Upstream server domain or IP
+  #   port: 443                                 # Upstream server port
+  #   password: '<shared password>'             # Shared password
+  #   transport: auto                           # Transport: udp (default) | faketcp | auto (faketcp on Linux and Windows x86_64)
+  #   look: quic                                # Mimicry mode: none (default) | quic | tls
+  #   look-name: cover.example.org              # [optional] SNI sent in mimic handshakes (defaults to server)
+  #   allow-udp: true                           # Whether to enable UDP (default true)
 
   # - name: upstream-wg                         # [optional] WireGuard outbound (runs in user space, no network interface)
   #   type: wireguard                           # Outbound type: wireguard
