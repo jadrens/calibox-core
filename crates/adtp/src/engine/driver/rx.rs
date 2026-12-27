@@ -7,7 +7,7 @@ use crate::clock::Instant;
 use crate::config::FecPolicy;
 use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq_of_wire_pn};
 use crate::mux::CONN_ERR_STREAM_LIMIT;
-use crate::optimizer::{OBS_WINDOW_MAX_US, UtilityObservation};
+use crate::optimizer::{MAX_DATAGRAM_REPAIRS, OBS_WINDOW_MAX_US, UtilityObservation};
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, PacketHeader, PacketType, decode_frames,
     decode_frames_bytes, open_data_packet_bytes,
@@ -720,7 +720,8 @@ impl ConnDriver {
                         FecPolicy::Fixed => *fec_fixed_redundancy_bps,
                         FecPolicy::Auto => (optimizer.repair_share() * 10_000.0)
                             .round()
-                            .clamp(0.0, 6500.0) as u16,
+                            .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
+                            as u16,
                     };
                     if target_bps.abs_diff(*last_redundancy_bps) >= 50
                         || (target_bps == 0 && *last_redundancy_bps != 0)

@@ -37,6 +37,8 @@ pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 /// Capability bit: relay hop status reporting.
 pub const CAP_HOPS: u64 = 1 << 6;
+/// Capability bit: tsubasa 312 framing & TCP batch coalescing (`PROTOCOL.md` §3.3 / §9 bit 15).
+pub const CAP_312: u64 = 1 << 15;
 /// Capability bit: distinct X25519 keys in hybrid and standalone `key_share` entries.
 pub const CAP_TWO_KEYS: u64 = 1 << 16;
 /// Capability bit: TLS 1.3 handshake answer over FakeTCP may be cut at any segment boundary.

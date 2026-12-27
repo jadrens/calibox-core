@@ -11,7 +11,7 @@ How lost packets are recovered. Default value is `fec`. Available values:
 
 **`dial`**: `integer`
 
-The balance between residual loss and throughput. Default value is `0`. The valid range is `-100 to 100`. Values `< 0` lower residual loss, and values `> 0` favor throughput. A non-zero value is only valid in `fec` mode.
+The balance between residual loss and throughput. Default value is `0`. The valid range is `-100 to 100`. Values `< 0` lower residual loss and repair UDP datagrams sooner, and values `> 0` favor throughput. A non-zero value is only valid in `fec` mode.
 
 **`startup`**: `string`
 

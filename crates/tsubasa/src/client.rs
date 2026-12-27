@@ -35,8 +35,8 @@ use tokio::time::timeout;
 
 use crate::autowire::{AUTO_EVERY, AutoAct, AutoIn, AutoWire};
 use crate::crypto::{
-    CAP_ANY_CUT, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, MAX_PATHS, Psk,
-    Session, client_hello, is_handshake_init,
+    CAP_312, CAP_ANY_CUT, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, MAX_PATHS,
+    Psk, Session, client_hello, is_handshake_init,
 };
 use crate::faketcp::{self, ClientConn};
 use crate::hellos::Hellos;
@@ -72,8 +72,25 @@ const REPORT_TICK: Duration = Duration::from_millis(20);
 const PATH_MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const HOP_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const SILENCE_THRESHOLD: Duration = Duration::from_millis(3500);
+const UDP_PROBE_REPLY_WAIT: Duration = Duration::from_millis(500);
 const LOOK_SETTINGS_PAD: usize = 73;
 const UDP_PREFIX: &str = "udp:";
+
+struct ProbeFlagGuard<'a>(&'a AtomicBool);
+
+impl<'a> ProbeFlagGuard<'a> {
+    fn try_enter(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for ProbeFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -165,6 +182,7 @@ struct ActiveHop {
     started_on_faketcp: bool,
     udp_paths: AtomicU8,
     probing_tcp: AtomicBool,
+    probing_udp: AtomicBool,
 }
 
 impl ActiveHop {
@@ -197,20 +215,13 @@ impl ActiveHop {
             started_on_faketcp,
             udp_paths: AtomicU8::new(u8::from(!started_on_faketcp)),
             probing_tcp: AtomicBool::new(false),
+            probing_udp: AtomicBool::new(false),
         }
     }
 
     fn socket_for_path(&self, path: u8) -> Option<PathSocket> {
         let idx = (path as usize).min(MAX_PATHS - 1);
-        if let Some(sock) = self.sockets[idx].read().clone() {
-            return Some(sock);
-        }
-        for slot in &self.sockets {
-            if let Some(sock) = slot.read().clone() {
-                return Some(sock);
-            }
-        }
-        None
+        self.sockets[idx].read().clone()
     }
 
     fn try_send_on(&self, path: u8, wire: &[u8]) {
@@ -945,7 +956,7 @@ impl Outbound {
                             _ => {}
                         }
                         if outcome.report_due
-                            && let Ok(Some(rep)) = o_link.seal_report(now)
+                            && let Ok(Some(rep)) = o_link.seal_report_on(outcome.path, now)
                         {
                             let _ = o_sock.try_send(&rep);
                         }
@@ -1402,16 +1413,17 @@ impl Outbound {
                     &conn, caps, look_name, server_key, one_key, returns, first_wait,
                 )
                 .await?;
-            return Ok((conn, sess, WireShaper::TlsRecord(Arc::new(rs)), rtt, true));
+            let joined = sess.peer_announced(CAP_312);
+            return Ok((conn, sess, WireShaper::TlsRecord(Arc::new(rs)), rtt, joined));
         }
 
-        let joined = self
+        let has_tls_obfs = self
             .tcp_obfs
             .as_ref()
             .is_some_and(|o| o.mode() == ObfsMode::Tls);
         let path_sock = PathSocket::FakeTcp {
             conn: Arc::clone(&conn),
-            joined,
+            joined: false,
         };
         let (sess, rtt) = handshake_plain_over(
             &path_sock,
@@ -1425,6 +1437,7 @@ impl Outbound {
             Some(o) => WireShaper::Obfs(Arc::clone(o)),
             None => WireShaper::None,
         };
+        let joined = has_tls_obfs && sess.peer_announced(CAP_312);
         Ok((conn, sess, shaper, rtt, joined))
     }
 
@@ -1589,9 +1602,10 @@ impl Outbound {
                 tokio::select! {
                     () = report_conn.wait_closed() => break,
                     _ = report_tick.tick() => {
-                        if report_hop.link.report_owed() {
-                            let path = report_hop.link.active_path();
-                            if let Ok(Some(rep)) = report_hop.link.seal_report_on(path, Instant::now()) {
+                        if report_hop.link.report_owed()
+                            && let Ok(reps) = report_hop.link.seal_owed_reports(Instant::now())
+                        {
+                            for (path, rep) in reps {
                                 report_hop.try_send_on(path, &rep);
                             }
                         }
@@ -1601,6 +1615,77 @@ impl Outbound {
         });
         *hop.tasks.lock() = vec![report_task];
     }
+}
+
+fn apply_client_outcome(
+    outcome: crate::link::OpenOutcome,
+    recv_link: &Arc<Link>,
+    recv_hop: &Arc<ActiveHop>,
+    recv_sock: &PathSocket,
+    path: u8,
+    recv_conn: &Arc<StreamConn>,
+    sel: &Arc<PortSelector>,
+    primary_port: u16,
+    token: u32,
+    now: Instant,
+) -> Option<Vec<Vec<u8>>> {
+    if let Some(ports) = outcome.declared_ports {
+        sel.set_ports(ports);
+    }
+    if let Some((win, largest)) = outcome.declared_sizes {
+        let mut params = recv_link.sizing();
+        if largest > 0 {
+            params.max_wire = params.max_wire.min(largest as usize);
+        }
+        if win.is_active() {
+            params.win = win;
+        }
+        recv_link.set_sizing(params);
+    }
+    let (loss, known) = recv_link.path_estimator(outcome.path).loss();
+    if known {
+        sel.record_outcome(primary_port, loss, true);
+    }
+    let mut probes = None;
+    match outcome.event {
+        LinkEvent::Stream { token: t, data } if t == token => {
+            recv_conn.receive(&data);
+        }
+        LinkEvent::ProbeReq { round, specs } => {
+            let mut burst = Vec::new();
+            for spec in specs {
+                for _ in 0..spec.count {
+                    if let Ok(probe) = recv_link.seal_probe_on(
+                        outcome.path,
+                        round,
+                        spec.size as usize,
+                        Instant::now(),
+                    ) {
+                        burst.push(probe);
+                    }
+                }
+            }
+            if !burst.is_empty() {
+                probes = Some(burst);
+            }
+        }
+        LinkEvent::Keepalive
+        | LinkEvent::None
+        | LinkEvent::Stream { .. }
+        | LinkEvent::Data { .. }
+        | LinkEvent::Probe { .. }
+        | LinkEvent::Kem(_) => {}
+    }
+    if outcome.report_due
+        && let Ok(Some(rep)) = recv_link.seal_report_on(outcome.path, now)
+    {
+        if outcome.path == path {
+            let _ = recv_sock.try_send(&rep);
+        } else {
+            recv_hop.try_send_on(outcome.path, &rep);
+        }
+    }
+    probes
 }
 
 fn spawn_path_recv_task(
@@ -1634,69 +1719,6 @@ fn spawn_path_recv_task(
             None
         };
 
-        let process_one = |pkt: &[u8],
-                           recv_link: &Arc<Link>,
-                           recv_hop: &Arc<ActiveHop>,
-                           recv_conn: &Arc<StreamConn>,
-                           sel: &Arc<PortSelector>|
-         -> Option<Vec<Vec<u8>>> {
-            let now = Instant::now();
-            let Ok(outcome) = recv_link.open_packet_on_path(path, pkt, now) else {
-                return None;
-            };
-            if let Some(ports) = outcome.declared_ports {
-                sel.set_ports(ports);
-            }
-            if let Some((win, largest)) = outcome.declared_sizes {
-                let mut params = recv_link.sizing();
-                if largest > 0 {
-                    params.max_wire = params.max_wire.min(largest as usize);
-                }
-                if win.is_active() {
-                    params.win = win;
-                }
-                recv_link.set_sizing(params);
-            }
-            let (loss, known) = recv_link.path_estimator(outcome.path).loss();
-            if known {
-                sel.record_outcome(primary_port, loss, true);
-            }
-            let mut probes = None;
-            match outcome.event {
-                LinkEvent::Stream { token: t, data } if t == token => {
-                    recv_conn.receive(&data);
-                }
-                LinkEvent::ProbeReq { round, specs } => {
-                    let mut burst = Vec::new();
-                    for spec in specs {
-                        for _ in 0..spec.count {
-                            if let Ok(probe) =
-                                recv_link.seal_probe(round, spec.size as usize, Instant::now())
-                            {
-                                burst.push(probe);
-                            }
-                        }
-                    }
-                    if !burst.is_empty() {
-                        probes = Some(burst);
-                    }
-                }
-                LinkEvent::Keepalive
-                | LinkEvent::None
-                | LinkEvent::Stream { .. }
-                | LinkEvent::Data { .. }
-                | LinkEvent::Probe { .. }
-                | LinkEvent::Kem(_) => {}
-            }
-            if outcome.report_due {
-                let rep_path = recv_link.active_path();
-                if let Ok(Some(rep)) = recv_link.seal_report_on(rep_path, now) {
-                    recv_hop.try_send_on(rep_path, &rep);
-                }
-            }
-            probes
-        };
-
         loop {
             tokio::select! {
                 () = recv_conn.wait_closed() => break,
@@ -1722,7 +1744,22 @@ fn spawn_path_recv_task(
                     };
                     let step = if seg > 0 && seg < n { seg } else { n };
                     for pkt in buf[..n].chunks(step) {
-                        if let Some(burst) = process_one(pkt, &recv_link, &recv_hop, &recv_conn, &sel) {
+                        let now = Instant::now();
+                        let Ok(outcome) = recv_link.open_packet_on_path(path, pkt, now) else {
+                            continue;
+                        };
+                        if let Some(burst) = apply_client_outcome(
+                            outcome,
+                            &recv_link,
+                            &recv_hop,
+                            &recv_sock,
+                            path,
+                            &recv_conn,
+                            &sel,
+                            primary_port,
+                            token,
+                            now,
+                        ) {
                             let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
                             let _ = recv_sock.send_batch_async(&refs, true).await;
                         }
@@ -1777,7 +1814,10 @@ async fn run_autowire_loop(
 
         // If the session started on FakeTCP because UDP failed at startup, periodically probe UDP
         // on path 1 so `in.back` fires as soon as UDP recovers.
-        if aw.is_dead_fallback() && !hop.link.is_path_active(1) {
+        if aw.is_dead_fallback()
+            && !hop.link.is_path_active(1)
+            && !hop.probing_udp.load(Ordering::Acquire)
+        {
             let probe_hop = Arc::clone(&hop);
             let probe_helper = Arc::clone(&helper);
             let probe_conn = Arc::clone(&state.stream_conn);
@@ -1900,6 +1940,22 @@ async fn run_autowire_loop(
     }
 }
 
+async fn commit_tcp_probe_after_setup<F, Fut>(
+    hop: &Arc<ActiveHop>,
+    tcp_path: u8,
+    setup: F,
+) -> Result<PathSocket>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(PathSocket, WireShaper)>>,
+{
+    let (sock, shaper) = setup().await?;
+    hop.install_path(tcp_path, sock.clone(), shaper);
+    hop.link.set_apart(Some(tcp_path), false);
+    hop.apply_wire_mtu(true);
+    Ok(sock)
+}
+
 async fn open_under_tcp_probe(
     helper: &Outbound,
     hop: &Arc<ActiveHop>,
@@ -1910,60 +1966,46 @@ async fn open_under_tcp_probe(
     let Some(tcp_path) = hop.link.apart_path().or_else(|| hop.link.spare_path()) else {
         return Ok(());
     };
-    hop.link.set_apart(Some(tcp_path), false);
-    hop.apply_wire_mtu(true);
 
-    let isn = faketcp::syn_isn(&helper.psk, unix_now_secs());
-    let conn = match ClientConn::connect(
-        hop.remote,
-        &helper.upstream.bind,
-        isn,
-        SYN_CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        Ok(c) => Arc::new(c),
-        Err(err) => {
-            hop.link.set_apart(None, false);
-            hop.apply_wire_mtu(false);
-            return Err(err.into());
-        }
-    };
+    let sock = commit_tcp_probe_after_setup(hop, tcp_path, || async {
+        let isn = faketcp::syn_isn(&helper.psk, unix_now_secs());
+        let conn = Arc::new(
+            ClientConn::connect(hop.remote, &helper.upstream.bind, isn, SYN_CONNECT_TIMEOUT)
+                .await?,
+        );
 
-    let peer_two_keys = hop.link.session().peer_announced(CAP_TWO_KEYS);
-    let (shaper, joined) = if helper.proxy.look != LookMode::None {
-        let look_name = helper.proxy.look_name.as_deref().unwrap_or(&hop.host);
-        let join = PathJoin {
-            sid: hop.link.session().id(),
-            path: tcp_path,
+        let peer_two_keys = hop.link.session().peer_announced(CAP_TWO_KEYS);
+        let peer_cap_312 = hop.link.session().peer_announced(CAP_312);
+        let (shaper, joined) = if helper.proxy.look != LookMode::None {
+            let look_name = helper.proxy.look_name.as_deref().unwrap_or(&hop.host);
+            let join = PathJoin {
+                sid: hop.link.session().id(),
+                path: tcp_path,
+            };
+            handshake_tls_for_path(
+                &conn,
+                &helper.psk,
+                helper.client_caps(),
+                look_name,
+                join,
+                !peer_two_keys,
+            )
+            .await?;
+            (
+                WireShaper::TlsRecord(Arc::new(RecordShaper::new(&helper.psk))),
+                peer_cap_312,
+            )
+        } else if let Some(obfs) = &helper.tcp_obfs {
+            let joined = obfs.mode() == ObfsMode::Tls && peer_cap_312;
+            (WireShaper::Obfs(Arc::clone(obfs)), joined)
+        } else {
+            (WireShaper::None, false)
         };
-        if let Err(err) = handshake_tls_for_path(
-            &conn,
-            &helper.psk,
-            helper.client_caps(),
-            look_name,
-            join,
-            !peer_two_keys,
-        )
-        .await
-        {
-            hop.link.set_apart(None, false);
-            hop.apply_wire_mtu(false);
-            return Err(err);
-        }
-        (
-            WireShaper::TlsRecord(Arc::new(RecordShaper::new(&helper.psk))),
-            true,
-        )
-    } else if let Some(obfs) = &helper.tcp_obfs {
-        let joined = obfs.mode() == ObfsMode::Tls;
-        (WireShaper::Obfs(Arc::clone(obfs)), joined)
-    } else {
-        (WireShaper::None, false)
-    };
 
-    let sock = PathSocket::FakeTcp { conn, joined };
-    hop.install_path(tcp_path, sock.clone(), shaper);
+        Ok((PathSocket::FakeTcp { conn, joined }, shaper))
+    })
+    .await?;
+
     spawn_path_recv_task(
         hop,
         tcp_path,
@@ -1978,6 +2020,74 @@ async fn open_under_tcp_probe(
     Ok(())
 }
 
+async fn verify_and_install_udp_return_probe(
+    hop: &Arc<ActiveHop>,
+    udp_path: u8,
+    candidate: (Arc<UdpSocket>, WireShaper),
+    stream_conn: &Arc<StreamConn>,
+    port_selector: &Arc<PortSelector>,
+    keepalive: Duration,
+    reply_wait: Duration,
+) -> bool {
+    let (sock, shaper) = candidate;
+    hop.link.set_path_shaper(udp_path, shaper.clone());
+    let path_sock = PathSocket::Udp(Arc::clone(&sock));
+    let mut buf = vec![0u8; 65536];
+
+    for _ in 0..2 {
+        let Ok(ka) = hop.link.seal_keepalive_on(udp_path, true, Instant::now()) else {
+            return false;
+        };
+        if sock.send(&ka).await.is_err() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + reply_wait;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok(Ok(n)) = timeout(rem, recv_udp_resilient(&sock, &mut buf)).await else {
+                break;
+            };
+            let now = Instant::now();
+            let Ok(outcome) = hop.link.open_packet_on_path(udp_path, &buf[..n], now) else {
+                continue;
+            };
+            if outcome.path != udp_path {
+                continue;
+            }
+            hop.install_path(udp_path, path_sock.clone(), shaper);
+            hop.udp_paths.store(1, Ordering::Release);
+            if let Some(burst) = apply_client_outcome(
+                outcome,
+                &hop.link,
+                hop,
+                &path_sock,
+                udp_path,
+                stream_conn,
+                port_selector,
+                hop.remote.port(),
+                hop.token,
+                now,
+            ) {
+                let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
+                let _ = path_sock.send_batch_async(&refs, true).await;
+            }
+            spawn_path_recv_task(
+                hop,
+                udp_path,
+                path_sock,
+                stream_conn,
+                port_selector,
+                keepalive,
+            );
+            return true;
+        }
+    }
+    false
+}
+
 async fn open_udp_return_probe(
     helper: &Outbound,
     hop: &Arc<ActiveHop>,
@@ -1985,6 +2095,9 @@ async fn open_udp_return_probe(
     port_selector: &Arc<PortSelector>,
     keepalive: Duration,
 ) {
+    let Some(_probe_guard) = ProbeFlagGuard::try_enter(&hop.probing_udp) else {
+        return;
+    };
     let udp_path = 1u8;
     if hop.link.is_path_active(udp_path) {
         return;
@@ -2037,20 +2150,16 @@ async fn open_udp_return_probe(
     if hop.remote.is_ipv6() {
         mtu::set_dont_fragment(&sock, true);
     }
-    let path_sock = PathSocket::Udp(sock);
-    hop.install_path(udp_path, path_sock.clone(), shaper);
-    hop.udp_paths.store(1, Ordering::Release);
-    spawn_path_recv_task(
+    let _ = verify_and_install_udp_return_probe(
         hop,
         udp_path,
-        path_sock.clone(),
+        (sock, shaper),
         stream_conn,
         port_selector,
         keepalive,
-    );
-    if let Ok(ka) = hop.link.seal_keepalive_on(udp_path, true, Instant::now()) {
-        let _ = path_sock.try_send(&ka);
-    }
+        UDP_PROBE_REPLY_WAIT,
+    )
+    .await;
 }
 
 async fn handshake_plain_over(
@@ -2269,7 +2378,7 @@ async fn run_calibration(socket: &PathSocket, link: &Link, discover_pmtu: bool, 
         if now_tok >= overall_deadline {
             break;
         }
-        if let Ok(req) = link.seal_probe_req(round, &specs, Instant::now()) {
+        if let Ok(req) = link.seal_probe_req_on(0, round, &specs, Instant::now()) {
             let _ = socket.send_async(&req).await;
         }
         let round_deadline = (now_tok + CALIB_ROUND_TIMEOUT).min(overall_deadline);
@@ -2281,7 +2390,7 @@ async fn run_calibration(socket: &PathSocket, link: &Link, discover_pmtu: bool, 
             let Ok(Ok(n)) = timeout(rem, socket.recv_one(&mut buf)).await else {
                 break;
             };
-            if let Ok(outcome) = link.open_packet_outcome(&buf[..n], Instant::now())
+            if let Ok(outcome) = link.open_packet_on_path(0, &buf[..n], Instant::now())
                 && let LinkEvent::Probe {
                     round: r,
                     wire_size,
@@ -2410,5 +2519,190 @@ impl Handler for Outbound {
         {
             state.stream_conn.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ReplayCache;
+
+    fn make_link_pair() -> (Arc<Link>, Arc<Link>) {
+        let psk = Psk::from_raw([0x42; 32]);
+        let caps = CAP_STREAM | CAP_DATAGRAM | CAP_CARRY;
+        let init = client_hello(&psk, caps).unwrap();
+        let cache = ReplayCache::new();
+        let (resp, srv_sess) = cache.accept_init(&psk, &init.bytes, caps).unwrap();
+        let cli_sess = init.state.finish(&resp).unwrap();
+        let params = crate::link::default_sizing(1400, 0);
+        (
+            Arc::new(Link::new_with_shaper(
+                Arc::new(cli_sess),
+                WireShaper::None,
+                1400,
+                params,
+            )),
+            Arc::new(Link::new_with_shaper(
+                Arc::new(srv_sess),
+                WireShaper::None,
+                1400,
+                params,
+            )),
+        )
+    }
+
+    fn make_dummy_stream_conn(link: &Arc<Link>) -> Arc<StreamConn> {
+        let path_link = Arc::clone(link);
+        StreamConn::new(StreamConfig {
+            client: true,
+            send: Arc::new(|_, _| Ok(())),
+            overhead: 64,
+            path: Arc::new(move || path_link.steady()),
+            reporting: None,
+            max_packet: Arc::new(|| 1200),
+            stream_window: 0,
+            conn_window: 0,
+            send_buffer: 0,
+            max_ack_delay: Duration::ZERO,
+            max_streams: 0,
+            reserve: None,
+            tail_repair: false,
+            idle_timeout: Duration::from_secs(60),
+            keepalive: Duration::ZERO,
+            resume: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn udp_return_probe_blocks_reentry_and_requires_authenticated_peer_reply() {
+        let (cli_link, srv_link) = make_link_pair();
+        cli_link.set_apart(Some(0), true);
+        let base_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let remote = srv_udp.local_addr().unwrap();
+
+        let hop = Arc::new(ActiveHop::new(
+            Arc::clone(&cli_link),
+            PathSocket::Udp(base_udp),
+            7,
+            remote,
+            "127.0.0.1".to_owned(),
+            (1400, 1388),
+            true,
+        ));
+        let stream_conn = make_dummy_stream_conn(&cli_link);
+        let port_selector = Arc::new(PortSelector::new(vec![remote.port()]));
+
+        // Non-reentrancy guard blocks overlapping probe tasks.
+        let g1 = ProbeFlagGuard::try_enter(&hop.probing_udp);
+        assert!(g1.is_some());
+        assert!(ProbeFlagGuard::try_enter(&hop.probing_udp).is_none());
+        drop(g1);
+
+        // Silent / unauthenticated UDP path must NOT be marked active.
+        let probe_dead = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        probe_dead.connect(remote).await.unwrap();
+        let peer_addr = probe_dead.local_addr().unwrap();
+        let _ = srv_udp.send_to(b"unauthenticated-noise", peer_addr).await;
+        let ok_dead = verify_and_install_udp_return_probe(
+            &hop,
+            1,
+            (probe_dead, WireShaper::None),
+            &stream_conn,
+            &port_selector,
+            Duration::ZERO,
+            Duration::from_millis(25),
+        )
+        .await;
+        assert!(!ok_dead);
+        assert!(!hop.link.is_path_active(1));
+        assert!(hop.socket_for_path(1).is_none());
+        assert_eq!(hop.udp_paths.load(Ordering::Acquire), 0);
+
+        // Drain the two keepalive datagrams sent during the dead probe.
+        let mut drain_buf = [0u8; 2048];
+        while srv_udp.try_recv_from(&mut drain_buf).is_ok() {}
+
+        // Live server replies on path 1 -> probe activates path 1 only after authenticated reply.
+        let probe_live = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        probe_live.connect(remote).await.unwrap();
+        let srv_responder = {
+            let srv_udp = Arc::clone(&srv_udp);
+            let srv_link = Arc::clone(&srv_link);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let (n, from) = srv_udp.recv_from(&mut buf).await.unwrap();
+                let now = Instant::now();
+                let out = srv_link.open_packet_on_path(1, &buf[..n], now).unwrap();
+                assert_eq!(out.path, 1);
+                let rep = srv_link.seal_report_on(out.path, now).unwrap().unwrap();
+                srv_udp.send_to(&rep, from).await.unwrap();
+            })
+        };
+
+        let ok_live = verify_and_install_udp_return_probe(
+            &hop,
+            1,
+            (probe_live, WireShaper::None),
+            &stream_conn,
+            &port_selector,
+            Duration::ZERO,
+            Duration::from_millis(200),
+        )
+        .await;
+        srv_responder.await.unwrap();
+        assert!(ok_live);
+        assert!(hop.link.is_path_active(1));
+        assert!(hop.socket_for_path(1).is_some());
+        assert_eq!(hop.udp_paths.load(Ordering::Acquire), 1);
+        assert!(hop.link.path_rx_packets(1) >= 1);
+    }
+
+    #[tokio::test]
+    async fn under_tcp_probe_defers_apart_and_mtu_until_handshake_succeeds_and_never_falls_back_cross_wire()
+     {
+        let (cli_link, _srv_link) = make_link_pair();
+        let udp0 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let remote = udp0.local_addr().unwrap();
+
+        let hop = Arc::new(ActiveHop::new(
+            Arc::clone(&cli_link),
+            PathSocket::Udp(Arc::clone(&udp0)),
+            11,
+            remote,
+            "127.0.0.1".to_owned(),
+            (1400, 1388),
+            false,
+        ));
+
+        // Cross-wire fallback removed: uninstalled path 1 returns None instead of UDP path 0.
+        assert!(hop.socket_for_path(1).is_none());
+        assert_eq!(hop.link.sizing().max_wire, 1400);
+        assert_eq!(hop.link.apart_path(), None);
+
+        // Failing setup (connect or handshake error) leaves apart_path and MTU untouched.
+        let fail_res = commit_tcp_probe_after_setup(&hop, 1, || async {
+            assert_eq!(hop.link.apart_path(), None);
+            assert_eq!(hop.link.sizing().max_wire, 1400);
+            Err(anyhow::anyhow!("simulated FakeTCP handshake timeout"))
+        })
+        .await;
+        assert!(fail_res.is_err());
+        assert_eq!(hop.link.apart_path(), None);
+        assert_eq!(hop.link.sizing().max_wire, 1400);
+        assert!(!hop.link.report_owed());
+
+        // Succeeding setup installs path 1 first, then sets apart_path and reduces MTU.
+        let extra_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let ok_res = commit_tcp_probe_after_setup(&hop, 1, || async {
+            assert_eq!(hop.link.apart_path(), None);
+            assert_eq!(hop.link.sizing().max_wire, 1400);
+            Ok((PathSocket::Udp(extra_sock), WireShaper::None))
+        })
+        .await;
+        assert!(ok_res.is_ok());
+        assert_eq!(hop.link.apart_path(), Some(1));
+        assert_eq!(hop.link.sizing().max_wire, 1388);
+        assert!(hop.socket_for_path(1).is_some());
     }
 }
