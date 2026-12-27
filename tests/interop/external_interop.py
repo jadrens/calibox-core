@@ -1000,7 +1000,6 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 sp, cp = alloc_port(), alloc_port()
                 uid = str(uuid.uuid4())
                 priv, pub = gen_reality_keys()
-                cb_tr_type = "dirtls-reality-vision" if dirtls_srv else "reality-vision"
                 cb_in_cfg = {
                     "flow": "xtls-rprx-vision",
                     "target": f"{HOST}:{origins.cover_port}",
@@ -1009,27 +1008,27 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "short-ids": [sid_val],
                 }
                 if dirtls_srv:
-                    cb_in_cfg["splice-secret"] = secrets.token_hex(16)
+                    cb_in_cfg["ext"] = {"dirtls": {"enable": True, "secret": secrets.token_hex(16)}}
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
-                    "transport": {"type": cb_tr_type, "config": cb_in_cfg},
+                    "transport": {"type": "reality", "config": cb_in_cfg},
                 }
                 cb_out = {
                     "type": "vless",
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
-                        "type": "reality-vision",
+                        "type": "reality",
                         "config": {
                             "flow": "xtls-rprx-vision-udp443",
                             "server-name": "localhost",
                             "public-key": pub,
                             "short-id": sid_val,
-                            "enable-x25519mlkem768": True,
+                            "x25519mlkem768": True,
                         },
                     },
                 }
@@ -1093,10 +1092,10 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 seed, verify = xray_keygen_mldsa65(xr)
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {
-                        "type": "reality-vision",
+                        "type": "reality",
                         "config": {
                             "flow": "xtls-rprx-vision",
                             "target": f"{HOST}:{origins.big_cover_port}",
@@ -1112,16 +1111,16 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
-                        "type": "reality-vision",
+                        "type": "reality",
                         "config": {
                             "flow": "xtls-rprx-vision-udp443",
                             "server-name": "localhost",
                             "public-key": pub,
                             "mldsa65-verify": verify,
                             "short-id": "aabbccdd",
-                            "enable-x25519mlkem768": True,
+                            "x25519mlkem768": True,
                         },
                     },
                 }
@@ -1180,7 +1179,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {"type": "tls", "config": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]}},
                 }
@@ -1189,7 +1188,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {"type": "tls", "config": {"server-name": "localhost", "ca-file": pki["ca"]}},
                 }
                 xr_in = {
@@ -1231,7 +1230,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {
                         "type": "wss",
@@ -1248,7 +1247,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "wss",
                         "config": {
@@ -1302,7 +1301,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     uid = str(uuid.uuid4())
                     cb_in = {
                         "type": "vless",
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "users": [{"uuid": uid}],
                         "transport": {
                             "type": "xhttp",
@@ -1318,7 +1317,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                         "server": HOST,
                         "port": sp,
                         "uuid": uid,
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "transport": {
                             "type": "xhttp",
                             "config": {
@@ -1369,8 +1368,8 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 sp, cp = alloc_port(), alloc_port()
                 uid = str(uuid.uuid4())
                 dec, enc = xray_keygen_vlessenc(xr)
-                cb_in = {"type": "vless", "enable-udp": True, "decryption": dec, "users": [{"uuid": uid}]}
-                cb_out = {"type": "vless", "server": HOST, "port": sp, "uuid": uid, "enable-udp": True, "encryption": enc}
+                cb_in = {"type": "vless", "allow-udp": True, "decryption": dec, "users": [{"uuid": uid}]}
+                cb_out = {"type": "vless", "server": HOST, "port": sp, "uuid": uid, "allow-udp": True, "encryption": enc}
                 xr_in = {
                     "protocol": "vless",
                     "settings": {"clients": [{"id": uid}], "decryption": dec},
@@ -1410,7 +1409,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     cb_in = dict(
                         {
                             "type": "hy2",
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "users": [{"auth": auth}],
                             "tls": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]},
                             "quic": {"congestion": "bbr"},
@@ -1423,7 +1422,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                             "server": HOST,
                             "port": sp,
                             "password": auth,
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "tls": {"server-name": "localhost", "ca-file": pki["ca"]},
                             "quic": {"congestion": "bbr"},
                         },
@@ -1478,8 +1477,8 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 def _run(work: Path, _b: dict[str, Path], _pki: dict[str, str], origins: Origins) -> None:
                     sp, cp = alloc_port(), alloc_port()
                     pw = base64.b64encode(os.urandom(kl)).decode() if kd == "ss2022" else secrets.token_hex(16)
-                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "enable-udp": True}
-                    cb_out = {"type": kd, "server": HOST, "port": sp, "cipher": cp_name, "password": pw, "enable-udp": True}
+                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "allow-udp": True}
+                    cb_out = {"type": kd, "server": HOST, "port": sp, "cipher": cp_name, "password": pw, "allow-udp": True}
                     xr_in = {
                         "protocol": "shadowsocks",
                         "settings": {"method": cp_name, "password": pw, "network": "tcp,udp"},
@@ -1520,27 +1519,27 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                         "short-ids": [sid],
                     }
                     if dt:
-                        cb_cfg["splice-secret"] = secrets.token_hex(16)
+                        cb_cfg["ext"] = {"dirtls": {"enable": True, "secret": secrets.token_hex(16)}}
                     cb_in = {
                         "type": "vless",
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "users": [{"uuid": uid}],
-                        "transport": {"type": "dirtls-reality-vision" if dt else "reality-vision", "config": cb_cfg},
+                        "transport": {"type": "reality", "config": cb_cfg},
                     }
                     cb_out = {
                         "type": "vless",
                         "server": HOST,
                         "port": sp,
                         "uuid": uid,
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "transport": {
-                            "type": "reality-vision",
+                            "type": "reality",
                             "config": {
                                 "flow": "xtls-rprx-vision-udp443",
                                 "server-name": "localhost",
                                 "public-key": pub,
                                 "short-id": sid,
-                                "enable-x25519mlkem768": True,
+                                "x25519mlkem768": True,
                             },
                         },
                     }
@@ -1586,7 +1585,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {"type": "tls", "config": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]}},
                 }
@@ -1595,7 +1594,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {"type": "tls", "config": {"server-name": "localhost", "ca-file": pki["ca"]}},
                 }
                 mh_in = {
@@ -1632,7 +1631,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {
                         "type": "wss",
@@ -1649,7 +1648,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "wss",
                         "config": {
@@ -1701,7 +1700,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {
                         "type": "xhttp",
@@ -1717,7 +1716,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "xhttp",
                         "config": {
@@ -1774,7 +1773,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     cb_in = dict(
                         {
                             "type": "hy2",
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "users": [{"auth": auth}],
                             "tls": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]},
                             "quic": {"congestion": "bbr"},
@@ -1787,7 +1786,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                             "server": HOST,
                             "port": sp,
                             "password": auth,
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "tls": {"server-name": "localhost", "ca-file": pki["ca"]},
                             "quic": {"congestion": "bbr"},
                         },
@@ -1848,14 +1847,14 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 def _run(work: Path, _b: dict[str, Path], _pki: dict[str, str], origins: Origins) -> None:
                     sp, cp = alloc_port(), alloc_port()
                     pw = base64.b64encode(os.urandom(kl)).decode() if kd == "ss2022" else secrets.token_hex(16)
-                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "enable-udp": True}
+                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "allow-udp": True}
                     cb_out = {
                         "type": kd,
                         "server": HOST,
                         "port": sp,
                         "cipher": cp_name,
                         "password": pw,
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "udp-over-tcp": 2 if uot_on else False,
                     }
                     mh_in = {"type": "shadowsocks", "cipher": cp_name, "password": pw, "udp": True}
@@ -1906,21 +1905,21 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                         "short-ids": [sid_val],
                     }
                     if dt:
-                        cb_cfg["splice-secret"] = secrets.token_hex(16)
+                        cb_cfg["ext"] = {"dirtls": {"enable": True, "secret": secrets.token_hex(16)}}
                     cb_in = {
                         "type": "vless",
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "users": [{"uuid": uid}],
-                        "transport": {"type": "dirtls-reality-vision" if dt else "reality-vision", "config": cb_cfg},
+                        "transport": {"type": "reality", "config": cb_cfg},
                     }
                     cb_out = {
                         "type": "vless",
                         "server": HOST,
                         "port": sp,
                         "uuid": uid,
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "transport": {
-                            "type": "reality-vision",
+                            "type": "reality",
                             "config": {
                                 "flow": "xtls-rprx-vision-udp443",
                                 "server-name": "localhost",
@@ -1976,7 +1975,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {"type": "tls", "config": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]}},
                 }
@@ -1985,7 +1984,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {"type": "tls", "config": {"server-name": "localhost", "ca-file": pki["ca"]}},
                 }
                 sb_in = {
@@ -2018,7 +2017,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 uid = str(uuid.uuid4())
                 cb_in = {
                     "type": "vless",
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "users": [{"uuid": uid}],
                     "transport": {
                         "type": "wss",
@@ -2035,7 +2034,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     "server": HOST,
                     "port": sp,
                     "uuid": uid,
-                    "enable-udp": True,
+                    "allow-udp": True,
                     "transport": {
                         "type": "wss",
                         "config": {
@@ -2105,7 +2104,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     cb_in = dict(
                         {
                             "type": "hy2",
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "users": [{"auth": auth}],
                             "tls": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]},
                             "quic": cb_quic,
@@ -2118,7 +2117,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                             "server": HOST,
                             "port": sp,
                             "password": auth,
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "tls": {"server-name": "localhost", "ca-file": pki["ca"]},
                             "quic": cb_quic,
                         },
@@ -2165,14 +2164,14 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 def _run(work: Path, _b: dict[str, Path], _pki: dict[str, str], origins: Origins) -> None:
                     sp, cp = alloc_port(), alloc_port()
                     pw = base64.b64encode(os.urandom(kl)).decode() if kd == "ss2022" else secrets.token_hex(16)
-                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "enable-udp": True}
+                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "allow-udp": True}
                     cb_out = {
                         "type": kd,
                         "server": HOST,
                         "port": sp,
                         "cipher": cp_name,
                         "password": pw,
-                        "enable-udp": True,
+                        "allow-udp": True,
                         "udp-over-tcp": 2 if uot_on else False,
                     }
                     sb_in = {"type": "shadowsocks", "method": cp_name, "password": pw}
@@ -2227,7 +2226,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     cb_in = dict(
                         {
                             "type": "hy2",
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "users": [{"auth": auth}],
                             "tls": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]},
                             "quic": cb_quic,
@@ -2240,7 +2239,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                             "server": HOST,
                             "port": sp,
                             "password": auth,
-                            "enable-udp": True,
+                            "allow-udp": True,
                             "tls": cb_tls_out,
                             "quic": cb_quic,
                         },
@@ -2295,8 +2294,8 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                 def _run(work: Path, _b: dict[str, Path], _pki: dict[str, str], origins: Origins) -> None:
                     sp, cp = alloc_port(), alloc_port()
                     pw = base64.b64encode(os.urandom(kl)).decode() if kd == "ss2022" else secrets.token_hex(16)
-                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "enable-udp": True}
-                    cb_out = {"type": kd, "server": HOST, "port": sp, "cipher": cp_name, "password": pw, "enable-udp": True}
+                    cb_in = {"type": kd, "cipher": cp_name, "password": pw, "allow-udp": True}
+                    cb_out = {"type": kd, "server": HOST, "port": sp, "cipher": cp_name, "password": pw, "allow-udp": True}
                     srv, cli = (
                         (ssrust_server(ssserver, work, sp, cp_name, pw), calibox_client(cb, work, cp, cb_out))
                         if d == "calibox->peer"
