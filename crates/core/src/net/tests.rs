@@ -157,7 +157,7 @@ mod net_tests {
             ..Default::default()
         };
         let started = std::time::Instant::now();
-        let stream = connect_addresses(&[dead_addr, live_addr], true, Some(&he))
+        let stream = connect_addresses(&[dead_addr, live_addr], true.into(), Some(&he))
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
@@ -232,7 +232,7 @@ mod net_tests {
         let v6_unreachable: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let candidates = [v6_unreachable, srv_addr];
         let (client, accepted) = tokio::join!(
-            connect_addresses_with_bind(&candidates, false, None, &bind_v4),
+            connect_addresses_with_bind(&candidates, false.into(), None, &bind_v4),
             tcp_srv.accept()
         );
         let client = client.unwrap();

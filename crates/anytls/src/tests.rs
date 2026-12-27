@@ -175,7 +175,7 @@ fn outbound_rejects_tfo() {
         client_metadata: None,
         disable_reuse: false,
         allow_udp: true,
-        tfo: true,
+        tfo: calibox_transport::net::Tfo::Auto,
         happy_eyeballs: Default::default(),
         congestion: None,
     };
@@ -226,7 +226,7 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
         }),
         fallback_for_alpn: None,
         allow_udp: true,
-        tfo: false,
+        tfo: Default::default(),
         congestion: None,
     };
     let server_fut =
@@ -249,7 +249,7 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
         client_metadata: Some("test-client".into()),
         disable_reuse: false,
         allow_udp: true,
-        tfo: false,
+        tfo: Default::default(),
         happy_eyeballs: Default::default(),
         congestion: None,
     })
@@ -342,7 +342,7 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
         }),
         fallback_for_alpn: None,
         allow_udp: true,
-        tfo: false,
+        tfo: Default::default(),
         congestion: None,
     };
     tokio::spawn(
@@ -376,7 +376,7 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
             client_metadata: None,
             disable_reuse: true,
             allow_udp: false,
-            tfo: false,
+            tfo: Default::default(),
             happy_eyeballs: Default::default(),
             congestion: None,
         })

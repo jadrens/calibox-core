@@ -40,7 +40,7 @@ pub struct Proxy {
     #[serde(default = "default_true")]
     pub allow_udp: bool,
     #[serde(default, rename = "tfo")]
-    pub tfo: bool,
+    pub tfo: calibox_transport::net::Tfo,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
     #[serde(
@@ -129,7 +129,7 @@ pub struct Inbound {
     #[serde(default = "default_true")]
     pub allow_udp: bool,
     #[serde(default, rename = "tfo")]
-    pub tfo: bool,
+    pub tfo: calibox_transport::net::Tfo,
     #[serde(
         default,
         rename = "tcp-congestion",

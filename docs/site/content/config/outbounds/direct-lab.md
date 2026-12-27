@@ -25,7 +25,7 @@ outbounds:
   - name: LAB                                   # 名称，不能重复．必填
     type: direct-lab                            # 必填
     <!-- quote: yaml-bind -->
-    # tfo: false                                # TCP Fast Open，不能与 syn-bait 同用．默认：false
+    # tfo: false                                # TCP Fast Open（true / false / auto），不能与 syn-bait 同用．默认：false
     <!-- quote: yaml-happy-eyeballs -->
     tls-record-clienthello-split:               # 多个 TLS 记录
       enable: true                              # 默认：false

@@ -1205,25 +1205,32 @@ fn tfo_belongs_to_the_transport() {
     };
     for kind in ["reality", "reality", "tls", "ws", "wss", "xhttp", "tcp"] {
         let transport = serde_json::json!({ "type": kind, "config": { "tfo": true } });
-        assert!(proxy(transport.clone()).unwrap().transport.tfo, "{kind}");
-        assert!(inbound(transport).unwrap().transport.tfo, "{kind}");
+        assert!(
+            proxy(transport.clone()).unwrap().transport.tfo.enabled(),
+            "{kind}"
+        );
+        assert!(
+            inbound(transport).unwrap().transport.tfo.enabled(),
+            "{kind}"
+        );
         assert!(
             !proxy(serde_json::json!({ "type": kind }))
                 .unwrap()
                 .transport
                 .tfo
+                .enabled()
         );
     }
     // The Fake-TCP carriers have their own, which does not depend on the kernel.
     let raw = serde_json::json!({ "type": "adtp-ftcp", "config": { "tfo": true } });
     let raw = proxy(raw).unwrap().transport;
-    assert!(!raw.tfo);
+    assert!(!raw.tfo.enabled());
     assert!(matches!(
         raw.kind,
         OutboundTransport::Link(OrAdtp::Adtp(config)) if config.tfo
     ));
     let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "tfo": false } });
-    assert!(!proxy(ws).unwrap().transport.tfo);
+    assert!(!proxy(ws).unwrap().transport.tfo.enabled());
     for bad in [
         serde_json::json!({ "type": "tcp", "config": { "tfo": "yes" } }),
         serde_json::json!({ "type": "tcp", "tfo": true }),
@@ -1314,12 +1321,12 @@ async fn tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         assert!(!server.tfo);
-        assert!(!outbound.options.tfo);
+        assert!(!outbound.options.tfo.enabled());
         let _listener = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         assert!(server.tfo);
-        assert!(outbound.options.tfo);
+        assert!(outbound.options.tfo.enabled());
     }
 }

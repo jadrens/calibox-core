@@ -1137,7 +1137,7 @@ mod platform {
                     tracing::warn!(error = %err, %addr, "syn-bait unavailable; failing open");
                     return Ok(calibox_transport::net::connect_addresses_with_congestion(
                         addresses,
-                        false,
+                        calibox_transport::net::Tfo::Off,
                         happy_eyeballs,
                         bind,
                         congestion,
@@ -1156,7 +1156,7 @@ mod platform {
                     tracing::warn!(error = %err, ifindex, %addr, "syn-bait eBPF attach failed; failing open");
                     return Ok(calibox_transport::net::connect_addresses_with_congestion(
                         addresses,
-                        false,
+                        calibox_transport::net::Tfo::Off,
                         happy_eyeballs,
                         bind,
                         congestion,
@@ -1337,7 +1337,7 @@ mod platform {
                     manager.warn_fail_open_once(&msg);
                     return Ok(calibox_transport::net::connect_addresses_with_congestion(
                         addresses,
-                        false,
+                        calibox_transport::net::Tfo::Off,
                         happy_eyeballs,
                         bind,
                         congestion,
@@ -1394,7 +1394,7 @@ mod platform {
                         manager.warn_fail_open_once(&msg);
                         return Ok(calibox_transport::net::connect_addresses_with_congestion(
                             addresses,
-                            false,
+                            calibox_transport::net::Tfo::Off,
                             happy_eyeballs,
                             bind,
                             congestion,
@@ -1456,7 +1456,7 @@ mod platform {
             }
             return Ok(calibox_transport::net::connect_addresses_with_congestion(
                 addresses,
-                false,
+                calibox_transport::net::Tfo::Off,
                 happy_eyeballs,
                 bind,
                 congestion,

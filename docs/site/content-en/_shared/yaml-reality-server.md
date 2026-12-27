@@ -21,7 +21,7 @@ flow: xtls-rprx-vision                  # Vision, the only value. Default: no Vi
 #       rate: 1 MiB/s                   # Default: no limit
 #       burst-rate: 2 MiB/s             # Default: same as rate
 #     txcap: { rate: 16 Mbps }          # Limit for data to the visitor. Default: none
-# tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+# tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 # tcp-congestion:                       # Default: these values with DirTLS, else the OS setting
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # Not in other implementations, needs Vision. Default: none

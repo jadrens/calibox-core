@@ -556,12 +556,13 @@ fn multi_socket_and_hop_ports_validation() {
 
 #[test]
 fn fast_open_belongs_to_fake_tcp() {
-    for (carrier, ok) in [
-        (CarrierKind::Ftcp, true),
-        (CarrierKind::Udp, false),
-        (CarrierKind::UdpObfs, false),
+    for (carrier, tfo, ok) in [
+        (CarrierKind::Ftcp, serde_json::json!(true), true),
+        (CarrierKind::Ftcp, serde_json::json!("auto"), true),
+        (CarrierKind::Udp, serde_json::json!(true), false),
+        (CarrierKind::UdpObfs, serde_json::json!("auto"), false),
     ] {
-        let options = serde_json::json!({ "tfo": true });
+        let options = serde_json::json!({ "tfo": tfo });
         let mut client: ClientConfig = serde_json::from_value(options.clone()).unwrap();
         let mut server: ServerConfig = serde_json::from_value(options).unwrap();
         (client.carrier, server.carrier) = (carrier, carrier);

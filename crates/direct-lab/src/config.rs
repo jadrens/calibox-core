@@ -1027,7 +1027,7 @@ impl PreferQuicOptions {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectLabOptions {
     #[serde(default, rename = "tfo")]
-    pub tfo: bool,
+    pub tfo: calibox_transport::net::Tfo,
     #[serde(default)]
     pub syn_bait: SynBaitOptions,
     #[serde(default)]
@@ -1067,7 +1067,7 @@ impl DirectLabOptions {
         self.prefer_quic.validate()?;
         self.syn_bait.validate()?;
         ensure!(
-            !(self.syn_bait.enable && self.tfo),
+            !(self.syn_bait.enable && self.tfo.enabled()),
             "syn-bait and tfo are mutually exclusive"
         );
         ensure!(

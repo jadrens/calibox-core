@@ -12,6 +12,6 @@ Windows supports only `driver` for now, and `auto` selects it.
 
 With `driver` alone or in a list, an inbound also occupies the UDP port of the same number. With `auto`, `driver` is left out if another inbound, such as `hy2`, is configured on that UDP port. With `interface-name`, only `raw` can be used on Linux.
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`.
+Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`. `auto` is the same as `true`, which always pauses it after a loss.

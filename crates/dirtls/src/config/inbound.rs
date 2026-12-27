@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use calibox_link::{Server as Link, ServerTransport};
 use calibox_reality::RealityServerConfig;
+use calibox_transport::net::Tfo;
 use calibox_transport::net::{TcpCongestionConfig, WithTfo};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Mutex};
@@ -228,13 +229,14 @@ pub(super) fn resolve_tfo_for_platform(
     false
 }
 
-pub(crate) fn resolve_tfo(requested: bool) -> bool {
+/// `auto` finds out by itself, so it is no reason for a warning.
+pub(crate) fn resolve_tfo(requested: Tfo) -> Tfo {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    resolve_tfo_for_platform(
-        requested,
-        cfg!(any(target_os = "linux", target_os = "android")),
-        &WARNED,
-    )
+    if requested == Tfo::Auto {
+        return requested;
+    }
+    let supported = cfg!(any(target_os = "linux", target_os = "android"));
+    resolve_tfo_for_platform(requested.enabled(), supported, &WARNED).into()
 }
 
 impl Server {
@@ -251,7 +253,7 @@ impl Server {
     }
 
     pub fn new_with_perf(c: Inbound, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
-        let tfo = resolve_tfo(c.transport.tfo);
+        let tfo = resolve_tfo(c.transport.tfo).for_listener();
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 

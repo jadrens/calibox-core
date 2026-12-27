@@ -49,6 +49,7 @@ pub struct ClientConfig {
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
     /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
+    #[serde(deserialize_with = "calibox_transport::net::deserialize_tfo_switch")]
     pub tfo: bool,
     pub send_earlydata: Option<bool>,
     pub cipher: CipherSuite,
@@ -330,6 +331,7 @@ pub struct ServerConfig {
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
     /// TCP Fast Open for `adtp-ftcp`. Needed on both ends.
+    #[serde(deserialize_with = "calibox_transport::net::deserialize_tfo_switch")]
     pub tfo: bool,
     /// Accept plain `adtp-udp` packets alongside `ftcp-mode: driver` on the same UDP port.
     pub allow_udp_fallback: bool,

@@ -6,7 +6,7 @@ config:
   ebpf-object: built-in                 # Default: built-in
   # tun-name: adtp0                     # Default: chosen automatically
   # tun-ip: '100.127.250.1/30'          # Default: a free 100.127.x.1/30
-  tfo: false                            # TCP Fast Open, needed on both ends. Default: false
+  tfo: false                            # TCP Fast Open (true / false / auto), needed on both ends. Default: false
   cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
   # psk: '<PSK>'                        # 32 bytes in hex or Base64. Required unless cipher is none
   send-earlydata: true                  # Send data in the first packet. Default: true

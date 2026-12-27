@@ -411,12 +411,15 @@ pub async fn prepare_with_options(
             let (listener, udp_bind_addr, external_guard) = if server_plugin.is_external() {
                 let internal_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
                 let listener =
-                    tfo::bind_listener(internal_listen, config.transport.tfo, None).await?;
+                    tfo::bind_listener(internal_listen, config.transport.tfo.for_listener(), None)
+                        .await?;
                 let internal_addr = listener.local_addr()?;
                 let guard = server_plugin.spawn_external(listen, internal_addr)?;
                 (listener, listen, guard)
             } else {
-                let listener = tfo::bind_listener(listen, config.transport.tfo, interface).await?;
+                let listener =
+                    tfo::bind_listener(listen, config.transport.tfo.for_listener(), interface)
+                        .await?;
                 let addr = listener.local_addr()?;
                 (listener, addr, None)
             };

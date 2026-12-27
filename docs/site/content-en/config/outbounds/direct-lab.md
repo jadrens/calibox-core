@@ -25,7 +25,7 @@ outbounds:
   - name: LAB                                   # Unique name. Required
     type: direct-lab                            # Required
     <!-- quote: yaml-bind -->
-    # tfo: false                                # TCP Fast Open, not with syn-bait. Default: false
+    # tfo: false                                # TCP Fast Open (true / false / auto), not with syn-bait. Default: false
     <!-- quote: yaml-happy-eyeballs -->
     tls-record-clienthello-split:               # Several TLS records
       enable: true                              # Default: false
