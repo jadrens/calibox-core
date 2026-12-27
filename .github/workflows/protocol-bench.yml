@@ -5,7 +5,8 @@ name: Protocol Benchmark
 # - DirTLS and REALITY + Vision (tests/interop/dirtls_bench.py)
 # - SOCKS5, HTTPS and Shadowsocks: throughput and memory against mihomo, sing-box and Xray
 #   (tools/protocol_bench/throughput.py)
-# Either push to a proto-bench/** branch, or run it by hand. Every comparison stays on one runner.
+# Either push to a proto-bench/** branch, or run it by hand. proto-bench/loss** only runs the lossy path.
+# Every round of a comparison stays on one runner.
 on:
   push:
     branches:
@@ -44,13 +45,14 @@ jobs:
 
   loss:
     needs: build
-    name: loss ${{ matrix.loss }}%
+    name: loss ${{ matrix.loss }}%, part ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         loss: [0, 1, 5, 10, 20, 30]
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,8 +79,15 @@ jobs:
           go-version-file: ext/tsubasa/go.mod
           cache: false
       - name: Prepare
+        env:
+          OLD: alpha-v0.1.0
+          OLD_SHA256: d46b6b7fd1358f53ddd97bb46600c2953245331d70b51cb335df147140a5c47c
         run: |
           chmod +x bin/calibox-core
+          curl -fsSL --retry 3 -o old.tar.gz "https://github.com/jadrens/calibox-core/releases/download/$OLD/calibox-core-$OLD-linux-x86_64.tar.gz"
+          echo "$OLD_SHA256  old.tar.gz" | sha256sum -c
+          mkdir old && tar -xzf old.tar.gz -C old
+          mv "$(find old -type f -name calibox-core)" bin/calibox-old
           go build -C ext/tsubasa -o "$PWD/bin/tsubasa-tun" ./cmd/tsubasa-tun
           go build -C ext/yamabiko -o "$PWD/bin/yamabiko" ./cmd/yamabiko
           sudo apt-get update -q
@@ -89,16 +98,18 @@ jobs:
           fi
       - name: Run
         run: |
-          sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --tsubasa bin \
-            --loss ${{ matrix.loss }} --rounds 5 --out loss-${{ matrix.loss }}.json
+          sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --calibox-old bin/calibox-old \
+            --tsubasa bin --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
+            --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: result-loss-${{ matrix.loss }}
+          name: result-loss-${{ matrix.loss }}-${{ matrix.part }}
           path: loss-*.json
 
   dirtls:
     needs: build
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -125,6 +136,7 @@ jobs:
 
   throughput:
     needs: build
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
     name: throughput ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
