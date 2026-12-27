@@ -491,6 +491,17 @@ impl UtilityOptimizer {
         }
     }
 
+    /// A short response can mark the next flight application-limited. Once
+    /// a full initial window arrives with a queue, use its physical delivery
+    /// rate for the startup brake, even if delay variation looks like jitter.
+    pub(crate) fn queued_startup_window(&self, delivered: u64) -> bool {
+        !self.is_legacy()
+            && self.phase == OptPhase::ColdStart
+            && !self.has_bw_sample
+            && self.startup_queued
+            && delivered >= self.overrides.initial_cwnd(self.startup)
+    }
+
     /// Feed a new RTT / `FEC_ACK` observation and run the 3-timescale update.
     pub fn on_observation(&mut self, obs: UtilityObservation) -> OptimizerDecision {
         self.last_feats = None;

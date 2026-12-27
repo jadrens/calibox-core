@@ -220,7 +220,8 @@ impl UtilityOptimizer {
         };
         let loss = self.effective_loss();
         let cap = self.bw_est_bps * (1.0 - loss).max(0.2);
-        if datagrams_active && (!self.has_bw_sample || self.src_byte_rate < 0.75 * cap) {
+        let near_capacity = self.has_bw_sample && self.src_byte_rate >= 0.75 * cap;
+        if datagrams_active && !near_capacity {
             return false;
         }
         let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
@@ -230,9 +231,8 @@ impl UtilityOptimizer {
         if self.recovery == RecoveryPolicy::Analytic
             && !datagrams_active
             && !self.last_app_limited
-            && self.has_bw_sample
-            && self.src_byte_rate >= 0.85 * cap
-            && loss < 0.02
+            && near_capacity
+            && loss < 0.03
             && self.l_burst < 2.0
             && self.busy_secs >= 4.0 * t_arq
         {

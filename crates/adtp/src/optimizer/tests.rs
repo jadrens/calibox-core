@@ -1462,6 +1462,20 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
 }
 
 #[test]
+fn queued_first_flight_arms_the_startup_brake() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.observe_min_rtt(120_000.0);
+    let flight = opt.overrides.initial_cwnd(opt.startup);
+    assert!(!opt.queued_startup_window(flight));
+    opt.on_startup_ack(1300, false, 160_000, Instant::now());
+    assert!(!opt.queued_startup_window(flight - 1));
+    assert!(opt.queued_startup_window(flight));
+    let decision = opt.on_observation(window(160.0, 12_000_000.0, 0, 1000));
+    assert!(decision.pacing_rate_bps <= 12_000_000.0 * 1.035);
+    assert!(!opt.queued_startup_window(flight));
+}
+
+#[test]
 fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
     opt.initial_train.limit = Some(3_000_000);

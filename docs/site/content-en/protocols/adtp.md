@@ -244,9 +244,9 @@ See [Configuration](#configuration) for all keys and bounds.
 
 Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender targets at least 22% redundancy for sparse bursts after loss, subject to spare bandwidth. It keeps higher estimates and skips the increase when it detects queuing or policing. When a burst or tail loss exceeds the proactive repairs, the receiver reports the window deficit with `FecFeedback` (`0x0E`) so the sender emits targeted repair combinations from its recent history.
 
-By default, FEC startup uses the spacing of the first ACKs to limit pacing. After two loss-free observation windows without a decoding deficit, the sender can retire that limit if it sees no significant queue, jitter or policing. Conservative startup, an explicit `probe-limit-percent` and `legacy` retain their existing behavior.
+By default, FEC startup uses the spacing of the first ACKs to limit pacing. After two loss-free observation windows without a decoding deficit, the sender can retire that limit if it sees no significant queue, jitter or policing. When the first queued window delivers at least the initial flight size, its delivery rate can limit startup pacing. Conservative startup, an explicit `probe-limit-percent` and `legacy` retain their existing behavior.
 
-With the default `analytic` policy, a continuously backlogged reliable stream using most of the path can stop proactive repairs after four estimated retransmission cycles when estimated loss is below 2%. Recent datagrams, thin traffic and burst losses prevent this early switch. The sender re-evaluates the decision as traffic and loss change.
+With the default `analytic` policy, a continuously backlogged reliable stream using most of the path can stop proactive repairs after four estimated retransmission cycles when estimated loss is below 3%. Recent datagrams, thin traffic and burst losses prevent this early switch. The sender re-evaluates the decision as traffic and loss change.
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
