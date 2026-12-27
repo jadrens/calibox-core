@@ -149,8 +149,8 @@ impl MuxSession {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let origin = Instant::now() - Duration::from_secs(3600);
-        let now_ns = origin.elapsed().as_nanos() as i64;
+        let origin = Instant::now();
+        let now_ns = Self::INITIAL_OFFSET_NS;
         let (accept_tx, accept_rx) = if accept {
             let (tx, rx) = mpsc::channel(ACCEPT_BACKLOG);
             (Some(tx), Some(rx))
@@ -200,9 +200,11 @@ impl MuxSession {
         (sess, accept_rx)
     }
 
+    const INITIAL_OFFSET_NS: i64 = 3_600_000_000_000;
+
     #[inline]
     fn now_ns(&self) -> i64 {
-        self.origin.elapsed().as_nanos() as i64
+        Self::INITIAL_OFFSET_NS.saturating_add(self.origin.elapsed().as_nanos() as i64)
     }
 
     pub fn is_closed(&self) -> bool {

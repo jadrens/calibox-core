@@ -417,6 +417,30 @@ fn packet_handshake_rejects_wrong_key_replay_and_garbage() {
     assert_eq!(MAX_SKEW_MS, 120_000);
 }
 
+#[test]
+fn transcript_absorb_two_matches_single_hash_input() {
+    let srv_keys = generate_keys();
+    let s_pub = PublicKey::parse(&srv_keys.public_key).unwrap();
+    let body = b"masked-body-bytes";
+    let tag = b"0123456789abcdef";
+
+    let mut t_two = Transcript::new(&s_pub.0);
+    t_two.absorb_two(body, tag);
+
+    let mut combined = Vec::with_capacity(body.len() + tag.len());
+    combined.extend_from_slice(body);
+    combined.extend_from_slice(tag);
+    let mut t_combined = Transcript::new(&s_pub.0);
+    t_combined.absorb(&combined);
+
+    let mut t_split = Transcript::new(&s_pub.0);
+    t_split.absorb(body);
+    t_split.absorb(tag);
+
+    assert_eq!(t_two.h, t_combined.h);
+    assert_ne!(t_two.h, t_split.h);
+}
+
 // ============================================================================
 // 4. End-to-End Transport Tests (TCP, UoT, Native UDP QUIC, httpht H1/H2/H3,
 //    Fallback, Multi-User, Bulk Bidirectional Transfer, Half-Close, Cancel)

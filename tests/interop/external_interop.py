@@ -950,7 +950,15 @@ def calibox_sudoku_server_with_domain_map(
     sdir.mkdir(exist_ok=True)
     cfg = {
         "config": {"data-dir": str(sdir), "log-level": "warning"},
-        "dns": {"enable": True, "hosts": {domain: HOST}},
+        "dns": {
+            "enable": True,
+            "hosts": {
+                "enable": True,
+                "use-system": False,
+                "use-config": True,
+                "entries": {domain: HOST},
+            },
+        },
         "api": {"enable": False},
         "inbounds": [dict(inbound, name="in", listen=f"{HOST}:{sp}")],
         "route": ["MATCH,DIRECT"],

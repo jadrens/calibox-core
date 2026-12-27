@@ -52,6 +52,14 @@ impl Transcript {
         self.h = hasher.finalize().into();
     }
 
+    pub fn absorb_two(&mut self, a: &[u8], b: &[u8]) {
+        let mut hasher = Sha256::new();
+        hasher.update(self.h);
+        hasher.update(a);
+        hasher.update(b);
+        self.h = hasher.finalize().into();
+    }
+
     pub fn mix(&mut self, dh: &[u8; 32]) -> [u8; 32] {
         let hk = Hkdf::<Sha256>::new(Some(&self.ck), dh);
         let mut next_ck = [0u8; 32];
@@ -244,8 +252,7 @@ impl ClientHandshake {
         let k2 = t.mix(&self.ss);
         shake_xor(&k2, "body", &mut body);
         let tag = t.tag(&k2, &body);
-        t.absorb(&body);
-        t.absorb(&tag);
+        t.absorb_two(&body, &tag);
 
         let mut plain = Vec::with_capacity(32 + 10 + body.len() + TAG_SIZE);
         plain.extend_from_slice(&e_pub);
@@ -605,8 +612,7 @@ impl ServerHandshake {
         t.absorb(&head);
         shake_xor(&k3, "body", &mut ext);
         let tag2 = t.tag(&k3, &ext);
-        t.absorb(&ext);
-        t.absorb(&tag2);
+        t.absorb_two(&ext, &tag2);
 
         let mut plain_reply = Vec::with_capacity(32 + 2 + ext.len() + TAG_SIZE);
         plain_reply.extend_from_slice(&f_pub);
