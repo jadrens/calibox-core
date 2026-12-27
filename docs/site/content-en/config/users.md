@@ -15,6 +15,8 @@ users:
     password: '<password>'                # For HY2, TUIC, AnyTLS, SS and SS2022. Default: none
     # uuid: '<vless-uuid>'                # For VLESS, LFP and TUIC. Default: none
     # short-id: 'a1b2'                    # For VLESS, 0-16 hex digits, even length. Needs uuid. Default: none
+    # sudoku-key: '<private-key>'         # For Sudoku outbounds and inbounds. Default: none
+    # sudoku-credential: '<credential>'   # For Sudoku inbounds (without private key). Default: none
 ```
 
 Global users. They can be referenced by inbounds for authentication and by outbounds for credentials, and they carry a shared traffic quota.
@@ -51,11 +53,19 @@ The UUID for VLESS, LFP and TUIC. Optional.
 
 A hex string of even length with `0–16` characters. Optional. Requires `uuid`.
 
-Each user must set at least one of `password`, `short-password` and `uuid`.
+**`sudoku-key`**: `string`
+
+The 43-character Sudoku user private key. Optional. Used by Sudoku outbounds, and can also derive the user credential automatically for Sudoku inbounds.
+
+**`sudoku-credential`**: `string`
+
+The 54-character Sudoku user credential from `calibox-core keygen sudoku` (without the private key). Optional. Used by Sudoku inbounds; when set alongside `sudoku-key`, both must match.
+
+Each user must set at least one of `password`, `short-password`, `uuid`, `sudoku-key`, and `sudoku-credential`.
 
 ## Reuse & Quotas
 
-- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `lfp`, `anytls`) use `users: [{ user: alice }]`.
+- Inbounds with multiple users (`http`, `https`, `socks5`, `mixed`, `hy2`, `tuic`, `vless`, `lfp`, `anytls`, `sudoku`) use `users: [{ user: alice }]`.
 - Outbounds and inbounds with a single key (`ss`, `ss2022`) use `user: alice`. It cannot be combined with inline credentials.
 - All inbounds and outbounds that reference the same user share its statistics and its `traffic-limit`. TCP and UDP traffic counts together, in both directions.
 - Each connection counts once: for the user that the inbound authenticated, or if there is none, for the user that the chosen outbound references.

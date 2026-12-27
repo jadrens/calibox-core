@@ -142,6 +142,13 @@ impl Node {
 
     /// Whether the protocol itself runs over UDP, so that a dialer must support it.
     pub fn runs_over_udp(&self) -> bool {
+        if self.kind == "sudoku" {
+            return self
+                .options
+                .get("udp-mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("force"));
+        }
         self.protocol().is_some_and(|p| p.network == Network::Udp)
     }
 
@@ -160,6 +167,18 @@ impl Node {
                 Some("faketcp") => (true, false),
                 Some("auto") => (true, true),
                 _ => (false, true),
+            };
+        }
+        if self.kind == "sudoku" {
+            return match self
+                .options
+                .get("udp-mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some(m) if m.eq_ignore_ascii_case("off") => (true, false),
+                Some(m) if m.eq_ignore_ascii_case("force") => (false, true),
+                _ => (true, true),
             };
         }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {

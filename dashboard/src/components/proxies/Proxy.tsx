@@ -332,6 +332,8 @@ const PROXY_TYPE_LABELS: Record<string, string> = {
   wireguard: 'WireGuard',
   anytls: 'AnyTLS',
   'any-tls': 'AnyTLS',
+  sudoku: 'Sudoku',
+  tsudoku: 'Sudoku',
   socks5: 'Socks5',
   http: 'HTTP',
   https: 'HTTPS',
