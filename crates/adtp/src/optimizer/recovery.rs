@@ -176,9 +176,9 @@ impl UtilityOptimizer {
             && self.w_max_ratio.is_none()
             && self.effective_loss() < 0.01
         {
-            let seeded = rx_loss.clamp(0.01, 0.15);
+            let seeded = rx_loss.clamp(0.01, 0.35);
             self.p_fast = self.p_fast.max(seeded);
-            self.p_slow = self.p_slow.max(seeded * 0.8);
+            self.p_slow = self.p_slow.max(seeded * 0.85);
             self.y = super::model::analytic_redundancy(
                 self.effective_loss(),
                 self.l_burst,
@@ -219,7 +219,20 @@ impl UtilityOptimizer {
                 ((self.l_burst * 1.05) / (0.042 * self.src_pkt_rate)).clamp(0.0, 0.58);
             return base.max(burst_share).max(self.datagram_repair_share(p));
         }
-        base.max(self.datagram_repair_share(p))
+        let short_burst = if self.dial <= 0
+            && self.recovery != RecoveryPolicy::Legacy
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && p >= 0.15
+            && self.app_limited_ema >= 0.5
+            && (!self.has_bw_sample || self.src_byte_rate < 0.35 * self.bw_est_bps)
+        {
+            ((p / (1.0 - p) * 1.15) / (1.0 - p).max(0.35))
+                .clamp(base, dial_redundancy_cap(self.dial).max(0.75))
+        } else {
+            base
+        };
+        short_burst.max(self.datagram_repair_share(p))
     }
 
     /// Repairs per packet for sparse datagrams, such as those of games and calls.

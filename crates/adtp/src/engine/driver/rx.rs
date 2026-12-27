@@ -145,11 +145,25 @@ impl ConnDriver {
             live.heard(now, owed);
         }
         if self.path.packets_recv >= 20
-            && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
+            && let ModeController::Fec {
+                optimizer,
+                fec_enc,
+                fec_policy,
+                last_redundancy_bps,
+                ..
+            } = &mut self.path.ctrl
         {
             let rx_loss_hint = self.path.fec_recovered as f64 / self.path.packets_recv as f64;
             if rx_loss_hint >= 0.015 {
                 optimizer.hint_asymmetric_rx_loss(rx_loss_hint);
+                let target_bps = (optimizer.repair_share() * 10_000.0)
+                    .round()
+                    .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
+                    as u16;
+                if matches!(fec_policy, FecPolicy::Auto) && target_bps > *last_redundancy_bps {
+                    *last_redundancy_bps = target_bps;
+                    fec_enc.set_redundancy(target_bps);
+                }
             }
         }
     }

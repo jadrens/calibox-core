@@ -2025,3 +2025,46 @@ fn repairs_for_datagrams_give_way_to_a_queue() {
     }
     assert!(budget.rate() < 200_000.0, "{}", budget.rate());
 }
+
+#[test]
+fn multi_seed_careful_resume_severe_loss_recovers_to_cold_start() {
+    for seed in 1u64..=8 {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(120_000.0);
+        opt.bw_est_bps = 11_500_000.0;
+        opt.g_max_bps = 11_500_000.0;
+        opt.resuming_from_cache = true;
+        opt.resume_cached_d0_us = 120_000.0;
+        opt.resume_validate_rtts = 2;
+        opt.p_base = 0.01;
+        opt.on_observation(UtilityObservation {
+            rtt_us: 121_000.0,
+            d_avg_us: 121_000.0,
+            d_p95_us: 122_000.0,
+            goodput_bps: 1_400_000.0,
+            delivery_rate_bps: 1_500_000.0,
+            phys_lost: 40 + seed * 3,
+            phys_received: 160 - seed * 2,
+            burst_len: 1.5,
+            rank_deficit: 0,
+        });
+        assert_eq!(opt.phase, OptPhase::ColdStart, "seed={seed}");
+        assert!(opt.g_max_bps > opt.bw_est_bps * 1.2, "seed={seed}");
+    }
+}
+
+#[test]
+fn asymmetric_rx_hint_and_short_burst_share_cover_high_loss() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    opt.set_interval_app_limited(true);
+    opt.hint_asymmetric_rx_loss(0.30);
+    assert!((opt.p_fast - 0.35).abs() < 1e-9);
+    opt.has_bw_sample = true;
+    opt.bw_est_bps = 12_000_000.0;
+    opt.app_limited_ema = 0.8;
+    opt.src_byte_rate = 1_500_000.0;
+    opt.last_app_limited = true;
+    opt.last_unqueued = true;
+    assert!(opt.repair_share() >= 0.65);
+}

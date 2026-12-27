@@ -209,9 +209,7 @@ impl RawCarrier {
                     Ok(n) => sent += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if i == 0 && sent == 0 => return Some(e),
-                    // Part of the batch is out. With megabytes queued locally the rest is a
-                    // tail drop, and ADTP's loss recovery treats it as one.
-                    Err(_) => return None,
+                    Err(_) => return Some(io::Error::from(io::ErrorKind::WouldBlock)),
                 }
             }
         }
@@ -404,6 +402,107 @@ impl PacketCarrier for RawCarrier {
 
     fn try_send_segments(&self, dst: SocketAddr, data: &[u8], segment: u16) -> io::Result<()> {
         self.send_segments(dst, data, usize::from(segment))
+    }
+
+    fn try_send_segments_count(
+        &self,
+        dst: SocketAddr,
+        data: &[u8],
+        segment: u16,
+    ) -> io::Result<usize> {
+        let seg_sz = usize::from(segment);
+        if seg_sz == 0 || data.is_empty() {
+            return Ok(0);
+        }
+        let dst = canonical(dst);
+        if self.check_len(dst, seg_sz.min(data.len())).is_err() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let now = Instant::now();
+        let count = data.len().div_ceil(seg_sz);
+        let headers: Vec<Header> = {
+            let mut peers = self.stack.peers();
+            let Ok(Some(flow)) = self.flow(&mut peers, dst, now) else {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            };
+            if !flow.is_established() {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            data.chunks(seg_sz)
+                .enumerate()
+                .map(|(i, p)| flow.data(&self.stack.endpoint, dst, p.len(), i + 1 == count, now))
+                .collect()
+        };
+        let segs: Vec<(Encoded, &[u8])> = headers
+            .iter()
+            .zip(data.chunks(seg_sz))
+            .map(|(h, p)| (encode(h, p), p))
+            .collect();
+        let pair = self.pair(dst)?;
+        let mut sent_total = 0usize;
+        for chunk in segs.chunks(BATCH) {
+            let mut refs: [(&[u8], &[u8]); BATCH] = [(&[], &[]); BATCH];
+            for (r, (h, p)) in refs.iter_mut().zip(chunk) {
+                *r = (h.as_slice(), p);
+            }
+            let mut sent = 0;
+            while sent < chunk.len() {
+                match pair.try_send(headers[0].src.ip(), dst, &refs[sent..chunk.len()]) {
+                    Ok(n) => {
+                        sent += n;
+                        sent_total += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        return if sent_total == 0 {
+                            Err(io::Error::from(io::ErrorKind::WouldBlock))
+                        } else {
+                            Ok(sent_total)
+                        };
+                    }
+                }
+            }
+        }
+        Ok(sent_total)
+    }
+
+    fn try_send_inner(&self, dst: SocketAddr, packet: &[u8]) -> Option<io::Result<()>> {
+        let dst = canonical(dst);
+        if self.check_len(dst, packet.len()).is_err() {
+            return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+        }
+        let now = Instant::now();
+        let outgoing = {
+            let mut peers = self.stack.peers();
+            match self.flow(&mut peers, dst, now) {
+                Ok(Some(flow)) => self.stack.send_on(flow, dst, &[packet], now),
+                Ok(None) => return Some(Ok(())),
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        let (h, inner) = match &outgoing {
+            Outgoing::Data(h) => (h, packet),
+            Outgoing::Syn(h, p) => (h, &p[..]),
+            Outgoing::Queued => return Some(Ok(())),
+        };
+        let pair = match self.pair(dst) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let enc = encode(h, inner);
+        match pair.try_send(h.src.ip(), dst, &[(enc.as_slice(), inner)]) {
+            Ok(1) => Some(Ok(())),
+            Ok(_) => None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn confirm_authenticated_peer(&self, peer: SocketAddr) {

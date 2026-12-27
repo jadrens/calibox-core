@@ -1079,12 +1079,12 @@ impl UtilityOptimizer {
                 };
                 self.bw_window = [0.0; 12];
                 self.push_bw_sample(safe_bw);
-                self.g_max_bps = safe_bw;
-                self.x = 0.92;
+                self.g_max_bps = self.g_max_bps.max(safe_bw * 1.5);
+                self.x = 1.00;
                 let safe_bdp = safe_bw * (self.d0_us / 1_000_000.0);
                 self.startup_cwnd_bytes = safe_bdp.clamp(self.initial_window(), MAX_CWND_BYTES);
-                self.phase = OptPhase::Steady;
-                self.probe_bw_cooldown = 4;
+                self.phase = OptPhase::ColdStart;
+                self.probe_bw_cooldown = 2;
                 return self.decision();
             }
             if self.resume_validate_rtts > 1 {
@@ -1203,8 +1203,8 @@ impl UtilityOptimizer {
             // that ceiling after clean feedback limits growth to 5% per RTT,
             // below the 8% required to keep startup alive.
             if v2
-                && self.clean_rtts >= 2
-                && unqueued
+                && ((self.clean_rtts >= 2 && unqueued)
+                    || (self.rtt_count >= 2 && unqueued && instant_loss >= 0.05))
                 && !self.startup_queued
                 && !is_high_jitter
                 && self.w_max_ratio.is_none()
