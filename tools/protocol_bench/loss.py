@@ -143,25 +143,25 @@ def wireguard(lab):
     return "10.251.0.1", None
 
 
-def tsubasa(streams, look=""):
+def tsubasa(streams, look="", transport="udp"):
     def start(lab):
         lab.congestion("cubic" if streams else "bbr")
         env, tun = {"TSUBASA_PASSWORD": secrets.token_urlsafe(24)}, f"{lab.args.tsubasa}/tsubasa-tun"
         lab.daemon("srv", tun, "-mode", "server", "-listen", ":39900", "-tun", "ts0", "-tun-addr", "10.252.0.1/24",
-                   "-fec", *(["-streams"] if streams else []), **env)
+                   "-fec", "-transport", transport, *(["-streams"] if streams else []), **env)
         if not streams:
             lab.daemon("cli", tun, "-mode", "client", "-server", f"{SERVER}:39900", "-tun", "ts0",
-                       "-tun-addr", "10.252.0.2/24", "-fec", **env)
+                       "-tun-addr", "10.252.0.2/24", "-fec", "-transport", transport, **env)
             return "10.252.0.1", None
         (lab.dir / "yamabiko.toml").write_text(
             f'exits = ["lab={SERVER}:39900"]\nsocks-listen = "127.0.0.1:{PROXY}"\n'
-            f"{look}[fec]\nenabled = true\n[streams]\ntcp = true\n")
+            f'transport = "{transport}"\n{look}' "[fec]\nenabled = true\n[streams]\ntcp = true\n")
         lab.daemon("cli", f"{lab.args.tsubasa}/yamabiko", "-config", "yamabiko.toml", **env)
         return "10.252.0.1", PROXY
     return start
 
 
-def adtp(mode, cipher=None, carrier="adtp-udp", old=False):
+def adtp(mode, cipher=None, carrier="adtp-udp"):
     def start(lab):
         lab.congestion("cubic")
         user, key = str(uuid.uuid4()), secrets.token_hex(32)
@@ -170,6 +170,8 @@ def adtp(mode, cipher=None, carrier="adtp-udp", old=False):
             config = {"mode": mode, **({"cipher": cipher, **secret} if cipher else {})}
             if carrier == "adtp-udp-quic" and ns == "cli":
                 config["sni"] = "www.example.com"
+            if carrier == "adtp-ftcp":
+                config["ftcp-mode"] = "raw"
             ends[ns] = {"type": carrier, "config": config}
         configs = {
             "srv": {"inbounds": [{"name": "in", "type": "vless", "listen": f"{SERVER}:39900",
@@ -182,7 +184,7 @@ def adtp(mode, cipher=None, carrier="adtp-udp", old=False):
             home = lab.dir / f"calibox-{ns}"
             home.mkdir(exist_ok=True)
             (home / "config.yaml").write_text(json.dumps({"dns": {"enable": False}, **config}))
-            lab.daemon(ns, lab.args.calibox_old if old else lab.args.calibox, "-c", home / "config.yaml", HOME=str(home))
+            lab.daemon(ns, lab.args.calibox, "-c", home / "config.yaml", HOME=str(home))
         return SERVER, PROXY
     return start
 
@@ -192,15 +194,16 @@ STACKS = {
     "TCP BBR, no tunnel": plain("bbr"),
     "WireGuard, TCP BBR": wireguard,
     "tsubasa-tun, TCP BBR": tsubasa(False),
+    "tsubasa-tun, Fake-TCP, TCP BBR": tsubasa(False, transport="faketcp"),
     "tsubasa streams": tsubasa(True),
+    "tsubasa streams, Fake-TCP": tsubasa(True, transport="faketcp"),
     # No strangers come here, so neither side needs the website that it would show them.
     "tsubasa streams, QUIC look": tsubasa(True, 'look = "quic"\nlook-name = "www.example.com"\n[obfs]\nenabled = false\n'),
     "ADTP fec": adtp("fec"),
     "ADTP fec, AES-128": adtp("fec", "aes-128-gcm"),
     "ADTP QUIC fec, AES-128": adtp("fec", "aes-128-gcm", "adtp-udp-quic"),
+    "ADTP Fake-TCP fec, AES-128": adtp("fec", "aes-128-gcm", "adtp-ftcp"),
     "ADTP retransmit": adtp("retransmit"),
-    "ADTP fec, old": adtp("fec", old=True),
-    "ADTP fec, AES-128, old": adtp("fec", "aes-128-gcm", old=True),
 }
 
 RECEIVER = """
@@ -313,7 +316,6 @@ def check(lab, offered):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calibox", type=os.path.abspath, required=True)
-    ap.add_argument("--calibox-old", type=os.path.abspath, help="an earlier build, to see what changed")
     ap.add_argument("--tsubasa", type=os.path.abspath, required=True, help="directory with tsubasa-tun and yamabiko")
     ap.add_argument("--loss", type=float, nargs="+", default=[0, 1, 5, 10, 20, 30], help="percent each way")
     ap.add_argument("--rounds", type=int, default=3)
@@ -322,10 +324,10 @@ def main():
     ap.add_argument("--rate", type=int, default=100, help="Mbit/s")
     ap.add_argument("--secs", type=int, default=15, help="length of a download")
     ap.add_argument("--udp-secs", type=int, default=8)
-    ap.add_argument("--only", help="part of the name of the stacks to run")
+    ap.add_argument("--only", help="regular expression for the names of the stacks to run")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
-    names = [n for n in STACKS if (not args.only or args.only in n) and (args.calibox_old or "old" not in n)]
+    names = [n for n in STACKS if not args.only or re.search(args.only, n)]
     rows = []
     for loss in args.loss:
         with tempfile.TemporaryDirectory() as folder:
