@@ -50,7 +50,7 @@ idle-timeout-sec: 120                 # 不小于 keepalive-interval-sec．默�
 path-cache-capacity: 256              # 记住的对端数，0 表示关闭．默认：256
 path-cache-ttl-secs: 1800             # 默认：1800
 algo-switch-caps: 7                   # 可协商算法的位掩码．默认：7
-supported-versions: [1]               # 默认：[1]
+supported-versions: [2]               # 默认：[2]
 # perf:                               # 本节点的内存设置．默认：全局 perf
 #   profile: balanced                 # low-memory | balanced | max-throughput
 #   conn-window: 4194304              # 字节，至少 65536

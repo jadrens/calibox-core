@@ -279,6 +279,4 @@ config:
 
 数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．
 
-重载可以更改数据库的来源，但不能更改 `core` 和 `ui` 的来源．
-
-> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改 `interval`，但不能修改 `url`，也不能增减更新源，这些修改需要重启．
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改所有更新源的 `interval`，也可以增减数据库更新源（`geoip`、`geosite`、`asn`）或修改其 `url`；但不能增减 `core` 和 `ui` 或修改它们的 `url`，这些修改需要重启．

@@ -186,6 +186,7 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases; resolved relative to this file (default .)
   mode: rule                                    # Routing mode: rule (default, follow route rules) | global (use GLOBAL select group) | direct (all direct)
+  mode-switch-behavior: reset-conn              # Existing connections when mode changes: reset-conn (default, disconnect) | keep-conn (keep on old outbound)
   log-level: info                               # Log level: debug | info (default) | warning | error | silent (used when RUST_LOG is unset)
   persist:                                      # What to save to databases in data-dir
     test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
@@ -232,8 +233,8 @@ api:                                            # REST/WebSocket control API and
 #     traffic-limit: 10GiB                      # Optional hard quota on combined up+down traffic (positive integer bytes or string with B/KB..PB/KiB..PiB unit; omit for unlimited)
 #     username: 'alice-basic'                   # Optional HTTP(S)/SOCKS5/Mixed username (defaults to name when omitted)
 #     short-password: 'shortpasswd'             # Optional short password preferred by HTTP(S)/SOCKS5/Mixed (falls back to password when omitted)
-#     password: 'passwd'                        # Optional generic password (for HY2, SS, SS2022, or Basic/SOCKS5 fallback; use a Base64 key for SS2022)
-#     uuid: '<VLESS UUID>'                      # Optional VLESS user UUID
+#     password: 'passwd'                        # Optional generic password (for HY2, TUIC, AnyTLS, SS, SS2022, or Basic/SOCKS5 fallback; use a Base64 key for SS2022)
+#     uuid: '<user UUID>'                       # Optional user UUID (for VLESS, TUIC and LFP)
 #     short-id: '<REALITY short-id>'            # Optional REALITY-specific short-id (even-length hex, 0..=16 chars; requires uuid)
 
 inbounds:                                       # Inbound listener list (at least one required)
@@ -315,17 +316,17 @@ inbounds:                                       # Inbound listener list (at leas
     #     plugin: /usr/local/bin/custom-sip003  # External SIP003 executable name or path
     #     opts: 'server;mode=custom'            # Semicolon string or key-value object passed to SS_PLUGIN_OPTIONS (optional)
     # transport:                                # [variant 5/6/7] Carried over ADTP (Adaptive Datagram Transport Protocol), a loss-resilient multiplexed transport
-    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (UDP that looks like QUIC, requires psks and a cipher other than none, no privileges) | adtp-ftcp (Fake-TCP, Linux only, see ftcp-mode) [requires root or the capabilities listed at ftcp-mode]
+    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (UDP that looks like QUIC, requires psks and a cipher other than none, no privileges) | adtp-ftcp (Fake-TCP, Linux and Windows, see ftcp-mode) [requires root / administrator or the capabilities listed at ftcp-mode]
     #   config:                                 # ADTP server config
     #     cipher: none                          # Data-plane cipher: none (default, avoids double encryption) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
     #     # obfs-password: '<password>'         # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
     #     # target: 'www.example.com:443'       # [adtp-udp-quic only, optional] HTTP/3 website for strangers, host:port or a local port (no answer if omitted)
-    #     # ftcp-mode: auto                     # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+, CAP_BPF + CAP_NET_ADMIN] | tun [IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
-    #     # driver-type: default                # [optional, only if ftcp-mode can choose driver] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
-    #     # driver-iface: eth0                  # [optional, only if ftcp-mode can choose driver] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # ebpf-object: built-in               # [optional, only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
-    #     # allow-udp-fallback: false           # [optional, only with ftcp-mode: driver] Accept and reply to native adtp-udp packets on the same UDP port (default false)
+    #     # ftcp-mode: auto                     # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
+    #     # driver-type: default                # [optional, only if ftcp-mode can choose driver] Driver: default (default; eBPF on Linux, WinDivert or ftcp-win.sys on Windows) | ebpf (Linux only)
+    #     # driver-iface: eth0                  # [optional, Linux only if ftcp-mode can choose driver] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [optional, Linux only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [optional, Linux only with ftcp-mode: driver] Accept and reply to native adtp-udp packets on the same UDP port (default false)
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, only if ftcp-mode can choose tun] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
@@ -365,6 +366,9 @@ inbounds:                                       # Inbound listener list (at leas
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
     #     #   max-window: 64                    # Max coding window in packets (1..=64, default 64)
+    #     #   recovery: analytic                # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
+    #     #   overhead-price-milli: 250         # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
+    #     #   exogenous-delay-filter: true      # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
     #     #   fixed-redundancy-bps: 2000        # Fixed redundancy in basis points when policy: fixed (0..=10000, default 2000 = 20%)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
@@ -374,6 +378,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   up-bps: 13107200                  # brutal / brutal-guarded target send rate (bytes/s, default 13107200, about 100 Mbps)
     #     #   down-bps: 26214400                # brutal / brutal-guarded target receive rate (bytes/s, default 26214400, about 200 Mbps)
     #     #   guard-delay-ms: 45                # brutal-guarded queuing-delay guard in ms (1..=5000, default 45)
+    #     max-rate-bps: 0                       # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
     #     mtu:                                  # ADTP packet MTU budget
     #       initial: 1380                       # Initial probe MTU (>= 1200, default 1380)
     #       max: 1460                           # Max allowed MTU (initial..=9000, default 1460)
@@ -393,7 +398,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     algo-switch-caps: 7                   # Dynamic algorithm negotiation capability bitmask (default 7)
     #     path-cache-capacity: 256              # Capacity of the per-peer-IP path history profile cache (0 disables, default 256)
     #     path-cache-ttl-secs: 1800             # Path history profile cache TTL in seconds (default 1800)
-    #     supported-versions: [1]               # List of negotiable ADTP protocol versions (default [1])
+    #     supported-versions: [2]               # List of negotiable ADTP protocol versions (default [2])
 
   # - name: local-ss2022                        # [optional] Shadowsocks 2022 inbound
   #   type: ss2022                              # Inbound type: ss2022 (SIP022 anti-replay AEAD plus Calibox proprietary fast variants)
@@ -460,7 +465,7 @@ inbounds:                                       # Inbound listener list (at leas
   #     # brutal:                               # Brutal rate parameters (only with congestion: brutal / force-brutal)
   #     #   up: 64 Mbps                         # Local send target bandwidth (required for force-brutal; at least one of up/down in brutal mode)
   #     #   down: 32 Mbps                       # Local receive bandwidth cap advertised to the peer
-  #     #   disable-loss-compensation: false    # Disable loss-rate compensation (default false, compensation capped at 25%)
+  #     #   disable-loss-compensation: false    # Disable loss-rate compensation (default false, compensates up to 60% loss / 2.5x rate)
   #     init-stream-receive-window: 1048576     # Initial per-stream receive window in bytes (0 uses default, non-zero >= 16384 and <= max)
   #     max-stream-receive-window: 1048576      # Max per-stream receive window in bytes (0 uses default, non-zero >= 16384)
   #     init-connection-receive-window: 8388608 # Initial connection receive window in bytes (0 uses default, non-zero >= 16384 and <= max)
@@ -473,6 +478,61 @@ inbounds:                                       # Inbound listener list (at leas
   #     disable-path-mtu-discovery: false       # Disable path MTU discovery (default false)
   #     disable-gso: false                      # Disable UDP GSO batched send offload (default false)
   #     disable-chrome-parrot: true             # Chrome QUIC fingerprint mimicry switch (client-side only; server must keep true or omit)
+
+  # - name: local-tuic                          # [optional] TUIC v5 (QUIC) inbound
+  #   type: tuic                                # Inbound type: tuic
+  #   listen: '127.0.0.1:17898'                 # Listen UDP address and port (port lists/ranges supported) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [optional] Bind the UDP listen socket to a NIC [requires root / CAP_NET_RAW]
+  #   users:                                    # Client authentication user list (at least one; uuid must be unique)
+  #     - uuid: '<user UUID>'                   # User UUID (required)
+  #       password: '<password>'                # User password (optional, defaults to empty string)
+  #       # name: alice                         # [optional] User name label for accounting and rules
+  #     # - user: alice                         # [variant] Reference a global user's uuid and password
+  #   allow-udp: true                           # Allow UDP forwarding (default true; adapts automatically to native Datagram, quic uni-streams, or UoT)
+  #   udp-idle-timeout: 60s                     # UDP session idle timeout (integer seconds or duration string such as 30s/1m, default 60s)
+  #   auth-timeout: 3s                          # Deadline for the client to complete authentication (default 3s)
+  #   congestion-control: cubic                 # QUIC congestion controller: cubic (default) | bbr | new_reno
+  #   zero-rtt-handshake: false                 # Allow QUIC 0-RTT handshakes (default false)
+  #   heartbeat: 10s                            # TUIC heartbeat interval (default 10s)
+  #   idle-timeout: 30s                         # QUIC connection idle close timeout (default 30s)
+  #   # keep-alive-period: 10s                  # [optional] QUIC transport keep-alive interval (0 or omitted disables)
+  #   stream-receive-window: 8MiB               # Per-stream receive window (integer bytes or size string, default 8MiB)
+  #   connection-receive-window: 20MiB          # Connection receive window (integer bytes or size string, default 20MiB)
+  #   max-concurrent-streams: 1024              # Max concurrent streams the peer may open per connection (default 1024)
+  #   # initial-packet-size: 1200               # [optional] Initial QUIC packet size (>= 1200)
+  #   disable-path-mtu-discovery: false         # Disable path MTU discovery (default false)
+  #   tls:                                      # Server TLS certificate config (required; same fields as local-hy2.tls)
+  #     alpn: [h3]                              # Optional ALPN list (unrestricted when omitted; match the client, e.g. [h3])
+  #     # client-ca-file: ./certs/client-ca.pem # [optional] Client certificate verification (mTLS) CA file (or inline client-ca)
+  #     certs:                                  # Server certificate list (at least one)
+  #       - cert-file: ./certs/fullchain.pem    # Certificate chain PEM path (or inline cert)
+  #         key-file: ./certs/key.pem           # Private key PEM path (or inline key)
+
+  # - name: local-anytls                        # [optional] AnyTLS (TCP/TLS multiplexing and length padding) inbound
+  #   type: anytls                              # Inbound type: anytls
+  #   listen: '127.0.0.1:17889'                 # Listen TCP address and port (port lists/ranges supported) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
+  #   users:                                    # Client authentication user list (at least one; password must be unique)
+  #     - password: '<password>'                # Client password (required)
+  #       # name: alice                         # [optional] User name label for accounting and rules
+  #     # - user: alice                         # [variant] Reference a global user's password
+  #   allow-udp: true                           # Allow UDP forwarding over UoT (default true)
+  #   tfo: false                                # Enable TCP Fast Open (true / false / auto) (default false)
+  #   # tcp-congestion:                         # [optional] Accepted TCP connection congestion control (Linux/Android only; same fields as direct.tcp-congestion)
+  #   #   algorithm: bbr                        # Congestion algorithm: bbr (default) | brutal | system
+  #   # padding-scheme:                         # [optional] Custom padding scheme lines sent to clients (defaults to the built-in protocol scheme)
+  #   #   - 'stop=8'
+  #   #   - '0=30-30'
+  #   #   - '1=100-400'
+  #   # fallback: '127.0.0.1:8080'              # [optional] Fallback target on auth failure ('host:port' or { server, port }; disconnects when omitted)
+  #   # fallback-for-alpn:                      # [optional] Per-ALPN fallback targets (requires tls)
+  #   #   h2: '127.0.0.1:8081'
+  #   tls:                                      # Server TLS config (omitted = plaintext, only behind a TLS reverse proxy)
+  #     # alpn: [h2, http/1.1]                  # [optional] ALPN protocol list
+  #     # client-ca-file: ./certs/client-ca.pem # [optional] mTLS client root CA file (or inline client-ca)
+  #     certs:                                  # Server certificate list (at least one)
+  #       - cert-file: ./certs/fullchain.pem    # Certificate chain PEM path (or inline cert)
+  #         key-file: ./certs/key.pem           # Private key PEM path (or inline key)
 
   # - name: local-tsubasa                       # [optional] Tsubasa v2 inbound (requires --features tsubasa build)
   #   type: tsubasa                             # Inbound type: tsubasa
@@ -770,17 +830,18 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #   type: tcp-plug-sip003                 # Transport type: tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [variant] Carried over the ADTP client transport (mutually exclusive with dialer-proxy and tcp-congestion)
-  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (looks like QUIC, requires sni, psk and a cipher other than none) | adtp-ftcp (Fake-TCP, Linux only, see ftcp-mode) [requires root or the capabilities listed at ftcp-mode]
+  #   #   type: adtp-udp                        # Transport type, one of: adtp-udp (standard UDP) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (looks like QUIC, requires sni, psk and a cipher other than none) | adtp-ftcp (Fake-TCP, Linux and Windows, see ftcp-mode) [requires root / administrator or the capabilities listed at ftcp-mode]
   #   #   config:                               # ADTP client configuration
   #   #     cipher: none                        # Data-plane cipher: none (default) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64-hex or Base64>'       # [optional] 32-byte pre-shared key (required when cipher != none)
   #   #     # sni: www.example.com              # [adtp-udp-quic only, required] Server name in the ClientHello of the disguise
   #   #     # obfs-password: '<password>'     # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
+  #   #     # server-addr: '192.0.2.20:8443'    # [optional] Connect directly to this IP:port instead of node server and port
   #   #     # bind-addr: '0.0.0.0:0'            # [optional] Local bind address and source port
-  #   #     # ftcp-mode: auto                   # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+, CAP_BPF + CAP_NET_ADMIN] | tun [IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
-  #   #     # driver-type: default              # [optional, only if ftcp-mode can choose driver] Driver: default (default, chosen automatically) | ebpf; both use eBPF today
-  #   #     # driver-iface: eth0                # [optional, only if ftcp-mode can choose driver] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
-  #   #     # ebpf-object: built-in             # [optional, only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
+  #   #     # ftcp-mode: auto                   # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
+  #   #     # driver-type: default              # [optional, only if ftcp-mode can choose driver] Driver: default (default; eBPF on Linux, WinDivert or ftcp-win.sys on Windows) | ebpf (Linux only)
+  #   #     # driver-iface: eth0                # [optional, Linux only if ftcp-mode can choose driver] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
+  #   #     # ebpf-object: built-in             # [optional, Linux only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, only if ftcp-mode can choose tun] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, only if ftcp-mode can choose tun] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
   #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
@@ -817,6 +878,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
   #   #     #   max-window: 64                  # Max coding window in packets (1..=64, default 64)
+  #   #     #   recovery: analytic              # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
+  #   #     #   overhead-price-milli: 250       # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
+  #   #     #   exogenous-delay-filter: true    # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
   #   #     #   fixed-redundancy-bps: 2000      # Fixed redundancy in basis points (0..=10000, default 2000 = 20%)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
@@ -826,6 +890,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded send rate (B/s, default 13107200)
   #   #     #   down-bps: 26214400              # brutal / brutal-guarded receive rate (B/s, default 26214400)
   #   #     #   guard-delay-ms: 45              # brutal-guarded latency guard in ms (1..=5000, default 45)
+  #   #     max-rate-bps: 0                     # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
   #   #     mtu: { initial: 1380, max: 1460 }   # Initial MTU (default 1380) and max MTU (default 1460, range 1200..=9000)
   #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [optional] Per-node, per-field override of global perf
   #   #     max-streams: 256                    # Max concurrent streams per ADTP connection (>= 1, default 256)
@@ -841,7 +906,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
   #   #     protocol-version: 2                 # ADTP protocol version proposed by the client (default 2)
-  #   #     supported-versions: [1]             # List of ADTP protocol versions supported by the client (default [1])
+  #   #     supported-versions: [2]             # List of ADTP protocol versions supported by the client (default [2])
 
   # - name: upstream-ss2022                     # [optional] Shadowsocks 2022 outbound
   #   type: ss2022                              # Outbound type: ss2022
@@ -892,6 +957,63 @@ outbounds:                                      # Outbound node list (DIRECT and
   #     disable-path-mtu-discovery: false       # Disable PMTU discovery (default false)
   #     disable-gso: false                      # Disable UDP GSO (default false)
   #     disable-chrome-parrot: false            # Disable Chrome QUIC handshake parameter emulation (client default false, i.e. emulation on)
+
+  # - name: upstream-tuic                       # [optional] TUIC v5 (QUIC) outbound (supports common bind and dialer-proxy fields)
+  #   type: tuic                                # Outbound type: tuic
+  #   server: tuic.example.org                  # Upstream server domain or IP
+  #   port: 443                                 # Upstream server UDP port (1..=65535)
+  #   uuid: '<user UUID>'                       # User UUID (or use user: alice to reference a global user)
+  #   password: '<password>'                    # User password (optional, defaults to empty string; mutually exclusive with user)
+  #   allow-udp: true                           # Enable UDP forwarding (default true)
+  #   udp-relay-mode: native                    # UDP relay mode: native (default, QUIC Datagram) | quic (one uni-stream per packet); conflicts with udp-over-stream: true
+  #   # udp-over-stream: false                  # [variant] Relay UDP over a single bidirectional stream (UoT) (default false; omit udp-relay-mode when true)
+  #   # udp-over-stream-version: 2              # [optional] Protocol version with udp-over-stream: true: 1 | 2 (default 2)
+  #   congestion-control: cubic                 # QUIC congestion controller: cubic (default) | bbr | new_reno
+  #   zero-rtt-handshake: false                 # Enable QUIC 0-RTT handshakes (default false)
+  #   heartbeat: 10s                            # TUIC heartbeat interval (integer seconds or duration string, default 10s)
+  #   idle-timeout: 30s                         # QUIC connection idle close timeout (default 30s)
+  #   # keep-alive-period: 10s                  # [optional] QUIC transport keep-alive interval (0 or omitted disables)
+  #   stream-receive-window: 8MiB               # Per-stream receive window (default 8MiB)
+  #   connection-receive-window: 20MiB          # Connection receive window (default 20MiB)
+  #   max-concurrent-streams: 1024              # Max concurrent streams the peer may open per connection (default 1024)
+  #   # initial-packet-size: 1200               # [optional] Initial QUIC packet size (>= 1200)
+  #   disable-path-mtu-discovery: false         # Disable path MTU discovery (default false)
+  #   tls:                                      # TLS settings towards the server (optional)
+  #     server-name: tuic.example.org           # TLS SNI hostname (defaults to server when omitted)
+  #     alpn: [h3]                              # Custom ALPN list (must match the server; no ALPN sent when omitted)
+  #     # ca-file: ./certs/ca.pem               # [optional] Custom root CA PEM path (or inline ca array)
+  #     # client-cert-file: ./certs/client.pem  # [optional] mTLS client certificate file (or inline client-cert)
+  #     # client-key-file: ./certs/client.key   # [optional] mTLS client private key file (or inline client-key)
+  #     # ech-config: '<Base64 ECHConfigList>'  # [optional] Standard TLS ECH configuration
+  #     # disable-cert-verify: false            # [optional] Skip server certificate verification (default false)
+  #     # disable-sni: false                    # [optional] Do not send the TLS SNI extension (default false)
+  #     # pin-sha256: '<leaf SHA-256 hex>'      # [optional] Also pin the leaf certificate SHA-256 fingerprint (string or list)
+
+  # - name: upstream-anytls                     # [optional] AnyTLS (TCP/TLS multiplexing and length padding) outbound (supports common bind and dialer-proxy fields)
+  #   type: anytls                              # Outbound type: anytls
+  #   server: anytls.example.org                # Upstream server domain or IP
+  #   port: 443                                 # Upstream server TCP port (1..=65535)
+  #   password: '<password>'                    # Authentication password (or use user: alice to reference a global user)
+  #   allow-udp: true                           # Enable UDP forwarding (default true)
+  #   idle-session-check-interval: 30s          # Idle session check interval (integer seconds or duration string, default 30s)
+  #   idle-session-timeout: 30s                 # Idle session close timeout (default 30s)
+  #   min-idle-session: 0                       # Minimum idle sessions kept during checks (default 0)
+  #   # client-metadata: 'calibox/0.1.0'        # [optional] Client metadata string reported in handshakes (default calibox/<version>)
+  #   disable-reuse: false                      # Disable session reuse and open a new connection per request (default false)
+  #   # happy-eyeballs:                         # [optional] Dual-stack concurrent dialing parameters (same fields as DIRECT.happy-eyeballs, enabled by default)
+  #   #   enable: true
+  #   # tcp-congestion:                         # [optional] Outbound TCP congestion control (same fields as DIRECT.tcp-congestion)
+  #   #   algorithm: bbr
+  #   tls:                                      # Client TLS parameters (optional; AnyTLS outbound always uses TLS)
+  #     server-name: anytls.example.org         # TLS SNI hostname (defaults to server when omitted)
+  #     # alpn: [h2, http/1.1]                  # [optional] Custom ALPN list (no ALPN sent when omitted)
+  #     # ca-file: ./certs/ca.pem               # [optional] Custom root CA PEM path (or inline ca array)
+  #     # client-cert-file: ./certs/client.pem  # [optional] mTLS client certificate file (or inline client-cert)
+  #     # client-key-file: ./certs/client.key   # [optional] mTLS client private key file (or inline client-key)
+  #     # ech-config: '<Base64 ECHConfigList>'  # [optional] Standard TLS ECH configuration
+  #     # disable-cert-verify: false            # [optional] Skip server certificate verification (default false)
+  #     # disable-sni: false                    # [optional] Do not send the TLS SNI extension (default false)
+  #     # pin-sha256: '<leaf SHA-256 hex>'      # [optional] Also pin the leaf certificate SHA-256 fingerprint (string or list)
 
   # - name: upstream-tsubasa                    # [optional] Tsubasa v2 outbound (requires --features tsubasa build)
   #   type: tsubasa                             # Outbound type: tsubasa
@@ -957,7 +1079,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)
   #       # mldsa65-verify: '<ML-DSA-65 public key>' # [optional] 1952-byte Base64URL post-quantum public key for verifying the server certificate signature
   #       short-id: '<short-id>'                # REALITY short-id (even-length hex, 0..=16 chars)
-  #       x25519mlkem768: true                  # Offer X25519MLKEM768 hybrid post-quantum key exchange first in ClientHello (default false)
+  #       x25519mlkem768: true                  # Offer X25519MLKEM768 hybrid post-quantum key exchange first in ClientHello (default true)
   #       # client-fingerprint: chrome          # [optional] Browser to emulate for the TLS fingerprint (currently only chrome, the default)
   #       # client-ver: '26.3.27'               # [optional] Client version written to the REALITY SessionId for server-side ver-limit checks
   #       ext:                                  # [optional] Not compatible with mainstream protocols (needs Vision)

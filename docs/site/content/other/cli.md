@@ -98,7 +98,7 @@ calibox-core convert -o config.yaml profile.json
 
 | 输入 | 结果 |
 | --- | --- |
-| VMess、Trojan、TUIC 节点，gRPC 传输，以及核心不支持的其他内容 | 略过 |
+| VMess、Trojan 节点，gRPC 传输，以及核心不支持的其他内容 | 略过 |
 | Xray 和 sing-box 配置中未启用 Vision 的 REALITY | 略过 |
 | 前置代理被略过的节点 | 同样略过，不会改为直连 |
 | TUN 设置 | 不转换 |
