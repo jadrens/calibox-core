@@ -182,7 +182,7 @@ impl UtilityOptimizer {
             rtt_us as f64 - self.d0_us > (self.d0_us / 16.0).clamp(4_000.0, 10_000.0);
         let Some(train) = &mut self.resume_train else {
             if self.resume_cached_d0_us == 0.0 {
-                if loss && (rtt_us as f64) <= self.d0_us + (self.d0_us * 0.15).max(5_000.0) {
+                if loss && (rtt_us as f64) <= self.d0_us + 5_000.0 {
                     self.initial_train.limit = None;
                 } else if !loss {
                     self.initial_train.observe(

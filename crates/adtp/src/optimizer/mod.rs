@@ -399,6 +399,71 @@ impl UtilityOptimizer {
     }
 
     #[inline]
+    pub(crate) fn bw_est_bps(&self) -> f64 {
+        self.bw_est_bps
+    }
+
+    #[inline]
+    pub(crate) fn p_fast_loss(&self) -> f64 {
+        self.p_fast
+    }
+
+    #[inline]
+    pub(crate) fn p_base_loss(&self) -> f64 {
+        self.p_base
+    }
+
+    #[inline]
+    pub(crate) fn has_policer_cap(&self) -> bool {
+        self.policer_bw_cap_bps.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_wmax_cap(&self) -> bool {
+        self.w_max_ratio.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_train_cap(&self) -> bool {
+        self.initial_train.limit.is_some()
+    }
+
+    pub(crate) fn trace_state(&self) -> &'static str {
+        if self.resuming_from_cache {
+            "FEC:Resume"
+        } else {
+            match self.phase {
+                OptPhase::ColdStart => {
+                    if self.initial_train.limit.is_some() {
+                        "FEC:ColdStart_TrainCap"
+                    } else if self.startup_queued {
+                        "FEC:ColdStart_Queued"
+                    } else {
+                        "FEC:ColdStart"
+                    }
+                }
+                OptPhase::Steady => {
+                    if self.probe_rtt_rtts > 0 {
+                        "FEC:ProbeRTT"
+                    } else if self.drain_rtts > 0 || self.draining_queue {
+                        "FEC:Drain"
+                    } else if self.probing_bw {
+                        "FEC:ProbeBW"
+                    } else if self.policer_bw_cap_bps.is_some() && self.w_max_ratio.is_some() {
+                        "FEC:Steady_PolicerWmax"
+                    } else if self.policer_bw_cap_bps.is_some() {
+                        "FEC:Steady_PolicerCap"
+                    } else if self.w_max_ratio.is_some() {
+                        "FEC:Steady_WmaxCap"
+                    } else {
+                        "FEC:Steady"
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub fn set_window_k(&mut self, k: u8) {
         self.window_k = k.clamp(4, 64);
     }
@@ -1079,12 +1144,12 @@ impl UtilityOptimizer {
                 };
                 self.bw_window = [0.0; 12];
                 self.push_bw_sample(safe_bw);
-                self.g_max_bps = self.g_max_bps.max(safe_bw * 1.5);
-                self.x = 1.00;
+                self.g_max_bps = safe_bw;
+                self.x = 0.92;
                 let safe_bdp = safe_bw * (self.d0_us / 1_000_000.0);
                 self.startup_cwnd_bytes = safe_bdp.clamp(self.initial_window(), MAX_CWND_BYTES);
-                self.phase = OptPhase::ColdStart;
-                self.probe_bw_cooldown = 2;
+                self.phase = OptPhase::Steady;
+                self.probe_bw_cooldown = 4;
                 return self.decision();
             }
             if self.resume_validate_rtts > 1 {
@@ -1203,8 +1268,8 @@ impl UtilityOptimizer {
             // that ceiling after clean feedback limits growth to 5% per RTT,
             // below the 8% required to keep startup alive.
             if v2
-                && ((self.clean_rtts >= 2 && unqueued)
-                    || (self.rtt_count >= 2 && unqueued && instant_loss >= 0.05))
+                && self.clean_rtts >= 2
+                && unqueued
                 && !self.startup_queued
                 && !is_high_jitter
                 && self.w_max_ratio.is_none()

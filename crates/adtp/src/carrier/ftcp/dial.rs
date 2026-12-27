@@ -13,7 +13,7 @@ pub(crate) const MAX_WAITING: usize = 32;
 /// Shortest gap between SYNs when the caller keeps sending.
 const SYN_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// First timer-driven SYN repeat; doubles each time.
-const SYN_RTO: Duration = Duration::from_millis(180);
+const SYN_RTO: Duration = Duration::from_millis(250);
 const SYN_TIMER_RETRIES: u32 = 5;
 
 /// What a SYN carries besides the usual.

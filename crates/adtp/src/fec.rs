@@ -333,18 +333,10 @@ impl FecEncoder {
         let wait = (self.gap * 2).clamp(Duration::from_millis(2), Duration::from_millis(20));
         let min_credit = if self.burst_pkts >= 12 && self.redundancy_bps >= 1_800 {
             -(Self::REPAIR / 2)
-        } else if self.burst_pkts <= 4 && self.redundancy_bps >= 2_500 {
-            -(Self::REPAIR / 3)
         } else {
             0
         };
-        let short_wait = if self.burst_pkts <= 4 && self.redundancy_bps >= 2_500 {
-            wait.min(Duration::from_millis(3))
-        } else {
-            wait
-        };
-        (self.active() && self.fresh > 0 && self.credit >= min_credit)
-            .then(|| last.sent + short_wait)
+        (self.active() && self.fresh > 0 && self.credit >= min_credit).then(|| last.sent + wait)
     }
 
     /// A repair for the last packets of a flow that paused.
@@ -362,16 +354,10 @@ impl FecEncoder {
     pub fn extra_burst_tail_repairs(&mut self) -> usize {
         let burst = self.burst_pkts;
         self.burst_pkts = 0;
-        if burst >= 24 && self.redundancy_bps >= 4_500 {
-            self.credit = (self.credit - Self::REPAIR).max(-Self::REPAIR);
-            3
-        } else if burst >= 24 && self.redundancy_bps >= 3_000 {
+        if burst >= 24 && self.redundancy_bps >= 3_000 {
             self.credit = (self.credit - Self::REPAIR).max(-Self::REPAIR);
             2
         } else if burst >= 12 && self.redundancy_bps >= 1_800 {
-            self.credit = (self.credit - Self::REPAIR / 2).max(-Self::REPAIR);
-            1
-        } else if (1..=4).contains(&burst) && self.redundancy_bps >= 3_000 {
             self.credit = (self.credit - Self::REPAIR / 2).max(-Self::REPAIR);
             1
         } else {

@@ -41,6 +41,13 @@ def loss(rows):
                         cell(get("udp_lost"), 2), cell(get("udp_p99_ms"), 0), cell(get("udp_wire"), 2)])
         print(table(["Stack", "Download, Mbit/s", "Wire", "CPU s/GB, both ends", "64 KiB response, ms",
                      "UDP lost, %", "UDP p99, ms", "UDP wire"], out))
+    traced = [r for r in rows if "trace" in r]
+    if traced:
+        for r in traced:
+            role = r.get("trace_role", "captured")
+            mbps = r.get("mbps", 0.0)
+            print(f"- trace ({role}): loss {r['loss']:g}%, {r['stack']}, round {r['round']} ({mbps:.1f} Mbit/s)")
+        print()
     print(errors(rows, ("loss", "stack", "round")))
 
 

@@ -249,9 +249,28 @@ impl ConnDriver {
                 .carrier
                 .try_send_segments_count(link.peer, &self.batch_wire, segment as u16)
             {
-                Ok(n) => pre_sent = n.min(count),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => self.path.batch_enabled = false,
+                Ok(n) => {
+                    pre_sent = n.min(count);
+                    if pre_sent < count {
+                        self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                        if let Some(ref mut tr) = self.trace {
+                            tr.interval_batch_partial = true;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                    if let Some(ref mut tr) = self.trace {
+                        tr.interval_batch_block = true;
+                    }
+                }
+                Err(_) => {
+                    self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                    if let Some(ref mut tr) = self.trace {
+                        tr.interval_send_err = true;
+                    }
+                    self.path.batch_enabled = false;
+                }
             }
         }
         let mut sent = 0;

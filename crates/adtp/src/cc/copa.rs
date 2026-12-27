@@ -39,6 +39,14 @@ impl CongestionController for Copa {
         CcAlgo::Copa
     }
 
+    fn state_name(&self) -> &'static str {
+        "Copa"
+    }
+
+    fn est_bw_bps(&self) -> u64 {
+        self.btl_bw
+    }
+
     fn cwnd_bytes(&self) -> u64 {
         self.cwnd
     }
