@@ -53,7 +53,7 @@ inbounds:
     # carry-password: '<carry-password>'        # 中继链入口共享口令
 ```
 
-Tsubasa v2 入站（实验特性，仅在编译期启用 `--features tsubasa` 时可用）．服务端会自动识别客户端采用的裸包、外层混淆、QUIC 伪装或 FakeTCP TLS 1.3 记录伪装并按相同封装应答．
+Tsubasa v2 入站（实验特性，只有文件名带 `-noncommercial` 的安装包，或启用 `--features tsubasa` 编译的程序才支持，不可商用）．服务端会自动识别客户端采用的裸包、外层混淆、QUIC 伪装或 FakeTCP TLS 1.3 记录伪装并按相同封装应答．
 
 **`name`**: `string`
 

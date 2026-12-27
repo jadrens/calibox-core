@@ -60,7 +60,7 @@ outbounds:
     # routing-mark: 255                         # Outbound SO_MARK routing mark
 ```
 
-A Tsubasa v2 outbound (experimental; available only in builds compiled with `--features tsubasa`). Uses rateless GF(256) stripe streams without single-packet retransmission. Does not support `dialer-proxy`.
+A Tsubasa v2 outbound (experimental; only in packages with `-noncommercial` in the name and builds compiled with `--features tsubasa`, not for commercial use). Uses rateless GF(256) stripe streams without single-packet retransmission. Does not support `dialer-proxy`.
 
 **`name`**: `string`
 
