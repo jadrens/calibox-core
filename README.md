@@ -17,7 +17,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 
 它和 [Xray](https://github.com/XTLS/Xray-core)、[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 属于同一类软件，支持常见的代理协议，并另外实现了三个自研协议：
 
-- **[DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)**：消除 TLS in TLS 特征，减少握手往返和重复加密。
+- **[DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)**：消除 TLS in TLS 特征，减少握手往返和重复加密。[配置方法](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/#qi-yong-dirtls)。
 - **[ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)**：用于丢包高，或对 UDP 限速的线路。
 - **[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)**：极其轻量的 L3 代理协议，避免因 TCP 和 TLS 握手延迟不一致而被识别为代理。
 
@@ -205,7 +205,7 @@ route:
 
 ## 性能
 
-数据来自 GitHub Actions，取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。ADTP 的数据来自 [2026-12-28 的运行](https://github.com/jadrens/calibox-core/actions/runs/52140782820)，其余来自 [2026-12-27 的运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)。
+数据来自 GitHub Actions，取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。ADTP 的数据来自 [2026-12-28 的运行](https://github.com/jadrens/calibox-core/actions/runs/52140782820)，DirTLS 的数据来自 [2026-12-27 的运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)，其余见各节。
 
 ### ADTP 与 tsubasa
 
@@ -241,30 +241,36 @@ route:
 
 ### 与 Concord 比较
 
-[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者没有在同一台机器上测过，下表是各自相对 mihomo 的变化，Concord 一列取自其[官方数据](https://github.com/concord-net/concord/blob/main/docs/performance.md)：
+[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者在同一台机器上交替运行，被测内核只用 1 个 CPU，Concord 为官方发布的 `v0.1.1+3`。整套测试跑了两次（[第一次](https://github.com/jadrens/calibox-core/actions/runs/52142932858)、[第二次](https://github.com/jadrens/calibox-core/actions/runs/52142937236)，2026-12-28），分到的机器快慢不同。calibox 使用的是 [`perf/tcp-relay`](https://github.com/jadrens/calibox-core/tree/perf/tcp-relay) 分支，其中的转发优化还没有合并。下表是 calibox 相对 Concord 的变化，斜线前后分别是两次的结果：
 
-| 相对 mihomo | 直连：calibox | 直连：Concord | SS AES-128：calibox | SS AES-128：Concord |
-| --- | ---: | ---: | ---: | ---: |
-| 单连接下载吞吐 | 持平 | 持平 | +17% | **+31%** |
-| 下载 CPU（每 GB） | 持平 | −5% | −14% | −20% |
-| 每秒新建连接 | 持平 | **+37%** | +8% | **+24%** |
-| 新建连接 CPU | **−23%** | −20% | **−27%** | −15% |
-| 下载时的峰值内存 | **−54%** | −40% | **−56%** | −49% |
+| calibox 相对 Concord | 直连 | SS AES-128 |
+| --- | ---: | ---: |
+| 单连接下载吞吐 | 持平 | 持平 / **+26%** |
+| 下载 CPU（每 GB） | 持平 | 持平 / **−21%** |
+| 上传 CPU（每 GB） | 持平 | 持平 / **−29%** |
+| 每秒新建连接 | **+17% / +12%** | **+12% / +16%** |
+| 新建连接 CPU | **−13% / −14%** | **−14% / −16%** |
+| 64 字节请求的 CPU | +5% / +3% | 持平 / **−8%** |
+| 下载时的峰值内存 | **−19% / −21%** | **−20% / −19%** |
 
-两边的硬件（x86_64 与 arm64）、CPU 分配和 mihomo 版本都不同，只能看大致水平。
+- “持平”指差值的 95% 置信区间包含 0。
+- 直连转发小数据包时，calibox 每次请求多用 3%–5% 的 CPU。
+- 第一次运行的直连下载和上传，以及两次运行的 SS 上传，瓶颈都不在被测内核，所以没有列出上传吞吐。
 
 ### 吞吐和内存
 
-被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端：
+calibox-core 同样使用上述分支。被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端，单连接下载。五个协议分在不同的机器上测（[同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52145276534)，2026-12-28），所以只能横向比较：
 
-| | calibox-core | mihomo | sing-box | Xray |
-| --- | ---: | ---: | ---: | ---: |
-| HTTPS 下载（Gbps） | **13.0** | 7.9 | 7.8 | 5.9 |
-| SS2022 AES-128 下载（Gbps） | **9.2** | 5.7 | 7.7 | 7.2 |
-| SS AES-128 下载（Gbps） | 7.6 | 6.6 | 6.5 | **12.9** |
-| SOCKS5 下载（Gbps） | 35.4 | 60.1 | **73.4** | 30.4 |
-| 空闲内存（MiB） | **19–23** | 41–44 | 51–53 | 30–32 |
-| 1000 个连接的内存（MiB） | **30–60** | 63–119 | 67–121 | 89–218 |
+| | calibox-core | Concord | mihomo | sing-box | Xray |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SS2022 AES-128 下载（Gbps） | **9.9** | 9.6 | 5.9 | 7.9 | 7.6 |
+| SS AES-128 下载（Gbps） | **7.4** | 6.2 | 3.0 | 3.3 | 7.0 |
+| HTTPS 下载（Gbps） | 5.7 | **8.5** | 4.0 | 3.9 | 3.1 |
+| SOCKS5 下载（Gbps） | 11.8 | 29.9 | 29.6 | **31.5** | 10.9 |
+| 空闲内存（MiB） | **20–23** | 24–27 | 41–44 | 51–52 | 30–31 |
+| 1000 个连接的内存（MiB） | 31–43 | 33–39 | 62–108 | 67–122 | 72–130 |
+
+SOCKS5 下载时，各内核都没有用满分到的 CPU，这一行只供参考。
 
 ### DirTLS
 
