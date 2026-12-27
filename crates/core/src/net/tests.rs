@@ -408,7 +408,7 @@ mod net_tests {
         ] {
             let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
             let addr = listener.local_addr().unwrap();
-            connect_addresses_with_bind(&[addr], false, None, &bind)
+            connect_addresses_with_bind(&[addr], false.into(), None, &bind)
                 .await
                 .unwrap();
 
