@@ -1422,7 +1422,14 @@ impl UtilityOptimizer {
         }
 
         if guardrail_triggered {
-            if v2 && self.p_base >= 0.02 && !congestive_loss_surge {
+            // Keep draining a standing queue, but reserve repeated multiplicative
+            // cuts for loss above the pre-window baseline. On a path already
+            // losing 20%, the absolute 15% trigger fires on every queued RTT.
+            let baseline_loss = self.startup_min_loss.is_some_and(|loss| loss >= 0.015)
+                && self.w_max_ratio.is_none()
+                && p_comp >= 0.15
+                && instant_loss <= p_comp + 0.05;
+            if v2 && self.p_base >= 0.02 && (!congestive_loss_surge || baseline_loss) {
                 let target_x = if standing_q_us > q_thresh_us * 1.8 {
                     0.85
                 } else {
