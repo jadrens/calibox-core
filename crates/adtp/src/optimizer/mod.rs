@@ -37,6 +37,7 @@ pub use model::{
     evaluate_utility, fec_block_fail_prob, simulate_delivery_delay_us, tail_deadband_us,
     target_failure_prob,
 };
+pub(crate) use recovery::MAX_DATAGRAM_REPAIRS;
 
 use model::{MAX_CWND_BYTES, ULTRA_LOW_RTT_US, dial_redundancy_cap};
 use spsa::SpsaState;
@@ -108,6 +109,8 @@ pub struct UtilityOptimizer {
     startup_sampled_pkts: u64,
     startup_lost_pkts: u64,
     last_datagram_at: Option<Instant>,
+    /// Repairs for sparse datagrams, see `datagram_repair_share`.
+    datagram_repairs: recovery::RepairBudget,
     pub(super) startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
@@ -250,6 +253,7 @@ impl UtilityOptimizer {
             startup_sampled_pkts: 0,
             startup_lost_pkts: 0,
             last_datagram_at: None,
+            datagram_repairs: recovery::RepairBudget::default(),
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
