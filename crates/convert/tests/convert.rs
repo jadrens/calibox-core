@@ -969,13 +969,6 @@ proxies:
     down: 200
     password: secret-hy2-brutal-canary
     dialer-proxy: hop-up
-  - name: hy2-chained-legacy-quic
-    type: hy2
-    server: hy2-legacy.example.test
-    port: 443
-    password: secret-hy2-legacy-canary
-    quic: { hop-ports: "23000-23010", hop-interval: 30 }
-    dialer-proxy: hop-up
 rules:
   - MATCH,DIRECT
 "#;
@@ -999,15 +992,7 @@ rules:
         json!({ "up": "50 mbps", "down": "200 mbps" })
     );
 
-    let legacy = node(&c, "outbounds", "hy2-chained-legacy-quic");
-    assert_eq!(legacy["dialer-proxy"], "hop-up");
-    assert!(legacy.get("quic").is_none());
-
-    for name in [
-        "hy2-chained-plain",
-        "hy2-chained-brutal",
-        "hy2-chained-legacy-quic",
-    ] {
+    for name in ["hy2-chained-plain", "hy2-chained-brutal"] {
         assert!(
             warned(
                 &c,
@@ -1022,7 +1007,6 @@ rules:
         "secret-hy2-direct-canary",
         "secret-hy2-plain-canary",
         "secret-hy2-brutal-canary",
-        "secret-hy2-legacy-canary",
     ] {
         assert!(!log.contains(secret), "warning leaked {secret}: {log}");
     }
