@@ -5,6 +5,7 @@ use crate::clock::Instant;
 
 use crate::arq::SentPacket;
 use crate::config::FecPolicy;
+use crate::optimizer::MAX_DATAGRAM_REPAIRS;
 use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
@@ -578,7 +579,8 @@ impl ConnDriver {
                     optimizer.refresh_plan();
                     let bps = (optimizer.repair_share() * 10_000.0)
                         .round()
-                        .clamp(0.0, 6500.0) as u16;
+                        .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
+                        as u16;
                     if bps > 0 {
                         *last_redundancy_bps = bps;
                         fec_enc.set_redundancy(bps);

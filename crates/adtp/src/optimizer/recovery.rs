@@ -12,6 +12,64 @@ use super::model::dial_redundancy_cap;
 /// sending redundancy. Measured on the lab matrix for 0.5, 1, 2 and 4; see the report.
 const RENT_FACTOR: f64 = 2.0;
 
+/// Most repairs per packet that `datagram_repair_share` asks for.
+pub(crate) const MAX_DATAGRAM_REPAIRS: f64 = 4.0;
+/// Share of the capacity that repairs for sparse datagrams may take.
+const DATAGRAM_REPAIR_LOAD: f64 = 0.1;
+/// Bytes per second that they may take whatever the capacity seems to be: a sender that never
+/// had much to send has only measured its own rate. `RepairBudget` finds out what fits.
+const DATAGRAM_REPAIR_FLOOR: f64 = 500_000.0;
+/// Packets per second at which `datagram_repair_share` was fitted.
+const DATAGRAM_FIT_RATE: f64 = 200.0;
+
+/// Bytes per second of repairs for sparse datagrams that the path was seen to take without a
+/// queue. Grows while they are wanted, and gives way as soon as the RTT rises.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RepairBudget {
+    rate: f64,
+    growth: f64,
+}
+
+impl Default for RepairBudget {
+    fn default() -> Self {
+        Self {
+            rate: 150_000.0,
+            growth: Self::FAST,
+        }
+    }
+}
+
+impl RepairBudget {
+    const FAST: f64 = 1.15;
+    /// After a queue, so that the next one is long in coming.
+    const SLOW: f64 = 1.005;
+    const MIN: f64 = 5_000.0;
+
+    #[cfg(test)]
+    pub(super) fn with_rate(rate: f64) -> Self {
+        Self {
+            rate,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Once per traffic window. `used` is what the repairs take now.
+    pub(super) fn update(&mut self, used: f64, queued: bool) {
+        if queued {
+            self.rate = (self.rate.min(used) * 0.7).max(Self::MIN);
+            self.growth = Self::SLOW;
+        } else if used >= 0.8 * self.rate {
+            self.rate = (self.rate * self.growth).min(1e9);
+            self.growth = (self.growth * 1.0005).min(Self::FAST);
+        }
+    }
+}
+
 impl UtilityOptimizer {
     /// Select the redundancy decision rule (`FecConfig::recovery`), the overhead price
     /// `kappa` and whether the exogenous-delay filter is on.
@@ -76,9 +134,17 @@ impl UtilityOptimizer {
         self.traffic_pkts = 0;
         self.traffic_bytes = 0;
         self.traffic_path_limited = false;
-        let before = (self.plan.y, self.plan.block);
+        let before = (self.plan.y, self.plan.block, self.repair_share());
+        if self.datagrams_in_last_window() {
+            let queued =
+                self.recent_median_rtt_us() > self.d0_us + (self.d0_us / 20.0).max(5_000.0);
+            self.datagram_repairs
+                .update(before.2 * self.src_byte_rate, queued);
+        }
         self.refresh_plan();
-        (before.0 - self.plan.y).abs() >= 0.005 || before.1 != self.plan.block
+        (before.0 - self.plan.y).abs() >= 0.005
+            || before.1 != self.plan.block
+            || (before.2 - self.repair_share()).abs() >= 0.02
     }
 
     /// A data packet left the sender less than half full (a stream had only that much).
@@ -151,9 +217,58 @@ impl UtilityOptimizer {
         {
             let burst_share =
                 ((self.l_burst * 1.05) / (0.042 * self.src_pkt_rate)).clamp(0.0, 0.58);
-            return base.max(burst_share);
+            return base.max(burst_share).max(self.datagram_repair_share(p));
         }
-        base
+        base.max(self.datagram_repair_share(p))
+    }
+
+    /// Repairs per packet for sparse datagrams, such as those of games and calls.
+    ///
+    /// The usual share repairs a loss once enough later packets have come, which takes long
+    /// when they are far apart. This one is enough for 99% of the packets to arrive before the
+    /// next one is due. It costs a multiple of the traffic, so it is only for flows that take
+    /// a small part of the path. The line was fitted to a simulation of the sliding window
+    /// with independent loss of 2% to 40%.
+    fn datagram_repair_share(&self, p: f64) -> f64 {
+        if self.dial >= 50
+            || p < 0.005
+            || self.recovery == RecoveryPolicy::Legacy
+            || self.policer_cooldown > 0
+            || self.w_max_ratio.is_some()
+            || self.src_pkt_rate <= 0.0
+            || self.src_byte_rate <= 0.0
+            || !self.datagrams_in_last_window()
+        {
+            return 0.0;
+        }
+        let odds = p / (1.0 - p);
+        // Packets that follow closely repair each other in the same time with fewer repairs.
+        let sparse = (DATAGRAM_FIT_RATE / self.src_pkt_rate).min(1.5);
+        let dial = f64::from(self.dial);
+        let weight = if dial > 0.0 {
+            1.0 - dial / 50.0
+        } else {
+            1.0 - dial / 200.0
+        };
+        // Below 3% loss, few enough packets are lost that most of them may come late.
+        let base = 0.75 * (p / 0.03).min(1.0);
+        let wanted = 1.25 * odds + (base + 3.35 * odds) * sparse * weight;
+        let spare = (DATAGRAM_REPAIR_LOAD * self.bw_est_bps)
+            .max(DATAGRAM_REPAIR_FLOOR)
+            .min(self.datagram_repairs.rate);
+        wanted
+            .min(spare / self.src_byte_rate)
+            .min(MAX_DATAGRAM_REPAIRS)
+    }
+
+    fn datagrams_in_last_window(&self) -> bool {
+        match (self.last_datagram_at, self.traffic_start) {
+            (Some(sent), Some(start)) => {
+                start.saturating_duration_since(sent) < std::time::Duration::from_secs(1)
+            }
+            (Some(_), None) => true,
+            _ => false,
+        }
     }
 
     /// Number of single-packet selective FEC repairs to emit for a short/interactive packet
@@ -211,13 +326,7 @@ impl UtilityOptimizer {
         if self.app_limited_ema >= 0.5 || self.thin_ema >= 0.5 {
             return false;
         }
-        let datagrams_active = match (self.last_datagram_at, self.traffic_start) {
-            (Some(d_at), Some(t_at)) => {
-                t_at.saturating_duration_since(d_at) < std::time::Duration::from_secs(1)
-            }
-            (Some(_), None) => true,
-            _ => false,
-        };
+        let datagrams_active = self.datagrams_in_last_window();
         let loss = self.effective_loss();
         let cap = self.bw_est_bps * (1.0 - loss).max(0.2);
         let near_capacity = self.has_bw_sample && self.src_byte_rate >= 0.75 * cap;
