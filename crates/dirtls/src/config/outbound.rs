@@ -149,6 +149,7 @@ impl Outbound {
                     Some("xtls-rprx-vision-udp443") => (true, true),
                     flow => vision(flow).map(|on| (on, !on))?,
                 };
+                let ech = sec.ext.ech_limit()?.unwrap_or_default();
                 let splice_secret = sec.ext.dirtls_secret()?;
                 let with_splice = splice_secret.is_some();
                 ensure!(
@@ -169,6 +170,7 @@ impl Outbound {
                 let mode = OutboundMode::Reality(Box::new(RealityOutbound {
                     client,
                     identity,
+                    ech,
                     vision,
                     seed: sec
                         .ext

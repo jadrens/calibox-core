@@ -1,14 +1,20 @@
 //! Keys for upgrading an ECH-splice connection to REALITY TLS 1.3 in place.
 //!
-//! Follows `transport/internet/reality/ech_in_place_tls13.go` of the Xray
-//! fork: the masked ClientHello stays the first handshake message and the
-//! server answers it with a ServerHello whose random starts with a tag only
-//! the two splice peers can derive.
+//! The masked ClientHello stays the first handshake message and the server
+//! answers it with a ServerHello whose random starts with a tag only the two
+//! splice peers can derive. The masked ClientHello has no X25519 key of the
+//! client, so the client sends one in its first application record, and only
+//! then do both sides switch to keys that later leaks do not reveal.
 use aws_lc_rs::{constant_time, digest, hmac};
 use std::io;
 
+use rand::Rng;
+
+use crate::reality_aead::AeadKey;
+use crate::reality_cipher_suite::CipherSuite;
+use crate::reality_records::RecordEncryptor;
 use crate::reality_tls13_keys::hkdf_expand;
-use crate::reality_util::{GROUP_X25519, GROUP_X25519MLKEM768};
+use crate::reality_util::{GROUP_X25519, GROUP_X25519MLKEM768, x25519};
 
 const HELLO_RETRY: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -41,8 +47,7 @@ fn expand<const N: usize>(key: &[u8], label: &str, hash: &[u8]) -> io::Result<[u
 }
 
 impl InPlace {
-    /// `shared` is the X25519 secret of the splice mask, `salt` the splice
-    /// salt and `masked` the ClientHello record as sent on the wire.
+    /// `shared` is the key of the splice mask, `salt` the splice salt and `masked` the ClientHello record as sent on the wire.
     pub fn new(shared: &[u8; 32], salt: &[u8; 32], masked: &[u8]) -> io::Result<Self> {
         let hello = masked
             .get(5..)
@@ -54,9 +59,9 @@ impl InPlace {
             .unwrap();
         let key = extract(salt, shared);
         Ok(Self {
-            tag: expand(&key, "xray-ech-in-place-reality-tag-v1", &hash)?,
-            auth: expand(&key, "xray-ech-in-place-reality-auth-v1", &hash)?,
-            vision: expand(&key, "xray-ech-in-place-vision-uuid-v1", &hash)?,
+            tag: expand(&key, "calibox-in-place-reality-tag", &hash)?,
+            auth: expand(&key, "calibox-in-place-reality-auth", &hash)?,
+            vision: expand(&key, "calibox-in-place-vision-uuid", &hash)?,
             shared: *shared,
             salt: *salt,
             hash,
@@ -64,14 +69,9 @@ impl InPlace {
     }
 
     /// The TLS 1.3 (EC)DHE input, of the hash length of the cipher suite.
-    /// `exchange` is X25519 of the splice ephemeral and the ServerHello key.
-    pub(crate) fn secret(&self, exchange: &[u8; 32], len: usize) -> io::Result<Vec<u8>> {
-        let key = extract(&self.salt, &[exchange.as_slice(), &self.shared].concat());
-        let info = [
-            b"xray-ech-in-place-reality-secret-v1".as_slice(),
-            &self.hash,
-        ]
-        .concat();
+    pub(crate) fn secret(&self, len: usize) -> io::Result<Vec<u8>> {
+        let key = extract(&self.salt, &self.shared);
+        let info = [b"calibox-in-place-reality-secret".as_slice(), &self.hash].concat();
         hkdf_expand(hmac::HMAC_SHA256, &key, &info, len)
     }
 
@@ -90,6 +90,31 @@ impl InPlace {
             && hello[6..38] != HELLO_RETRY
             && constant_time::verify_slices_are_equal(&hello[6..22], &self.tag).is_ok()
     }
+}
+
+/// Sends the client's X25519 key to the server that has `peer`, in a record as long as the first
+/// request of a browser. Returns the shared secret.
+pub(crate) fn offer(
+    peer: &[u8; 32],
+    key: &AeadKey,
+    iv: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<[u8; 32]> {
+    let mut rng = rand::rng();
+    let mut private = [0; 32];
+    rng.fill_bytes(&mut private);
+    let mut base = [0; 32];
+    base[0] = 9;
+    let public = x25519(&private, &base)?;
+    let size = 90 + (rng.next_u32() % 160) as usize;
+    RecordEncryptor::new(key, iv, &mut 0).encrypt_padded(&public, out, size)?;
+    x25519(&private, peer)
+}
+
+/// The application traffic secret after the exchange.
+pub(crate) fn renew(suite: CipherSuite, secret: &[u8], exchange: &[u8; 32]) -> Vec<u8> {
+    let key = hmac::Key::new(suite.hmac_algorithm(), exchange);
+    hmac::sign(&key, secret).as_ref().to_vec()
 }
 
 /// What the server picks from the masked ClientHello.

@@ -1,4 +1,4 @@
-// dirtls interop with jadrens/Xray-core, transport/internet/reality (MPL-2.0).
+// From jadrens/Xray-core, transport/internet/reality (MPL-2.0).
 use anyhow::{Context, Result, ensure};
 use std::io::Read;
 pub const ECH: u16 = 0xfe0d;
@@ -171,6 +171,7 @@ pub fn check_server_hello(mut body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Hello {
     prefix: Vec<u8>,
     pub extensions: Vec<(u16, Vec<u8>)>,

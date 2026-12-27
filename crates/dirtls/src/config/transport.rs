@@ -1,4 +1,7 @@
-use crate::vision::{Seed, VISION_FLOW};
+use crate::{
+    splice::{CHROME, EchLimit, EchOverflow},
+    vision::{Seed, VISION_FLOW},
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error};
 use serde_json::Value;
@@ -57,11 +60,38 @@ pub(super) struct Dirtls {
     pub(super) enable: bool,
     /// Both sides need the same secret. It may stay here while DirTLS is off.
     pub(super) secret: Option<String>,
+    /// The largest ECH payload that a spliced ClientHello may have.
+    pub(super) max_ech: Option<usize>,
+    pub(super) ech_overflow: Option<EchOverflow>,
 }
 
 impl RealityExt {
     pub(super) fn is_empty(&self) -> bool {
-        !self.dirtls.enable && self.dirtls.secret.is_none() && self.vision_seed.is_none()
+        let Dirtls {
+            enable,
+            secret,
+            max_ech,
+            ech_overflow,
+        } = &self.dirtls;
+        !enable
+            && secret.is_none()
+            && max_ech.is_none()
+            && ech_overflow.is_none()
+            && self.vision_seed.is_none()
+    }
+
+    /// What a client does with large ECH payloads. `None` if nothing is set.
+    pub(super) fn ech_limit(&self) -> Result<Option<EchLimit>> {
+        let (max, overflow) = (self.dirtls.max_ech, self.dirtls.ech_overflow);
+        ensure!(
+            max.is_none_or(|max| (CHROME[0]..=16000).contains(&max)),
+            "dirtls max-ech must be between 144 and 16000"
+        );
+        let default = EchLimit::default();
+        Ok((max.is_some() || overflow.is_some()).then(|| EchLimit {
+            max: max.unwrap_or(default.max),
+            overflow: overflow.unwrap_or(default.overflow),
+        }))
     }
 
     /// The secret if DirTLS is on.

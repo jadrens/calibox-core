@@ -499,6 +499,8 @@ ext:
   dirtls:
     enable: true                        # Turn on DirTLS
     secret: '<DirTLS secret>'           # Same on both ends
+    max-ech: 240                        # Largest ECH payload
+    ech-overflow: reality-chrome        # What happens above it
   # <!-- quote: yaml-vision-seed -->
 ```
 
@@ -511,6 +513,19 @@ Whether to use DirTLS. Default value is `false`, which is standard REALITY and w
 **`dirtls.secret`**: `string`
 
 The shared secret of DirTLS. It must be the same on both ends. Required with `dirtls.enable: true`. It can stay in place while DirTLS is off, and then has no effect.
+
+**`dirtls.max-ech`**: `integer`
+
+The largest ECH payload after splicing, in bytes. DirTLS makes the ECH payload of the application `32` bytes longer. Default value is `240`, the largest size that Chrome uses. The range is `144–16000`.
+
+**`dirtls.ech-overflow`**: `string`
+
+What happens above `max-ech`. Default value is `reality-chrome`.
+
+- `reality-chrome`: Uses a REALITY connection that looks like Chrome, with an ECH payload of `144` bytes, the smallest size of Chrome. Applications whose ECH payload does not have one of Chrome's sizes, such as Firefox, also use REALITY.
+- `ignore`: Splices all the same, without regard to `max-ech`. This saves a round trip, but the sizes are ones that Chrome never sends.
+
+Both options are only for outbounds. Targets that do not fit in `32` bytes, such as very long domains, always use REALITY.
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

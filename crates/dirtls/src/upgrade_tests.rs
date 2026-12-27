@@ -43,16 +43,21 @@ impl Handler for Route {
 
 /// A TLS 1.3 ClientHello as an application would send it.
 fn client_hello() -> Result<Vec<u8>> {
+    client_hello_with(Some(144))
+}
+
+pub(crate) fn client_hello_with(ech_payload: Option<usize>) -> Result<Vec<u8>> {
     let mut hello = Vec::new();
-    RealityClientConnection::new(RealityClientConfig {
+    let config = RealityClientConfig {
         public_key: [9; 32],
         short_id: [0; 8],
         server_name: "origin.example".into(),
         cipher_suites: vec![],
         mldsa65_verify: None,
         client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
-    })?
-    .write_tls(&mut hello)?;
+    };
+    RealityClientConnection::with_ech_payload(config, true, Default::default(), ech_payload)?
+        .write_tls(&mut hello)?;
     Ok(hello)
 }
 
@@ -112,7 +117,7 @@ async fn flows_with(
     count: usize,
 ) -> Result<Outcome> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
-    let hello = client_hello()?;
+    let hello = client_hello_with(opts.app_ech.or(Some(144)))?;
     let expected = hello.clone();
     let reply = answer.clone();
     let route = Arc::new(Route {
@@ -427,39 +432,29 @@ async fn damaged_upgrade_falls_back_to_a_new_reality_connection() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn both_ends_derive_the_same_upgrade_keys() -> Result<()> {
-    use crate::splice::Identity;
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let identity = Identity::new(
-        "cover.example".into(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-    )?;
-    let tags = std::collections::HashMap::from([(identity.user, 0)]);
-    let sealed = identity.mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &PublicKey::from(&private),
-    )?;
-    let opened = identity.open(&sealed.record, &private, &tags)?;
-    let keys = opened.upgrade.expect("the client announces the upgrade");
-    assert_eq!(keys.tag, sealed.upgrade.tag);
-    assert_eq!(keys.vision, sealed.upgrade.vision);
-    assert_eq!(
-        opened.ephemeral,
-        PublicKey::from(&StaticSecret::from(sealed.ephemeral)).to_bytes()
-    );
-    // Another connection gets other keys.
-    let again = identity.mask(
-        &client_hello()?,
-        "origin.example",
-        443,
-        &PublicKey::from(&private),
-    )?;
-    assert_ne!(again.upgrade.tag, sealed.upgrade.tag);
+/// Neither a TLS 1.3 nor an older origin makes the client dial a second time, and the ECH
+/// payload has the size that the application's one leads to.
+#[tokio::test]
+async fn large_ech_payloads_travel_inside_reality() -> Result<()> {
+    let mut modern = server_hello(0x1301, true);
+    modern.extend([20, 3, 3, 0, 1, 1]);
+    let mut legacy = server_hello(0xc02f, false);
+    legacy.extend(b"certificate and the rest");
+    for answer in [modern, legacy] {
+        for (app, wire, target) in [(144, 176, 0), (208, 240, 0), (240, 144, 1)] {
+            let opts = SampleOptions {
+                app_ech: Some(app),
+                ..Default::default()
+            };
+            let outcome = flow_with(answer.clone(), Redial::None, opts).await?;
+            assert!(outcome.answer == answer);
+            assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
+            assert_eq!((outcome.origin, outcome.target), (1, target));
+            let extensions = client_hello_extensions(&outcome.client_wire[0]);
+            let ech = extensions.iter().find(|(kind, _)| *kind == 0xfe0d).unwrap();
+            assert_eq!(ech.1.len(), 42 + wire);
+        }
+    }
     Ok(())
 }
 

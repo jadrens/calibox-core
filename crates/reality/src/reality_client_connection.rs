@@ -38,7 +38,7 @@ use super::reality_util::{
 };
 use crate::allocate_vec;
 use crate::fingerprint::{self, Fingerprint};
-use crate::in_place::InPlace;
+use crate::in_place::{self, InPlace};
 use crate::slide_buffer::SlideBuffer;
 use aws_lc_rs::kem;
 
@@ -99,6 +99,8 @@ enum HandshakeState {
         cipher_suite: CipherSuite,
         handshake_transcript_bytes: Vec<u8>, // Accumulated transcript for hash computation
         auth_key: [u8; 32],                  // REALITY authentication key for HMAC verification
+        /// X25519 key of an in-place server. The application keys still need an exchange with it.
+        peer_share: Option<[u8; 32]>,
         // State for handling multiple encrypted handshake records (separate mode)
         handshake_seq: u64,             // Sequence number for decrypting records
         accumulated_plaintext: Vec<u8>, // Accumulated plaintext across records
@@ -183,10 +185,9 @@ impl RealityClientConnection {
     }
 
     /// Continues a handshake whose ClientHello, the splice `masked` record,
-    /// is already on the wire. `ephemeral` is the X25519 private key of the
-    /// splice mask. Feed the ServerHello that matched [`InPlace::matches`]
+    /// is already on the wire. Feed the ServerHello that matched [`InPlace::matches`]
     /// and everything after it to [`Self::read_tls`].
-    pub fn in_place(masked: &[u8], ephemeral: [u8; 32], keys: InPlace) -> io::Result<Self> {
+    pub fn in_place(masked: &[u8], keys: InPlace) -> io::Result<Self> {
         if masked.len() < 5 + 39 || masked.len() < 5 + 39 + masked[5 + 38] as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -203,7 +204,7 @@ impl RealityClientConnection {
         });
         conn.handshake_state = HandshakeState::AwaitingServerHello {
             client_hello_bytes: masked[5..].to_vec(),
-            client_private_key: ephemeral,
+            client_private_key: [0; 32],
             auth_key: keys.auth,
             mlkem: None,
             in_place: Some(keys),
@@ -224,13 +225,28 @@ impl RealityClientConnection {
         hybrid: bool,
         fingerprint: Fingerprint,
     ) -> io::Result<Self> {
+        Self::with_ech_payload(config, hybrid, fingerprint, None)
+    }
+
+    /// Like [`Self::with_fingerprint`], with a given size of the GREASE ECH payload.
+    pub fn with_ech_payload(
+        config: RealityClientConfig,
+        hybrid: bool,
+        fingerprint: Fingerprint,
+        ech_payload: Option<usize>,
+    ) -> io::Result<Self> {
         let mut conn = Self::empty(config);
-        conn.generate_client_hello(hybrid, fingerprint)?;
+        conn.generate_client_hello(hybrid, fingerprint, ech_payload)?;
         Ok(conn)
     }
 
     /// Generate and buffer ClientHello
-    fn generate_client_hello(&mut self, hybrid: bool, fingerprint: Fingerprint) -> io::Result<()> {
+    fn generate_client_hello(
+        &mut self,
+        hybrid: bool,
+        fingerprint: Fingerprint,
+        ech_payload: Option<usize>,
+    ) -> io::Result<()> {
         let mut rng = rand::rng();
 
         let mut our_private_bytes = [0u8; 32];
@@ -291,6 +307,7 @@ impl RealityClientConnection {
             our_public_key_bytes.as_ref(),
             &self.config.server_name,
             mlkem_public,
+            ech_payload,
         )?;
 
         // Now encrypt the SessionId using the ClientHello with zeroed SessionId as AAD
@@ -487,6 +504,7 @@ impl RealityClientConnection {
         // followed by the X25519 secret (draft-ietf-tls-ecdhe-mlkem).
         let (group, share) = extract_server_key_share(&record)?;
         let mut tls_shared_secret = Vec::with_capacity(64);
+        let mut peer_share = None;
         if let Some(keys) = in_place {
             // The masked ClientHello is already on the wire. Only its
             // session ID and the upgrade tag bind this ServerHello to it.
@@ -501,9 +519,8 @@ impl RealityClientConnection {
                 ));
             }
             // The ML-KEM part of a hybrid share is filler.
-            let peer = &share[share.len() - 32..];
-            let exchange = x25519(client_private_key, peer)?;
-            tls_shared_secret = keys.secret(&exchange, cipher_suite.hash_len())?;
+            peer_share = Some(share[share.len() - 32..].try_into().unwrap());
+            tls_shared_secret = keys.secret(cipher_suite.hash_len())?;
         }
         let peer_public_key = if in_place.is_some() {
             &[][..]
@@ -546,6 +563,7 @@ impl RealityClientConnection {
             cipher_suite,
             handshake_transcript_bytes: transcript_bytes,
             auth_key: *auth_key, // Pass auth_key for certificate HMAC verification
+            peer_share,
             // Initialize state for handling multiple encrypted handshake records
             handshake_seq: 0,
             accumulated_plaintext: Vec::new(),
@@ -571,6 +589,7 @@ impl RealityClientConnection {
             cipher_suite,
             handshake_transcript_bytes,
             auth_key,
+            peer_share,
             handshake_seq,
             accumulated_plaintext,
             messages_found,
@@ -634,6 +653,7 @@ impl RealityClientConnection {
         let mut accumulated_plaintext = accumulated_plaintext.clone();
         let cipher_suite = *cipher_suite;
         let auth_key = *auth_key;
+        let peer_share = *peer_share;
         let mut handshake_seq = *handshake_seq;
         let mut messages_found = *messages_found;
         let mut certificate_verified = *certificate_verified;
@@ -751,6 +771,7 @@ impl RealityClientConnection {
                 cipher_suite,
                 handshake_transcript_bytes: transcript_bytes,
                 auth_key,
+                peer_share,
                 handshake_seq,
                 accumulated_plaintext,
                 messages_found,
@@ -831,8 +852,20 @@ impl RealityClientConnection {
             encryptor.encrypt_handshake(&client_finished, &mut self.ciphertext_write_buf)?;
         }
 
-        let (client_app_secret, server_app_secret) =
+        let (mut client_app_secret, mut server_app_secret) =
             derive_application_secrets(cipher_suite, &master_secret, &handshake_hash_vec)?;
+        if let Some(peer) = peer_share {
+            let (key, iv) = derive_traffic_keys(&client_app_secret, cipher_suite)?;
+            let exchange = in_place::offer(
+                &peer,
+                &AeadKey::new(cipher_suite, &key)?,
+                &iv,
+                &mut self.ciphertext_write_buf,
+            )?;
+            for secret in [&mut client_app_secret, &mut server_app_secret] {
+                *secret = in_place::renew(cipher_suite, secret, &exchange);
+            }
+        }
 
         let (client_app_key_bytes, client_app_iv) =
             derive_traffic_keys(&client_app_secret, cipher_suite)?;

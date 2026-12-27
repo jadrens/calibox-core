@@ -817,6 +817,8 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #         dirtls:
   #           enable: true                      # 是否启用 DirTLS（默认 false）
   #           secret: '<共享拼接密钥>'                # DirTLS 共享密钥（两端相同，关闭 DirTLS 时可保留）
+  #           max-ech: 240                      # [可选] 拼接后 ECH 载荷的最大字节数（144..=16000，默认 240）
+  #           ech-overflow: reality-chrome      # [可选] 超过时的处理：reality-chrome（默认）| ignore
   #         vision-seed:                        # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
   #           packets: 2                        # 填充初始数据包数
   #           regular-min: 8                    # 常规包最小填充字节

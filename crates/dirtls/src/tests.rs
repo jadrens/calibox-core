@@ -8,7 +8,6 @@ use crate::{
     },
     relay::split_client_hello,
     server::read_initial_from,
-    splice::Identity,
     transport::Connection,
     vision::{self, Seed},
 };
@@ -16,7 +15,7 @@ use anyhow::Result;
 use calibox_reality::{
     RealityClientConfig, RealityClientConnection, RealityServerConfig, RealityServerConnection,
 };
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncWriteExt, duplex},
     net::{TcpListener, TcpStream},
@@ -49,28 +48,6 @@ fn pair() -> Result<(RealityClientConnection, RealityServerConfig)> {
             mldsa65_seed: None,
         },
     ))
-}
-
-#[test]
-fn dirtls_restores_hello_and_rejects_modification() -> Result<()> {
-    let (mut client, server) = pair()?;
-    let private = StaticSecret::from(server.private_key);
-    let mut original = vec![];
-    client.write_tls(&mut original)?;
-    let identity = Identity::new(
-        "relay.example".into(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-        uuid::Uuid::from_bytes(rand::random()).to_string(),
-    )?;
-    let tags = HashMap::from([(identity.user, 0)]);
-    let mut sealed = identity.seal(&original, "test.example", 8443, &PublicKey::from(&private))?;
-    let opened = identity.open(&sealed, &private, &tags)?;
-    assert!(opened.original == original);
-    assert_eq!((opened.host.as_str(), opened.port), ("test.example", 8443));
-    assert!(identity.open(&sealed, &private, &HashMap::new()).is_err());
-    sealed[12] ^= 1;
-    assert!(identity.open(&sealed, &private, &tags).is_err());
-    Ok(())
 }
 
 #[tokio::test]

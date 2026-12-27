@@ -119,7 +119,7 @@ fn trust_anchors(ids: &[&[u8]]) -> Vec<u8> {
 
 /// The ClientHello handshake message of `fingerprint`. `mlkem` adds the
 /// X25519MLKEM768 group and share the preset carries; without it they are
-/// left out.
+/// left out. Without `ech_payload`, the GREASE ECH has one of Chrome's sizes.
 pub(crate) fn client_hello(
     fingerprint: Fingerprint,
     client_random: &[u8; 32],
@@ -127,6 +127,7 @@ pub(crate) fn client_hello(
     x25519: &[u8],
     name: &str,
     mlkem: Option<&[u8]>,
+    ech_payload: Option<usize>,
 ) -> io::Result<Vec<u8>> {
     match fingerprint {
         Fingerprint::Chrome => {}
@@ -166,7 +167,7 @@ pub(crate) fn client_hello(
     share(&mut keys, group, &[0]);
     keys.extend_from_slice(&shares);
 
-    let payload = [128, 160, 192, 224][rng.next_u32() as usize % 4] + 16;
+    let payload = ech_payload.unwrap_or_else(|| [144, 176, 208, 240][rng.next_u32() as usize % 4]);
     let mut middle: Vec<(u16, Vec<u8>)> = Vec::with_capacity(17);
     if !name.is_empty() {
         middle.push((0, server_name(name)));

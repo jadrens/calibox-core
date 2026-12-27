@@ -498,6 +498,8 @@ ext:
   dirtls:
     enable: true                        # 启用 DirTLS
     secret: '<DirTLS secret>'           # 两端相同
+    max-ech: 240                        # ECH 载荷上限
+    ech-overflow: reality-chrome        # 超过上限时的处理
   # <!-- quote: yaml-vision-seed -->
 ```
 
@@ -510,6 +512,19 @@ ext:
 **`dirtls.secret`**: `string`
 
 DirTLS 的共享密钥，两端必须一致．`dirtls.enable: true` 时必填．关闭 DirTLS 时可以保留，不起作用．
+
+**`dirtls.max-ech`**: `integer`
+
+拼接后 ECH 载荷的最大字节数．DirTLS 会让应用的 ECH 载荷增加 `32` 字节．默认为 `240`，即 Chrome 使用的最大长度．范围为 `144–16000`．
+
+**`dirtls.ech-overflow`**: `string`
+
+超过 `max-ech` 时的处理．默认为 `reality-chrome`．
+
+- `reality-chrome`：改用 REALITY 连接，外观与 Chrome 相同，ECH 载荷为 Chrome 的最小长度 `144`．应用的 ECH 载荷不是 Chrome 的长度时（例如 Firefox），也改用 REALITY．
+- `ignore`：照常拼接，不受 `max-ech` 限制．少一次往返，但会出现 Chrome 没有的长度．
+
+这两项只用于出站．无论如何设置，放不进 `32` 字节的目标都改用 REALITY，例如很长的域名．
 
 **`vision-seed`**: [`object`](#transport-config-ext-vision-seed)
 

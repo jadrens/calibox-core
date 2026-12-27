@@ -37,6 +37,14 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 
 **Two-stage `splice(2)`** is available on Linux. The server splices both directions on bare `DIRECT` TLS 1.3, and only downstream on Vision. The client splices downstream immediately. It splices upstream once `guard::Tracker` marks the connection `Healthy`.
 
+**The hidden block.** The client replaces the SNI with the cover name and puts an encrypted block of 32 bytes in front of the application's ECH payload. It holds the version and target type (1 byte), the user (2), a timestamp (4), the port if it is not `443` (2), the IP address (4 or 16), and the domain, compressed by character frequency and padded with zeros. Without the keys, it looks like the random data of GREASE ECH.
+
+- Two layers encrypt it, each a four-round Feistel cipher with HMAC-SHA512. The outer key comes from `dirtls.secret`, the inner one from the user. A change of any bit of the ClientHello garbles the whole block, and the connection goes to `target`.
+- The clocks may differ by `60` seconds. The server remembers used blocks and refuses replays.
+- Chrome's ECH payload has `144`, `176`, `208` or `240` bytes, a quarter of the time each. With `32` more bytes, the first three become the last three. For `240`, the client uses REALITY with a payload of `144` bytes, so the distribution stays the same. If the application sends no ECH, one of the four sizes is picked at random. [`max-ech` and `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) control this.
+- If the application sends ECH, the block has no room for an ephemeral key, and its keys only depend on the secret and the user. Whoever gets hold of a client configuration can find out which domains earlier recorded traffic went to, but not the content that the origin's TLS protects.
+- For an in-place upgrade, the client sends an X25519 key in its first application record. Both sides change their keys before any data.
+
 **REALITY options** apply only to ordinary REALITY handshakes, that is, Path C and PQ mode. These are `mldsa65-*`, `ver-limit`, `client-ver` (default `26.3.27`), the Chrome 155 fingerprint, and `X25519MLKEM768` (`0x11ec`). They do not affect `dirtls.secret` splicing or upgrades.
 
 **The circuit breaker** trips after 2 failures within `30s` and stays open for `30s`–5 min. Origins without TLS 1.3 are cached for 10 min. Unresponsive origins are backed off for `30s` to 10 min. Each table holds at most `4096` entries.
