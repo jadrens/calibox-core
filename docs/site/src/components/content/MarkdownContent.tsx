@@ -9,6 +9,7 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import rehypeHighlight from "rehype-highlight";
 import { Box, Typography } from "@mui/material";
+import LevelBadge from "../LevelBadge";
 import CodeBlock from "./CodeBlock";
 import CodeTabs, { type CodeExample, type ExampleKind } from "./CodeTabs";
 import { useReadingProgressActions } from "../reading/ReadingProgressContext";
@@ -334,6 +335,8 @@ function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "not
 }
 
 interface MarkdownContentProps {
+  /** The traffic the protocol of this page carries, shown beside the title. */
+  level?: string;
   headings: Heading[];
   idsByLine: Map<number, string>;
   content: string;
@@ -360,10 +363,12 @@ function HeadingWithAnchor({
   id,
   children,
   level,
+  badge,
 }: {
   id: string;
   children: React.ReactNode;
   level: 1 | 2 | 3 | 4 | 5 | 6;
+  badge?: React.ReactNode;
 }) {
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -396,6 +401,7 @@ function HeadingWithAnchor({
       }}
     >
       {children}
+      {badge}
       <a
         className="heading-anchor"
         href={`#${encodeURIComponent(id)}`}
@@ -408,7 +414,7 @@ function HeadingWithAnchor({
   );
 }
 
-function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
+function MarkdownContent({ content, level = "", headings, idsByLine, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
   const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
     () => [
@@ -834,7 +840,20 @@ function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "
             return <Link href={resolved.href}>{children}</Link>;
           },
           h1: ({ node, children }) => (
-            <HeadingWithAnchor id={headingId(node, children)} level={1}>
+            <HeadingWithAnchor
+              id={headingId(node, children)}
+              level={1}
+              badge={
+                level ? (
+                  <Link
+                    href={withLocalePath("/docs/other/levels/", locale)}
+                    style={{ marginLeft: 10, verticalAlign: "middle", display: "inline-flex", textDecoration: "none" }}
+                  >
+                    <LevelBadge level={level} />
+                  </Link>
+                ) : null
+              }
+            >
               {children}
             </HeadingWithAnchor>
           ),

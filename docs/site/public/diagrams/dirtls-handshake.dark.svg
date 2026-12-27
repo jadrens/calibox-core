@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 570" width="760" height="570" role="img" aria-label="DirTLS / REALITY / UpgradeTag 三路径握手">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 552" width="760" height="552" role="img" aria-label="DirTLS / REALITY / UpgradeTag 三路径握手">
 <defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#a9adb5"/></marker><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#4f9e7d"/></marker><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#b89466"/></marker><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#9581c2"/></marker><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#c07070"/></marker></defs>
 <rect x="120" y="0" width="132" height="46" rx="8" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
 <text x="186" y="20" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#a9c3e6">Client</text>
@@ -50,6 +50,5 @@
 <line x1="443" y1="492" x2="688" y2="492" stroke="#c07070" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a4)"/>
 <text x="565.5" y="485" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#eba6a6">探测：原样转发首包</text>
 <text x="565.5" y="508" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">→ target / fallbacks</text>
-<text x="102" y="544" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">Linux 裸 TCP：下行立即 splice(2)，上行在 Healthy 后切换。</text>
-<text x="102" y="562" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">mldsa65-*、ver-limit、client-ver 仅作用于普通 REALITY 握手（路径 C 与 PQ 模式）。</text>
+<text x="102" y="544" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">mldsa65-*、ver-limit、client-ver 仅作用于普通 REALITY 握手（路径 C 与 PQ 模式）。</text>
 </svg>

@@ -129,7 +129,7 @@ pub async fn prepare_with_interface(
     handler: Arc<dyn Handler>,
 ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
     config.check()?;
-    let listener = listen_tcp_with_interface(listen, config.tfo, interface)?;
+    let listener = listen_tcp_with_interface(listen, config.tfo.for_listener(), interface)?;
     prepare_with_listener(listener, name, config, handler)
 }
 

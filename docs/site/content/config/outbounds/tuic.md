@@ -49,7 +49,7 @@ outbounds:
     #   # alpn: [h3]                                # 须与服务端一致．默认：不发送
 ```
 
-TUIC v5 出站，基于 QUIC．不支持使用 token 认证的 TUIC v4．
+TUIC v5 出站，基于 QUIC．不支持使用 token 认证的 TUIC v4．协议介绍见 [TUIC](/docs/protocols/tuic/)．
 
 **`name`**: `string`
 

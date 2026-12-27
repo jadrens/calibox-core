@@ -20,7 +20,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tfo: false                            # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -41,7 +41,7 @@ tag: inbounds
       type: tcp-plug-obfs
       config:
         mode: http                            # http | tls．默认：http
-        # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -72,7 +72,7 @@ tag: inbounds
         tls: false                            # 默认：false
         # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
         # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
-        # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -229,9 +229,9 @@ transport:
 
 以下字段可用于除 `adtp-*` 和 `tcp-plug-sip003` 以外所有类型的 `config`：
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
+是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．`auto` 在支持的平台上启用，是否使用由客户端决定．
 
 ### `type: tcp-plug-obfs`
 
@@ -240,7 +240,7 @@ transport:
   type: tcp-plug-obfs
   config:
     mode: http                            # http | tls．默认：http
-    # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`mode`**: `string`
@@ -271,7 +271,7 @@ transport:
     tls: false                            # 默认：false
     # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
     # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
-    # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`host`**: `string`

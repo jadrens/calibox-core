@@ -9,6 +9,7 @@
   --foreground: #2c3340;
   --primary: #2f6cb3;
   --secondary: #96612a;
+  --level: #6b3fc2;
   --paper: #ffffff;
   --divider: #e6ecf5;
   --hover: #eff4fb;
@@ -30,6 +31,7 @@
     --foreground: #e8e4df;
     --primary: #9db4d4;
     --secondary: #c9a87c;
+    --level: #c3a6f5;
     --paper: #2a2a2a;
     --divider: #3a3a3a;
     --hover: #2f2f2f;
@@ -41,6 +43,7 @@
   --foreground: #2c3340;
   --primary: #2f6cb3;
   --secondary: #96612a;
+  --level: #6b3fc2;
   --paper: #ffffff;
   --divider: #e6ecf5;
   --hover: #eff4fb;
@@ -51,6 +54,7 @@
   --foreground: #e8e4df;
   --primary: #9db4d4;
   --secondary: #c9a87c;
+  --level: #c3a6f5;
   --paper: #2a2a2a;
   --divider: #3a3a3a;
   --hover: #2f2f2f;

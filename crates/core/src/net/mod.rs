@@ -9,6 +9,7 @@ mod tcp_cc;
 mod tcp_cc_config;
 #[cfg(test)]
 mod tests;
+mod tfo;
 mod tfo_config;
 mod udp_batch;
 
@@ -49,5 +50,6 @@ pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
 };
 pub use tcp_cc_config::TcpCongestionConfig;
+pub use tfo::{Tfo, deserialize_tfo_switch};
 pub use tfo_config::WithTfo;
 pub use udp_batch::{UdpBatch, configure_udp_batch};

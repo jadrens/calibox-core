@@ -2,8 +2,9 @@
 use crate::{
     Dialer, Stream,
     net::{
-        BindOptions, Congestion, HappyEyeballs, HostResolver, connect_addresses_with_congestion,
-        interleave_addresses, resolve_host, tune_udp_socket, udp_socket_with_bind,
+        BindOptions, Congestion, HappyEyeballs, HostResolver, Tfo,
+        connect_addresses_with_congestion, interleave_addresses, resolve_host, tune_udp_socket,
+        udp_socket_with_bind,
     },
     udp::{Association, Connected},
 };
@@ -33,7 +34,7 @@ pub struct Upstream {
 /// What a protocol wants from its connections.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
-    pub tfo: bool,
+    pub tfo: Tfo,
     /// Without it the addresses are tried one after another.
     pub happy_eyeballs: Option<HappyEyeballs>,
     pub congestion: Option<Congestion>,

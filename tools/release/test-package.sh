@@ -17,6 +17,10 @@ if [ ! -f "$example" ]; then
   example=/tmp/archive/linux.yaml
 fi
 calibox-core --check -c "$example"
+printf 'version: 1\ninbounds:\n- {name: in, type: socks5, listen: 127.0.0.1:1080}\noutbounds:\n- {name: t, type: tsubasa, server: 127.0.0.1, port: 1}\nroute:\n- MATCH,t\n' > /tmp/tsubasa.yaml
+calibox-core --check -c /tmp/tsubasa.yaml > /tmp/tsubasa.log 2>&1 || true
+cat /tmp/tsubasa.log
+if grep -q 'unknown outbound type' /tmp/tsubasa.log; then exit 1; fi
 test -f /usr/lib/systemd/system/calibox-core.service
 test -d /etc/calibox
 if command -v dpkg > /dev/null; then dpkg -r calibox-core; else rpm -e calibox-core; fi

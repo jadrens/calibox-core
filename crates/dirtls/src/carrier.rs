@@ -156,7 +156,7 @@ impl Server {
         unsent_limit: Option<u32>,
         adtp_perf: Option<AdtpPerf>,
     ) -> Result<Self> {
-        let tfo = resolve_tfo(transport.0.tfo);
+        let tfo = resolve_tfo(transport.0.tfo).for_listener();
         let mode = match transport.0.kind {
             InboundTransport::Reality(mut config) => {
                 reality_only(config.flow.as_deref(), &config.ext)?;

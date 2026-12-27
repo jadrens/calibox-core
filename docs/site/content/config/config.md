@@ -272,6 +272,8 @@ config:
 | `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-shu-ju-ku) 规则使用．必须是未压缩的 `.mmdb` 文件 |
 | `ui` | [`api.ui`](/docs/config/api/) 中的 Web 面板，格式为 ZIP．整个目录会被替换，因此其中不能存放其他文件 |
 
+`data-dir` 中没有某个规则数据库时，使用内核程序所在目录中的同名文件．更新总是写入 `data-dir`．
+
 - `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，不能包含用户名或密码．最多跟随 10 次重定向．
 - `interval`：该更新源的更新间隔．默认为 `24h`，`0` 表示从不自动更新，此时仍可通过 API 手动更新．取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
 

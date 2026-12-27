@@ -295,7 +295,7 @@ inbounds:                                       # 入站监听器列表（至少
     # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp）
     #   type: tcp                               # [变体 1] 原生 TCP（默认；allow-udp: true 时同时监听同端口原生 UDP）
     #   config:
-    #     tfo: false                            # 是否启用 TCP Fast Open（默认 false）
+    #     tfo: false                            # 是否启用 TCP Fast Open（true / false / auto）（默认 false）
     # transport:                                # [变体 2] 内置 simple-obfs HTTP/TLS 流量混淆传输
     #   type: tcp-plug-obfs                     # 传输类型：tcp-plug-obfs
     #   config:                                 # simple-obfs 服务端参数（支持键值对象或 SIP003 分号字符串）
@@ -331,7 +331,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
-    #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
+    #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
@@ -524,7 +524,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: reality                           # 传输类型：reality（ext.dirtls 启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 服务端参数
-  #       tfo: false                            # 是否启用 TCP Fast Open（默认 false）
+  #       tfo: false                            # 是否启用 TCP Fast Open（true / false / auto）（默认 false）
   #       flow: xtls-rprx-vision                # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision
   #       server-name: cover.example.org        # 允许的单个借用 SNI 域名（与 server-names 二选一）
   #       # server-names: [cover.example.org, alt.example.org] # [变体] 允许的多个借用 SNI 域名列表（须删除 server-name）
@@ -692,7 +692,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
     # interface-name: eth0                      # [可选] 绑定直连出站网卡（SO_BINDTODEVICE，除 reject 外所有出站均支持） [需 root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [可选] 绑定出站单播源 IP（单字符串或 ['198.51.100.2', '2001:db8::2'] 双栈数组，除 reject 外均支持）
     # routing-mark: 2026                        # [可选] 覆盖该出站套接字的防火墙标记 SO_MARK（1..=2147483647，除 reject 外均支持） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
-    tfo: false                                  # 是否对直连 TCP 启用 TCP Fast Open（默认 false）
+    tfo: false                                  # 是否对直连 TCP 启用 TCP Fast Open（true / false / auto）（默认 false）
     # happy-eyeballs:                           # [可选] 双栈并发拨号参数（默认启用）
     #   enable: true                            # 是否开启 Happy Eyeballs（默认 true，false 则串行拨号）
     #   try-delay-ms: 250                       # 下一候选地址并发尝试延迟毫秒数（10..=5000，默认 250）
@@ -785,7 +785,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # ebpf-object: built-in             # [可选，仅 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
-  #   #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
+  #   #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
   #   #     send-earlydata: true                # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
@@ -953,7 +953,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: reality                           # 传输类型：reality（ext.dirtls 启用 DirTLS；连接标准 Xray 时删去 ext）
   #     config:                                 # REALITY + Vision 客户端参数
-  #       tfo: false                            # 是否启用 TCP Fast Open（默认 false）
+  #       tfo: false                            # 是否启用 TCP Fast Open（true / false / auto）（默认 false）
   #       flow: xtls-rprx-vision-udp443         # 流控模式：省略（不使用 Vision，永不直传）| xtls-rprx-vision-udp443（放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
   #       server-name: cover.example.org        # 伪装借用的目标 SNI 域名
   #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）

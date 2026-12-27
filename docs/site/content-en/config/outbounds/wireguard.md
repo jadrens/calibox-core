@@ -37,7 +37,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-Connects to a WireGuard server. It has its own TCP/IP stack, so it needs no root, network interface or system route. It carries TCP, UDP and pings.
+Connects to a WireGuard server. It has its own TCP/IP stack, so it needs no root, network interface or system route. It carries TCP, UDP and pings. For the protocol, see [WireGuard](/docs/protocols/wireguard/).
 
 > Note: On links that lose packets, uploads are slower than with the WireGuard of the operating system. The same applies to downloads by clients of the [WireGuard inbound](/docs/config/inbounds/wireguard/).
 

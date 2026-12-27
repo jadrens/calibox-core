@@ -25,7 +25,7 @@ inbounds:
         # persistent-keepalive: 0                  # 保活间隔秒数．默认：0，不发送
 ```
 
-WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户态运行，不需要 root，也不创建网卡或修改系统路由．监听 UDP 端口．
+WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户态运行，不需要 root，也不创建网卡或修改系统路由．监听 UDP 端口．协议介绍见 [WireGuard](/docs/protocols/wireguard/)．
 
 客户端的流量与 [TUN](/docs/config/tun/) 的流量处理方式相同，会经过 `dns`、`sniffer` 和 `route`．要让客户端使用内核的 DNS，在客户端填写任意 DNS 地址，并保持 `dns.enable` 和 `dns.hijack-dns` 开启即可．
 

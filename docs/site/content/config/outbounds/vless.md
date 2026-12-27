@@ -44,7 +44,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-tls-client -->
         # alpn: [h2, http/1.1]                      # 默认：无
-        # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical ws
@@ -62,7 +62,7 @@ tag: outbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical wss
@@ -82,7 +82,7 @@ tag: outbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
         tls:                                          # 默认：{}
           <!-- quote: yaml-tls-client -->
           # alpn: [http/1.1]                          # 默认：无
@@ -106,7 +106,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-client -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
         tls:                                          # 默认：无，使用明文 HTTP
           <!-- quote: yaml-tls-client -->
           alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
@@ -176,10 +176,10 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tfo: false                            # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
-VLESS 出站．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
+VLESS 出站．协议细节见 [VLESS](/docs/protocols/vless/) 和 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．
 
 **`name`**: `string`
 
@@ -275,9 +275,11 @@ transport:
 
 以下字段可用于除 `adtp-*` 以外所有类型的 `config`：
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
+
+`auto`：先尝试 TCP Fast Open．带数据的 SYN 丢失，或之后收不到回应时，暂停对该服务器使用，后续连接改用普通 TCP．暂停从 10 分钟开始，每次失败加倍，切换网络后重新尝试．有些网络会丢弃带数据的 SYN，此时 `true` 会使连接超时．
 
 ### `type: reality`
 
@@ -357,7 +359,7 @@ transport:
   config:
     <!-- quote: yaml-tls-client -->
     # alpn: [h2, http/1.1]                      # 默认：无
-    # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`server-name`**: `string`
@@ -398,7 +400,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`path`**: `string`
@@ -433,7 +435,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     tls:                                          # 默认：{}
       <!-- quote: yaml-tls-client -->
       # alpn: [http/1.1]                          # 默认：无
@@ -462,7 +464,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-client -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     tls:                                          # 默认：无，使用明文 HTTP
       <!-- quote: yaml-tls-client -->
       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]

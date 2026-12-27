@@ -49,7 +49,7 @@ outbounds:
     #   # alpn: [h3]                                # Must match the server. Default: not sent
 ```
 
-Connects to a TUIC v5 server over QUIC. TUIC v4, which uses a token, is not supported.
+Connects to a TUIC v5 server over QUIC. TUIC v4, which uses a token, is not supported. For the protocol, see [TUIC](/docs/protocols/tuic/).
 
 **`name`**: `string`
 
