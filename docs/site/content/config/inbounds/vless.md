@@ -47,7 +47,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-tls-server -->
         # alpn: [h2, http/1.1]                      # 默认：无
-        # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical ws
@@ -65,7 +65,7 @@ tag: inbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 ```yaml typical wss
@@ -87,7 +87,7 @@ tag: inbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
         tls:                                          # wss 必填
           <!-- quote: yaml-tls-server -->
           # alpn: [http/1.1]                          # 默认：无
@@ -113,7 +113,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-server -->
-        # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
         tls:                                          # 默认：无，使用明文 HTTP
           <!-- quote: yaml-tls-server -->
           alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
@@ -183,7 +183,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tfo: false                            # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输．协议细节见 [VLESS](/docs/protocols/vless/) 和 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．
@@ -250,9 +250,9 @@ transport:
 
 以下字段可用于除 `adtp-*` 以外所有类型的 `config`：
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
+是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．`auto` 在支持的平台上启用，是否使用由客户端决定．
 
 ### `type: reality`
 
@@ -344,7 +344,7 @@ transport:
   config:
     <!-- quote: yaml-tls-server -->
     # alpn: [h2, http/1.1]                      # 默认：无
-    # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`certs`**: `对象列表`
@@ -377,7 +377,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`path`**: `string`
@@ -414,7 +414,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     tls:                                          # wss 必填
       <!-- quote: yaml-tls-server -->
       # alpn: [http/1.1]                          # 默认：无
@@ -445,7 +445,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-server -->
-    # tfo: false                                  # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                  # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     tls:                                          # 默认：无，使用明文 HTTP
       <!-- quote: yaml-tls-server -->
       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]

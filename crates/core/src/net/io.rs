@@ -11,12 +11,13 @@ use tokio::{
 #[cfg(any(unix, windows))]
 use super::socket::{udp_recv_buffer_bytes, udp_send_buffer_bytes};
 use super::{
-    Congestion,
+    Congestion, Tfo,
     bind::{BindOptions, HappyEyeballs, interleave_addresses},
     socket::{
         apply_tcp_socket_buffers, apply_tcp_stream_options, bind_interface, mark, mark_with_bind,
         set_bind_address_no_port, tcp_listen_backlog,
     },
+    tfo::Attempt,
 };
 
 // Keep the retry deadline outside the future. A busy UDP branch may repeatedly
@@ -148,7 +149,7 @@ pub async fn connect_with_tfo_and_bind(
     bind: &BindOptions,
 ) -> io::Result<TcpStream> {
     check_capacity()?;
-    record_result(dial(target, tfo, bind).await)
+    record_result(dial(target, tfo.into(), bind).await)
 }
 
 /// Fast open defers the SYN until the first write when a cookie is cached.
@@ -222,7 +223,7 @@ pub(super) fn record_result<T>(result: io::Result<T>) -> io::Result<T> {
 
 pub async fn connect_addresses(
     addresses: &[SocketAddr],
-    tfo: bool,
+    tfo: Tfo,
     happy_eyeballs: Option<&HappyEyeballs>,
 ) -> io::Result<TcpStream> {
     connect_addresses_with_bind(addresses, tfo, happy_eyeballs, &BindOptions::default()).await
@@ -230,7 +231,7 @@ pub async fn connect_addresses(
 
 pub async fn connect_addresses_with_bind(
     addresses: &[SocketAddr],
-    tfo: bool,
+    tfo: Tfo,
     happy_eyeballs: Option<&HappyEyeballs>,
     bind: &BindOptions,
 ) -> io::Result<TcpStream> {
@@ -240,7 +241,7 @@ pub async fn connect_addresses_with_bind(
 /// `congestion` still has to be applied to the socket that this returns.
 pub async fn connect_addresses_with_congestion(
     addresses: &[SocketAddr],
-    tfo: bool,
+    tfo: Tfo,
     happy_eyeballs: Option<&HappyEyeballs>,
     bind: &BindOptions,
     congestion: Option<&Congestion>,
@@ -258,7 +259,7 @@ pub async fn connect_addresses_with_congestion(
 
 async fn dial_one(
     address: SocketAddr,
-    tfo: bool,
+    tfo: Tfo,
     bind: &BindOptions,
     congestion: Option<&Congestion>,
 ) -> io::Result<TcpStream> {
@@ -283,7 +284,13 @@ async fn dial_one(
         }
         socket.bind(SocketAddr::new(ip, 0))?;
     }
-    if tfo && let Err(err) = fast_open(&socket, false, 0) {
+    let attempt = match tfo {
+        Tfo::Auto => Attempt::start(address.ip()),
+        _ => None,
+    };
+    if (tfo == Tfo::On || attempt.is_some())
+        && let Err(err) = fast_open(&socket, false, 0)
+    {
         #[cfg(unix)]
         let unsupported = matches!(
             err.raw_os_error(),
@@ -300,20 +307,30 @@ async fn dial_one(
     if let Some(congestion) = congestion {
         congestion.prepare(&socket, address);
     }
-    let stream = socket.connect(address).await?;
+    let stream = match (socket.connect(address).await, attempt) {
+        (Ok(stream), Some(attempt)) => {
+            attempt.connected(&stream);
+            stream
+        }
+        (Err(error), Some(attempt)) => {
+            attempt.failed();
+            return Err(error);
+        }
+        (result, None) => result?,
+    };
     apply_tcp_stream_options(&stream);
     Ok(stream)
 }
 
 async fn dial_sequential(
     addresses: &[SocketAddr],
-    tfo: bool,
+    tfo: Tfo,
     bind: &BindOptions,
     congestion: Option<&Congestion>,
 ) -> io::Result<TcpStream> {
     // Linux TCP_FASTOPEN_CONNECT defers the SYN until the first write and makes
     // connect() return immediate success, breaking multi-address fallback.
-    let use_tfo = tfo && addresses.len() == 1;
+    let use_tfo = if addresses.len() == 1 { tfo } else { Tfo::Off };
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no destination addresses");
     for &address in addresses {
         match dial_one(address, use_tfo, bind, congestion).await {
@@ -326,7 +343,7 @@ async fn dial_sequential(
 
 async fn dial_happy_eyeballs(
     addresses: &[SocketAddr],
-    tfo: bool,
+    tfo: Tfo,
     he: &HappyEyeballs,
     bind: &BindOptions,
     congestion: Option<&Congestion>,
@@ -350,7 +367,7 @@ async fn dial_happy_eyeballs(
 
     if let Some(first) = queue.next() {
         let (bind, congestion) = (bind.clone(), congestion.cloned());
-        in_flight.spawn(async move { dial_one(first, false, &bind, congestion.as_ref()).await });
+        in_flight.spawn(async move { dial_one(first, Tfo::Off, &bind, congestion.as_ref()).await });
     }
     let mut next_timer =
         (!in_flight.is_empty() && queue.len() > 0 && in_flight.len() < max_concurrent)
@@ -365,7 +382,7 @@ async fn dial_happy_eyeballs(
                         last = err;
                         if in_flight.len() < max_concurrent && let Some(next) = queue.next() {
                             let (bind, congestion) = (bind.clone(), congestion.cloned());
-                            in_flight.spawn(async move { dial_one(next, false, &bind, congestion.as_ref()).await });
+                            in_flight.spawn(async move { dial_one(next, Tfo::Off, &bind, congestion.as_ref()).await });
                             next_timer = (queue.len() > 0 && in_flight.len() < max_concurrent)
                                 .then(|| Box::pin(tokio::time::sleep(try_delay)));
                         }
@@ -379,7 +396,7 @@ async fn dial_happy_eyeballs(
             _ = async { next_timer.as_mut().unwrap().as_mut().await }, if next_timer.is_some() => {
                 if in_flight.len() < max_concurrent && let Some(next) = queue.next() {
                     let (bind, congestion) = (bind.clone(), congestion.cloned());
-                    in_flight.spawn(async move { dial_one(next, false, &bind, congestion.as_ref()).await });
+                    in_flight.spawn(async move { dial_one(next, Tfo::Off, &bind, congestion.as_ref()).await });
                 }
                 next_timer = (queue.len() > 0 && in_flight.len() < max_concurrent)
                     .then(|| Box::pin(tokio::time::sleep(try_delay)));
@@ -389,7 +406,7 @@ async fn dial_happy_eyeballs(
     Err(last)
 }
 
-async fn dial(target: impl ToSocketAddrs, tfo: bool, bind: &BindOptions) -> io::Result<TcpStream> {
+async fn dial(target: impl ToSocketAddrs, tfo: Tfo, bind: &BindOptions) -> io::Result<TcpStream> {
     let addresses: Vec<SocketAddr> = lookup_host(target).await?.collect();
     let filtered = bind.filter_addresses(&addresses)?;
     dial_sequential(&filtered, tfo, bind, None).await

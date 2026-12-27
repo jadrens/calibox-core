@@ -268,6 +268,8 @@ The update sources. All are optional and independent of each other. Each is upda
 | `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
 | `ui` | The web dashboard in [`api.ui`](/docs/config/api/), from a ZIP file. The directory is replaced, so it must not contain anything else |
 
+If `data-dir` lacks one of these databases, the file of the same name next to the core program is used. Updates are always written to `data-dir`.
+
 - `url`: Required. Must use HTTPS, or HTTP on a loopback address, and must not contain a user name or password. At most 10 redirects are followed.
 - `interval`: The time between updates of this source. Default value is `24h`. `0` means never; an update through the API still works. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 

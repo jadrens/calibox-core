@@ -128,13 +128,13 @@ fn strict_config() -> Result<()> {
     let mut config = json!({"cipher": "aes-128-gcm", "password": password});
     let parsed_in = serde_json::from_value::<Inbound>(config.clone())?;
     assert!(parsed_in.udp);
-    assert!(!parsed_in.transport.tfo);
+    assert!(!parsed_in.transport.tfo.enabled());
     config["server"] = json!("127.0.0.1");
     config["port"] = json!(9000);
     assert!(serde_json::from_value::<Inbound>(config.clone()).is_err());
     let parsed_proxy = serde_json::from_value::<Proxy>(config.clone())?;
     assert!(parsed_proxy.udp);
-    assert!(!parsed_proxy.transport.tfo);
+    assert!(!parsed_proxy.transport.tfo.enabled());
     config["method"] = json!("aes-128-gcm");
     assert!(serde_json::from_value::<Proxy>(config).is_err());
 
@@ -152,7 +152,7 @@ fn strict_config() -> Result<()> {
         "udp-over-tcp": {"enabled": true, "version": 2}
     });
     let parsed_proxy = serde_json::from_value::<Proxy>(valid_proxy)?;
-    assert!(parsed_proxy.transport.tfo);
+    assert!(parsed_proxy.transport.tfo.enabled());
     assert!(outbound("ss2022", parsed_proxy).is_ok());
 
     let eih_proxy = json!({
@@ -439,8 +439,8 @@ async fn tfo_roundtrip() -> Result<()> {
         ("ss2022", "2022-blake3-aes-256-gcm", 32),
     ] {
         let (mut inbound, mut proxy) = configs(cipher, len);
-        inbound.transport.tfo = true;
-        proxy.transport.tfo = true;
+        inbound.transport.tfo = true.into();
+        proxy.transport.tfo = true.into();
         let (_, server) = bind_server(kind, inbound, &mut proxy).await?;
         let client = outbound(kind, proxy)?;
         tokio::select! {

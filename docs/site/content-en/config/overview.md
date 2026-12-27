@@ -293,7 +293,7 @@ inbounds:                                       # Inbound listener list (at leas
     # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
     #   type: tcp                               # [variant 1] Native TCP (default; with allow-udp: true also listens on native UDP on the same port)
     #   config:
-    #     tfo: false                            # Enable TCP Fast Open (default false)
+    #     tfo: false                            # Enable TCP Fast Open (true / false / auto) (default false)
     # transport:                                # [variant 2] Built-in simple-obfs HTTP/TLS traffic obfuscation transport
     #   type: tcp-plug-obfs                     # Transport type: tcp-plug-obfs
     #   config:                                 # simple-obfs server parameters (key-value object or SIP003 semicolon string)
@@ -329,7 +329,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, only if ftcp-mode can choose tun] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
-    #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
+    #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
@@ -513,7 +513,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   transport:                                # Transport layer config (plain tcp when omitted)
   #     type: reality                           # Transport type: reality (ext.dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision server parameters
-  #       tfo: false                            # Enable TCP Fast Open (default false)
+  #       tfo: false                            # Enable TCP Fast Open (true / false / auto) (default false)
   #       flow: xtls-rprx-vision                # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision
   #       server-name: cover.example.org        # Single allowed borrowed SNI domain (mutually exclusive with server-names)
   #       # server-names: [cover.example.org, alt.example.org] # [variant] List of allowed borrowed SNI domains (remove server-name)
@@ -681,7 +681,7 @@ outbounds:                                      # Outbound node list (DIRECT and
     # interface-name: eth0                      # [optional] Bind the direct outbound to a NIC (SO_BINDTODEVICE; supported by all outbounds except reject) [requires root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [optional] Bind outbound unicast source IP (single string or dual-stack array ['198.51.100.2', '2001:db8::2']; supported by all except reject)
     # routing-mark: 2026                        # [optional] Override firewall mark SO_MARK on this outbound's sockets (1..=2147483647; supported by all except reject) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
-    tfo: false                                  # Enable TCP Fast Open for direct TCP (default false)
+    tfo: false                                  # Enable TCP Fast Open (true / false / auto) for direct TCP (default false)
     # happy-eyeballs:                           # [optional] Dual-stack concurrent dialing (enabled by default)
     #   enable: true                            # Enable Happy Eyeballs (default true; false dials serially)
     #   try-delay-ms: 250                       # Delay before trying the next candidate address concurrently, in ms (10..=5000, default 250)
@@ -774,7 +774,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # ebpf-object: built-in             # [optional, only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, only if ftcp-mode can choose tun] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, only if ftcp-mode can choose tun] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
-  #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open: handshake and first data in the SYN, needed on both ends (default false)
+  #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
   #   #     send-earlydata: true                # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
@@ -932,7 +932,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
   #     type: reality                           # Transport type: reality (ext.dirtls turns on DirTLS; remove ext for a standard Xray peer)
   #     config:                                 # REALITY + Vision client parameters
-  #       tfo: false                            # Enable TCP Fast Open (default false)
+  #       tfo: false                            # Enable TCP Fast Open (true / false / auto) (default false)
   #       flow: xtls-rprx-vision-udp443         # Flow control: omitted (no Vision, never copied directly) | xtls-rprx-vision-udp443 (allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
   #       server-name: cover.example.org        # Camouflage target SNI domain to borrow
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)

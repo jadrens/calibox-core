@@ -20,7 +20,7 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
+        tfo: false                            # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -45,7 +45,7 @@ tag: outbounds
         mode: http                            # http | tls．默认：http
         host: cover.example.org               # 伪装的域名．默认：server
         uri: /                                # 用于 http 的路径．默认：/
-        # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -74,7 +74,7 @@ tag: outbounds
         tls: false                            # 默认：false
         disable-cert-verify: false            # 接受任何证书．默认：false
         # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
-        # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+        # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 
     # tcp-congestion:                         # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -258,9 +258,11 @@ transport:
 
 以下字段可用于除 `adtp-*` 和 `tcp-plug-sip003` 以外所有类型的 `config`：
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
+
+`auto`：先尝试 TCP Fast Open．带数据的 SYN 丢失，或之后收不到回应时，暂停对该服务器使用，后续连接改用普通 TCP．暂停从 10 分钟开始，每次失败加倍，切换网络后重新尝试．有些网络会丢弃带数据的 SYN，此时 `true` 会使连接超时．
 
 ### `type: tcp-plug-obfs`
 
@@ -271,7 +273,7 @@ transport:
     mode: http                            # http | tls．默认：http
     host: cover.example.org               # 伪装的域名．默认：server
     uri: /                                # 用于 http 的路径．默认：/
-    # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`mode`**: `string`
@@ -308,7 +310,7 @@ transport:
     tls: false                            # 默认：false
     disable-cert-verify: false            # 接受任何证书．默认：false
     # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
-    # tfo: false                          # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                          # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 ```
 
 **`host`**: `string`

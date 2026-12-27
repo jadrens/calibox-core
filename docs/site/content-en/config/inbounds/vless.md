@@ -47,7 +47,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-tls-server -->
         # alpn: [h2, http/1.1]                      # Default: none
-        # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 ```yaml typical ws
@@ -65,7 +65,7 @@ tag: inbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 ```yaml typical wss
@@ -87,7 +87,7 @@ tag: inbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
         tls:                                          # Required with wss
           <!-- quote: yaml-tls-server -->
           # alpn: [http/1.1]                          # Default: none
@@ -113,7 +113,7 @@ tag: inbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-server -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
         tls:                                          # Default: none, plain HTTP
           <!-- quote: yaml-tls-server -->
           alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -183,7 +183,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS](/docs/protocols/vless/) and [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -248,9 +248,9 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*`:
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
+Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`. `auto` enables it where the platform supports it. Clients decide whether to use it.
 
 ### `type: reality`
 
@@ -342,7 +342,7 @@ transport:
   config:
     <!-- quote: yaml-tls-server -->
     # alpn: [h2, http/1.1]                      # Default: none
-    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`certs`**: `list of objects`
@@ -375,7 +375,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -412,7 +412,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
     tls:                                          # Required with wss
       <!-- quote: yaml-tls-server -->
       # alpn: [http/1.1]                          # Default: none
@@ -443,7 +443,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-server -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
     tls:                                          # Default: none, plain HTTP
       <!-- quote: yaml-tls-server -->
       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]

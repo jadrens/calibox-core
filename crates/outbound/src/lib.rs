@@ -12,7 +12,9 @@ pub use calibox_direct_lab::{
 };
 use calibox_transport::{
     ConnectOptions, Dialer, Flow, Handler, Stream, Upstream,
-    net::{BindOptions, Congestion, HappyEyeballsOptions, HostResolver, deserialize_congestion},
+    net::{
+        BindOptions, Congestion, HappyEyeballsOptions, HostResolver, Tfo, deserialize_congestion,
+    },
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectOptions {
     #[serde(default, rename = "tfo")]
-    pub tfo: bool,
+    pub tfo: Tfo,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
     /// `None` keeps the system default.
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn direct_options_defaults_and_validation() {
         let def = DirectOptions::default();
-        assert!(!def.tfo);
+        assert_eq!(def.tfo, Tfo::Off);
         assert!(def.happy_eyeballs.enable);
         assert_eq!(def.happy_eyeballs.try_delay_ms, 250);
         assert_eq!(def.happy_eyeballs.interleave, 1);
@@ -252,7 +254,7 @@ mod tests {
         assert!(def.validate().is_ok());
 
         let custom = DirectOptions {
-            tfo: true,
+            tfo: Tfo::Auto,
             happy_eyeballs: HappyEyeballsOptions {
                 enable: true,
                 try_delay_ms: 150,
@@ -270,7 +272,7 @@ mod tests {
         assert_eq!(he.max_concurrent_try, 6);
 
         let bad_delay = DirectOptions {
-            tfo: false,
+            tfo: Tfo::Off,
             happy_eyeballs: HappyEyeballsOptions {
                 try_delay_ms: 1,
                 ..Default::default()
@@ -280,7 +282,7 @@ mod tests {
         assert!(bad_delay.validate().is_err());
 
         let disabled = DirectOptions {
-            tfo: false,
+            tfo: Tfo::Off,
             happy_eyeballs: HappyEyeballsOptions {
                 enable: false,
                 try_delay_ms: 0,

@@ -49,7 +49,7 @@ impl Outbound {
     }
 
     fn build(config: Proxy, name: String, upstream: Upstream) -> Result<Self> {
-        if config.tfo {
+        if config.tfo.enabled() {
             bail!("tcp_fast_open is not supported with anytls outbound");
         }
         if config.server.is_empty() || config.port == 0 {
@@ -69,7 +69,7 @@ impl Outbound {
             .context("invalid anytls tls server-name / SNI")?;
 
         let connect_opts = ConnectOptions {
-            tfo: false,
+            tfo: Default::default(),
             happy_eyeballs: config.happy_eyeballs.resolve(),
             congestion: config
                 .congestion
