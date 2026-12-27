@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 238" width="760" height="238" role="img" aria-label="ECH 载荷长度的变化">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#a993d8"/></marker><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#d4a87a"/></marker></defs>
+<text x="0" y="14" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">Chrome 发出的 ECH 载荷</text>
+<text x="400" y="14" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">线路上看到的 ECH 载荷</text>
+<rect x="0" y="30" width="161.3" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="80.6" y="51.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">144 字节 · 25%</text>
+<line x1="169.3" y1="47" x2="392" y2="47" stroke="#a993d8" stroke-width="1.5" marker-end="url(#a0)"/>
+<rect x="400" y="30" width="35.8" height="34" rx="4" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<text x="417.9" y="51.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#6b52a8">32</text>
+<rect x="435.8" y="30" width="161.3" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="516.5" y="51.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">原有的 144</text>
+<text x="609.1" y="51.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">176 字节</text>
+<rect x="0" y="78" width="197.1" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="98.6" y="99.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">176 字节 · 25%</text>
+<line x1="205.1" y1="95" x2="392" y2="95" stroke="#a993d8" stroke-width="1.5" marker-end="url(#a0)"/>
+<rect x="400" y="78" width="35.8" height="34" rx="4" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<text x="417.9" y="99.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#6b52a8">32</text>
+<rect x="435.8" y="78" width="197.1" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="534.4" y="99.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">原有的 176</text>
+<text x="645" y="99.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">208 字节</text>
+<rect x="0" y="126" width="233" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="116.5" y="147.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">208 字节 · 25%</text>
+<line x1="241" y1="143" x2="392" y2="143" stroke="#a993d8" stroke-width="1.5" marker-end="url(#a0)"/>
+<rect x="400" y="126" width="35.8" height="34" rx="4" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<text x="417.9" y="147.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#6b52a8">32</text>
+<rect x="435.8" y="126" width="233" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="552.3" y="147.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">原有的 208</text>
+<text x="680.8" y="147.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">240 字节</text>
+<rect x="0" y="174" width="268.8" height="34" rx="4" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="134.4" y="195.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#3a4150">240 字节 · 25%</text>
+<line x1="276.8" y1="191" x2="392" y2="191" stroke="#d4a87a" stroke-width="1.5" marker-end="url(#a1)"/>
+<rect x="400" y="174" width="161.3" height="34" rx="4" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
+<text x="480.6" y="195.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" fill="#99683a">GREASE 144</text>
+<text x="573.3" y="195.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">144 字节 · 改用 REALITY</text>
+<text x="0" y="230" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">两边都是 144、176、208、240 四种长度，各占四分之一。</text>
+</svg>
