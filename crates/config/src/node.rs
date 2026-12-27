@@ -273,10 +273,32 @@ impl Node {
         }
     }
 
+    pub fn tsubasa_look(&self) -> Option<&str> {
+        if self.kind != "tsubasa" {
+            return None;
+        }
+        self.options.get("look").and_then(Value::as_str)
+    }
+
     pub(crate) fn validate_tsubasa(&self, inbound: bool) -> Result<()> {
         let Some(transport) = self.tsubasa_transport()? else {
             return Ok(());
         };
+        if self.tsubasa_look() == Some("tls") {
+            if inbound {
+                ensure!(
+                    transport != "udp",
+                    "tsubasa inbound '{}' look 'tls' requires transport 'faketcp' or 'auto'",
+                    self.name
+                );
+            } else {
+                ensure!(
+                    transport == "faketcp",
+                    "tsubasa outbound '{}' look 'tls' requires transport 'faketcp'",
+                    self.name
+                );
+            }
+        }
         if inbound {
             #[cfg(not(target_os = "linux"))]
             ensure!(
@@ -308,6 +330,10 @@ impl Node {
         }
         self.options
             .insert("transport".into(), Value::String("udp".into()));
+        if self.tsubasa_look() == Some("tls") {
+            self.options
+                .insert("look".into(), Value::String("quic".into()));
+        }
         true
     }
 

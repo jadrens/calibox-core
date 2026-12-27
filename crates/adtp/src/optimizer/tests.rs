@@ -1964,3 +1964,64 @@ fn spurious_losses_count_by_their_share_of_all_losses() {
     assert!(p_base_after(4, 4) < 0.08);
     assert!(p_base_after(0, 6) < 0.04);
 }
+
+/// Sparse datagrams get enough repairs to arrive in time, but only while they are a small part
+/// of a path without a queue.
+#[test]
+fn sparse_datagrams_get_repairs_for_low_delay() {
+    let start = Instant::now();
+    let flow = |p: f64, dial: i8| {
+        let mut opt = UtilityOptimizer::new(dial, 1300, 48);
+        (opt.p_base, opt.p_slow, opt.p_fast) = (p, p, p);
+        (opt.y, opt.plan.y) = (0.1, 0.1);
+        (opt.last_app_limited, opt.last_unqueued) = (true, true);
+        (opt.has_bw_sample, opt.bw_est_bps) = (true, 12_000_000.0);
+        (opt.src_pkt_rate, opt.src_byte_rate) = (200.0, 110_000.0);
+        opt.traffic_start = Some(start);
+        opt.note_datagram_sent(start);
+        opt.datagram_repairs = recovery::RepairBudget::with_rate(1e9);
+        opt
+    };
+    let share = |p| flow(p, 0).repair_share();
+    assert!(share(0.01) < 0.5, "{}", share(0.01));
+    assert!(share(0.05) > 0.9 && share(0.05) < 1.2, "{}", share(0.05));
+    assert!(share(0.3) > 2.4 && share(0.3) < 3.0, "{}", share(0.3));
+    assert!(flow(0.1, -100).repair_share() > share(0.1));
+    assert!(flow(0.1, 50).repair_share() < 0.5);
+
+    let usual = |change: fn(&mut UtilityOptimizer)| {
+        let mut opt = flow(0.2, 0);
+        change(&mut opt);
+        opt.repair_share()
+    };
+    let plain = usual(|o| o.last_datagram_at = None);
+    assert!(plain <= 0.5, "{plain}");
+    assert_eq!(usual(|o| o.policer_cooldown = 1), plain);
+    assert!(usual(|o| o.last_unqueued = false) <= plain);
+    // A flow of 6 MB/s on a path of 12 MB/s has no room for copies.
+    assert_eq!(usual(|o| o.src_byte_rate = 6_000_000.0), plain);
+    // Without a measured capacity, repairs stay within a fixed rate.
+    let slow = usual(|o| (o.bw_est_bps, o.src_byte_rate) = (120_000.0, 300_000.0));
+    assert!((slow - 500.0 / 300.0).abs() < 1e-9, "{slow}");
+}
+
+/// Repairs that fill the path would delay the datagrams more than the loss does.
+#[test]
+fn repairs_for_datagrams_give_way_to_a_queue() {
+    let mut budget = recovery::RepairBudget::default();
+    let first = budget.rate();
+    for _ in 0..10 {
+        budget.update(budget.rate(), false);
+    }
+    let grown = budget.rate();
+    assert!(grown > 3.0 * first);
+    budget.update(0.1 * grown, false);
+    assert_eq!(budget.rate(), grown, "grows only while it is used");
+    budget.update(200_000.0, true);
+    let cut = budget.rate();
+    assert!((cut - 140_000.0).abs() < 1.0, "{cut}");
+    for _ in 0..20 {
+        budget.update(budget.rate(), false);
+    }
+    assert!(budget.rate() < 200_000.0, "{}", budget.rate());
+}
