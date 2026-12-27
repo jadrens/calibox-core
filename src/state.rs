@@ -1,6 +1,6 @@
 //! SQLite persistence for group/dialer selections, runtime config patches, and delay history.
 use anyhow::{Context, Result};
-use calibox_config::{FindMode, LogLevel, Mode};
+use calibox_config::{FindMode, LogLevel, Mode, ModeSwitchBehavior};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -613,6 +613,7 @@ pub(crate) fn override_key_needs_generation_reload(key: &str) -> bool {
 pub(crate) struct SavedRuntimeConfig {
     pub(crate) persist_enabled: Option<bool>,
     pub(crate) mode: Option<Mode>,
+    pub(crate) mode_switch_behavior: Option<ModeSwitchBehavior>,
     pub(crate) log_level: Option<LogLevel>,
     pub(crate) find_process: Option<FindMode>,
     pub(crate) sniffing: Option<bool>,
@@ -631,6 +632,7 @@ pub(crate) struct SavedRuntimeConfig {
 impl SavedRuntimeConfig {
     pub(crate) fn has_overrides(&self) -> bool {
         self.mode.is_some()
+            || self.mode_switch_behavior.is_some()
             || self.log_level.is_some()
             || self.find_process.is_some()
             || self.sniffing.is_some()
@@ -652,6 +654,9 @@ impl SavedRuntimeConfig {
         }
         if let Some(v) = newer.mode {
             self.mode = Some(v);
+        }
+        if let Some(v) = newer.mode_switch_behavior {
+            self.mode_switch_behavior = Some(v);
         }
         if let Some(v) = newer.log_level {
             self.log_level = Some(v);
@@ -715,6 +720,7 @@ impl SavedRuntimeConfig {
     pub(crate) fn remove_key(&mut self, key: &str) -> Option<bool> {
         let removed = match key {
             "mode" => self.mode.take().is_some(),
+            "mode-switch-behavior" => self.mode_switch_behavior.take().is_some(),
             "log-level" => self.log_level.take().is_some(),
             "find-process" => self.find_process.take().is_some(),
             "sniffing" => self.sniffing.take().is_some(),
@@ -849,6 +855,17 @@ impl RuntimeConfigStore {
                     Ok(mode) => out.mode = Some(mode),
                     Err(err) => tracing::warn!(%err, value, "ignoring invalid persisted mode"),
                 },
+                "mode-switch-behavior" => {
+                    match serde_json::from_value::<ModeSwitchBehavior>(Value::String(value.clone()))
+                    {
+                        Ok(behavior) => out.mode_switch_behavior = Some(behavior),
+                        Err(err) => tracing::warn!(
+                            %err,
+                            value,
+                            "ignoring invalid persisted mode-switch-behavior"
+                        ),
+                    }
+                }
                 "log-level" => {
                     match serde_json::from_value::<LogLevel>(Value::String(value.clone())) {
                         Ok(level) => out.log_level = Some(level),
@@ -945,6 +962,12 @@ impl RuntimeConfigStore {
             tx.execute(
                 "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
                 params!["mode", val.as_str().unwrap_or("rule"), ts],
+            )?;
+        }
+        if let Some(behavior) = updates.mode_switch_behavior {
+            tx.execute(
+                "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params!["mode-switch-behavior", behavior.as_str(), ts],
             )?;
         }
         if let Some(level) = updates.log_level {
@@ -1056,6 +1079,18 @@ impl RuntimeConfigStore {
                             "mode",
                             "general",
                             serde_json::to_value(mode).unwrap_or(Value::Null),
+                            updated_at,
+                        ));
+                    }
+                }
+                "mode-switch-behavior" => {
+                    if let Ok(behavior) =
+                        serde_json::from_value::<ModeSwitchBehavior>(Value::String(value))
+                    {
+                        out.push(RuntimeOverrideEntry::new(
+                            "mode-switch-behavior",
+                            "general",
+                            serde_json::json!(behavior.as_str()),
                             updated_at,
                         ));
                     }
@@ -1201,6 +1236,7 @@ impl RuntimeConfigStore {
         let tx = conn.transaction()?;
         let direct_row_key = match key {
             "mode" => Some("mode"),
+            "mode-switch-behavior" => Some("mode-switch-behavior"),
             "log-level" => Some("log-level"),
             "find-process" => Some("find-process"),
             "sniffing" => Some("sniffing"),
@@ -1712,6 +1748,7 @@ mod tests {
         store.save(&SavedRuntimeConfig {
             persist_enabled: None,
             mode: Some(Mode::Global),
+            mode_switch_behavior: Some(ModeSwitchBehavior::KeepConn),
             log_level: Some(LogLevel::Debug),
             find_process: Some(FindMode::Always),
             sniffing: Some(false),
@@ -1731,6 +1768,7 @@ mod tests {
             SavedRuntimeConfig {
                 persist_enabled: None,
                 mode: Some(Mode::Global),
+                mode_switch_behavior: Some(ModeSwitchBehavior::KeepConn),
                 log_level: Some(LogLevel::Debug),
                 find_process: Some(FindMode::Always),
                 sniffing: Some(false),
@@ -1754,12 +1792,17 @@ mod tests {
                 "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, 0)",
                 params!["mode", "bogus"],
             )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, 0)",
+                params!["mode-switch-behavior", "trans-conn"],
+            )?;
         }
         assert_eq!(
             store.load()?,
             SavedRuntimeConfig {
                 persist_enabled: None,
                 mode: None,
+                mode_switch_behavior: None,
                 log_level: Some(LogLevel::Debug),
                 find_process: Some(FindMode::Always),
                 sniffing: Some(false),
@@ -1776,9 +1819,10 @@ mod tests {
             }
         );
 
-        // Verify list_entries, subkey removal, clear_overrides, and persist_enabled flag.
+        // Restore valid mode-switch-behavior to verify list_entries and remove_key.
         store.save(&SavedRuntimeConfig {
             persist_enabled: Some(true),
+            mode_switch_behavior: Some(ModeSwitchBehavior::KeepConn),
             ..Default::default()
         })?;
         assert!(RuntimeConfigStore::effective_persist_enabled(
@@ -1786,6 +1830,9 @@ mod tests {
             false
         )?);
         let entries = store.list_entries()?;
+        assert!(entries.iter().any(|e| {
+            e.key == "mode-switch-behavior" && e.value == serde_json::json!("keep-conn")
+        }));
         assert!(
             entries
                 .iter()
@@ -1801,6 +1848,10 @@ mod tests {
                 .iter()
                 .any(|e| e.key == "stats.persist" && e.value == serde_json::json!(true))
         );
+
+        assert_eq!(store.remove_key("mode-switch-behavior")?, Some(true));
+        assert_eq!(store.remove_key("mode-switch-behavior")?, Some(false));
+        assert_eq!(store.load()?.mode_switch_behavior, None);
 
         assert_eq!(store.remove_key("unknown-field")?, None);
         assert_eq!(store.remove_key("dns.ipv6")?, Some(true));

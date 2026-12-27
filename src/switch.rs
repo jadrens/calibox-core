@@ -368,6 +368,43 @@ impl AsyncWrite for CancelAwareStream {
     }
 }
 
+/// Wraps a UDP `Association` so blocked `send`/`recv` calls abort immediately when the
+/// connection's `CancellationToken` fires (used when neither `SwitchUdp` nor `MeteredUdp` wraps
+/// the session, e.g. `DIRECT` UDP with connection stats disabled).
+pub(crate) struct CancelAwareUdp {
+    inner: Association,
+    close: CancellationToken,
+}
+
+impl CancelAwareUdp {
+    pub(crate) fn new(inner: Association, close: CancellationToken) -> Self {
+        Self { inner, close }
+    }
+}
+
+#[async_trait::async_trait]
+impl Datagram for CancelAwareUdp {
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        self.inner.reply_peer()
+    }
+
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.close.cancelled() => anyhow::bail!("UDP session closed"),
+            res = self.inner.send(packet) => res,
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        tokio::select! {
+            biased;
+            _ = self.close.cancelled() => anyhow::bail!("UDP session closed"),
+            res = self.inner.recv() => res,
+        }
+    }
+}
+
 pub(crate) struct UdpReconnectCtx {
     pub(crate) dispatcher: Dispatcher,
     pub(crate) flow: Flow,

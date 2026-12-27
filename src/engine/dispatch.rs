@@ -1032,6 +1032,8 @@ impl Dispatcher {
         let pipe = self.pipeline.load();
         let original_v4 = pre.original.map(|s| s.is_ipv4());
         let is_fake_ip = pre.is_fake_ip;
+        // Before the decision, so that a mode switch in between closes this session too.
+        let close = self.flow_close_token();
         let mut decision = self
             .dispatch(&mut flow, pre, "udp", sniffed, detection)
             .await?;
@@ -1050,7 +1052,6 @@ impl Dispatcher {
                 host.unwrap_or_else(|| flow.target.host.to_string()),
             )
         });
-        let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
             &decision.chains,
             self.dialers.entry_id(&decision.chains[0]),
@@ -1077,6 +1078,7 @@ impl Dispatcher {
         let mut decision = Some(decision);
         let mut mappings = mappings;
         let mut meter: Option<crate::stats::Meter> = None;
+        let mut cancel_aware = false;
         for stage in pipe.udp_session_layers {
             match stage {
                 crate::pipeline::UdpLayerStage::SwitchUdp => {
@@ -1113,6 +1115,7 @@ impl Dispatcher {
                             meter = Some(m);
                         }
                         session = Box::new(switch_udp);
+                        cancel_aware = true;
                     }
                 }
                 crate::pipeline::UdpLayerStage::AccountLimit => {
@@ -1136,9 +1139,16 @@ impl Dispatcher {
                             )
                         }
                     };
-                    session = self.stats.wrap_udp_with_meter(session, m);
+                    let (wrapped_session, wrapped) = self.stats.wrap_udp_with_meter(session, m);
+                    session = wrapped_session;
+                    if wrapped {
+                        cancel_aware = true;
+                    }
                 }
             }
+        }
+        if !cancel_aware {
+            session = Box::new(crate::switch::CancelAwareUdp::new(session, close));
         }
         if let Some((connection, protocol, host)) = captured {
             session = Box::new(crate::capture::CapturedUdp::new(

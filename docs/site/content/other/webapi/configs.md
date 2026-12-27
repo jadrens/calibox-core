@@ -130,7 +130,7 @@ tag: API
 
 | 字段 | 说明 |
 | --- | --- |
-| `mode`、`log-level`、`find-process`、`sniffing`、`unified-delay`、`stats` | 见 [`PATCH /configs`](#patch-configs) |
+| `mode`、`mode-switch-behavior`、`log-level`、`find-process`、`sniffing`、`unified-delay`、`stats` | 见 [`PATCH /configs`](#patch-configs) |
 | `mode-list` | `mode` 的可用值 |
 | `port`、`socks-port`、`mixed-port`、`tproxy-port` | `http`、`socks5`、`mixed`、`tproxy` 入站的端口．没有这类入站时不返回．同类有多个时，取最后一个没有 `users` 的入站．都有 `users` 时取最后一个 |
 | `allow-lan` | 本地代理入站是否接受其他设备．没有 `http`、`https`、`socks5`、`mixed` 入站时不返回 |
@@ -154,6 +154,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | 键 | 类型 | 可用值 |
 | --- | --- | --- |
 | `mode` | string | `rule`、`global`、`direct` |
+| `mode-switch-behavior` | string | `reset-conn`、`keep-conn`，见 [`config.mode-switch-behavior`](/docs/config/config/#mode-switch-behavior) |
 | `log-level` | string | `debug`、`info`、`warning`、`error`、`silent` |
 | `find-process` | string | `always`、`on-demand`、`off`，见 [`perf.route`](/docs/config/perf/#perf-route) |
 | `sniffing` | boolean | 开关[嗅探](/docs/config/sniffer/) |
@@ -192,9 +193,10 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 **副作用**
 
-- `allow-lan`、`tun` 和 `dns` 会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．其他键立即生效，连接保持不变．
+- `allow-lan`、`tun` 和 `dns` 会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．
+- 修改 `mode`（且新旧值不同）时，若 `mode-switch-behavior` 为 `reset-conn`（默认）会断开已有连接，为 `keep-conn` 则保持连接不变．其他键立即生效，连接保持不变．
 - `persist-runtime-config` 开启时，修改保存到 `config.db`，重载或重启后继续生效．开启它时，之前做过的修改也会一并保存．
-- 关闭时，`mode`、`log-level`、`find-process`、`sniffing`、`unified-delay` 和 `stats` 在下次重载时恢复为 YAML 中的值．`allow-lan`、`tun` 和 `dns` 保持到重启为止．
+- 关闭时，`mode`、`mode-switch-behavior`、`log-level`、`find-process`、`sniffing`、`unified-delay` 和 `stats` 在下次重载时恢复为 YAML 中的值．`allow-lan`、`tun` 和 `dns` 保持到重启为止．
 - `persist-runtime-config` 本身的值会保存，并优先于 YAML 文件．
 
 与 Clash 不同，这里不能修改端口，未知的键会报错．

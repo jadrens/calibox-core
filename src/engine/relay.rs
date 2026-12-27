@@ -253,7 +253,7 @@ impl Handler for Engine {
         }
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
-        let close = self.stats.retired.child_token();
+        let close = self.flow_close_token();
         // When MITM or HTTP capture is active, run inspection over an in-memory duplex
         // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
         // accounts, and non-Linux platforms all receive full MITM/capture support.
@@ -377,7 +377,7 @@ impl Handler for Engine {
                 return Err(error);
             }
         };
-        let close = self.stats.retired.child_token();
+        let close = self.flow_close_token();
         let mut reply_sent = false;
         let mut prefix = Vec::new();
         let mut sniffed = None;
@@ -731,7 +731,7 @@ impl Handler for Engine {
             return Ok(None);
         }
         // The kernel goes on with the connection after a reload.
-        let close = calibox_transport::CancellationToken::new();
+        let close = self.kernel_cancel.read().child_token();
         let counted = self.count_flow(&mut flow, network, close).await?;
         ensure!(
             self.packet_paths.get(&counted.leaf) == Some(&calibox_transport::Path::Kernel),
@@ -746,7 +746,7 @@ impl Handler for Engine {
     ) -> Result<Option<Box<dyn calibox_transport::PacketFlow>>> {
         // The rules may put a domain there, but the packets are for this address.
         let target = flow.target.clone();
-        let close = self.stats.retired.child_token();
+        let close = self.flow_close_token();
         let counted = self.count_flow(&mut flow, "tcp", close).await?;
         flow.target = target;
         let received = counted.meter.clone();
