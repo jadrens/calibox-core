@@ -392,7 +392,24 @@ jobs:
       - run: bun run typecheck
       - run: bun run lint
       - run: bun run format:check
+      - name: Test and lcov coverage gate
+        run: |
+          bun run test:coverage
+          test -s coverage/lcov.info
+          jq -r '
+            .total |
+            "## Dashboard Coverage\n\n| Metric | Covered / Total | Pct |\n| --- | --- | --- |\n" +
+            "| Lines | \(.lines.covered) / \(.lines.total) | \(.lines.pct)% |\n" +
+            "| Statements | \(.statements.covered) / \(.statements.total) | \(.statements.pct)% |\n" +
+            "| Functions | \(.functions.covered) / \(.functions.total) | \(.functions.pct)% |\n" +
+            "| Branches | \(.branches.covered) / \(.branches.total) | \(.branches.pct)% |"
+          ' coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-lcov
+          path: dashboard/coverage/lcov.info
       - run: bun run build
+      - run: bun run build:demo
 
   docs:
     needs: changes

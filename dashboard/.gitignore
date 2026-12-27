@@ -2,5 +2,6 @@ node_modules/
 public/
 dist-demo/
 pkg/
+coverage/
 # 构建压缩包
 /public.zip

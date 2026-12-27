@@ -107,10 +107,21 @@ export function fetchData(
     return;
   }
 
+  if (!sameBackend && subscribers.length > 0) {
+    subscribers.splice(0, subscribers.length);
+  }
   closeActiveSocket();
 
-  const url = buildWebSocketURL(apiConfig, endpoint);
-  const ws = new WebSocket(url);
+  let ws: WebSocket;
+  try {
+    const url = buildWebSocketURL(apiConfig, endpoint);
+    ws = new WebSocket(url);
+  } catch {
+    if (onClose) {
+      setTimeout(onClose, 0);
+    }
+    return;
+  }
   activeWs = ws;
   activeBaseURL = nextBaseURL;
   activeSecret = nextSecret;
@@ -124,7 +135,14 @@ export function fetchData(
     currentSubscribers.forEach((sub) => sub.onClose?.());
   };
 
-  ws.addEventListener('error', handleDisconnect);
+  ws.addEventListener('error', () => {
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
+    handleDisconnect();
+  });
   ws.addEventListener('close', handleDisconnect);
   ws.addEventListener('message', (event) => {
     if (activeWs !== ws) return;
