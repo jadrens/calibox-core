@@ -16,6 +16,7 @@ fn decision(name: &str) -> Decision {
         sniff_host: None,
         user_name: None,
         relookup: None,
+        seen: Default::default(),
     }
 }
 fn flow() -> Flow {
@@ -134,6 +135,7 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
         sniff_host: Some("Api.GitHub.com.".into()),
         user_name: Some(Arc::from("alice")),
         relookup: None,
+        seen: Default::default(),
     };
     let m1 = stats.open_for_flow(
         f1,
@@ -145,10 +147,6 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
     );
     m1.upload(120);
     m1.download(480);
-    let meta = m1.capture_metadata();
-    assert_eq!(meta["process"], "com.android.chrome");
-    assert_eq!(meta["uid"], 10145);
-    assert_eq!(meta["outbound"], "hk-01");
     drop(m1);
 
     let mut f2 = flow();
@@ -163,6 +161,7 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
         sniff_host: None,
         user_name: None,
         relookup: None,
+        seen: Default::default(),
     };
     let m2 = stats.open(f2, d2, "udp");
     m2.upload(50);
@@ -555,6 +554,7 @@ fn m7_reset_isolates_prereset_bytes_when_connections_false_and_apps_true() {
         sniff_host: None,
         user_name: Some(Arc::from("alice")),
         relookup: None,
+        seen: Default::default(),
     };
     let m1 = stats.open_for_flow(
         flow(),
@@ -595,6 +595,7 @@ fn m7_reset_isolates_prereset_bytes_when_connections_false_and_apps_true() {
         sniff_host: None,
         user_name: Some(Arc::from("bob")),
         relookup: None,
+        seen: Default::default(),
     };
     let m2 = stats.open_for_flow(
         flow(),
@@ -718,5 +719,35 @@ fn runtime_scope_leaves_out_stored_totals() {
     assert_eq!(
         runtime(&next)["uploadTotal"],
         next.detailed_stats()["uploadTotal"]
+    );
+}
+
+#[test]
+fn connections_show_all_that_was_looked_up() {
+    let stats = Arc::new(Stats::default());
+    let mut route = decision("DIRECT");
+    route.seen = Seen {
+        gid: Some(100),
+        mark: Some(7),
+        protocol: Some("tls"),
+        ip: Some("192.0.2.9".parse().unwrap()),
+        asn: Some(64500),
+        as_name: Some("Example Net".into()),
+    };
+    let mut flow = flow();
+    flow.target.host = "example.org".into();
+    let _meter = stats.open(flow, route, "tcp");
+    let snapshot = stats.connections();
+    let metadata = &snapshot["connections"][0]["metadata"];
+    assert_eq!(metadata["host"], "example.org");
+    assert_eq!(metadata["destinationIP"], "192.0.2.9");
+    assert_eq!(metadata["protocol"], "tls");
+    assert_eq!(
+        (&metadata["gid"], &metadata["mark"]),
+        (&json!(100), &json!(7))
+    );
+    assert_eq!(
+        (&metadata["asn"], &metadata["asName"]),
+        (&json!(64500), &json!("Example Net"))
     );
 }

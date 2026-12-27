@@ -1,10 +1,9 @@
 use super::{Detection, Dispatcher, Engine, PreSniff, remote_detection};
 use crate::accounting::Account;
+use crate::capture::{Capture, Inspected, Inspection};
 use anyhow::{Result, ensure};
 use calibox_dns::Resolver;
 use calibox_transport::{Flow, Handler, Stream};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
@@ -47,7 +46,8 @@ async fn relay_inspected_tcp(
     pre: PreSniff,
     account: Option<Arc<Account>>,
     close: calibox_transport::CancellationToken,
-    mitm: Arc<calibox_mitm::MitmRuntime>,
+    capture: Arc<Capture>,
+    end: Arc<calibox_mitm::End>,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
@@ -73,7 +73,10 @@ async fn relay_inspected_tcp(
         .await?;
     let account = dispatcher.charge(account, &mut decision)?;
     let chains = decision.chains.clone();
-    let decision_sniff_host = decision.sniff_host.clone();
+    let host = decision.sniff_host.clone();
+    let host = host.unwrap_or_else(|| flow.target.host.to_string());
+    let protocol = decision.seen.protocol;
+    let connection = dispatcher.captured_connection(&capture, &flow, &decision, "tcp", end);
     let user_name = decision.user_name.clone();
     let node = dispatcher.tcp_outbound(&decision);
     let (unlimited, limited) = match account {
@@ -97,93 +100,25 @@ async fn relay_inspected_tcp(
     );
 
     peek_protocol_prefix(&mut client, &mut prefix).await?;
-    let detected = calibox_mitm::detect_protocol(&prefix);
-    match &detected {
-        calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
-            let target_host = sni
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| decision_sniff_host.clone())
-                .unwrap_or_else(|| flow.target.host.to_string());
-            if mitm.should_intercept(&target_host) {
-                let conn_meta = meter.capture_metadata();
-                let port = flow.target.port;
-                let stats_wrap = stats_ref.clone();
-                let upstream_fn = move || async move {
-                    let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
-                    if let Some(acc) = limited {
-                        stream = acc.stream(stream);
-                    }
-                    Ok(stats_wrap.wrap_with_meter(stream, meter))
-                };
-                return calibox_mitm::with_connection_metadata(
-                    conn_meta,
-                    calibox_mitm::handle_https_mitm(
-                        client,
-                        prefix,
-                        upstream_fn,
-                        target_host,
-                        port,
-                        mitm,
-                    ),
-                )
-                .await;
-            }
+    let inspected = Inspected {
+        mitm: capture.mitm.clone(),
+        detected: calibox_mitm::detect_protocol(&prefix),
+        host,
+        port: flow.target.port,
+        protocol: protocol.or_else(|| Some(calibox_sniffer::tcp_protocol(&prefix)?.as_str())),
+        connection,
+    };
+    let connect = move || async move {
+        let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
+        if let Some(account) = limited {
+            stream = account.stream(stream);
         }
-        calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
-            let conn_meta = meter.capture_metadata();
-            let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
-            let port = flow.target.port;
-            let stats_wrap = stats_ref.clone();
-            let upstream_fn = move || async move {
-                let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
-                if let Some(acc) = limited {
-                    stream = acc.stream(stream);
-                }
-                Ok(stats_wrap.wrap_with_meter(stream, meter))
-            };
-            return calibox_mitm::with_connection_metadata(
-                conn_meta,
-                calibox_mitm::handle_http_capture(
-                    client,
-                    prefix,
-                    upstream_fn,
-                    target_host,
-                    port,
-                    mitm,
-                ),
-            )
-            .await;
-        }
-        _ => {}
+        Ok(stats_ref.wrap_with_meter(stream, meter))
+    };
+    if let Some(how) = inspected.how() {
+        return inspected.run(how, client, prefix, connect).await;
     }
-
-    let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
-    let port = flow.target.port;
-    let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
-    if let Some(acc) = limited {
-        stream = acc.stream(stream);
-    }
-    let conn_meta = mitm
-        .capture()
-        .is_enabled()
-        .then(|| meter.capture_metadata());
-    let mut upstream = stats_ref.wrap_with_meter(stream, meter);
-    if let Some(meta) = conn_meta {
-        return calibox_mitm::with_connection_metadata(
-            meta,
-            calibox_mitm::handle_passthrough_capture(
-                client,
-                prefix,
-                upstream,
-                detected,
-                target_host,
-                port,
-                mitm,
-            ),
-        )
-        .await;
-    }
+    let mut upstream = connect().await?;
     if !prefix.is_empty() {
         upstream.write_all(&prefix).await?;
         upstream.flush().await?;
@@ -303,7 +238,11 @@ impl Handler for Engine {
     async fn open_tcp(&self, flow: Flow) -> Result<calibox_transport::TcpSession> {
         let account = self.account(&flow)?.cloned();
         if self.intercepts_dns(&flow) {
-            let stream: Stream = Box::new(self.dns.connect()?);
+            let mut stream: Stream = Box::new(self.dns.connect()?);
+            let dispatcher = self.dispatcher();
+            if let Some(capture) = dispatcher.captures() {
+                stream = captured_dns(&dispatcher, capture, &flow, stream).await;
+            }
             return Ok((
                 match account {
                     Some(a) => a.stream(stream),
@@ -319,8 +258,10 @@ impl Handler for Engine {
         // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
         // accounts, and non-Linux platforms all receive full MITM/capture support.
         // Zero-overhead fast path: skipped completely when both MITM and capture are off.
-        if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned() {
+        if let Some(capture) = self.capture.clone().filter(|c| c.mitm.is_active()) {
             let (client_end, bridge) = tokio::io::duplex(64 * 1024);
+            let end = Arc::<calibox_mitm::End>::default();
+            let client_end = calibox_mitm::ClientEnd::new(client_end, end.clone());
             let task_close = close.clone();
             tokio::spawn(async move {
                 let res = task_close
@@ -331,7 +272,8 @@ impl Handler for Engine {
                         pre,
                         account,
                         task_close.clone(),
-                        mitm,
+                        capture,
+                        end,
                     ))
                     .await;
                 if let Some(Err(error)) = res {
@@ -495,7 +437,16 @@ impl Handler for Engine {
         };
         let chains = decision.chains.clone();
         let is_direct = self.direct_nodes.contains(&chains[0]);
-        let mut decision_sniff_host = decision.sniff_host.clone();
+        let inspects = self.capture.as_ref().filter(|c| c.mitm.is_active());
+        let mut captured = inspects.map(|capture| {
+            let host = decision.sniff_host.clone();
+            (
+                capture.mitm.clone(),
+                host.unwrap_or_else(|| flow.target.host.to_string()),
+                decision.seen.protocol,
+                dispatcher.captured_connection(capture, &flow, &decision, "tcp", Arc::default()),
+            )
+        });
         let user_name = decision.user_name.clone();
         let mut node = dispatcher.tcp_outbound(&decision);
         // The quota of an inbound user was handled above.
@@ -533,148 +484,39 @@ impl Handler for Engine {
         for stage in pipe.tcp_intercept {
             let outcome = match stage {
                 TcpInterceptStage::MitmCapture => {
-                    if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()) {
+                    if let Some((mitm, host, protocol, connection)) = captured.take() {
                         let c = client.as_mut().expect("client available");
                         if !pending_reply.ok.is_empty() {
                             c.write_all(pending_reply.ok).await?;
                             pending_reply = calibox_transport::TcpReply::default();
                         }
                         peek_protocol_prefix(c, &mut prefix).await?;
-                        let detected = calibox_mitm::detect_protocol(&prefix);
-                        let mut handled = false;
-                        match &detected {
-                            calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
-                                let target_host = sni
-                                    .clone()
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| decision_sniff_host.clone())
-                                    .unwrap_or_else(|| {
-                                        flow.as_ref()
-                                            .expect("flow available")
-                                            .target
-                                            .host
-                                            .to_string()
-                                    });
-                                if mitm.should_intercept(&target_host) {
-                                    let c = client.take().expect("client available");
-                                    let f = flow.take().expect("flow available");
-                                    let n = node.take().expect("node available");
-                                    let m = meter.take();
-                                    let mitm = mitm.clone();
-                                    let conn_meta = m
-                                        .as_ref()
-                                        .map(|m| m.capture_metadata())
-                                        .unwrap_or_else(|| json!({}));
-                                    let port = f.target.port;
-                                    let stats_wrap = self.stats.clone();
-                                    let upstream_fn = move || async move {
-                                        let stream = timeout(Duration::from_secs(15), n.connect(f))
-                                            .await??;
-                                        Ok(match m {
-                                            Some(m) => stats_wrap.wrap_with_meter(stream, m),
-                                            None => stream,
-                                        })
-                                    };
-                                    close
-                                        .run_until_cancelled(
-                                            calibox_mitm::with_connection_metadata(
-                                                conn_meta,
-                                                calibox_mitm::handle_https_mitm(
-                                                    c,
-                                                    std::mem::take(&mut prefix),
-                                                    upstream_fn,
-                                                    target_host,
-                                                    port,
-                                                    mitm,
-                                                ),
-                                            ),
-                                        )
-                                        .await
-                                        .transpose()?;
-                                    handled = true;
-                                }
-                            }
-                            calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
-                                let c = client.take().expect("client available");
-                                let f = flow.take().expect("flow available");
-                                let n = node.take().expect("node available");
-                                let m = meter.take();
-                                let mitm = mitm.clone();
-                                let conn_meta = m
-                                    .as_ref()
-                                    .map(|m| m.capture_metadata())
-                                    .unwrap_or_else(|| json!({}));
-                                let target_host = decision_sniff_host
-                                    .take()
-                                    .unwrap_or_else(|| f.target.host.to_string());
-                                let port = f.target.port;
-                                let stats_wrap = self.stats.clone();
-                                let upstream_fn = move || async move {
-                                    let stream =
-                                        timeout(Duration::from_secs(15), n.connect(f)).await??;
-                                    Ok(match m {
-                                        Some(m) => stats_wrap.wrap_with_meter(stream, m),
-                                        None => stream,
-                                    })
-                                };
-                                close
-                                    .run_until_cancelled(calibox_mitm::with_connection_metadata(
-                                        conn_meta,
-                                        calibox_mitm::handle_http_capture(
-                                            c,
-                                            std::mem::take(&mut prefix),
-                                            upstream_fn,
-                                            target_host,
-                                            port,
-                                            mitm,
-                                        ),
-                                    ))
-                                    .await
-                                    .transpose()?;
-                                handled = true;
-                            }
-                            _ => {}
-                        }
-                        if handled {
-                            StageOutcome::Handled
-                        } else if mitm.capture().is_enabled() {
+                        let sniffed = calibox_sniffer::tcp_protocol(&prefix);
+                        let inspected = Inspected {
+                            mitm,
+                            detected: calibox_mitm::detect_protocol(&prefix),
+                            host,
+                            port: flow.as_ref().expect("flow available").target.port,
+                            protocol: protocol.or_else(|| Some(sniffed?.as_str())),
+                            connection,
+                        };
+                        if let Some(how) = inspected.how() {
                             let c = client.take().expect("client available");
                             let f = flow.take().expect("flow available");
                             let n = node.take().expect("node available");
                             let m = meter.take();
-                            let mitm = mitm.clone();
-                            let target_host = decision_sniff_host
-                                .take()
-                                .unwrap_or_else(|| f.target.host.to_string());
-                            let port = f.target.port;
-                            let Some(connect_res) = close
-                                .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
-                                .await
-                            else {
-                                return Ok(());
+                            let stats = self.stats.clone();
+                            let connect = move || async move {
+                                let stream =
+                                    timeout(Duration::from_secs(15), n.connect(f)).await??;
+                                Ok(match m {
+                                    Some(m) => stats.wrap_with_meter(stream, m),
+                                    None => stream,
+                                })
                             };
-                            let stream = connect_res??;
-                            let conn_meta = m
-                                .as_ref()
-                                .map(|m| m.capture_metadata())
-                                .unwrap_or_else(|| json!({}));
-                            let upstream = match m {
-                                Some(m) => self.stats.wrap_with_meter(stream, m),
-                                None => stream,
-                            };
+                            let prefix = std::mem::take(&mut prefix);
                             close
-                                .run_until_cancelled(calibox_mitm::with_connection_metadata(
-                                    conn_meta,
-                                    calibox_mitm::handle_passthrough_capture(
-                                        c,
-                                        std::mem::take(&mut prefix),
-                                        upstream,
-                                        detected,
-                                        target_host,
-                                        port,
-                                        mitm,
-                                    ),
-                                ))
+                                .run_until_cancelled(inspected.run(how, c, prefix, connect))
                                 .await
                                 .transpose()?;
                             StageOutcome::Handled
@@ -836,24 +678,32 @@ impl Handler for Engine {
         self.associate_udp(flow, None).await
     }
     async fn exchange(&self, flow: Flow, data: Vec<u8>) -> Result<Vec<u8>> {
-        match self.associate(flow.clone()).await? {
-            Some(session) => calibox_transport::udp::exchange(session, data).await,
-            None => match self.account(&flow)? {
-                Some(account) => {
-                    let session = account.datagram(Box::new(DnsDatagram {
-                        resolver: self.dns.clone(),
-                        reply: None,
-                    }));
-                    calibox_transport::udp::exchange(session, data).await
-                }
-                None => self.dns.exchange_udp(data).await,
-            },
+        if let Some(session) = self.associate(flow.clone()).await? {
+            return calibox_transport::udp::exchange(session, data).await;
         }
+        let dispatcher = self.dispatcher();
+        let query = dispatcher.captures().map(|capture| (capture, data.clone()));
+        let answer = match self.account(&flow)? {
+            Some(account) => {
+                let session = account.datagram(Box::new(DnsDatagram {
+                    resolver: self.dns.clone(),
+                    reply: None,
+                }));
+                calibox_transport::udp::exchange(session, data).await
+            }
+            None => self.dns.exchange_udp(data).await,
+        };
+        if let Some((capture, query)) = query {
+            capture_dns(&dispatcher, capture, &flow, &query, answer.as_deref().ok()).await;
+        }
+        answer
     }
     async fn path(&self, flow: &Flow, network: &'static str) -> calibox_transport::Path {
         use calibox_transport::Path;
         // These need the whole connection.
-        let inspected = network == "tcp" && self.mitm.as_ref().is_some_and(|m| m.is_active());
+        let inspected = self.mitm.as_ref().is_some_and(|mitm| {
+            network == "tcp" && mitm.is_active() || mitm.capture().is_enabled()
+        });
         if inspected || self.intercepts_dns(flow) {
             return Path::Handler;
         }
@@ -925,6 +775,76 @@ impl Handler for Engine {
     fn on_network_changed(&self) {
         Engine::on_network_changed(self);
     }
+}
+
+/// Records a query that calibox answers.
+pub(super) async fn capture_dns(
+    dispatcher: &Dispatcher,
+    capture: &Arc<Capture>,
+    flow: &Flow,
+    query: &[u8],
+    answer: Option<&[u8]>,
+) {
+    let (host, port) = (flow.target.host.to_string(), flow.target.port);
+    let key = ("udp", flow.origin.client.source, format!("{host}:{port}"));
+    let mut start = None;
+    if !capture.has(&key) {
+        let end = Arc::default();
+        let connection = dispatcher.captured_query(capture, flow, "udp", end).await;
+        start = Some(move || {
+            let extra = crate::capture::dns_question(query);
+            let name = extra.get("query").and_then(|name| name.as_str());
+            let host = name
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&host)
+                .to_owned();
+            calibox_mitm::PacketCapture::start(connection, "dns", &host, Some(port), extra)
+        });
+    }
+    capture.exchange(key, start, |record| {
+        let question = crate::capture::dns_question(query);
+        let text = |key| {
+            question
+                .get(key)
+                .and_then(|text| text.as_str())
+                .unwrap_or("?")
+        };
+        let asked = format!("{} {}", text("query_type"), text("query"));
+        record.packet("c2s", query, format!("Query {asked}"));
+        if let Some(answer) = answer {
+            record.packet("s2c", answer, format!("Answer {asked}"));
+        }
+    });
+}
+
+/// The same for a TCP connection.
+async fn captured_dns(
+    dispatcher: &Dispatcher,
+    capture: &Arc<Capture>,
+    flow: &Flow,
+    resolver: Stream,
+) -> Stream {
+    let end = Arc::<calibox_mitm::End>::default();
+    let connection = dispatcher
+        .captured_query(capture, flow, "tcp", end.clone())
+        .await;
+    let inspected = Inspected {
+        mitm: capture.mitm.clone(),
+        detected: calibox_mitm::DetectedProtocol::Other,
+        host: flow.target.host.to_string(),
+        port: flow.target.port,
+        protocol: Some("dns"),
+        connection,
+    };
+    let (client, bridge) = tokio::io::duplex(64 * 1024);
+    let relay = Inspection::Relay;
+    tokio::spawn(inspected.run(
+        relay,
+        bridge,
+        Vec::new(),
+        move || async move { Ok(resolver) },
+    ));
+    Box::new(calibox_mitm::ClientEnd::new(client, end))
 }
 
 struct DnsDatagram {

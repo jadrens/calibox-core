@@ -1,5 +1,6 @@
 use super::Dispatcher;
 use anyhow::{Context, Result, ensure};
+use calibox_mitm::PacketCapture;
 use calibox_transport::{
     Flow,
     icmp::{IcmpEchoReply, IcmpEchoRequest, send_icmp_echo},
@@ -57,6 +58,40 @@ impl Dispatcher {
         ensure!(!flow.target.host.is_empty(), "invalid target");
         let pre = self.prepare_inner(&flow).await?;
         let decision = self.dispatch(&mut flow, pre, "icmp", None, None).await?;
+        let Some(capture) = self.captures() else {
+            return self.ping_through(flow, &decision, echo).await;
+        };
+        let end = std::sync::Arc::default();
+        let connection = self.captured_connection(capture, &flow, &decision, "icmp", end);
+        let host = flow.target.host.to_string();
+        let key = (
+            "icmp",
+            flow.origin.client.source,
+            format!("{host}#{}", echo.id),
+        );
+        let request = echo.clone();
+        let answer = self.ping_through(flow, &decision, echo).await;
+        let start = || {
+            let extra = crate::capture::object(serde_json::json!({"icmp_id": request.id}));
+            PacketCapture::start(connection, "icmp", &host, None, extra)
+        };
+        capture.exchange(key, Some(start), |record| {
+            let summary = format!("Echo request, seq {}", request.seq);
+            record.packet("c2s", &request.payload, summary);
+            if let Ok(reply) = &answer {
+                let summary = format!("Echo reply, seq {}, TTL {}", reply.seq, reply.ttl);
+                record.packet("s2c", &reply.payload, summary);
+            }
+        });
+        answer
+    }
+
+    async fn ping_through(
+        &self,
+        flow: Flow,
+        decision: &crate::stats::Decision,
+        echo: IcmpEchoRequest,
+    ) -> Result<IcmpEchoReply> {
         let leaf = &decision.chains[0];
         if self.direct_nodes.contains(leaf) {
             let bind = self.direct_binds.get(leaf).cloned().unwrap_or_default();

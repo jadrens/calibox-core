@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail, ensure};
-use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -7,7 +6,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -19,7 +18,8 @@ use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
 use crate::MitmRuntime;
 use crate::capture::{
-    CaptureStore, CapturedExchange, CapturedFrame, RewriteDiff, now_epoch_ms, now_rfc3339,
+    CaptureStore, CaptureSummary, CapturedDetail, CapturedExchange, NewFrame, RewriteDiff, Update,
+    authority, now_rfc3339,
 };
 use crate::matcher::normalize_host;
 use crate::rewrite::{
@@ -31,7 +31,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 256;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 16;
-const MAX_PASSTHROUGH_FRAMES_PER_DIR: usize = 256;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the upstream may take to start answering. Long polling and slow
@@ -782,7 +781,7 @@ where
                 }
                 diff.rewritten_response_headers = Some(resp_headers.clone());
                 if !hit.body.is_empty() {
-                    diff.rewritten_response_body = runtime.capture().encode_body(&hit.body).0;
+                    diff.rewritten_response_body = runtime.capture().encode_body(&hit.body).data;
                 }
                 record_exchange(
                     runtime.capture(),
@@ -844,9 +843,9 @@ where
                     rewritten = true;
                     if track_diff {
                         if let Some(orig_b) = orig_req_body_bytes.as_ref() {
-                            diff.original_request_body = runtime.capture().encode_body(orig_b).0;
+                            diff.original_request_body = runtime.capture().encode_body(orig_b).data;
                         }
-                        diff.rewritten_request_body = runtime.capture().encode_body(req_body).0;
+                        diff.rewritten_request_body = runtime.capture().encode_body(req_body).data;
                     }
                 }
             }
@@ -1189,13 +1188,14 @@ where
                     if changed {
                         rewritten = true;
                         if let Some(orig) = orig_preview {
-                            diff.original_response_body = runtime.capture().encode_body(&orig).0;
+                            diff.original_response_body = runtime.capture().encode_body(&orig).data;
                             let after = maybe_decode_for_capture(
                                 &resp.headers,
                                 &body,
                                 runtime.capture().max_capture_body(),
                             );
-                            diff.rewritten_response_body = runtime.capture().encode_body(&after).0;
+                            diff.rewritten_response_body =
+                                runtime.capture().encode_body(&after).data;
                         }
                     }
                 }
@@ -1274,14 +1274,14 @@ where
                             rewritten = true;
                             if let Some(orig) = orig_preview {
                                 diff.original_response_body =
-                                    runtime.capture().encode_body(&orig).0;
+                                    runtime.capture().encode_body(&orig).data;
                                 let after = maybe_decode_for_capture(
                                     &resp.headers,
                                     &body,
                                     runtime.capture().max_capture_body(),
                                 );
                                 diff.rewritten_response_body =
-                                    runtime.capture().encode_body(&after).0;
+                                    runtime.capture().encode_body(&after).data;
                             }
                         }
                         let total = body.len();
@@ -1435,14 +1435,14 @@ where
                             rewritten = true;
                             if let Some(orig) = orig_preview {
                                 diff.original_response_body =
-                                    runtime.capture().encode_body(&orig).0;
+                                    runtime.capture().encode_body(&orig).data;
                                 let after = maybe_decode_for_capture(
                                     &resp.headers,
                                     &body,
                                     runtime.capture().max_capture_body(),
                                 );
                                 diff.rewritten_response_body =
-                                    runtime.capture().encode_body(&after).0;
+                                    runtime.capture().encode_body(&after).data;
                             }
                         }
                     }
@@ -1513,44 +1513,6 @@ where
     Ok(())
 }
 
-tokio::task_local! {
-    static CAPTURE_CONN_META: Value;
-}
-
-/// Attaches connection-level routing metadata (`process`, `uid`, `inbound`, `outbound`, `rule`)
-/// to any captured exchanges recorded within `fut`.
-///
-/// `fut` is boxed: it is large, and would take that space in the caller even if it is never run.
-pub fn with_connection_metadata<F: Future>(meta: Value, fut: F) -> impl Future<Output = F::Output> {
-    CAPTURE_CONN_META.scope(meta, Box::pin(fut))
-}
-
-fn merge_conn_metadata(metadata: Option<Value>) -> Option<Value> {
-    let Ok(conn_meta) = CAPTURE_CONN_META.try_with(Clone::clone) else {
-        return metadata;
-    };
-    let Some(conn_obj) = conn_meta.as_object() else {
-        return metadata;
-    };
-    if conn_obj.is_empty() {
-        return metadata;
-    }
-    match metadata {
-        Some(Value::Object(mut existing)) => {
-            for (k, v) in conn_obj {
-                existing.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            Some(Value::Object(existing))
-        }
-        Some(other) => {
-            let mut merged = conn_obj.clone();
-            merged.insert("extra".to_owned(), other);
-            Some(Value::Object(merged))
-        }
-        None => Some(Value::Object(conn_obj.clone())),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn record_exchange(
     store: &CaptureStore,
@@ -1575,39 +1537,42 @@ fn record_exchange(
     metadata: Option<Value>,
     error: Option<String>,
 ) -> u64 {
-    let metadata = merge_conn_metadata(metadata);
-    let (request_body, request_body_encoding, req_trunc) = store.encode_body(request_body_bytes);
-    let request_body_truncated = req_trunc || request_size > request_body_bytes.len();
-    let (response_body, response_body_encoding, resp_trunc) =
-        store.encode_body(response_body_bytes);
-    let response_body_truncated = resp_trunc || response_size > response_body_bytes.len();
+    let (connection, mut all) = crate::capture::current().unzip();
+    if let Some(Value::Object(metadata)) = metadata {
+        all.get_or_insert_default().extend(metadata);
+    }
+    let body = |bytes: &[u8], size: usize| {
+        let mut body = store.encode_body(bytes);
+        body.truncated |= size > bytes.len();
+        body
+    };
     store.record(CapturedExchange {
-        id: 0,
-        timestamp,
-        protocol: protocol.to_owned(),
-        method: method.to_owned(),
-        scheme: scheme.to_owned(),
-        host: host.to_owned(),
-        url: url.to_owned(),
-        status,
-        duration_ms,
-        mitm,
-        rewritten,
-        matched_rules,
-        request_headers,
-        response_headers,
-        request_body,
-        request_body_encoding,
-        request_body_truncated,
-        response_body,
-        response_body_encoding,
-        response_body_truncated,
-        request_size,
-        response_size,
-        frame_count: 0,
-        rewrite_diff,
-        metadata,
-        error,
+        summary: CaptureSummary {
+            timestamp,
+            protocol: protocol.to_owned(),
+            method: method.to_owned(),
+            scheme: scheme.to_owned(),
+            host: host.to_owned(),
+            url: url.to_owned(),
+            status,
+            duration_ms,
+            mitm,
+            rewritten,
+            matched_rules,
+            request_size,
+            response_size,
+            connection,
+            metadata: all.filter(|all| !all.is_empty()).map(Value::Object),
+            error,
+            ..Default::default()
+        },
+        detail: CapturedDetail {
+            request_headers,
+            response_headers,
+            request_body: body(request_body_bytes, request_size),
+            response_body: body(response_body_bytes, response_size),
+            rewrite_diff,
+        },
     })
 }
 
@@ -1660,23 +1625,16 @@ struct WsFrameParser {
     direction: &'static str,
     exchange_id: u64,
     max_payload: usize,
-    seq: Arc<AtomicU64>,
 }
 
 impl WsFrameParser {
-    fn new(
-        direction: &'static str,
-        exchange_id: u64,
-        max_payload: usize,
-        seq: Arc<AtomicU64>,
-    ) -> Self {
+    fn new(direction: &'static str, exchange_id: u64, max_payload: usize) -> Self {
         Self {
             header: Vec::with_capacity(14),
             pending: None,
             direction,
             exchange_id,
             max_payload: max_payload.max(256),
-            seq,
         }
     }
 
@@ -1795,18 +1753,14 @@ impl WsFrameParser {
             payload_text_preview(&unmasked, 128)
         };
 
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = CapturedFrame {
-            exchange_id: self.exchange_id,
-            seq,
-            direction: self.direction.to_owned(),
-            timestamp_ms: now_epoch_ms(),
+        let frame = NewFrame {
+            direction: self.direction,
             protocol_tag: "websocket".to_owned(),
             opcode: Some(op_name.to_owned()),
             fin: Some(fin),
             summary: format!("WS {op_name} ({payload_len} B)"),
             length: usize::try_from(payload_len).unwrap_or(usize::MAX),
-            payload_base64: base64::engine::general_purpose::STANDARD.encode(&unmasked),
+            payload: &unmasked,
             text_preview,
         };
         store.record_frame(self.exchange_id, frame);
@@ -1885,10 +1839,9 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let seq = Arc::new(AtomicU64::new(0));
     let max_payload = runtime.capture().max_capture_body();
-    let mut c2s_parser = WsFrameParser::new("c2s", exchange_id, max_payload, Arc::clone(&seq));
-    let mut s2c_parser = WsFrameParser::new("s2c", exchange_id, max_payload, seq);
+    let mut c2s_parser = WsFrameParser::new("c2s", exchange_id, max_payload);
+    let mut s2c_parser = WsFrameParser::new("s2c", exchange_id, max_payload);
     let capture = runtime.capture();
 
     // Both parsers see every byte, including what was read ahead with the
@@ -1902,25 +1855,26 @@ where
         UPGRADED_HALF_CLOSE_GRACE,
     )
     .await;
-    runtime.capture().update_exchange(
+    runtime.capture().update(
         exchange_id,
-        started.elapsed().as_millis() as u64,
-        c2s_bytes,
-        s2c_bytes,
-        None,
-        None,
-        None,
+        Update {
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            sizes: Some((c2s_bytes, s2c_bytes)),
+            ..Default::default()
+        },
     );
     Ok(())
 }
 
-/// Relay a non-MITM TCP stream (`tls`, `ssh`, or generic `tcp`) while recording bounded
-/// Wireshark-style directional frames (`c2s` / `s2c`) into `CaptureStore`.
+/// Relays a TCP connection whose content stays as it is, and records what both sides send.
+/// `protocol` is a name for connections other than TLS and SSH.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_passthrough_capture<C, U>(
-    client_stream: C,
+    client: C,
     initial_bytes: Vec<u8>,
-    upstream_stream: U,
+    upstream: U,
     detected: DetectedProtocol,
+    protocol: Option<&str>,
     host: String,
     port: u16,
     runtime: Arc<MitmRuntime>,
@@ -1930,270 +1884,136 @@ where
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let started = Instant::now();
-    let timestamp = now_rfc3339();
-    let (init_protocol, display_host, init_meta): (&'static str, String, Value) = match &detected {
+    let mut metadata = json!({"port": port});
+    let (protocol, host) = match detected {
         DetectedProtocol::Tls {
             sni,
             alpn,
             tls_version,
         } => {
-            let h = sni.clone().unwrap_or_else(|| host.clone());
-            (
-                "tls",
-                h,
-                json!({
-                    "sni": sni,
-                    "alpn": alpn,
-                    "tls_version": tls_version,
-                    "port": port,
-                }),
-            )
+            metadata["sni"] = json!(sni);
+            metadata["alpn"] = json!(alpn);
+            metadata["tls_version"] = json!(tls_version);
+            ("tls", sni.unwrap_or(host))
         }
-        DetectedProtocol::Ssh { client_banner } => (
-            "ssh",
-            host.clone(),
-            json!({
-                "client_banner": client_banner,
-                "port": port,
-            }),
-        ),
-        DetectedProtocol::Http | DetectedProtocol::Other => (
-            "tcp",
-            host.clone(),
-            json!({
-                "port": port,
-            }),
-        ),
+        DetectedProtocol::Ssh { client_banner } => {
+            metadata["client_banner"] = json!(client_banner);
+            ("ssh", host)
+        }
+        DetectedProtocol::Http | DetectedProtocol::Other => (protocol.unwrap_or("tcp"), host),
     };
-
-    let url = format!("{init_protocol}://{display_host}:{port}");
-    let exchange_id = if runtime.capture().is_enabled() {
-        record_exchange(
-            runtime.capture(),
-            timestamp,
-            init_protocol,
-            "STREAM",
-            init_protocol,
-            &display_host,
-            &url,
-            0,
-            0,
-            false,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            &[],
-            0,
-            &[],
-            0,
-            None,
-            Some(init_meta.clone()),
-            None,
-        )
-    } else {
-        0
-    };
-
-    let (mut cr, mut cw) = tokio::io::split(client_stream);
-    let (mut ur, mut uw) = tokio::io::split(upstream_stream);
-
-    let seq = Arc::new(AtomicU64::new(0));
-    let max_budget = runtime.capture().max_capture_body().max(4096);
-
-    let mut c2s_total = 0usize;
-    let mut c2s_captured = 0usize;
-    let mut c2s_frames = 0usize;
-
-    if !initial_bytes.is_empty() {
-        c2s_total = initial_bytes.len();
-        uw.write_all(&initial_bytes).await?;
-        let _ = uw.flush().await;
-        if exchange_id > 0 && runtime.capture().is_enabled() {
-            let take = initial_bytes.len().min(max_budget);
-            let slice = &initial_bytes[..take];
-            let summary = match init_protocol {
-                "tls" => "TLS ClientHello".to_owned(),
-                "ssh" => "SSH Client Banner".to_owned(),
-                _ => format!("TCP c2s ({} B)", initial_bytes.len()),
+    let store = runtime.capture();
+    let id = record_exchange(
+        store,
+        now_rfc3339(),
+        protocol,
+        crate::capture::STREAM,
+        protocol,
+        &host,
+        &format!("{protocol}://{}", authority(&host, port)),
+        0,
+        0,
+        false,
+        false,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        &[],
+        0,
+        &[],
+        0,
+        None,
+        Some(metadata),
+        None,
+    );
+    // The server of SSH can speak first.
+    let is_ssh = AtomicBool::new(protocol == "ssh");
+    let record = |direction: &'static str, first: bool, data: &[u8]| {
+        let mut known = None;
+        if first && let Some(banner) = parse_ssh_banner(data) {
+            let key = match direction {
+                "c2s" => "client_banner",
+                _ => "server_banner",
             };
-            let seq_n = seq.fetch_add(1, Ordering::Relaxed) + 1;
-            runtime.capture().record_frame(
-                exchange_id,
-                CapturedFrame {
-                    exchange_id,
-                    seq: seq_n,
-                    direction: "c2s".to_owned(),
-                    timestamp_ms: now_epoch_ms(),
-                    protocol_tag: init_protocol.to_owned(),
-                    opcode: None,
-                    fin: None,
-                    summary,
-                    length: initial_bytes.len(),
-                    payload_base64: base64::engine::general_purpose::STANDARD.encode(slice),
-                    text_preview: payload_text_preview(slice, 256),
+            let renamed = !is_ssh.swap(true, Ordering::Relaxed);
+            store.update(
+                id,
+                Update {
+                    protocol: renamed.then(|| "ssh".to_owned()),
+                    metadata: Some(
+                        [(key.to_owned(), Value::String(banner))]
+                            .into_iter()
+                            .collect(),
+                    ),
+                    ..Default::default()
                 },
             );
-            c2s_captured += take;
-            c2s_frames += 1;
+            known = Some("SSH banner");
         }
-    }
-
-    let runtime_c2s = Arc::clone(&runtime);
-    let seq_c2s = Arc::clone(&seq);
-    let c2s = async move {
-        let mut buf = [0u8; 16 * 1024];
-        let mut total = c2s_total;
-        let mut captured = c2s_captured;
-        let mut frames = c2s_frames;
-        let mut client_ssh_banner: Option<String> = None;
-
-        while let Ok(n) = cr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if uw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if client_ssh_banner.is_none() && buf[..n].starts_with(b"SSH-") {
-                client_ssh_banner = parse_ssh_banner(&buf[..n]);
-            }
-            if exchange_id > 0
-                && runtime_c2s.capture().is_enabled()
-                && captured < max_budget
-                && frames < MAX_PASSTHROUGH_FRAMES_PER_DIR
-            {
-                let rem = max_budget - captured;
-                let slice = &buf[..n.min(rem)];
-                let seq_n = seq_c2s.fetch_add(1, Ordering::Relaxed) + 1;
-                let tag = if client_ssh_banner.is_some() {
-                    "ssh"
-                } else {
-                    init_protocol
-                };
-                runtime_c2s.capture().record_frame(
-                    exchange_id,
-                    CapturedFrame {
-                        exchange_id,
-                        seq: seq_n,
-                        direction: "c2s".to_owned(),
-                        timestamp_ms: now_epoch_ms(),
-                        protocol_tag: tag.to_owned(),
-                        opcode: None,
-                        fin: None,
-                        summary: format!("{} c2s ({n} B)", tag.to_ascii_uppercase()),
-                        length: n,
-                        payload_base64: base64::engine::general_purpose::STANDARD.encode(slice),
-                        text_preview: payload_text_preview(slice, 256),
-                    },
-                );
-                captured += slice.len();
-                frames += 1;
-            }
+        let tag = match is_ssh.load(Ordering::Relaxed) {
+            true => "ssh",
+            false => protocol,
+        };
+        if first && tag == "tls" && data.starts_with(&[0x16, 0x03]) {
+            known = Some(match direction {
+                "c2s" => "TLS ClientHello",
+                _ => "TLS ServerHello",
+            });
         }
-        let _ = uw.shutdown().await;
-        (total, client_ssh_banner)
+        let summary = match known {
+            Some(name) => name.to_owned(),
+            None => format!(
+                "{} {direction} ({} B)",
+                tag.to_ascii_uppercase(),
+                data.len()
+            ),
+        };
+        let frame = NewFrame {
+            direction,
+            protocol_tag: tag.to_owned(),
+            summary,
+            length: data.len(),
+            payload: data,
+            ..Default::default()
+        };
+        store.record_frame(id, frame);
     };
 
-    let runtime_s2c = Arc::clone(&runtime);
-    let seq_s2c = Arc::clone(&seq);
-    let s2c = async move {
-        let mut buf = [0u8; 16 * 1024];
-        let mut total = 0usize;
-        let mut captured = 0usize;
-        let mut frames = 0usize;
-        let mut server_ssh_banner: Option<String> = None;
-
-        while let Ok(n) = ur.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if cw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if frames == 0 && buf[..n].starts_with(b"SSH-") {
-                server_ssh_banner = parse_ssh_banner(&buf[..n]);
-            }
-            if exchange_id > 0
-                && runtime_s2c.capture().is_enabled()
-                && captured < max_budget
-                && frames < MAX_PASSTHROUGH_FRAMES_PER_DIR
-            {
-                let rem = max_budget - captured;
-                let slice = &buf[..n.min(rem)];
-                let seq_n = seq_s2c.fetch_add(1, Ordering::Relaxed) + 1;
-                let tag = if server_ssh_banner.is_some() {
-                    "ssh"
-                } else {
-                    init_protocol
-                };
-                let summary = if frames == 0 && server_ssh_banner.is_some() {
-                    "SSH Server Banner".to_owned()
-                } else if frames == 0 && tag == "tls" && n >= 2 && buf[0] == 0x16 && buf[1] == 0x03
-                {
-                    "TLS ServerHello".to_owned()
-                } else {
-                    format!("{} s2c ({n} B)", tag.to_ascii_uppercase())
-                };
-                runtime_s2c.capture().record_frame(
-                    exchange_id,
-                    CapturedFrame {
-                        exchange_id,
-                        seq: seq_n,
-                        direction: "s2c".to_owned(),
-                        timestamp_ms: now_epoch_ms(),
-                        protocol_tag: tag.to_owned(),
-                        opcode: None,
-                        fin: None,
-                        summary,
-                        length: n,
-                        payload_base64: base64::engine::general_purpose::STANDARD.encode(slice),
-                        text_preview: payload_text_preview(slice, 256),
-                    },
-                );
-                captured += slice.len();
-                frames += 1;
-            }
-        }
-        let _ = cw.shutdown().await;
-        (total, server_ssh_banner)
-    };
-
-    let ((c2s_bytes, extra_client_banner), (s2c_bytes, server_banner)) = tokio::join!(c2s, s2c);
-    if exchange_id > 0 {
-        let mut final_meta = init_meta;
-        let mut final_protocol = None;
-        if let Some(sb) = server_banner {
-            if init_protocol != "ssh" {
-                final_protocol = Some("ssh".to_owned());
-            }
-            if let Some(obj) = final_meta.as_object_mut() {
-                obj.insert("server_banner".to_owned(), Value::String(sb));
-            }
-        }
-        if let Some(cb) = extra_client_banner {
-            if init_protocol != "ssh" {
-                final_protocol = Some("ssh".to_owned());
-            }
-            if let Some(obj) = final_meta.as_object_mut()
-                && !obj.contains_key("client_banner")
-            {
-                obj.insert("client_banner".to_owned(), Value::String(cb));
-            }
-        }
-        runtime.capture().update_exchange(
-            exchange_id,
-            started.elapsed().as_millis() as u64,
-            c2s_bytes,
-            s2c_bytes,
-            final_protocol,
-            merge_conn_metadata(Some(final_meta)),
-            None,
-        );
-    }
+    let (client_read, client_write) = tokio::io::split(PrefixedStream::new(client, initial_bytes));
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    tokio::join!(
+        relay_recorded(client_read, upstream_write, |first, data| record(
+            "c2s", first, data
+        )),
+        relay_recorded(upstream_read, client_write, |first, data| record(
+            "s2c", first, data
+        )),
+    );
+    store.update(
+        id,
+        Update {
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            ..Default::default()
+        },
+    );
     Ok(())
+}
+
+/// Copies one direction. `record` also gets whether the data is the first.
+async fn relay_recorded(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    record: impl Fn(bool, &[u8]),
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut first = true;
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 || writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
+            break;
+        }
+        record(std::mem::take(&mut first), &buf[..n]);
+    }
+    let _ = writer.shutdown().await;
 }
 
 fn maybe_decode_for_capture(
@@ -2998,6 +2818,7 @@ fn reason_phrase(status: u16) -> &'static str {
 mod tests {
     use super::*;
     use crate::config::{CaptureConfig, MitmConfig};
+    use base64::Engine as _;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -3781,7 +3602,13 @@ mod tests {
 
     #[test]
     fn ws_parser_stays_aligned_after_oversized_frames() {
-        let store = CaptureStore::new(true, 10, 1024);
+        let limits = crate::CaptureLimits {
+            entries: 10,
+            body: 1024,
+            connection: 1 << 20,
+            total: 1 << 20,
+        };
+        let store = CaptureStore::in_memory(true, limits).unwrap();
         let id = record_exchange(
             &store,
             now_rfc3339(),
@@ -3812,12 +3639,7 @@ mod tests {
         stream.extend(ws_frame(0x1, b"after", true));
 
         // Odd-sized pieces so headers and payloads straddle reads.
-        let mut parser = WsFrameParser::new(
-            "c2s",
-            id,
-            store.max_capture_body(),
-            Arc::new(AtomicU64::new(0)),
-        );
+        let mut parser = WsFrameParser::new("c2s", id, store.max_capture_body());
         for piece in stream.chunks(7919) {
             parser.feed(piece, &store);
         }

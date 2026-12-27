@@ -226,6 +226,7 @@ pub struct Router {
     ignored: Vec<Ignored>,
     rules: Block,
     scripts: Option<lua::Scripts>,
+    asn: Option<Arc<geo::Lazy<geo::Database>>>,
     #[cfg(test)]
     pub(crate) cache: Option<cache::AdaptiveRouteCache>,
     #[cfg(not(test))]
@@ -272,6 +273,7 @@ impl Router {
             rules: Block::new(compiled),
             lookup: parser.lookup,
             ignored: parser.ignored,
+            asn: parser.geo.loaded_asn(data_dir),
             ingress: parser.ingress || has_lua,
             protocols: if has_lua {
                 ProtocolSet::ALL
@@ -284,6 +286,11 @@ impl Router {
 
     pub fn owner_lookup(&self) -> OwnerLookup {
         self.lookup
+    }
+
+    /// The number and the name of the autonomous system of `ip`, if the database is loaded.
+    pub fn autonomous_system(&self, ip: IpAddr) -> Option<(u32, Option<String>)> {
+        geo::autonomous_system(self.asn.as_ref()?.get()?, ip)
     }
 
     /// Also those of files.

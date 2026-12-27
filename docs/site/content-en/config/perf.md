@@ -347,7 +347,7 @@ It also decides when the [sniffer](/docs/config/sniffer/) reads a domain:
 - A connection to a [Fake-IP](/docs/config/dns/) whose domain is no longer known is always read before the rules.
 - With `sniffer.enable: false`, nothing is read, whatever the value is.
 - Rules are not used in the modes `global` and `direct`, so `on-demand` detects nothing there.
-- The protocol is written to the log with `log-level: debug`. The web UI and API do not show it.
+- The protocol is written to the log with `log-level: debug`. The [connections API](/docs/other/webapi/connections/) returns it too.
 
 **`find-server-first-protocol`**: `string`
 
@@ -355,7 +355,7 @@ The same for TCP connections to ports where the server usually speaks first: `21
 
 **`load-asndata`**: `string`
 
-When to load the [ASN database](/docs/config/route/#asn-database). Default value is `on-demand`.
+When to load the [ASN database](/docs/config/route/#asn-database). Default value is `on-demand`. With `always`, an existing database is loaded even if no rule uses it, to show the ASN of the destination for connections and captured traffic.
 
 **`load-geoip`**: `string`
 

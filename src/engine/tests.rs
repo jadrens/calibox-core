@@ -3144,6 +3144,143 @@ mod protocol_tests {
             .unwrap()
     }
 
+    async fn captured(setup: &Setup, count: usize) -> Vec<calibox_mitm::CaptureSummary> {
+        let store = setup.engine.mitm.as_ref().unwrap().capture();
+        let ended = async {
+            loop {
+                let list = store.list(&Default::default());
+                let ended = |s: &calibox_mitm::CaptureSummary| {
+                    s.connection.as_ref().is_some_and(|c| c.close.is_some())
+                };
+                if list.len() == count && list.iter().all(ended) {
+                    return list;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(WAIT * 4, ended).await.expect("no such records")
+    }
+
+    async fn captures_tcp_and_udp() -> Result<()> {
+        // The metadata does not need the statistics.
+        let options = "stats: {connections: false, apps: false}";
+        let setup = Setup::new(Entry::Captured, options, &["MATCH,DIRECT"]).await?;
+        let target = setup.target.local_addr()?;
+        for shut_down in [true, false] {
+            let server = async {
+                let (mut stream, _) = setup.target.accept().await?;
+                let mut data = Vec::new();
+                let _ = stream.read_to_end(&mut data).await;
+                Result::<_>::Ok(data)
+            };
+            let client = async {
+                let mut stream = setup.connect().await?;
+                stream.write_all(b"\x01hello").await?;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if shut_down {
+                    stream.shutdown().await?;
+                    stream.read_to_end(&mut Vec::new()).await?;
+                }
+                Result::<_>::Ok(())
+            };
+            let (data, sent) = tokio::join!(server, client);
+            sent?;
+            assert_eq!(data?, b"\x01hello");
+        }
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let echo_addr = echo.local_addr()?;
+        let flow = Flow::new(
+            Target::new("127.0.0.1", echo_addr.port()),
+            Origin::new("local", "127.0.0.1:50001".parse()?),
+        );
+        let mut session = setup.engine.associate(flow).await?.unwrap();
+        session.send(b"\x01ping".to_vec()).await?;
+        let mut buf = [0; 16];
+        let (len, peer) = echo.recv_from(&mut buf).await?;
+        echo.send_to(&buf[..len], peer).await?;
+        assert_eq!(timeout(WAIT * 4, session.recv()).await??, b"\x01ping");
+        drop(session);
+
+        let list = captured(&setup, 3).await;
+        let ends: Vec<_> = list
+            .iter()
+            .map(|summary| {
+                let connection = summary.connection.as_ref().unwrap();
+                let metadata = summary.metadata.as_ref().unwrap();
+                assert_eq!(metadata["outbound"], "DIRECT");
+                assert_eq!(metadata["rule"], "MATCH");
+                assert_eq!(metadata["inbound"], "local");
+                assert_eq!(metadata["destination_ip"], "127.0.0.1");
+                (
+                    summary.protocol.as_str(),
+                    connection.network.as_str(),
+                    connection.source.as_str(),
+                    connection.destination.clone(),
+                    connection.close.as_deref().unwrap(),
+                    connection.closed_by.as_deref(),
+                )
+            })
+            .collect();
+        let (tcp, udp) = (target.to_string(), echo_addr.to_string());
+        let (client, other) = ("127.0.0.1:50000", "127.0.0.1:50001");
+        assert_eq!(
+            ends,
+            [
+                ("udp", "udp", other, udp, "closed", None),
+                ("tcp", "tcp", client, tcp.clone(), "rst", Some("client")),
+                ("tcp", "tcp", client, tcp, "fin", Some("client")),
+            ]
+        );
+        assert_eq!((list[0].request_size, list[0].response_size), (5, 5));
+        let store = setup.engine.mitm.as_ref().unwrap().capture();
+        let page = store.list_frames(list[0].id, 0, 10).unwrap();
+        let directions: Vec<_> = page.frames.iter().map(|f| f.direction.as_str()).collect();
+        assert_eq!(directions, ["c2s", "s2c"]);
+        let page = store.list_frames(list[2].id, 0, 10).unwrap();
+        assert_eq!(page.frames[0].text_preview.as_deref(), None);
+        assert_eq!(page.frames[0].length, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn captures_connections_of_any_protocol() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        thread
+            .spawn(move || runtime.block_on(captures_tcp_and_udp()))?
+            .join()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn captures_queries_that_calibox_answers() -> Result<()> {
+        let setup = Setup::new(Entry::Captured, "", &["MATCH,DIRECT"]).await?;
+        let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend(b"\x04test\x00\x00\x01\x00\x01");
+        let flow = Flow::new(
+            Target::new("192.0.2.1", 53),
+            Origin::new("local", "127.0.0.1:50002".parse()?),
+        );
+        let dispatcher = setup.engine.dispatcher();
+        let capture = dispatcher.captures().unwrap();
+        for _ in 0..2 {
+            super::relay::capture_dns(&dispatcher, capture, &flow, &query, Some(b"answer")).await;
+        }
+        let list = capture.store().list(&Default::default());
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (list[0].protocol.as_str(), list[0].host.as_str()),
+            ("dns", "test")
+        );
+        assert_eq!(list[0].metadata.as_ref().unwrap()["query_type"], "A");
+        assert_eq!(list[0].frame_count, 4);
+        assert!(list[0].connection.as_ref().unwrap().close.is_none());
+        Ok(())
+    }
+
     /// Scripts run on blocking threads, of which there can be few.
     #[test]
     fn a_silent_client_occupies_no_blocking_thread() -> Result<()> {

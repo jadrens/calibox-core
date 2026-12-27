@@ -14,9 +14,13 @@ export const CAPTURE_PROTOCOLS = [
   'https',
   'ws',
   'wss',
-  'ssh',
   'tls',
+  'quic',
+  'ssh',
+  'dns',
+  'icmp',
   'tcp',
+  'udp',
 ] as const;
 
 export type CaptureProtocolFilter = (typeof CAPTURE_PROTOCOLS)[number];
@@ -29,8 +33,7 @@ export function getExchangeProtocol(item: Pick<CaptureSummary, 'protocol' | 'sch
 }
 
 export function isStreamingProtocol(protocol: string): boolean {
-  const p = protocol.toLowerCase();
-  return p === 'ws' || p === 'wss' || p === 'ssh' || p === 'tls' || p === 'tcp';
+  return !['http', 'https'].includes(protocol.toLowerCase());
 }
 
 export function getStatusCategory(status: number, error: string | null): StatusCategory {

@@ -24,7 +24,7 @@ pub(super) struct Parser<'a> {
     /// The setting that switched off some data of the rule being read.
     switched_off: Option<&'static str>,
     data_dir: &'a Path,
-    geo: GeoData,
+    pub(super) geo: GeoData,
     sets: HashMap<String, Arc<RuleSet>>,
 }
 

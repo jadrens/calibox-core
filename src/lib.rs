@@ -3,6 +3,7 @@
 mod accounting;
 #[cfg(unix)]
 mod android_bridge;
+mod capture;
 pub mod convert_cli;
 mod delay;
 mod dialer;

@@ -1139,11 +1139,13 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 #     - 'http-response ^https?://api\.example\.com/ "vip":false "vip":true' # 响应体替换示例
 #   # module-files: ['./modules/adblock.sgmodule'] # [可选] 加载外部 .sgmodule / .conf 模块文件路径列表
 
-# capture:                                      # [可选] HTTP / MITM HTTPS 报文环形抓包配置（也可经 PATCH /capture/status 热开关）
+# capture:                                      # [可选] 抓包配置，记录所有连接（也可经 PATCH /capture/status 热开关）
 #   enable: false                               # 是否默认开启报文抓包（默认 false）
 #   persist: true                               # 将抓包记录保存到 capture.db（默认 true）
-#   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
+#   max-entries: 2000                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 2000）
 #   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
+#   max-connection-size: 1048576                # 每个连接最多保存的内容字节数（0 不保存内容，默认 1 MiB）
+#   max-size: 536870912                         # 所有内容占用的磁盘字节数（默认 512 MiB）
 
 groups:                                         # 策略组列表（支持嵌套引用，禁止循环依赖）
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）

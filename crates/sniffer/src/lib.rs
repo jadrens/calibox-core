@@ -393,6 +393,14 @@ impl QuicSniffer {
         }
     }
 
+    /// Looks for everything, whatever is configured.
+    pub fn for_capture() -> Self {
+        Self::new(UdpPlan {
+            wanted: ProtocolSet::UDP,
+            quic_override: Some(false),
+        })
+    }
+
     pub fn feed(&mut self, sniffer: &Sniffer, packet: &[u8]) -> SniffStatus {
         if !std::mem::replace(&mut self.started, true) {
             self.detected = detect::udp(packet, self.plan.wanted);
@@ -419,6 +427,14 @@ impl QuicSniffer {
     /// The result if no more packets arrive.
     pub fn finish(&self) -> Option<SniffResult> {
         self.detected.map(SniffResult::only)
+    }
+}
+
+/// The protocol of a TCP connection that starts with `data`.
+pub fn tcp_protocol(data: &[u8]) -> Option<Protocol> {
+    match detect::tcp(data, ProtocolSet::TCP) {
+        detect::Detected::Yes(protocol) => Some(protocol),
+        _ => None,
     }
 }
 

@@ -279,6 +279,10 @@ pub struct CaptureRequestsQuery {
     pub q: Option<String>,
     pub search: Option<String>,
     pub protocol: Option<String>,
+    pub network: Option<String>,
+    pub process: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub connection_id: Option<u64>,
     pub host: Option<String>,
     pub method: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_u16")]
@@ -727,7 +731,10 @@ async fn capture_request_detail(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ControlError> {
     let id: u64 = id.parse().map_err(|_| ControlError::Invalid)?;
-    app.control.capture_request_detail(id).map(Json)
+    tokio::task::spawn_blocking(move || app.control.capture_request_detail(id))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
 }
 
 async fn mitm_ca_info(State(app): State<App>) -> Result<Json<Value>, ControlError> {
@@ -1242,7 +1249,12 @@ mod tests {
                 .filter(|o| !o.is_empty())
                 .ok_or(ControlError::Invalid)?;
             for (k, v) in obj {
-                if !matches!(k.as_str(), "capture_enabled" | "mitm_enabled") || !v.is_boolean() {
+                let valid = match k.as_str() {
+                    "capture_enabled" | "mitm_enabled" => v.is_boolean(),
+                    "max_connection_size" => v.is_u64(),
+                    _ => false,
+                };
+                if !valid {
                     return Err(ControlError::Invalid);
                 }
             }
