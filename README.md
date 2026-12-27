@@ -2,6 +2,7 @@
   <img src="docs/assets/calibox-icon.svg" width="96" height="96" alt="calibox-core">
 </p>
 <h1 align="center">calibox-core</h1>
+<p align="center"><a href="https://github.com/jadrens/calibox"><strong>Calibox</strong></a> 的内核。想要图形界面，请直接下载 <a href="https://github.com/jadrens/calibox/releases">Calibox 客户端</a>（Android、Windows、Linux）</p>
 <p align="center">
   <a href="https://jadrens.github.io/calibox-core/"><img src="https://img.shields.io/badge/Docs-Online-0A66C2" alt="Online Docs"></a>
   <a href="https://jadrens.github.io/calibox-core/dashboard/"><img src="https://img.shields.io/badge/Dashboard-Demo-7C4DFF" alt="Dashboard demo"></a>
@@ -265,7 +266,7 @@ DirTLS 需要两端都使用 calibox-core；与 Xray 互通时使用 REALITY + V
 
 ## Android
 
-Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/calibox.h`](include/calibox.h) 传入 `VpnService` 的 `tun_fd` 并注册回调。本仓库不包含 App。
+Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/calibox.h`](include/calibox.h) 传入 `VpnService` 的 `tun_fd` 并注册回调。本仓库不包含 App，现成的 App 见 [Calibox](https://github.com/jadrens/calibox)。
 
 ## 参与贡献
 
