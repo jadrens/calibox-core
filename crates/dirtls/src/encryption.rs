@@ -417,12 +417,18 @@ impl PaddingSpec {
                 x[2].parse::<i64>()
                     .with_context(|| format!("invalid padding max: {s}"))?,
             ];
+            ensure!(
+                y[0] >= 0 && y[1] >= 0 && y[2] >= 0,
+                "negative padding length/gap parameter: {s}"
+            );
             if i == 0 && (y[0] < 100 || y[1] < 18 + 17 || y[2] < 18 + 17) {
                 bail!("first padding length must not be smaller than 35");
             }
             if i % 2 == 0 {
                 lens.push(y);
-                max_len += y[1].max(y[2]);
+                max_len = max_len
+                    .checked_add(y[1].max(y[2]))
+                    .context("padding length overflow")?;
             } else {
                 gaps.push(y);
             }
@@ -1864,4 +1870,18 @@ pub(crate) fn is_new_handshake_needed_io(err: &io::Error) -> bool {
 pub(crate) fn is_new_handshake_needed(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.to_string().contains("new handshake needed"))
+}
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use super::*;
+
+    #[test]
+    fn padding_spec_rejects_negative_and_overflowing_ranges() {
+        assert!(PaddingSpec::parse(&["100--5-10"]).is_err());
+        assert!(
+            PaddingSpec::parse(&["100-9223372036854775807-9223372036854775807", "100-1-10"])
+                .is_err()
+        );
+    }
 }

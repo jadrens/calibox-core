@@ -56,7 +56,7 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
 }
 
 // Hyper handles framing independently on each side of the proxy.
-fn strip_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
+pub(crate) fn strip_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
     let named: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -92,7 +92,7 @@ fn strip_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
     }
 }
 
-fn destination(authority: &Authority, default: Option<u16>) -> Result<Target> {
+pub(crate) fn destination(authority: &Authority, default: Option<u16>) -> Result<Target> {
     let host = authority.host();
     ensure!(
         !host.is_empty() && !authority.as_str().contains('@'),

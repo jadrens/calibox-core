@@ -11,7 +11,7 @@ use crate::{Outbound, Session};
 const MAX_DATAGRAM: usize = 65535;
 const MAX_PENDING: usize = 64;
 
-async fn unpack(mut packet: &[u8]) -> Result<(Target, &[u8])> {
+pub(crate) async fn unpack(mut packet: &[u8]) -> Result<(Target, &[u8])> {
     ensure!(
         packet.starts_with(&[0, 0, 0]),
         "invalid or fragmented SOCKS5 UDP datagram"

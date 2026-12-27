@@ -384,3 +384,15 @@ mod tests {
         }
     }
 }
+
+#[doc(hidden)]
+pub(crate) fn fuzz_entry(data: &[u8]) {
+    if let Ok(codec) = Codec::new("fuzz-obfs-pass") {
+        let mut sealed = Vec::new();
+        let _ = codec.seal(data, &mut sealed);
+        if let Some((salt, rest)) = data.split_at_checked(SALT_LEN) {
+            let mut copy = rest.to_vec();
+            let _ = codec.open(salt, &mut copy);
+        }
+    }
+}

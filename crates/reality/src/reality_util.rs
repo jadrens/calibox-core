@@ -186,14 +186,15 @@ fn key_share_extension(record: &[u8], server: bool) -> Result<&[u8], std::io::Er
         let compression_len = reader.read_u8()? as usize;
         reader.skip(compression_len)?;
     }
-    let end = reader.read_u16_be()? as usize + reader.position();
-    while reader.position() < end {
-        let kind = reader.read_u16_be()?;
-        let len = reader.read_u16_be()? as usize;
-        let start = reader.position();
-        reader.skip(len)?;
+    let extensions_len = reader.read_u16_be()? as usize;
+    let extensions = reader.read_slice(extensions_len)?;
+    let mut ext_reader = BufReader::new(extensions);
+    while ext_reader.remaining() > 0 {
+        let kind = ext_reader.read_u16_be()?;
+        let len = ext_reader.read_u16_be()? as usize;
+        let data = ext_reader.read_slice(len)?;
         if kind == 51 {
-            return Ok(&body[start..start + len]);
+            return Ok(data);
         }
     }
     Err(invalid("KeyShare extension not found"))
