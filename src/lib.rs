@@ -1279,7 +1279,7 @@ impl<F: FnOnce(u32)> Drop for RoutingMarkRollback<F> {
 }
 
 fn build_tun_settings(
-    tun: &calibox_config::TunBinding,
+    tun: &calibox_config::Tun,
     cfg: &Config,
     perf: calibox_config::ResolvedPerf,
 ) -> calibox_tun::Config {
