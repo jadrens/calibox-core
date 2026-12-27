@@ -1,16 +1,25 @@
 name: Protocol Benchmark
 
-# Compares protocols, and not revisions:
-# - ADTP, tsubasa and WireGuard on a lossy path of 100 Mbit/s and 120 ms (tools/protocol_bench/loss.py)
-# - DirTLS and REALITY + Vision (tests/interop/dirtls_bench.py)
-# - SOCKS5, HTTPS and Shadowsocks: throughput and memory against mihomo, sing-box and Xray
-#   (tools/protocol_bench/throughput.py)
-# Either push to a proto-bench/** branch, or run it by hand. Every comparison stays on one runner.
+# Compares protocols and proxy cores on the same runner:
+# - Throughput, upload, new connections, 64B RR, CPU attribution and peak memory against
+#   Concord v0.1.1+3 and mihomo (tools/protocol_bench/throughput.py)
+# - CPU call-graph profiling (perf record -g) and syscall counting (strace -c -f) for
+#   calibox-core (with symbols) vs Concord v0.1.1+3 (tools/protocol_bench/profile_run.py)
+# - Optional extra suites (extra_suites=true): lossy path (loss.py) and DirTLS (dirtls_bench.py)
 on:
   push:
     branches:
       - 'proto-bench/**'
+      - 'perf/**'
   workflow_dispatch:
+    inputs:
+      rounds:
+        description: Alternating rounds for throughput
+        default: '6'
+      extra_suites:
+        description: Also run slow loss and DirTLS suites
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,20 +38,50 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
-      - run: cargo build --release --locked --bin calibox-core
+      - name: Build release core and loadgen
+        run: |
+          cargo build --release --locked --bin calibox-core
+          cargo build --release --manifest-path tools/protocol_bench/loadgen/Cargo.toml --target-dir target/loadgen
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core
+          cp target/loadgen/release/protocol-bench-loadgen dist/protocol-bench-loadgen
       - uses: actions/upload-artifact@v4
         with:
           name: core
-          path: target/release/calibox-core
+          path: dist/*
+
+  build-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build release core with symbols and frame pointers
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          RUSTFLAGS: -C force-frame-pointers=yes
+        run: |
+          cargo build --release --locked --bin calibox-core
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core-sym
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-profile
+          path: dist/calibox-core-sym
 
   loss:
+    if: ${{ inputs.extra_suites == true }}
     needs: build
     name: loss ${{ matrix.loss }}%
     runs-on: ubuntu-24.04
@@ -98,6 +137,7 @@ jobs:
           path: loss-*.json
 
   dirtls:
+    if: ${{ inputs.extra_suites == true }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -127,11 +167,11 @@ jobs:
     needs: build
     name: throughput ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        protocol: [direct, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
+        protocol: [direct, ss-aes-128-gcm]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,22 +181,84 @@ jobs:
           name: core
           path: bin
       - name: Run
+        env:
+          ROUNDS: ${{ inputs.rounds || '6' }}
         run: |
-          chmod +x bin/calibox-core
+          chmod +x bin/calibox-core bin/protocol-bench-loadgen
           ./tests/interop/fetch_external_bins.sh "$PWD/bin"
+          ./tools/protocol_bench/fetch_concord.sh "$PWD/bin"
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152 || true
           lscpu -e
           ulimit -n "$(ulimit -Hn)"
-          python3 tools/protocol_bench/throughput.py --calibox bin/calibox-core --bins bin \
-            --protocols ${{ matrix.protocol }} --rounds 8 --out throughput-${{ matrix.protocol }}.json
+          python3 tools/protocol_bench/throughput.py \
+            --calibox bin/calibox-core \
+            --bins bin \
+            --loadgen bin/protocol-bench-loadgen \
+            --protocols ${{ matrix.protocol }} \
+            --rounds "$ROUNDS" \
+            --out throughput-${{ matrix.protocol }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-throughput-${{ matrix.protocol }}
           path: throughput-*.json
 
+  profile:
+    needs: [build, build-profile]
+    name: profile ${{ matrix.protocol }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [direct, ss-aes-128-gcm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: core
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-profile
+          path: bin
+      - name: Prepare perf and strace
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            strace linux-tools-common linux-tools-generic
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            "linux-tools-$(uname -r)" || \
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+              linux-tools-azure || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          sudo sysctl -w kernel.kptr_restrict=0 || true
+          sudo sysctl -w kernel.yama.ptrace_scope=0 || true
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152 || true
+      - name: Run profile
+        run: |
+          chmod +x bin/calibox-core-sym bin/protocol-bench-loadgen
+          ./tests/interop/fetch_external_bins.sh "$PWD/bin"
+          ./tools/protocol_bench/fetch_concord.sh "$PWD/bin"
+          lscpu -e
+          ulimit -n "$(ulimit -Hn)"
+          python3 tools/protocol_bench/profile_run.py \
+            --calibox bin/calibox-core-sym \
+            --bins bin \
+            --loadgen bin/protocol-bench-loadgen \
+            --protocol ${{ matrix.protocol }} \
+            --out profile-${{ matrix.protocol }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-profile-${{ matrix.protocol }}
+          path: profile-*.json
+
   report:
-    needs: [loss, dirtls, throughput]
-    if: ${{ !cancelled() }}
+    needs: [loss, dirtls, throughput, profile]
+    if: ${{ !cancelled() && (needs.throughput.result != 'skipped' || needs.profile.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
