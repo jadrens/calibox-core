@@ -60,7 +60,7 @@ outbounds:
     # routing-mark: 255                         # 出站 SO_MARK 路由标记
 ```
 
-Tsubasa v2 出站（实验特性，仅在编译期启用 `--features tsubasa` 时可用）．基于无单包重传的 GF(256) 条带流协议，不支持 `dialer-proxy`．
+Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装包，或启用 `--features tsubasa` 编译的程序才支持，不可商用）．基于无单包重传的 GF(256) 条带流协议，不支持 `dialer-proxy`．
 
 **`name`**: `string`
 

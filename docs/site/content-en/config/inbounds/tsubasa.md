@@ -53,7 +53,7 @@ inbounds:
     # carry-password: '<carry-password>'        # Carry-relay shared password
 ```
 
-A Tsubasa v2 inbound (experimental; available only in builds compiled with `--features tsubasa`). The server automatically detects whether each client speaks plain, obfuscated, QUIC mimicry, or FakeTCP TLS 1.3 record mimicry and answers in the same framing.
+A Tsubasa v2 inbound (experimental; only in packages with `-noncommercial` in the name and builds compiled with `--features tsubasa`, not for commercial use). The server automatically detects whether each client speaks plain, obfuscated, QUIC mimicry, or FakeTCP TLS 1.3 record mimicry and answers in the same framing.
 
 **`name`**: `string`
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds one target and puts its release files in dist/. They contain tsubasa, so they must not be
-# used commercially. See NOTICE.
+# Builds one target and puts its release files in dist/, in two editions: the normal one, and one
+# with tsubasa, which must not be used commercially and has -noncommercial in its name. See NOTICE.
 #   tools/release/build.sh <linux|windows|android>-<x86_64|arm64>
 # Linux and Windows build on a machine of the same system and processor, Android on Linux x86-64.
 set -euo pipefail
@@ -18,18 +18,30 @@ number=${version#*-}
 channel=${version%"$number"} channel=${channel%-}
 number=${number#v}
 grep -qxF "version = \"$number\"" Cargo.toml || { echo "VERSION $version does not match Cargo.toml" >&2; exit 1; }
-name=calibox-core-$version-$target
 output=${CARGO_TARGET_DIR:-target}
 mkdir -p dist
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cat crates/tsubasa/NOTICE <(echo) crates/tsubasa/LICENSE > "$stage/LICENSE-tsubasa"
+
+# Sets the name, the licence files and the cargo features of an edition.
+edition() {
+  name=calibox-core-$version-$target features=() licenses=(LICENSE NOTICE)
+  if [ "$1" = noncommercial ]; then
+    name+=-noncommercial features=(--features tsubasa)
+    cat crates/tsubasa/NOTICE <(echo) crates/tsubasa/LICENSE > "$stage/LICENSE-tsubasa"
+    licenses+=("$stage/LICENSE-tsubasa")
+  fi
+}
+
+build() {
+  cargo build --release --locked --target "$triple" --bin calibox-core "${features[@]}"
+}
 
 pack() {
   mkdir "$stage/$name"
   install -m 755 "$1" "$stage/$name/calibox-core"
-  install -m 644 LICENSE NOTICE "$stage/LICENSE-tsubasa" "${@:2}" "$stage/$name/"
+  install -m 644 "${licenses[@]}" "${@:2}" "$stage/$name/"
   tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
 }
 
@@ -42,14 +54,38 @@ case $system in
     if [ "$arch" = arm64 ]; then
       export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$(gcc -print-libgcc-file-name)"
     fi
-    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
     binary=$output/$triple/release/calibox-core
-    if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
-    pack "$binary" examples/linux.yaml tools/release/calibox-core.service
-    install -m 755 "$binary" "$stage/calibox-core"
-    for format in deb rpm; do
-      STAGE=$stage ARCH=$deb NUMBER=$number CHANNEL=$channel \
-        nfpm package -f tools/release/nfpm.yaml -p "$format" -t "dist/$name.$format"
+    for edition in standard noncommercial; do
+      edition "$edition"
+      build
+      if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
+      pack "$binary" examples/linux.yaml tools/release/calibox-core.service
+      install -m 755 "$binary" "$stage/calibox-core"
+      config=tools/release/nfpm.yaml
+      if [ "$edition" = noncommercial ]; then
+        config=$stage/nfpm.yaml
+        python3 - "$config" <<'PY'
+import sys
+text = open("tools/release/nfpm.yaml").read()
+for old, new in (
+    ("license: GPL-3.0-or-later\n", "license: GPL-3.0-or-later AND PolyForm-Noncommercial-1.0.0\n"),
+    ("rule-based proxy core\n", "rule-based proxy core, with tsubasa, not for commercial use\n"),
+    ("scripts:\n", """  - src: ${STAGE}/LICENSE-tsubasa
+    dst: /usr/share/doc/calibox-core/LICENSE-tsubasa
+    expand: true
+    file_info: { mode: 0644 }
+scripts:
+"""),
+):
+    assert text.count(old) == 1, old
+    text = text.replace(old, new)
+open(sys.argv[1], "w").write(text)
+PY
+      fi
+      for format in deb rpm; do
+        STAGE=$stage ARCH=$deb NUMBER=$number CHANNEL=$channel \
+          nfpm package -f "$config" -p "$format" -t "dist/$name.$format"
+      done
     done
     ;;
   android)
@@ -62,9 +98,12 @@ case $system in
     printf 'ifneq ($(findstring luajit-build/src,$(CURDIR)),)\n.DEFAULT_GOAL := libluajit.a\nendif\n' > "$stage/luajit.mk"
     export MAKEFILES=$stage/luajit.mk
     export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$("$clang" --print-libgcc-file-name)"
-    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
-    "$bin/llvm-strip" -o "$stage/calibox-core" "$output/$triple/release/calibox-core"
-    pack "$stage/calibox-core"
+    for edition in standard noncommercial; do
+      edition "$edition"
+      build
+      "$bin/llvm-strip" -o "$stage/calibox-core" "$output/$triple/release/calibox-core"
+      pack "$stage/calibox-core"
+    done
     ;;
   windows)
     triple=$cpu-pc-windows-msvc
@@ -72,8 +111,12 @@ case $system in
     if cl=$(command -v cl.exe); then PATH=$(dirname "$cl"):$PATH; fi
     # Windows does not come with the runtime library of Visual C++, so it goes into the program.
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
-    cargo build --release --locked --target "$triple" --bin calibox-core --features tsubasa
-    python tools/package-windows.py --arch "$arch" "$output/$triple/release/calibox-core.exe" "dist/$name.zip"
+    for edition in standard noncommercial; do
+      edition "$edition"
+      build
+      python tools/package-windows.py --arch "$arch" "${features[@]/--features/--with}" \
+        "$output/$triple/release/calibox-core.exe" "dist/$name.zip"
+    done
     ;;
   *) echo "unknown target $target" >&2; exit 1 ;;
 esac
