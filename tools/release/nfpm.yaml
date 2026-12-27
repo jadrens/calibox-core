@@ -7,7 +7,7 @@ section: net
 maintainer: Jadren <jadren@jadren.dev>
 description: Cross-platform, rule-based proxy core
 homepage: https://github.com/jadrens/calibox-core
-license: GPL-3.0-or-later AND PolyForm-Noncommercial-1.0.0
+license: GPL-3.0-or-later
 contents:
   - src: ${STAGE}/calibox-core
     dst: /usr/bin/calibox-core
@@ -27,10 +27,6 @@ contents:
     file_info: { mode: 0644 }
   - src: NOTICE
     dst: /usr/share/doc/calibox-core/NOTICE
-    file_info: { mode: 0644 }
-  - src: ${STAGE}/LICENSE-tsubasa
-    dst: /usr/share/doc/calibox-core/LICENSE-tsubasa
-    expand: true
     file_info: { mode: 0644 }
 scripts:
   postinstall: tools/release/postinstall.sh

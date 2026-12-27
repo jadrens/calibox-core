@@ -9,12 +9,13 @@ It contains code of other authors, listed in the THIRD-PARTY.md files. Their
 copyright notices and license texts are kept next to that code and must stay there.
 
 
-Released packages and the feature `tsubasa`: no commercial use
+Packages with -noncommercial in the name and the feature `tsubasa`: no commercial use
 
 crates/tsubasa is adapted from https://github.com/AFK-in-RL/tsubasa and is not covered by the GNU
 General Public License. Its license is the PolyForm Noncommercial License 1.0.0, see
-crates/tsubasa/LICENSE and crates/tsubasa/NOTICE. Packages released after
-alpha-v0.1.0 contain it. A build from source contains it only with `--features tsubasa`.
+crates/tsubasa/LICENSE and crates/tsubasa/NOTICE. Of the released packages, only those with
+-noncommercial in the name contain it. A build from source contains it only with
+`--features tsubasa`.
 
 A program that contains that code must not be used for any commercial
 purpose, including paid services, without permission from the author of tsubasa.

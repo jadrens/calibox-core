@@ -221,6 +221,26 @@ impl HybridInitiator {
         sealed_len: usize,
         path_join: Option<PathJoin>,
     ) -> Result<(Self, HybridInit)> {
+        Self::new_inner(psk, caps, sealed_len, path_join, (MIN_VERSION, VERSION))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_versions_for_test(
+        psk: &Psk,
+        caps: u64,
+        sealed_len: usize,
+        versions: (u8, u8),
+    ) -> Result<(Self, HybridInit)> {
+        Self::new_inner(psk, caps, sealed_len, None, versions)
+    }
+
+    fn new_inner(
+        psk: &Psk,
+        caps: u64,
+        sealed_len: usize,
+        path_join: Option<PathJoin>,
+        (min_ver, max_ver): (u8, u8),
+    ) -> Result<(Self, HybridInit)> {
         let min_len = if path_join.is_some() {
             HYBRID_INIT_MIN + 7
         } else {
@@ -257,7 +277,7 @@ impl HybridInitiator {
         pt.extend_from_slice(&unix_now_secs().to_be_bytes());
         append_hs_fields_with_path(
             &mut pt,
-            &[MIN_VERSION, VERSION],
+            &[min_ver, max_ver],
             caps,
             path_join.map(|j| (j.sid, j.path)),
         );
@@ -279,8 +299,8 @@ impl HybridInitiator {
             eph_c,
             dk,
             ek,
-            min_version: MIN_VERSION,
-            max_version: VERSION,
+            min_version: min_ver,
+            max_version: max_ver,
             caps,
             path_join,
         };
@@ -421,7 +441,7 @@ pub fn accept_hybrid_init_multi_or_path(
     init: &HybridInit,
     server_caps: u64,
     reply_sealed_len: usize,
-) -> std::result::Result<HybridAccept, (anyhow::Error, Option<HybridReply>)> {
+) -> std::result::Result<HybridAccept, (anyhow::Error, Option<(usize, HybridReply)>)> {
     if init.kem_key.len() != HYBRID_KEM_KEY_SIZE || init.sealed.len() < HYBRID_INIT_MIN {
         return Err((CryptoError::ShortPacket.into(), None));
     }
@@ -499,7 +519,7 @@ pub fn accept_hybrid_init_multi_or_path(
                 max: VERSION,
             }
             .into(),
-            refusal,
+            refusal.map(|r| (key_idx, r)),
         ));
     }
 

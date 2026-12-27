@@ -253,6 +253,87 @@ async fn look_quic_loopback_and_probe_fallback_e2e() {
 }
 
 #[tokio::test]
+async fn look_none_without_site_stays_silent_and_look_site_relays_short_probe_e2e() {
+    let (_, tcp_task) = spawn_tcp_echo().await;
+    let (site_addr, site_task) = spawn_udp_echo().await;
+
+    // 1. `look: none` with no `look-site` stays completely silent on stranger short & long packets.
+    let silent_listen = pick_udp_port();
+    let silent_inbound = Inbound {
+        password: Some("silent-pw".into()),
+        look: LookMode::None,
+        look_site: None,
+        idle_timeout: Some(30),
+        ..Default::default()
+    };
+    let silent_srv = tokio::spawn(
+        prepare_with_interface(
+            silent_listen,
+            "silent-in".into(),
+            silent_inbound,
+            None,
+            Arc::new(EchoHandler { udp_echo: None }),
+        )
+        .unwrap(),
+    );
+
+    let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger
+        .send_to(b"\x45stranger-short-header-probe-12345678", silent_listen)
+        .await
+        .unwrap();
+    stranger
+        .send_to(
+            &[0xc3, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0],
+            silent_listen,
+        )
+        .await
+        .unwrap();
+    let mut rbuf = [0u8; 256];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), stranger.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "look: none without look-site must remain silent to strangers"
+    );
+    silent_srv.abort();
+
+    // 2. Explicit `look-site` (even under `look: none`) forwards stranger short-header packets and relays replies.
+    let site_listen = pick_udp_port();
+    let site_inbound = Inbound {
+        password: Some("site-pw".into()),
+        look: LookMode::None,
+        look_site: Some(site_addr.to_string()),
+        idle_timeout: Some(30),
+        ..Default::default()
+    };
+    let site_srv = tokio::spawn(
+        prepare_with_interface(
+            site_listen,
+            "site-in".into(),
+            site_inbound,
+            None,
+            Arc::new(EchoHandler { udp_echo: None }),
+        )
+        .unwrap(),
+    );
+
+    let short_probe = b"\x42short-header-stateless-reset-probe-payload";
+    stranger.send_to(short_probe, site_listen).await.unwrap();
+    let (rn, from_addr) =
+        tokio::time::timeout(Duration::from_secs(3), stranger.recv_from(&mut rbuf))
+            .await
+            .expect("explicit look-site short-header relay timed out")
+            .expect("short-header probe recv");
+    assert_eq!(from_addr, site_listen);
+    assert_eq!(&rbuf[..rn], short_probe);
+
+    site_srv.abort();
+    site_task.abort();
+    tcp_task.abort();
+}
+
+#[tokio::test]
 async fn obfs_tls_prefix_e2e() {
     let (tcp_addr, tcp_task) = spawn_tcp_echo().await;
     let listen_addr = pick_udp_port();
