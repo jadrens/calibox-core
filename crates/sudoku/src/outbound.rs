@@ -46,7 +46,7 @@ impl Outbound {
 
     pub fn with_upstream(self, upstream: Upstream) -> Result<Self> {
         self.close_all_sync();
-        Self::build(self.config, self.name, upstream)
+        Self::build(self.config.clone(), self.name.clone(), upstream)
     }
 
     pub fn new_with_upstream(config: Proxy, upstream: Upstream) -> Result<Self> {

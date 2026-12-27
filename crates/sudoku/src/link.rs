@@ -106,8 +106,8 @@ pub fn parse_link(raw: &str) -> Result<LinkConfig> {
             }
             "table-type" => {
                 table_type = match val.as_str() {
-                    "prefer-ascii" | "prefer_ascii" | "ascii" => TableType::PreferAscii,
-                    "prefer-entropy" | "prefer_entropy" | "entropy" => TableType::PreferEntropy,
+                    "prefer-ascii" | "ascii" => TableType::PreferAscii,
+                    "prefer-entropy" | "entropy" => TableType::PreferEntropy,
                     _ => bail!("sudoku link: invalid table-type"),
                 };
             }

@@ -18,7 +18,7 @@ use bytes::{Buf, Bytes};
 use calibox_transport::{ConnectOptions, Flow, Handler, Origin, Stream, Target, Upstream};
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
-use http_body::{Body as _, Frame};
+use http_body::Frame;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -473,7 +473,10 @@ impl HttphtServer {
                     None
                 } else {
                     st.early.insert(tok.seq, bytes.to_vec());
-                    while let Some(chunk) = st.early.remove(&st.next_push_seq) {
+                    while let Some(chunk) = {
+                        let seq = st.next_push_seq;
+                        st.early.remove(&seq)
+                    } {
                         st.up.extend(&chunk);
                         st.next_push_seq = st.next_push_seq.wrapping_add(1);
                     }
@@ -626,10 +629,6 @@ impl HttphtServer {
         {
             Ok(Ok(resp)) => {
                 let (rparts, rbody) = resp.into_parts();
-                let mapped = rbody
-                    .map_err(|_| -> Infallible { unreachable!() })
-                    .or_else(|_| async { unreachable!() });
-                let _ = mapped;
                 // Stream upstream response body cleanly, terminating cleanly on upstream EOF/err.
                 let stream = futures_util::stream::unfold(rbody, |mut b| async move {
                     match b.frame().await {
@@ -905,8 +904,14 @@ impl HttphtClient {
             TransportSender::H1(pool) => {
                 let popped = pool.lock().pop();
                 let mut sender = match popped {
-                    Some(mut s) if s.ready().await.is_ok() => s,
-                    _ => self.dial_h1_one().await?,
+                    Some(mut s) => {
+                        if s.ready().await.is_ok() {
+                            s
+                        } else {
+                            self.dial_h1_one().await?
+                        }
+                    }
+                    None => self.dial_h1_one().await?,
                 };
                 let req = Request::builder()
                     .method(Method::POST)
@@ -1000,8 +1005,14 @@ impl HttphtClient {
             TransportSender::H1(pool) => {
                 let popped = pool.lock().pop();
                 let mut sender = match popped {
-                    Some(mut s) if s.ready().await.is_ok() => s,
-                    _ => self.dial_h1_one().await?,
+                    Some(mut s) => {
+                        if s.ready().await.is_ok() {
+                            s
+                        } else {
+                            self.dial_h1_one().await?
+                        }
+                    }
+                    None => self.dial_h1_one().await?,
                 };
                 let req = Request::builder()
                     .method(Method::POST)
@@ -1285,7 +1296,10 @@ impl HttphtClientStream {
                     {
                         let mut st = s_push.inner.lock();
                         st.acks.insert(seq, ());
-                        while st.acks.remove(&st.low_seq).is_some() {
+                        while {
+                            let seq = st.low_seq;
+                            st.acks.remove(&seq).is_some()
+                        } {
                             st.low_seq = st.low_seq.wrapping_add(1);
                         }
                         if let Some(w) = st.write_waker.take() {

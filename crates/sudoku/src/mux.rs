@@ -282,7 +282,7 @@ impl MuxSession {
         Option<mpsc::Receiver<Vec<u8>>>,
     )> {
         let now = self.now_ns();
-        let mut end_now = false;
+        let end_now;
         let (dgram_tx, dgram_rx) = if with_dgram {
             let (tx, rx) = mpsc::channel(DGRAM_BACKLOG);
             (Some(tx), Some(rx))
@@ -1008,8 +1008,8 @@ impl AsyncWrite for MuxStream {
         res
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_flush(cx) {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1226,7 +1226,7 @@ pub struct ServerMuxDatagrams {
 }
 
 impl ServerMuxDatagrams {
-    pub fn new(
+    pub(crate) fn new(
         sess: Arc<MuxSession>,
         id: u32,
         entry: Arc<Mutex<StreamEntry>>,

@@ -61,9 +61,7 @@ impl UdpMode {
 #[serde(rename_all = "kebab-case")]
 pub enum TableType {
     #[default]
-    #[serde(alias = "prefer_ascii")]
     PreferAscii,
-    #[serde(alias = "prefer_entropy")]
     PreferEntropy,
 }
 
@@ -541,13 +539,159 @@ fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(
     })
 }
 
-pub fn build_client_tls_config(tls: &ClientTls, sni: &str) -> Result<Arc<ClientConfig>> {
+pub fn build_client_tls_config(
+    tls: &ClientTls,
+    sni: &str,
+) -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
+    use tokio_rustls::rustls as tr;
+    use tr::DigitallySignedStruct;
+    use tr::Error as TrError;
+    use tr::SignatureScheme;
+    use tr::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use tr::crypto::{
+        CryptoProvider as TrProvider, aws_lc_rs as tr_aws, verify_tls12_signature,
+        verify_tls13_signature,
+    };
+    use tr::pki_types::UnixTime as TrUnixTime;
+
+    #[derive(Debug)]
+    struct TrInsecureVerifier(Arc<TrProvider>);
+    impl ServerCertVerifier for TrInsecureVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: TrUnixTime,
+        ) -> std::result::Result<ServerCertVerified, TrError> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TrError> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TrError> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[derive(Debug)]
+    struct TrPinnedVerifier {
+        inner: Arc<dyn ServerCertVerifier>,
+        pins: Vec<[u8; 32]>,
+    }
+    impl ServerCertVerifier for TrPinnedVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: TrUnixTime,
+        ) -> std::result::Result<ServerCertVerified, TrError> {
+            let hash = Sha256::digest(end_entity.as_ref());
+            let matched = self
+                .pins
+                .iter()
+                .any(|p| bool::from(p.as_slice().ct_eq(hash.as_slice())));
+            if !matched {
+                return Err(TrError::General(
+                    "sudoku server certificate pin-sha256 mismatch".into(),
+                ));
+            }
+            self.inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TrError> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TrError> {
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+    }
+
     let _ = ServerName::try_from(sni.to_owned()).context("invalid sudoku TLS server-name / SNI")?;
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier = build_verifier(tls, &provider)?;
+    let provider = Arc::new(tr_aws::default_provider());
+    let inner: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
+        Arc::new(TrInsecureVerifier(Arc::clone(&provider)))
+    } else {
+        let mut roots = tr::RootCertStore::empty();
+        if let Some(path) = &tls.ca_file {
+            let pem = fs::read(path)
+                .with_context(|| format!("read sudoku ca-file '{}'", path.display()))?;
+            for cert in parse_certs_pem(&pem)? {
+                roots.add(cert).context("add sudoku ca-file cert")?;
+            }
+        }
+        if let Some(lines) = &tls.ca {
+            let pem = lines.join("\n");
+            for cert in parse_certs_pem(pem.as_bytes())? {
+                roots.add(cert).context("add sudoku inline ca cert")?;
+            }
+        }
+        if roots.is_empty() {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        tr::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .context("build sudoku webpki server verifier")?
+    };
+    let verifier: Arc<dyn ServerCertVerifier> =
+        if let Some(pins) = tls.pin_sha256.as_ref().filter(|p| !p.is_empty()) {
+            Arc::new(TrPinnedVerifier {
+                inner,
+                pins: parse_pins(pins)?,
+            })
+        } else {
+            inner
+        };
     let client_auth = load_optional_client_auth(tls)?;
 
-    let builder = ClientConfig::builder_with_provider(provider);
+    let builder = tr::ClientConfig::builder_with_provider(provider);
     let builder = if let Some(raw_ech) = tls.ech_config.as_ref().filter(|s| !s.trim().is_empty()) {
         let cleaned: String = raw_ech
             .chars()
@@ -556,11 +700,11 @@ pub fn build_client_tls_config(tls: &ClientTls, sni: &str) -> Result<Arc<ClientC
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(cleaned)
             .context("invalid sudoku ech-config base64")?;
-        let ech_bytes = rustls::pki_types::EchConfigListBytes::from(decoded);
-        let ech = rustls::client::EchConfig::new(ech_bytes, aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)
+        let ech_bytes = tr::pki_types::EchConfigListBytes::from(decoded);
+        let ech = tr::client::EchConfig::new(ech_bytes, tr_aws::hpke::ALL_SUPPORTED_SUITES)
             .context("invalid sudoku ech-config")?;
         builder
-            .with_ech(rustls::client::EchMode::Enable(ech))
+            .with_ech(tr::client::EchMode::Enable(ech))
             .context("enable sudoku ech")?
     } else {
         builder

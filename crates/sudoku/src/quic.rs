@@ -32,7 +32,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::version::TLS13;
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -1234,7 +1234,7 @@ pub async fn serve_native_udp(
 
     let mut peers: HashMap<SocketAddr, UdpPeerEntry> = HashMap::new();
     let mut last_swept = Instant::now();
-    let mut seq_gen = AtomicU64::new(0);
+    let seq_gen = AtomicU64::new(0);
 
     let res: Result<()> = async {
         loop {

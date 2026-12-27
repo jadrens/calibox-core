@@ -31,7 +31,7 @@ use crate::handshake::{
 };
 use crate::httpht::{Token, derive_token_key};
 use crate::inbound::prepare_with_interface;
-use crate::keys::{Credential, PrivateKey, PublicKey, derive_keys, generate_keys};
+use crate::keys::{PrivateKey, PublicKey, derive_keys, generate_keys};
 use crate::link::{LinkConfig, format_link, parse_link};
 use crate::mux::{KIND_EXPOSE, MuxSession};
 use crate::outbound::Outbound;
@@ -76,10 +76,10 @@ fn protocol_spec_grids_templates_and_stream_vectors() {
     assert_eq!(TEMPLATES[31], [3, 6, 9, 12, 13]);
 
     let mut st = KeyedStream::new(b"tsudoku", "test");
-    assert_eq!(st.u32(), 0x6f27_0c54);
-    assert_eq!(st.u32(), 0x0871_976d);
-    assert_eq!(st.u32(), 0x9f6b_dce8);
-    assert_eq!(st.u32(), 0x5cc9_3a97);
+    assert_eq!(st.next_u32(), 0x6f27_0c54);
+    assert_eq!(st.next_u32(), 0x0871_976d);
+    assert_eq!(st.next_u32(), 0x9f6b_dce8);
+    assert_eq!(st.next_u32(), 0x5cc9_3a97);
 
     let perm = KeyedStream::new(b"tsudoku", "test").perm(288);
     assert_eq!(
@@ -840,11 +840,11 @@ async fn e2e_raw_fallback_and_httpht_with_reverse_proxy_and_h3() -> Result<()> {
     assert_eq!(h1_udp.recv().await?, b"udp-over-httpht");
 
     // HTTP/3 front-end reverse proxy forwarding H3 requests to `httpht_listen` to test Chrome-shaped H3!
-    let rcgen::CertifiedKey { cert, key_pair } =
+    let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["cdn.example.test".into()])?;
     let cert_pem = cert.pem();
     let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut h3_tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])?
