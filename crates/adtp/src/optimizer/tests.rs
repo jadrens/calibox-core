@@ -1298,6 +1298,39 @@ fn window(rtt_ms: f64, rate: f64, lost: u64, received: u64) -> UtilityObservatio
     }
 }
 
+#[test]
+fn first_bulk_overrun_after_clean_short_responses_uses_physical_delivery() {
+    let run = |clean_windows, received, burst_len| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(120_000.0);
+        for _ in 0..clean_windows {
+            opt.set_interval_app_limited(true);
+            opt.on_observation(window(120.0, 500_000.0, 0, 48));
+        }
+        assert!(!opt.has_bw_sample);
+        opt.set_interval_app_limited(true);
+        opt.on_observation(UtilityObservation {
+            burst_len,
+            goodput_bps: 15_000_000.0,
+            ..window(120.5, 12_000_000.0, received * 2, received)
+        });
+        opt
+    };
+
+    let opt = run(8, 240, 20.0);
+    assert!(opt.has_bw_sample);
+    assert_eq!(opt.phase, OptPhase::Steady);
+    assert!(opt.policer_cooldown > 0);
+    assert_eq!(opt.p_base, 0.0);
+    assert_eq!(opt.decision().y, 0.0);
+    assert!((12_000_000.0..12_500_000.0).contains(&opt.decision().pacing_rate_bps));
+
+    // A short history, small sample or scattered losses do not identify a bucket.
+    for other in [run(1, 240, 20.0), run(8, 32, 20.0), run(8, 240, 1.5)] {
+        assert!(other.policer_bw_cap_bps.is_none());
+    }
+}
+
 /// Loss on a paced (application-limited) flow is not the overshoot of a push it never made.
 #[test]
 fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
