@@ -1363,7 +1363,9 @@ async fn mux_blocked_write_wakes_on_session_close() -> Result<()> {
 
 #[tokio::test]
 async fn quic_datagram_reader_resumes_across_cancellation() -> Result<()> {
-    let (cert_der, key_der, _) = crate::crypto::ed25519_self_signed_cert(&[0x77; 32])?;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let cert_der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])?
