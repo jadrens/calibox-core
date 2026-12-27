@@ -314,63 +314,82 @@ pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io
 }
 
 #[cfg(windows)]
-pub fn mark(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
-    const IPPROTO_IP: i32 = 0;
-    const IP_UNICAST_IF: i32 = 31;
-    const IPPROTO_IPV6: i32 = 41;
-    const IPV6_UNICAST_IF: i32 = 31;
-    const WSAEINVAL: i32 = 10022;
-    const WSAENOPROTOOPT: i32 = 10042;
-    const WSAEAFNOSUPPORT: i32 = 10047;
-
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
-        fn WSAGetLastError() -> i32;
+fn socket_family(raw: std::os::windows::io::RawSocket) -> io::Result<u16> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_PROTOCOL_INFOW, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt,
+    };
+    let mut info = WSAPROTOCOL_INFOW::default();
+    let mut len = size_of::<WSAPROTOCOL_INFOW>() as i32;
+    // SAFETY: `info` is writable and `len` holds its size.
+    let rc = unsafe {
+        getsockopt(
+            raw as usize,
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            std::ptr::from_mut(&mut info).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
+    Ok(info.iAddressFamily as u16)
+}
 
-    let raw = socket.as_raw_socket() as usize;
-    let idx_v4 = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
-    if idx_v4 != 0 {
-        let val = idx_v4.to_be();
-        // SAFETY: raw is a live Winsock handle and val is a 4-byte integer.
+/// Sends the traffic of a socket through the interface with the index for its address family.
+/// An IPv6 socket also gets the IPv4 one, which must work if the socket is dual-stack.
+#[cfg(windows)]
+pub(super) fn set_unicast_interface(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    v4: Option<u32>,
+    v6: Option<u32>,
+) -> io::Result<()> {
+    use std::os::windows::io::BorrowedSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET6, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, WSAGetLastError,
+        setsockopt,
+    };
+
+    if v4.is_none() && v6.is_none() {
+        return Ok(());
+    }
+    let raw = socket.as_raw_socket();
+    let set = |level, option, value: u32| {
+        // SAFETY: `value` is a live 4-byte integer.
         let rc = unsafe {
             setsockopt(
-                raw,
-                IPPROTO_IP,
-                IP_UNICAST_IF,
-                std::ptr::from_ref(&val).cast(),
+                raw as usize,
+                level,
+                option,
+                std::ptr::from_ref(&value).cast(),
                 size_of::<u32>() as i32,
             )
         };
         if rc != 0 {
-            let err = unsafe { WSAGetLastError() };
-            if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
-                return Err(io::Error::from_raw_os_error(err));
-            }
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
+        Ok(())
+    };
+
+    let is_ipv6 = socket_family(raw)? == AF_INET6;
+    if is_ipv6 && let Some(index) = v6 {
+        set(IPPROTO_IPV6, IPV6_UNICAST_IF, index)?;
     }
-    let idx_v6 = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
-    if idx_v6 != 0 {
-        let val = idx_v6;
-        // SAFETY: raw is a live Winsock handle and val is a 4-byte integer.
-        let rc = unsafe {
-            setsockopt(
-                raw,
-                IPPROTO_IPV6,
-                IPV6_UNICAST_IF,
-                std::ptr::from_ref(&val).cast(),
-                size_of::<u32>() as i32,
-            )
-        };
-        if rc != 0 {
-            let err = unsafe { WSAGetLastError() };
-            if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
-                return Err(io::Error::from_raw_os_error(err));
-            }
+    if let Some(index) = v4
+        && let Err(err) = set(IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    {
+        // SAFETY: the caller keeps the socket open.
+        let socket = unsafe { BorrowedSocket::borrow_raw(raw) };
+        if !is_ipv6 || !socket2::SockRef::from(&socket).only_v6().unwrap_or(false) {
+            return Err(err);
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn mark(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
+    set_unicast_interface(socket, outbound_interface_v4(), outbound_interface_v6())
 }
 
 #[cfg(windows)]
@@ -523,59 +542,8 @@ pub fn bind_interface(
     socket: &impl std::os::windows::io::AsRawSocket,
     interface: &str,
 ) -> io::Result<()> {
-    const IPPROTO_IP: i32 = 0;
-    const IP_UNICAST_IF: i32 = 31;
-    const IPPROTO_IPV6: i32 = 41;
-    const IPV6_UNICAST_IF: i32 = 31;
-    const WSAEINVAL: i32 = 10022;
-    const WSAENOPROTOOPT: i32 = 10042;
-    const WSAEAFNOSUPPORT: i32 = 10047;
-
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
-        fn WSAGetLastError() -> i32;
-    }
-
-    let idx = resolve_interface_index(interface)?;
-    let raw = socket.as_raw_socket() as usize;
-    let v4_val = idx.to_be();
-    let mut applied = false;
-    let rc4 = unsafe {
-        setsockopt(
-            raw,
-            IPPROTO_IP,
-            IP_UNICAST_IF,
-            std::ptr::from_ref(&v4_val).cast(),
-            size_of::<u32>() as i32,
-        )
-    };
-    if rc4 == 0 {
-        applied = true;
-    } else {
-        let err = unsafe { WSAGetLastError() };
-        if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
-            return Err(io::Error::from_raw_os_error(err));
-        }
-    }
-    let rc6 = unsafe {
-        setsockopt(
-            raw,
-            IPPROTO_IPV6,
-            IPV6_UNICAST_IF,
-            std::ptr::from_ref(&idx).cast(),
-            size_of::<u32>() as i32,
-        )
-    };
-    if rc6 == 0 {
-        let _ = applied;
-    } else {
-        let err = unsafe { WSAGetLastError() };
-        if !applied || !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
-            return Err(io::Error::from_raw_os_error(err));
-        }
-    }
-    Ok(())
+    let index = Some(resolve_interface_index(interface)?);
+    set_unicast_interface(socket, index, index)
 }
 
 #[cfg(not(any(unix, windows)))]
