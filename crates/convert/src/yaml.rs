@@ -15,8 +15,16 @@ struct YamlParser {
     lines: Vec<YamlLine>,
     pos: usize,
     anchors: HashMap<String, Value>,
+    verbatim_numbers: bool,
     depth: usize,
     alias_budget: usize,
+}
+
+fn is_verbatim_number_key(key: &str) -> bool {
+    matches!(
+        key,
+        "short-id" | "short-ids" | "short_id" | "short_ids" | "shortId" | "shortIds"
+    )
 }
 
 const MAX_YAML_DEPTH: usize = 128;
@@ -150,6 +158,7 @@ pub fn parse_yaml_document(input: &str) -> Result<Value> {
         lines,
         pos: 0,
         anchors: HashMap::new(),
+        verbatim_numbers: false,
         depth: 0,
         alias_budget: MAX_YAML_ALIAS_NODES,
     };
@@ -280,7 +289,7 @@ impl YamlParser {
         }
 
         self.pos += 1;
-        parse_inline_scalar(&text, line_no)
+        parse_inline_scalar(&text, line_no, self.verbatim_numbers)
     }
 
     fn parse_sequence(&mut self, seq_indent: usize) -> Result<Value> {
@@ -360,7 +369,11 @@ impl YamlParser {
                 bail!("line {line_no}: duplicate YAML key {key:?}");
             }
 
-            let val = self.parse_mapping_value(map_indent, line_no, rest)?;
+            let prev_verbatim = self.verbatim_numbers;
+            self.verbatim_numbers = is_verbatim_number_key(&key);
+            let val_res = self.parse_mapping_value(map_indent, line_no, rest);
+            self.verbatim_numbers = prev_verbatim;
+            let val = val_res?;
 
             if key == "<<" {
                 apply_yaml_merge(&mut map, &explicit_keys, val, line_no)?;
@@ -422,7 +435,7 @@ impl YamlParser {
             return self.parse_block_scalar(map_indent);
         }
         self.pos += 1;
-        parse_inline_scalar(rest, line_no)
+        parse_inline_scalar(rest, line_no, self.verbatim_numbers)
     }
 
     fn parse_block_scalar(&mut self, parent_indent: usize) -> Result<Value> {
@@ -531,6 +544,7 @@ impl YamlParser {
                 &self.anchors,
                 &mut budget_attempt,
                 self.depth,
+                self.verbatim_numbers,
             );
             match cursor.parse_flow_leading() {
                 Ok((val, used_lines)) => {
@@ -666,7 +680,7 @@ fn strip_yaml_comment(raw: &str) -> &str {
     raw
 }
 
-fn parse_inline_scalar(raw: &str, line_no: usize) -> Result<Value> {
+fn parse_inline_scalar(raw: &str, line_no: usize, verbatim_numbers: bool) -> Result<Value> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('"') {
         let (s, consumed) = parse_double_quoted_prefix(trimmed)
@@ -688,14 +702,18 @@ fn parse_inline_scalar(raw: &str, line_no: usize) -> Result<Value> {
         );
         return Ok(Value::String(s));
     }
-    Ok(parse_plain_scalar(strip_yaml_comment(trimmed).trim()))
+    Ok(parse_plain_scalar(
+        strip_yaml_comment(trimmed).trim(),
+        verbatim_numbers,
+    ))
 }
 
-fn parse_plain_scalar(s: &str) -> Value {
+fn parse_plain_scalar(s: &str, verbatim_numbers: bool) -> Value {
     match s {
         "" | "null" | "Null" | "NULL" | "~" => Value::Null,
         "true" | "True" | "TRUE" => Value::Bool(true),
         "false" | "False" | "FALSE" => Value::Bool(false),
+        _ if verbatim_numbers => Value::String(s.to_owned()),
         _ => {
             if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
                 && !hex.is_empty()
@@ -858,6 +876,7 @@ struct FlowCursor<'a> {
     /// Set when parsing stopped because the input ended, i.e. more lines may complete it.
     incomplete: bool,
     depth: usize,
+    verbatim_numbers: bool,
 }
 
 /// Nesting limit for flow collections. Profiles are untrusted input and the flow parser is
@@ -871,6 +890,7 @@ impl<'a> FlowCursor<'a> {
         base_anchors: &'a HashMap<String, Value>,
         alias_budget: &'a mut usize,
         initial_depth: usize,
+        verbatim_numbers: bool,
     ) -> Self {
         Self {
             src,
@@ -881,6 +901,7 @@ impl<'a> FlowCursor<'a> {
             alias_budget,
             incomplete: false,
             depth: initial_depth,
+            verbatim_numbers,
         }
     }
 
@@ -997,7 +1018,7 @@ impl<'a> FlowCursor<'a> {
                 let end = rest.find([',', ']', '}', '\n', '\r']).unwrap_or(rest.len());
                 let raw = strip_yaml_comment(&rest[..end]).trim();
                 self.pos += end;
-                Ok(parse_plain_scalar(raw))
+                Ok(parse_plain_scalar(raw, self.verbatim_numbers))
             }
         }
     }
@@ -1060,7 +1081,11 @@ impl<'a> FlowCursor<'a> {
             let val = if self.rest().starts_with([',', '}']) {
                 Value::Null
             } else {
-                self.parse_value()?
+                let prev_verbatim = self.verbatim_numbers;
+                self.verbatim_numbers = is_verbatim_number_key(&key);
+                let val_res = self.parse_value();
+                self.verbatim_numbers = prev_verbatim;
+                val_res?
             };
             if key == "<<" {
                 apply_yaml_merge(&mut map, &explicit_keys, val, self.line_no)?;
