@@ -1,8 +1,9 @@
 //! End-to-end tests inside private user + network namespaces.
 //!
 //! Each test starts itself again under `unshare -Urnm`, where it may open raw sockets, install
-//! nf_tables rules and create TUN devices without touching the host. Hosts that forbid
-//! unprivileged namespaces skip these tests with a note on stderr.
+//! nf_tables rules and create TUN devices without touching the host. Local hosts that forbid
+//! unprivileged namespaces skip these tests with a note on stderr; under `CI=true` skipping is
+//! forbidden and any missing capability fails the test immediately.
 //!
 //! Two namespaces are joined by a TUN pair with a forwarding thread in between, which can also
 //! drop packets and see what is on the wire.
@@ -37,6 +38,18 @@ fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "raw Fake-TCP: {text}");
 }
 
+fn is_ci_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let trimmed = s.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+fn in_ci() -> bool {
+    is_ci_env(std::env::var_os("CI").as_deref())
+}
+
 /// Returns true in the namespace; outside, runs `test` there and returns false.
 fn namespaced(test: &str) -> bool {
     if std::env::var_os(INSIDE).is_some() {
@@ -49,18 +62,36 @@ fn namespaced(test: &str) -> bool {
             peer: None,
         });
         if let Err(e) = probe {
+            assert!(
+                !in_ci(),
+                "raw Fake-TCP: {test} cannot skip when CI is set (RstGuard probe failed: {e})"
+            );
             note(&format!("{test} skipped: {e}"));
             return false;
         }
         return true;
     }
-    let available = Command::new("unshare")
+    let unshare_probe = Command::new("unshare")
         .args(["-Urnm", "ip", "link", "set", "lo", "up"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !available || !std::path::Path::new("/dev/net/tun").exists() {
+        .output();
+    let available = unshare_probe.as_ref().is_ok_and(|o| o.status.success());
+    let has_tun = std::path::Path::new("/dev/net/tun").exists();
+    if !available || !has_tun {
+        let detail = match &unshare_probe {
+            Ok(o) if !o.status.success() => format!(
+                "unshare -Urnm exited with {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => format!("failed to run unshare: {e}"),
+            Ok(_) => "/dev/net/tun is missing".to_owned(),
+        };
+        assert!(
+            !in_ci(),
+            "raw Fake-TCP: {test} cannot skip when CI is set ({detail})"
+        );
         note(&format!(
-            "{test} skipped: no unprivileged namespaces or no /dev/net/tun"
+            "{test} skipped: no unprivileged namespaces or no /dev/net/tun ({detail})"
         ));
         return false;
     }
@@ -825,7 +856,8 @@ fn multi_socket_raw_carrier_transfers_across_three_tcp_flows() {
 }
 
 /// Drop whatever connection tracking takes for invalid, like many firewalls do.
-fn strict_firewall() {
+/// Returns `true` when the table is installed. Under `CI`, failure is always fatal.
+fn strict_firewall() -> bool {
     let hooks = ["input", "forward", "output"].map(|hook| {
         format!(
             "chain {hook} {{ type filter hook {hook} priority 0; ct state invalid counter drop; }}\n"
@@ -834,11 +866,15 @@ fn strict_firewall() {
     let rules = format!("table inet strict {{ {} }}", hooks.concat());
     let out = Command::new("nft").arg(rules).output();
     let out = out.expect("nft is missing");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !in_ci() && stderr.contains("No such file or directory") {
+            note("strict_firewall skipped outside CI: nft_ct kernel module is not loaded");
+            return false;
+        }
+        panic!("{stderr}");
+    }
+    true
 }
 
 fn dropped_as_invalid() -> bool {
@@ -866,16 +902,21 @@ fn fast_open_saves_a_round_trip(mode: FtcpMode) {
     });
     let seen = Arc::clone(&wire);
     let server = move |ready| {
-        strict_firewall();
+        let _ = strict_firewall();
+        let listen_addr = if mode == FtcpMode::Tun && !in_ci() {
+            "10.77.0.2:4433"
+        } else {
+            "0.0.0.0:4433"
+        };
         let cfg = ServerConfig {
             tfo: true,
             replay_window_ms: 1000,
-            ..server_cfg(mode, "0.0.0.0:4433")
+            ..server_cfg(mode, listen_addr)
         };
         echo_server(cfg, ready)
     };
     joined(&wire, server, async move {
-        strict_firewall();
+        let has_strict_fw = strict_firewall();
         // A server does not take early data when it has just started.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let cfg = ClientConfig {
@@ -922,7 +963,9 @@ fn fast_open_saves_a_round_trip(mode: FtcpMode) {
         }
         echo(&pools[1], 1 << 20, 3).await;
         echo(&pools[3], 1 << 20, 4).await;
-        assert!(!dropped_as_invalid());
+        if has_strict_fw {
+            assert!(!dropped_as_invalid());
+        }
     });
 }
 
@@ -938,4 +981,18 @@ fn fast_open_saves_a_round_trip_with_tun() {
     if namespaced("fast_open_saves_a_round_trip_with_tun") {
         fast_open_saves_a_round_trip(FtcpMode::Tun);
     }
+}
+
+#[test]
+fn ci_env_forbids_silent_skip() {
+    use std::ffi::OsStr;
+    assert!(!is_ci_env(None));
+    assert!(!is_ci_env(Some(OsStr::new(""))));
+    assert!(!is_ci_env(Some(OsStr::new("   "))));
+    assert!(!is_ci_env(Some(OsStr::new("0"))));
+    assert!(!is_ci_env(Some(OsStr::new("false"))));
+    assert!(!is_ci_env(Some(OsStr::new("FALSE"))));
+    assert!(is_ci_env(Some(OsStr::new("true"))));
+    assert!(is_ci_env(Some(OsStr::new("TRUE"))));
+    assert!(is_ci_env(Some(OsStr::new("1"))));
 }
