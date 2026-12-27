@@ -234,7 +234,7 @@ config:
 
 **`tcp-cc`**: `string`
 
-平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．Windows 的出站需要管理员权限和 [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion)，入站总是受此项影响．
+平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．未设置此字段时，DirTLS 的默认 `bbr` 按 `kernel-default` 回退，其余情况同 `default`；显式设为 `error` 时同样报错．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．Windows 的出站需要管理员权限和 [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion)，入站总是受此项影响．
 
 > 提示：每次降级都会产生一条警告．警告会写入日志，由 `--check` 打印，也可以通过 `GET /warnings` 查询．
 
