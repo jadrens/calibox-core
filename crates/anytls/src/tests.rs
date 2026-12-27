@@ -162,24 +162,65 @@ fn frame_codec_splits_large_payload() {
     });
 }
 
-#[test]
-fn outbound_rejects_tfo() {
-    let cfg = Proxy {
-        server: "127.0.0.1".into(),
-        port: 443,
-        password: "secret".into(),
-        tls: ClientTls::default(),
-        idle_session_check_interval: Some(Duration::from_secs(30)),
-        idle_session_timeout: Some(Duration::from_secs(30)),
-        min_idle_session: 0,
-        client_metadata: None,
-        disable_reuse: false,
+#[tokio::test]
+async fn outbound_supports_all_tfo_modes_end_to_end() {
+    let echo = spawn_echo_server(b"").await;
+    let (server_tls, ca_pem) = generate_self_signed();
+    let backend = Arc::new(TestBackend {
+        echo_addr: echo,
+        fallback_addr: echo,
+        last_user: parking_lot::Mutex::new(None),
+        fail_dial: AtomicUsize::new(0),
+        udp_hits: Arc::new(AtomicUsize::new(0)),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let inbound = Inbound {
+        users: vec![User {
+            name: None,
+            password: "secret".into(),
+        }],
+        tls: Some(server_tls),
+        padding_scheme: None,
+        fallback: None,
+        fallback_for_alpn: None,
         allow_udp: true,
-        tfo: calibox_transport::net::Tfo::Auto,
-        happy_eyeballs: Default::default(),
+        tfo: calibox_transport::net::Tfo::On,
         congestion: None,
     };
-    assert!(Outbound::new(cfg).is_err());
+    tokio::spawn(prepare_with_listener(listener, "anytls-tfo".into(), inbound, backend).unwrap());
+
+    for raw_tfo in [
+        serde_json::json!(false),
+        serde_json::json!(true),
+        serde_json::json!("auto"),
+    ] {
+        let cfg: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": listen_addr.port(),
+            "password": "secret",
+            "tfo": raw_tfo,
+            "disable-reuse": true,
+            "tls": {
+                "server-name": "localhost",
+                "alpn": ["h2"],
+                "ca": ca_pem.lines().collect::<Vec<_>>()
+            }
+        }))
+        .unwrap();
+        let out = Outbound::new(cfg).unwrap();
+        let mut s = out
+            .connect(Flow::new(
+                Target::from(echo),
+                Origin::new("test", "127.0.0.1:1010".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        s.write_all(b"tfo-ok").await.unwrap();
+        let mut buf = [0u8; 6];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"tfo-ok");
+    }
 }
 
 #[tokio::test]
@@ -410,4 +451,316 @@ async fn end_to_end_tcp_pool_reuse_padding_update_uot_and_fallback() {
     let mut b_nosni = [0u8; 8];
     s_nosni.read_exact(&mut b_nosni).await.unwrap();
     assert_eq!(&b_nosni, b"nosni-ok");
+}
+
+#[test]
+fn b6_idle_timers_adopt_sub_5s_and_5s_values_and_reject_zero() {
+    let parse = |json: serde_json::Value| -> Result<Outbound> {
+        let cfg: Proxy = serde_json::from_value(json)?;
+        Outbound::new(cfg)
+    };
+
+    let out = parse(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "password": "secret",
+        "idle-session-check-interval": "500ms",
+        "idle-session-timeout": 5
+    }))
+    .unwrap();
+    assert_eq!(
+        out.client().idle_check_interval(),
+        Duration::from_millis(500)
+    );
+    assert_eq!(out.client().idle_timeout(), Duration::from_secs(5));
+
+    let defaults = parse(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "password": "secret"
+    }))
+    .unwrap();
+    assert_eq!(
+        defaults.client().idle_check_interval(),
+        Duration::from_secs(30)
+    );
+    assert_eq!(defaults.client().idle_timeout(), Duration::from_secs(30));
+
+    for bad in [
+        serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "password": "secret",
+            "idle-session-check-interval": 0
+        }),
+        serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "password": "secret",
+            "idle-session-check-interval": "0s"
+        }),
+        serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "password": "secret",
+            "idle-session-timeout": 0
+        }),
+        serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "password": "secret",
+            "idle-session-timeout": "0s"
+        }),
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn b3_slow_target_and_concurrent_syns_preserve_session_while_dead_link_switches() {
+    use crate::frame::{CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN, CMD_SYNACK, format_settings};
+    use crate::padding::SharedPadding;
+    use crate::session::{Session, SessionClient};
+
+    struct DelayBackend;
+
+    #[async_trait]
+    impl Handler for DelayBackend {
+        async fn connect(&self, flow: Flow) -> Result<Stream> {
+            match flow.target.port {
+                8080 => tokio::time::sleep(Duration::from_secs(8)).await,
+                9999 => tokio::time::sleep(Duration::from_secs(60)).await,
+                _ => {}
+            }
+            let (a, mut b) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = b.read(&mut buf).await {
+                    if n == 0 || b.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Box::new(a))
+        }
+    }
+
+    let backend: Arc<dyn Handler> = Arc::new(DelayBackend);
+    let padding = Arc::new(PaddingFactory::default_scheme());
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dials_c = Arc::clone(&dials);
+    let backend_c = Arc::clone(&backend);
+    let padding_c = Arc::clone(&padding);
+    let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blackhole_c = Arc::clone(&blackhole);
+
+    let client = SessionClient::new(
+        "pw".into(),
+        "test/1".into(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        0,
+        Arc::new(move || {
+            dials_c.fetch_add(1, Ordering::AcqRel);
+            let backend = Arc::clone(&backend_c);
+            let padding = Arc::clone(&padding_c);
+            let bh = Arc::clone(&blackhole_c);
+            Box::pin(async move {
+                let (c_io, mut s_raw) = tokio::io::duplex(65536);
+                let (mut proxy_s, server_io) = tokio::io::duplex(65536);
+                // Strip client auth header `[32B hash || u16 pad0_len || pad0]` before `run_server`.
+                tokio::spawn(async move {
+                    let mut auth = [0u8; 34];
+                    if s_raw.read_exact(&mut auth).await.is_err() {
+                        return;
+                    }
+                    let pad0 = u16::from_be_bytes([auth[32], auth[33]]) as usize;
+                    let mut skip = vec![0u8; pad0];
+                    if pad0 > 0 && s_raw.read_exact(&mut skip).await.is_err() {
+                        return;
+                    }
+                    let (mut sr, mut sw) = tokio::io::split(s_raw);
+                    let (mut pr, mut pw) = tokio::io::split(proxy_s);
+                    let bh2 = Arc::clone(&bh);
+                    let c2s = async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = sr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if bh.load(Ordering::Acquire) {
+                                std::future::pending::<()>().await;
+                            }
+                            if pw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let s2c = async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = pr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if bh2.load(Ordering::Acquire) {
+                                std::future::pending::<()>().await;
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let _ = tokio::join!(
+                        c2s,
+                        s2c,
+                        Session::run_server(
+                            Box::new(server_io),
+                            "in".into(),
+                            "127.0.0.1:1".parse().unwrap(),
+                            0,
+                            true,
+                            padding,
+                            backend,
+                        )
+                    );
+                });
+                Ok(Box::new(c_io) as Stream)
+            })
+        }),
+    );
+
+    // 1. Warm session with stream 1 so `peer_version == 2` is negotiated and session enters `idle_pool`.
+    {
+        let mut s1 = client
+            .create_stream(&Target::new("127.0.0.1", 80))
+            .await
+            .unwrap();
+        s1.write_all(b"warm").await.unwrap();
+        let mut out = [0u8; 4];
+        s1.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"warm");
+    }
+    assert_eq!(dials.load(Ordering::Acquire), 1);
+
+    // 2. Reused stream 2 dials a slow 8s target (> 3s) without killing the session!
+    {
+        let mut s_slow = client
+            .create_stream(&Target::new("127.0.0.1", 8080))
+            .await
+            .unwrap();
+        s_slow.write_all(b"slow-8s").await.unwrap();
+        let mut out = [0u8; 7];
+        s_slow.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"slow-8s");
+    }
+    assert_eq!(
+        dials.load(Ordering::Acquire),
+        1,
+        "8s slow target must reuse the healthy v2 session via heartbeats"
+    );
+
+    // 3. Single hanging stream (> 35s) fails only itself while keeping a sibling stream and session alive!
+    let (c_raw, mut s_raw) = tokio::io::duplex(65536);
+    let sess = Session::new_client(
+        99,
+        Box::new(c_raw),
+        "pw",
+        "test/1",
+        SharedPadding::default(),
+    )
+    .await
+    .unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut hdr = [0u8; 34];
+        s_raw.read_exact(&mut hdr).await.unwrap();
+        let pad0 = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+        let mut skip = vec![0u8; pad0];
+        if pad0 > 0 {
+            s_raw.read_exact(&mut skip).await.unwrap();
+        }
+        while let Ok(Some(f)) = read_frame(&mut s_raw).await {
+            match f.cmd {
+                CMD_SETTINGS => {
+                    let mut rep = Vec::new();
+                    let ss = format_settings(&[("v", "2")]);
+                    encode_frame(&mut rep, CMD_SERVER_SETTINGS, 0, &ss);
+                    s_raw.write_all(&rep).await.unwrap();
+                }
+                CMD_SYN if f.stream_id == 1 || f.stream_id == 3 => {
+                    let mut rep = Vec::new();
+                    encode_frame(&mut rep, CMD_SYNACK, f.stream_id, &[]);
+                    s_raw.write_all(&rep).await.unwrap();
+                }
+                crate::frame::CMD_HEART_REQUEST => {
+                    let mut rep = Vec::new();
+                    encode_frame(&mut rep, crate::frame::CMD_HEART_RESPONSE, f.stream_id, &[]);
+                    s_raw.write_all(&rep).await.unwrap();
+                }
+                CMD_PSH if f.stream_id == 1 => {
+                    // First PSH on stream 1 is target address; echo subsequent data payloads.
+                    if f.data == b"alive" {
+                        let mut rep = Vec::new();
+                        encode_frame(&mut rep, CMD_PSH, 1, &f.data);
+                        s_raw.write_all(&rep).await.unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut active_s1 = sess
+        .open_stream(&Target::new("127.0.0.1", 80), None)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    // Open stream 2 (never gets SYNACK) and stream 3 (gets immediate SYNACK) concurrently:
+    // stream 3's SYNACK must NOT cancel stream 2's watcher!
+    let mut hung_s2 = sess
+        .open_stream(&Target::new("127.0.0.1", 9999), None)
+        .await
+        .unwrap();
+    let _fast_s3 = sess
+        .open_stream(&Target::new("127.0.0.1", 80), None)
+        .await
+        .unwrap();
+    let mut tmp = [0u8; 8];
+    let err = hung_s2.read(&mut tmp).await.unwrap_err();
+    assert!(err.to_string().contains("synack timeout"));
+    assert!(
+        !sess.is_closed(),
+        "per-stream synack timeout must not kill healthy session"
+    );
+    active_s1.write_all(b"alive").await.unwrap();
+    let mut alive_out = [0u8; 5];
+    active_s1.read_exact(&mut alive_out).await.unwrap();
+    assert_eq!(&alive_out, b"alive");
+    sess.close().await;
+    srv_task.abort();
+
+    // 4. Silently dead underlying tunnel IS detected via unanswered heartbeat and replaced with a new session!
+    blackhole.store(true, Ordering::Release);
+    {
+        let mut s_dead = client
+            .create_stream(&Target::new("127.0.0.1", 80))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 8];
+        assert!(s_dead.read(&mut buf).await.is_err());
+    }
+    blackhole.store(false, Ordering::Release);
+    {
+        let mut s_fresh = client
+            .create_stream(&Target::new("127.0.0.1", 80))
+            .await
+            .unwrap();
+        s_fresh.write_all(b"recovered").await.unwrap();
+        let mut out = [0u8; 9];
+        s_fresh.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"recovered");
+    }
+    assert_eq!(
+        dials.load(Ordering::Acquire),
+        2,
+        "dead session must be closed and replaced by a new underlying dial"
+    );
 }

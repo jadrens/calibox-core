@@ -26,6 +26,7 @@ outbounds:
     password: '<password>'                      # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
     # allow-udp: true                           # Default: true
+    # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android only. Default: false
     # idle-session-check-interval: 30s          # How often idle connections are checked. Default: 30s
     # idle-session-timeout: 30s                 # Closes connections idle for this long. Default: 30s
     # min-idle-session: 0                       # Idle connections to keep. Default: 0
@@ -96,13 +97,19 @@ The TLS settings. Optional. The outbound always uses TLS.
 
 Whether to enable UDP. Default value is `true`.
 
+**`tfo`**: `boolean | 'auto'`
+
+Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
+
+`auto`: TCP Fast Open is tried first. If a SYN with data gets lost, or no answer follows, it is paused for this server and the next connections use plain TCP. The pause starts at 10 minutes, doubles with each failure and ends when the network changes. Some networks drop a SYN with data, and with `true` connections then time out.
+
 **`idle-session-check-interval`**: `integer` | `string`
 
-How often idle connections are checked. Default value is `30s`. A number means seconds. `500ms`, `30s` and `1m` are accepted too.
+How often idle connections are checked. Must be greater than `0`. Default value is `30s`. A number means seconds. `500ms`, `30s` and `1m` are accepted too.
 
 **`idle-session-timeout`**: `integer` | `string`
 
-How long a connection may stay idle before it is closed. Default value is `30s`.
+How long a connection may stay idle before it is closed. Must be greater than `0`. Default value is `30s`.
 
 **`min-idle-session`**: `integer`
 

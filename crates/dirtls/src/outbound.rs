@@ -1078,11 +1078,25 @@ impl Handler for Outbound {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn relay_direct_tcp(
         &self,
+        client: TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: calibox_transport::TcpReply<'_>,
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<Option<TcpStream>> {
+        self.relay_direct_tcp_observed(client, flow, prefix, reply, meter, &|_| {})
+            .await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_direct_tcp_observed(
+        &self,
         mut client: TcpStream,
         flow: Flow,
         prefix: &[u8],
         reply: calibox_transport::TcpReply<'_>,
         meter: Option<&dyn calibox_transport::splice::Meter>,
+        on_dial: &(dyn Fn(bool) + Sync),
     ) -> Result<Option<TcpStream>> {
         let OutboundMode::Reality(r) = &self.mode else {
             return Ok(Some(client));
@@ -1093,13 +1107,22 @@ impl Handler for Outbound {
         calibox_transport::net::apply_tcp_stream_options(&client);
         tracing::debug!("dirtls client raw TCP relay");
         // The engine cannot bound this dial without also bounding the relay.
-        let dialed = timeout(DIAL, self.dial_tcp())
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|socket| socket);
+        let before_reply = !reply.ok.is_empty();
+        let dialed = tokio::select! {
+            res = timeout(DIAL, self.dial_tcp()) => res
+                .map_err(anyhow::Error::from)
+                .and_then(|socket| socket),
+            () = calibox_transport::splice::wait_client_abort(&client, before_reply) => {
+                return Ok(None);
+            }
+        };
         let upstream = match dialed {
-            Ok(socket) => socket,
+            Ok(socket) => {
+                on_dial(true);
+                socket
+            }
             Err(error) => {
+                on_dial(false);
                 if !reply.err.is_empty() {
                     let _ = client.write_all(reply.err).await;
                 }

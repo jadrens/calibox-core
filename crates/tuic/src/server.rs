@@ -14,11 +14,11 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use calibox_transport::net::{std_udp_listener_with_interface, tune_udp_socket};
 use calibox_transport::{Flow, Handler, Origin, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 const DEFAULT_UDP_BUF_SIZE: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_DATAGRAM_SIZE: usize = 1200;
+const MAX_PRE_AUTH_DGRAMS: usize = 64;
+const MAX_PRE_AUTH_DGRAM_BYTES: usize = 64 * 1024;
 
 struct CompiledUser {
     uuid: Uuid,
@@ -142,6 +144,7 @@ enum UdpReplyMode {
 }
 
 struct TargetUdpSession {
+    seq: u64,
     tx: mpsc::Sender<Vec<u8>>,
     last_active: Arc<parking_lot::Mutex<Instant>>,
     worker_task: tokio::task::JoinHandle<()>,
@@ -189,8 +192,9 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
         });
     }
 
-    let udp_sessions: Arc<tokio::sync::Mutex<UdpSessionMap>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let udp_sessions: Arc<parking_lot::Mutex<UdpSessionMap>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let next_session_seq = Arc::new(AtomicU64::new(1));
     let defrag = Arc::new(parking_lot::Mutex::new(Defragmenter::default()));
     let next_pkt_id = Arc::new(AtomicU16::new(1));
 
@@ -202,6 +206,7 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
         let auth_rx = auth_rx.clone();
         let auth_done = auth_done.clone();
         let udp_sessions = udp_sessions.clone();
+        let next_session_seq = next_session_seq.clone();
         let defrag = defrag.clone();
         let next_pkt_id = next_pkt_id.clone();
         tokio::spawn(async move {
@@ -212,6 +217,7 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
                 let auth_rx = auth_rx.clone();
                 let auth_done = auth_done.clone();
                 let udp_sessions = udp_sessions.clone();
+                let next_session_seq = next_session_seq.clone();
                 let defrag = defrag.clone();
                 let next_pkt_id = next_pkt_id.clone();
                 tokio::spawn(async move {
@@ -224,6 +230,7 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
                         auth_rx,
                         auth_done,
                         udp_sessions,
+                        next_session_seq,
                         defrag,
                         next_pkt_id,
                     )
@@ -260,65 +267,69 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
     let dgram_task = {
         let conn = conn.clone();
         let state = state.clone();
-        let auth_rx = auth_rx.clone();
+        let mut auth_rx = auth_rx.clone();
         let udp_sessions = udp_sessions.clone();
+        let next_session_seq = next_session_seq.clone();
         let defrag = defrag.clone();
         let next_pkt_id = next_pkt_id.clone();
         tokio::spawn(async move {
-            loop {
-                let data = match conn.read_datagram().await {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
-                if data.len() < 2 || data[0] != VERSION {
-                    continue;
+            let mut pre_auth: VecDeque<Bytes> = VecDeque::new();
+            let mut pre_auth_bytes = 0usize;
+            let user_idx = loop {
+                match *auth_rx.borrow_and_update() {
+                    AuthStatus::Authenticated(idx) => break idx,
+                    AuthStatus::Failed => return,
+                    AuthStatus::Pending => {}
                 }
-                match data[1] {
-                    CMD_HEARTBEAT => continue,
-                    CMD_PACKET => {
-                        if !state.allow_udp {
-                            continue;
+                tokio::select! {
+                    res = conn.read_datagram() => {
+                        let Ok(data) = res else { return };
+                        if data.len() >= 2
+                            && data[0] == VERSION
+                            && data[1] == CMD_PACKET
+                            && state.allow_udp
+                            && pre_auth.len() < MAX_PRE_AUTH_DGRAMS
+                            && pre_auth_bytes.saturating_add(data.len()) <= MAX_PRE_AUTH_DGRAM_BYTES
+                        {
+                            pre_auth_bytes += data.len();
+                            pre_auth.push_back(data);
                         }
-                        let frame = match PacketFrame::decode_datagram(&data) {
-                            Ok(f) => f,
-                            Err(err) => {
-                                tracing::debug!(error = %err, "tuic server bad packet datagram");
-                                continue;
-                            }
-                        };
-                        let reassembled = defrag.lock().push(frame);
-                        let pkt = match reassembled {
-                            Ok(Some(p)) => p,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                tracing::debug!(error = %err, "tuic server defrag failed");
-                                continue;
-                            }
-                        };
-                        let user_idx =
-                            match wait_for_auth(auth_rx.clone(), state.auth_timeout).await {
-                                Ok(idx) => idx,
-                                Err(_) => continue,
-                            };
-                        let Ok(target) = pkt.address.into_target() else {
-                            continue;
-                        };
-                        let _ = dispatch_udp_packet(
-                            &conn,
-                            peer,
-                            &state,
-                            user_idx,
-                            pkt.assoc_id,
-                            target,
-                            pkt.payload,
-                            UdpReplyMode::Native,
-                            &udp_sessions,
-                            &next_pkt_id,
-                        )
-                        .await;
                     }
-                    _ => {}
+                    res = auth_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
                 }
+            };
+
+            while let Some(data) = pre_auth.pop_front() {
+                process_authenticated_datagram(
+                    &data,
+                    &conn,
+                    peer,
+                    &state,
+                    user_idx,
+                    &defrag,
+                    &udp_sessions,
+                    &next_session_seq,
+                    &next_pkt_id,
+                );
+            }
+            drop(pre_auth);
+
+            while let Ok(data) = conn.read_datagram().await {
+                process_authenticated_datagram(
+                    &data,
+                    &conn,
+                    peer,
+                    &state,
+                    user_idx,
+                    &defrag,
+                    &udp_sessions,
+                    &next_session_seq,
+                    &next_pkt_id,
+                );
             }
         })
     };
@@ -339,7 +350,7 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
                     break;
                 }
                 let now = Instant::now();
-                let mut map = udp_sessions.lock().await;
+                let mut map = udp_sessions.lock();
                 map.retain(|_, targets| {
                     targets.retain(|_, s| now.duration_since(*s.last_active.lock()) < idle);
                     !targets.is_empty()
@@ -353,8 +364,65 @@ async fn handle_incoming(incoming: quinn::Incoming, state: ServerState) -> Resul
     bi_task.abort();
     dgram_task.abort();
     reaper_task.abort();
-    udp_sessions.lock().await.clear();
+    udp_sessions.lock().clear();
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_authenticated_datagram(
+    data: &[u8],
+    conn: &quinn::Connection,
+    peer: SocketAddr,
+    state: &ServerState,
+    user_idx: usize,
+    defrag: &parking_lot::Mutex<Defragmenter>,
+    udp_sessions: &Arc<parking_lot::Mutex<UdpSessionMap>>,
+    next_session_seq: &Arc<AtomicU64>,
+    next_pkt_id: &Arc<AtomicU16>,
+) {
+    if data.len() < 2 || data[0] != VERSION {
+        return;
+    }
+    match data[1] {
+        CMD_HEARTBEAT => {}
+        CMD_PACKET => {
+            if !state.allow_udp {
+                return;
+            }
+            let frame = match PacketFrame::decode_datagram(data) {
+                Ok(f) => f,
+                Err(err) => {
+                    tracing::debug!(error = %err, "tuic server bad packet datagram");
+                    return;
+                }
+            };
+            let pkt = match defrag.lock().push(frame) {
+                Ok(Some(p)) => p,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::debug!(error = %err, "tuic server defrag failed");
+                    return;
+                }
+            };
+            let Ok(target) = pkt.address.into_target() else {
+                return;
+            };
+            let _ = dispatch_udp_packet(
+                conn,
+                peer,
+                state,
+                user_idx,
+                pkt.assoc_id,
+                target,
+                pkt.payload,
+                UdpReplyMode::Native,
+                udp_sessions,
+                next_session_seq,
+                next_pkt_id,
+            );
+        }
+        _ => {}
+    }
 }
 
 async fn wait_for_auth(mut rx: watch::Receiver<AuthStatus>, timeout: Duration) -> Result<usize> {
@@ -381,7 +449,8 @@ async fn handle_uni_stream(
     auth_tx: watch::Sender<AuthStatus>,
     auth_rx: watch::Receiver<AuthStatus>,
     auth_done: Arc<AtomicBool>,
-    udp_sessions: Arc<tokio::sync::Mutex<UdpSessionMap>>,
+    udp_sessions: Arc<parking_lot::Mutex<UdpSessionMap>>,
+    next_session_seq: Arc<AtomicU64>,
     defrag: Arc<parking_lot::Mutex<Defragmenter>>,
     next_pkt_id: Arc<AtomicU16>,
 ) -> Result<()> {
@@ -414,7 +483,14 @@ async fn handle_uni_stream(
                 conn.close(ERROR_AUTH_FAILED.into(), b"unknown user");
                 bail!("unknown tuic uuid: {uuid}");
             };
-            let expected = derive_auth_token(&conn, &user.uuid, &user.password)?;
+            let expected = match derive_auth_token(&conn, &user.uuid, &user.password) {
+                Ok(expected) => expected,
+                Err(error) => {
+                    let _ = auth_tx.send(AuthStatus::Failed);
+                    conn.close(ERROR_AUTH_FAILED.into(), b"auth error");
+                    return Err(error);
+                }
+            };
             if !verify_auth_token(&expected, &received_token) {
                 let _ = auth_tx.send(AuthStatus::Failed);
                 conn.close(ERROR_AUTH_FAILED.into(), b"invalid token");
@@ -427,8 +503,8 @@ async fn handle_uni_stream(
             if !state.allow_udp {
                 return Ok(());
             }
-            let frame = PacketFrame::read_body_async(&mut uni).await?;
             let user_idx = wait_for_auth(auth_rx, state.auth_timeout).await?;
+            let frame = PacketFrame::read_body_async(&mut uni).await?;
             let reassembled = defrag.lock().push(frame)?;
             let Some(pkt) = reassembled else {
                 return Ok(());
@@ -444,19 +520,19 @@ async fn handle_uni_stream(
                 pkt.payload,
                 UdpReplyMode::Quic,
                 &udp_sessions,
+                &next_session_seq,
                 &next_pkt_id,
             )
-            .await
         }
         CMD_DISSOCIATE => {
+            let _ = wait_for_auth(auth_rx, state.auth_timeout).await?;
             let mut id_buf = [0u8; 2];
             uni.read_exact(&mut id_buf)
                 .await
                 .context("read tuic dissociate assoc_id")?;
             let assoc_id = u16::from_be_bytes(id_buf);
-            let _ = wait_for_auth(auth_rx, state.auth_timeout).await?;
             defrag.lock().remove_assoc(assoc_id);
-            udp_sessions.lock().await.remove(&assoc_id);
+            udp_sessions.lock().remove(&assoc_id);
             Ok(())
         }
         CMD_HEARTBEAT => Ok(()),
@@ -488,9 +564,9 @@ async fn handle_bi_stream(
         bail!("unexpected tuic bi command: {:#04x}", hdr[1]);
     }
 
+    let user_idx = wait_for_auth(auth_rx, state.auth_timeout).await?;
     let addr = Address::read_async(&mut recv).await?;
     let target = addr.into_target()?;
-    let user_idx = wait_for_auth(auth_rx, state.auth_timeout).await?;
     let origin = Origin::new(&state.name, peer).user(Some(user_idx));
     let client_stream: calibox_transport::Stream = Box::new(QuicStream::new(send, recv));
 
@@ -512,7 +588,7 @@ async fn handle_bi_stream(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_udp_packet(
+fn dispatch_udp_packet(
     conn: &quinn::Connection,
     peer: SocketAddr,
     state: &ServerState,
@@ -521,101 +597,111 @@ async fn dispatch_udp_packet(
     target: Target,
     payload: Vec<u8>,
     reply_mode: UdpReplyMode,
-    udp_sessions: &Arc<tokio::sync::Mutex<UdpSessionMap>>,
+    udp_sessions: &Arc<parking_lot::Mutex<UdpSessionMap>>,
+    next_session_seq: &Arc<AtomicU64>,
     next_pkt_id: &Arc<AtomicU16>,
 ) -> Result<()> {
-    let tx = {
-        let mut map = udp_sessions.lock().await;
+    // Queued under the lock, so that no later packet overtakes the first one.
+    let queued = {
+        let mut map = udp_sessions.lock();
         if let Some(existing) = map
             .get(&assoc_id)
             .and_then(|m| m.get(&target))
             .filter(|s| !s.tx.is_closed())
         {
             *existing.last_active.lock() = Instant::now();
-            existing.tx.clone()
+            existing.tx.try_send(payload)
         } else {
-            let origin = Origin::new(&state.name, peer).user(Some(user_idx));
-            let flow = Flow::new(target.clone(), origin);
-            let Some(mut assoc) = state.handler.associate(flow).await? else {
-                return Ok(());
-            };
+            let seq = next_session_seq.fetch_add(1, Ordering::Relaxed);
             let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(256);
             let last_active = Arc::new(parking_lot::Mutex::new(Instant::now()));
 
+            let origin = Origin::new(&state.name, peer).user(Some(user_idx));
+            let flow = Flow::new(target.clone(), origin);
+            let handler = state.handler.clone();
             let recv_conn = conn.clone();
             let recv_target = target.clone();
             let recv_last_active = last_active.clone();
             let recv_pkt_id = next_pkt_id.clone();
             let recv_sessions = udp_sessions.clone();
             let worker_task = tokio::spawn(async move {
-                if let Some((mut tx_half, mut rx_half)) = assoc.try_split() {
-                    let send_loop = async move {
-                        while let Some(data) = outgoing.recv().await {
-                            if tx_half.send(data).await.is_err() {
-                                break;
+                match handler.associate(flow).await {
+                    Ok(Some(mut assoc)) => {
+                        if let Some((mut tx_half, mut rx_half)) = assoc.try_split() {
+                            let send_loop = async {
+                                while let Some(data) = outgoing.recv().await {
+                                    if tx_half.send(data).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let recv_conn_inner = recv_conn.clone();
+                            let recv_target_inner = recv_target.clone();
+                            let recv_loop = async {
+                                while let Ok(pkt) = rx_half.recv().await {
+                                    *recv_last_active.lock() = Instant::now();
+                                    let reply_peer = rx_half.reply_peer();
+                                    let pkt_id = recv_pkt_id.fetch_add(1, Ordering::Relaxed);
+                                    if !forward_udp_reply(
+                                        &recv_conn_inner,
+                                        assoc_id,
+                                        pkt_id,
+                                        reply_mode,
+                                        reply_peer,
+                                        &recv_target_inner,
+                                        pkt,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                            };
+                            tokio::select! {
+                                _ = send_loop => {}
+                                _ = recv_loop => {}
+                            }
+                        } else {
+                            loop {
+                                tokio::select! {
+                                    out = outgoing.recv() => {
+                                        let Some(data) = out else { break };
+                                        if assoc.send(data).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    inp = assoc.recv() => {
+                                        let Ok(pkt) = inp else { break };
+                                        *recv_last_active.lock() = Instant::now();
+                                        let reply_peer = assoc.reply_peer();
+                                        let pkt_id = recv_pkt_id.fetch_add(1, Ordering::Relaxed);
+                                        if !forward_udp_reply(
+                                            &recv_conn,
+                                            assoc_id,
+                                            pkt_id,
+                                            reply_mode,
+                                            reply_peer,
+                                            &recv_target,
+                                            pkt,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    };
-                    let recv_conn_inner = recv_conn.clone();
-                    let recv_target_inner = recv_target.clone();
-                    let recv_loop = async move {
-                        while let Ok(pkt) = rx_half.recv().await {
-                            *recv_last_active.lock() = Instant::now();
-                            let reply_peer = rx_half.reply_peer();
-                            let pkt_id = recv_pkt_id.fetch_add(1, Ordering::Relaxed);
-                            if !forward_udp_reply(
-                                &recv_conn_inner,
-                                assoc_id,
-                                pkt_id,
-                                reply_mode,
-                                reply_peer,
-                                &recv_target_inner,
-                                pkt,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        _ = send_loop => {}
-                        _ = recv_loop => {}
                     }
-                } else {
-                    loop {
-                        tokio::select! {
-                            out = outgoing.recv() => {
-                                let Some(data) = out else { break };
-                                if assoc.send(data).await.is_err() {
-                                    break;
-                                }
-                            }
-                            inp = assoc.recv() => {
-                                let Ok(pkt) = inp else { break };
-                                *recv_last_active.lock() = Instant::now();
-                                let reply_peer = assoc.reply_peer();
-                                let pkt_id = recv_pkt_id.fetch_add(1, Ordering::Relaxed);
-                                if !forward_udp_reply(
-                                    &recv_conn,
-                                    assoc_id,
-                                    pkt_id,
-                                    reply_mode,
-                                    reply_peer,
-                                    &recv_target,
-                                    pkt,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
-                        }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, assoc_id, "tuic server udp associate failed");
                     }
                 }
-                let mut guard = recv_sessions.lock().await;
+                outgoing.close();
+                let mut guard = recv_sessions.lock();
                 if let Some(targets) = guard.get_mut(&assoc_id) {
-                    if targets.get(&recv_target).is_some_and(|s| s.tx.is_closed()) {
+                    if targets.get(&recv_target).is_some_and(|s| s.seq == seq) {
                         targets.remove(&recv_target);
                     }
                     if targets.is_empty() {
@@ -624,21 +710,30 @@ async fn dispatch_udp_packet(
                 }
             });
 
+            let queued = tx.try_send(payload);
             map.entry(assoc_id).or_default().insert(
                 target,
                 TargetUdpSession {
-                    tx: tx.clone(),
+                    seq,
+                    tx,
                     last_active,
                     worker_task,
                 },
             );
-            tx
+            queued
         }
     };
 
-    tx.send(payload)
-        .await
-        .map_err(|_| anyhow::anyhow!("tuic udp session closed"))
+    match queued {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!(assoc_id, "tuic udp flow queue full, dropping packet");
+            Ok(())
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            bail!("tuic udp session closed")
+        }
+    }
 }
 
 async fn forward_udp_reply(

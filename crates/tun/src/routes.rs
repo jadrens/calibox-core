@@ -334,6 +334,11 @@ fn plan_family_ops_for(
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn should_take_over_resolved(config: &Config) -> bool {
+    config.dns_enabled || config.dns_hijack
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn resolv_conf_uses_resolved_stub(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim();
@@ -485,7 +490,7 @@ impl Routes {
             routes.resolved = crate::resolved::ResolvedGuard::install(
                 &config.device,
                 config.auto_route,
-                config.dns_enabled || config.dns_hijack,
+                should_take_over_resolved(config),
                 &address_nets,
                 &excluded,
                 tun_dns_peers,
@@ -572,11 +577,13 @@ mod tests {
             assert!(rules.iter().all(|r| r.dport_range.is_none()));
         }
 
-        let hijack_cfg = Config {
+        let hijack_only_cfg = Config {
+            dns_enabled: false,
             dns_hijack: true,
-            ..cfg
+            ..cfg.clone()
         };
-        let ops = plan_family_ops_for(&hijack_cfg, true, true, Some(7), &[], &[], false, None);
+        assert!(should_take_over_resolved(&hijack_only_cfg));
+        let ops = plan_family_ops_for(&hijack_only_cfg, true, true, Some(7), &[], &[], false, None);
         assert!(ops.iter().any(|op| matches!(
             op,
             PlannedOp::RuleWithFallback(primary, fallback)
@@ -589,6 +596,7 @@ mod tests {
                     && fallback.dport_range.is_none()
                     && fallback.suppress_prefixlen == Some(0)
         )));
+        assert!(!should_take_over_resolved(&cfg));
     }
 
     #[test]
