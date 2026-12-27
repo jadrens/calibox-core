@@ -179,7 +179,7 @@ tag: outbounds
         tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
-VLESS 出站．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
+VLESS 出站．协议细节见 [VLESS](/docs/protocols/vless/) 和 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．
 
 **`name`**: `string`
 

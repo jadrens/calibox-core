@@ -21,7 +21,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-通过上游 SOCKS5 代理转发，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．通过 `dialer-proxy` 转发 UDP 时，前置节点必须支持 UDP．
+通过上游 SOCKS5 代理转发，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．通过 `dialer-proxy` 转发 UDP 时，前置节点必须支持 UDP．协议介绍见 [SOCKS5](/docs/protocols/socks5/)．
 
 **`name`**: `string`
 

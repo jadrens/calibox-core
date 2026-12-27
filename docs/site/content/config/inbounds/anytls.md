@@ -42,7 +42,7 @@ inbounds:
       # alpn: [h2, http/1.1]                      # 默认：不协商
 ```
 
-AnyTLS 入站，监听 TCP 端口．
+AnyTLS 入站，监听 TCP 端口．协议细节见 [AnyTLS](/docs/protocols/anytls/)．
 
 **`name`**: `string`
 

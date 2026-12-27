@@ -35,7 +35,7 @@ outbounds:
     <!-- quote: yaml-dial -->
 ```
 
-Connects through an upstream HTTP/1.1 `CONNECT` proxy over TLS. TCP only.
+Connects through an upstream HTTP/1.1 `CONNECT` proxy over TLS. TCP only. For the protocol, see [HTTP](/docs/protocols/http/).
 
 **`name`**: `string`
 

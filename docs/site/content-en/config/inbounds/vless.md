@@ -186,7 +186,7 @@ tag: inbounds
         tfo: false                            # TCP Fast Open, Linux and Android. Default: false
 ```
 
-A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
+A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS](/docs/protocols/vless/) and [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
 **`name`**: `string`
 

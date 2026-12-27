@@ -12,6 +12,25 @@
 
 版权仍归你所有。除了按本项目的许可证（通常是 GPL）公开，协议还允许 Jadren 按其他条款免费、非商业地分发你的贡献，例如上架应用商店，或与 `crates/tsubasa/` 一起发布。
 
+### 开发
+
+```sh
+git config core.hooksPath .githooks   # 克隆后运行一次，提交时先在本地检查
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+| 目录 | 内容 |
+| --- | --- |
+| `src/` | 引擎、热重载、命令行入口、Android 接口 |
+| `crates/` | 各协议、路由、DNS、TUN 等独立模块 |
+| `dashboard/` | [Web 控制面板](dashboard/README.md) |
+| `docs/site/` | [文档网站](docs/site/README.md) |
+| `tests/interop/` | 互通测试和性能测试脚本 |
+
+本地反复调试优化版时用 `cargo build --profile release-fast --locked`，它关闭 LTO 并启用增量编译，改动后重编快得多，产物在 `target/release-fast/`。发布和跑基准仍用 `--release`。
+
 ## English
 
 Report security vulnerabilities privately, as described in the [security policy](SECURITY.md), not in a public issue.
@@ -23,3 +42,22 @@ Report security vulnerabilities privately, as described in the [security policy]
 5. You must accept the [Contributor License Agreement](CLA.md), otherwise your pull request will not be merged. Open it and reply with the sentence that the bot shows you. You only do this once.
 
 You keep your copyright. Your contribution is published under the licence of the project, normally the GPL. The agreement also lets Jadren distribute it under other terms as long as this is free and non-commercial, for example in app stores or together with `crates/tsubasa/`.
+
+### Development
+
+```sh
+git config core.hooksPath .githooks   # once after cloning, to check before each commit
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+| Directory | Content |
+| --- | --- |
+| `src/` | Engine, hot reload, command line, Android interface |
+| `crates/` | Modules for protocols, routing, DNS, TUN and more |
+| `dashboard/` | [Web dashboard](dashboard/README.md) |
+| `docs/site/` | [Documentation site](docs/site/README.md) |
+| `tests/interop/` | Interoperability tests and benchmarks |
+
+To rebuild an optimized binary often, use `cargo build --profile release-fast --locked`. It turns LTO off and builds incrementally, so rebuilds are much faster. The output is in `target/release-fast/`. Releases and benchmarks still use `--release`.

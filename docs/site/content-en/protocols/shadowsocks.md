@@ -1,9 +1,31 @@
 ---
 title: Shadowsocks
 sidebar_position: 4
+section: proxy
+level: L4UT
 ---
 
 # Shadowsocks
+
+Shadowsocks is a lightweight encrypted proxy protocol. Its traffic looks like random data from the first byte and resembles no common protocol. That makes it easy to detect and block, so it no longer works for getting through the Great Firewall directly.
+
+It is simple to configure and fast, so it is often used to forward traffic between servers, such as from a relay to an exit server.
+
+## `ss` and `ss2022` compared
+
+`ss` is the original protocol. `ss2022` is a redesign from 2022. They are not compatible with each other.
+
+| | `ss` (SIP004) | `ss2022` (SIP022) |
+| --- | --- | --- |
+| Password | Any string | A random key of a fixed length, in Base64 |
+| Session key derivation | HKDF-SHA1 | BLAKE3 |
+| Replay protection | Not required by the protocol; implementations may remember used `Salt` values | Required: checks the timestamp and `Salt`, and packet numbers for UDP |
+| Clock | No requirement | Both ends must be within `30s` |
+| TCP chunk limit | `16383B` | `65535B` |
+| UDP | Each packet is encrypted on its own, without sessions | Has session IDs and packet numbers |
+| Compatibility | Almost every client | Needs a newer client |
+
+Prefer `ss2022` when both ends support it. Use `ss` for older clients, or when you cannot keep both clocks accurate. `ss2022` improves security, but its traffic looks just as random, so it does not get through the firewall directly either.
 
 ## Definition
 

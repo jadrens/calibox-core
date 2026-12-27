@@ -60,6 +60,8 @@ import StreamIcon from "@mui/icons-material/StreamOutlined";
 import RuleIcon from "@mui/icons-material/RuleOutlined";
 import SystemIcon from "@mui/icons-material/SystemUpdateAltOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
+import LevelBadge from "./LevelBadge";
+import { groupBySection } from "@lib/sections";
 import { normalizePathname } from "@lib/site";
 import type { CategoryInfo, DocCategory, DocMeta } from "@lib/docs";
 import { stripLocalePrefix, UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
@@ -74,6 +76,7 @@ interface SidebarLeaf {
   href: string;
   slug: string;
   hint?: string;
+  level?: string;
   mono?: boolean;
   icon?: SvgIconComponent;
   /** Pages below this one, shown in a collapsible list. */
@@ -168,6 +171,7 @@ function getPageItems(locale: Locale, docs: readonly DocMeta[]): readonly Sideba
       label: doc.sidebarLabel,
       href: withLocalePath(`/docs/${doc.slug}/`, locale),
       slug: doc.slug,
+      level: doc.level,
       items: getSubPages(doc.slug, locale, docs),
     }));
 }
@@ -186,6 +190,7 @@ function SidebarLinkRow({
   active,
   subtitle,
   hint,
+  level,
   mono,
   icon: Icon,
   containsActive = false,
@@ -197,6 +202,7 @@ function SidebarLinkRow({
   active: boolean;
   subtitle?: string;
   hint?: string;
+  level?: string;
   mono?: boolean;
   icon?: SvgIconComponent;
   /** The current page is one of the pages below this one. */
@@ -294,6 +300,7 @@ function SidebarLinkRow({
             {hint}
           </Box>
         ) : null}
+        {level ? <LevelBadge level={level} /> : null}
       </ListItemButton>
       {toggle ? (
         <IconButton
@@ -350,6 +357,7 @@ function SidebarSection({
       <SidebarLinkRow
         label={item.label}
         hint={item.hint}
+        level={item.level}
         mono={item.mono}
         icon={item.icon}
         href={item.href}
@@ -437,9 +445,12 @@ function SidebarContent({
   const activeDocs = useMemo(() => {
     return groups.find((g) => g.category.id === activeCategory)?.docs ?? [];
   }, [groups, activeCategory]);
-  const items = useMemo(
-    () => (activeCategory === "config" ? getConfigItems : getPageItems)(locale, activeDocs),
-    [activeCategory, locale, activeDocs],
+  const sections = useMemo(
+    () =>
+      activeCategory === "config"
+        ? [{ label: s.configSection, items: getConfigItems(locale, activeDocs) }]
+        : groupBySection(activeDocs).map(({ label, docs }) => ({ label, items: getPageItems(locale, docs) })),
+    [activeCategory, locale, activeDocs, s.configSection],
   );
 
   return (
@@ -448,20 +459,22 @@ function SidebarContent({
       aria-label={s.navAria}
       sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}
     >
-      <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
-        {activeCategory === "config" ? <SectionLabel>{s.configSection}</SectionLabel> : null}
-        <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
-          {items.map((item) => (
-            <SidebarSection
-              key={item.slug}
-              item={item}
-              currentSlug={currentSlug}
-              locale={locale}
-              onNavigate={onNavigate}
-            />
-          ))}
-        </List>
-      </Box>
+      {sections.map(({ label, items }) => (
+        <Box key={label} sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+          {label ? <SectionLabel>{label}</SectionLabel> : null}
+          <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
+            {items.map((item) => (
+              <SidebarSection
+                key={item.slug}
+                item={item}
+                currentSlug={currentSlug}
+                locale={locale}
+                onNavigate={onNavigate}
+              />
+            ))}
+          </List>
+        </Box>
+      ))}
     </Box>
   );
 }

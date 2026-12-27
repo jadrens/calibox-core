@@ -50,7 +50,7 @@ inbounds:
       # alpn: [h3]                                # Default: not negotiated
 ```
 
-A TUIC v5 inbound, based on QUIC. It listens on UDP and accepts every UDP relay mode of the client.
+A TUIC v5 inbound, based on QUIC. It listens on UDP and accepts every UDP relay mode of the client. For the protocol, see [TUIC](/docs/protocols/tuic/).
 
 **`name`**: `string`
 

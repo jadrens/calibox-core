@@ -42,7 +42,7 @@ inbounds:
       # alpn: [h2, http/1.1]                      # Default: not negotiated
 ```
 
-An AnyTLS inbound. It listens on TCP.
+An AnyTLS inbound. It listens on TCP. For the protocol, see [AnyTLS](/docs/protocols/anytls/).
 
 **`name`**: `string`
 
