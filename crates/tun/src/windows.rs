@@ -873,13 +873,21 @@ fn format_dns_list(ips: &[IpAddr]) -> String {
         .join(",")
 }
 
+fn should_configure_adapter_dns(config: &Config) -> bool {
+    config.dns_enabled || config.dns_hijack
+}
+
+fn should_install_dns_leak_guard(config: &Config) -> bool {
+    config.dns_hijack
+}
+
 fn configure_adapter_dns(
     config: &Config,
     if_index: u32,
     nets: &[IpNet],
     excluded: &[IpNet],
 ) -> Option<DnsGuard> {
-    if !(config.dns_enabled || config.dns_hijack) {
+    if !should_configure_adapter_dns(config) {
         return None;
     }
     let Some(func) = load_set_interface_dns_settings() else {
@@ -1116,7 +1124,7 @@ impl Routes {
         }
 
         routes._dns_guard = configure_adapter_dns(config, if_index, &nets, &excluded);
-        if config.dns_hijack {
+        if should_install_dns_leak_guard(config) {
             routes._wfp_guard = windows_wfp::install_dns_leak_guard(if_index);
         }
         Ok(routes)
@@ -1262,6 +1270,24 @@ mod tests {
                 ..Config::default()
             };
             assert!(validate(&lo6).is_err(), "{stack:?} ipv6 loopback");
+        }
+    }
+
+    #[test]
+    fn windows_dns_matrix_honors_hijack_without_dns_enabled() {
+        for (dns_enabled, dns_hijack, want_adapter_dns, want_wfp_guard) in [
+            (false, false, false, false),
+            (false, true, true, true),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            let cfg = Config {
+                dns_enabled,
+                dns_hijack,
+                ..Config::default()
+            };
+            assert_eq!(should_configure_adapter_dns(&cfg), want_adapter_dns);
+            assert_eq!(should_install_dns_leak_guard(&cfg), want_wfp_guard);
         }
     }
 }

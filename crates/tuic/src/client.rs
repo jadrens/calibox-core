@@ -87,18 +87,19 @@ struct ClientSession {
     tasks: Vec<JoinHandle<()>>,
 }
 
+pub(crate) fn alloc_unique_assoc_id<V>(next: &AtomicU16, active: &HashMap<u16, V>) -> Result<u16> {
+    for _ in 0..=u16::MAX {
+        let id = next.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && !active.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    anyhow::bail!("tuic udp association IDs exhausted")
+}
+
 impl ClientSession {
     fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none()
-    }
-
-    fn alloc_assoc_id(&self) -> u16 {
-        loop {
-            let id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
-            }
-        }
     }
 
     fn alloc_pkt_id(&self) -> u16 {
@@ -445,12 +446,16 @@ struct ClientUdpAssociation {
 }
 
 impl ClientUdpAssociation {
-    fn new(session: Arc<ClientSession>, target: Target, mode: UdpRelayMode) -> Self {
-        let assoc_id = session.alloc_assoc_id();
+    fn new(session: Arc<ClientSession>, target: Target, mode: UdpRelayMode) -> Result<Self> {
         let (tx, rx) = mpsc::channel(256);
-        session.udp_senders.lock().insert(assoc_id, tx);
+        let assoc_id = {
+            let mut senders = session.udp_senders.lock();
+            let id = alloc_unique_assoc_id(&session.next_assoc_id, &senders)?;
+            senders.insert(id, tx);
+            id
+        };
         let initial_peer = target.addr();
-        Self {
+        Ok(Self {
             session,
             assoc_id,
             target,
@@ -458,7 +463,7 @@ impl ClientUdpAssociation {
             rx: Arc::new(Mutex::new(rx)),
             last_peer: Arc::new(parking_lot::Mutex::new(initial_peer)),
             closed: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 }
 
@@ -656,8 +661,11 @@ impl Handler for Outbound {
             };
             return Ok(Some(Box::new(assoc)));
         }
-        let assoc =
-            ClientUdpAssociation::new(session, flow.target, self.config.effective_udp_relay_mode());
+        let assoc = ClientUdpAssociation::new(
+            session,
+            flow.target,
+            self.config.effective_udp_relay_mode(),
+        )?;
         Ok(Some(Box::new(assoc)))
     }
 

@@ -24,7 +24,9 @@ use crate::padding::{CHECK_MARK, PaddingFactory, SharedPadding};
 use crate::uot::{is_uot_target, serve_uot_stream};
 
 const STREAM_CHANNEL_CAPACITY: usize = 512;
-const SYNACK_DEADLINE: Duration = Duration::from_secs(3);
+const SYNACK_PROBE_DELAY: Duration = Duration::from_secs(3);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_SYNACK_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug)]
 enum StreamEvent {
@@ -139,7 +141,8 @@ pub struct Session {
     next_stream_id: AtomicU32,
     idle_since: Mutex<Option<Instant>>,
     streams: Mutex<HashMap<u32, StreamState>>,
-    syn_watcher: Mutex<Option<AbortHandle>>,
+    syn_watchers: Mutex<HashMap<u32, AbortHandle>>,
+    heartbeat_tx: tokio::sync::watch::Sender<u64>,
     writer: Arc<AsyncMutex<SessionWriter>>,
     shared_padding: SharedPadding,
 }
@@ -173,20 +176,46 @@ impl Session {
         self.peer_version.load(Ordering::Acquire)
     }
 
-    fn cancel_syn_watcher(&self) {
-        if let Some(handle) = self.syn_watcher.lock().take() {
+    fn cancel_syn_watcher(&self, stream_id: u32) {
+        if let Some(handle) = self.syn_watchers.lock().remove(&stream_id) {
             handle.abort();
         }
+    }
+
+    fn has_pending_syn(&self, stream_id: u32) -> bool {
+        self.syn_watchers.lock().contains_key(&stream_id)
+    }
+
+    async fn fail_pending_syn_stream(&self, stream_id: u32) {
+        self.syn_watchers.lock().remove(&stream_id);
+        let removed = self.streams.lock().remove(&stream_id);
+        if let Some(st) = removed {
+            let _ = st
+                .tx
+                .send(StreamEvent::Error("anytls stream synack timeout".into()))
+                .await;
+        }
+        let mut w = self.writer.lock().await;
+        let _ = w.send_frame(CMD_FIN, stream_id, &[]).await;
     }
 
     pub async fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.cancel_syn_watcher();
+        let pending_syns: HashMap<u32, AbortHandle> =
+            std::mem::take(&mut *self.syn_watchers.lock());
+        for handle in pending_syns.values() {
+            handle.abort();
+        }
         let drained: Vec<_> = self.streams.lock().drain().collect();
-        for (_, st) in drained {
-            let _ = st.tx.try_send(StreamEvent::Eof);
+        for (sid, st) in drained {
+            let ev = if pending_syns.contains_key(&sid) {
+                StreamEvent::Error("anytls session closed before synack".into())
+            } else {
+                StreamEvent::Eof
+            };
+            let _ = st.tx.try_send(ev);
         }
         let mut w = self.writer.lock().await;
         let _ = w.writer.shutdown().await;
@@ -225,6 +254,7 @@ impl Session {
         let mut buffered_settings = Vec::with_capacity(HEADER_LEN + settings_payload.len());
         encode_frame(&mut buffered_settings, CMD_SETTINGS, 0, &settings_payload);
 
+        let (heartbeat_tx, _) = tokio::sync::watch::channel(0u64);
         let session = Arc::new(Self {
             seq,
             closed: AtomicBool::new(false),
@@ -232,7 +262,8 @@ impl Session {
             next_stream_id: AtomicU32::new(1),
             idle_since: Mutex::new(Some(Instant::now())),
             streams: Mutex::new(HashMap::new()),
-            syn_watcher: Mutex::new(None),
+            syn_watchers: Mutex::new(HashMap::new()),
+            heartbeat_tx,
             writer: Arc::new(AsyncMutex::new(SessionWriter {
                 writer,
                 shared_padding: shared_padding.clone(),
@@ -270,6 +301,7 @@ impl Session {
                     if frame.data.is_empty() {
                         continue;
                     }
+                    self.cancel_syn_watcher(frame.stream_id);
                     let tx = self
                         .streams
                         .lock()
@@ -285,13 +317,14 @@ impl Session {
                     }
                 }
                 CMD_FIN => {
+                    self.cancel_syn_watcher(frame.stream_id);
                     let st = self.streams.lock().remove(&frame.stream_id);
                     if let Some(st) = st {
                         let _ = st.tx.send(StreamEvent::Eof).await;
                     }
                 }
                 CMD_SYNACK => {
-                    self.cancel_syn_watcher();
+                    self.cancel_syn_watcher(frame.stream_id);
                     if !frame.data.is_empty() {
                         let msg = format!("remote: {}", String::from_utf8_lossy(&frame.data));
                         let st = self.streams.lock().remove(&frame.stream_id);
@@ -313,7 +346,9 @@ impl Session {
                         }
                     });
                 }
-                CMD_HEART_RESPONSE => {}
+                CMD_HEART_RESPONSE => {
+                    self.heartbeat_tx.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 CMD_SERVER_SETTINGS => {
                     let settings = parse_settings(&frame.data);
                     if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
@@ -378,15 +413,58 @@ impl Session {
         self.clear_idle();
         self.streams.lock().insert(stream_id, StreamState { tx });
 
-        if stream_id >= 2 && self.peer_version() >= 2 {
-            let sess = Arc::clone(self);
-            let task = tokio::spawn(async move {
-                tokio::time::sleep(SYNACK_DEADLINE).await;
-                sess.close().await;
-            });
-            if let Some(prev) = self.syn_watcher.lock().replace(task.abort_handle()) {
-                prev.abort();
+        let sess = Arc::clone(self);
+        let mut hb_rx = self.heartbeat_tx.subscribe();
+        let task = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(SYNACK_PROBE_DELAY).await;
+                if sess.is_closed() || !sess.has_pending_syn(stream_id) {
+                    return;
+                }
+                if sess.peer_version() < 2 {
+                    sess.syn_watchers.lock().remove(&stream_id);
+                    return;
+                }
+                if started.elapsed() >= STREAM_SYNACK_TIMEOUT {
+                    sess.fail_pending_syn_stream(stream_id).await;
+                    return;
+                }
+                let before = *hb_rx.borrow_and_update();
+                if sess.send_heartbeat(stream_id).await.is_err() {
+                    return;
+                }
+                let alive = tokio::time::timeout(HEARTBEAT_TIMEOUT, async {
+                    loop {
+                        if hb_rx.changed().await.is_err() {
+                            return false;
+                        }
+                        if *hb_rx.borrow_and_update() != before {
+                            return true;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !alive {
+                    sess.close().await;
+                    return;
+                }
+                if !sess.has_pending_syn(stream_id) {
+                    return;
+                }
+                if started.elapsed() >= STREAM_SYNACK_TIMEOUT {
+                    sess.fail_pending_syn_stream(stream_id).await;
+                    return;
+                }
             }
+        });
+        if let Some(prev) = self
+            .syn_watchers
+            .lock()
+            .insert(stream_id, task.abort_handle())
+        {
+            prev.abort();
         }
 
         let open_res: io::Result<()> = {
@@ -401,13 +479,14 @@ impl Session {
             }
         };
         if let Err(e) = open_res {
+            self.cancel_syn_watcher(stream_id);
             self.streams.lock().remove(&stream_id);
-            self.cancel_syn_watcher();
             self.close().await;
             return Err(e.into());
         }
 
         if self.is_closed() {
+            self.cancel_syn_watcher(stream_id);
             self.streams.lock().remove(&stream_id);
             bail!("anytls session closed during stream open");
         }
@@ -430,6 +509,7 @@ impl Session {
     ) -> Result<()> {
         let (mut reader, writer) = tokio::io::split(io);
         let shared_padding = SharedPadding::new((*padding).clone());
+        let (heartbeat_tx, _) = tokio::sync::watch::channel(0u64);
         let session = Arc::new(Self {
             seq: 0,
             closed: AtomicBool::new(false),
@@ -437,7 +517,8 @@ impl Session {
             next_stream_id: AtomicU32::new(1),
             idle_since: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
-            syn_watcher: Mutex::new(None),
+            syn_watchers: Mutex::new(HashMap::new()),
+            heartbeat_tx,
             writer: Arc::new(AsyncMutex::new(SessionWriter {
                 writer,
                 shared_padding: shared_padding.clone(),
@@ -678,6 +759,7 @@ impl Drop for AnyTlsStream {
     fn drop(&mut self) {
         let sess = Arc::clone(&self.session);
         let sid = self.stream_id;
+        sess.cancel_syn_watcher(sid);
         sess.streams.lock().remove(&sid);
         let close_sess = self.close_session_on_drop;
         let send_fin = !self.fin_sent;
@@ -942,6 +1024,14 @@ impl SessionClient {
 
     pub fn shared_padding(&self) -> &SharedPadding {
         &self.shared_padding
+    }
+
+    pub fn idle_check_interval(&self) -> Duration {
+        self.idle_check_interval
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
     }
 
     pub fn idle_count(&self) -> usize {

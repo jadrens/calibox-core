@@ -449,7 +449,7 @@ dns:
 在 Linux 上，同时满足以下条件时，内核会接管 `systemd-resolved`：
 
 - `proxy.tun.auto-route: true`．
-- `dns.enable: true`．
+- `dns.enable: true` 或 `dns.hijack-dns: true`．
 - `/etc/resolv.conf` 指向 `127.0.0.53` 或 `127.0.0.54`．
 
-之后系统的所有查询都会发送到内置 DNS．内核通过 D-Bus 完成设置，不需要 `resolvectl`．`systemd-resolved` 重启后会重新设置，正常退出时还原．
+之后系统的所有查询都会发往 TUN 并由内核接管．内核通过 D-Bus 完成设置，不需要 `resolvectl`．`systemd-resolved` 重启后会重新设置，正常退出时还原．

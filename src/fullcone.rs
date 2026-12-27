@@ -53,6 +53,20 @@ impl Handler for PacketHandler {
             .relay_direct_tcp(client, flow, prefix, reply, meter)
             .await
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_direct_tcp_observed(
+        &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: calibox_transport::TcpReply<'_>,
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+        on_dial: &(dyn Fn(bool) + Sync),
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        self.engine
+            .relay_direct_tcp_observed(client, flow, prefix, reply, meter, on_dial)
+            .await
+    }
     fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
         Some(Arc::new(Self {
             endpoint: Some(id),

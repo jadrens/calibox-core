@@ -39,6 +39,52 @@ async fn peek_protocol_prefix<S: tokio::io::AsyncRead + Unpin>(
     Ok(())
 }
 
+struct CancelOnDrop(calibox_transport::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct ClientDialStream {
+    inner: calibox_mitm::ClientEnd,
+    _dial_cancel: CancelOnDrop,
+}
+
+impl tokio::io::AsyncRead for ClientDialStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClientDialStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relay_inspected_tcp(
     mut client: tokio::io::DuplexStream,
     dispatcher: Dispatcher,
@@ -46,6 +92,7 @@ async fn relay_inspected_tcp(
     pre: PreSniff,
     account: Option<Arc<Account>>,
     close: calibox_transport::CancellationToken,
+    dial_cancel: calibox_transport::CancellationToken,
     capture: Arc<Capture>,
     end: Arc<calibox_mitm::End>,
 ) -> Result<()> {
@@ -108,8 +155,13 @@ async fn relay_inspected_tcp(
         protocol: protocol.or_else(|| Some(calibox_sniffer::tcp_protocol(&prefix)?.as_str())),
         connection,
     };
+    let leaf = chains[0].clone();
+    let relay_buffer_size = dispatcher.relay_buffer_size;
     let connect = move || async move {
-        let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
+        let mut stream = dispatcher
+            .dial_tcp_node(&*node, flow, &leaf, &dial_cancel)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("TCP connection cancelled"))?;
         if let Some(account) = limited {
             stream = account.stream(stream);
         }
@@ -123,7 +175,7 @@ async fn relay_inspected_tcp(
         upstream.write_all(&prefix).await?;
         upstream.flush().await?;
     }
-    let buf = dispatcher.relay_buffer_size;
+    let buf = relay_buffer_size;
     tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf, buf).await?;
     Ok(())
 }
@@ -261,7 +313,11 @@ impl Handler for Engine {
         if let Some(capture) = self.capture.clone().filter(|c| c.mitm.is_active()) {
             let (client_end, bridge) = tokio::io::duplex(64 * 1024);
             let end = Arc::<calibox_mitm::End>::default();
-            let client_end = calibox_mitm::ClientEnd::new(client_end, end.clone());
+            let dial_cancel = close.child_token();
+            let client_end = ClientDialStream {
+                inner: calibox_mitm::ClientEnd::new(client_end, end.clone()),
+                _dial_cancel: CancelOnDrop(dial_cancel.clone()),
+            };
             let task_close = close.clone();
             tokio::spawn(async move {
                 let res = task_close
@@ -272,6 +328,7 @@ impl Handler for Engine {
                         pre,
                         account,
                         task_close.clone(),
+                        dial_cancel,
                         capture,
                         end,
                     ))
@@ -506,9 +563,14 @@ impl Handler for Engine {
                             let n = node.take().expect("node available");
                             let m = meter.take();
                             let stats = self.stats.clone();
+                            let dial_disp = self.dispatcher();
+                            let leaf = chains[0].clone();
+                            let dial_close = close.clone();
                             let connect = move || async move {
-                                let stream =
-                                    timeout(Duration::from_secs(15), n.connect(f)).await??;
+                                let stream = dial_disp
+                                    .dial_tcp_node(&*n, f, &leaf, &dial_close)
+                                    .await?
+                                    .ok_or_else(|| anyhow::anyhow!("TCP connection cancelled"))?;
                                 Ok(match m {
                                     Some(m) => stats.wrap_with_meter(stream, m),
                                     None => stream,
@@ -539,21 +601,28 @@ impl Handler for Engine {
                 let c = client.as_mut().expect("client available");
                 let f = flow.take().expect("flow available");
                 let n = node.take().expect("node available");
-                let Some(connect_res) = close
-                    .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
-                    .await
-                else {
-                    return Ok(());
+                let before_reply = !pending_reply.ok.is_empty();
+                let connect_res = tokio::select! {
+                    () = close.cancelled() => return Ok(()),
+                    () = calibox_transport::splice::wait_client_abort(&*c, before_reply) => {
+                        return Ok(());
+                    }
+                    res = timeout(Duration::from_secs(15), n.connect(f)) => res,
                 };
                 let mut connected = match connect_res {
-                    Ok(Ok(stream)) => stream,
+                    Ok(Ok(stream)) => {
+                        dispatcher.record_tcp_dial_result(&chains[0], true, &close);
+                        stream
+                    }
                     Ok(Err(error)) => {
+                        dispatcher.record_tcp_dial_result(&chains[0], false, &close);
                         if !pending_reply.err.is_empty() {
                             let _ = c.write_all(pending_reply.err).await;
                         }
                         return Err(error);
                     }
                     Err(error) => {
+                        dispatcher.record_tcp_dial_result(&chains[0], false, &close);
                         if !pending_reply.err.is_empty() {
                             let _ = c.write_all(pending_reply.err).await;
                         }
@@ -583,13 +652,17 @@ impl Handler for Engine {
                     let splice_meter = meter
                         .as_ref()
                         .map(|m| m as &dyn calibox_transport::splice::Meter);
+                    let on_dial = |ok: bool| {
+                        dispatcher.record_tcp_dial_result(&chains[0], ok, &close);
+                    };
                     let maybe_client = close
-                        .run_until_cancelled(n.relay_direct_tcp(
+                        .run_until_cancelled(n.relay_direct_tcp_observed(
                             c,
                             f,
                             &prefix,
                             pending_reply,
                             splice_meter,
+                            &on_dial,
                         ))
                         .await;
                     let Some(res) = maybe_client else {

@@ -182,10 +182,8 @@ fn convert_outbound(
     {
         p.insert("udp".to_owned(), json!(false));
     }
-    if matches!(kind, "vless" | "shadowsocks") {
+    if matches!(kind, "vless" | "shadowsocks" | "anytls") {
         copy(src, "tcp_fast_open", &mut p, "tfo");
-    } else if kind == "anytls" && yaml_bool(src.get("tcp_fast_open")) == Some(true) {
-        return Err("tcp_fast_open is not supported with anytls outbound".to_owned());
     }
     if object(src, "multiplex").is_some_and(|m| {
         yaml_bool(m.get("enabled")) == Some(true) && yaml_bool(m.get("padding")) == Some(true)

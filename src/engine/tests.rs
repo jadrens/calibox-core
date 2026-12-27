@@ -1007,7 +1007,7 @@ mod switch_behavior_tests {
         Ok(())
     }
 
-    async fn spawn_socks5_node(
+    pub(super) async fn spawn_socks5_node(
         dir: &std::path::Path,
         upstream: Option<(&str, u16)>,
     ) -> Result<(u16, Arc<Engine>, tokio::task::JoinHandle<Result<()>>)> {
@@ -3955,6 +3955,350 @@ route:
         let engine2 = Engine::build(&cfg, Arc::new(Native), false, Some(&engine1))?;
         assert_eq!(engine2.groups.resolve("fb")?, "n2");
         assert_eq!(Control::proxies(&engine2)["fb"]["fixed"], "n2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_tcp_mitm_capture_records_dial_outcomes_and_ignores_client_cancel() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir()?;
+        let dir_good = tempfile::tempdir()?;
+        let (good_port, _eng_good, _task_good) =
+            super::switch_behavior_tests::spawn_socks5_node(dir_good.path(), None).await?;
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let stall_port = stall_listener.local_addr()?.port();
+        let _stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = stall_listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_port = dead_listener.local_addr()?.port();
+        drop(dead_listener);
+
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let echo_port = echo.local_addr()?.port();
+        let _echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 64];
+                    if let Ok(n) = s.read(&mut b).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+mitm:
+  capture:
+    enable: true
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: stall, type: socks5, server: 127.0.0.1, port: {stall_port} }}
+  - {{ name: dead, type: socks5, server: 127.0.0.1, port: {dead_port} }}
+  - {{ name: good, type: socks5, server: 127.0.0.1, port: {good_port} }}
+groups:
+  - name: fb-cancel
+    type: fallback
+    max-failed-times: 2
+    proxies: [stall, good]
+  - name: fb-fail
+    type: fallback
+    max-failed-times: 2
+    proxies: [dead, good]
+route:
+  - DST-PORT,9999,fb-cancel
+  - MATCH,fb-fail
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+
+        // Client dropping the returned stream while `stall` is dialing must not trip `fb-cancel`.
+        for i in 0..3u16 {
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9999),
+                Origin::new("local", format!("127.0.0.1:{}", 41000 + i).parse()?),
+            );
+            let (stream, _close) = engine.open_tcp(flow).await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(engine.groups.resolve("fb-fail")?, "dead");
+        assert_eq!(engine.groups.resolve("fb-cancel")?, "stall");
+
+        // Two genuine dial failures through `relay_inspected_tcp` trip `fb-fail` to `good`.
+        for i in 0..2u16 {
+            let flow = Flow::new(
+                Target::new("127.0.0.1", echo_port),
+                Origin::new("local", format!("127.0.0.1:{}", 42000 + i).parse()?),
+            );
+            let (mut stream, _close) = engine.open_tcp(flow).await?;
+            let _ = stream.write_all(b"ping").await;
+            let mut buf = [0u8; 16];
+            let _ = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+        }
+        for _ in 0..20 {
+            if engine.groups.resolve("fb-fail")? == "good" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(engine.groups.resolve("fb-fail")?, "good");
+
+        let flow = Flow::new(
+            Target::new("127.0.0.1", echo_port),
+            Origin::new("local", "127.0.0.1:42999".parse()?),
+        );
+        let (mut stream, _close) = engine.open_tcp(flow).await?;
+        stream.write_all(b"ok").await?;
+        let mut out = [0u8; 2];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut out)).await??;
+        assert_eq!(&out, b"ok");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn relay_tcp_records_dial_outcomes_across_splice_mitm_and_dirtls() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn socket_pair() -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let a = tokio::net::TcpStream::connect(l.local_addr()?).await?;
+            let (b, _) = l.accept().await?;
+            Ok((a, b))
+        }
+
+        let dir = tempfile::tempdir()?;
+        let dir_good = tempfile::tempdir()?;
+        let (good_port, _eng_good, _task_good) =
+            super::switch_behavior_tests::spawn_socks5_node(dir_good.path(), None).await?;
+
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let stall_port = stall_listener.local_addr()?.port();
+        let _stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = stall_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_port = dead_listener.local_addr()?.port();
+        drop(dead_listener);
+
+        let dirtls_ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dirtls_ok_port = dirtls_ok_listener.local_addr()?.port();
+        let _dirtls_ok_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = dirtls_ok_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: stall, type: socks5, server: 127.0.0.1, port: {stall_port} }}
+  - {{ name: dead, type: socks5, server: 127.0.0.1, port: {dead_port} }}
+  - {{ name: good, type: socks5, server: 127.0.0.1, port: {good_port} }}
+  - name: dirtls-dead
+    type: vless
+    server: 127.0.0.1
+    port: {dead_port}
+    uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+    transport:
+      type: reality
+      config:
+        server-name: example.com
+        public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+        flow: xtls-rprx-vision
+        ext: {{ dirtls: {{ enable: true, secret: b1-test }} }}
+  - name: dirtls-live
+    type: vless
+    server: 127.0.0.1
+    port: {dirtls_ok_port}
+    uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+    transport:
+      type: reality
+      config:
+        server-name: example.com
+        public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+        flow: xtls-rprx-vision
+        ext: {{ dirtls: {{ enable: true, secret: b1-test }} }}
+groups:
+  - name: fb-stall
+    type: fallback
+    max-failed-times: 2
+    proxies: [stall, good]
+  - name: fb-copy
+    type: fallback
+    max-failed-times: 2
+    proxies: [dead, good]
+  - name: fb-dirtls-fail
+    type: fallback
+    max-failed-times: 2
+    proxies: [dirtls-dead, good]
+  - name: fb-dirtls-live
+    type: fallback
+    max-failed-times: 2
+    proxies: [dirtls-live, good]
+route:
+  - DST-PORT,9001,fb-stall
+  - DST-PORT,9002,fb-copy
+  - DST-PORT,9003,fb-dirtls-fail
+  - DST-PORT,9004,fb-dirtls-live
+  - MATCH,DIRECT
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+        let socks_reply = calibox_transport::TcpReply {
+            ok: b"OK",
+            err: b"NO",
+        };
+
+        // 1. Client self-cancel before SOCKS5 reply while `stall` is dialing must not count as dial failure.
+        for _ in 0..3 {
+            let (app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9001),
+                Origin::new("local", app.local_addr()?),
+            );
+            let eng = engine.clone();
+            let task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    accepted,
+                    flow,
+                    calibox_transport::TcpReply {
+                        ok: b"OK",
+                        err: b"NO",
+                    },
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(app);
+            let _ = timeout(Duration::from_secs(1), task).await;
+        }
+        assert_eq!(engine.groups.resolve("fb-stall")?, "stall");
+
+        // 2. CopyBidirectional path: 2 dial failures trip `fb-copy` from `dead` to `good`.
+        for _ in 0..2 {
+            let (mut app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9002),
+                Origin::new("local", app.local_addr()?),
+            );
+            assert!(engine.relay_tcp(accepted, flow, socks_reply).await.is_err());
+            let mut rep = [0u8; 2];
+            app.read_exact(&mut rep).await?;
+            assert_eq!(&rep, b"NO");
+        }
+        assert_eq!(engine.groups.resolve("fb-copy")?, "good");
+
+        // 3. DirTLS DirectRelay path: 2 dial failures trip `fb-dirtls-fail` to `good`.
+        for _ in 0..2 {
+            let (_app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9003),
+                Origin::new("local", accepted.peer_addr()?),
+            );
+            assert!(engine.relay_tcp(accepted, flow, socks_reply).await.is_err());
+        }
+        assert_eq!(engine.groups.resolve("fb-dirtls-fail")?, "good");
+
+        // 4. DirTLS DirectRelay post-dial client close must record dial success, not dial failure.
+        for _ in 0..3 {
+            let (mut app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9004),
+                Origin::new("local", accepted.peer_addr()?),
+            );
+            let eng = engine.clone();
+            let task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    accepted,
+                    flow,
+                    calibox_transport::TcpReply {
+                        ok: b"OK",
+                        err: b"NO",
+                    },
+                )
+                .await
+            });
+            let mut ok = [0u8; 2];
+            timeout(Duration::from_secs(2), app.read_exact(&mut ok)).await??;
+            assert_eq!(&ok, b"OK");
+            drop(app);
+            let _ = timeout(Duration::from_secs(2), task).await;
+        }
+        assert_eq!(engine.groups.resolve("fb-dirtls-live")?, "dirtls-live");
+
+        // 5. relay_tcp MitmCapture stage: 2 dial failures trip `fb-mitm` to `good`.
+        let dir_mitm = tempfile::tempdir()?;
+        let yaml_mitm = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+mitm:
+  capture:
+    enable: true
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: dead, type: socks5, server: 127.0.0.1, port: {dead_port} }}
+  - {{ name: good, type: socks5, server: 127.0.0.1, port: {good_port} }}
+groups:
+  - name: fb-mitm
+    type: fallback
+    max-failed-times: 2
+    proxies: [dead, good]
+route:
+  - MATCH,fb-mitm
+"#,
+            dir_mitm.path().display()
+        );
+        let cfg_mitm = Config::parse(&dir_mitm.path().join("cfg.yaml"), &yaml_mitm)?;
+        let engine_mitm = Engine::build(&cfg_mitm, Arc::new(Native), false, None)?;
+        for _ in 0..2 {
+            let (mut app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 9005),
+                Origin::new("local", app.local_addr()?),
+            );
+            let _ = app.write_all(b"raw").await;
+            assert!(
+                engine_mitm
+                    .relay_tcp(accepted, flow, socks_reply)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(engine_mitm.groups.resolve("fb-mitm")?, "good");
         Ok(())
     }
 }

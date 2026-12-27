@@ -447,7 +447,7 @@ The numbers of answer, authority and additional records in the header with `fake
 On Linux, the core configures `systemd-resolved` when all of these conditions are met:
 
 - `proxy.tun.auto-route: true` is set.
-- `dns.enable: true` is set.
+- `dns.enable: true` or `dns.hijack-dns: true` is set.
 - `/etc/resolv.conf` points to `127.0.0.53` or `127.0.0.54`.
 
-All lookups of the system then go to the built-in DNS server. The core sets this over D-Bus and does not need `resolvectl`. It applies the settings again when `systemd-resolved` restarts, and reverts them on a clean exit.
+All lookups of the system then go through the TUN interface to the core. The core sets this over D-Bus and does not need `resolvectl`. It applies the settings again when `systemd-resolved` restarts, and reverts them on a clean exit.

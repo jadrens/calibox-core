@@ -1278,6 +1278,26 @@ impl<F: FnOnce(u32)> Drop for RoutingMarkRollback<F> {
     }
 }
 
+fn build_tun_settings(
+    tun: &calibox_config::TunBinding,
+    cfg: &Config,
+    perf: calibox_config::ResolvedPerf,
+) -> calibox_tun::Config {
+    tun.options
+        .clone()
+        .with_perf(
+            perf.tun_tcp_buffer_bytes,
+            perf.relay_buffer_bytes,
+            calibox_tun::checksum::select_checksum_fn(
+                perf.checksum == calibox_config::ResolvedSimd::Simd,
+            ),
+        )
+        .with_icmp_concurrency(perf.tun_icmp_concurrency)
+        .with_dns_enabled(cfg.dns.enable)
+        .with_dns_hijack(cfg.dns.dns_hijack)
+        .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges())
+}
+
 #[async_trait::async_trait]
 impl reload::Generation for Services {
     async fn start_classified(&self, tasks: &mut reload::GenerationTasks) -> Result<()> {
@@ -1338,20 +1358,7 @@ impl reload::Generation for Services {
             servers.push(("inbound", Box::pin(service)));
         }
         if let Some(tun) = &cfg.proxy.tun {
-            let settings = tun
-                .options
-                .clone()
-                .with_perf(
-                    perf.tun_tcp_buffer_bytes,
-                    perf.relay_buffer_bytes,
-                    calibox_tun::checksum::select_checksum_fn(
-                        perf.checksum == calibox_config::ResolvedSimd::Simd,
-                    ),
-                )
-                .with_icmp_concurrency(perf.tun_icmp_concurrency)
-                .with_dns_enabled(cfg.dns.enable)
-                .with_dns_hijack(cfg.dns.enable && cfg.dns.dns_hijack)
-                .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges());
+            let settings = build_tun_settings(tun, cfg, perf);
             let name = tun.inbound.clone();
             let handler = calibox_transport::Tagged::wrap(
                 packet_handler(engine.clone(), settings.endpoint_independent_nat),
@@ -1854,5 +1861,31 @@ route: ['MATCH,DIRECT']
         assert!(exe.exists());
         assert!(keep.exists());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn tun_settings_preserve_dns_hijack_independently_of_dns_enable() {
+        for (enable, hijack) in [(true, true), (true, false), (false, true), (false, false)] {
+            let yaml = format!(
+                r#"
+dns:
+  enable: {enable}
+  hijack-dns: {hijack}
+  ns: ['1.1.1.1']
+proxy:
+  tun:
+    auto-route: true
+outbounds:
+  - {{ name: d, type: direct }}
+route:
+  - MATCH,d
+"#
+            );
+            let cfg = Config::parse(Path::new("test.yaml"), &yaml).unwrap();
+            let tun = cfg.proxy.tun.as_ref().unwrap();
+            let settings = build_tun_settings(tun, &cfg, cfg.perf.resolve());
+            assert_eq!(settings.dns_enabled, enable);
+            assert_eq!(settings.dns_hijack, hijack);
+        }
     }
 }
