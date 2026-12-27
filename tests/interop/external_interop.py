@@ -954,6 +954,7 @@ def calibox_sudoku_server_with_domain_map(
         "config": {"data-dir": str(sdir), "log-level": "debug"},
         "dns": {
             "enable": True,
+            "listen": f"{HOST}:{alloc_port()}",
             "hosts": {
                 "enable": True,
                 "use-system": False,
