@@ -28,6 +28,39 @@ tag: outbounds
         <!-- quote: yaml-reality-client -->
 ```
 
+```yaml typical dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与服务端相同
+```
+
+```yaml full dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        # 其他参数同 reality
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与服务端相同
+            max-ech: 240                        # 拼接后 ECH 载荷的最大字节数．默认：240
+            ech-overflow: reality-chrome        # reality-chrome | ignore．默认：reality-chrome
+```
+
 ```yaml typical tls
 <!-- quote: yaml-vless-outbound-typical -->
     transport:
@@ -265,7 +298,7 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以启用 DirTLS |
+| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以[启用 DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls) |
 | [`tls`](#type-tls) | 普通 TLS |
 | [`ws`](#type-ws) | WebSocket，不加密 |
 | [`wss`](#type-wss) | WebSocket 加 TLS |
