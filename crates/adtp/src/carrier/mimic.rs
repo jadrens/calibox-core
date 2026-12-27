@@ -79,7 +79,7 @@ const UDP_NO_CHECK6_RX: libc::c_int = 102;
 enum BpfAttachment {
     /// Linux 6.6+ `OwnedFd` BPF links (TCX egress + TCX ingress + optional pre-GRO XDP).
     /// Kernel automatically detaches on FD close / process exit (`SIGKILL`-proof).
-    TcxLinks { _fds: Vec<OwnedFd> },
+    TcxLinks { _fds: Vec<OwnedFd>, has_xdp: bool },
     /// Legacy Linux 5.10..6.5 `tc filter` fallback.
     LegacyTc {
         iface: String,
@@ -335,6 +335,19 @@ impl MimicCarrier {
     #[cfg(target_os = "linux")]
     pub fn interface_name(&self) -> &str {
         &self.iface
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_tcx_attached(&self) -> bool {
+        matches!(self._attachment, BpfAttachment::TcxLinks { .. })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_xdp_attached(&self) -> bool {
+        matches!(
+            self._attachment,
+            BpfAttachment::TcxLinks { has_xdp: true, .. }
+        )
     }
 }
 
@@ -771,7 +784,7 @@ fn attach_mimic_bpf(
     patch_port_in_bytes(&mut eg_insns, local_port, 1)?;
     patch_port_in_bytes(&mut in_insns, local_port, 1)?;
 
-    let tcx_attempt = (|| -> io::Result<Vec<OwnedFd>> {
+    let tcx_attempt = (|| -> io::Result<(Vec<OwnedFd>, bool)> {
         let mut fds = Vec::with_capacity(6);
         let p_eg = bpf_load_prog(BPF_PROG_TYPE_SCHED_CLS, 0, &eg_insns)?;
         let l_eg = bpf_link_create(p_eg.as_raw_fd(), ifindex, BPF_TCX_EGRESS)?;
@@ -785,6 +798,7 @@ fn attach_mimic_bpf(
         // Best-effort attach native driver XDP (runs before GRO on real NICs); if another XDP
         // program is already attached or the virtual interface lacks native XDP, TCX ingress
         // handles all packets seamlessly.
+        let mut has_xdp = false;
         if iface != "lo"
             && let Ok(xdp_sec) = extract_elf_section(elf_bytes, "xdp")
         {
@@ -795,13 +809,14 @@ fn attach_mimic_bpf(
             {
                 fds.push(l_xdp);
                 fds.push(p_xdp);
+                has_xdp = true;
             }
         }
-        Ok(fds)
+        Ok((fds, has_xdp))
     })();
 
     match tcx_attempt {
-        Ok(fds) => Ok(BpfAttachment::TcxLinks { _fds: fds }),
+        Ok((fds, has_xdp)) => Ok(BpfAttachment::TcxLinks { _fds: fds, has_xdp }),
         Err(tcx_err) => {
             // Fallback for pre-6.6 kernels: load `sch_ingress` and attach via `tc filter replace`.
             let _ = std::process::Command::new("modprobe")
@@ -1190,7 +1205,10 @@ mod tests {
             allow_udp_fallback,
             raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FALLBACK_PEERS)),
             rx: tokio::sync::Mutex::new(Rx::default()),
-            _attachment: BpfAttachment::TcxLinks { _fds: Vec::new() },
+            _attachment: BpfAttachment::TcxLinks {
+                _fds: Vec::new(),
+                has_xdp: false,
+            },
         }
     }
 

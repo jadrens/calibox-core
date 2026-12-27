@@ -234,8 +234,15 @@ jobs:
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       # The tests of the Fake-TCP carriers bring their own network, which the image forbids too.
+      # Preload tun and nf_tables modules in init_net because unprivileged user namespaces cannot
+      # trigger kernel module autoloading on fresh runners.
       - name: Allow unprivileged namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: |
+          for mod in tun nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
+            sudo modprobe "$mod" 2>/dev/null || true
+          done
+          sudo chmod 0666 /dev/net/tun
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build
         run: cargo test ${{ matrix.packages }} --locked --no-run
       - name: Test
@@ -251,7 +258,7 @@ jobs:
         if: ${{ !cancelled() && matrix.serial }}
         run: cargo test ${{ matrix.packages }} --test '*' --locked --no-fail-fast -- --test-threads=1
 
-  # Ignored tests that need root and their own network: TUN routes, nftables, TPROXY and TCP congestion control.
+  # Ignored tests that need root and their own network: TUN routes, nftables, TPROXY, TCP congestion control and eBPF.
   netns:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -266,20 +273,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref_name == 'main' }}
+      - name: Preload network and nf_tables kernel modules
+        run: |
+          for mod in tun veth nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_tproxy nft_socket nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
+            sudo modprobe "$mod" 2>/dev/null || true
+          done
+          sudo chmod 0666 /dev/net/tun
       - name: Build
         run: |
-          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound -p calibox-ss --test tcp_congestion -p calibox-lfp --test gateway --locked --no-run --message-format=json |
+          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound -p calibox-ss --test tcp_congestion -p calibox-lfp --test gateway -p calibox-adtp --test netns --locked --no-run --message-format=json |
             jq -r 'select(.executable != null) | .executable' > tests.txt
           cat tests.txt
-          [ "$(wc -l < tests.txt)" = 4 ]
+          [ "$(wc -l < tests.txt)" = 5 ]
       - name: Test
         run: |
           sudo modprobe tcp_bbr
           failed=0
           while read -r test; do
+            ran=0
             for name in $("$test" --ignored --list --format terse | sed -n 's/: test$//p'); do
-              sudo unshare --net sh -c 'ip link set lo up && exec "$@"' sh "$test" --ignored --exact "$name" --show-output || failed=1
+              ran=$((ran + 1))
+              sudo --preserve-env=CI unshare --net sh -c 'ip link set lo up && exec "$@"' sh "$test" --ignored --exact "$name" --show-output || failed=1
             done
+            if [ "$ran" -eq 0 ]; then
+              echo "no ignored netns tests executed in $test" >&2
+              failed=1
+            fi
           done < tests.txt
           exit $failed
 
@@ -362,7 +381,12 @@ jobs:
           save-if: false
       - name: Repeat
         run: |
+          for mod in tun nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
+            sudo modprobe "$mod" 2>/dev/null || true
+          done
+          sudo chmod 0666 /dev/net/tun
           sudo sysctl -qw net.ipv4.ping_group_range="0 2147483647"
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
           cargo test -p "$PACKAGE" --locked --no-run
           failed=0
           for i in $(seq "$COUNT"); do
