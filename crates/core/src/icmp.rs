@@ -1099,6 +1099,8 @@ mod tests {
                 crate::net::set_outbound_interface(None, None);
             }
         }
+        // Sockets of other tests cannot connect while this index is set.
+        let _lock = crate::net::PRESSURE_LOCK.lock().await;
         let _guard = ResetOutbound;
         crate::net::set_outbound_interface(Some(u32::MAX - 11), Some(u32::MAX - 11));
         assert!(
