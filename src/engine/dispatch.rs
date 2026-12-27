@@ -1,13 +1,16 @@
 use super::{Dispatcher, PreSniff};
 use crate::accounting::Account;
+use crate::capture::Capture;
 use crate::platform::{Inspect, Platform, SOCKETS_HAVE_IDS};
-use crate::stats::{Decision, Relookup};
+use crate::stats::{Decision, Relookup, Seen};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{FindMode, Level, Mode};
 use calibox_dns::Resolver;
+use calibox_mitm::{ConnectionGuard, End};
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
 use calibox_transport::{Flow, Handler, Host, Path, Stream};
+use serde_json::json;
 use std::{
     pin::Pin,
     sync::{
@@ -60,6 +63,15 @@ async fn resolve_route_ip(dns: &Resolver, domain: &str, port: u16) -> Option<std
         .ok()?
         .first()
         .map(|addr| addr.ip().to_canonical())
+}
+
+fn captured_target(flow: &Flow, network: &str) -> String {
+    let host = flow.target.host.to_string();
+    match network {
+        "icmp" => host,
+        _ if host.contains(':') => format!("[{host}]:{}", flow.target.port),
+        _ => format!("{host}:{}", flow.target.port),
+    }
 }
 
 /// Finds the owner of the socket of one connection.
@@ -271,6 +283,16 @@ impl Dispatcher {
         let (socket, process) = if self.stats.flags().apps {
             // Each connection is counted for its app.
             (FindMode::Always, FindMode::Always)
+        } else if self.captures().is_some() {
+            // The capture shows where each connection comes from.
+            let search = |mode| match mode {
+                FindMode::Off => FindMode::Off,
+                _ => FindMode::Always,
+            };
+            (
+                search(self.find.find_socket),
+                search(self.routing.load().process),
+            )
         } else {
             (self.find.find_socket, self.routing.load().process)
         };
@@ -687,9 +709,16 @@ impl Dispatcher {
             }
             calibox_webapi::monitor::route(network, &flow.origin.client.inbound, name);
         }
+        let seen = Seen {
+            gid: owner.gid,
+            mark: owner.mark,
+            protocol,
+            ip: route_ip,
+        };
         Ok(Decision {
             chains,
             rule,
+            seen,
             process: owner.name,
             path: owner.path,
             uid: owner.uid,
@@ -716,6 +745,86 @@ impl Dispatcher {
         account.check()?;
         decision.user_name = Some(account.name().into());
         Ok(Some(account.clone()))
+    }
+
+    /// Where a connection comes from and where it goes, for the capture.
+    pub(super) fn captured_connection(
+        &self,
+        capture: &Capture,
+        flow: &Flow,
+        decision: &Decision,
+        network: &'static str,
+        end: Arc<End>,
+    ) -> ConnectionGuard {
+        let seen = decision.seen;
+        let system = seen.ip.and_then(|ip| self.router.autonomous_system(ip));
+        let (asn, as_name) = system.unzip();
+        let rule = decision.rule.as_ref().map(|rule| match &*rule.payload {
+            "" => rule.kind.clone(),
+            payload => format!("{}:{payload}", rule.kind),
+        });
+        let metadata = crate::capture::object(json!({
+            "inbound": flow.origin.client.inbound,
+            "outbound": decision.chains.first(),
+            "chains": decision.chains,
+            "rule": rule,
+            "user": decision.user_name.as_deref(),
+            "process": decision.process,
+            "process_path": decision.path,
+            "uid": decision.uid,
+            "gid": seen.gid,
+            "mark": seen.mark,
+            "protocol": seen.protocol,
+            "destination_ip": seen.ip,
+            "asn": asn,
+            "as_name": as_name.flatten(),
+        }));
+        ConnectionGuard::new(
+            capture.store().clone(),
+            network,
+            flow.origin.client.source.to_string(),
+            captured_target(flow, network),
+            metadata,
+            end,
+        )
+    }
+
+    /// The same for a query that calibox answers itself.
+    pub(super) async fn captured_query(
+        &self,
+        capture: &Capture,
+        flow: &Flow,
+        network: &'static str,
+        end: Arc<End>,
+    ) -> ConnectionGuard {
+        let source = flow.origin.client.source;
+        let original = flow.target.host.ip();
+        let original = original.map(|ip| std::net::SocketAddr::new(ip, flow.target.port));
+        let search = OwnerSearch {
+            platform: self.platform.clone(),
+            source,
+            peer: self.client_peer(flow, original),
+            network,
+            allowed: self.lookup_wanted(OwnerLookup::ALL),
+        };
+        let found = search.find(self.lookup_wanted(OwnerLookup::default()));
+        let owner = found.await.map(|(_, owner)| owner).unwrap_or_default();
+        let metadata = crate::capture::object(json!({
+            "inbound": flow.origin.client.inbound,
+            "process": owner.name,
+            "process_path": owner.path,
+            "uid": owner.uid,
+            "gid": owner.gid,
+            "mark": owner.mark,
+        }));
+        ConnectionGuard::new(
+            capture.store().clone(),
+            network,
+            source.to_string(),
+            captured_target(flow, network),
+            metadata,
+            end,
+        )
     }
 
     fn flow_qos(&self, decision: &Decision) -> Option<calibox_qos::FlowQos> {
@@ -929,6 +1038,16 @@ impl Dispatcher {
         let relookup = decision.relookup.clone();
         // Only matters for DIRECT, which gets the address if there is a choice.
         let preserve_dest = is_fake_ip || (relookup.is_none() && flow.target.host.ip().is_none());
+        let captured = self.captures().map(|capture| {
+            let end = Arc::default();
+            let connection = self.captured_connection(capture, &flow, &decision, "udp", end);
+            let host = decision.sniff_host.clone();
+            (
+                connection,
+                decision.seen.protocol,
+                host.unwrap_or_else(|| flow.target.host.to_string()),
+            )
+        });
         let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
             &decision.chains,
@@ -1018,6 +1137,16 @@ impl Dispatcher {
                     session = self.stats.wrap_udp_with_meter(session, m);
                 }
             }
+        }
+        if let Some((connection, protocol, host)) = captured {
+            session = Box::new(crate::capture::CapturedUdp::new(
+                session,
+                self.sniffer.clone(),
+                connection,
+                protocol,
+                host,
+                flow.target.port,
+            ));
         }
         // Outermost, so datagrams dropped by the shaper are neither metered nor billed.
         if let Some(qos) = qos {

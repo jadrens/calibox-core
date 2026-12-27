@@ -1137,11 +1137,13 @@ dns:                                            # Built-in Fake-IP DNS service a
 #     - 'http-response ^https?://api\.example\.com/ "vip":false "vip":true' # Example: response body replacement
 #   # module-files: ['./modules/adblock.sgmodule'] # [optional] List of external .sgmodule / .conf module file paths to load
 
-# capture:                                      # [optional] HTTP / MITM HTTPS message ring-buffer capture (can also be toggled live via PATCH /capture/status)
+# capture:                                      # [optional] Records all connections (can also be toggled live via PATCH /capture/status)
 #   enable: false                               # Enable message capture by default (default false)
 #   persist: true                               # Save records to capture.db (default true)
-#   max-entries: 500                            # Max sessions kept in memory / capture store (1..=10000, default 500)
+#   max-entries: 2000                            # Max sessions kept in memory / capture store (1..=10000, default 2000)
 #   max-body-size: 65536                        # Truncation limit in bytes per recorded request or response body (0..=4194304, default 64 KiB)
+#   max-connection-size: 1048576                # Bytes of content saved per connection (0 saves none, default 1 MiB)
+#   max-size: 536870912                         # Bytes on disk for all content (default 512 MiB)
 
 groups:                                         # Policy group list (nested references allowed; circular dependencies forbidden)
   - name: default                               # Group name (referenced by route rules or other groups)

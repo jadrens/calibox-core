@@ -719,6 +719,9 @@ impl Engine {
             routing,
             pipeline,
             sniffer,
+            capture: mitm
+                .clone()
+                .map(|mitm| Arc::new(crate::capture::Capture::new(mitm))),
             mitm,
             disabled_nodes,
             capabilities: calibox_transport::privilege::Capabilities::all(),

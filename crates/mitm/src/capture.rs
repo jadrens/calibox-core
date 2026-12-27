@@ -1,26 +1,44 @@
-use crate::config::{MAX_CAPTURE_BODY_SIZE, MAX_CAPTURE_ENTRIES};
-use anyhow::{Context, Result};
+mod connection;
+mod db;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use connection::current;
+pub use connection::{
+    CapturedConnection, ClientEnd, ConnectionGuard, End, PacketCapture, Side, Watched,
+    in_connection,
+};
+pub use db::CapturePersistStats;
+
+use crate::config::{CaptureConfig, MAX_CAPTURE_BODY_SIZE, MAX_CAPTURE_ENTRIES};
+use anyhow::Result;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use db::{Database, Op, Place};
 use parking_lot::RwLock;
-use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 const BROADCAST_CAPACITY: usize = 512;
-const WRITER_QUEUE_CAPACITY: usize = 4096;
-const MAX_INMEM_FRAMES_PER_EXCHANGE: usize = 2048;
-/// Frames persisted per exchange. Only this many are loaded back on startup,
-/// so storing more would just grow capture.db without bound.
-const MAX_PERSISTED_FRAMES_PER_EXCHANGE: u64 = MAX_INMEM_FRAMES_PER_EXCHANGE as u64;
-/// Queued writes committed in one SQLite transaction.
-const WRITER_BATCH: usize = 256;
-const PERSIST_WARN_INTERVAL: Duration = Duration::from_secs(30);
+/// Subscribers get at most this much of a payload. The rest is in the frame list.
+const MAX_BROADCAST_PAYLOAD: usize = 16 * 1024;
+const MAX_FRAMES_PER_PAGE: usize = 2048;
+/// Frames of one record whose content is kept.
+const MAX_FRAMES: u64 = 16 * 1024;
+/// All content, if it cannot be saved to a file.
+const MAX_MEMORY: u64 = 16 * 1024 * 1024;
+/// How often subscribers hear of the growing size of a connection.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The methods of records that are not HTTP. Their sizes grow with each frame.
+pub const STREAM: &str = "STREAM";
+pub const DATAGRAM: &str = "DATAGRAM";
 
 pub fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -74,7 +92,21 @@ impl RewriteDiff {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A frame to record.
+#[derive(Clone, Debug, Default)]
+pub struct NewFrame<'a> {
+    pub direction: &'static str,
+    pub protocol_tag: String,
+    pub opcode: Option<String>,
+    pub fin: Option<bool>,
+    pub summary: String,
+    /// The original length. `payload` can be shorter.
+    pub length: usize,
+    pub payload: &'a [u8],
+    pub text_preview: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CapturedFrame {
     pub exchange_id: u64,
     pub seq: u64,
@@ -87,6 +119,8 @@ pub struct CapturedFrame {
     pub fin: Option<bool>,
     pub summary: String,
     pub length: usize,
+    /// Empty in the database, which has the bytes themselves.
+    #[serde(default)]
     pub payload_base64: String,
     pub text_preview: Option<String>,
 }
@@ -100,7 +134,8 @@ pub struct CaptureFramesPage {
     pub frames: Vec<CapturedFrame>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// What the memory keeps of each record.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CaptureSummary {
     pub id: u64,
     pub timestamp: String,
@@ -116,65 +151,98 @@ pub struct CaptureSummary {
     pub matched_rules: Vec<String>,
     pub request_size: usize,
     pub response_size: usize,
+    /// All frames, also those without saved content.
     pub frame_count: usize,
+    /// Bytes of content that were saved.
+    pub captured_size: u64,
+    /// Whether content is missing because of `max-connection-size`.
+    pub limited: bool,
+    pub connection: Option<CapturedConnection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CapturedExchange {
-    pub id: u64,
-    pub timestamp: String,
-    pub protocol: String,
-    pub method: String,
-    pub scheme: String,
-    pub host: String,
-    pub url: String,
-    pub status: u16,
-    pub duration_ms: u64,
-    pub mitm: bool,
-    pub rewritten: bool,
-    pub matched_rules: Vec<String>,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CapturedDetail {
     pub request_headers: Vec<(String, String)>,
     pub response_headers: Vec<(String, String)>,
-    pub request_body: Option<String>,
-    pub request_body_encoding: String,
-    pub request_body_truncated: bool,
-    pub response_body: Option<String>,
-    pub response_body_encoding: String,
-    pub response_body_truncated: bool,
-    pub request_size: usize,
-    pub response_size: usize,
-    pub frame_count: usize,
+    pub request_body: CapturedBody,
+    pub response_body: CapturedBody,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rewrite_diff: Option<RewriteDiff>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
-    pub error: Option<String>,
 }
 
-impl CapturedExchange {
-    pub fn summary(&self) -> CaptureSummary {
-        CaptureSummary {
-            id: self.id,
-            timestamp: self.timestamp.clone(),
-            protocol: self.protocol.clone(),
-            method: self.method.clone(),
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            url: self.url.clone(),
-            status: self.status,
-            duration_ms: self.duration_ms,
-            mitm: self.mitm,
-            rewritten: self.rewritten,
-            matched_rules: self.matched_rules.clone(),
-            request_size: self.request_size,
-            response_size: self.response_size,
-            frame_count: self.frame_count,
-            metadata: self.metadata.clone(),
-            error: self.error.clone(),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedBody {
+    pub data: Option<String>,
+    /// `utf8`, `base64` or `none`.
+    pub encoding: String,
+    pub truncated: bool,
+}
+
+impl Default for CapturedBody {
+    fn default() -> Self {
+        Self {
+            data: None,
+            encoding: "none".to_owned(),
+            truncated: false,
         }
+    }
+}
+
+impl CapturedBody {
+    fn len(&self) -> u64 {
+        self.data.as_ref().map_or(0, String::len) as u64
+    }
+
+    fn omit(&mut self) {
+        if self.data.is_some() {
+            *self = Self {
+                truncated: true,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CapturedExchange {
+    pub summary: CaptureSummary,
+    pub detail: CapturedDetail,
+}
+
+impl Serialize for CapturedExchange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Flat<'a> {
+            #[serde(flatten)]
+            summary: &'a CaptureSummary,
+            request_headers: &'a [(String, String)],
+            request_body: Option<&'a str>,
+            request_body_encoding: &'a str,
+            request_body_truncated: bool,
+            response_headers: &'a [(String, String)],
+            response_body: Option<&'a str>,
+            response_body_encoding: &'a str,
+            response_body_truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rewrite_diff: Option<&'a RewriteDiff>,
+        }
+        let detail = &self.detail;
+        Flat {
+            summary: &self.summary,
+            request_headers: &detail.request_headers,
+            request_body: detail.request_body.data.as_deref(),
+            request_body_encoding: &detail.request_body.encoding,
+            request_body_truncated: detail.request_body.truncated,
+            response_headers: &detail.response_headers,
+            response_body: detail.response_body.data.as_deref(),
+            response_body_encoding: &detail.response_body.encoding,
+            response_body_truncated: detail.response_body.truncated,
+            rewrite_diff: detail.rewrite_diff.as_ref(),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -182,7 +250,12 @@ impl CapturedExchange {
 pub struct CaptureQuery {
     pub q: Option<String>,
     pub search: Option<String>,
+    /// One or more, separated by commas.
     pub protocol: Option<String>,
+    pub network: Option<String>,
+    /// Part of the name or the path.
+    pub process: Option<String>,
+    pub connection_id: Option<u64>,
     pub host: Option<String>,
     pub method: Option<String>,
     pub status: Option<u16>,
@@ -192,159 +265,174 @@ pub struct CaptureQuery {
     pub limit: Option<usize>,
 }
 
-enum WriteOp {
-    InsertExchange {
-        started_at: i64,
-        exchange: Box<CapturedExchange>,
-    },
-    UpdateExchange {
-        id: u64,
-        duration_ms: u64,
-        request_size: usize,
-        response_size: usize,
-        protocol: Option<String>,
-        metadata: Option<Value>,
-        error: Option<String>,
-    },
-    InsertFrame(CapturedFrame),
-    /// A frame beyond the persisted cap: only the counter is updated.
-    CountFrame(u64),
-    /// Wakes the writer so it notices a bumped clear generation.
-    Clear,
-    Flush(mpsc::SyncSender<()>),
+/// New values of a record. The others stay as they are.
+#[derive(Clone, Debug, Default)]
+pub struct Update {
+    pub duration_ms: Option<u64>,
+    /// Of the request and the response.
+    pub sizes: Option<(usize, usize)>,
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    /// Added to what is there.
+    pub metadata: Option<Map<String, Value>>,
 }
 
-struct QueuedOp {
-    /// Clear generation the op belongs to; older generations are discarded.
-    generation: u64,
-    op: WriteOp,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureLimits {
+    pub entries: usize,
+    /// Of each HTTP body and each WebSocket message.
+    pub body: usize,
+    /// All content of a connection. 0 keeps none.
+    pub connection: u64,
+    /// All content.
+    pub total: u64,
 }
 
-/// State shared between the store and its SQLite writer thread.
+impl From<&CaptureConfig> for CaptureLimits {
+    fn from(config: &CaptureConfig) -> Self {
+        Self {
+            entries: config.max_entries.clamp(1, MAX_CAPTURE_ENTRIES),
+            body: config.max_body_size.min(MAX_CAPTURE_BODY_SIZE),
+            connection: config.max_connection_size,
+            total: config.max_size,
+        }
+    }
+}
+
+struct Entry {
+    summary: CaptureSummary,
+    /// Frames with saved content.
+    stored: u64,
+    reported: Instant,
+}
+
 #[derive(Default)]
-struct WriterShared {
-    /// Bumped by `clear()`. The writer wipes the database when it sees a new
-    /// value, so a clear is never lost even when the queue is full.
-    generation: AtomicU64,
-    dropped: AtomicU64,
-    failed: AtomicU64,
-    last_drop_warn_ms: AtomicU64,
+struct State {
+    /// Sorted by ID.
+    entries: VecDeque<Entry>,
+    /// The content of all entries.
+    size: u64,
+    /// The content of the open connections that have records.
+    connections: HashMap<u64, u64>,
 }
 
-/// Counters for captures that reached memory but not capture.db.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct CapturePersistStats {
-    /// Writes dropped because the writer queue was full or the writer is gone.
-    pub dropped_writes: u64,
-    /// SQLite statements that failed.
-    pub failed_writes: u64,
+impl State {
+    fn position(&self, id: u64) -> Option<usize> {
+        self.entries
+            .binary_search_by_key(&id, |entry| entry.summary.id)
+            .ok()
+    }
+
+    /// Reserves space for the content of a connection.
+    fn reserve(&mut self, connection: Option<u64>, want: u64, limit: u64) -> u64 {
+        let used = connection.and_then(|id| self.connections.get_mut(&id));
+        let allowed = want.min(limit.saturating_sub(used.as_deref().copied().unwrap_or(0)));
+        if let Some(used) = used {
+            *used += allowed;
+        }
+        self.size += allowed;
+        allowed
+    }
+
+    /// Removes the oldest records above the limits. Returns the first ID that is left.
+    fn evict(&mut self, limits: CaptureLimits) -> Option<u64> {
+        let mut evicted = false;
+        while self.entries.len() > limits.entries
+            || self.size > limits.total && self.entries.len() > 1
+        {
+            let entry = self.entries.pop_front()?;
+            self.size = self.size.saturating_sub(entry.summary.captured_size);
+            evicted = true;
+        }
+        evicted.then(|| self.entries.front().map(|entry| entry.summary.id))?
+    }
 }
 
-struct InMemoryState {
-    entries: VecDeque<CapturedExchange>,
-    frames: HashMap<u64, Vec<CapturedFrame>>,
-    frame_seq: HashMap<u64, u64>,
+/// The records. A reload keeps them.
+struct Records {
+    next_id: AtomicU64,
+    next_connection: AtomicU64,
+    state: RwLock<State>,
+    events: broadcast::Sender<String>,
+    database: Database,
+}
+
+impl Records {
+    fn open(place: Place, limits: CaptureLimits) -> Result<Self> {
+        let (database, stored) = Database::open(place, limits.entries)?;
+        let mut state = State::default();
+        for (summary, frames) in stored {
+            let Ok(mut summary) = serde_json::from_str::<CaptureSummary>(&summary) else {
+                continue;
+            };
+            if let Some(connection) = &mut summary.connection {
+                connection.ended_ms.get_or_insert_with(now_epoch_ms);
+            }
+            state.size += summary.captured_size;
+            state.entries.push_back(Entry {
+                summary,
+                stored: frames,
+                reported: Instant::now(),
+            });
+        }
+        state.evict(limits);
+        let last = state.entries.back().map_or(0, |entry| entry.summary.id);
+        let connections = state
+            .entries
+            .iter()
+            .filter_map(|e| e.summary.connection.as_ref());
+        let last_connection = connections.map(|connection| connection.id).max();
+        if let Some(first) = state.entries.front() {
+            database.evict_before(first.summary.id);
+            database.wake();
+        }
+        Ok(Self {
+            next_id: AtomicU64::new(last + 1),
+            next_connection: AtomicU64::new(last_connection.unwrap_or(0) + 1),
+            state: RwLock::new(state),
+            events: broadcast::channel(BROADCAST_CAPACITY).0,
+            database,
+        })
+    }
 }
 
 pub struct CaptureStore {
     enabled: AtomicBool,
-    max_entries: usize,
-    max_capture_body: usize,
-    next_id: AtomicU64,
-    state: RwLock<InMemoryState>,
-    tx: broadcast::Sender<CaptureSummary>,
-    json_tx: broadcast::Sender<String>,
-    writer: Option<mpsc::SyncSender<QueuedOp>>,
-    shared: Arc<WriterShared>,
+    limits: CaptureLimits,
+    max_connection: AtomicU64,
+    records: Arc<Records>,
 }
 
 impl CaptureStore {
-    pub fn new(enabled: bool, max_entries: usize, max_capture_body: usize) -> Self {
-        let max_entries = max_entries.clamp(1, MAX_CAPTURE_ENTRIES);
-        let max_capture_body = max_capture_body.min(MAX_CAPTURE_BODY_SIZE);
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let (json_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+    /// `previous` is the store before a reload, which goes on with the same records.
+    pub fn open(config: &CaptureConfig, dir: &Path, previous: Option<&Self>) -> Result<Self> {
+        let place = if config.persist {
+            Place::File(dir.join("capture.db"))
+        } else {
+            Place::Temporary(dir.join("capture.tmp.db"))
+        };
+        let limits = CaptureLimits::from(config);
+        let records = match previous.filter(|store| store.records.database.place == place) {
+            Some(store) => store.records.clone(),
+            None => Arc::new(Records::open(place, limits)?),
+        };
+        Ok(Self::with_records(config.enable, limits, records))
+    }
+
+    /// Keeps little, because everything is in the memory.
+    pub fn in_memory(enabled: bool, mut limits: CaptureLimits) -> Result<Self> {
+        limits.total = limits.total.min(MAX_MEMORY);
+        let records = Arc::new(Records::open(Place::Memory, limits)?);
+        Ok(Self::with_records(enabled, limits, records))
+    }
+
+    fn with_records(enabled: bool, limits: CaptureLimits, records: Arc<Records>) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
-            max_entries,
-            max_capture_body,
-            next_id: AtomicU64::new(1),
-            state: RwLock::new(InMemoryState {
-                entries: VecDeque::with_capacity(max_entries.min(1024)),
-                frames: HashMap::new(),
-                frame_seq: HashMap::new(),
-            }),
-            tx,
-            json_tx,
-            writer: None,
-            shared: Arc::default(),
+            limits,
+            max_connection: AtomicU64::new(limits.connection),
+            records,
         }
-    }
-
-    /// Takes over the records of `previous`, so that a reload keeps them without capture.db.
-    pub(crate) fn adopt(&self, previous: &Self) {
-        let mut next = {
-            let state = previous.state.read();
-            InMemoryState {
-                entries: state.entries.clone(),
-                frames: state.frames.clone(),
-                frame_seq: state.frame_seq.clone(),
-            }
-        };
-        while next.entries.len() > self.max_entries {
-            if let Some(evicted) = next.entries.pop_front() {
-                next.frames.remove(&evicted.id);
-                next.frame_seq.remove(&evicted.id);
-            }
-        }
-        self.next_id
-            .store(previous.next_id.load(Ordering::Relaxed), Ordering::Relaxed);
-        *self.state.write() = next;
-    }
-
-    pub(crate) fn is_in_memory(&self) -> bool {
-        self.writer.is_none()
-    }
-
-    pub fn open(
-        enabled: bool,
-        max_entries: usize,
-        max_capture_body: usize,
-        db_path: &Path,
-    ) -> Result<Self> {
-        let max_entries = max_entries.clamp(1, MAX_CAPTURE_ENTRIES);
-        let max_capture_body = max_capture_body.min(MAX_CAPTURE_BODY_SIZE);
-        let conn = open_capture_db(db_path)?;
-
-        let (entries, frames, frame_seq, max_id) = load_initial_from_db(&conn, max_entries)?;
-
-        let (op_tx, op_rx) = mpsc::sync_channel::<QueuedOp>(WRITER_QUEUE_CAPACITY);
-        let retention = max_entries;
-        let shared = Arc::new(WriterShared::default());
-        let writer_shared = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("calibox-capture-db".into())
-            .spawn(move || run_db_writer(conn, op_rx, retention, writer_shared))
-            .context("failed to spawn capture.db writer thread")?;
-
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let (json_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-
-        Ok(Self {
-            enabled: AtomicBool::new(enabled),
-            max_entries,
-            max_capture_body,
-            next_id: AtomicU64::new(max_id.saturating_add(1)),
-            state: RwLock::new(InMemoryState {
-                entries,
-                frames,
-                frame_seq,
-            }),
-            tx,
-            json_tx,
-            writer: Some(op_tx),
-            shared,
-        })
     }
 
     #[inline]
@@ -361,405 +449,417 @@ impl CaptureStore {
         self.enabled.store(enabled, Ordering::Release);
     }
 
-    pub fn max_entries(&self) -> usize {
-        self.max_entries
+    pub fn limits(&self) -> CaptureLimits {
+        CaptureLimits {
+            connection: self.max_connection.load(Ordering::Relaxed),
+            ..self.limits
+        }
+    }
+
+    /// Also applies to open connections.
+    pub fn set_max_connection_size(&self, size: u64) {
+        self.max_connection.store(size, Ordering::Relaxed);
     }
 
     pub fn max_capture_body(&self) -> usize {
-        self.max_capture_body
+        self.limits.body
     }
 
     pub fn len(&self) -> usize {
-        self.state.read().entries.len()
+        self.records.state.read().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.read().entries.is_empty()
+        self.len() == 0
     }
 
-    /// Writes that did not make it into capture.db since startup.
+    /// Bytes of content.
+    pub fn size(&self) -> u64 {
+        self.records.state.read().size
+    }
+
     pub fn persist_stats(&self) -> CapturePersistStats {
-        CapturePersistStats {
-            dropped_writes: self.shared.dropped.load(Ordering::Relaxed),
-            failed_writes: self.shared.failed.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Queues a write without blocking the proxy path. Drops are counted and
-    /// reported at most once per `PERSIST_WARN_INTERVAL`.
-    fn enqueue(&self, generation: u64, op: WriteOp) {
-        let Some(writer) = &self.writer else {
-            return;
-        };
-        if writer.try_send(QueuedOp { generation, op }).is_ok() {
-            return;
-        }
-        let dropped = self.shared.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        let now = now_epoch_ms().max(0) as u64;
-        let last = self.shared.last_drop_warn_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) >= PERSIST_WARN_INTERVAL.as_millis() as u64
-            && self
-                .shared
-                .last_drop_warn_ms
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            tracing::warn!(
-                dropped,
-                "capture.db writer cannot keep up; persisted captures are incomplete"
-            );
-        }
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<CaptureSummary> {
-        self.tx.subscribe()
+        self.records.database.stats()
     }
 
     pub fn subscribe_json(&self) -> broadcast::Receiver<String> {
-        self.json_tx.subscribe()
+        self.records.events.subscribe()
     }
 
-    pub fn encode_body(&self, bytes: &[u8]) -> (Option<String>, String, bool) {
-        encode_body_capped(bytes, self.max_capture_body)
+    pub fn encode_body(&self, bytes: &[u8]) -> CapturedBody {
+        let (data, encoding, truncated) = encode_body_capped(bytes, self.limits.body);
+        CapturedBody {
+            data,
+            encoding,
+            truncated,
+        }
     }
 
-    pub fn encode_frame_payload(&self, bytes: &[u8]) -> (String, Option<String>) {
-        let cap = bytes.len().min(self.max_capture_body.max(1));
-        let slice = &bytes[..cap];
-        let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
-        let text_preview = extract_text_preview(slice, 256);
-        (b64, text_preview)
+    pub(crate) fn next_connection(&self) -> u64 {
+        self.records.next_connection.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn record(&self, mut exchange: CapturedExchange) -> u64 {
-        let started_at = now_epoch_ms();
-        let mut summary = exchange.summary();
-        let (id, persisted_exchange, generation) = {
-            let mut state = self.state.write();
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            exchange.id = id;
-            summary.id = id;
-            while state.entries.len() >= self.max_entries {
-                if let Some(evicted) = state.entries.pop_front() {
-                    state.frames.remove(&evicted.id);
-                    state.frame_seq.remove(&evicted.id);
+    fn publish(&self, message: impl FnOnce() -> Value) {
+        if self.records.events.receiver_count() > 0 {
+            let _ = self.records.events.send(message().to_string());
+        }
+    }
+
+    fn publish_summary(&self, summary: &CaptureSummary) {
+        self.publish(|| json!({"type": "exchange", "data": summary}));
+    }
+
+    /// Returns the ID.
+    pub fn record(&self, exchange: CapturedExchange) -> u64 {
+        let CapturedExchange {
+            mut summary,
+            mut detail,
+        } = exchange;
+        let limits = self.limits();
+        let database = &self.records.database;
+        let generation = {
+            let mut state = self.records.state.write();
+            summary.id = self.records.next_id.fetch_add(1, Ordering::Relaxed);
+            let connection = summary.connection.as_ref().map(|connection| connection.id);
+            if let Some(id) = connection {
+                state.connections.entry(id).or_insert(0);
+            }
+            for body in [&mut detail.request_body, &mut detail.response_body] {
+                let size = body.len();
+                let used = connection.and_then(|id| state.connections.get(&id).copied());
+                if used.unwrap_or(0).saturating_add(size) > limits.connection {
+                    body.omit();
+                    summary.limited |= size > 0;
+                } else {
+                    summary.captured_size += state.reserve(connection, size, limits.connection);
                 }
             }
-            let cloned = self.writer.is_some().then(|| Box::new(exchange.clone()));
-            state.entries.push_back(exchange);
-            // Read under the state lock so it is consistent with `clear()`.
-            (id, cloned, self.shared.generation.load(Ordering::Acquire))
-        };
-        if let Some(ex) = persisted_exchange {
-            self.enqueue(
-                generation,
-                WriteOp::InsertExchange {
-                    started_at,
-                    exchange: ex,
-                },
-            );
-        }
-        if self.json_tx.receiver_count() > 0 {
-            let envelope = json!({
-                "type": "exchange",
-                "data": &summary,
+            state.entries.push_back(Entry {
+                summary: summary.clone(),
+                stored: 0,
+                reported: Instant::now(),
             });
-            if let Ok(serialized) = serde_json::to_string(&envelope) {
-                let _ = self.json_tx.send(serialized);
+            if let Some(first) = state.evict(limits) {
+                database.evict_before(first);
             }
-        }
-        let _ = self.tx.send(summary);
-        id
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_exchange(
-        &self,
-        id: u64,
-        duration_ms: u64,
-        request_size: usize,
-        response_size: usize,
-        protocol: Option<String>,
-        metadata: Option<Value>,
-        error: Option<String>,
-    ) {
-        let (updated_summary, generation) = {
-            let mut state = self.state.write();
-            let generation = self.shared.generation.load(Ordering::Acquire);
-            let summary = if let Ok(idx) = state.entries.binary_search_by_key(&id, |e| e.id) {
-                let entry = &mut state.entries[idx];
-                entry.duration_ms = duration_ms;
-                entry.request_size = request_size;
-                entry.response_size = response_size;
-                if let Some(proto) = &protocol {
-                    entry.protocol = proto.clone();
-                    entry.scheme = proto.clone();
-                }
-                if let Some(meta) = &metadata {
-                    entry.metadata = Some(meta.clone());
-                }
-                if let Some(err) = &error {
-                    entry.error = Some(err.clone());
-                }
-                Some(entry.summary())
-            } else {
-                None
-            };
-            (summary, generation)
+            // Together with the state, so that it fits to `clear`.
+            database.generation()
         };
-        if updated_summary.is_some() {
-            self.enqueue(
-                generation,
-                WriteOp::UpdateExchange {
-                    id,
-                    duration_ms,
-                    request_size,
-                    response_size,
-                    protocol,
-                    metadata,
-                    error,
-                },
-            );
-        }
-        if let Some(summary) = updated_summary {
-            if self.json_tx.receiver_count() > 0 {
-                let envelope = json!({
-                    "type": "exchange",
-                    "data": &summary,
-                });
-                if let Ok(serialized) = serde_json::to_string(&envelope) {
-                    let _ = self.json_tx.send(serialized);
+        database.write(
+            generation,
+            Op::Insert {
+                id: summary.id,
+                summary: to_json(&summary),
+                detail: to_json(&detail),
+            },
+        );
+        self.publish_summary(&summary);
+        summary.id
+    }
+
+    pub fn update(&self, id: u64, update: Update) {
+        let database = &self.records.database;
+        let (summary, generation) = {
+            let mut state = self.records.state.write();
+            let Some(index) = state.position(id) else {
+                return;
+            };
+            let summary = &mut state.entries[index].summary;
+            if let Some(duration) = update.duration_ms {
+                summary.duration_ms = duration;
+            }
+            if let Some((request, response)) = update.sizes {
+                (summary.request_size, summary.response_size) = (request, response);
+            }
+            let renamed = update.protocol.is_some() || update.host.is_some();
+            if let Some(protocol) = update.protocol {
+                (summary.scheme, summary.protocol) = (protocol.clone(), protocol);
+            }
+            if let Some(host) = update.host {
+                summary.host = host;
+            }
+            if renamed && let Some((_, port)) = summary.url.rsplit_once(':') {
+                summary.url = format!("{}://{}", summary.scheme, authority(&summary.host, port));
+            }
+            if let Some(added) = update.metadata {
+                match &mut summary.metadata {
+                    Some(Value::Object(metadata)) => metadata.extend(added),
+                    metadata => *metadata = Some(Value::Object(added)),
                 }
             }
-            let _ = self.tx.send(summary);
+            (summary.clone(), database.generation())
+        };
+        self.save_summary(generation, &summary);
+    }
+
+    fn save_summary(&self, generation: u64, summary: &CaptureSummary) {
+        let op = Op::Summary {
+            id: summary.id,
+            summary: to_json(summary),
+        };
+        self.records.database.write(generation, op);
+        self.publish_summary(summary);
+    }
+
+    pub(crate) fn close_connection(&self, id: u64, close: &str, side: Option<&str>) {
+        let (summaries, generation) = {
+            let mut state = self.records.state.write();
+            if state.connections.remove(&id).is_none() {
+                return;
+            }
+            let mut summaries = Vec::new();
+            for entry in &mut state.entries {
+                let Some(connection) = &mut entry.summary.connection else {
+                    continue;
+                };
+                if connection.id == id {
+                    connection.ended_ms = Some(now_epoch_ms());
+                    connection.close = Some(close.to_owned());
+                    connection.closed_by = side.map(str::to_owned);
+                    summaries.push(entry.summary.clone());
+                }
+            }
+            (summaries, self.records.database.generation())
+        };
+        for summary in &summaries {
+            self.save_summary(generation, summary);
         }
     }
 
-    /// Records a frame for a live exchange and returns its sequence number.
-    /// Returns 0 without recording anything once the exchange has been
-    /// evicted or cleared, so long-lived connections cannot leave orphans.
-    pub fn record_frame(&self, exchange_id: u64, mut frame: CapturedFrame) -> u64 {
-        let (seq, generation) = {
-            let mut state = self.state.write();
-            let Ok(idx) = state.entries.binary_search_by_key(&exchange_id, |e| e.id) else {
+    /// Returns the position of the frame, or 0 if the record was evicted or cleared.
+    pub fn record_frame(&self, exchange_id: u64, frame: NewFrame<'_>) -> u64 {
+        if !self.is_enabled() {
+            return 0;
+        }
+        let limits = self.limits();
+        let database = &self.records.database;
+        let (seq, saved, summary, generation) = {
+            let mut state = self.records.state.write();
+            let Some(index) = state.position(exchange_id) else {
                 return 0;
             };
-            state.entries[idx].frame_count = state.entries[idx].frame_count.saturating_add(1);
-            let seq_entry = state.frame_seq.entry(exchange_id).or_insert(0);
-            *seq_entry = seq_entry.saturating_add(1);
-            let seq = *seq_entry;
-            frame.exchange_id = exchange_id;
-            frame.seq = seq;
-            let vec = state.frames.entry(exchange_id).or_default();
-            if vec.len() < MAX_INMEM_FRAMES_PER_EXCHANGE {
-                vec.push(frame.clone());
+            let entry = &mut state.entries[index];
+            entry.summary.frame_count += 1;
+            let seq = entry.summary.frame_count as u64;
+            let connection = entry.summary.connection.as_ref().map(|c| c.id);
+            let room = entry.stored < MAX_FRAMES;
+            let want = if room { frame.payload.len() as u64 } else { 0 };
+            let allowed = state.reserve(connection, want, limits.connection);
+            let entry = &mut state.entries[index];
+            let summary = &mut entry.summary;
+            summary.captured_size += allowed;
+            let saved = room && (allowed > 0 || frame.length == 0);
+            entry.stored += u64::from(saved);
+            summary.limited |= allowed < frame.length as u64;
+            let mut progress = None;
+            if matches!(summary.method.as_str(), STREAM | DATAGRAM) {
+                if frame.direction == "c2s" {
+                    summary.request_size += frame.length;
+                } else {
+                    summary.response_size += frame.length;
+                }
+                if entry.reported.elapsed() >= PROGRESS_INTERVAL {
+                    entry.reported = Instant::now();
+                    if let Some(connection) = &summary.connection {
+                        let open = now_epoch_ms() - connection.started_ms;
+                        summary.duration_ms = open.max(0) as u64;
+                    }
+                    progress = Some(summary.clone());
+                }
             }
-            (seq, self.shared.generation.load(Ordering::Acquire))
+            if let Some(first) = state.evict(limits) {
+                database.evict_before(first);
+            }
+            let saved = saved.then_some(&frame.payload[..allowed as usize]);
+            (seq, saved, progress, database.generation())
         };
-        if self.writer.is_some() {
-            let op = if seq <= MAX_PERSISTED_FRAMES_PER_EXCHANGE {
-                WriteOp::InsertFrame(frame.clone())
-            } else {
-                WriteOp::CountFrame(exchange_id)
+        if let Some(payload) = saved {
+            let mut captured = CapturedFrame {
+                exchange_id,
+                seq,
+                direction: frame.direction.to_owned(),
+                timestamp_ms: now_epoch_ms(),
+                protocol_tag: frame.protocol_tag,
+                opcode: frame.opcode,
+                fin: frame.fin,
+                summary: frame.summary,
+                length: frame.length,
+                payload_base64: String::new(),
+                text_preview: frame
+                    .text_preview
+                    .or_else(|| extract_text_preview(payload, 256)),
             };
-            self.enqueue(generation, op);
-        }
-        if self.json_tx.receiver_count() > 0 {
-            let envelope = json!({
-                "type": "frame",
-                "exchange_id": exchange_id,
-                "data": &frame,
+            let op = Op::Frame(Box::new(captured.clone()), payload.to_vec());
+            database.write(generation, op);
+            self.publish(|| {
+                let shown = payload.len().min(MAX_BROADCAST_PAYLOAD);
+                captured.payload_base64 = BASE64.encode(&payload[..shown]);
+                json!({"type": "frame", "exchange_id": exchange_id, "data": captured})
             });
-            if let Ok(serialized) = serde_json::to_string(&envelope) {
-                let _ = self.json_tx.send(serialized);
-            }
+        }
+        if let Some(summary) = summary {
+            self.publish_summary(&summary);
         }
         seq
     }
 
+    /// Newest first.
     pub fn list(&self, query: &CaptureQuery) -> Vec<CaptureSummary> {
-        let search_raw = query.search.as_deref().or(query.q.as_deref());
-        let q_lower = search_raw
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let host_lower = query
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let protocol_lower = query
-            .protocol
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let method_lower = query
-            .method
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let limit = query
-            .limit
-            .unwrap_or(self.max_entries)
-            .min(self.max_entries);
-
-        let state = self.state.read();
-        state
-            .entries
-            .iter()
-            .rev()
-            .filter(|e| {
-                if let Some(before_id) = query.before_id
-                    && e.id >= before_id
-                {
-                    return false;
-                }
-                if let Some(proto) = &protocol_lower
-                    && !e.protocol.eq_ignore_ascii_case(proto)
-                {
-                    return false;
-                }
-                if let Some(method) = &method_lower
-                    && !e.method.eq_ignore_ascii_case(method)
-                {
-                    return false;
-                }
-                if let Some(status) = query.status
-                    && e.status != status
-                {
-                    return false;
-                }
-                if let Some(mitm) = query.mitm
-                    && e.mitm != mitm
-                {
-                    return false;
-                }
-                if let Some(rewritten) = query.rewritten
-                    && e.rewritten != rewritten
-                {
-                    return false;
-                }
-                if let Some(h) = &host_lower
-                    && !e.host.to_ascii_lowercase().contains(h.as_str())
-                {
-                    return false;
-                }
-                if let Some(q) = &q_lower {
-                    let meta_hit =
-                        e.metadata
+        let lower = |text: &Option<String>| {
+            let text = text.as_deref()?.trim();
+            (!text.is_empty()).then(|| text.to_ascii_lowercase())
+        };
+        let search = lower(&query.search).or_else(|| lower(&query.q));
+        let host = lower(&query.host);
+        let process = lower(&query.process);
+        let protocols = lower(&query.protocol);
+        let network = lower(&query.network);
+        let method = lower(&query.method);
+        let limit = query.limit.unwrap_or(usize::MAX).min(self.limits.entries);
+        let matches = |e: &CaptureSummary| {
+            let text = |key: &str| {
+                let value = e.metadata.as_ref().and_then(|m| m.get(key));
+                value.and_then(Value::as_str).unwrap_or_default()
+            };
+            let has = |text: &str, part: &str| text.to_ascii_lowercase().contains(part);
+            let connection = e.connection.as_ref();
+            query.before_id.is_none_or(|id| e.id < id)
+                && query.status.is_none_or(|status| e.status == status)
+                && query.mitm.is_none_or(|mitm| e.mitm == mitm)
+                && query
+                    .rewritten
+                    .is_none_or(|rewritten| e.rewritten == rewritten)
+                && query
+                    .connection_id
+                    .is_none_or(|id| connection.is_some_and(|c| c.id == id))
+                && network
+                    .as_ref()
+                    .is_none_or(|network| connection.is_some_and(|c| c.network == *network))
+                && protocols.as_ref().is_none_or(|protocols| {
+                    let mut protocols = protocols.split(',');
+                    protocols.any(|protocol| e.protocol.eq_ignore_ascii_case(protocol.trim()))
+                })
+                && method
+                    .as_ref()
+                    .is_none_or(|m| e.method.eq_ignore_ascii_case(m))
+                && host.as_ref().is_none_or(|host| has(&e.host, host))
+                && process
+                    .as_ref()
+                    .is_none_or(|p| has(text("process"), p) || has(text("process_path"), p))
+                && search.as_ref().is_none_or(|q| {
+                    has(&e.url, q)
+                        || has(&e.host, q)
+                        || has(&e.method, q)
+                        || has(&e.protocol, q)
+                        || e.status > 0 && e.status.to_string().contains(q.as_str())
+                        || e.matched_rules.iter().any(|rule| has(rule, q))
+                        || connection.is_some_and(|c| has(&c.source, q) || has(&c.destination, q))
+                        || SEARCHED.iter().any(|key| has(text(key), q))
+                        || e.metadata
                             .as_ref()
-                            .and_then(Value::as_object)
-                            .is_some_and(|m| {
-                                ["process", "outbound", "inbound", "rule"].iter().any(|k| {
-                                    m.get(*k).and_then(Value::as_str).is_some_and(|v| {
-                                        v.to_ascii_lowercase().contains(q.as_str())
-                                    })
-                                }) || m
-                                    .get("uid")
-                                    .and_then(Value::as_u64)
-                                    .is_some_and(|u| u.to_string().contains(q.as_str()))
-                            });
-                    let hit = e.url.to_ascii_lowercase().contains(q.as_str())
-                        || e.host.to_ascii_lowercase().contains(q.as_str())
-                        || e.method.to_ascii_lowercase().contains(q.as_str())
-                        || e.protocol.to_ascii_lowercase().contains(q.as_str())
-                        || (e.status > 0 && e.status.to_string().contains(q.as_str()))
-                        || meta_hit
-                        || e.matched_rules
-                            .iter()
-                            .any(|r| r.to_ascii_lowercase().contains(q.as_str()));
-                    if !hit {
-                        return false;
-                    }
-                }
-                true
-            })
+                            .and_then(|m| m.get("uid")?.as_u64())
+                            .is_some_and(|uid| uid.to_string() == *q)
+                })
+        };
+        let state = self.records.state.read();
+        let entries = state.entries.iter().rev().map(|entry| &entry.summary);
+        entries
+            .filter(|e| matches(e))
             .take(limit)
-            .map(CapturedExchange::summary)
+            .cloned()
             .collect()
     }
 
+    /// Reads the database.
     pub fn get(&self, id: u64) -> Option<CapturedExchange> {
-        let state = self.state.read();
-        state
-            .entries
-            .binary_search_by_key(&id, |e| e.id)
-            .ok()
-            .map(|idx| state.entries[idx].clone())
+        let summary = {
+            let state = self.records.state.read();
+            state.entries[state.position(id)?].summary.clone()
+        };
+        let detail = self.records.database.read(move |conn| {
+            let query = "SELECT detail FROM capture_exchanges WHERE id = ?1";
+            conn.query_row(query, [id as i64], |row| row.get::<_, String>(0))
+        });
+        Some(CapturedExchange {
+            summary,
+            detail: detail
+                .and_then(|detail| serde_json::from_str(&detail).ok())
+                .unwrap_or_default(),
+        })
     }
 
-    pub fn list_frames(
-        &self,
-        exchange_id: u64,
-        offset: usize,
-        limit: usize,
-    ) -> Option<CaptureFramesPage> {
-        let state = self.state.read();
-        if state
-            .entries
-            .binary_search_by_key(&exchange_id, |e| e.id)
-            .is_err()
-        {
-            return None;
-        }
-        let all = state
-            .frames
-            .get(&exchange_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let total = all.len();
-        let capped_limit = limit.min(MAX_INMEM_FRAMES_PER_EXCHANGE);
-        let frames = if offset >= total || capped_limit == 0 {
-            Vec::new()
-        } else {
-            let end = offset.saturating_add(capped_limit).min(total);
-            all[offset..end].to_vec()
+    /// Reads the database.
+    pub fn list_frames(&self, id: u64, offset: usize, limit: usize) -> Option<CaptureFramesPage> {
+        let total = {
+            let state = self.records.state.read();
+            state.entries[state.position(id)?].stored as usize
         };
+        let limit = limit.min(MAX_FRAMES_PER_PAGE);
+        let frames = self.records.database.read(move |conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT frame, payload FROM capture_frames WHERE exchange_id = ?1
+                 ORDER BY seq LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = query.query_map([id as i64, limit as i64, offset as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        });
+        let frames = frames.unwrap_or_default().into_iter();
         Some(CaptureFramesPage {
-            exchange_id,
+            exchange_id: id,
             total,
             offset,
-            limit: capped_limit,
-            frames,
+            limit,
+            frames: frames
+                .filter_map(|(frame, payload)| {
+                    let mut frame: CapturedFrame = serde_json::from_str(&frame).ok()?;
+                    frame.payload_base64 = BASE64.encode(payload);
+                    Some(frame)
+                })
+                .collect(),
         })
     }
 
     pub fn clear(&self) {
-        {
-            let mut state = self.state.write();
-            state.entries.clear();
-            state.frames.clear();
-            state.frame_seq.clear();
-            // Under the state lock: everything queued so far belongs to the
-            // old generation and is discarded by the writer.
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        if let Some(writer) = &self.writer {
-            // Best-effort wake-up only: the generation bump above is what
-            // guarantees the wipe, even when the queue is full.
-            let _ = writer.try_send(QueuedOp {
-                generation: self.shared.generation.load(Ordering::Acquire),
-                op: WriteOp::Clear,
-            });
-        }
+        let mut state = self.records.state.write();
+        *state = State::default();
+        // Together with the state: everything queued so far is discarded.
+        self.records.database.clear();
+        self.records.database.wake();
     }
 
-    /// Blocks until all queued SQLite writes have been committed.
+    /// Waits for the queued writes.
     pub fn flush(&self) {
-        if let Some(writer) = &self.writer {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let queued = QueuedOp {
-                generation: self.shared.generation.load(Ordering::Acquire),
-                op: WriteOp::Flush(tx),
-            };
-            if writer.send(queued).is_ok() {
-                let _ = rx.recv();
-            }
-        }
+        self.records.database.read(|_| Ok(()));
     }
+}
+
+pub(crate) fn authority(host: &str, port: impl std::fmt::Display) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The fields of the metadata that a search looks at.
+const SEARCHED: [&str; 11] = [
+    "process",
+    "process_path",
+    "inbound",
+    "outbound",
+    "rule",
+    "user",
+    "sni",
+    "protocol",
+    "query",
+    "destination_ip",
+    "as_name",
+];
+
+fn to_json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).unwrap_or_default()
 }
 
 pub fn encode_body_capped(bytes: &[u8], max_capture_body: usize) -> (Option<String>, String, bool) {
@@ -792,7 +892,7 @@ pub fn encode_body_capped(bytes: &[u8], max_capture_body: usize) -> (Option<Stri
         }
     }
 
-    let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+    let encoded = BASE64.encode(slice);
     (Some(encoded), "base64".to_owned(), truncated)
 }
 
@@ -817,813 +917,4 @@ pub fn extract_text_preview(bytes: &[u8], max_chars: usize) -> Option<String> {
         out.push_str("...");
     }
     Some(out)
-}
-
-fn open_capture_db(db_path: &Path) -> Result<Connection> {
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create capture.db dir {}", parent.display()))?;
-    }
-    calibox_transport::protect_database(db_path);
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("failed to open {}", db_path.display()))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS capture_exchanges (
-             id INTEGER PRIMARY KEY,
-             started_at INTEGER NOT NULL,
-             timestamp TEXT NOT NULL,
-             protocol TEXT NOT NULL,
-             method TEXT NOT NULL,
-             scheme TEXT NOT NULL,
-             host TEXT NOT NULL,
-             url TEXT NOT NULL,
-             status INTEGER NOT NULL,
-             duration_ms INTEGER NOT NULL,
-             mitm INTEGER NOT NULL,
-             rewritten INTEGER NOT NULL,
-             matched_rules_json TEXT NOT NULL,
-             request_headers_json TEXT NOT NULL,
-             response_headers_json TEXT NOT NULL,
-             request_body TEXT,
-             request_body_encoding TEXT NOT NULL,
-             request_body_truncated INTEGER NOT NULL,
-             response_body TEXT,
-             response_body_encoding TEXT NOT NULL,
-             response_body_truncated INTEGER NOT NULL,
-             request_size INTEGER NOT NULL,
-             response_size INTEGER NOT NULL,
-             error TEXT,
-             rewrite_diff_json TEXT,
-             metadata_json TEXT,
-             frame_count INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE INDEX IF NOT EXISTS idx_capture_exchanges_started_at ON capture_exchanges(started_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_capture_exchanges_protocol ON capture_exchanges(protocol);
-         CREATE INDEX IF NOT EXISTS idx_capture_exchanges_host ON capture_exchanges(host);
-         CREATE INDEX IF NOT EXISTS idx_capture_exchanges_status ON capture_exchanges(status);
-         CREATE TABLE IF NOT EXISTS capture_frames (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             exchange_id INTEGER NOT NULL,
-             seq INTEGER NOT NULL,
-             direction TEXT NOT NULL,
-             timestamp_ms INTEGER NOT NULL,
-             protocol_tag TEXT NOT NULL,
-             opcode TEXT,
-             fin INTEGER,
-             summary TEXT NOT NULL,
-             length INTEGER NOT NULL,
-             payload_base64 TEXT NOT NULL,
-             text_preview TEXT,
-             FOREIGN KEY (exchange_id) REFERENCES capture_exchanges(id) ON DELETE CASCADE
-         );
-         CREATE INDEX IF NOT EXISTS idx_capture_frames_exchange_seq ON capture_frames(exchange_id, seq);",
-    )
-    .with_context(|| format!("failed to initialize {}", db_path.display()))?;
-    Ok(conn)
-}
-
-#[allow(clippy::type_complexity)]
-fn load_initial_from_db(
-    conn: &Connection,
-    max_entries: usize,
-) -> Result<(
-    VecDeque<CapturedExchange>,
-    HashMap<u64, Vec<CapturedFrame>>,
-    HashMap<u64, u64>,
-    u64,
-)> {
-    let max_id: u64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM capture_exchanges",
-            [],
-            |row| Ok(row.get::<_, i64>(0)?.max(0) as u64),
-        )
-        .unwrap_or(0);
-
-    let mut stmt = conn.prepare(
-        "SELECT id, timestamp, protocol, method, scheme, host, url, status, duration_ms,
-                mitm, rewritten, matched_rules_json, request_headers_json, response_headers_json,
-                request_body, request_body_encoding, request_body_truncated,
-                response_body, response_body_encoding, response_body_truncated,
-                request_size, response_size, error, rewrite_diff_json, metadata_json, frame_count
-         FROM capture_exchanges
-         ORDER BY id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![max_entries as i64], |row| {
-        let matched_json: String = row.get(11)?;
-        let req_hdr_json: String = row.get(12)?;
-        let resp_hdr_json: String = row.get(13)?;
-        let diff_json: Option<String> = row.get(23)?;
-        let meta_json: Option<String> = row.get(24)?;
-        Ok(CapturedExchange {
-            id: row.get::<_, i64>(0)?.max(0) as u64,
-            timestamp: row.get(1)?,
-            protocol: row.get(2)?,
-            method: row.get(3)?,
-            scheme: row.get(4)?,
-            host: row.get(5)?,
-            url: row.get(6)?,
-            status: row.get::<_, i64>(7)?.clamp(0, u16::MAX as i64) as u16,
-            duration_ms: row.get::<_, i64>(8)?.max(0) as u64,
-            mitm: row.get::<_, i64>(9)? != 0,
-            rewritten: row.get::<_, i64>(10)? != 0,
-            matched_rules: serde_json::from_str(&matched_json).unwrap_or_default(),
-            request_headers: serde_json::from_str(&req_hdr_json).unwrap_or_default(),
-            response_headers: serde_json::from_str(&resp_hdr_json).unwrap_or_default(),
-            request_body: row.get(14)?,
-            request_body_encoding: row.get(15)?,
-            request_body_truncated: row.get::<_, i64>(16)? != 0,
-            response_body: row.get(17)?,
-            response_body_encoding: row.get(18)?,
-            response_body_truncated: row.get::<_, i64>(19)? != 0,
-            request_size: row.get::<_, i64>(20)?.max(0) as usize,
-            response_size: row.get::<_, i64>(21)?.max(0) as usize,
-            error: row.get(22)?,
-            rewrite_diff: diff_json.and_then(|s| serde_json::from_str(&s).ok()),
-            metadata: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
-            frame_count: row.get::<_, i64>(25)?.max(0) as usize,
-        })
-    })?;
-
-    let mut desc = Vec::new();
-    for r in rows {
-        desc.push(r?);
-    }
-    desc.reverse();
-    let entries: VecDeque<CapturedExchange> = desc.into();
-
-    let mut frames: HashMap<u64, Vec<CapturedFrame>> = HashMap::new();
-    let mut frame_seq: HashMap<u64, u64> = HashMap::new();
-    if let (Some(first), Some(last)) = (entries.front(), entries.back()) {
-        let mut fstmt = conn.prepare(
-            "SELECT exchange_id, seq, direction, timestamp_ms, protocol_tag, opcode, fin,
-                    summary, length, payload_base64, text_preview
-             FROM capture_frames
-             WHERE exchange_id >= ?1 AND exchange_id <= ?2
-             ORDER BY exchange_id ASC, seq ASC",
-        )?;
-        let frows = fstmt.query_map(params![first.id as i64, last.id as i64], |row| {
-            let fin_opt: Option<i64> = row.get(6)?;
-            Ok(CapturedFrame {
-                exchange_id: row.get::<_, i64>(0)?.max(0) as u64,
-                seq: row.get::<_, i64>(1)?.max(0) as u64,
-                direction: row.get(2)?,
-                timestamp_ms: row.get(3)?,
-                protocol_tag: row.get(4)?,
-                opcode: row.get(5)?,
-                fin: fin_opt.map(|v| v != 0),
-                summary: row.get(7)?,
-                length: row.get::<_, i64>(8)?.max(0) as usize,
-                payload_base64: row.get(9)?,
-                text_preview: row.get(10)?,
-            })
-        })?;
-        for fr in frows {
-            let f = fr?;
-            let entry_seq = frame_seq.entry(f.exchange_id).or_insert(0);
-            if f.seq > *entry_seq {
-                *entry_seq = f.seq;
-            }
-            let list = frames.entry(f.exchange_id).or_default();
-            if list.len() < MAX_INMEM_FRAMES_PER_EXCHANGE {
-                list.push(f);
-            }
-        }
-    }
-
-    Ok((entries, frames, frame_seq, max_id))
-}
-
-/// Counts failed SQLite statements and reports them at a bounded rate.
-struct WriteFailures {
-    shared: Arc<WriterShared>,
-    last_warn: Option<Instant>,
-}
-
-impl WriteFailures {
-    fn check<T>(&mut self, result: rusqlite::Result<T>) -> bool {
-        let Err(error) = result else {
-            return true;
-        };
-        let failed = self.shared.failed.fetch_add(1, Ordering::Relaxed) + 1;
-        if self
-            .last_warn
-            .is_none_or(|at| at.elapsed() >= PERSIST_WARN_INTERVAL)
-        {
-            self.last_warn = Some(Instant::now());
-            tracing::warn!(%error, failed, "capture.db write failed; persisted captures are incomplete");
-        }
-        false
-    }
-}
-
-fn run_db_writer(
-    conn: Connection,
-    rx: mpsc::Receiver<QueuedOp>,
-    max_entries: usize,
-    shared: Arc<WriterShared>,
-) {
-    let mut failures = WriteFailures {
-        shared: Arc::clone(&shared),
-        last_warn: None,
-    };
-    let mut seen_generation = 0u64;
-    while let Ok(first) = rx.recv() {
-        // One transaction per batch instead of one implicit transaction per op.
-        let in_tx = failures.check(conn.execute_batch("BEGIN"));
-        let generation_before_batch = seen_generation;
-        let mut acks = Vec::new();
-        let mut next = Some(first);
-        let mut handled = 0usize;
-        while let Some(queued) = next {
-            let generation = shared.generation.load(Ordering::Acquire);
-            if generation != seen_generation {
-                let frames = failures.check(conn.execute("DELETE FROM capture_frames", []));
-                let exchanges = failures.check(conn.execute("DELETE FROM capture_exchanges", []));
-                // Retry on the next op if the wipe did not go through.
-                if frames && exchanges {
-                    seen_generation = generation;
-                }
-            }
-            match queued.op {
-                WriteOp::Flush(ack) => acks.push(ack),
-                WriteOp::Clear => {}
-                // Queued before a clear: must not reappear in the database.
-                _ if queued.generation != generation => {}
-                op => apply_write(&conn, op, max_entries, &mut failures),
-            }
-            handled += 1;
-            next = if handled < WRITER_BATCH {
-                rx.try_recv().ok()
-            } else {
-                None
-            };
-        }
-        if in_tx && !failures.check(conn.execute_batch("COMMIT")) {
-            let _ = conn.execute_batch("ROLLBACK");
-            // A wipe in the rolled-back batch has to be redone.
-            seen_generation = generation_before_batch;
-        }
-        for ack in acks {
-            let _ = ack.send(());
-        }
-    }
-}
-
-fn apply_write(conn: &Connection, op: WriteOp, max_entries: usize, failures: &mut WriteFailures) {
-    match op {
-        WriteOp::InsertExchange {
-            started_at,
-            exchange,
-        } => {
-            let matched_json =
-                serde_json::to_string(&exchange.matched_rules).unwrap_or_else(|_| "[]".into());
-            let req_hdr_json =
-                serde_json::to_string(&exchange.request_headers).unwrap_or_else(|_| "[]".into());
-            let resp_hdr_json =
-                serde_json::to_string(&exchange.response_headers).unwrap_or_else(|_| "[]".into());
-            let diff_json = exchange
-                .rewrite_diff
-                .as_ref()
-                .and_then(|d| serde_json::to_string(d).ok());
-            let meta_json = exchange
-                .metadata
-                .as_ref()
-                .and_then(|m| serde_json::to_string(m).ok());
-            failures.check(conn.execute(
-                "INSERT OR REPLACE INTO capture_exchanges (
-                    id, started_at, timestamp, protocol, method, scheme, host, url,
-                    status, duration_ms, mitm, rewritten, matched_rules_json,
-                    request_headers_json, response_headers_json,
-                    request_body, request_body_encoding, request_body_truncated,
-                    response_body, response_body_encoding, response_body_truncated,
-                    request_size, response_size, error, rewrite_diff_json, metadata_json,
-                    frame_count
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15,
-                    ?16, ?17, ?18,
-                    ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25, ?26, ?27
-                )",
-                params![
-                    exchange.id as i64,
-                    started_at,
-                    exchange.timestamp,
-                    exchange.protocol,
-                    exchange.method,
-                    exchange.scheme,
-                    exchange.host,
-                    exchange.url,
-                    i64::from(exchange.status),
-                    exchange.duration_ms as i64,
-                    i64::from(exchange.mitm),
-                    i64::from(exchange.rewritten),
-                    matched_json,
-                    req_hdr_json,
-                    resp_hdr_json,
-                    exchange.request_body,
-                    exchange.request_body_encoding,
-                    i64::from(exchange.request_body_truncated),
-                    exchange.response_body,
-                    exchange.response_body_encoding,
-                    i64::from(exchange.response_body_truncated),
-                    exchange.request_size as i64,
-                    exchange.response_size as i64,
-                    exchange.error,
-                    diff_json,
-                    meta_json,
-                    exchange.frame_count as i64,
-                ],
-            ));
-            // Enforce bounded retention (cascades to capture_frames).
-            failures.check(conn.execute(
-                "DELETE FROM capture_exchanges
-                 WHERE id NOT IN (
-                     SELECT id FROM capture_exchanges ORDER BY id DESC LIMIT ?1
-                 )",
-                params![max_entries as i64],
-            ));
-        }
-        WriteOp::UpdateExchange {
-            id,
-            duration_ms,
-            request_size,
-            response_size,
-            protocol,
-            metadata,
-            error,
-        } => {
-            let meta_json = metadata
-                .as_ref()
-                .and_then(|m| serde_json::to_string(m).ok());
-            failures.check(conn.execute(
-                "UPDATE capture_exchanges
-                 SET duration_ms = ?1,
-                     request_size = ?2,
-                     response_size = ?3,
-                     protocol = COALESCE(?4, protocol),
-                     scheme = COALESCE(?4, scheme),
-                     metadata_json = COALESCE(?5, metadata_json),
-                     error = COALESCE(?6, error)
-                 WHERE id = ?7",
-                params![
-                    duration_ms as i64,
-                    request_size as i64,
-                    response_size as i64,
-                    protocol,
-                    meta_json,
-                    error,
-                    id as i64,
-                ],
-            ));
-        }
-        WriteOp::InsertFrame(frame) => {
-            failures.check(conn.execute(
-                "INSERT INTO capture_frames (
-                    exchange_id, seq, direction, timestamp_ms, protocol_tag,
-                    opcode, fin, summary, length, payload_base64, text_preview
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    frame.exchange_id as i64,
-                    frame.seq as i64,
-                    frame.direction,
-                    frame.timestamp_ms,
-                    frame.protocol_tag,
-                    frame.opcode,
-                    frame.fin.map(i64::from),
-                    frame.summary,
-                    frame.length as i64,
-                    frame.payload_base64,
-                    frame.text_preview,
-                ],
-            ));
-            failures.check(conn.execute(
-                "UPDATE capture_exchanges SET frame_count = frame_count + 1 WHERE id = ?1",
-                params![frame.exchange_id as i64],
-            ));
-        }
-        WriteOp::CountFrame(exchange_id) => {
-            failures.check(conn.execute(
-                "UPDATE capture_exchanges SET frame_count = frame_count + 1 WHERE id = ?1",
-                params![exchange_id as i64],
-            ));
-        }
-        WriteOp::Clear | WriteOp::Flush(_) => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_exchange(host: &str, url: &str, mitm: bool, rewritten: bool) -> CapturedExchange {
-        CapturedExchange {
-            id: 0,
-            timestamp: now_rfc3339(),
-            protocol: if mitm { "https" } else { "http" }.into(),
-            method: "GET".into(),
-            scheme: if mitm { "https" } else { "http" }.into(),
-            host: host.into(),
-            url: url.into(),
-            status: 200,
-            duration_ms: 12,
-            mitm,
-            rewritten,
-            matched_rules: if rewritten {
-                vec!["rule-1".into()]
-            } else {
-                vec![]
-            },
-            request_headers: vec![],
-            response_headers: vec![],
-            request_body: None,
-            request_body_encoding: "none".into(),
-            request_body_truncated: false,
-            response_body: None,
-            response_body_encoding: "none".into(),
-            response_body_truncated: false,
-            request_size: 0,
-            response_size: 0,
-            frame_count: 0,
-            rewrite_diff: None,
-            metadata: None,
-            error: None,
-        }
-    }
-
-    #[test]
-    fn adopts_the_newest_records_of_a_memory_store() {
-        let old = CaptureStore::new(true, 5, 16);
-        let ids: Vec<u64> = (0..4)
-            .map(|_| old.record(sample_exchange("a.test", "http://a.test/", false, false)))
-            .collect();
-        let new = CaptureStore::new(true, 2, 16);
-        new.adopt(&old);
-        assert_eq!(new.len(), 2);
-        assert!(new.get(ids[0]).is_none() && new.get(ids[3]).is_some());
-        let next = new.record(sample_exchange("a.test", "http://a.test/", false, false));
-        assert!(next > ids[3]);
-    }
-
-    #[test]
-    fn ring_buffer_eviction_and_filtering() {
-        let store = CaptureStore::new(true, 3, 16);
-        let id1 = store.record(sample_exchange("a.test", "http://a.test/1", false, false));
-        let id2 = store.record(sample_exchange("b.test", "https://b.test/2", true, true));
-        let id3 = store.record(sample_exchange("a.test", "https://a.test/3", true, false));
-        let id4 = store.record(sample_exchange("c.test", "https://c.test/4", true, true));
-
-        assert_eq!(store.len(), 3);
-        assert!(store.get(id1).is_none());
-        assert!(store.get(id2).is_some());
-        assert!(store.get(id4).is_some());
-
-        let all = store.list(&CaptureQuery::default());
-        assert_eq!(
-            all.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec![id4, id3, id2]
-        );
-
-        let before = store.list(&CaptureQuery {
-            before_id: Some(id4),
-            limit: Some(10),
-            ..Default::default()
-        });
-        assert_eq!(
-            before.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec![id3, id2]
-        );
-
-        let filtered = store.list(&CaptureQuery {
-            host: Some("a.test".into()),
-            mitm: Some(true),
-            protocol: Some("https".into()),
-            method: Some("GET".into()),
-            status: Some(200),
-            ..Default::default()
-        });
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].id, id3);
-
-        let rewritten = store.list(&CaptureQuery {
-            rewritten: Some(true),
-            limit: Some(1),
-            ..Default::default()
-        });
-        assert_eq!(rewritten.len(), 1);
-        assert_eq!(rewritten[0].id, id4);
-
-        store.clear();
-        assert!(store.is_empty());
-    }
-
-    #[test]
-    fn sqlite_persistence_frames_and_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("capture.db");
-        {
-            let store = CaptureStore::open(true, 10, 1024, &db_path).unwrap();
-            let mut ex = sample_exchange("ws.test", "wss://ws.test/chat", true, true);
-            ex.protocol = "wss".into();
-            ex.rewrite_diff = Some(RewriteDiff {
-                original_response_body: Some("old".into()),
-                rewritten_response_body: Some("new".into()),
-                ..Default::default()
-            });
-            let id = store.record(ex);
-            let (b64, txt) = store.encode_frame_payload(b"hello ws");
-            store.record_frame(
-                id,
-                CapturedFrame {
-                    exchange_id: id,
-                    seq: 0,
-                    direction: "c2s".into(),
-                    timestamp_ms: now_epoch_ms(),
-                    protocol_tag: "ws.text".into(),
-                    opcode: Some("text".into()),
-                    fin: Some(true),
-                    summary: "WS TEXT (8 B): hello ws".into(),
-                    length: 8,
-                    payload_base64: b64,
-                    text_preview: txt,
-                },
-            );
-            store.flush();
-        }
-
-        // Reopen from disk and verify exchange, diff, frames, and monotonic next_id.
-        let store2 = CaptureStore::open(true, 10, 1024, &db_path).unwrap();
-        assert_eq!(store2.len(), 1);
-        let item = store2.get(1).unwrap();
-        assert_eq!(item.protocol, "wss");
-        assert_eq!(item.frame_count, 1);
-        assert_eq!(
-            item.rewrite_diff
-                .as_ref()
-                .unwrap()
-                .rewritten_response_body
-                .as_deref(),
-            Some("new")
-        );
-        let page = store2.list_frames(1, 0, 10).unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.frames[0].protocol_tag, "ws.text");
-        assert_eq!(page.frames[0].text_preview.as_deref(), Some("hello ws"));
-
-        let next_id = store2.record(sample_exchange(
-            "next.test",
-            "http://next.test/",
-            false,
-            false,
-        ));
-        assert_eq!(next_id, 2);
-        store2.flush();
-    }
-
-    fn sample_frame(store: &CaptureStore) -> CapturedFrame {
-        let (b64, txt) = store.encode_frame_payload(b"x");
-        CapturedFrame {
-            exchange_id: 0,
-            seq: 0,
-            direction: "c2s".into(),
-            timestamp_ms: now_epoch_ms(),
-            protocol_tag: "ws.text".into(),
-            opcode: Some("text".into()),
-            fin: Some(true),
-            summary: "WS TEXT (1 B): x".into(),
-            length: 1,
-            payload_base64: b64,
-            text_preview: txt,
-        }
-    }
-
-    #[test]
-    fn frames_for_evicted_exchanges_are_not_kept() {
-        let store = CaptureStore::new(true, 1, 64);
-        let old = store.record(sample_exchange("a.test", "wss://a.test/", true, false));
-        assert_eq!(store.record_frame(old, sample_frame(&store)), 1);
-        let new = store.record(sample_exchange("b.test", "wss://b.test/", true, false));
-
-        // The first connection is still alive and keeps producing frames.
-        for _ in 0..10 {
-            assert_eq!(store.record_frame(old, sample_frame(&store)), 0);
-        }
-        assert_eq!(store.record_frame(new, sample_frame(&store)), 1);
-        let state = store.state.read();
-        assert_eq!(state.frames.keys().copied().collect::<Vec<_>>(), [new]);
-        assert_eq!(state.frame_seq.keys().copied().collect::<Vec<_>>(), [new]);
-    }
-
-    #[test]
-    fn persisted_frames_per_exchange_are_capped() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("capture.db");
-        let store = CaptureStore::open(true, 10, 64, &db_path).unwrap();
-        let id = store.record(sample_exchange("ws.test", "wss://ws.test/", true, false));
-        let extra = 25;
-        for _ in 0..MAX_INMEM_FRAMES_PER_EXCHANGE + extra {
-            store.record_frame(id, sample_frame(&store));
-            // Stay below the queue capacity so nothing is dropped.
-            if store.state.read().frame_seq[&id].is_multiple_of(1024) {
-                store.flush();
-            }
-        }
-        store.flush();
-        assert_eq!(store.persist_stats(), CapturePersistStats::default());
-
-        let conn = Connection::open(&db_path).unwrap();
-        let (rows, max_seq): (i64, i64) = conn
-            .query_row("SELECT COUNT(*), MAX(seq) FROM capture_frames", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(rows as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
-        assert_eq!(max_seq as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
-        let frame_count: i64 = conn
-            .query_row(
-                "SELECT frame_count FROM capture_exchanges WHERE id = ?1",
-                params![id as i64],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(frame_count as usize, MAX_INMEM_FRAMES_PER_EXCHANGE + extra);
-    }
-
-    #[test]
-    fn clear_survives_a_full_writer_queue_and_drops_are_counted() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("capture.db");
-        {
-            let store = CaptureStore::open(true, 50, 64, &db_path).unwrap();
-            store.record(sample_exchange(
-                "secret.test",
-                "https://secret.test/token",
-                true,
-                false,
-            ));
-            store.flush();
-
-            // Stall the writer thread behind an exclusive lock, then overflow its queue.
-            let blocker = Connection::open(&db_path).unwrap();
-            blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-            for i in 0..WRITER_QUEUE_CAPACITY + WRITER_BATCH + 64 {
-                store.record(sample_exchange(
-                    "busy.test",
-                    &format!("https://busy.test/{i}"),
-                    true,
-                    false,
-                ));
-            }
-            assert!(store.persist_stats().dropped_writes > 0);
-
-            // The queue is still full here, so the wake-up op itself is dropped.
-            store.clear();
-            blocker.execute_batch("COMMIT").unwrap();
-            drop(blocker);
-            store.flush();
-            let kept = store.record(sample_exchange(
-                "after.test",
-                "https://after.test/",
-                true,
-                false,
-            ));
-            store.flush();
-            assert_eq!(store.list(&CaptureQuery::default()).len(), 1);
-            assert_eq!(store.get(kept).unwrap().host, "after.test");
-        }
-
-        // Cleared captures must not come back after a restart.
-        let reopened = CaptureStore::open(true, 50, 64, &db_path).unwrap();
-        let hosts: Vec<_> = reopened
-            .list(&CaptureQuery::default())
-            .into_iter()
-            .map(|s| s.host)
-            .collect();
-        assert_eq!(hosts, ["after.test"]);
-    }
-
-    #[test]
-    fn failed_database_writes_are_counted() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("capture.db");
-        let store = CaptureStore::open(true, 10, 64, &db_path).unwrap();
-        let id = store.record(sample_exchange("ws.test", "wss://ws.test/", true, false));
-        store.flush();
-        assert_eq!(store.persist_stats().failed_writes, 0);
-
-        Connection::open(&db_path)
-            .unwrap()
-            .execute_batch("DROP TABLE capture_frames")
-            .unwrap();
-        store.record_frame(id, sample_frame(&store));
-        store.flush();
-        assert!(store.persist_stats().failed_writes > 0);
-    }
-
-    #[test]
-    fn body_encoding_utf8_truncation_and_binary() {
-        let store = CaptureStore::new(true, 10, 7);
-        let (body, enc, trunc) = store.encode_body("你好世界".as_bytes());
-        assert_eq!(enc, "utf8");
-        assert!(trunc);
-        assert_eq!(body.as_deref(), Some("你好"));
-
-        let (bin, enc, trunc) = store.encode_body(&[0x00, 0x01, 0xff, 0xfe]);
-        assert_eq!(enc, "base64");
-        assert!(!trunc);
-        assert_eq!(bin.as_deref(), Some("AAH//g=="));
-    }
-
-    #[test]
-    fn store_bounds_query_limits_and_utf8_edge_truncation() {
-        let clamped_low = CaptureStore::new(true, 0, 0);
-        assert_eq!(clamped_low.max_entries(), 1);
-        assert_eq!(clamped_low.max_capture_body(), 0);
-        assert_eq!(
-            clamped_low.encode_body(b"hello"),
-            (None, "none".to_owned(), true)
-        );
-
-        let clamped_high = CaptureStore::new(true, usize::MAX, usize::MAX);
-        assert_eq!(clamped_high.max_entries(), MAX_CAPTURE_ENTRIES);
-        assert_eq!(clamped_high.max_capture_body(), MAX_CAPTURE_BODY_SIZE);
-
-        let emoji = "🚀你好世界";
-        for cap in 0..=emoji.len() {
-            let store = CaptureStore::new(true, 4, cap);
-            let (body, enc, trunc) = store.encode_body(emoji.as_bytes());
-            assert_eq!(trunc, cap < emoji.len());
-            if cap == 0 {
-                assert_eq!(enc, "none");
-                assert!(body.is_none());
-            } else {
-                assert_eq!(enc, "utf8");
-                assert!(body.unwrap().len() <= cap);
-            }
-        }
-
-        let store = CaptureStore::new(true, 3, 16);
-        store.record(sample_exchange("a.test", "https://a.test/1", true, false));
-        store.record(sample_exchange("b.test", "https://b.test/2", true, false));
-        assert!(
-            store
-                .list(&CaptureQuery {
-                    limit: Some(0),
-                    ..Default::default()
-                })
-                .is_empty()
-        );
-        assert_eq!(
-            store
-                .list(&CaptureQuery {
-                    limit: Some(usize::MAX),
-                    ..Default::default()
-                })
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn concurrent_record_preserves_strict_id_order_and_eviction() {
-        use std::sync::Arc;
-        let store = Arc::new(CaptureStore::new(true, 20, 64));
-        let mut handles = Vec::new();
-        for t in 0..4 {
-            let s = Arc::clone(&store);
-            handles.push(std::thread::spawn(move || {
-                for i in 0..50 {
-                    s.record(sample_exchange(
-                        &format!("t{t}.test"),
-                        &format!("https://t{t}.test/{i}"),
-                        true,
-                        false,
-                    ));
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        assert_eq!(store.len(), 20);
-        let list = store.list(&CaptureQuery::default());
-        assert_eq!(list.len(), 20);
-        let ids: Vec<u64> = list.iter().map(|s| s.id).collect();
-        let expected: Vec<u64> = (181..=200).rev().collect();
-        assert_eq!(ids, expected);
-        for id in 181..=200 {
-            assert_eq!(store.get(id).map(|e| e.id), Some(id));
-        }
-        assert!(store.get(180).is_none());
-    }
 }

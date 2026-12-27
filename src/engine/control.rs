@@ -834,6 +834,7 @@ impl Control for Engine {
             .ok_or(ControlError::Invalid)?;
         let mut next_capture = None;
         let mut next_mitm = None;
+        let mut next_size = None;
         for (k, v) in fields {
             match k.as_str() {
                 "capture_enabled" => {
@@ -841,6 +842,13 @@ impl Control for Engine {
                 }
                 "mitm_enabled" => {
                     next_mitm = Some(v.as_bool().ok_or(ControlError::Invalid)?);
+                }
+                "max_connection_size" => {
+                    let size = v.as_u64().ok_or(ControlError::Invalid)?;
+                    if size > mitm.capture().limits().total {
+                        return Err(ControlError::Invalid);
+                    }
+                    next_size = Some(size);
                 }
                 _ => return Err(ControlError::Invalid),
             }
@@ -851,6 +859,9 @@ impl Control for Engine {
         }
         if let Some(enabled) = next_capture {
             mitm.capture().set_enabled(enabled);
+        }
+        if let Some(size) = next_size {
+            mitm.capture().set_max_connection_size(size);
         }
         self.pipeline.set_mitm_active(mitm.is_active());
         serde_json::to_value(mitm.status()).map_err(|_| ControlError::Internal)
@@ -864,6 +875,9 @@ impl Control for Engine {
             q: query.q,
             search: query.search,
             protocol: query.protocol,
+            network: query.network,
+            process: query.process,
+            connection_id: query.connection_id,
             host: query.host,
             method: query.method,
             status: query.status,
@@ -886,12 +900,11 @@ impl Control for Engine {
         query: calibox_webapi::CaptureFramesQuery,
     ) -> Result<Value, ControlError> {
         let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
-        if mitm.capture().get(id).is_none() {
-            return Err(ControlError::NotFound);
-        }
-        let page =
-            mitm.capture()
-                .list_frames(id, query.offset.unwrap_or(0), query.limit.unwrap_or(200));
+        let (offset, limit) = (query.offset.unwrap_or(0), query.limit.unwrap_or(200));
+        let page = mitm
+            .capture()
+            .list_frames(id, offset, limit)
+            .ok_or(ControlError::NotFound)?;
         serde_json::to_value(page).map_err(|_| ControlError::Internal)
     }
     fn clear_capture_requests(&self) -> Result<(), ControlError> {

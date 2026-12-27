@@ -159,12 +159,23 @@ impl Asn {
     }
 }
 
+/// The number and the name of the autonomous system.
+pub(crate) fn autonomous_system(db: &Database, ip: IpAddr) -> Option<(u32, Option<String>)> {
+    let record = db.lookup::<AsnRecord>(ip.to_canonical()).ok()??;
+    let name = record.autonomous_system_organization.or(record.as_name);
+    Some((record.number()?, name.map(str::to_owned)))
+}
+
 /// MaxMind has a number, IPinfo a string such as "AS13335".
 #[derive(serde::Deserialize)]
 struct AsnRecord<'a> {
     autonomous_system_number: Option<u32>,
     #[serde(borrow)]
+    autonomous_system_organization: Option<&'a str>,
+    #[serde(borrow)]
     asn: Option<&'a str>,
+    #[serde(borrow)]
+    as_name: Option<&'a str>,
 }
 
 impl AsnRecord<'_> {
@@ -364,6 +375,17 @@ impl GeoData {
             self.asn = Some(lazy_mmdb(self.perf.load_asndata, path)?);
         }
         Ok(self.asn.clone().unwrap())
+    }
+
+    /// The database that a rule uses. With `load-asndata: always`, also without such a rule.
+    pub(super) fn loaded_asn(&mut self, dir: &Path) -> Option<Arc<Lazy<Database>>> {
+        if self.asn.is_none()
+            && self.perf.load_asndata == LoadTime::Always
+            && let Err(error) = self.asn_database(dir)
+        {
+            tracing::debug!(%error, "no ASN database");
+        }
+        self.asn.clone()
     }
 
     pub(super) fn ip(&mut self, dir: &Path, value: &str) -> Result<GeoIp> {

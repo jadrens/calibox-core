@@ -16,6 +16,7 @@ fn decision(name: &str) -> Decision {
         sniff_host: None,
         user_name: None,
         relookup: None,
+        seen: Default::default(),
     }
 }
 fn flow() -> Flow {
@@ -134,6 +135,7 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
         sniff_host: Some("Api.GitHub.com.".into()),
         user_name: Some(Arc::from("alice")),
         relookup: None,
+        seen: Default::default(),
     };
     let m1 = stats.open_for_flow(
         f1,
@@ -145,10 +147,6 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
     );
     m1.upload(120);
     m1.download(480);
-    let meta = m1.capture_metadata();
-    assert_eq!(meta["process"], "com.android.chrome");
-    assert_eq!(meta["uid"], 10145);
-    assert_eq!(meta["outbound"], "hk-01");
     drop(m1);
 
     let mut f2 = flow();
@@ -163,6 +161,7 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
         sniff_host: None,
         user_name: None,
         relookup: None,
+        seen: Default::default(),
     };
     let m2 = stats.open(f2, d2, "udp");
     m2.upload(50);
@@ -555,6 +554,7 @@ fn m7_reset_isolates_prereset_bytes_when_connections_false_and_apps_true() {
         sniff_host: None,
         user_name: Some(Arc::from("alice")),
         relookup: None,
+        seen: Default::default(),
     };
     let m1 = stats.open_for_flow(
         flow(),
@@ -595,6 +595,7 @@ fn m7_reset_isolates_prereset_bytes_when_connections_false_and_apps_true() {
         sniff_host: None,
         user_name: Some(Arc::from("bob")),
         relookup: None,
+        seen: Default::default(),
     };
     let m2 = stats.open_for_flow(
         flow(),

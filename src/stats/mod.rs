@@ -114,6 +114,16 @@ pub struct Decision {
     pub sniff_host: Option<String>,
     pub user_name: Option<Arc<str>>,
     pub relookup: Option<Relookup>,
+    pub seen: Seen,
+}
+
+/// What else is known, for the capture.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    pub gid: Option<u32>,
+    pub mark: Option<u32>,
+    pub protocol: Option<&'static str>,
+    pub ip: Option<std::net::IpAddr>,
 }
 
 /// With `proxy-relookup`, the destination depends on the outbound.
@@ -808,49 +818,6 @@ impl Meter {
                 user_outbound: Some(s.outbound.clone()),
             },
             MeterInner::None => ConnChainsHandle::default(),
-        }
-    }
-
-    pub fn capture_metadata(&self) -> Value {
-        match &self.inner {
-            MeterInner::Conn(s) => {
-                let c = &s.connection;
-                let chains = c.chains.read();
-                let mut obj = serde_json::Map::with_capacity(8);
-                obj.insert("inbound".into(), json!(c.flow.origin.client.inbound));
-                if let Some(leaf) = chains.first() {
-                    obj.insert("outbound".into(), json!(leaf));
-                }
-                if !chains.is_empty() {
-                    obj.insert("chains".into(), json!(&*chains));
-                }
-                drop(chains);
-                if let Some(proc_name) = c.route.process.as_deref().filter(|p| !p.is_empty()) {
-                    obj.insert("process".into(), json!(proc_name));
-                }
-                if let Some(uid) = c.route.uid {
-                    obj.insert("uid".into(), json!(uid));
-                }
-                if let Some(rule) = &c.route.rule {
-                    if rule.payload.is_empty() {
-                        obj.insert("rule".into(), json!(rule.kind));
-                    } else {
-                        obj.insert(
-                            "rule".into(),
-                            json!(format!("{}:{}", rule.kind, rule.payload)),
-                        );
-                    }
-                }
-                obj.insert(
-                    "source".into(),
-                    json!(c.flow.origin.client.source.to_string()),
-                );
-                Value::Object(obj)
-            }
-            MeterInner::UserOnly(s) => json!({
-                "outbound": *s.outbound.read(),
-            }),
-            MeterInner::None => json!({}),
         }
     }
 

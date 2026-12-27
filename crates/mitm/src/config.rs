@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_BODY_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_MITM_BODY_SIZE: usize = 64 * 1024 * 1024;
-pub const DEFAULT_CAPTURE_MAX_ENTRIES: usize = 500;
+pub const DEFAULT_CAPTURE_MAX_ENTRIES: usize = 2000;
 pub const MAX_CAPTURE_ENTRIES: usize = 10_000;
 pub const DEFAULT_CAPTURE_MAX_BODY_SIZE: usize = 64 * 1024;
 pub const MAX_CAPTURE_BODY_SIZE: usize = 4 * 1024 * 1024;
+pub const DEFAULT_CAPTURE_MAX_CONNECTION_SIZE: u64 = 1024 * 1024;
+pub const DEFAULT_CAPTURE_MAX_SIZE: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -140,24 +142,18 @@ impl MitmConfig {
     }
 }
 
-fn default_capture_max_entries() -> usize {
-    DEFAULT_CAPTURE_MAX_ENTRIES
-}
-
-fn default_capture_max_body_size() -> usize {
-    DEFAULT_CAPTURE_MAX_BODY_SIZE
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CaptureConfig {
     pub enable: bool,
     /// Whether records are saved to `capture.db`.
     pub persist: bool,
-    #[serde(default = "default_capture_max_entries")]
     pub max_entries: usize,
-    #[serde(default = "default_capture_max_body_size")]
     pub max_body_size: usize,
+    /// Bytes of content of each connection. 0 only keeps what the list shows.
+    pub max_connection_size: u64,
+    /// Bytes of content of all records.
+    pub max_size: u64,
 }
 
 impl Default for CaptureConfig {
@@ -167,6 +163,8 @@ impl Default for CaptureConfig {
             persist: true,
             max_entries: DEFAULT_CAPTURE_MAX_ENTRIES,
             max_body_size: DEFAULT_CAPTURE_MAX_BODY_SIZE,
+            max_connection_size: DEFAULT_CAPTURE_MAX_CONNECTION_SIZE,
+            max_size: DEFAULT_CAPTURE_MAX_SIZE,
         }
     }
 }
@@ -185,6 +183,12 @@ impl CaptureConfig {
             self.max_body_size <= MAX_CAPTURE_BODY_SIZE,
             "capture.max-body-size cannot exceed {MAX_CAPTURE_BODY_SIZE} bytes"
         );
+        ensure!(self.max_size > 0, "capture.max-size must be greater than 0");
+        ensure!(
+            self.max_connection_size <= self.max_size,
+            "capture.max-connection-size cannot exceed capture.max-size ({} bytes)",
+            self.max_size
+        );
         Ok(())
     }
 }
@@ -196,20 +200,23 @@ mod tests {
     #[test]
     fn config_validation_enforces_bounds_and_blank_paths() {
         let bad_entries = CaptureConfig {
-            enable: true,
-            persist: true,
             max_entries: MAX_CAPTURE_ENTRIES + 1,
-            max_body_size: DEFAULT_CAPTURE_MAX_BODY_SIZE,
+            ..Default::default()
         };
         assert!(bad_entries.validate().is_err());
 
         let bad_capture_body = CaptureConfig {
-            enable: true,
-            persist: true,
-            max_entries: 100,
             max_body_size: MAX_CAPTURE_BODY_SIZE + 1,
+            ..Default::default()
         };
         assert!(bad_capture_body.validate().is_err());
+
+        let bad_connection = CaptureConfig {
+            max_connection_size: 2,
+            max_size: 1,
+            ..Default::default()
+        };
+        assert!(bad_connection.validate().is_err());
 
         let bad_mitm_body = MitmConfig {
             max_body_size: Some(MAX_MITM_BODY_SIZE + 1),

@@ -8,14 +8,15 @@ pub mod store;
 
 pub use ca::{CaInfo, CaSource, CertificateAuthority};
 pub use capture::{
-    CaptureFramesPage, CapturePersistStats, CaptureQuery, CaptureStore, CaptureSummary,
-    CapturedExchange, CapturedFrame, RewriteDiff,
+    CaptureLimits, CapturePersistStats, CaptureQuery, CaptureStore, CaptureSummary,
+    CapturedConnection, CapturedExchange, CapturedFrame, ClientEnd, ConnectionGuard, End,
+    PacketCapture, RewriteDiff, Side, Watched, in_connection,
 };
 pub use config::{CaptureConfig, MitmConfig, RewriteKindConfig, RewriteRuleConfig};
 pub use matcher::HostMatcher;
 pub use proxy::{
     DetectedProtocol, detect_protocol, handle_http_capture, handle_https_mitm,
-    handle_passthrough_capture, needs_more_protocol_bytes, with_connection_metadata,
+    handle_passthrough_capture, needs_more_protocol_bytes,
 };
 pub use rewrite::RewriteEngine;
 pub use store::{
@@ -40,7 +41,11 @@ pub struct CaptureStatus {
     pub rules_count: usize,
     pub captured_count: usize,
     pub max_entries: usize,
-    /// Captures that were recorded in memory but not written to capture.db.
+    /// Bytes of content that are kept.
+    pub captured_size: u64,
+    pub max_connection_size: u64,
+    pub max_size: u64,
+    /// Records whose content is missing.
     pub persist: CapturePersistStats,
 }
 
@@ -99,37 +104,22 @@ impl MitmRuntime {
 
         let (matcher, rewrite) = Self::compile_from_store(mitm_cfg, mitm_store.as_deref())?;
 
-        let memory_capture = || {
-            CaptureStore::new(
-                capture_cfg.enable,
-                capture_cfg.max_entries,
-                capture_cfg.max_body_size,
-            )
-        };
+        let memory_capture =
+            || CaptureStore::in_memory(capture_cfg.enable, CaptureLimits::from(capture_cfg));
         let capture = Arc::new(if check {
-            memory_capture()
-        } else if capture_cfg.persist {
-            let path = data_dir.join("capture.db");
-            CaptureStore::open(
-                capture_cfg.enable,
-                capture_cfg.max_entries,
-                capture_cfg.max_body_size,
-                &path,
-            )
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %format!("{error:#}"),
-                    "capture.db is unavailable; captures are kept in memory only"
-                );
-                memory_capture()
-            })
+            memory_capture()?
         } else {
-            let store = memory_capture();
-            if let Some(prev) = previous.filter(|prev| prev.capture.is_in_memory()) {
-                store.adopt(&prev.capture);
+            let previous = previous.map(|prev| prev.capture.as_ref());
+            match CaptureStore::open(capture_cfg, data_dir, previous) {
+                Ok(store) => store,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "captured traffic cannot be saved, so only a little is kept in memory"
+                    );
+                    memory_capture()?
+                }
             }
-            store
         });
 
         let ca = if mitm_cfg.enable && !check {
@@ -245,7 +235,7 @@ impl MitmRuntime {
         Arc::clone(&self.rewrite.read())
     }
 
-    pub fn capture(&self) -> &CaptureStore {
+    pub fn capture(&self) -> &Arc<CaptureStore> {
         &self.capture
     }
 
@@ -407,7 +397,10 @@ impl MitmRuntime {
             hosts_count: self.matcher.read().hosts_count(),
             rules_count: self.rewrite.read().rules_count(),
             captured_count: self.capture.len(),
-            max_entries: self.capture.max_entries(),
+            max_entries: self.capture.limits().entries,
+            captured_size: self.capture.size(),
+            max_connection_size: self.capture.limits().connection,
+            max_size: self.capture.limits().total,
             persist: self.capture.persist_stats(),
         }
     }

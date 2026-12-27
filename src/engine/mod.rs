@@ -178,6 +178,7 @@ pub(crate) struct Dispatcher {
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
     relay_buffer_size: usize,
+    pub(crate) capture: Option<Arc<crate::capture::Capture>>,
 }
 
 /// Compiles the rules of `dns.fake-ip-filter` and `dns.dns-filter`.
@@ -249,6 +250,7 @@ pub struct Engine {
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
     mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
+    capture: Option<Arc<crate::capture::Capture>>,
     disabled_nodes: HashSet<String>,
     capabilities: calibox_transport::privilege::Capabilities,
     warnings: Vec<calibox_transport::privilege::RuntimeWarning>,
@@ -1113,6 +1115,7 @@ impl Engine {
             pipeline: self.pipeline.clone(),
             sniffer: self.sniffer.clone(),
             relay_buffer_size: self.relay_buffer_size,
+            capture: self.capture.clone(),
         }
     }
 
