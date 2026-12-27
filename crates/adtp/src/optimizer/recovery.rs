@@ -218,13 +218,26 @@ impl UtilityOptimizer {
             (Some(_), None) => true,
             _ => false,
         };
-        if datagrams_active {
-            let cap = self.bw_est_bps * (1.0 - self.effective_loss()).max(0.2);
-            if !self.has_bw_sample || self.src_byte_rate < 0.75 * cap {
-                return false;
-            }
+        let loss = self.effective_loss();
+        let cap = self.bw_est_bps * (1.0 - loss).max(0.2);
+        if datagrams_active && (!self.has_bw_sample || self.src_byte_rate < 0.75 * cap) {
+            return false;
         }
         let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
+        // On a full reliable stream a small repair share makes T_arq / y very
+        // long. Once several recovery cycles overlap, ARQ can run alongside
+        // new data. Keep the normal tail budget for bursts and mixed traffic.
+        if self.recovery == RecoveryPolicy::Analytic
+            && !datagrams_active
+            && !self.last_app_limited
+            && self.has_bw_sample
+            && self.src_byte_rate >= 0.85 * cap
+            && loss < 0.02
+            && self.l_burst < 2.0
+            && self.busy_secs >= 4.0 * t_arq
+        {
+            return true;
+        }
         self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)
     }
 

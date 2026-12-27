@@ -1158,6 +1158,20 @@ impl UtilityOptimizer {
 
         // 1) COLD START + FAST LOOP (every RTT)
         if self.phase == OptPhase::ColdStart {
+            // The first ACK train may span gaps in a short response. Keeping
+            // that ceiling after clean feedback limits growth to 5% per RTT,
+            // below the 8% required to keep startup alive.
+            if v2
+                && self.clean_rtts >= 2
+                && unqueued
+                && !self.startup_queued
+                && !is_high_jitter
+                && self.w_max_ratio.is_none()
+                && self.overrides.probe_limit_percent.is_none()
+                && self.startup != Startup::Conservative
+            {
+                self.initial_train.limit = None;
+            }
             let rate_grew = rate_sample > self.last_goodput_bps * 1.08;
             if !is_app_lim && !rate_grew && self.rtt_count >= 3 {
                 self.cold_start_plateau = self.cold_start_plateau.saturating_add(1);
