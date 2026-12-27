@@ -4,7 +4,7 @@
 //! matching `internal/mimic/{carrier,acceptor,probe}.go` and `PROTOCOL.md` §8.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use aes::Aes128;
 use crate::crypto::{Psk, ReplayCache, Session};
 use crate::mimic::clienthello::{
     ECH_NONCE_LEN, ECH_PAYLOAD_LENS, EXT_PRE_SHARED_KEY, ParsedClientHello,
-    SUITE_AES_256_GCM_SHA384, build_quic_client_hello, build_server_hello_with_ticket,
+    SUITE_AES_256_GCM_SHA384, asked_name, build_quic_client_hello, build_server_hello_with_ticket,
     check_server_hello, choose_suite, chrome_transport_params, parse_client_hello,
     parse_server_hello,
 };
@@ -42,9 +42,17 @@ const MIN_REPLY_SEALED_LEN: usize = 8 + 4 + 16; // ts + sid + GCM tag
 
 const HELLO_TAIL_LEN: usize = 64;
 const ACCEPTOR_MAX_FLIGHTS: usize = 1024;
+const ACCEPTOR_MAX_FLIGHTS_PER_IP: usize = 16;
 const ACCEPTOR_MAX_PACKETS: usize = 8;
 const ACCEPTOR_REMEMBER: Duration = Duration::from_secs(10);
 const ACCEPTOR_RESEND_GAP: Duration = Duration::from_millis(100);
+
+fn canonical_source_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
 
 fn hello_tail_mask(psk: &Psk, eph_c: &[u8; 32]) -> Result<[u8; HELLO_TAIL_LEN]> {
     use hkdf::Hkdf;
@@ -525,6 +533,37 @@ impl AcceptorState {
             .retain(|_, at| now.duration_since(*at) <= ACCEPTOR_REMEMBER);
     }
 
+    fn ensure_room_for_source(&mut self, source_ip: IpAddr, now: Instant) -> bool {
+        let mut source_count = self
+            .flights
+            .keys()
+            .filter(|k| canonical_source_ip(k.peer.ip()) == source_ip)
+            .count();
+        if source_count >= ACCEPTOR_MAX_FLIGHTS_PER_IP {
+            self.sweep(now);
+            source_count = self
+                .flights
+                .keys()
+                .filter(|k| canonical_source_ip(k.peer.ip()) == source_ip)
+                .count();
+            if source_count >= ACCEPTOR_MAX_FLIGHTS_PER_IP {
+                let oldest_for_source = self
+                    .flights
+                    .iter()
+                    .filter(|(k, f)| {
+                        canonical_source_ip(k.peer.ip()) == source_ip && f.answer.is_none()
+                    })
+                    .min_by_key(|(_, f)| f.born)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_for_source else {
+                    return false;
+                };
+                self.flights.remove(&evict_key);
+            }
+        }
+        self.ensure_room(now)
+    }
+
     fn ensure_room(&mut self, now: Instant) -> bool {
         if self.flights.len() < ACCEPTOR_MAX_FLIGHTS {
             return true;
@@ -640,6 +679,7 @@ impl MimicAcceptor {
         }
         let hdr = first_hdr;
 
+        let source_ip = canonical_source_ip(peer.ip());
         let key = FlightKey::new(peer, hdr.dcid);
         let (stream, pns) = {
             let mut st = self.state.lock();
@@ -651,7 +691,7 @@ impl MimicAcceptor {
                 st.flights.remove(&key);
             }
             if !st.flights.contains_key(&key) {
-                if !st.ensure_room(now) {
+                if !st.ensure_room_for_source(source_ip, now) {
                     return Ok(None);
                 }
                 st.flights.insert(
@@ -778,9 +818,9 @@ impl MimicAcceptor {
             reply_sealed_len,
         ) {
             Ok(acc) => acc,
-            Err((_, Some(refusal))) => {
+            Err((_, Some((user_idx, refusal)))) => {
                 // Version mismatch refusal (sid = 0): still reply with a well-formed Initial+Handshake.
-                let server_psk = &self.psks[0];
+                let server_psk = &self.psks[user_idx];
                 let server_scid = [0u8; SHORT_CONN_ID_LEN];
                 let sh = build_server_hello_with_ticket(
                     &ch.session_id,
@@ -1085,6 +1125,50 @@ pub struct ProbeRelay {
     flows: Arc<Mutex<HashMap<SocketAddr, Arc<ProbeFlow>>>>,
 }
 
+/// Extracts the TLS ClientHello SNI from one or more unauthenticated QUIC Initial datagrams,
+/// returning an empty string when `packets` do not contain a parseable ClientHello SNI.
+pub fn peek_initial_sni(packets: &[Vec<u8>]) -> String {
+    let Some(first) = packets.first() else {
+        return String::new();
+    };
+    let Ok(first_hdr) = parse_initial_header(first) else {
+        return String::new();
+    };
+    let Ok(secrets) = derive_initial_secrets(first_hdr.dcid) else {
+        return String::new();
+    };
+    let mut assembler = CryptoAssembler::new();
+    for pkt in packets {
+        let mut off = 0usize;
+        while off < pkt.len() {
+            let Ok(h) = parse_initial_header(&pkt[off..]) else {
+                break;
+            };
+            if h.dcid != first_hdr.dcid {
+                break;
+            }
+            let Ok((_, _, payload)) = secrets.client.open(&pkt[off..off + h.end], h.pn_offset, -1)
+            else {
+                break;
+            };
+            if let Ok(frames) = parse_frames(&payload) {
+                for frame in frames {
+                    if let QuicFrame::Crypto { offset, data } = frame {
+                        let _ = assembler.add(offset, data);
+                    }
+                }
+            }
+            off += h.end;
+        }
+    }
+    let stream = assembler.contiguous();
+    if stream.len() > 4 && stream[0] == 0x01 {
+        asked_name(&stream)
+    } else {
+        String::new()
+    }
+}
+
 impl ProbeRelay {
     /// Creates a relay forwarding unknown QUIC traffic to `look_site`.
     pub fn new(look_site: SocketAddr) -> Self {
@@ -1092,6 +1176,14 @@ impl ProbeRelay {
             look_site,
             flows: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Reports whether `client_addr` currently has a non-expired active probe flow.
+    pub fn has_flow(&self, client_addr: SocketAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self.flows.lock();
+        map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
+        map.contains_key(&client_addr)
     }
 
     /// Forwards a single non-mimic datagram from `client_addr` to `look_site`,
@@ -1420,5 +1512,140 @@ mod tests {
             }
         }
         assert!(joined, "client path join should authenticate reply");
+    }
+
+    #[test]
+    fn multi_user_quic_version_refusal_uses_matched_user_psk() {
+        use crate::crypto::VersionError;
+
+        let psk0 = Psk::from_raw([0x10; 32]);
+        let psk1 = Psk::from_raw([0x20; 32]);
+        let psk2 = Psk::from_raw([0x30; 32]);
+        let shape = Shape::default();
+        let acceptor = MimicAcceptor::new(
+            vec![psk0, psk1, psk2.clone()],
+            crate::crypto::CAPABILITIES,
+            shape,
+        );
+
+        let payload_len = ECH_PAYLOAD_LENS[0];
+        let (hybrid, init) = HybridInitiator::new_with_versions_for_test(
+            &psk2,
+            crate::crypto::CAPABILITIES,
+            payload_len - ECH_NONCE_LEN,
+            (99, 99),
+        )
+        .unwrap();
+        let dcid = [0x7a; SHORT_CONN_ID_LEN];
+        let mut ech_payload = Vec::with_capacity(payload_len);
+        ech_payload.extend_from_slice(&init.nonce);
+        ech_payload.extend_from_slice(&init.sealed);
+        let hello = build_quic_client_hello(
+            "cdn.example.com",
+            &init.kem_key,
+            &init.x25519,
+            &ech_payload,
+            &chrome_transport_params(),
+            false,
+            None,
+        )
+        .unwrap();
+        let (ch, _) = parse_client_hello(&hello).unwrap();
+        let mut dialer = MimicDialer {
+            psk: psk2,
+            shape,
+            dcid,
+            hello,
+            ch,
+            x25519: init.x25519,
+            hybrid: Some(hybrid),
+            next_pn: 1,
+            front: draw_front(),
+            server_scid: None,
+            heard: Vec::new(),
+            suite: 0,
+            hp: None,
+            inits: Vec::new(),
+            hs: Vec::new(),
+        };
+
+        let peer: SocketAddr = "198.51.100.42:51000".parse().unwrap();
+        let mut refusal_flight = None;
+        for d in dialer.initial_datagrams().unwrap() {
+            if let Some(MimicOutcome::Resend(pkts)) = acceptor.on_datagram(peer, &d).unwrap() {
+                refusal_flight = Some(pkts);
+            }
+        }
+        let refusal_flight =
+            refusal_flight.expect("version mismatch for user 2 must return refusal flight");
+
+        let mut err_seen = None;
+        for pkt in &refusal_flight {
+            if let Err(err) = dialer.on_datagram(pkt) {
+                err_seen = Some(err);
+                break;
+            }
+        }
+        let err = err_seen.expect("user 2 dialer must decrypt version refusal");
+        assert!(
+            err.downcast_ref::<VersionError>().is_some(),
+            "expected VersionError, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn per_source_flight_limit_protects_legitimate_two_packet_handshake_from_flood() {
+        let psk = Psk::from_raw([0x88; 32]);
+        let shape = Shape::default();
+        let acceptor = MimicAcceptor::new(vec![psk.clone()], crate::crypto::CAPABILITIES, shape);
+
+        let legit_peer: SocketAddr = "203.0.113.10:52000".parse().unwrap();
+        let mut legit =
+            MimicDialer::new(&psk, crate::crypto::CAPABILITIES, "www.example.com", shape).unwrap();
+        let legit_flight = legit.initial_datagrams().unwrap();
+        assert_eq!(legit_flight.len(), 2);
+
+        // Legitimate client delivers packet 1 of 2.
+        assert!(
+            acceptor
+                .on_datagram(legit_peer, &legit_flight[0])
+                .unwrap()
+                .is_none()
+        );
+
+        // Unauthenticated flooder sends > ACCEPTOR_MAX_FLIGHTS single-packet QUIC Initials from one IP.
+        let flood_ip = "198.51.100.200";
+        for i in 0..(ACCEPTOR_MAX_FLIGHTS + 256) {
+            let mut dcid = [0u8; 8];
+            dcid.copy_from_slice(&(i as u64).to_be_bytes());
+            let secrets = derive_initial_secrets(&dcid).unwrap();
+            let mut crypto_frame = Vec::new();
+            append_crypto_frame(
+                &mut crypto_frame,
+                0,
+                &[0x01, 0x00, 0x05, 0x00, 0x03, 0x03],
+                0,
+                0,
+            );
+            let pkt = initial_packet(&secrets.client, &dcid, &[], 1, &crypto_frame, 1200).unwrap();
+            let flood_peer: SocketAddr = format!("{flood_ip}:{}", 10000 + (i % 50000))
+                .parse()
+                .unwrap();
+            let _ = acceptor.on_datagram(flood_peer, &pkt);
+        }
+
+        let flood_addr: IpAddr = flood_ip.parse().unwrap();
+        let flood_slots = acceptor
+            .state
+            .lock()
+            .flights
+            .keys()
+            .filter(|k| canonical_source_ip(k.peer.ip()) == flood_addr)
+            .count();
+        assert!(flood_slots <= ACCEPTOR_MAX_FLIGHTS_PER_IP);
+
+        // Legitimate client delivers packet 2 of 2 and completes handshake uninterrupted.
+        let done = acceptor.on_datagram(legit_peer, &legit_flight[1]).unwrap();
+        assert!(matches!(done, Some(MimicOutcome::Session(_))));
     }
 }

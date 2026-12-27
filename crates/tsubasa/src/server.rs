@@ -31,8 +31,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{
-    CAP_ANY_CUT, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, DATA_OVERHEAD,
-    HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, is_handshake_init, peek_session_id,
+    CAP_312, CAP_ANY_CUT, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, DATA_OVERHEAD,
+    HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session, is_handshake_init, peek_session_id,
 };
 use crate::faketcp::{DoubtHandler, GiveFn, ServerListener, canonical_addr, canonical_ip};
 use crate::link::{
@@ -42,6 +42,7 @@ use crate::link::{
 use crate::mimic::{
     MimicAcceptor, MimicError, MimicOutcome, ProbeRelay, RECORD_OVERHEAD, RecordShaper,
     SegAcceptor, SegFrom, SegVerdict, Shape, ShortHeader, clienthello::asked_name,
+    peek_initial_sni,
 };
 use crate::mtu;
 use crate::obfs::{Mode as ObfsMode, OVERHEAD as OBFS_OVERHEAD, Obfuscator};
@@ -62,6 +63,8 @@ const LOOK_TICKET_MIN: usize = 250;
 const LOOK_TICKET_SPAN: usize = 251;
 const MAX_VISITS: usize = 512;
 const MAX_LEARNED_SITES: usize = 16;
+const DOUBT_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const VISITOR_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
 const UDP_PREFIX: &str = "udp:";
 
 const RESET_DIAL_FAILED: u8 = 1;
@@ -109,6 +112,10 @@ fn is_joined_shaper(shaper: &WireShaper) -> bool {
     }
 }
 
+fn joined_for_session(shaper: &WireShaper, sess: &Session) -> bool {
+    is_joined_shaper(shaper) && sess.peer_announced(CAP_312)
+}
+
 pub fn is_public_internet_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
         IpAddr::V4(v4) => {
@@ -132,9 +139,85 @@ pub fn is_public_internet_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let seg = v6.segments();
             let is_global_unicast = (seg[0] & 0xe000) == 0x2000;
-            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_doc_3849 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_ietf_special = seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_doc_9637 = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0;
             let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
-            is_global_unicast && !is_doc && !is_discard
+            is_global_unicast
+                && !is_doc_3849
+                && !is_ietf_special
+                && !is_6to4
+                && !is_doc_9637
+                && !is_discard
+        }
+    }
+}
+
+const RESOLVED_SITE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy)]
+struct CachedSite {
+    addr: SocketAddr,
+    expires_at: Instant,
+}
+
+fn select_public_target_addr(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    port: u16,
+) -> Option<SocketAddr> {
+    let mut best: Option<SocketAddr> = None;
+    for addr in addrs {
+        let ip = canonical_ip(addr.ip());
+        if !is_public_internet_ip(ip) {
+            continue;
+        }
+        let cand = SocketAddr::new(ip, port);
+        match best {
+            None => best = Some(cand),
+            Some(prev) if cand.is_ipv4() && !prev.is_ipv4() => best = Some(cand),
+            _ => {}
+        }
+    }
+    best
+}
+
+fn select_configured_look_site(
+    site: &str,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+) -> Option<SocketAddr> {
+    let (host, port) = crate::link::parse_host_port(site).ok()?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(canonical_ip(ip), port));
+    }
+    select_public_target_addr(resolved, port)
+}
+
+async fn resolve_configured_look_site(site: &str) -> Option<SocketAddr> {
+    let (host, port) = match crate::link::parse_host_port(site) {
+        Ok(hp) => hp,
+        Err(e) => {
+            tracing::warn!(site, error = %e, "tsubasa: invalid look-site");
+            return None;
+        }
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(canonical_ip(ip), port));
+    }
+    match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(addrs) => {
+            let chosen = select_public_target_addr(addrs, port);
+            if chosen.is_none() {
+                tracing::warn!(
+                    site,
+                    "tsubasa: rejected look-site domain resolving to non-public IP; configure an explicit IP literal for local targets"
+                );
+            }
+            chosen
+        }
+        Err(e) => {
+            tracing::warn!(site, error = %e, "tsubasa: failed to resolve look-site");
+            None
         }
     }
 }
@@ -142,18 +225,225 @@ pub fn is_public_internet_ip(ip: IpAddr) -> bool {
 struct VisitorRelay {
     explicit_site: Option<SocketAddr>,
     learned_sites: RwLock<VecDeque<String>>,
-    resolved_cache: RwLock<HashMap<String, SocketAddr>>,
+    resolved_cache: RwLock<HashMap<String, CachedSite>>,
+    probe_relays: RwLock<HashMap<SocketAddr, Arc<ProbeRelay>>>,
+    cache_ttl: Duration,
     visits: Arc<Semaphore>,
+    idle_timeout: Duration,
+}
+
+struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+struct GiveOnDrop(Option<GiveFn>);
+impl GiveOnDrop {
+    fn take_stream(&mut self) -> Option<(TcpStream, DoneGuard)> {
+        let give = self.0.take()?;
+        let (stream, done) = give()?;
+        Some((stream, DoneGuard(Some(done))))
+    }
+}
+impl Drop for GiveOnDrop {
+    fn drop(&mut self) {
+        if let Some(give) = self.0.take()
+            && let Some((stream, done)) = give()
+        {
+            drop(stream);
+            done();
+        }
+    }
+}
+
+fn enable_visitor_keepalive(stream: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new().with_time(VISITOR_KEEPALIVE_TIME);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
+
+struct ActivityIo<'a, S> {
+    inner: &'a mut S,
+    base: tokio::time::Instant,
+    last_active_ns: &'a std::sync::atomic::AtomicU64,
+}
+
+impl<S> ActivityIo<'_, S> {
+    fn touch(&self) {
+        let ns = tokio::time::Instant::now()
+            .saturating_duration_since(self.base)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.last_active_ns.store(ns, Ordering::Release);
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityIo<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ActivityIo<'_, S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.touch();
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn copy_bidirectional_with_idle<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let base = tokio::time::Instant::now();
+    let last_active_ns = std::sync::atomic::AtomicU64::new(0);
+    let mut ta = ActivityIo {
+        inner: a,
+        base,
+        last_active_ns: &last_active_ns,
+    };
+    let mut tb = ActivityIo {
+        inner: b,
+        base,
+        last_active_ns: &last_active_ns,
+    };
+    let watchdog = async {
+        loop {
+            let last_ns = last_active_ns.load(Ordering::Acquire);
+            let deadline = base + Duration::from_nanos(last_ns) + idle_timeout;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut ta, &mut tb) => res,
+        () = watchdog => Err(io::Error::new(io::ErrorKind::TimedOut, "visitor relay idle timeout")),
+    }
 }
 
 impl VisitorRelay {
-    fn new(explicit_site: Option<SocketAddr>) -> Self {
+    fn new(explicit_site: Option<SocketAddr>, idle_timeout: Duration) -> Self {
+        Self::new_with_ttl(explicit_site, idle_timeout, RESOLVED_SITE_TTL)
+    }
+
+    fn new_with_ttl(
+        explicit_site: Option<SocketAddr>,
+        idle_timeout: Duration,
+        cache_ttl: Duration,
+    ) -> Self {
+        let mut probe_relays = HashMap::new();
+        if let Some(addr) = explicit_site {
+            probe_relays.insert(addr, Arc::new(ProbeRelay::new(addr)));
+        }
         Self {
             explicit_site,
             learned_sites: RwLock::new(VecDeque::new()),
             resolved_cache: RwLock::new(HashMap::new()),
+            probe_relays: RwLock::new(probe_relays),
+            cache_ttl,
             visits: Arc::new(Semaphore::new(MAX_VISITS)),
+            idle_timeout,
         }
+    }
+
+    fn active_probe_relay_for(&self, peer: SocketAddr) -> Option<Arc<ProbeRelay>> {
+        self.probe_relays
+            .read()
+            .values()
+            .find(|pr| pr.has_flow(peer))
+            .cloned()
+    }
+
+    fn get_or_insert_probe_relay(&self, addr: SocketAddr) -> Arc<ProbeRelay> {
+        if let Some(existing) = self.probe_relays.read().get(&addr) {
+            return Arc::clone(existing);
+        }
+        let mut map = self.probe_relays.write();
+        if let Some(existing) = map.get(&addr) {
+            return Arc::clone(existing);
+        }
+        if map.len() > MAX_LEARNED_SITES {
+            let live_addrs: Vec<SocketAddr> = self
+                .resolved_cache
+                .read()
+                .values()
+                .map(|c| c.addr)
+                .chain(self.explicit_site)
+                .collect();
+            map.retain(|k, _| live_addrs.contains(k));
+        }
+        let created = Arc::new(ProbeRelay::new(addr));
+        map.insert(addr, Arc::clone(&created));
+        created
+    }
+
+    async fn probe_relay_for(
+        &self,
+        requested_name: &str,
+        peer: SocketAddr,
+    ) -> Option<Arc<ProbeRelay>> {
+        if let Some(active) = self.active_probe_relay_for(peer) {
+            return Some(active);
+        }
+        let addr = self.target_for(requested_name, peer.ip()).await?;
+        Some(self.get_or_insert_probe_relay(addr))
+    }
+
+    fn cache_get(&self, name: &str, now: Instant) -> Option<SocketAddr> {
+        let entry = *self.resolved_cache.read().get(name)?;
+        (now < entry.expires_at).then_some(entry.addr)
+    }
+
+    fn cache_put(&self, name: String, addr: SocketAddr, now: Instant) {
+        self.resolved_cache.write().insert(
+            name,
+            CachedSite {
+                addr,
+                expires_at: now + self.cache_ttl,
+            },
+        );
     }
 
     fn note_client_sni(self: &Arc<Self>, sni: &str) {
@@ -179,7 +469,7 @@ impl VisitorRelay {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             if let Some(addr) = resolve_public_sni(&sni).await {
-                this.resolved_cache.write().insert(sni, addr);
+                this.cache_put(sni, addr, Instant::now());
             }
         });
     }
@@ -190,6 +480,7 @@ impl VisitorRelay {
 
     async fn target_for(&self, requested_name: &str, from_ip: IpAddr) -> Option<SocketAddr> {
         let from_ip = canonical_ip(from_ip);
+        let now = Instant::now();
         let addr = if let Some(explicit) = self.explicit_site {
             explicit
         } else {
@@ -205,11 +496,12 @@ impl VisitorRelay {
                     list.front()?.clone()
                 }
             };
-            if let Some(&cached) = self.resolved_cache.read().get(&name) {
+            if let Some(cached) = self.cache_get(&name, now) {
                 cached
             } else {
+                self.resolved_cache.write().remove(&name);
                 let resolved = resolve_public_sni(&name).await?;
-                self.resolved_cache.write().insert(name, resolved);
+                self.cache_put(name, resolved, Instant::now());
                 resolved
             }
         };
@@ -226,24 +518,64 @@ impl VisitorRelay {
         from: SocketAddr,
         give: GiveFn,
     ) {
+        let mut giver = GiveOnDrop(Some(give));
+
+        if known.is_cancelled() {
+            let Some((mut client_tcp, _done)) = giver.take_stream() else {
+                return;
+            };
+            enable_visitor_keepalive(&client_tcp);
+            let Ok(_permit) = Arc::clone(&self.visits).try_acquire_owned() else {
+                return;
+            };
+            let mut early_from_client = Vec::new();
+            let target = if self.has_multiple_learned() {
+                let (said, asked) = read_stranger_opening(&mut client_tcp).await;
+                early_from_client = said;
+                self.target_for(&asked, from.ip()).await
+            } else {
+                self.target_for("", from.ip()).await
+            };
+            let Some(target) = target else {
+                return;
+            };
+            let Ok(Ok(mut site)) = timeout(DIAL_TIMEOUT, TcpStream::connect(target)).await else {
+                return;
+            };
+            enable_visitor_keepalive(&site);
+            if !early_from_client.is_empty() && site.write_all(&early_from_client).await.is_err() {
+                return;
+            }
+            let _ =
+                copy_bidirectional_with_idle(&mut client_tcp, &mut site, self.idle_timeout).await;
+            return;
+        }
+
         let Ok(_permit) = Arc::clone(&self.visits).try_acquire_owned() else {
+            let _ = timeout(DOUBT_SETTLE_TIMEOUT, known.cancelled()).await;
             return;
         };
         let Some(initial_target) = self.target_for("", from.ip()).await else {
+            let _ = timeout(DOUBT_SETTLE_TIMEOUT, known.cancelled()).await;
             return;
         };
 
         let mut early_from_site = Vec::new();
         let mut site_opt = match timeout(DIAL_TIMEOUT, TcpStream::connect(initial_target)).await {
             Ok(Ok(mut stream)) => {
+                enable_visitor_keepalive(&stream);
                 let mut chunk = [0u8; 2048];
+                let wait_deadline = tokio::time::sleep(self.idle_timeout);
+                tokio::pin!(wait_deadline);
                 loop {
                     tokio::select! {
                         () = known.cancelled() => break,
+                        () = &mut wait_deadline => break,
                         res = stream.read(&mut chunk) => {
                             match res {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
+                                    wait_deadline.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                                     if early_from_site.len() + n <= 16 * 1024 {
                                         early_from_site.extend_from_slice(&chunk[..n]);
                                     } else {
@@ -257,24 +589,16 @@ impl VisitorRelay {
                 Some(stream)
             }
             _ => {
-                known.cancelled().await;
+                let _ = timeout(DOUBT_SETTLE_TIMEOUT, known.cancelled()).await;
                 None
             }
         };
 
         let shown = known.is_cancelled();
-        let Some((mut client_tcp, done_fn)) = give() else {
+        let Some((mut client_tcp, _done)) = giver.take_stream() else {
             return;
         };
-        struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
-        impl Drop for DoneGuard {
-            fn drop(&mut self) {
-                if let Some(f) = self.0.take() {
-                    f();
-                }
-            }
-        }
-        let _done = DoneGuard(Some(done_fn));
+        enable_visitor_keepalive(&client_tcp);
 
         let mut early_from_client = Vec::new();
         if site_opt.is_some() && shown && self.has_multiple_learned() {
@@ -290,6 +614,9 @@ impl VisitorRelay {
                     .await
                     .ok()
                     .and_then(Result::ok);
+                if let Some(ref s) = site_opt {
+                    enable_visitor_keepalive(s);
+                }
             }
         }
 
@@ -302,7 +629,7 @@ impl VisitorRelay {
         if !early_from_site.is_empty() && client_tcp.write_all(&early_from_site).await.is_err() {
             return;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut site).await;
+        let _ = copy_bidirectional_with_idle(&mut client_tcp, &mut site, self.idle_timeout).await;
     }
 }
 
@@ -311,20 +638,7 @@ async fn resolve_public_sni(name: &str) -> Option<SocketAddr> {
         return None;
     }
     let addrs = tokio::net::lookup_host((name, 443)).await.ok()?;
-    let mut best: Option<SocketAddr> = None;
-    for addr in addrs {
-        let ip = canonical_ip(addr.ip());
-        if !is_public_internet_ip(ip) {
-            continue;
-        }
-        let cand = SocketAddr::new(ip, 443);
-        match best {
-            None => best = Some(cand),
-            Some(prev) if cand.is_ipv4() && !prev.is_ipv4() => best = Some(cand),
-            _ => {}
-        }
-    }
-    best
+    select_public_target_addr(addrs, 443)
 }
 
 async fn read_stranger_opening(stream: &mut TcpStream) -> (Vec<u8>, String) {
@@ -389,7 +703,7 @@ pub fn prepare(
 pub fn prepare_with_interface(
     listen: SocketAddr,
     name: String,
-    config: Inbound,
+    mut config: Inbound,
     interface: Option<&str>,
     handler: Arc<dyn Handler>,
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
@@ -482,11 +796,20 @@ pub fn prepare_with_interface(
                 if config.transport == Transport::Auto
                     && err.kind() == io::ErrorKind::AddrInUse =>
             {
-                tracing::warn!(
-                    inbound = %name,
-                    error = %err,
-                    "tsubasa: TCP port already in use; serving transport=auto over UDP alone"
-                );
+                if config.look == LookMode::Tls {
+                    config.look = LookMode::Quic;
+                    tracing::warn!(
+                        inbound = %name,
+                        error = %err,
+                        "tsubasa: TCP port already in use; serving transport=auto over UDP alone and changed look from 'tls' to 'quic'"
+                    );
+                } else {
+                    tracing::warn!(
+                        inbound = %name,
+                        error = %err,
+                        "tsubasa: TCP port already in use; serving transport=auto over UDP alone"
+                    );
+                }
                 None
             }
             Err(err) => {
@@ -701,6 +1024,37 @@ impl ServerSession {
             self.link.set_apart(None, false);
         }
     }
+
+    fn faketcp_peers(&self) -> Vec<(Arc<ServerListener>, SocketAddr)> {
+        let mut out = Vec::new();
+        let mut push = |rt: &ReplyTarget| {
+            if let ReplyTarget::FakeTcp { listener, peer, .. } = rt
+                && !out.iter().any(|(_, p)| *p == *peer)
+            {
+                out.push((Arc::clone(listener), *peer));
+            }
+        };
+        push(&self.default_reply.read());
+        for slot in &self.path_replies {
+            if let Some(ref rt) = *slot.read() {
+                push(rt);
+            }
+        }
+        out
+    }
+
+    fn uses_faketcp_peer(&self, target_peer: SocketAddr) -> bool {
+        if matches!(&*self.default_reply.read(), ReplyTarget::FakeTcp { peer, .. } if *peer == target_peer)
+        {
+            return true;
+        }
+        self.path_replies.iter().any(|slot| {
+            matches!(
+                slot.read().as_ref(),
+                Some(ReplyTarget::FakeTcp { peer, .. }) if *peer == target_peer
+            )
+        })
+    }
 }
 
 struct ServerStreamConn {
@@ -720,7 +1074,6 @@ struct ServerState {
     user_keys: Arc<Vec<UserKey>>,
     mimic_acceptor: Arc<MimicAcceptor>,
     seg_acceptor: Option<Arc<SegAcceptor>>,
-    probe_relay: Option<Arc<ProbeRelay>>,
     visitor_relay: Arc<VisitorRelay>,
     replay_cache: ReplayCache,
     sessions: RwLock<HashMap<u32, Arc<ServerSession>>>,
@@ -833,20 +1186,12 @@ async fn run(
         .is_some()
         .then(|| Arc::new(SegAcceptor::new((*psks).clone(), hybrid_server_caps)));
 
-    let resolved_look_site = if let Some(site) = config.look_site.as_deref() {
-        match tokio::net::lookup_host(site).await {
-            Ok(mut iter) => iter.next().map(canonical_addr),
-            Err(e) => {
-                tracing::warn!(site, error = %e, "tsubasa: failed to resolve look-site");
-                None
-            }
-        }
-    } else {
-        None
+    let resolved_look_site = match config.look_site.as_deref() {
+        Some(site) => resolve_configured_look_site(site).await,
+        None => None,
     };
 
-    let probe_relay = resolved_look_site.map(|addr| Arc::new(ProbeRelay::new(addr)));
-    let visitor_relay = Arc::new(VisitorRelay::new(resolved_look_site));
+    let visitor_relay = Arc::new(VisitorRelay::new(resolved_look_site, idle_timeout));
 
     if faketcp_listener.is_some() {
         let vr = Arc::clone(&visitor_relay);
@@ -865,7 +1210,6 @@ async fn run(
         user_keys,
         mimic_acceptor,
         seg_acceptor,
-        probe_relay,
         visitor_relay,
         replay_cache: ReplayCache::new(),
         sessions: RwLock::new(HashMap::new()),
@@ -918,17 +1262,36 @@ async fn run(
             _ = prune_tick.tick() => {
                 let now = Instant::now();
                 state.stream_conns.write().retain(|_, st| !st.conn.is_closed());
-                state.sessions.write().retain(|_, ss| {
-                    now.saturating_duration_since(*ss.last_seen.read()) < state.session_idle
-                });
+                let mut expired = Vec::new();
+                let remaining: Vec<Arc<ServerSession>> = {
+                    let mut sessions = state.sessions.write();
+                    sessions.retain(|_, ss| {
+                        let alive =
+                            now.saturating_duration_since(*ss.last_seen.read()) < state.session_idle;
+                        if !alive {
+                            expired.push(Arc::clone(ss));
+                        }
+                        alive
+                    });
+                    sessions.values().cloned().collect()
+                };
+                for ss in expired {
+                    for (listener, peer) in ss.faketcp_peers() {
+                        if !remaining.iter().any(|other| other.uses_faketcp_peer(peer)) {
+                            listener.close_peer(peer);
+                        }
+                    }
+                }
             }
             _ = report_tick.tick() => {
                 let now = Instant::now();
                 let list: Vec<Arc<ServerSession>> = state.sessions.read().values().cloned().collect();
                 for ss in list {
-                    if ss.link.is_ready() && ss.link.report_owed() {
-                        let path = ss.link.active_path();
-                        if let Ok(Some(rep)) = ss.link.seal_report_on(path, now) {
+                    if ss.link.is_ready()
+                        && ss.link.report_owed()
+                        && let Ok(reps) = ss.link.seal_owed_reports(now)
+                    {
+                        for (path, rep) in reps {
                             ss.reply_for_path(path).send(&rep);
                         }
                     }
@@ -1073,7 +1436,7 @@ async fn carry_recv_loop(
                         }
                         if outcome.report_due
                             && cs.link.is_ready()
-                            && let Ok(Some(rep)) = cs.link.seal_report(now)
+                            && let Ok(Some(rep)) = cs.link.seal_report_on(outcome.path, now)
                         {
                             let dest = *cs.peer.read();
                             let _ = socket.try_send_to(&rep, dest);
@@ -1230,7 +1593,7 @@ async fn carry_recv_loop(
                     }
                     if outcome.report_due
                         && cs.link.is_ready()
-                        && let Ok(Some(rep)) = cs.link.seal_report(now)
+                        && let Ok(Some(rep)) = cs.link.seal_report_on(outcome.path, now)
                     {
                         let dest = *cs.peer.read();
                         let _ = socket.try_send_to(&rep, dest);
@@ -1239,6 +1602,11 @@ async fn carry_recv_loop(
             }
         }
     }
+}
+
+fn session_allows_joined_faketcp(shaper: &WireShaper, sess: &crate::crypto::Session) -> bool {
+    (matches!(shaper, WireShaper::TlsRecord(_)) || is_joined_shaper(shaper))
+        && sess.peer_announced(crate::crypto::CAP_312)
 }
 
 /// Auto-detects existing session packets or plain/obfs handshakes across all configured users.
@@ -1299,9 +1667,10 @@ fn try_dispatch_session_or_init(
                 .open_unwrapped_with_overhead(&inner, RECORD_OVERHEAD, now)
             {
                 let shaper = WireShaper::TlsRecord(Arc::clone(&uk.record_shaper));
+                let joined = session_allows_joined_faketcp(&shaper, ss.link.session());
                 handle_outcome(
                     &ss,
-                    base_reply.with_joined(true),
+                    base_reply.with_joined(joined),
                     shaper,
                     now,
                     outcome,
@@ -1335,7 +1704,7 @@ fn try_dispatch_session_or_init(
             {
                 let obfs = Arc::clone(uk.obfs_for_wire(wire, under_tcp));
                 let shaper = WireShaper::Obfs(obfs);
-                let joined = is_joined_shaper(&shaper);
+                let joined = session_allows_joined_faketcp(&shaper, ss.link.session());
                 handle_outcome(
                     &ss,
                     base_reply.with_joined(joined),
@@ -1408,7 +1777,7 @@ fn try_dispatch_session_or_init(
                     let obfs = Arc::clone(uk.obfs_for_wire(wire, under_tcp));
                     let wrapped = obfs.wrap(&resp);
                     let shaper = WireShaper::Obfs(obfs);
-                    let reply = base_reply.with_joined(is_joined_shaper(&shaper));
+                    let reply = base_reply.with_joined(false);
                     reply.confirm_mine();
                     reply.send(&wrapped);
                     register_session(user_idx, sess, shaper, reply, "", now, state);
@@ -1444,8 +1813,11 @@ fn dispatch_udp_datagram(
     }
 
     if (wire[0] & 0x80) == 0 {
-        if let (Some(probe_relay), Some(sock)) = (&state.probe_relay, direct_sock) {
-            let pr = Arc::clone(probe_relay);
+        if let Some(sock) = direct_sock
+            && let Some(pr) = state
+                .visitor_relay
+                .active_probe_relay_for(reply.peer_addr())
+        {
             let sock = Arc::clone(sock);
             let peer = reply.peer_addr();
             let pkt = wire.to_vec();
@@ -1480,12 +1852,18 @@ fn dispatch_udp_datagram(
         }
         Ok(None) => {}
         Err(MimicError::NotOurs(held)) => {
-            if let (Some(probe_relay), Some(sock)) = (&state.probe_relay, direct_sock) {
-                let pr = Arc::clone(probe_relay);
+            if let Some(sock) = direct_sock
+                && (state.config.look != LookMode::None
+                    || state.visitor_relay.explicit_site.is_some())
+            {
+                let vr = Arc::clone(&state.visitor_relay);
                 let sock = Arc::clone(sock);
+                let hint = peek_initial_sni(&held);
                 tokio::spawn(async move {
-                    for pkt in held {
-                        pr.forward(peer, &pkt, Arc::clone(&sock)).await;
+                    if let Some(pr) = vr.probe_relay_for(&hint, peer).await {
+                        for pkt in held {
+                            pr.forward(peer, &pkt, Arc::clone(&sock)).await;
+                        }
                     }
                 });
             }
@@ -1506,7 +1884,7 @@ fn dispatch_faketcp_segment(
     let base_reply = ReplyTarget::FakeTcp {
         listener: Arc::clone(listener),
         peer,
-        joined: true,
+        joined: false,
     };
 
     if try_dispatch_session_or_init(wire, true, &base_reply, now, state) {
@@ -1574,6 +1952,7 @@ fn register_session(
         state.visitor_relay.note_client_sni(sni);
     }
 
+    let reply = reply.with_joined(session_allows_joined_faketcp(&shaper, &sess));
     let sid = sess.id();
     let sess = Arc::new(sess);
     let pq_exchange = (sess.has_cap(CAP_PQ) && !sess.is_upgraded()).then(PqServerExchange::new);
@@ -1694,16 +2073,18 @@ fn handle_outcome(
             let mut burst = Vec::new();
             for spec in specs {
                 for _ in 0..spec.count {
-                    if let Ok(probe) = ss
-                        .link
-                        .seal_probe(round, spec.size as usize, Instant::now())
-                    {
+                    if let Ok(probe) = ss.link.seal_probe_on(
+                        outcome.path,
+                        round,
+                        spec.size as usize,
+                        Instant::now(),
+                    ) {
                         burst.push(probe);
                     }
                 }
             }
             if !burst.is_empty() {
-                ss.reply_for_path(0).send_batch(&burst);
+                ss.reply_for_path(outcome.path).send_batch(&burst);
             }
         }
         LinkEvent::Stream { token, data } => {
@@ -1740,11 +2121,11 @@ fn handle_outcome(
         | LinkEvent::Probe { .. } => {}
     }
 
-    if outcome.report_due && ss.link.is_ready() {
-        let path = ss.link.active_path();
-        if let Ok(Some(rep)) = ss.link.seal_report_on(path, now) {
-            ss.reply_for_path(path).send(&rep);
-        }
+    if outcome.report_due
+        && ss.link.is_ready()
+        && let Ok(Some(rep)) = ss.link.seal_report_on(outcome.path, now)
+    {
+        ss.reply_for_path(outcome.path).send(&rep);
     }
 }
 
@@ -1919,5 +2300,357 @@ async fn serve_udp(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    async fn connected_tcp_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (cli, srv) = tokio::join!(client_fut, accept_fut);
+        let cli = cli.unwrap();
+        let (srv, peer_addr) = srv.unwrap();
+        (cli, srv, peer_addr)
+    }
+
+    #[tokio::test]
+    async fn handle_doubt_does_not_dial_look_site_when_give_returns_none() {
+        let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site_listener.local_addr().unwrap();
+        let relay = Arc::new(VisitorRelay::new(Some(site_addr), Duration::from_secs(5)));
+
+        let tok = CancellationToken::new();
+        tok.cancel();
+        let give_called = Arc::new(AtomicBool::new(false));
+        let gc = Arc::clone(&give_called);
+        let give: GiveFn = Box::new(move || {
+            gc.store(true, Ordering::Release);
+            None
+        });
+
+        relay
+            .handle_doubt(tok, "127.0.0.1:45000".parse().unwrap(), give)
+            .await;
+        assert!(give_called.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), site_listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_doubt_closes_client_socket_on_all_early_exit_paths() {
+        // 1. Omitted look-site with zero learned client SNI (`target_for` == None).
+        let relay_no_target = Arc::new(VisitorRelay::new(None, Duration::from_secs(5)));
+        let (mut probe_cli, accepted_srv, peer_addr) = connected_tcp_pair().await;
+        let done_called = Arc::new(AtomicBool::new(false));
+        let dc = Arc::clone(&done_called);
+        let tok = CancellationToken::new();
+        tok.cancel();
+        let give: GiveFn = Box::new(move || {
+            Some((
+                accepted_srv,
+                Box::new(move || dc.store(true, Ordering::Release)),
+            ))
+        });
+        relay_no_target.handle_doubt(tok, peer_addr, give).await;
+        assert!(done_called.load(Ordering::Acquire));
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            timeout(Duration::from_secs(1), probe_cli.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        // 2. Exhausted `MAX_VISITS` semaphore permits.
+        let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_full = Arc::new(VisitorRelay::new(
+            Some(site_listener.local_addr().unwrap()),
+            Duration::from_secs(5),
+        ));
+        let _permits = Arc::clone(&relay_full.visits)
+            .acquire_many_owned(MAX_VISITS as u32)
+            .await
+            .unwrap();
+        let (mut probe_cli2, accepted_srv2, peer_addr2) = connected_tcp_pair().await;
+        let done_called2 = Arc::new(AtomicBool::new(false));
+        let dc2 = Arc::clone(&done_called2);
+        let tok2 = CancellationToken::new();
+        tok2.cancel();
+        let give2: GiveFn = Box::new(move || {
+            Some((
+                accepted_srv2,
+                Box::new(move || dc2.store(true, Ordering::Release)),
+            ))
+        });
+        relay_full.handle_doubt(tok2, peer_addr2, give2).await;
+        assert!(done_called2.load(Ordering::Acquire));
+        assert_eq!(
+            timeout(Duration::from_secs(1), probe_cli2.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        // 3. Unreachable `look-site` dial failure.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let relay_dead_site =
+            Arc::new(VisitorRelay::new(Some(closed_addr), Duration::from_secs(5)));
+        let (mut probe_cli3, accepted_srv3, peer_addr3) = connected_tcp_pair().await;
+        let done_called3 = Arc::new(AtomicBool::new(false));
+        let dc3 = Arc::clone(&done_called3);
+        let tok3 = CancellationToken::new();
+        tok3.cancel();
+        let give3: GiveFn = Box::new(move || {
+            Some((
+                accepted_srv3,
+                Box::new(move || dc3.store(true, Ordering::Release)),
+            ))
+        });
+        relay_dead_site.handle_doubt(tok3, peer_addr3, give3).await;
+        assert!(done_called3.load(Ordering::Acquire));
+        assert_eq!(
+            timeout(Duration::from_secs(1), probe_cli3.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn visitor_relay_enforces_idle_timeout_and_releases_visit_permit() {
+        let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site_listener.local_addr().unwrap();
+        let idle = Duration::from_millis(60);
+        let relay = Arc::new(VisitorRelay::new(Some(site_addr), idle));
+
+        let site_hold = tokio::spawn(async move {
+            let (mut sock, _) = site_listener.accept().await.unwrap();
+            let mut b = [0u8; 16];
+            let _ = sock.read(&mut b).await;
+        });
+
+        let (mut probe_cli, accepted_srv, peer_addr) = connected_tcp_pair().await;
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&done_count);
+        let tok = CancellationToken::new();
+        tok.cancel();
+        let give: GiveFn = Box::new(move || {
+            Some((
+                accepted_srv,
+                Box::new(move || {
+                    dc.fetch_add(1, Ordering::AcqRel);
+                }),
+            ))
+        });
+
+        timeout(
+            Duration::from_secs(2),
+            Arc::clone(&relay).handle_doubt(tok, peer_addr, give),
+        )
+        .await
+        .expect("idle visitor relay must terminate within idle timeout");
+
+        assert_eq!(done_count.load(Ordering::Acquire), 1);
+        assert_eq!(relay.visits.available_permits(), MAX_VISITS);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            timeout(Duration::from_secs(1), probe_cli.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let _ = site_hold.await;
+    }
+
+    #[test]
+    fn look_site_domain_ssrf_ipv6_ranges_and_cache_ttl() {
+        // 1. IPv6 public check excludes 2002::/16, 2001::/23, and 3fff::/20 while keeping real GUA.
+        assert!(!is_public_internet_ip("2002:7f00:1::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("2002:c000:201::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("2001::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("2001:2::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("2001:1ff::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("3fff::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("3fff:0fff::1".parse().unwrap()));
+        assert!(!is_public_internet_ip("2001:db8::1".parse().unwrap()));
+        assert!(is_public_internet_ip("2001:200::1".parse().unwrap()));
+        assert!(is_public_internet_ip(
+            "2001:4860:4860::8888".parse().unwrap()
+        ));
+        assert!(is_public_internet_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+        assert!(is_public_internet_ip("3fff:1000::1".parse().unwrap()));
+
+        // 2. Domain `look-site` must resolve to a public IP; explicit IP literals (incl. 127.0.0.1) remain allowed.
+        assert_eq!(
+            select_configured_look_site(
+                "cover.example.org:8443",
+                [
+                    "127.0.0.1:8443".parse().unwrap(),
+                    "10.0.0.8:8443".parse().unwrap(),
+                    "[2002:7f00:1::1]:8443".parse().unwrap(),
+                ],
+            ),
+            None
+        );
+        assert_eq!(
+            select_configured_look_site(
+                "cover.example.org:8443",
+                [
+                    "127.0.0.1:8443".parse().unwrap(),
+                    "93.184.216.34:8443".parse().unwrap(),
+                ],
+            ),
+            Some("93.184.216.34:8443".parse().unwrap())
+        );
+        assert_eq!(
+            select_configured_look_site("127.0.0.1:8443", []),
+            Some("127.0.0.1:8443".parse().unwrap())
+        );
+        assert_eq!(
+            select_configured_look_site("[::1]:8443", []),
+            Some("[::1]:8443".parse().unwrap())
+        );
+
+        // 3. `VisitorRelay::resolved_cache` enforces TTL expiry.
+        let ttl = Duration::from_secs(60);
+        let relay = VisitorRelay::new_with_ttl(None, Duration::from_secs(30), ttl);
+        let t0 = Instant::now();
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        relay.cache_put("cdn.example.org".to_owned(), pub_addr, t0);
+        assert_eq!(
+            relay.cache_get("cdn.example.org", t0 + Duration::from_secs(59)),
+            Some(pub_addr)
+        );
+        assert_eq!(
+            relay.cache_get("cdn.example.org", t0 + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_look_site_shares_learned_public_target_with_udp_probe_relay() {
+        let site_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site_sock.local_addr().unwrap();
+        let inbound_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let inbound_addr = inbound_sock.local_addr().unwrap();
+        let prober_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober_addr = prober_sock.local_addr().unwrap();
+
+        let relay = Arc::new(VisitorRelay::new(None, Duration::from_secs(5)));
+        assert!(relay.probe_relay_for("", prober_addr).await.is_none());
+        assert!(relay.active_probe_relay_for(prober_addr).is_none());
+
+        relay.note_client_sni("cdn.example.org");
+        relay.cache_put("cdn.example.org".to_owned(), site_addr, Instant::now());
+
+        let pr = relay
+            .probe_relay_for("", prober_addr)
+            .await
+            .expect("learned SNI target must dynamically provision UDP ProbeRelay");
+        pr.forward(
+            prober_addr,
+            b"quic-initial-probe",
+            Arc::clone(&inbound_sock),
+        )
+        .await;
+        assert!(relay.active_probe_relay_for(prober_addr).is_some());
+
+        let mut buf = [0u8; 64];
+        let (n, relay_ephemeral) = timeout(Duration::from_secs(1), site_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"quic-initial-probe");
+
+        site_sock
+            .send_to(b"quic-server-hello", relay_ephemeral)
+            .await
+            .unwrap();
+        let (rn, from_addr) = timeout(Duration::from_secs(1), prober_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_addr, inbound_addr);
+        assert_eq!(&buf[..rn], b"quic-server-hello");
+    }
+
+    #[test]
+    fn faketcp_joined_psh_omission_requires_peer_cap_312() {
+        use crate::crypto::{CAP_312, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAPABILITIES, Psk};
+        use crate::mimic::{SegAcceptor, SegClient, SegFrom, SegVerdict, TLS_SEGMENT};
+
+        let psk = Psk::from_raw([0x52; 32]);
+        let acc = SegAcceptor::new(vec![psk.clone()], CAPABILITIES);
+
+        let caps_310 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM;
+        let cli_310 = SegClient::new(&psk, caps_310, "www.example.com", true, false).unwrap();
+        let hello_310 = cli_310.hello();
+        let addr_310: SocketAddr = "127.0.0.1:42010".parse().unwrap();
+        assert_eq!(
+            acc.offer(
+                SegFrom {
+                    addr: addr_310,
+                    at: 0,
+                    most: TLS_SEGMENT,
+                },
+                &hello_310[0],
+            )
+            .verdict,
+            SegVerdict::Wait
+        );
+        let out_310 = acc.offer(
+            SegFrom {
+                addr: addr_310,
+                at: hello_310[0].len() as isize,
+                most: TLS_SEGMENT,
+            },
+            &hello_310[1],
+        );
+        let sess_310 = out_310.session.unwrap();
+        let shaper_310 = WireShaper::TlsRecord(Arc::new(out_310.shaper.unwrap()));
+        assert!(!session_allows_joined_faketcp(&shaper_310, &sess_310));
+
+        let caps_312 = caps_310 | CAP_312;
+        let cli_312 = SegClient::new(&psk, caps_312, "www.example.com", true, false).unwrap();
+        let hello_312 = cli_312.hello();
+        let addr_312: SocketAddr = "127.0.0.1:42012".parse().unwrap();
+        let _ = acc.offer(
+            SegFrom {
+                addr: addr_312,
+                at: 0,
+                most: TLS_SEGMENT,
+            },
+            &hello_312[0],
+        );
+        let out_312 = acc.offer(
+            SegFrom {
+                addr: addr_312,
+                at: hello_312[0].len() as isize,
+                most: TLS_SEGMENT,
+            },
+            &hello_312[1],
+        );
+        let sess_312 = out_312.session.unwrap();
+        let shaper_312 = WireShaper::TlsRecord(Arc::new(out_312.shaper.unwrap()));
+        assert!(session_allows_joined_faketcp(&shaper_312, &sess_312));
+        assert!(!session_allows_joined_faketcp(&WireShaper::None, &sess_312));
     }
 }

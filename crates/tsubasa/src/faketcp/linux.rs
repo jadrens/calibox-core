@@ -19,14 +19,15 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::io::unix::AsyncFd;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::conn::{Endpoint, KernelHandover};
 use super::wire::{
-    AGAIN_MOST, FLAG_ACK, FLAG_FIN, FLAG_RST, HDR_MOST, IPV4_HDR_LEN, IPV6_HDR_LEN, LISTENER_TTL,
-    MAX_PAYLOAD, SIX_TTL, Segment, build_packet, cut, mss_in, mss_to, parse_segment, server_mss,
+    AGAIN_MOST, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, HDR_MOST, IPV4_HDR_LEN, IPV6_HDR_LEN,
+    LISTENER_TTL, MAX_PAYLOAD, SIX_TTL, Segment, build_packet, cut, mss_in, mss_to, parse_segment,
+    server_mss,
 };
 use super::{DoubtHandler, GiveFn, canonical_addr, canonical_ip};
 use crate::mtu::route_mtu;
@@ -46,6 +47,10 @@ const THE_WORD: u16 = 0x5a5a;
 const PEER_TTL: Duration = Duration::from_secs(300);
 const DOUBT_AFTER: Duration = Duration::from_millis(100);
 const UNPROVED_FOR: Duration = Duration::from_secs(60);
+const MAX_EARLY_SEGS: usize = 128;
+const MAX_EARLY_PER_PEER: usize = 4;
+const MAX_EARLY_PAYLOAD: usize = 16 * 1024;
+const EARLY_TTL: Duration = Duration::from_secs(1);
 
 const TCP_REPAIR_OPT: libc::c_int = 19;
 const TCP_REPAIR_QUEUE_OPT: libc::c_int = 20;
@@ -66,7 +71,7 @@ const PEER_OWING: i32 = 3;
 const PEER_OURS: i32 = 4;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct SockFilter {
     code: u16,
     jt: u8,
@@ -235,8 +240,7 @@ fn coalesce_port_ranges(ports: &[u16]) -> Vec<(u16, u16)> {
     ranges
 }
 
-/// Attaches a classic BPF filter passing only TCP packets whose destination port lies in `ports`.
-fn attach_port_filter_set(fd: RawFd, ports: &[u16], ipv6: bool) -> io::Result<()> {
+fn build_port_filter_prog(ports: &[u16], ipv6: bool) -> io::Result<Vec<SockFilter>> {
     const LD_B: u16 = 0x30;
     const AND_K: u16 = 0x54;
     const LSH_K: u16 = 0x64;
@@ -302,13 +306,25 @@ fn attach_port_filter_set(fd: RawFd, ports: &[u16], ipv6: bool) -> io::Result<()
     for &(lo, hi) in &ranges {
         let cur = prog.len();
         if lo == hi {
+            let jt = u8::try_from(accept_idx - (cur + 1)).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many disjoint FakeTCP ports for classic BPF 8-bit jump offset",
+                )
+            })?;
             prog.push(SockFilter {
                 code: JEQ_K,
-                jt: (accept_idx - (cur + 1)) as u8,
+                jt,
                 jf: 0,
                 k: u32::from(lo),
             });
         } else {
+            let jf = u8::try_from(accept_idx - (cur + 2)).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many disjoint FakeTCP ports for classic BPF 8-bit jump offset",
+                )
+            })?;
             prog.push(SockFilter {
                 code: JGE_K,
                 jt: 0,
@@ -318,7 +334,7 @@ fn attach_port_filter_set(fd: RawFd, ports: &[u16], ipv6: bool) -> io::Result<()
             prog.push(SockFilter {
                 code: JGT_K,
                 jt: 0,
-                jf: (accept_idx - (cur + 2)) as u8,
+                jf,
                 k: u32::from(hi),
             });
         }
@@ -337,7 +353,12 @@ fn attach_port_filter_set(fd: RawFd, ports: &[u16], ipv6: bool) -> io::Result<()
         jf: 0,
         k: 0xFFFF_FFFF,
     });
+    Ok(prog)
+}
 
+/// Attaches a classic BPF filter passing only TCP packets whose destination port lies in `ports`.
+fn attach_port_filter_set(fd: RawFd, ports: &[u16], ipv6: bool) -> io::Result<()> {
+    let prog = build_port_filter_prog(ports, ipv6)?;
     attach_bpf(fd, &prog)
 }
 
@@ -502,6 +523,41 @@ fn build_loosening_netlink(ep: &Endpoint, is_server: bool) -> Vec<u8> {
     msg
 }
 
+fn parse_ipv6_pktinfo_cmsg(msg: &libc::msghdr) -> Option<[u8; 16]> {
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || msg.msg_control.is_null() {
+        return None;
+    }
+    let ctrl_start = msg.msg_control.addr();
+    let ctrl_len: usize = msg.msg_controllen as _;
+    let ctrl_end = ctrl_start.checked_add(ctrl_len)?;
+    unsafe {
+        let min_cmsg_len =
+            libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as libc::c_uint) as usize;
+        let mut hdr = libc::CMSG_FIRSTHDR(msg);
+        while !hdr.is_null() {
+            let hdr_addr = hdr.addr();
+            let hdr_end = hdr_addr.checked_add(std::mem::size_of::<libc::cmsghdr>())?;
+            if hdr_addr < ctrl_start || hdr_end > ctrl_end {
+                return None;
+            }
+            if (*hdr).cmsg_level == libc::IPPROTO_IPV6 && (*hdr).cmsg_type == libc::IPV6_PKTINFO {
+                let data_ptr = libc::CMSG_DATA(hdr);
+                let data_end = data_ptr
+                    .addr()
+                    .checked_add(std::mem::size_of::<libc::in6_pktinfo>())?;
+                let cmsg_len: usize = (*hdr).cmsg_len as _;
+                if cmsg_len < min_cmsg_len || data_end > ctrl_end {
+                    return None;
+                }
+                let info = std::ptr::read_unaligned(data_ptr.cast::<libc::in6_pktinfo>());
+                return Some(info.ipi6_addr.s6_addr);
+            }
+            hdr = libc::CMSG_NXTHDR(msg, hdr);
+        }
+    }
+    None
+}
+
 struct RawSock {
     fd: AsyncFd<OwnedFd>,
     ipv6: bool,
@@ -594,6 +650,12 @@ impl RawSock {
 
         // On AF_INET6 SOCK_RAW, Linux strips the 40B IPv6 header on recv; reconstruct it
         // from msg_name (src IPv6) and IPV6_PKTINFO (dst IPv6) (`raw_linux.go:read6`).
+        if buf.len() <= IPV6_HDR_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 raw recv buffer too small",
+            ));
+        }
         let mut iov = libc::iovec {
             iov_base: buf[IPV6_HDR_LEN..].as_mut_ptr().cast::<libc::c_void>(),
             iov_len: buf.len() - IPV6_HDR_LEN,
@@ -617,21 +679,7 @@ impl RawSock {
             return Ok(0);
         }
 
-        let mut dst_addr: Option<[u8; 16]> = None;
-        unsafe {
-            let mut hdr = libc::CMSG_FIRSTHDR(&msg);
-            while !hdr.is_null() {
-                if (*hdr).cmsg_level == libc::IPPROTO_IPV6 && (*hdr).cmsg_type == libc::IPV6_PKTINFO
-                {
-                    let info =
-                        std::ptr::read_unaligned(libc::CMSG_DATA(hdr).cast::<libc::in6_pktinfo>());
-                    dst_addr = Some(info.ipi6_addr.s6_addr);
-                    break;
-                }
-                hdr = libc::CMSG_NXTHDR(&msg, hdr);
-            }
-        }
-        let Some(dst_oct) = dst_addr else {
+        let Some(dst_oct) = parse_ipv6_pktinfo_cmsg(&msg) else {
             return Ok(0);
         };
 
@@ -1177,9 +1225,19 @@ struct ReadyItem {
     most: usize,
 }
 
+struct EarlySeg {
+    from: SocketAddr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: Vec<u8>,
+    arrived: Instant,
+}
+
 struct FamilyState {
     peers: HashMap<SocketAddr, Arc<PeerEntry>>,
-    early: Option<Arc<PeerEntry>>,
+    early: VecDeque<EarlySeg>,
 }
 
 struct FamilyListener {
@@ -1187,7 +1245,9 @@ struct FamilyListener {
     ears: HashMap<u16, Arc<AsyncFd<OwnedFd>>>,
     state: SyncMutex<FamilyState>,
     on_doubt: Option<DoubtHandler>,
-    rx_queue: AsyncMutex<(Vec<u8>, VecDeque<ReadyItem>)>,
+    rx_buf: AsyncMutex<Vec<u8>>,
+    ready_queue: SyncMutex<VecDeque<ReadyItem>>,
+    ready_notify: Notify,
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -1198,7 +1258,7 @@ impl Drop for FamilyListener {
         }
         let peers: Vec<Arc<PeerEntry>> = {
             let mut st = self.state.lock();
-            st.early.take();
+            st.early.clear();
             st.peers.drain().map(|(_, p)| p).collect()
         };
         for p in peers {
@@ -1227,10 +1287,12 @@ impl FamilyListener {
             ears,
             state: SyncMutex::new(FamilyState {
                 peers: HashMap::new(),
-                early: None,
+                early: VecDeque::new(),
             }),
             on_doubt,
-            rx_queue: AsyncMutex::new((vec![0u8; IPV6_HDR_LEN + RECV_BUF_LEN], VecDeque::new())),
+            rx_buf: AsyncMutex::new(vec![0u8; IPV6_HDR_LEN + RECV_BUF_LEN]),
+            ready_queue: SyncMutex::new(VecDeque::new()),
+            ready_notify: Notify::new(),
             tasks: SyncMutex::new(Vec::new()),
         });
 
@@ -1300,7 +1362,7 @@ impl FamilyListener {
         }
     }
 
-    fn accept_pending(&self, ear_fd: RawFd) {
+    fn accept_pending(self: &Arc<Self>, ear_fd: RawFd) {
         loop {
             let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -1342,55 +1404,52 @@ impl FamilyListener {
         }
     }
 
-    fn register_accepted(&self, fd: OwnedFd, from: SocketAddr, at: SocketAddr) {
-        let mut st = self.state.lock();
-        let mut peer_opt = st.peers.get(&from).cloned();
-        if peer_opt.is_none()
-            && st
-                .early
-                .as_ref()
-                .is_some_and(|e| e.from == from && e.at.port() == at.port())
+    fn register_accepted(self: &Arc<Self>, fd: OwnedFd, from: SocketAddr, at: SocketAddr) {
+        let peer = Arc::new(PeerEntry::new(from, at));
         {
-            let early = st.early.take().unwrap();
-            early.touch();
-            st.peers.insert(from, Arc::clone(&early));
-            peer_opt = Some(early);
+            let mut inner = peer.inner.lock();
+            if let Ok(syn_bytes) =
+                getsockopt_bytes(fd.as_raw_fd(), libc::IPPROTO_TCP, TCP_SAVED_SYN_OPT, 256)
+                && let Ok(seg) = parse_segment(&syn_bytes)
+            {
+                inner.first = seg.seq.wrapping_add(1);
+                inner.begun = true;
+            }
+            inner.fd = Some(fd);
         }
-
-        let reuse = peer_opt.as_ref().is_some_and(|p| {
-            p.at.port() == at.port()
-                && p.state.load(Ordering::Acquire) == PEER_THE_SYSTEMS
-                && p.inner.lock().fd.is_none()
-        });
-
-        let peer = if reuse {
-            peer_opt.unwrap()
-        } else {
-            if let Some(old) = peer_opt {
-                st.peers.remove(&from);
+        let staged = {
+            let mut st = self.state.lock();
+            if let Some(old) = st.peers.remove(&from) {
                 Self::close_peer_entry(&old);
             }
             if st.peers.len() >= MAX_PEERS && !Self::evict_oldest(&mut st) {
                 return;
             }
-            let p = Arc::new(PeerEntry::new(from, at));
-            st.peers.insert(from, Arc::clone(&p));
-            p
-        };
-        drop(st);
+            st.peers.insert(from, Arc::clone(&peer));
 
-        let mut inner = peer.inner.lock();
-        if let Ok(syn_bytes) =
-            getsockopt_bytes(fd.as_raw_fd(), libc::IPPROTO_TCP, TCP_SAVED_SYN_OPT, 256)
-            && let Ok(seg) = parse_segment(&syn_bytes)
-        {
-            inner.first = seg.seq.wrapping_add(1);
-            inner.begun = true;
+            let mut staged = Vec::new();
+            st.early.retain(|e| {
+                if e.from == from && e.dst_port == at.port() {
+                    staged.push((e.seq, e.ack, e.flags, e.payload.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            staged
+        };
+
+        for (seq, ack, flags, payload) in staged {
+            self.record_beside(&peer, seq, ack, flags, &payload);
         }
-        inner.fd = Some(fd);
-        let waits = std::mem::take(&mut inner.waits);
-        if !waits.is_empty() {
-            let _ = inner.say_kernel(&waits);
+    }
+
+    fn eviction_rank(state: i32) -> u8 {
+        match state {
+            PEER_GONE => 0,
+            PEER_THE_SYSTEMS => 1,
+            PEER_OWING | PEER_OURS => 2,
+            _ => 3,
         }
     }
 
@@ -1398,8 +1457,12 @@ impl FamilyListener {
         let oldest = st
             .peers
             .iter()
-            .filter(|(_, p)| p.state.load(Ordering::Acquire) < PEER_GONE)
-            .min_by_key(|(_, p)| p.heard_ns.load(Ordering::Acquire))
+            .min_by_key(|(_, p)| {
+                (
+                    Self::eviction_rank(p.state.load(Ordering::Acquire)),
+                    p.heard_ns.load(Ordering::Acquire),
+                )
+            })
             .map(|(k, _)| *k);
         if let Some(k) = oldest {
             if let Some(p) = st.peers.remove(&k) {
@@ -1411,13 +1474,34 @@ impl FamilyListener {
         }
     }
 
-    fn hear_port(&self, port: u16) {
+    fn hear_port(self: &Arc<Self>, port: u16) {
         if let Some(ear) = self.ears.get(&port) {
             self.accept_pending(ear.as_raw_fd());
         }
     }
 
     fn sweep(self: &Arc<Self>) {
+        let early_ports: Vec<u16> = {
+            let st = self.state.lock();
+            let mut ports = Vec::new();
+            for e in &st.early {
+                if !ports.contains(&e.dst_port) {
+                    ports.push(e.dst_port);
+                }
+            }
+            ports
+        };
+        for port in early_ports {
+            self.hear_port(port);
+        }
+        {
+            let now = Instant::now();
+            self.state
+                .lock()
+                .early
+                .retain(|e| now.saturating_duration_since(e.arrived) < EARLY_TTL);
+        }
+
         let now_ns = now_unix_nanos();
         let mut to_drop = Vec::new();
         let mut to_tell = Vec::new();
@@ -1523,8 +1607,8 @@ impl FamilyListener {
         Some((tokio_stream, done))
     }
 
-    fn find_or_accept_for_packet(
-        &self,
+    fn find_or_stage_for_packet(
+        self: &Arc<Self>,
         from: SocketAddr,
         seg: &Segment<'_>,
     ) -> Option<Arc<PeerEntry>> {
@@ -1532,6 +1616,7 @@ impl FamilyListener {
             let st = self.state.lock();
             if let Some(p) = st.peers.get(&from)
                 && p.at.port() == seg.dst_port
+                && p.state.load(Ordering::Acquire) != PEER_GONE
             {
                 return Some(Arc::clone(p));
             }
@@ -1543,32 +1628,46 @@ impl FamilyListener {
         let mut st = self.state.lock();
         if let Some(p) = st.peers.get(&from)
             && p.at.port() == seg.dst_port
+            && p.state.load(Ordering::Acquire) != PEER_GONE
         {
             return Some(Arc::clone(p));
         }
-        if seg.payload.is_empty() {
+        if !seg.is_sound()
+            || (seg.flags & (FLAG_SYN | FLAG_RST)) != 0
+            || (seg.flags & FLAG_ACK) == 0
+            || (seg.payload.is_empty() && (seg.flags & FLAG_FIN) == 0)
+            || seg.payload.len() > MAX_EARLY_PAYLOAD
+        {
             return None;
         }
-        let early = Arc::new(PeerEntry::new(
+        let now = Instant::now();
+        st.early
+            .retain(|e| now.saturating_duration_since(e.arrived) < EARLY_TTL);
+        let per_peer = st
+            .early
+            .iter()
+            .filter(|e| e.from == from && e.dst_port == seg.dst_port)
+            .count();
+        if per_peer >= MAX_EARLY_PER_PEER {
+            return None;
+        }
+        if st.early.len() >= MAX_EARLY_SEGS {
+            st.early.pop_front();
+        }
+        st.early.push_back(EarlySeg {
             from,
-            SocketAddr::new(seg.dst_ip, seg.dst_port),
-        ));
-        st.early = Some(Arc::clone(&early));
-        Some(early)
+            dst_port: seg.dst_port,
+            seq: seg.seq,
+            ack: seg.ack,
+            flags: seg.flags,
+            payload: seg.payload.to_vec(),
+            arrived: now,
+        });
+        None
     }
 
     fn lookup_peer(&self, to: SocketAddr) -> Option<Arc<PeerEntry>> {
-        let mut st = self.state.lock();
-        if let Some(p) = st.peers.get(&to) {
-            return Some(Arc::clone(p));
-        }
-        if st.early.as_ref().is_some_and(|e| e.from == to) {
-            let early = st.early.take().unwrap();
-            early.touch();
-            st.peers.insert(to, Arc::clone(&early));
-            return Some(early);
-        }
-        None
+        self.state.lock().peers.get(&to).cloned()
     }
 
     fn peer_maxseg(&self, peer: &PeerEntry) -> usize {
@@ -1582,24 +1681,58 @@ impl FamilyListener {
         inner.ep.as_ref().map_or(0, |ep| ep.most() as usize)
     }
 
-    fn handle_incoming_packet(
-        self: &Arc<Self>,
-        raw: &[u8],
-    ) -> Option<(Vec<u8>, SocketAddr, isize, usize)> {
+    fn enqueue_ready_payload(&self, payload: &[u8], peer: SocketAddr, at: isize, most: usize) {
+        if payload.is_empty() {
+            return;
+        }
+        let mut queue = self.ready_queue.lock();
+        let mut rem = payload;
+        let mut offset_at = at;
+        while !rem.is_empty() {
+            let (d, rest) = cut(rem);
+            queue.push_back(ReadyItem {
+                data: d.to_vec(),
+                peer,
+                at: offset_at,
+                most,
+            });
+            if offset_at >= 0 {
+                offset_at += d.len() as isize;
+            }
+            rem = rest;
+        }
+        drop(queue);
+        self.ready_notify.notify_one();
+    }
+
+    fn on_raw_packet(self: &Arc<Self>, raw: &[u8]) {
         let Ok(seg) = parse_segment(raw) else {
-            return None;
+            return;
         };
         let from = SocketAddr::new(seg.src_ip, seg.src_port);
-        let peer = self.find_or_accept_for_packet(from, &seg)?;
+        let Some(peer) = self.find_or_stage_for_packet(from, &seg) else {
+            return;
+        };
 
         match peer.state.load(Ordering::Acquire) {
-            PEER_THE_SYSTEMS => self.handle_beside(&peer, &seg),
-            PEER_STRANGERS | PEER_GONE => None,
+            PEER_THE_SYSTEMS => {
+                if !seg.is_sound() {
+                    return;
+                }
+                if peer.inner.lock().fd.is_none() {
+                    self.hear_port(seg.dst_port);
+                }
+                self.record_beside(&peer, seg.seq, seg.ack, seg.flags, seg.payload);
+            }
+            PEER_STRANGERS | PEER_GONE => {}
             _ => {
                 peer.touch();
                 let (ep, last_acked) = {
                     let inner = peer.inner.lock();
-                    (inner.ep.clone()?, inner.last_acked)
+                    let Some(ep) = inner.ep.clone() else {
+                        return;
+                    };
+                    (ep, inner.last_acked)
                 };
                 let (reply, data) = ep.take(&seg);
                 if let Some(rep) = reply {
@@ -1617,57 +1750,59 @@ impl FamilyListener {
                     }
                     drop(st);
                     Self::close_peer_entry(&peer);
-                    return None;
+                    return;
                 }
-                let payload = data?;
+                let Some(payload) = data else {
+                    return;
+                };
                 if payload.is_empty() {
-                    return None;
+                    return;
                 }
                 if let Some(ack) = ep.acks(last_acked) {
                     let _ = self.raw.send_packet(seg.src_ip, &ack);
                     peer.inner.lock().last_acked = ep.rcv_seq();
                 }
-                Some((payload.to_vec(), from, -1, ep.most() as usize))
+                self.enqueue_ready_payload(payload, from, -1, ep.most() as usize);
             }
         }
     }
 
-    fn handle_beside(
+    fn record_beside(
         self: &Arc<Self>,
         peer: &Arc<PeerEntry>,
-        seg: &Segment<'_>,
-    ) -> Option<(Vec<u8>, SocketAddr, isize, usize)> {
-        if !seg.is_sound() {
-            return None;
-        }
-        if peer.inner.lock().fd.is_none() {
-            self.hear_port(seg.dst_port);
-        }
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) {
         let mut mark_strange = false;
         let out = {
             let mut inner = peer.inner.lock();
-            if inner.begun && seg.seq.wrapping_sub(inner.first) > MAX_AHEAD {
-                return None;
+            if inner.fd.is_none() {
+                return;
             }
-            if (seg.flags & FLAG_FIN) != 0 {
+            if inner.begun && seq.wrapping_sub(inner.first) > MAX_AHEAD {
+                return;
+            }
+            if (flags & FLAG_FIN) != 0 {
                 mark_strange = true;
             }
-            if seg.payload.is_empty() {
+            if payload.is_empty() {
                 None
             } else {
                 peer.touch();
                 let at = if inner.begun {
-                    seg.seq.wrapping_sub(inner.first) as isize
+                    seq.wrapping_sub(inner.first) as isize
                 } else {
                     -1
                 };
-                let end = seg.seq.wrapping_add(seg.payload.len() as u32);
+                let end = seq.wrapping_add(payload.len() as u32);
                 if !inner.came || (end.wrapping_sub(inner.top) as i32) > 0 {
                     inner.top = end;
                 }
                 if !inner.came {
                     inner.came = true;
-                    inner.base = seg.ack;
+                    inner.base = ack;
                 }
                 let maxseg = if let Some(ref fd) = inner.fd
                     && let Ok(v) =
@@ -1678,13 +1813,15 @@ impl FamilyListener {
                 } else {
                     0
                 };
-                Some((seg.payload.to_vec(), peer.from, at, maxseg))
+                Some((at, maxseg))
             }
         };
+        if let Some((at, most)) = out {
+            self.enqueue_ready_payload(payload, peer.from, at, most);
+        }
         if mark_strange {
             self.mark_strange(peer.from);
         }
-        out
     }
 
     fn mark_strange(self: &Arc<Self>, from: SocketAddr) {
@@ -1696,7 +1833,7 @@ impl FamilyListener {
         };
         let spawn_now = {
             let mut inner = peer.inner.lock();
-            if !peer.anybodys(&inner) {
+            if !peer.anybodys(&inner) || inner.fd.is_none() {
                 return;
             }
             if let Some(ref existing) = inner.know {
@@ -1719,25 +1856,38 @@ impl FamilyListener {
         }
     }
 
-    fn mark_mine(&self, from: SocketAddr) {
+    fn remove_if_gone(&self, peer: &Arc<PeerEntry>) {
+        if peer.state.load(Ordering::Acquire) == PEER_GONE {
+            let mut st = self.state.lock();
+            if st
+                .peers
+                .get(&peer.from)
+                .is_some_and(|cur| Arc::ptr_eq(cur, peer))
+            {
+                st.peers.remove(&peer.from);
+            }
+        }
+    }
+
+    fn mark_mine(self: &Arc<Self>, from: SocketAddr) {
         let Some(peer) = self.lookup_peer(from) else {
             return;
         };
         if peer.state.load(Ordering::Acquire) == PEER_OURS {
             return;
         }
-        let mut inner = peer.inner.lock();
-        self.take_over(&peer, &mut inner);
+        {
+            let mut inner = peer.inner.lock();
+            self.take_over(&peer, &mut inner);
+        }
+        self.remove_if_gone(&peer);
     }
 
-    fn take_over(&self, peer: &Arc<PeerEntry>, inner: &mut PeerLock) {
-        if inner.fd.is_none() {
-            self.hear_port(peer.at.port());
-        }
-        let Some(ref fd) = inner.fd else {
+    fn take_over(self: &Arc<Self>, peer: &Arc<PeerEntry>, inner: &mut PeerLock) {
+        // `inner` is locked here, so nothing below may take the lock of the family.
+        let Some(raw_fd) = inner.fd.as_ref().map(AsRawFd::as_raw_fd) else {
             return;
         };
-        let raw_fd = fd.as_raw_fd();
 
         if peer.state.load(Ordering::Acquire) == PEER_THE_SYSTEMS {
             inner.cancel_doubt();
@@ -1775,6 +1925,9 @@ impl FamilyListener {
                 && info.first() == Some(&TCP_CLOSE_STATE)
             {
                 peer.state.store(PEER_GONE, Ordering::Release);
+                if let Some(fd) = inner.fd.take() {
+                    PeerLock::drain_unread(fd.as_raw_fd());
+                }
                 return;
             }
 
@@ -1921,37 +2074,40 @@ impl FamilyListener {
     }
 
     fn write_pre_takeover(
-        &self,
+        self: &Arc<Self>,
         peer: &Arc<PeerEntry>,
         slices: &[Vec<u8>],
     ) -> io::Result<Option<Arc<Endpoint>>> {
-        let mut inner = peer.inner.lock();
-        if inner.said > 0 {
-            self.take_over(peer, &mut inner);
-        }
-        let st = peer.state.load(Ordering::Acquire);
-        if st >= PEER_OWING {
-            return Ok(inner.ep.clone());
-        }
-        if st != PEER_THE_SYSTEMS {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "faketcp: peer closed",
-            ));
-        }
-        if inner.fd.is_none() {
-            for s in slices {
-                if inner.waits.len() < MOST_WAIT {
-                    inner.waits.push(s.clone());
-                }
+        let res = {
+            let mut inner = peer.inner.lock();
+            if inner.said > 0 {
+                self.take_over(peer, &mut inner);
             }
-            return Ok(None);
-        }
-        inner.say_kernel(slices)?;
-        Ok(None)
+            let st = peer.state.load(Ordering::Acquire);
+            if st >= PEER_OWING {
+                Ok(inner.ep.clone())
+            } else if st != PEER_THE_SYSTEMS {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "faketcp: peer closed",
+                ))
+            } else if inner.fd.is_none() {
+                for s in slices {
+                    if inner.waits.len() < MOST_WAIT {
+                        inner.waits.push(s.clone());
+                    }
+                }
+                Ok(None)
+            } else {
+                inner.say_kernel(slices)?;
+                Ok(None)
+            }
+        };
+        self.remove_if_gone(peer);
+        res
     }
 
-    fn say_to(&self, slices: &[Vec<u8>], to: SocketAddr) -> io::Result<()> {
+    fn say_to(self: &Arc<Self>, slices: &[Vec<u8>], to: SocketAddr) -> io::Result<()> {
         let peer = self
             .lookup_peer(to)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "faketcp: unknown peer"))?;
@@ -1983,28 +2139,31 @@ impl FamilyListener {
         Ok(())
     }
 
-    fn again_to(&self, slices: &[Vec<u8>], to: SocketAddr) -> io::Result<()> {
+    fn again_to(self: &Arc<Self>, slices: &[Vec<u8>], to: SocketAddr) -> io::Result<()> {
         let peer = self
             .lookup_peer(to)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "faketcp: unknown peer"))?;
-        let (ep, mut seq) = {
+        let res = {
             let mut inner = peer.inner.lock();
             if inner.said > 0 {
                 self.take_over(&peer, &mut inner);
             }
             if peer.state.load(Ordering::Acquire) < PEER_OWING {
-                return Err(io::Error::new(
+                Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "faketcp: peer closed",
-                ));
+                ))
+            } else {
+                Ok((
+                    inner.ep.clone().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotConnected, "faketcp: no endpoint")
+                    })?,
+                    inner.base,
+                ))
             }
-            (
-                inner.ep.clone().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotConnected, "faketcp: no endpoint")
-                })?,
-                inner.base,
-            )
         };
+        self.remove_if_gone(&peer);
+        let (ep, mut seq) = res?;
         for s in slices {
             if let Some(pkts) = ep.again(seq, s, AGAIN_MOST) {
                 for p in &pkts {
@@ -2016,7 +2175,12 @@ impl FamilyListener {
         Ok(())
     }
 
-    fn send_batch_to(&self, pkts: &[&[u8]], to: SocketAddr, joined: bool) -> io::Result<()> {
+    fn send_batch_to(
+        self: &Arc<Self>,
+        pkts: &[&[u8]],
+        to: SocketAddr,
+        joined: bool,
+    ) -> io::Result<()> {
         let peer = self
             .lookup_peer(to)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "faketcp: unknown peer"))?;
@@ -2056,29 +2220,43 @@ impl FamilyListener {
         }
     }
 
+    fn drop_owned_peer(&self, from: SocketAddr) {
+        let peer_opt = {
+            let mut st = self.state.lock();
+            if st
+                .peers
+                .get(&from)
+                .is_some_and(|p| p.state.load(Ordering::Acquire) >= PEER_OWING)
+            {
+                st.peers.remove(&from)
+            } else {
+                None
+            }
+        };
+        if let Some(peer) = peer_opt {
+            Self::close_peer_entry(&peer);
+        }
+    }
+
+    fn pop_ready(&self) -> Option<ReadyItem> {
+        self.ready_queue.lock().pop_front()
+    }
+
     async fn recv_next(self: &Arc<Self>) -> io::Result<ReadyItem> {
-        let mut guard = self.rx_queue.lock().await;
-        let (buf, queue) = &mut *guard;
+        let mut buf = self.rx_buf.lock().await;
         loop {
-            if let Some(item) = queue.pop_front() {
+            if let Some(item) = self.pop_ready() {
                 return Ok(item);
             }
-            let n = self.raw.recv_packet(buf).await?;
-            if let Some((payload, peer, at, most)) = self.handle_incoming_packet(&buf[..n]) {
-                let mut rem = payload.as_slice();
-                let mut offset_at = at;
-                while !rem.is_empty() {
-                    let (d, rest) = cut(rem);
-                    queue.push_back(ReadyItem {
-                        data: d.to_vec(),
-                        peer,
-                        at: offset_at,
-                        most,
-                    });
-                    if offset_at >= 0 {
-                        offset_at += d.len() as isize;
-                    }
-                    rem = rest;
+            let notified = self.ready_notify.notified();
+            if let Some(item) = self.pop_ready() {
+                return Ok(item);
+            }
+            tokio::select! {
+                () = notified => {}
+                res = self.raw.recv_packet(&mut buf) => {
+                    let n = res?;
+                    self.on_raw_packet(&buf[..n]);
                 }
             }
         }
@@ -2225,6 +2403,13 @@ impl ServerListener {
         }
     }
 
+    pub fn close_peer(&self, peer: SocketAddr) {
+        let peer = canonical_addr(peer);
+        if let Some(fam) = self.family_for(peer) {
+            fam.drop_owned_peer(peer);
+        }
+    }
+
     pub fn say(&self, slices: &[Vec<u8>], to: SocketAddr) -> io::Result<()> {
         let to = canonical_addr(to);
         let fam = self.family_for(to).ok_or_else(|| {
@@ -2283,5 +2468,276 @@ impl ServerListener {
         let n = item.data.len().min(buf.len());
         buf[..n].copy_from_slice(&item.data[..n]);
         Ok((n, item.peer, item.at, item.most))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_family(on_doubt: Option<DoubtHandler>) -> (Arc<FamilyListener>, SocketAddr) {
+        let dummy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        dummy_udp.set_nonblocking(true).unwrap();
+        let raw_fd = OwnedFd::from(dummy_udp);
+        let ear = open_kernel_ear("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let mut local_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut local_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockname(
+                    ear.as_raw_fd(),
+                    &mut local_storage as *mut _ as *mut libc::sockaddr,
+                    &mut local_len,
+                )
+            },
+            0
+        );
+        let listen_addr = decode_sockaddr(&local_storage).unwrap();
+        let mut ears = HashMap::new();
+        ears.insert(
+            listen_addr.port(),
+            Arc::new(unsafe { AsyncFd::register(ear) }.unwrap()),
+        );
+        let raw = Arc::new(RawSock {
+            fd: unsafe { AsyncFd::register(raw_fd) }.unwrap(),
+            ipv6: false,
+            ports: vec![listen_addr.port()],
+        });
+        let fam = Arc::new(FamilyListener {
+            raw,
+            ears,
+            state: SyncMutex::new(FamilyState {
+                peers: HashMap::new(),
+                early: VecDeque::new(),
+            }),
+            on_doubt,
+            rx_buf: AsyncMutex::new(vec![0u8; IPV6_HDR_LEN + RECV_BUF_LEN]),
+            ready_queue: SyncMutex::new(VecDeque::new()),
+            ready_notify: Notify::new(),
+            tasks: SyncMutex::new(Vec::new()),
+        });
+        (fam, listen_addr)
+    }
+
+    #[tokio::test]
+    async fn taking_over_does_not_deadlock_with_a_pending_reconnect() {
+        let (fam, listen_addr) = make_test_family(None);
+        let cli = std::net::TcpStream::connect(listen_addr).unwrap();
+        let from = cli.local_addr().unwrap();
+        fam.state
+            .lock()
+            .peers
+            .insert(from, Arc::new(PeerEntry::new(from, listen_addr)));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&fam);
+        std::thread::spawn(move || {
+            worker.mark_mine(from);
+            worker.hear_port(listen_addr.port());
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let peer = fam.lookup_peer(from).unwrap();
+        assert!(peer.inner.lock().fd.is_some());
+    }
+
+    #[tokio::test]
+    async fn bare_packets_never_enter_peers_or_doubt_and_early_client_segment_is_delivered() {
+        let doubt_calls = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&doubt_calls);
+        let handler: DoubtHandler = Arc::new(move |_tok, _from, _give| {
+            dc.fetch_add(1, Ordering::AcqRel);
+        });
+        let (fam, listen_addr) = make_test_family(Some(handler));
+
+        for i in 0..(MAX_PEERS + 100) {
+            let spoof_ip = IpAddr::V4(Ipv4Addr::new(198, 51, (i >> 8) as u8, (i & 0xff) as u8));
+            let spoof_port = 20000 + (i as u16 % 30000);
+            let pkt = build_packet(&Segment {
+                src_ip: spoof_ip,
+                dst_ip: listen_addr.ip(),
+                src_port: spoof_port,
+                dst_port: listen_addr.port(),
+                seq: 1000,
+                ack: 1,
+                flags: FLAG_ACK,
+                window: 65535,
+                ttl: 64,
+                id: 1,
+                label: 0,
+                options: &[],
+                payload: b"GET / HTTP/1.1\r\n\r\n",
+                whole_tcp: &[],
+            })
+            .unwrap();
+            fam.on_raw_packet(&pkt);
+            fam.mark_strange(SocketAddr::new(spoof_ip, spoof_port));
+        }
+
+        assert!(fam.state.lock().peers.is_empty());
+        assert!(fam.ready_queue.lock().is_empty());
+        assert_eq!(doubt_calls.load(Ordering::Acquire), 0);
+        assert!(fam.state.lock().early.len() <= MAX_EARLY_SEGS);
+
+        let helper = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _cli = std::net::TcpStream::connect(helper.local_addr().unwrap()).unwrap();
+        let (accepted_srv, client_addr) = helper.accept().unwrap();
+        accepted_srv.set_nonblocking(true).unwrap();
+
+        let hello_seg = b"\x16\x03\x01\x00\x05hello";
+        let early_pkt = build_packet(&Segment {
+            src_ip: client_addr.ip(),
+            dst_ip: listen_addr.ip(),
+            src_port: client_addr.port(),
+            dst_port: listen_addr.port(),
+            seq: 5000,
+            ack: 1,
+            flags: FLAG_ACK,
+            window: 65535,
+            ttl: 64,
+            id: 2,
+            label: 0,
+            options: &[],
+            payload: hello_seg,
+            whole_tcp: &[],
+        })
+        .unwrap();
+        fam.on_raw_packet(&early_pkt);
+        assert!(!fam.state.lock().peers.contains_key(&client_addr));
+        assert!(fam.ready_queue.lock().is_empty());
+
+        let recv_task = tokio::spawn({
+            let fam = Arc::clone(&fam);
+            async move { fam.recv_next().await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+
+        fam.register_accepted(OwnedFd::from(accepted_srv), client_addr, listen_addr);
+        let item = tokio::time::timeout(Duration::from_secs(1), recv_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.peer, client_addr);
+        assert_eq!(item.data, hello_seg);
+    }
+
+    #[tokio::test]
+    async fn take_over_closed_socket_and_evict_oldest_reclaim_fds_and_slots() {
+        let (fam, listen_addr) = make_test_family(None);
+
+        let helper = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cli = std::net::TcpStream::connect(helper.local_addr().unwrap()).unwrap();
+        let (accepted_srv, client_addr) = helper.accept().unwrap();
+        accepted_srv.set_nonblocking(true).unwrap();
+
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        unsafe {
+            let _ = libc::setsockopt(
+                cli.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            );
+        }
+        drop(cli);
+        std::thread::sleep(Duration::from_millis(10));
+
+        fam.register_accepted(OwnedFd::from(accepted_srv), client_addr, listen_addr);
+        let peer_ref = fam.lookup_peer(client_addr).unwrap();
+        fam.mark_mine(client_addr);
+
+        assert_eq!(peer_ref.state.load(Ordering::Acquire), PEER_GONE);
+        assert!(peer_ref.inner.lock().fd.is_none());
+        assert!(fam.lookup_peer(client_addr).is_none());
+
+        let a_ours: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let a_sys: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let a_gone: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+        let p_ours = Arc::new(PeerEntry::new(a_ours, listen_addr));
+        p_ours.state.store(PEER_OURS, Ordering::Release);
+        p_ours.heard_ns.store(10, Ordering::Release);
+        let p_sys = Arc::new(PeerEntry::new(a_sys, listen_addr));
+        p_sys.state.store(PEER_THE_SYSTEMS, Ordering::Release);
+        p_sys.heard_ns.store(20, Ordering::Release);
+        let p_gone = Arc::new(PeerEntry::new(a_gone, listen_addr));
+        p_gone.state.store(PEER_GONE, Ordering::Release);
+        p_gone.heard_ns.store(30, Ordering::Release);
+
+        {
+            let mut st = fam.state.lock();
+            st.peers.insert(a_ours, Arc::clone(&p_ours));
+            st.peers.insert(a_sys, Arc::clone(&p_sys));
+            st.peers.insert(a_gone, Arc::clone(&p_gone));
+
+            assert!(FamilyListener::evict_oldest(&mut st));
+            assert!(!st.peers.contains_key(&a_gone));
+            assert!(FamilyListener::evict_oldest(&mut st));
+            assert!(!st.peers.contains_key(&a_sys));
+            assert!(FamilyListener::evict_oldest(&mut st));
+            assert!(!st.peers.contains_key(&a_ours));
+        }
+
+        let cli2 = std::net::TcpStream::connect(helper.local_addr().unwrap()).unwrap();
+        let (srv2, addr2) = helper.accept().unwrap();
+        srv2.set_nonblocking(true).unwrap();
+        fam.register_accepted(OwnedFd::from(srv2), addr2, listen_addr);
+        let p2 = fam.lookup_peer(addr2).unwrap();
+        p2.state.store(PEER_OURS, Ordering::Release);
+        fam.drop_owned_peer(addr2);
+        assert!(p2.inner.lock().fd.is_none());
+        assert!(fam.lookup_peer(addr2).is_none());
+        drop(cli2);
+    }
+
+    #[test]
+    fn bpf_port_filter_and_ipv6_pktinfo_cmsg_enforce_bounds() {
+        let ok_ports: Vec<u16> = (0..120u16).map(|i| 10_000 + i * 2).collect();
+        assert!(build_port_filter_prog(&ok_ports, false).is_ok());
+
+        let too_many_single: Vec<u16> = (0..300u16).map(|i| 10_000 + i * 2).collect();
+        let err = build_port_filter_prog(&too_many_single, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let too_many_ranges: Vec<u16> = (0..140u16)
+            .flat_map(|i| [10_000 + i * 4, 10_001 + i * 4])
+            .collect();
+        let err_ranges = build_port_filter_prog(&too_many_ranges, true).unwrap_err();
+        assert_eq!(err_ranges.kind(), io::ErrorKind::InvalidInput);
+
+        let mut cmsg_space = [0u64; 12];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = std::mem::size_of_val(&cmsg_space) as _;
+
+        let expected = [
+            0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ];
+        unsafe {
+            let hdr = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!hdr.is_null());
+            (*hdr).cmsg_level = libc::IPPROTO_IPV6;
+            (*hdr).cmsg_type = libc::IPV6_PKTINFO;
+            (*hdr).cmsg_len =
+                libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as libc::c_uint) as _;
+            let mut info: libc::in6_pktinfo = std::mem::zeroed();
+            info.ipi6_addr.s6_addr = expected;
+            std::ptr::write_unaligned(libc::CMSG_DATA(hdr).cast::<libc::in6_pktinfo>(), info);
+        }
+        assert_eq!(parse_ipv6_pktinfo_cmsg(&msg), Some(expected));
+
+        msg.msg_flags = libc::MSG_CTRUNC;
+        assert_eq!(parse_ipv6_pktinfo_cmsg(&msg), None);
+        msg.msg_flags = 0;
+
+        unsafe {
+            let hdr = libc::CMSG_FIRSTHDR(&msg);
+            (*hdr).cmsg_len =
+                libc::CMSG_LEN((std::mem::size_of::<libc::in6_pktinfo>() - 1) as libc::c_uint) as _;
+        }
+        assert_eq!(parse_ipv6_pktinfo_cmsg(&msg), None);
     }
 }

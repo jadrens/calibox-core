@@ -81,7 +81,7 @@ Outer carrier transport: `udp`, `faketcp`, or `auto`. Default is `udp`.
 
 - `udp`: listens on UDP sockets only.
 - `faketcp`: listens on Linux FakeTCP (a kernel TCP listener paired with `SO_ATTACH_FILTER` and `TCP_REPAIR` connection takeover, adding zero host firewall rules). Requires Linux with `CAP_NET_RAW` and `CAP_NET_ADMIN`; configuring it on non-Linux platforms fails during config validation.
-- `auto`: listens on both UDP and Linux FakeTCP on the same ports so `transport: auto` clients can switch seamlessly. If the TCP port is already in use by another program, the inbound logs a warning and serves over UDP alone; when privileges are missing it falls back to `udp` per [`config.on-unprivileged`](/docs/config/config/#on-unprivileged).
+- `auto`: listens on both UDP and Linux FakeTCP on the same ports so `transport: auto` clients can switch seamlessly. If the TCP port is already in use by another program, the inbound logs a warning and serves over UDP alone; when privileges are missing it falls back to `udp` per [`config.on-unprivileged`](/docs/config/config/#on-unprivileged) (whenever falling back to `udp`, `look: tls` is rewritten to `look: quic` with a warning).
 
 **`ports`**: `string`
 
@@ -109,7 +109,7 @@ Outer protocol mimicry mode: `none`, `quic`, or `tls`. Default is `none`. `look:
 
 **`look-site`**: `string`
 
-Cover target (`host:port`) for unauthenticated traffic. Over UDP, stranger QUIC packets are relayed within a 3× amplification limit; over FakeTCP, unauthenticated kernel TCP connections are handed off intact from byte 0 without exposing proxy identity. When omitted, FakeTCP falls back to `<client-SNI>:443` learned from authenticated client handshakes if it resolves to a public global unicast IP.
+Cover target (`host:port`) for unauthenticated traffic. Over UDP, stranger QUIC packets are relayed within a 3× amplification limit; over FakeTCP, unauthenticated kernel TCP connections are handed off intact from byte 0 without exposing proxy identity. When configured as a domain name, it must resolve to a public internet IP (private, loopback, and special-purpose ranges are rejected); explicit IP literals configured directly by the administrator (including `127.0.0.1:8443` or `[::1]:8443` for a local web server) remain allowed. When omitted, the server falls back to `<client-SNI>:443` learned from authenticated client handshakes when it resolves to a public internet IP (cached with a TTL).
 
 **`mtu` / `window` / `policy`**: `integer` / `string` / `string`
 
