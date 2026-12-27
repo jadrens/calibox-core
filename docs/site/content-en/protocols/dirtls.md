@@ -62,13 +62,31 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 
 ### The hidden block in the ClientHello
 
-The client replaces the SNI with the cover name and puts an encrypted block of 32 bytes in front of the application's ECH payload. It holds the version and target type (1 byte), the user (2), a timestamp (4), the port if it is not `443` (2), the IP address (4 or 16), and the domain, compressed by character frequency and padded with zeros. Without the keys, it looks like the random data of GREASE ECH.
+The client replaces the SNI with the cover name and puts an encrypted block of 32 bytes in front of the application's ECH payload. It holds the version and target type (1 byte), the user (2), a timestamp (4), the port if it is not `443` (2), the IP address (4 or 16), and the domain, compressed by character frequency and padded with zeros. If the application sends no ECH, the block has 64 bytes and comes with an ephemeral key. Without the keys, it looks like the random data of GREASE ECH.
 
 - Two layers encrypt it, each a four-round Feistel cipher with HMAC-SHA512. The outer key comes from `dirtls.secret`, the inner one from the user. A change of any bit of the ClientHello garbles the whole block, and the connection goes to `target`.
 - The clocks may differ by `60` seconds. The server remembers used blocks and refuses replays.
-- Chrome's ECH payload has `144`, `176`, `208` or `240` bytes, a quarter of the time each. With `32` more bytes, the first three become the last three. For `240`, the client uses REALITY with a payload of `144` bytes, so the distribution stays the same. If the application sends no ECH, one of the four sizes is picked at random. [`max-ech` and `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) control this.
 - If the application sends ECH, the block has no room for an ephemeral key, and its keys only depend on the secret and the user. Whoever gets hold of a client configuration can find out which domains earlier recorded traffic went to, but not the content that the origin's TLS protects.
 - For an in-place upgrade, the client sends an X25519 key in its first application record. Both sides change their keys before any data.
+
+### Padding: looking like Chrome's GREASE
+
+Chrome sends random data in place of ECH even to websites that do not support it. This is called GREASE. So the ECH extension itself is not suspicious, but its size follows a pattern: the payload always has `144`, `176`, `208` or `240` bytes, a quarter of the time each.
+
+The hidden block makes the payload longer. A size that Chrome never uses, or one that is far too common, could give the connection away. So both the sizes and their shares have to stay those of a normal Chrome:
+
+![How the size of the ECH payload changes](/diagrams/en/dirtls-grease.svg)
+
+| ECH payload from the application | Size on the line | Carried by |
+| --- | --- | --- |
+| `144`, `176`, `208` | `32` more: `176`, `208`, `240` | DirTLS |
+| `240` | `144` | REALITY, since more would exceed Chrome's largest size |
+| No ECH | One of the four sizes at random, with random data after the hidden block | DirTLS |
+| Any other size, or an application other than Chrome, such as Firefox | One of the four sizes at random | REALITY, which looks like Chrome |
+
+- The size on the line only depends on the original one. If a domain is too long for the hidden block, the first three sizes use REALITY as well, but still with `32` more bytes, so that no size becomes too common.
+- A connection that uses REALITY instead takes one more round trip, and Vision still hides the traces of TLS in TLS. This is about a quarter of the connections from Chrome.
+- This is the default. [`max-ech` and `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) change it. `ech-overflow: ignore` uses DirTLS even if the size is too large or not one of Chrome's, but can send sizes that Chrome never uses, such as `272` bytes, which are easier to recognize.
 
 ### Circuit breaker
 

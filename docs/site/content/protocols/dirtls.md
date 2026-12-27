@@ -63,7 +63,7 @@ DirTLS（`calibox-dirtls`）通过 `transport.config.ext.dirtls.enable: true` �
 
 ### ClientHello 中的隐藏块
 
-客户端把 SNI 换成伪装域名，并在 ECH 载荷的开头加入 32 字节的加密块，后面是应用原来的载荷．没有密钥的人只能看到与 GREASE ECH 相同的随机数据．
+客户端把 SNI 换成伪装域名，并在 ECH 载荷的开头加入 32 字节的加密块，后面是应用原来的载荷．应用不带 ECH 时，加密块为 64 字节，并附带临时公钥．没有密钥的人只能看到与 GREASE ECH 相同的随机数据．
 
 | 字段 | 字节 |
 | --- | --- |
@@ -76,9 +76,27 @@ DirTLS（`calibox-dirtls`）通过 `transport.config.ext.dirtls.enable: true` �
 
 - 加密分两层，都是以 HMAC-SHA512 为轮函数的四轮 Feistel．外层密钥来自 `dirtls.secret`，内层密钥来自用户．改动 ClientHello 的任何一位都会让整个块变成乱码，连接随后转到 `target`．
 - 时间最多相差 `60` 秒．服务端记住用过的块，拒绝重放．
-- Chrome 的 ECH 载荷是 `144`、`176`、`208` 或 `240` 字节，各占四分之一．前三种加上 `32` 字节后变成后三种，`240` 则改用载荷为 `144` 字节的 REALITY，因此分布不变．应用不带 ECH 时，从四种长度中随机选择．由 [`max-ech` 和 `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) 控制．
 - 应用带 ECH 时，块中没有放临时公钥的空间，密钥只取决于 `secret` 和用户．客户端配置泄露后，以前录下的流量能被解出访问过哪些域名，但不包括源站 TLS 保护的内容．
 - 原地升级时，客户端在第一个应用记录中发送 X25519 公钥，双方更换密钥后才传输数据．
+
+### 补包策略：模拟 Chrome 的 GREASE
+
+Chrome 访问不支持 ECH 的网站时，也会发送一段随机数据充当 ECH，称为 GREASE．因此 ECH 扩展本身并不可疑，但它的长度有固定规律：载荷只会是 `144`、`176`、`208` 或 `240` 字节，各占四分之一．
+
+加入隐藏块会让载荷变长．如果出现 Chrome 不会使用的长度，或某种长度明显偏多，就可能被识别．因此补包后的长度和比例都要与正常的 Chrome 相同：
+
+![ECH 载荷长度的变化](/diagrams/dirtls-grease.svg)
+
+| 应用发出的 ECH 载荷 | 线路上的长度 | 传输方式 |
+| --- | --- | --- |
+| `144`、`176`、`208` | 增加 `32`，变为 `176`、`208`、`240` | DirTLS |
+| `240` | `144` | REALITY，因为再增加就会超过 Chrome 的最大长度 |
+| 没有 ECH | 从四种长度中随机选择，隐藏块之后用随机数据补足 | DirTLS |
+| 其他长度，或应用不是 Chrome（例如 Firefox） | 从四种长度中随机选择 | REALITY，外观与 Chrome 相同 |
+
+- 发出的长度只取决于应用原来的长度．前三种长度下，如果域名太长，隐藏块放不下，会改用 REALITY，但仍使用增加 `32` 后的长度，以免某种长度偏多．
+- 改用 REALITY 的连接多一次往返，仍由 Vision 隐藏 TLS in TLS 特征．Chrome 的连接中约有四分之一属于这种情况．
+- 以上为默认行为，可以用 [`max-ech` 和 `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) 调整．设为 `ech-overflow: ignore` 时，长度超出或不是 Chrome 的长度也使用 DirTLS，但可能发出 `272` 字节等 Chrome 不会使用的长度，更容易被识别．
 
 ### 熔断与退避缓存
 
