@@ -71,6 +71,10 @@ fn hello_tail_mask(psk: &Psk, eph_c: &[u8; 32]) -> Result<[u8; HELLO_TAIL_LEN]> 
 const AMPLIFICATION_FACTOR: u64 = 3;
 const PROBE_IDLE: Duration = Duration::from_secs(30);
 const PROBE_MAX_FLOWS: usize = 1024;
+const PROBE_MAX_SHORT_FLOWS: usize = 128;
+const PROBE_MAX_FLOWS_PER_IP: usize = 16;
+const PROBE_MAX_SHORT_FLOWS_PER_IP: usize = 4;
+const PROBE_MAX_INFLIGHT_DIALS: usize = 64;
 const PROBE_MAX_HELD: usize = 64 * 1024;
 const PROBE_MAX_READ_ERRORS: usize = 16;
 const MIN_VALIDATING_CID: usize = 8;
@@ -1016,13 +1020,14 @@ struct ProbeFlowState {
     held_bytes: usize,
     last: Instant,
     validated: bool,
+    short_only: bool,
     site_cids: Vec<Vec<u8>>,
     own_cids: Vec<Vec<u8>>,
     too_many_cids: bool,
 }
 
 impl ProbeFlowState {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, short_only: bool) -> Self {
         Self {
             received: 0,
             sent: 0,
@@ -1030,6 +1035,7 @@ impl ProbeFlowState {
             held_bytes: 0,
             last: now,
             validated: false,
+            short_only,
             site_cids: Vec::new(),
             own_cids: Vec::new(),
             too_many_cids: false,
@@ -1063,6 +1069,7 @@ impl ProbeFlowState {
                 .iter()
                 .any(|c| b.len() > c.len() && &b[1..1 + c.len()] == c.as_slice());
         }
+        self.short_only = false;
         let Some((dcid, _)) = long_header_cids(b) else {
             return false;
         };
@@ -1111,6 +1118,18 @@ impl ProbeFlowState {
         }
         out
     }
+
+    fn record_incoming(&mut self, pkt: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        self.received += pkt.len() as u64;
+        self.last = now;
+        if !self.validated && self.on_prober_packet(pkt) {
+            self.validated = true;
+            self.short_only = false;
+            self.site_cids.clear();
+            self.own_cids.clear();
+        }
+        self.drain_allowed()
+    }
 }
 
 struct ProbeFlow {
@@ -1123,6 +1142,7 @@ struct ProbeFlow {
 pub struct ProbeRelay {
     look_site: SocketAddr,
     flows: Arc<Mutex<HashMap<SocketAddr, Arc<ProbeFlow>>>>,
+    dial_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// Extracts the TLS ClientHello SNI from one or more unauthenticated QUIC Initial datagrams,
@@ -1175,6 +1195,7 @@ impl ProbeRelay {
         Self {
             look_site,
             flows: Arc::new(Mutex::new(HashMap::new())),
+            dial_permits: Arc::new(tokio::sync::Semaphore::new(PROBE_MAX_INFLIGHT_DIALS)),
         }
     }
 
@@ -1186,23 +1207,222 @@ impl ProbeRelay {
         map.contains_key(&client_addr)
     }
 
-    /// Forwards a single non-mimic datagram from `client_addr` to `look_site`,
-    /// relaying replies back over `reply_sock`.
-    pub async fn forward(&self, client_addr: SocketAddr, pkt: &[u8], reply_sock: Arc<UdpSocket>) {
+    /// Number of currently tracked probe flows (after sweeping expired ones).
+    pub fn flow_count(&self) -> usize {
         let now = Instant::now();
+        let mut map = self.flows.lock();
+        map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
+        map.len()
+    }
+
+    /// Synchronously forwards `pkt` when `client_addr` already has an active flow, returning `true`
+    /// if handled (sent or dropped without needing async dial), or `false` if a new flow must be
+    /// opened (and the caller passes all non-blocking admission checks).
+    pub fn try_forward_now(
+        &self,
+        client_addr: SocketAddr,
+        pkt: &[u8],
+        reply_sock: &Arc<UdpSocket>,
+    ) -> bool {
+        if pkt.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        let is_short = (pkt[0] & 0x80) == 0;
+        let source_ip = canonical_source_ip(client_addr.ip());
+
         let existing = {
             let mut map = self.flows.lock();
             map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
-            map.get(&client_addr).cloned()
+            if let Some(f) = map.get(&client_addr).cloned() {
+                Some(f)
+            } else {
+                if !Self::can_admit_locked(&map, source_ip, is_short) {
+                    return true;
+                }
+                None
+            }
+        };
+
+        let Some(flow) = existing else {
+            return false;
+        };
+
+        let drained = flow.state.lock().record_incoming(pkt, now);
+        for d in drained {
+            let _ = reply_sock.try_send_to(&d, client_addr);
+        }
+        let _ = flow.upstream.try_send(pkt);
+        true
+    }
+
+    /// Dispatches a non-mimic datagram without blocking the caller: sends inline on existing flows,
+    /// drops inline when admission or dial-concurrency caps are full, and spawns a bounded task
+    /// only when opening a new upstream probe socket.
+    pub fn dispatch(
+        self: &Arc<Self>,
+        client_addr: SocketAddr,
+        pkt: &[u8],
+        reply_sock: &Arc<UdpSocket>,
+    ) {
+        if self.try_forward_now(client_addr, pkt, reply_sock) {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.dial_permits).try_acquire_owned() else {
+            return;
+        };
+        let pr = Arc::clone(self);
+        let sock = Arc::clone(reply_sock);
+        let owned = pkt.to_vec();
+        tokio::spawn(async move {
+            let _permit = permit;
+            pr.forward(client_addr, &owned, sock).await;
+        });
+    }
+
+    fn can_admit_locked(
+        map: &HashMap<SocketAddr, Arc<ProbeFlow>>,
+        source_ip: IpAddr,
+        is_short: bool,
+    ) -> bool {
+        let mut ip_total = 0usize;
+        let mut ip_short = 0usize;
+        let mut all_short = 0usize;
+        let mut has_evictable_short = false;
+        let mut has_evictable_unvalidated = false;
+
+        for (addr, f) in map.iter() {
+            let st = f.state.lock();
+            if !st.validated {
+                has_evictable_unvalidated = true;
+                if st.short_only {
+                    all_short += 1;
+                    has_evictable_short = true;
+                }
+            }
+            if canonical_source_ip(addr.ip()) == source_ip {
+                ip_total += 1;
+                if !st.validated && st.short_only {
+                    ip_short += 1;
+                }
+            }
+        }
+
+        if is_short {
+            if ip_short >= PROBE_MAX_SHORT_FLOWS_PER_IP
+                || ip_total >= PROBE_MAX_FLOWS_PER_IP
+                || all_short >= PROBE_MAX_SHORT_FLOWS
+            {
+                return false;
+            }
+            if map.len() >= PROBE_MAX_FLOWS && !has_evictable_short {
+                return false;
+            }
+            true
+        } else {
+            if ip_total >= PROBE_MAX_FLOWS_PER_IP && ip_short == 0 {
+                return false;
+            }
+            if map.len() >= PROBE_MAX_FLOWS && !has_evictable_short && !has_evictable_unvalidated {
+                return false;
+            }
+            true
+        }
+    }
+
+    fn make_room_locked(
+        map: &mut HashMap<SocketAddr, Arc<ProbeFlow>>,
+        source_ip: IpAddr,
+        is_short: bool,
+    ) -> bool {
+        if !Self::can_admit_locked(map, source_ip, is_short) {
+            return false;
+        }
+
+        // If this source IP is at `PROBE_MAX_FLOWS_PER_IP` with a long-header arrival,
+        // reclaim its oldest unvalidated short-only flow first.
+        if !is_short {
+            let ip_total = map
+                .keys()
+                .filter(|a| canonical_source_ip(a.ip()) == source_ip)
+                .count();
+            if ip_total >= PROBE_MAX_FLOWS_PER_IP {
+                let victim = map
+                    .iter()
+                    .filter_map(|(a, f)| {
+                        if canonical_source_ip(a.ip()) != source_ip {
+                            return None;
+                        }
+                        let st = f.state.lock();
+                        (!st.validated && st.short_only).then_some((*a, st.last))
+                    })
+                    .min_by_key(|(_, last)| *last)
+                    .map(|(a, _)| a);
+                let Some(v) = victim else {
+                    return false;
+                };
+                map.remove(&v);
+            }
+        }
+
+        if map.len() >= PROBE_MAX_FLOWS {
+            let short_victim = map
+                .iter()
+                .filter_map(|(a, f)| {
+                    let st = f.state.lock();
+                    (!st.validated && st.short_only).then_some((*a, st.last))
+                })
+                .min_by_key(|(_, last)| *last)
+                .map(|(a, _)| a);
+            if let Some(v) = short_victim {
+                map.remove(&v);
+                return true;
+            }
+            if is_short {
+                return false;
+            }
+            let unval_victim = map
+                .iter()
+                .filter_map(|(a, f)| {
+                    let st = f.state.lock();
+                    (!st.validated).then_some((*a, st.last))
+                })
+                .min_by_key(|(_, last)| *last)
+                .map(|(a, _)| a);
+            let Some(v) = unval_victim else {
+                return false;
+            };
+            map.remove(&v);
+        }
+        true
+    }
+
+    /// Forwards a single non-mimic datagram from `client_addr` to `look_site`,
+    /// relaying replies back over `reply_sock`.
+    pub async fn forward(&self, client_addr: SocketAddr, pkt: &[u8], reply_sock: Arc<UdpSocket>) {
+        if pkt.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let is_short = (pkt[0] & 0x80) == 0;
+        let source_ip = canonical_source_ip(client_addr.ip());
+        let existing = {
+            let mut map = self.flows.lock();
+            map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
+            if let Some(f) = map.get(&client_addr).cloned() {
+                Some(f)
+            } else {
+                if !Self::can_admit_locked(&map, source_ip, is_short) {
+                    tracing::debug!(%client_addr, is_short, "mimic probe relay admission cap reached; dropping packet");
+                    return;
+                }
+                None
+            }
         };
 
         let flow = match existing {
             Some(f) => f,
             None => {
-                if self.flows.lock().len() >= PROBE_MAX_FLOWS {
-                    tracing::debug!(%client_addr, "mimic probe relay full; dropping packet");
-                    return;
-                }
                 let bind_addr = if self.look_site.is_ipv6() {
                     "[::]:0"
                 } else {
@@ -1217,14 +1437,15 @@ impl ProbeRelay {
                 let upstream = Arc::new(upstream);
                 let flow = Arc::new(ProbeFlow {
                     upstream: Arc::clone(&upstream),
-                    state: Mutex::new(ProbeFlowState::new(now)),
+                    state: Mutex::new(ProbeFlowState::new(now, is_short)),
                 });
                 let mut inserted = false;
                 let chosen = {
                     let mut map = self.flows.lock();
+                    map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
                     if let Some(prev) = map.get(&client_addr) {
                         Arc::clone(prev)
-                    } else if map.len() < PROBE_MAX_FLOWS {
+                    } else if Self::make_room_locked(&mut map, source_ip, is_short) {
                         map.insert(client_addr, Arc::clone(&flow));
                         inserted = true;
                         Arc::clone(&flow)
@@ -1285,17 +1506,7 @@ impl ProbeRelay {
             }
         };
 
-        let drained = {
-            let mut st = flow.state.lock();
-            st.received += pkt.len() as u64;
-            st.last = Instant::now();
-            if !st.validated && st.on_prober_packet(pkt) {
-                st.validated = true;
-                st.site_cids.clear();
-                st.own_cids.clear();
-            }
-            st.drain_allowed()
-        };
+        let drained = flow.state.lock().record_incoming(pkt, Instant::now());
         for d in drained {
             let _ = reply_sock.send_to(&d, client_addr).await;
         }
@@ -1647,5 +1858,97 @@ mod tests {
         // Legitimate client delivers packet 2 of 2 and completes handshake uninterrupted.
         let done = acceptor.on_datagram(legit_peer, &legit_flight[1]).unwrap();
         assert!(matches!(done, Some(MimicOutcome::Session(_))));
+    }
+
+    #[tokio::test]
+    async fn probe_relay_short_header_caps_anti_amplification_and_flood_isolation() {
+        let site_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let site_addr = site_sock.local_addr().unwrap();
+        let inbound_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+        // Site replies with a 600-byte stateless-reset-like packet to test 3x amplification cap.
+        let site_task = {
+            let site_sock = Arc::clone(&site_sock);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = site_sock.recv_from(&mut buf).await {
+                    if &buf[..n] == b"small-probe-20bytes!" {
+                        // 20 bytes in -> 3x budget is 60 bytes; 120-byte reply must be held.
+                        let _ = site_sock.send_to(&[0x5a; 120], peer).await;
+                    } else {
+                        let _ = site_sock.send_to(&buf[..n], peer).await;
+                    }
+                }
+            })
+        };
+
+        let relay = Arc::new(ProbeRelay::new(site_addr));
+
+        // 1. 3x amplification cap holds oversized response until client sends enough bytes.
+        let prober = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober_addr = prober.local_addr().unwrap();
+        relay
+            .forward(
+                prober_addr,
+                b"small-probe-20bytes!",
+                Arc::clone(&inbound_sock),
+            )
+            .await;
+        let mut rbuf = [0u8; 256];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), prober.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "oversized site reply exceeding 3x budget must not be amplified"
+        );
+        // Sending 30 more bytes lifts budget to 3 * 50 = 150 >= 120, draining the held reply.
+        relay
+            .forward(prober_addr, &[0x41; 30], Arc::clone(&inbound_sock))
+            .await;
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(1), prober.recv_from(&mut rbuf))
+            .await
+            .expect("held reply must drain once budget permits")
+            .unwrap();
+        assert_eq!(&rbuf[..rn], &[0x5a; 120]);
+
+        // 2. Spoofed short-header flood across > PROBE_MAX_FLOWS source IPs stays bounded at
+        //    PROBE_MAX_SHORT_FLOWS and never starves a normal long-header visitor.
+        for i in 0..(PROBE_MAX_FLOWS + 256) {
+            let b2 = ((i >> 8) & 0xff) as u8;
+            let b3 = (i & 0xff) as u8;
+            let spoof: SocketAddr = format!("198.18.{b2}.{b3}:{}", 20000 + (i % 30000))
+                .parse()
+                .unwrap();
+            relay
+                .forward(
+                    spoof,
+                    &[0x43, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    Arc::clone(&inbound_sock),
+                )
+                .await;
+        }
+        assert!(relay.flow_count() <= PROBE_MAX_SHORT_FLOWS + 1);
+
+        // Single-IP short-header flood is also capped at PROBE_MAX_SHORT_FLOWS_PER_IP.
+        for p in 0..32u16 {
+            let same_ip: SocketAddr = format!("203.0.113.77:{}", 30000 + p).parse().unwrap();
+            relay.dispatch(same_ip, &[0x42; 24], &inbound_sock);
+        }
+
+        // Normal visitor sending a long-header QUIC packet is still admitted and answered.
+        let legit_visitor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let legit_addr = legit_visitor.local_addr().unwrap();
+        let mut long_pkt = vec![0xc3, 0, 0, 0, 1, 8];
+        long_pkt.extend_from_slice(&[0xaa; 8]);
+        long_pkt.resize(64, 0);
+        relay.dispatch(legit_addr, &long_pkt, &inbound_sock);
+        let (ln, _) =
+            tokio::time::timeout(Duration::from_secs(1), legit_visitor.recv_from(&mut rbuf))
+                .await
+                .expect("legitimate long-header visitor must not be starved by short-header flood")
+                .unwrap();
+        assert_eq!(&rbuf[..ln], long_pkt.as_slice());
+
+        site_task.abort();
     }
 }

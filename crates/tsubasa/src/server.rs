@@ -431,6 +431,29 @@ impl VisitorRelay {
         Some(self.get_or_insert_probe_relay(addr))
     }
 
+    /// Non-blocking UDP probe relay lookup for short-header datagrams (`wire[0] & 0x80 == 0`):
+    /// - Reuses an active flow for `peer` first.
+    /// - Forwards to an explicitly configured `look-site` immediately.
+    /// - When `look-site` is omitted (and `look != LookMode::None`), reuses a non-expired cached
+    ///   address of a learned client SNI without ever performing DNS resolution on the packet path.
+    fn short_probe_relay_for(&self, peer: SocketAddr, now: Instant) -> Option<Arc<ProbeRelay>> {
+        if let Some(active) = self.active_probe_relay_for(peer) {
+            return Some(active);
+        }
+        let from_ip = canonical_ip(peer.ip());
+        let addr = if let Some(explicit) = self.explicit_site {
+            explicit
+        } else {
+            let list = self.learned_sites.read();
+            list.iter().find_map(|name| self.cache_get(name, now))?
+        };
+        let target_ip = canonical_ip(addr.ip());
+        if target_ip == from_ip && !from_ip.is_loopback() {
+            return None;
+        }
+        Some(self.get_or_insert_probe_relay(addr))
+    }
+
     fn cache_get(&self, name: &str, now: Instant) -> Option<SocketAddr> {
         let entry = *self.resolved_cache.read().get(name)?;
         (now < entry.expires_at).then_some(entry.addr)
@@ -1621,6 +1644,7 @@ fn try_dispatch_session_or_init(
     // 1. Existing session packets: check QUIC ShortHeader (UDP), TLS RecordShaper (FakeTCP/TLS),
     //    Obfuscator (Plain or TLS prefix), and Bare (Plain).
     if !under_tcp && ShortHeader::is_short_header(wire) {
+        let mut matched_known_cid = false;
         for (user_idx, uk) in state.user_keys.iter().enumerate() {
             let Some(sid) = uk.short_hdr.peek_sid(wire) else {
                 continue;
@@ -1628,6 +1652,10 @@ fn try_dispatch_session_or_init(
             if sid == 0 {
                 continue;
             }
+            // `ShortHeader::peek_sid` verified the 8-byte `conn_id = AES_psk(sid || path)[..8]`
+            // (collision probability 2^-63 per user). Even if the session has just expired,
+            // never leak late packets carrying our own derived CID to an external `look-site`.
+            matched_known_cid = true;
             let Some(ss) = state.sessions.read().get(&sid).cloned() else {
                 continue;
             };
@@ -1642,6 +1670,9 @@ fn try_dispatch_session_or_init(
                 handle_outcome(&ss, base_reply.clone(), shaper, now, outcome, state);
                 return true;
             }
+        }
+        if matched_known_cid {
+            return true;
         }
     }
 
@@ -1814,16 +1845,12 @@ fn dispatch_udp_datagram(
 
     if (wire[0] & 0x80) == 0 {
         if let Some(sock) = direct_sock
+            && (state.config.look != LookMode::None || state.visitor_relay.explicit_site.is_some())
             && let Some(pr) = state
                 .visitor_relay
-                .active_probe_relay_for(reply.peer_addr())
+                .short_probe_relay_for(reply.peer_addr(), now)
         {
-            let sock = Arc::clone(sock);
-            let peer = reply.peer_addr();
-            let pkt = wire.to_vec();
-            tokio::spawn(async move {
-                pr.forward(peer, &pkt, sock).await;
-            });
+            pr.dispatch(reply.peer_addr(), wire, sock);
         }
         return;
     }
@@ -1856,6 +1883,12 @@ fn dispatch_udp_datagram(
                 && (state.config.look != LookMode::None
                     || state.visitor_relay.explicit_site.is_some())
             {
+                if held.len() == 1
+                    && let Some(existing) = state.visitor_relay.active_probe_relay_for(peer)
+                {
+                    existing.dispatch(peer, &held[0], sock);
+                    return;
+                }
                 let vr = Arc::clone(&state.visitor_relay);
                 let sock = Arc::clone(sock);
                 let hint = peek_initial_sni(&held);
@@ -2652,5 +2685,209 @@ mod tests {
         let shaper_312 = WireShaper::TlsRecord(Arc::new(out_312.shaper.unwrap()));
         assert!(session_allows_joined_faketcp(&shaper_312, &sess_312));
         assert!(!session_allows_joined_faketcp(&WireShaper::None, &sess_312));
+    }
+
+    #[tokio::test]
+    async fn short_header_stranger_dispatch_rules_and_expired_own_session_drop() {
+        use crate::crypto::{CAP_DATAGRAM, CAP_STREAM, Psk, ReplayCache, client_hello};
+        use calibox_transport::{Flow, Handler, Stream};
+
+        struct NoopHandler;
+        #[async_trait::async_trait]
+        impl Handler for NoopHandler {
+            async fn connect(&self, _flow: Flow) -> Result<Stream> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let make_state = |look: LookMode,
+                          explicit_site: Option<SocketAddr>,
+                          psk: Psk,
+                          ttl: Duration|
+         -> Arc<ServerState> {
+            let psks = Arc::new(vec![psk.clone()]);
+            let user_keys = Arc::new(vec![UserKey::new(&psk)]);
+            let caps = CAP_STREAM | CAP_DATAGRAM;
+            let mimic_acceptor = Arc::new(MimicAcceptor::new(
+                (*psks).clone(),
+                caps | CAP_PQ,
+                Shape::default(),
+            ));
+            let visitor_relay = Arc::new(VisitorRelay::new_with_ttl(
+                explicit_site,
+                Duration::from_secs(10),
+                ttl,
+            ));
+            Arc::new(ServerState {
+                name: "test-in".into(),
+                config: Inbound {
+                    password: Some("test-pw".into()),
+                    look,
+                    look_site: explicit_site.map(|a| a.to_string()),
+                    ..Default::default()
+                },
+                psks,
+                user_keys,
+                mimic_acceptor,
+                seg_acceptor: None,
+                visitor_relay,
+                replay_cache: ReplayCache::new(),
+                sessions: RwLock::new(HashMap::new()),
+                stream_conns: Arc::new(RwLock::new(HashMap::new())),
+                path_memory: Arc::new(PathMemory::new()),
+                handler: Arc::new(NoopHandler),
+                shared_reserve: None,
+                idle_timeout: Duration::from_secs(10),
+                session_idle: Duration::from_secs(180),
+                plain_server_caps: caps,
+                declared_ports: vec![12345],
+                base_sizing: crate::link::default_sizing(1320, 0),
+            })
+        };
+
+        let site_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site_sock.local_addr().unwrap();
+        let inbound_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let prober_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober_addr = prober_sock.local_addr().unwrap();
+        let psk = Psk::from_raw([0x77; 32]);
+        let mut buf = [0u8; 256];
+
+        // 1. `look: none` with no `look-site` stays completely silent on stranger short-header packets.
+        let st_silent = make_state(LookMode::None, None, psk.clone(), Duration::from_secs(60));
+        let reply = ReplyTarget::Direct {
+            socket: Arc::clone(&inbound_sock),
+            peer: prober_addr,
+        };
+        dispatch_udp_datagram(
+            b"stranger-short-probe",
+            reply.clone(),
+            Some(&inbound_sock),
+            Instant::now(),
+            &st_silent,
+        );
+        assert!(
+            timeout(Duration::from_millis(50), prober_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // 2. Explicit `look-site` forwards stranger short-header packets immediately even without a prior Initial.
+        let st_explicit = make_state(
+            LookMode::Quic,
+            Some(site_addr),
+            psk.clone(),
+            Duration::from_secs(60),
+        );
+        dispatch_udp_datagram(
+            b"stranger-short-probe",
+            reply.clone(),
+            Some(&inbound_sock),
+            Instant::now(),
+            &st_explicit,
+        );
+        let (n, eph) = timeout(Duration::from_secs(1), site_sock.recv_from(&mut buf))
+            .await
+            .expect("explicit look-site must receive stranger short-header packet")
+            .unwrap();
+        assert_eq!(&buf[..n], b"stranger-short-probe");
+        site_sock.send_to(b"stateless-reset-42", eph).await.unwrap();
+        let (rn, _) = timeout(Duration::from_secs(1), prober_sock.recv_from(&mut buf))
+            .await
+            .expect("stranger must receive site reply")
+            .unwrap();
+        assert_eq!(&buf[..rn], b"stateless-reset-42");
+
+        // 3. Expired own-user QUIC short-header packet (valid PSK-derived CID, session pruned)
+        //    must be consumed and NEVER leaked to `look-site`.
+        let init = client_hello(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
+        let (resp, _srv_sess) = ReplayCache::new()
+            .accept_init(&psk, &init.bytes, CAP_STREAM | CAP_DATAGRAM)
+            .unwrap();
+        let cli_sess = init.state.finish(&resp).unwrap();
+        let cli_sh = ShortHeader::new(&psk, true);
+        let (_, sealed_late) = cli_sess.seal(0, b"late-user-data-after-expiry").unwrap();
+        let late_wire = cli_sh.wrap(&sealed_late);
+        assert!(ShortHeader::is_short_header(&late_wire));
+
+        let late_user_peer: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        let late_reply = ReplyTarget::Direct {
+            socket: Arc::clone(&inbound_sock),
+            peer: late_user_peer,
+        };
+        dispatch_udp_datagram(
+            &late_wire,
+            late_reply,
+            Some(&inbound_sock),
+            Instant::now(),
+            &st_explicit,
+        );
+        assert!(
+            timeout(Duration::from_millis(80), site_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "late short-header packet from an expired own session must never leak to look-site"
+        );
+
+        // 4. Omitted `look-site` with learned SNI: forwards only while cached entry is valid,
+        //    and drops synchronously without DNS when uncached or expired.
+        let st_learned = make_state(LookMode::Quic, None, psk, Duration::from_millis(40));
+        // Unresolved domain present in `learned_sites` without a cached IP -> no DNS wait, silent drop.
+        st_learned
+            .visitor_relay
+            .learned_sites
+            .write()
+            .push_back("unresolvable.invalid".to_owned());
+        let prober2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober2_addr = prober2.local_addr().unwrap();
+        let t0 = Instant::now();
+        dispatch_udp_datagram(
+            b"short-uncached",
+            ReplyTarget::Direct {
+                socket: Arc::clone(&inbound_sock),
+                peer: prober2_addr,
+            },
+            Some(&inbound_sock),
+            t0,
+            &st_learned,
+        );
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert!(
+            timeout(Duration::from_millis(40), site_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // Once cached by an authenticated client handshake, stranger short-header packets relay cleanly.
+        let now_cached = Instant::now();
+        st_learned.visitor_relay.cache_put(
+            "unresolvable.invalid".to_owned(),
+            site_addr,
+            now_cached,
+        );
+        dispatch_udp_datagram(
+            b"short-cached-ok",
+            ReplyTarget::Direct {
+                socket: Arc::clone(&inbound_sock),
+                peer: prober2_addr,
+            },
+            Some(&inbound_sock),
+            now_cached + Duration::from_millis(5),
+            &st_learned,
+        );
+        let (cn, _) = timeout(Duration::from_secs(1), site_sock.recv_from(&mut buf))
+            .await
+            .expect("cached learned site must receive stranger short-header packet")
+            .unwrap();
+        assert_eq!(&buf[..cn], b"short-cached-ok");
+
+        // For a brand-new stranger after the cache entry expires, short-header lookup returns None without DNS.
+        let prober3_addr: SocketAddr = "127.0.0.1:49998".parse().unwrap();
+        assert!(
+            st_learned
+                .visitor_relay
+                .short_probe_relay_for(prober3_addr, now_cached + Duration::from_millis(60))
+                .is_none()
+        );
     }
 }

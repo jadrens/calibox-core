@@ -777,7 +777,7 @@ impl RawSock {
                     self.fd.as_raw_fd(),
                     msgs.as_mut_ptr(),
                     chunk.len() as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    libc::MSG_DONTWAIT as _,
                 )
             };
             if rc < 0 {
@@ -2046,7 +2046,7 @@ impl FamilyListener {
                 return true;
             }
             let mut unsent: libc::c_int = 0;
-            let _ = unsafe { libc::ioctl(raw_fd, SIOCOUTQ_NSD, &mut unsent) };
+            let _ = unsafe { libc::ioctl(raw_fd, SIOCOUTQ_NSD as _, &mut unsent) };
             let ack_num = inner
                 .base
                 .wrapping_add(inner.said)
