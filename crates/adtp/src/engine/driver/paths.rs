@@ -452,15 +452,17 @@ impl Path {
         };
         let rtt = now.saturating_duration_since(probe.sent_at);
         let new_route = self.validated && self.stalled.is_some();
-        if new_route {
-            self.reset_route(cfg, now);
-        }
         if (!self.validated || new_route) && probe.retries == 0 {
             self.arq.rtt.update_at(rtt.as_micros() as u64, 0, now);
         }
         let old = std::mem::replace(&mut self.link, probe.link);
         if self.validated {
             self.replaced.push((old, now + DRAIN));
+        }
+        if new_route {
+            self.reset_route(cfg, now);
+        } else {
+            self.sync_mtu(cfg);
         }
         self.batch_enabled = self.link.carrier.supports_segments();
         self.validated = true;
@@ -585,6 +587,28 @@ impl Path {
         self.ctrl.cwnd_bytes().saturating_mul(1_000_000) / self.arq.rtt.srtt_us.max(1)
     }
 
+    /// Refresh MTU bounds when the carrier learns a tighter or updated datagram cap (e.g. target
+    /// site measurement completed or server connection ID length became known).
+    pub(super) fn sync_mtu(&mut self, cfg: &PathConfig) -> bool {
+        let (initial, max) = mtu_range(cfg, &self.link);
+        if (initial, max) == (self.initial_mtu, self.max_mtu) {
+            return false;
+        }
+        let prev = self.current_mtu;
+        self.initial_mtu = initial;
+        self.max_mtu = max;
+        if self.current_mtu > max {
+            self.current_mtu = max;
+            self.pending_repairs.clear();
+        } else if self.mtu_blackhole_losses == 0 && self.current_mtu < initial {
+            self.current_mtu = initial;
+        }
+        if self.pmtud_probe_pn.is_some_and(|(_, probe)| probe > max) {
+            self.pmtud_probe_pn = None;
+        }
+        self.current_mtu != prev
+    }
+
     pub(super) fn stats(&self) -> PathStats {
         PathStats {
             id: self.id,
@@ -607,10 +631,15 @@ fn mtu_range(cfg: &PathConfig, link: &Link) -> (u16, u16) {
     } else {
         usize::from(cfg.mtu.max) + 64
     };
+    let floor = if link.carrier.max_datagram_payload_for(link.peer).is_some() {
+        512
+    } else {
+        1200
+    };
     let carrier_max = link
         .carrier
-        .max_inner_payload(assumed_link_mtu, link.peer.is_ipv6())
-        .clamp(1200, usize::from(u16::MAX)) as u16;
+        .max_inner_payload_for(assumed_link_mtu, link.peer)
+        .clamp(floor, usize::from(u16::MAX)) as u16;
     let max = cfg.mtu.max.min(carrier_max);
     (cfg.mtu.initial.min(max), max)
 }

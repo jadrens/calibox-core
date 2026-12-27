@@ -62,13 +62,14 @@ impl Proof {
         for round in 0..ROUNDS {
             (a, b) = (b, a ^ self.round(round, b));
         }
-        (u64::from(a) << 32 | u64::from(b)).to_be_bytes()
+        Cid::from((u64::from(a) << 32 | u64::from(b)).to_be_bytes())
     }
 
     /// When a connection ID was minted, or `None` if it was not under this key. Only 32 bits of the
     /// time travel, so the answer is the moment closest to `now`.
-    pub(super) fn read(&self, cid: &Cid, now: Ticks) -> Option<Ticks> {
-        let cid = u64::from_be_bytes(*cid);
+    pub(super) fn read(&self, cid: &[u8], now: Ticks) -> Option<Ticks> {
+        let raw: [u8; 8] = cid.try_into().ok()?;
+        let cid = u64::from_be_bytes(raw);
         let (mut a, mut b) = ((cid >> 32) as u32, cid as u32);
         for round in (0..ROUNDS).rev() {
             (a, b) = (b ^ self.round(round, a), a);
@@ -111,7 +112,10 @@ mod tests {
         let proof = Proof::new(&[3; 32]);
         let mut counts = [[0usize; 256]; 8];
         for _ in 0..N {
-            for (count, byte) in counts.iter_mut().zip(proof.mint(Ticks(1 << 30), &mut rng)) {
+            for (count, &byte) in counts
+                .iter_mut()
+                .zip(proof.mint(Ticks(1 << 30), &mut rng).as_slice())
+            {
                 count[usize::from(byte)] += 1;
             }
         }

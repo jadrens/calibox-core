@@ -367,6 +367,9 @@ impl ConnDriver {
 
     async fn flush_path(&mut self) {
         let now = Instant::now();
+        if self.path.sync_mtu(&self.path_cfg) {
+            self.sync_stats_throttled(now);
+        }
         let link = self.path.link.clone();
 
         // Collect flow-control WINDOW_UPDATE and immediate ACK frames BEFORE pacing FEC repairs
@@ -491,8 +494,13 @@ impl ConnDriver {
                 // 3) New Stream / Datagram frames strictly subject to cwnd
                 if can_send_data {
                     let datagrams = self.datagrams_waiting();
+                    let max_unprotected = self.max_frame_budget();
                     while datagrams && let Some(dg) = self.datagram_queue.front() {
                         let need = 1 + 4 + dg.len();
+                        if need > max_unprotected {
+                            self.datagram_queue.pop_front();
+                            continue;
+                        }
                         if self.tx_plain_buf.len() + need > budget && !frames.is_empty() {
                             break;
                         }
@@ -783,9 +791,12 @@ impl ConnDriver {
     }
 
     async fn send_fec_repair(&mut self, repair: crate::fec::FecRepair) {
-        let r_pn = self.path.arq.alloc_pn();
         self.tx_plain_buf.clear();
         Frame::FecRepair(repair).encode(&mut self.tx_plain_buf);
+        if self.tx_plain_buf.len() > self.max_frame_budget() {
+            return;
+        }
+        let r_pn = self.path.arq.alloc_pn();
 
         let r_flags = FLAG_FEC_REPAIR | if self.path.spin_bit { FLAG_SPIN } else { 0 };
         if seal_short_packet_into(

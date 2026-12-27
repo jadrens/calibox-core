@@ -58,6 +58,10 @@ impl ClientHelloCustomizer for ChromeQuicHello {
             EXT_APPLICATION_SETTINGS,
             H3_PROTOCOLS.to_vec(),
         )?;
+        let trust_anchors = rustls::client::ClientHelloRawExtension::new(
+            EXT_TRUST_ANCHORS,
+            TRUST_ANCHORS_BODY.to_vec(),
+        )?;
         let plan = ClientHelloPlan::new()
             .with_cipher_suites(ClientHelloCipherSuites::try_from(
                 CIPHER_SUITES.map(CipherSuite::from).to_vec(),
@@ -84,7 +88,10 @@ impl ClientHelloCustomizer for ChromeQuicHello {
                 DISABLED_EXTENSIONS.to_vec(),
             )?)
             .with_extension_order(ClientHelloExtensionOrder::try_from(order.to_vec())?)
-            .with_raw_extensions(ClientHelloRawExtensions::try_from(vec![settings])?)
+            .with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                settings,
+                trust_anchors,
+            ])?)
             .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?);
         Ok(Some(plan))
     }
@@ -154,6 +161,7 @@ mod tests {
         assert_eq!(extensions[&EXT_APPLICATION_SETTINGS], extensions[&EXT_ALPN]);
         assert_eq!(extensions[&EXT_QUIC_TRANSPORT_PARAMETERS], &[1, 1, 30]);
         assert_eq!(extensions[&EXT_CERTIFICATE_COMPRESSION], &[2, 0, 2]);
+        assert_eq!(extensions[&EXT_TRUST_ANCHORS], &TRUST_ANCHORS_BODY[..]);
         assert_eq!(
             extensions[&EXT_SUPPORTED_GROUPS],
             &[0, 8, 0x11, 0xec, 0, 29, 0, 23, 0, 24]

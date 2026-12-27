@@ -1,18 +1,4 @@
 //! Hides ADTP packets inside QUIC packets, under keys that come from the ADTP PSK.
-//!
-//! A data packet is already encrypted by ADTP. Only its plaintext header is covered, with a mask
-//! made from the AEAD tag, the way QUIC protects its own headers:
-//!
-//! ```text
-//! first byte 01000000 ^ mask | connection ID | ADTP header ^ mask | ciphertext | tag
-//! ```
-//!
-//! ADTP handshake packets carry plaintext fields, so they are sealed as a whole, together with
-//! what the two carriers have to tell each other. A 0-RTT packet is bound to its connection ID:
-//!
-//! ```text
-//! seed (8) | check (4) | ChaCha20-Poly1305(note | ADTP packet | padding) | tag (16)
-//! ```
 
 use std::ops::Range;
 
@@ -26,22 +12,15 @@ use super::tls::HIDDEN;
 const TAG: usize = 16;
 const NONCE: usize = 12;
 pub(super) const SEED: usize = 8;
-/// ADTP header bytes to cover; ADTP protects the packet number after them itself.
 const COVERED: usize = 6;
-/// The low five bits of the first byte, which QUIC header protection randomizes.
 const PROTECTED_BITS: u8 = 0x1f;
 const SEALED: u8 = 1;
-/// Length of the ADTP packet hidden in a ClientHello.
 const HIDDEN_NOTE: usize = 2;
-/// The longest one.
 pub(super) const MAX_HIDDEN: usize = HIDDEN - SEAL_OVERHEAD - HIDDEN_NOTE;
 
-/// Shortest encrypted ADTP packet: its 10-byte header and the tag.
 pub(super) const MIN_DATA: usize = 10 + TAG;
-/// Bytes sealing adds to a note and a packet.
 pub(super) const SEAL_OVERHEAD: usize = NONCE + TAG;
 
-/// Keys of one PSK in one direction.
 struct Lane {
     mask: Aes128,
     check: Aes128,
@@ -87,8 +66,6 @@ impl Lane {
         out
     }
 
-    /// Decrypt in place and return where the plaintext is. Bytes from someone without the PSK are
-    /// refused after one AES block.
     fn open(&self, dcid: &[u8], buf: &mut [u8]) -> Option<Range<usize>> {
         if buf.len() < SEAL_OVERHEAD || buf[SEED..NONCE] != self.check(&buf[..SEED]) {
             return None;
@@ -110,14 +87,12 @@ impl Lane {
     }
 }
 
-/// What a short-header packet turned out to carry, as ranges of the datagram.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Short {
     Data(Range<usize>),
     Sealed(Range<usize>),
 }
 
-/// Both directions of one PSK, seen from one end.
 pub(super) struct Veil {
     tx: Lane,
     rx: Lane,
@@ -134,18 +109,15 @@ impl Veil {
         }
     }
 
-    /// The body of a 0-RTT packet.
     pub(super) fn seal(&self, dcid: &[u8], packet: &[u8]) -> Vec<u8> {
         self.tx.seal(dcid, &[], packet, 0)
     }
 
-    /// What the ClientHello of the connection `dcid` hides, always [`HIDDEN`] bytes long.
     pub(super) fn hide(&self, dcid: &[u8], packet: &[u8]) -> Vec<u8> {
         let note = (packet.len() as u16).to_be_bytes();
         self.tx.seal(dcid, &note, packet, MAX_HIDDEN - packet.len())
     }
 
-    /// Take a hidden packet out again.
     pub(super) fn unhide(&self, dcid: &[u8], hidden: &mut [u8]) -> Option<Range<usize>> {
         let plain = self.rx.open(dcid, hidden)?;
         let (note, packet) = hidden[plain.clone()].split_first_chunk::<HIDDEN_NOTE>()?;
@@ -154,12 +126,10 @@ impl Veil {
         (len <= packet.len()).then_some(start..start + len)
     }
 
-    /// Leaves `buf` as it is when it refuses it.
     pub(super) fn open(&self, dcid: &[u8], buf: &mut [u8]) -> Option<Range<usize>> {
         self.rx.open(dcid, buf)
     }
 
-    /// Append a short-header packet around an encrypted ADTP data packet.
     #[inline]
     pub(super) fn put_data(&self, out: &mut Vec<u8>, dcid: &[u8], packet: &[u8]) {
         let mask = self.tx.mask(packet);
@@ -172,7 +142,6 @@ impl Veil {
         }
     }
 
-    /// Append a short-header packet around an ADTP handshake packet.
     pub(super) fn put_sealed(
         &self,
         out: &mut Vec<u8>,
@@ -188,7 +157,23 @@ impl Veil {
         out.extend_from_slice(&sealed);
     }
 
-    /// Uncover the short-header packet in `buf` in place.
+    #[inline]
+    pub(super) fn peek_short(&self, buf: &[u8], dcid_len: usize) -> bool {
+        let start = 1 + dcid_len;
+        if buf.len() < start + MIN_DATA || buf[0] & 0xc0 != 0x40 {
+            return false;
+        }
+        let mask = self.rx.mask(buf);
+        match (buf[0] ^ mask[0]) & PROTECTED_BITS {
+            0 => true,
+            SEALED => {
+                let body = &buf[start..];
+                body.len() >= SEAL_OVERHEAD && body[SEED..NONCE] == self.rx.check(&body[..SEED])
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(super) fn open_short(&self, buf: &mut [u8], dcid_len: usize) -> Option<Short> {
         let start = 1 + dcid_len;

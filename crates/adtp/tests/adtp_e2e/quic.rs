@@ -223,6 +223,11 @@ impl Router {
         for client in log.clients() {
             let mut up = Vec::new();
             for seen in log.seen.iter().filter(|seen| seen.client == client) {
+                assert!(
+                    seen.datagram.len() <= 1250,
+                    "datagram len {} exceeded 1250",
+                    seen.datagram.len()
+                );
                 let first = seen.datagram[0];
                 assert_eq!(first & 0x40, 0x40, "the fixed bit is missing");
                 if first & 0x80 == 0 {
@@ -236,6 +241,11 @@ impl Router {
             assert_eq!(up[..2], [(0, 1250), (0, 1250)], "{client}");
             let early = up.iter().any(|(kind, _)| *kind == 1);
             assert_eq!(early, resumed(client), "{client}");
+            let handshakes: Vec<usize> = up
+                .iter()
+                .filter_map(|&(kind, len)| (kind == 2).then_some(len))
+                .collect();
+            assert_eq!(handshakes, vec![39, 73], "{client}");
         }
     }
 }
@@ -338,4 +348,105 @@ async fn udp_quic_hops_between_ports() {
         assert!(used.len() >= 2);
     };
     tokio::join!(hop(false), hop(true));
+}
+
+/// If the first opening stays without an answer for two seconds, the client switches to a new
+/// source port while keeping multi-socket, port hopping, and socket `protect` working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_quic_rotates_source_port_after_two_seconds_and_protects_sockets() {
+    #[cfg(unix)]
+    let protected_fds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(unix)]
+    let _guard = {
+        let count = Arc::clone(&protected_fds);
+        calibox_transport::net::install_protection(Arc::new(move |_fd| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }))
+        .ok()
+    };
+
+    let (server, mut client) = quic_configs("127.0.0.1:0".parse().unwrap());
+    let listener = AdtpListener::bind(server).await.unwrap();
+    let server_addr = listener.local_addr();
+    tokio::spawn(echo_all(listener));
+
+    let router = Router::new(server_addr, 2).await;
+    // Blackhole the very first source port that touches the router so its opening gets no answer.
+    let front_block = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let entry_addr = front_block.local_addr().unwrap();
+    let first_blocked_port = Arc::new(Mutex::new(None::<u16>));
+    let seen_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+    {
+        let front = Arc::clone(&front_block);
+        let target = router.addresses[1];
+        let blocked = Arc::clone(&first_blocked_port);
+        let ports = Arc::clone(&seen_ports);
+        tokio::spawn(async move {
+            let mut backs: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> = HashMap::new();
+            let mut buf = vec![0u8; 65_535];
+            while let Ok((n, src)) = front.recv_from(&mut buf).await {
+                {
+                    let mut p = ports.lock().unwrap();
+                    if !p.contains(&src.port()) {
+                        p.push(src.port());
+                    }
+                }
+                let drop_port = *blocked.lock().unwrap().get_or_insert(src.port());
+                if src.port() == drop_port {
+                    continue;
+                }
+                if !backs.contains_key(&src) {
+                    let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    back.connect(target).await.unwrap();
+                    backs.insert(src, Arc::clone(&back));
+                    let front_back = Arc::clone(&front);
+                    let back_rx = Arc::clone(&back);
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65_535];
+                        while let Ok(m) = back_rx.recv(&mut rbuf).await {
+                            let _ = front_back.send_to(&rbuf[..m], src).await;
+                        }
+                    });
+                }
+                let _ = backs[&src].send(&buf[..n]).await;
+            }
+        });
+    }
+
+    client.server_addr = router.addresses[0];
+    client.sni = Some("rotate-port.example".into());
+    client.handshake_timeout_ms = 8000;
+    client.sockets = 2;
+    client.hop_interval_sec = 5;
+    client.hop_ports = Some(format!(
+        "{},{}",
+        router.addresses[0].port(),
+        entry_addr.port()
+    ));
+
+    let pool = AdtpClientPool::new(client).unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(15), pool.connect())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ports_after_open = seen_ports.lock().unwrap().clone();
+    assert!(
+        ports_after_open.len() >= 2,
+        "expected port rotation after 2s unanswered opening, saw {ports_after_open:?}"
+    );
+    assert_eq!(
+        Some(ports_after_open[0]),
+        *first_blocked_port.lock().unwrap()
+    );
+
+    stream_until(&conn, || conn.stats().active_paths == 2).await;
+    conn.close(0, "done");
+    router.check(|_| false);
+
+    #[cfg(unix)]
+    if _guard.is_some() {
+        assert!(protected_fds.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
 }

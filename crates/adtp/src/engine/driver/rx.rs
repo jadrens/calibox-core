@@ -405,8 +405,9 @@ impl ConnDriver {
             let probe_acked = recv_ranges
                 .iter()
                 .any(|&(s, l)| l > 0 && probe_pn >= s && probe_pn < s + l);
-            if probe_acked && probe_mtu > self.path.current_mtu {
-                self.path.current_mtu = probe_mtu;
+            let capped = probe_mtu.min(self.path.max_mtu);
+            if probe_acked && capped > self.path.current_mtu {
+                self.path.current_mtu = capped;
                 self.path.pmtud_probe_pn = None;
             }
         }

@@ -352,7 +352,8 @@ fn a_full_handshake_looks_like_one_and_hides_the_adtp_packet() {
         assert_eq!(got, (n == 1).then(|| hello(200)));
     }
     let types = extensions(&message(&payloads));
-    assert_eq!(types.len(), 11);
+    assert_eq!(types.len(), 12);
+    assert!(types.contains(&calibox_chrome_quic::EXT_TRUST_ANCHORS));
     assert!(!types.contains(&41) && !types.contains(&42));
 
     let answer = server_sends(&server, addr(1), &hello(150));
@@ -366,7 +367,7 @@ fn a_full_handshake_looks_like_one_and_hides_the_adtp_packet() {
     assert_eq!((tls[0], &tls[38..42]), (2, &[0, 0x13, 1, 0][..]));
     assert_eq!(tls.len(), 1178);
     // An observer reads the same shape from our answer as from that of a site.
-    let shape = Shape::read(&answer, &dcid.clone().try_into().unwrap()).unwrap();
+    let shape = Shape::read(&answer, &dcid).unwrap();
     let certificates = shape.datagrams.iter().flatten();
     let certificates: usize = certificates
         .filter(|part| matches!(part, Part::Handshake(_)))
@@ -380,14 +381,29 @@ fn a_full_handshake_looks_like_one_and_hides_the_adtp_packet() {
     }
     let (packet, replies) = client_reads(&client, last).unwrap();
     assert_eq!(packet, Some(hello(150)));
-    assert_eq!((replies.len(), replies[0].len()), (1, DATAGRAM));
+    assert_eq!(
+        (
+            replies.len(),
+            replies[0].len(),
+            replies[1].len(),
+            replies[2].len()
+        ),
+        (3, DATAGRAM, 39, 73)
+    );
+    assert_eq!(parse_long(&replies[0]).unwrap().body.end, DATAGRAM);
     let (head, pn, frames) = rustls_opens(&replies[0], &dcid, false);
     assert_eq!((pn, &head[6..14]), (3, &scid[..]));
     assert_eq!(acked(&frames), Some(0..=0));
-    assert_eq!(
-        server_reads(&server, addr(1), &replies[0]),
-        Some((None, vec![]))
-    );
+    for hs in &replies[1..3] {
+        let long = parse_long(hs).unwrap();
+        assert_eq!(
+            (long.ty, &hs[long.dcid], long.body.end),
+            (packet::HANDSHAKE, &scid[..], hs.len())
+        );
+    }
+    for reply in &replies {
+        assert_eq!(server_reads(&server, addr(1), reply), Some((None, vec![])));
+    }
 
     // Data starts at once, with the connection ID of the server.
     let mut rng = StdRng::seed_from_u64(1);
@@ -415,7 +431,8 @@ fn a_resumed_handshake_sends_the_adtp_packet_as_early_data() {
         );
     }
     let types = extensions(&message(&payloads));
-    assert_eq!((types.len(), types[12]), (13, 41));
+    assert_eq!((types.len(), types[13]), (14, 41));
+    assert!(types.contains(&calibox_chrome_quic::EXT_TRUST_ANCHORS));
     assert!(types.contains(&42));
     let early = parse_long(&first[2]).unwrap();
     assert_eq!((early.ty, early.body.end), (ZERO_RTT, first[2].len()));
@@ -430,7 +447,7 @@ fn a_resumed_handshake_sends_the_adtp_packet_as_early_data() {
     assert_eq!(message(&[frames])[1178..], [0, 41, 0, 2, 0, 0]);
     assert_eq!(client_reads(&client, &answer[0]), None);
     let (packet, replies) = client_reads(&client, &answer[1]).unwrap();
-    assert_eq!((packet, replies.len()), (Some(hello(150)), 1));
+    assert_eq!((packet, replies.len()), (Some(hello(150)), 3));
 }
 
 /// Without a ticket or without 0-RTT the handshake is a full one, whatever came before.
@@ -941,7 +958,7 @@ async fn a_batch_keeps_its_packets_apart() {
     let (n, _) = client.recv_inner(&mut buf).await.unwrap();
     assert_eq!(buf[..n], hello(150));
     for (tx, rx, dst) in [(&client, &server, to), (&server, &client, from)] {
-        tx.udp.inner_socket().writable().await.unwrap();
+        tx.udp().inner_socket().writable().await.unwrap();
         assert_eq!(tx.try_send_segments_count(dst, &batch, 1300).unwrap(), 5);
         for packet in &packets {
             let got = rx.recv_packet_bytes(&mut buf).await.unwrap().0;
@@ -1077,15 +1094,306 @@ async fn early_data_fits_the_link_with_its_longer_header() {
     let server = SocketAddr::new(HOME, 443);
     let full = QuicCarrier::client(bind().await.unwrap(), &PSK, SNI, false);
     assert_eq!(full.max_early_payload(1500, server), None);
-    let End::Client(state) = &full.end else {
+    let End::Client { state, .. } = &full.end else {
         unreachable!()
     };
     state.keep_ticket(HOME);
     let resuming = QuicCarrier::client(bind().await.unwrap(), &PSK, SNI, true);
     let room = resuming.max_early_payload(1500, server).unwrap();
-    let End::Client(state) = &resuming.end else {
+    let End::Client { state, .. } = &resuming.end else {
         unreachable!()
     };
     let flight = state.open_with(HOME, &vec![0x14; room], Instant::now());
-    assert_eq!(flight.last().unwrap().len(), 1500 - 28);
+    assert_eq!(flight.last().unwrap().len(), DATAGRAM);
+
+    let smaller = resuming.max_early_payload(1220, server).unwrap();
+    let flight_small = state.open_with(HOME, &vec![0x14; smaller], Instant::now());
+    assert_eq!(flight_small.last().unwrap().len(), 1220 - 28);
+}
+
+#[test]
+fn chrome_extensions_and_resumed_initial_rtt_tp_are_present() {
+    assert_eq!(calibox_chrome_quic::EXT_TRUST_ANCHORS, 0xca34);
+    assert_eq!(calibox_chrome_quic::TRUST_ANCHORS_BODY.len(), 186);
+    assert_eq!(calibox_chrome_quic::TP_INITIAL_RTT_US, 0x3127);
+    let base_tp = calibox_chrome_quic::transport_parameters_with_initial_rtt(None);
+    let resumed_tp = calibox_chrome_quic::transport_parameters_with_initial_rtt(Some(200_000));
+    assert!(resumed_tp.len() > base_tp.len());
+}
+
+#[test]
+fn second_flight_splits_initial_acks_handshake_ack_and_cipher_sized_finished() {
+    for (scid_len, datagram, expected_initials) in
+        [(4usize, 1250usize, 1usize), (8, 1250, 1), (20, 1200, 2)]
+    {
+        for (suite, hash_len) in [(0x1301u16, 32usize), (0x1302, 48), (0x1303, 32)] {
+            let server = Server::new(&[PSK]);
+            let name = format!("s-{scid_len}-{suite:x}.example");
+            assert!(server.shapes().is_due(&name, Instant::now()));
+            let shape = Shape::pack(
+                tls::ServerHello::with_cipher_suite(suite),
+                0,
+                scid_len,
+                2400,
+                datagram,
+            );
+            assert_eq!(shape.initials(), expected_initials);
+            server
+                .shapes()
+                .put(&name, shape, &mut StdRng::seed_from_u64(51));
+
+            let client = Client::new(&PSK, &name, false);
+            let first = client.open_with(HOME, &hello(180), Instant::now());
+            let dcid = first[0][6..14].to_vec();
+            for d in &first {
+                server_gets(&server, addr(1), d);
+            }
+            let answer = server_sends(&server, addr(1), &hello(140));
+            let mut replies = Vec::new();
+            let mut got = None;
+            for d in &answer {
+                if let Some((pkt, r)) = client_reads(&client, d) {
+                    got = pkt;
+                    replies = r;
+                }
+            }
+            assert_eq!(got, Some(hello(140)));
+            assert_eq!(replies.len(), expected_initials + 2);
+            let scid = client.dcid().unwrap();
+            assert_eq!(scid.len(), scid_len);
+
+            for (idx, init_ack) in replies[..expected_initials].iter().enumerate() {
+                assert_eq!(init_ack.len(), DATAGRAM);
+                let long = parse_long(init_ack).unwrap();
+                assert_eq!((long.ty, long.body.end), (INITIAL, DATAGRAM));
+                let (head, pn, frames) = rustls_opens(init_ack, &dcid, false);
+                assert_eq!(pn, 3 + idx as u64);
+                assert_eq!(&head[6..6 + scid_len], scid.as_slice());
+                assert_eq!(acked(&frames), Some(0..=idx as u64));
+                for frame in packet::frames(&frames) {
+                    assert!(matches!(
+                        frame.unwrap(),
+                        packet::Frame::Ack | packet::Frame::Padding(_)
+                    ));
+                }
+            }
+
+            let hs_ack = &replies[expected_initials];
+            let hs_ack_long = parse_long(hs_ack).unwrap();
+            assert_eq!(
+                (hs_ack_long.ty, hs_ack.len(), &hs_ack[hs_ack_long.dcid]),
+                (packet::HANDSHAKE, 31 + scid_len, scid.as_slice())
+            );
+            assert!(hs_ack[hs_ack_long.body].iter().any(|&b| b != 0));
+
+            let hs_fin = &replies[expected_initials + 1];
+            let hs_fin_long = parse_long(hs_fin).unwrap();
+            assert_eq!(
+                (hs_fin_long.ty, hs_fin.len(), &hs_fin[hs_fin_long.dcid]),
+                (packet::HANDSHAKE, 33 + scid_len + hash_len, scid.as_slice())
+            );
+            assert!(hs_fin[hs_fin.len() - 16..].iter().any(|&b| b != 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn variable_server_cid_lengths_work_across_migration_restart_and_gso() {
+    let mut rng = StdRng::seed_from_u64(61);
+    let server = Server::new(&[OTHER_PSK, PSK]);
+    let mut clients = Vec::new();
+
+    for (idx, scid_len) in [4usize, 8, 13, 20].into_iter().enumerate() {
+        let name = format!("cid-{scid_len}.example");
+        assert!(server.shapes().is_due(&name, Instant::now()));
+        let shape = Shape::pack(tls::ServerHello::usual(), 0, scid_len, 2200, 1200);
+        server
+            .shapes()
+            .put(&name, shape, &mut StdRng::seed_from_u64(62 + idx as u64));
+
+        let psk = if idx % 2 == 0 { &PSK } else { &OTHER_PSK };
+        let client = Client::new(psk, &name, false);
+        let src = addr(10 + idx as u32);
+        for d in client_sends(&client, &hello(160)) {
+            server_gets(&server, src, &d);
+        }
+        for d in server_sends(&server, src, &hello(120)) {
+            if let Some((_, replies)) = client_reads(&client, &d) {
+                for r in replies {
+                    assert_eq!(server_reads(&server, src, &r), Some((None, vec![])));
+                }
+            }
+        }
+        assert_eq!(client.dcid().unwrap().len(), scid_len);
+
+        let pkt = data(&mut rng, 320);
+        let up = client_sends(&client, &pkt);
+        assert_eq!(up[0].len(), 1 + scid_len + pkt.len());
+        assert_eq!(server_gets(&server, src, &up[0]), Some(pkt.clone()));
+
+        let migrated = addr(100 + idx as u32);
+        let pkt2 = data(&mut rng, 280);
+        let up2 = client_sends(&client, &pkt2);
+        assert_eq!(server_gets(&server, migrated, &up2[0]), Some(pkt2.clone()));
+        server.confirm(migrated);
+        let down = server_sends(&server, migrated, &pkt2);
+        assert_eq!(down[0].len(), 1 + pkt2.len());
+        assert_eq!(client_gets(&client, &down[0]), Some(pkt2));
+
+        clients.push((scid_len, client));
+    }
+
+    // Fresh restarted server with empty peer table and unmeasured shapes recognizes every CID length.
+    let restarted = Server::new(&[OTHER_PSK, PSK]);
+    for (idx, (scid_len, client)) in clients.iter().enumerate() {
+        let pkt = data(&mut rng, 240);
+        let up = client_sends(client, &pkt);
+        assert_eq!(up[0].len(), 1 + *scid_len + pkt.len());
+        assert_eq!(
+            server_gets(&restarted, addr(500 + idx as u32), &up[0]),
+            Some(pkt.clone())
+        );
+        restarted.confirm(addr(500 + idx as u32));
+        let down = server_sends(&restarted, addr(500 + idx as u32), &pkt);
+        assert_eq!(client_gets(client, &down[0]), Some(pkt));
+    }
+
+    // GSO / segmented batches work in both directions for 4, 8 and 20-byte server CIDs.
+    for scid_len in [4usize, 8, 20] {
+        let bind = || UdpCarrier::bind("127.0.0.1:0".parse().unwrap());
+        let srv = QuicCarrier::server(bind().await.unwrap(), &[PSK], None).unwrap();
+        let name = format!("gso-{scid_len}.example");
+        if let End::Server(state, _) = &srv.end {
+            assert!(state.shapes().is_due(&name, Instant::now()));
+            let shape = Shape::pack(tls::ServerHello::usual(), 0, scid_len, 2200, 1200);
+            state.shapes().put(
+                &name,
+                shape,
+                &mut StdRng::seed_from_u64(70 + scid_len as u64),
+            );
+        }
+        let cli = QuicCarrier::client(bind().await.unwrap(), &PSK, &name, false);
+        let to = srv.local_addr().unwrap();
+        let mut buf = vec![0; 65_535];
+        cli.send_inner(to, &hello(180)).await.unwrap();
+        let (_, from) = srv.recv_inner(&mut buf).await.unwrap();
+        srv.send_inner(from, &hello(140)).await.unwrap();
+        let _ = cli.recv_inner(&mut buf).await.unwrap();
+        // Flush one uplink packet so the server marks `from` proven if second-flight was still in kernel queue.
+        let warm = data(&mut rng, 64);
+        cli.send_inner(to, &warm).await.unwrap();
+        assert_eq!(srv.recv_packet_bytes(&mut buf).await.unwrap().0, warm);
+
+        let packets: Vec<_> = [900, 900, 900, 81].map(|n| data(&mut rng, n)).into();
+        let batch = packets.concat();
+        for (tx, rx, dst) in [(&cli, &srv, to), (&srv, &cli, from)] {
+            tx.udp().inner_socket().writable().await.unwrap();
+            assert_eq!(tx.try_send_segments_count(dst, &batch, 900).unwrap(), 4);
+            for expected in &packets {
+                let got = rx.recv_packet_bytes(&mut buf).await.unwrap().0;
+                assert_eq!(&got[..], &expected[..]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn datagram_caps_hold_for_uplink_downlink_multi_sni_and_smaller_user_mtu() {
+    let bind = || UdpCarrier::bind("127.0.0.1:0".parse().unwrap());
+    let srv = QuicCarrier::server(bind().await.unwrap(), &[PSK], None).unwrap();
+    let to = srv.local_addr().unwrap();
+
+    let cli_cf = QuicCarrier::client(bind().await.unwrap(), &PSK, "cf.example", false);
+    let cli_g = QuicCarrier::client(bind().await.unwrap(), &PSK, "g.example", false);
+    let mut buf = vec![0; 65_535];
+
+    // Connect cf.example before measurement finishes (starts at fallback 1250B / 8B CID).
+    cli_cf.send_inner(to, &hello(160)).await.unwrap();
+    let (_, from_cf) = srv.recv_inner(&mut buf).await.unwrap();
+    assert_eq!(srv.max_inner_payload_for(1500, from_cf) + 1, 1250);
+
+    // Measure cf.example (1200B, 20B CID) and g.example (1250B, 8B CID).
+    if let End::Server(state, _) = &srv.end {
+        let _ = state.shapes().is_due("cf.example", Instant::now());
+        state.shapes().put(
+            "cf.example",
+            Shape::pack(tls::ServerHello::usual(), 0, 20, 2200, 1200),
+            &mut StdRng::seed_from_u64(81),
+        );
+        let _ = state.shapes().is_due("g.example", Instant::now());
+        state.shapes().put(
+            "g.example",
+            Shape::pack(tls::ServerHello::usual(), 0, 8, 2200, 1250),
+            &mut StdRng::seed_from_u64(82),
+        );
+    }
+    // Pre-existing cf.example peer immediately reflects measured 1200B downlink cap (`1199 + 1 = 1200`).
+    assert_eq!(srv.max_inner_payload_for(1500, from_cf) + 1, 1200);
+
+    srv.send_inner(from_cf, &hello(120)).await.unwrap();
+    let _ = cli_cf.recv_inner(&mut buf).await.unwrap();
+
+    cli_g.send_inner(to, &hello(160)).await.unwrap();
+    let (_, from_g) = srv.recv_inner(&mut buf).await.unwrap();
+    assert_eq!(srv.max_inner_payload_for(1500, from_g) + 1, 1250);
+    srv.send_inner(from_g, &hello(120)).await.unwrap();
+    let _ = cli_g.recv_inner(&mut buf).await.unwrap();
+
+    // Uplink cap is always 1250B total UDP payload (`max_inner + 1 + scid_len == 1250`).
+    assert_eq!(cli_cf.max_inner_payload_for(1500, to) + 1 + 8, 1250);
+    assert_eq!(cli_g.max_inner_payload_for(1500, to) + 1 + 8, 1250);
+    // Smaller link MTU is preserved (`1210 - 28 = 1182 < 1250`).
+    assert_eq!(cli_g.max_inner_payload_for(1210, to) + 1 + 8, 1210 - 28);
+}
+
+#[tokio::test]
+async fn client_rotates_source_port_after_two_seconds_unanswered() {
+    let bind = || UdpCarrier::bind("127.0.0.1:0".parse().unwrap());
+    let srv = QuicCarrier::server(bind().await.unwrap(), &[PSK], None).unwrap();
+    let cli = Arc::new(QuicCarrier::client(bind().await.unwrap(), &PSK, SNI, false));
+    let to = srv.local_addr().unwrap();
+    let port1 = cli.local_addr().unwrap().port();
+
+    let rx_cli = Arc::clone(&cli);
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0; 4096];
+        rx_cli.recv_packet_bytes(&mut buf).await.unwrap()
+    });
+
+    // Initial send on port1; server drops/ignores this opening completely.
+    cli.send_inner(to, &hello(160)).await.unwrap();
+    assert_eq!(cli.local_addr().unwrap().port(), port1);
+    let mut drain = vec![0; 4096];
+    let (_, seen_src1) = srv
+        .udp()
+        .inner_socket()
+        .recv_from(&mut drain)
+        .await
+        .unwrap();
+    assert_eq!(seen_src1.port(), port1);
+    let (_, seen_src1b) = srv
+        .udp()
+        .inner_socket()
+        .recv_from(&mut drain)
+        .await
+        .unwrap();
+    assert_eq!(seen_src1b.port(), port1);
+
+    // Wait past the 2-second START_OVER window: next send must rotate to a new source port.
+    tokio::time::sleep(Duration::from_millis(2050)).await;
+    cli.send_inner(to, &hello(160)).await.unwrap();
+    let port2 = cli.local_addr().unwrap().port();
+    assert_ne!(port2, port1);
+
+    let mut srv_buf = vec![0; 65_535];
+    let (n, from2) = srv.recv_inner(&mut srv_buf).await.unwrap();
+    assert_eq!(from2.port(), port2);
+    assert_eq!(&srv_buf[..n], &hello(160)[..]);
+
+    srv.send_inner(from2, &hello(130)).await.unwrap();
+    let (got, _) = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got[..], &hello(130)[..]);
 }

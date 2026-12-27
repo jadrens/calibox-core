@@ -184,7 +184,7 @@ This carrier puts ADTP packets into UDP datagrams that look like Chrome visiting
 | :---: | --- | --- | --- |
 | 1 | Client → server | Initial: ClientHello, with the ADTP `CLIENT_HELLO` hidden in it | Initial: ClientHello. 0-RTT: ADTP `CLIENT_HELLO` and early data |
 | 2 | Server → client | Initial: ServerHello. Handshake: as much data as a certificate takes. 1-RTT: ADTP `SERVER_HELLO` | Initial: ServerHello. Handshake. 1-RTT: ADTP `SERVER_HELLO` |
-| 3 | Client → server | Initial: ACK. Handshake | The same |
+| 3 | Client → server | Initial: ACK. Separate Handshake datagrams: ACK, Finished | The same |
 | Then | Both | 1-RTT: ADTP packets | The same |
 
 | Cost | Full handshake | Resumed session |
@@ -193,13 +193,13 @@ This carrier puts ADTP packets into UDP datagrams that look like Chrome visiting
 | First visit, until the first answer of the target | 2 RTT | 1 RTT ([early data](#data-in-the-first-flight-0-rtt)) |
 | Opening of each path | about 8.5 KB | about 5.6 KB |
 
-The number of round trips is the same as with `adtp-udp`. The ClientHello of a full handshake takes two datagrams, and the server can answer only when both have arrived. If one is lost, the client sends them again after about 200 milliseconds.
+The number of round trips is the same as with `adtp-udp`. The ClientHello of a full handshake takes two datagrams, and the server can answer only when both have arrived. If one is lost, the client sends them again after about 200 milliseconds. After 2 seconds without an answer, the client opens a new connection from a new source port.
 
-- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The content of the ClientHello, the transport parameters, the 1250-byte datagrams and the split and shuffled CRYPTO frames are those of Chrome. The code is shared with the Hysteria 2 client.
+- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The content of the ClientHello (including the `0xca34` trust anchors extension and, on resumed sessions, the `0x3127` initial RTT transport parameter), the 1250-byte datagrams and the split and shuffled CRYPTO frames are those of Chrome. The code is shared with the Hysteria 2 client.
 - A full handshake encrypts the `CLIENT_HELLO` and hides it in the `X25519MLKEM768` key. That key is random anyway. Its length and distribution stay the same.
-- The Handshake packets are random bytes. Real ones look the same to an observer.
-- A data packet gets a short header only: 9 bytes up and 1 byte down. The plaintext header of ADTP is covered with an AES mask, as in QUIC header protection. ADTP encrypts the payload, and it is not encrypted again. This is why `cipher` must not be `none`.
-- `sockets`, port hopping and address changes all work. Every new socket goes through its own opening. After an address change, the connection ID is enough to continue.
+- The Handshake packets are random bytes. Real ones look the same to an observer. The client's Handshake ACK and Finished leave in separate datagrams sized from the connection ID length and the chosen cipher suite.
+- A data packet gets a short header only: 5–21 bytes up (1 byte plus the 4–20 byte server connection ID) and 1 byte down. Outer UDP payloads stay within 1250 bytes up and within the measured website's datagram size down (1250 bytes without `target`), while preserving smaller user-configured `mtu` values. The plaintext header of ADTP is covered with an AES mask, as in QUIC header protection. ADTP encrypts the payload, and it is not encrypted again. This is why `cipher` must not be `none`.
+- `sockets`, port hopping and address changes all work. Every new socket goes through its own opening. After an address change or a server restart, the connection ID is enough to continue.
 
 #### Active probing
 
@@ -208,7 +208,7 @@ The client makes the connection ID in its first datagram from the PSK. To others
 - With [`target`](#server-configuration), the datagrams of strangers go to that website unchanged, and its answers come back unchanged. A prober completes a handshake with the real website and sees its certificate.
 - Without `target`, strangers get no answer.
 
-With `target`, the server also starts a handshake with that website once an hour, with the `sni` of its clients. It notes the form of the ServerHello and the number and sizes of the datagrams, and copies them in its own full handshakes. Without `target` it uses a fixed, common shape.
+With `target`, the server also starts a handshake with that website once an hour, with the `sni` of its clients. It notes the form of the ServerHello, the server connection ID length (clamped to 4–20 bytes; 8 bytes without `target`) and the number and sizes of the datagrams, and copies them in its own handshakes. Without `target` it uses a fixed, common shape.
 
 Relaying has limits. There are at most 512 strangers at a time, and at most 256 new ones per second. A stranger is dropped after 60 idle seconds, or after 10 while the address is not verified. An unverified address gets at most 3 times the bytes that it sent. `target` must not be the listener itself. The sockets towards the website use the `routing-mark` and `interface-name` of the inbound. If the website runs on the same machine, `interface-name` does not apply, because that interface does not lead there. The server's own clients never go through the website.
 
@@ -221,11 +221,12 @@ Replay protection has these requirements:
 #### What still differs
 
 - If the website in `sni` is not hosted on the IP address of the server, a DNS lookup shows it. `target` should be the same website as `sni`.
-- The server's connection IDs always have 8 bytes. Those of `target` may be longer, for example 20 bytes.
+- If the target website uses a connection ID shorter than 4 bytes, the server still uses 4 bytes.
 - The server does not answer replayed datagrams from after the handshake. A real website may answer them with a stateless reset.
 - Someone who keeps an opening from reaching the server can be the first to use it, from another address. They get an answer in the right form, but no certificate and no connection.
 - The website is measured once an hour, so the size of the handshake stays the same for that time. With a real website, an ECDSA signature varies by 1 or 2 bytes. If a certificate chain makes the answer larger than about 7 KB, the rest is not sent.
-- The timing of retransmissions, the acknowledgements, and the packet sizes and traffic pattern after the handshake differ from a browser. A browser uses a new port for every connection. This client starts a new connection on the same port after 2 seconds without an answer.
+- Initial packet numbers always use a 1-byte encoding with an empty token; on resumed sessions 0-RTT datagrams leave right behind the Initials without a few-millisecond browser scheduling gap; the `0xca34` (`trust_anchors`) body is a fixed snapshot that has to be updated as Chrome evolves.
+- Retransmission timing, acknowledgement and keepalive sizes (carrying ADTP's inner header), the absence of an automatic HTTP/3 `SETTINGS` short packet right after `Finished`, and idle/keepalive intervals (following ADTP's `keepalive-interval-sec` and `idle-timeout-sec` instead of closing silently after 30 idle seconds) still differ from a browser.
 - A network that throttles or blocks QUIC does the same to this carrier.
 
 ### Windows Driver

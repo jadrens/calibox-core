@@ -10,11 +10,11 @@ use rand::{Rng, RngCore};
 
 use super::crypto_stream::CryptoStream;
 use super::packet::{
-    Frame, HANDSHAKE, INITIAL, InitialKeys, crypto_frame, frames, initial_overhead, is_long,
-    opaque_overhead, parse_long,
+    Frame, HANDSHAKE, INITIAL, InitialKeys, connection_ids_of, crypto_frame, frames,
+    initial_overhead, is_long, opaque_overhead, parse_long,
 };
 use super::tls::ServerHello;
-use super::{CID, Cid};
+use super::{CID, MAX_CID, MIN_CID};
 use crate::clock::Instant;
 
 /// A server name has its answers measured again after this time.
@@ -62,19 +62,28 @@ pub(super) struct Shape {
     pub(super) hello: ServerHello,
     /// Number of the first Initial packet.
     pub(super) first_pn: u8,
+    /// Source connection ID length observed from the target site (clamped to 4..=20).
+    pub(super) scid_len: usize,
     pub(super) datagrams: Vec<Vec<Part>>,
 }
 
 impl Shape {
     /// `handshake` bytes of Handshake packets behind a ServerHello, packed as servers usually do.
-    fn pack(hello: ServerHello, first_pn: u8, handshake: usize, datagram: usize) -> Self {
+    pub(super) fn pack(
+        hello: ServerHello,
+        first_pn: u8,
+        scid_len: usize,
+        handshake: usize,
+        datagram: usize,
+    ) -> Self {
+        let scid_len = scid_len.clamp(MIN_CID, MAX_CID);
         let (mut sent, mut left) = (0, handshake);
         let mut datagrams = Vec::new();
         while sent < hello.len() || left > 0 {
             let (mut parts, mut room) = (Vec::new(), datagram);
             if sent < hello.len() {
                 let mut frames = Vec::new();
-                let mut fixed = initial_overhead(0, CID) + CRYPTO_HEADER;
+                let mut fixed = initial_overhead(0, scid_len) + CRYPTO_HEADER;
                 if sent == 0 {
                     frames.push(InitialFrame::Ack);
                     fixed += ACK;
@@ -85,11 +94,11 @@ impl Shape {
                 parts.push(Part::Initial(frames, fixed + end - sent));
                 sent = end;
             }
-            let smallest = opaque_overhead(0, CID) + 40;
+            let smallest = opaque_overhead(0, scid_len) + 40;
             if sent == hello.len() && left > 0 && (room >= smallest || parts.is_empty()) {
-                let len = room.min(left + opaque_overhead(0, CID));
+                let len = room.min(left + opaque_overhead(0, scid_len));
                 parts.push(Part::Handshake(len));
-                left -= len - opaque_overhead(0, CID);
+                left -= len - opaque_overhead(0, scid_len);
                 room -= len;
             }
             if let Some(Part::Initial(_, len)) = parts.first_mut() {
@@ -105,13 +114,20 @@ impl Shape {
         Self {
             hello,
             first_pn,
+            scid_len,
             datagrams,
         }
     }
 
     /// What a site without a certificate of its own to show might answer.
     fn made_up(rng: &mut StdRng) -> Self {
-        Self::pack(ServerHello::usual(), 0, rng.gen_range(2600..3500), DATAGRAM)
+        Self::pack(
+            ServerHello::usual(),
+            0,
+            CID,
+            rng.gen_range(2600..3500),
+            DATAGRAM,
+        )
     }
 
     /// The same server accepting a session ticket: no certificate.
@@ -119,7 +135,13 @@ impl Shape {
         let datagram = self.datagram();
         // EncryptedExtensions and Finished.
         let handshake = rng.gen_range(176..216);
-        Self::pack(self.hello.resumed(), self.first_pn, handshake, datagram)
+        Self::pack(
+            self.hello.resumed(),
+            self.first_pn,
+            self.scid_len,
+            handshake,
+            datagram,
+        )
     }
 
     /// The size of its datagrams.
@@ -140,10 +162,11 @@ impl Shape {
     }
 
     /// Read it from the datagrams that answer a ClientHello sent to `dcid`.
-    pub(super) fn read(datagrams: &[Vec<u8>], dcid: &Cid) -> Option<Self> {
+    pub(super) fn read(datagrams: &[Vec<u8>], dcid: &[u8]) -> Option<Self> {
         let keys = InitialKeys::server(dcid);
         let mut stream = CryptoStream::default();
         let mut first_pn = u32::MAX;
+        let mut scid_len = None;
         let mut shape = Vec::new();
         for datagram in datagrams.iter().take(MAX_DATAGRAMS) {
             let mut parts = Vec::new();
@@ -158,6 +181,11 @@ impl Shape {
                 rest = next;
                 parts.push(match long.ty {
                     INITIAL => {
+                        if scid_len.is_none()
+                            && let Some((_, scid)) = connection_ids_of(packet)
+                        {
+                            scid_len = Some(scid.len());
+                        }
                         let (pn, payload) = keys.open(packet, long.body)?;
                         first_pn = first_pn.min(pn);
                         stream.add(&payload)?;
@@ -174,7 +202,14 @@ impl Shape {
                         }
                         Part::Initial(kinds, packet.len())
                     }
-                    HANDSHAKE => Part::Handshake(packet.len()),
+                    HANDSHAKE => {
+                        if scid_len.is_none()
+                            && let Some((_, scid)) = connection_ids_of(packet)
+                        {
+                            scid_len = Some(scid.len());
+                        }
+                        Part::Handshake(packet.len())
+                    }
                     _ => return None,
                 });
             }
@@ -194,9 +229,11 @@ impl Shape {
             }),
             _ => true,
         });
+        let scid_len = scid_len.unwrap_or(CID).clamp(MIN_CID, MAX_CID);
         (inside && certificates >= MIN_FULL_HANDSHAKE).then_some(Self {
             hello,
             first_pn: first_pn.min(1) as u8,
+            scid_len,
             datagrams: shape,
         })
     }

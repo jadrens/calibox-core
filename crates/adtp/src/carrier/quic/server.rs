@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use aes::Aes128;
+use aes::cipher::{BlockEncrypt, KeyInit};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -23,7 +25,7 @@ use super::proof::{Proof, Ticks};
 use super::seen::{Received, Seed, Seen, Time};
 use super::shape::{Part, Shape, Shapes, initial_frames, noise};
 use super::veil::{self, SEAL_OVERHEAD, Short, Veil};
-use super::{CID, Cid, MAX_INITIALS, SERVER_NOTE, is_data, tls};
+use super::{Cid, MAX_CID, MAX_INITIALS, MIN_CID, Note, is_data, tls};
 use crate::clock::Instant;
 
 /// Peers that opened a path but have not shown that they receive our answers.
@@ -38,6 +40,7 @@ const MAX_SEALED_DATA: usize = 1100;
 /// Long-header packets looked at in one datagram.
 const MAX_COALESCED: usize = 4;
 const WARN_AGAIN: Duration = Duration::from_secs(60);
+const CID_ROUNDS: u8 = 4;
 
 /// ClientHellos of which a part is missing.
 const MAX_INCOMPLETE: usize = 1024;
@@ -81,12 +84,12 @@ struct Incomplete {
 }
 
 /// The body of the first 0-RTT packet for `dcid` in a datagram.
-fn early_data(buf: &[u8], dcid: &Cid) -> Option<Range<usize>> {
+fn early_data(buf: &[u8], dcid: &[u8]) -> Option<Range<usize>> {
     let mut at = 0;
     for _ in 0..MAX_COALESCED {
         let long = parse_long(buf.get(at..)?)?;
         let body = at + long.body.start..at + long.body.end;
-        if long.ty == ZERO_RTT && buf[at..][long.dcid] == *dcid {
+        if long.ty == ZERO_RTT && &buf[at..][long.dcid] == dcid {
             return Some(body);
         }
         at = body.end;
@@ -94,18 +97,19 @@ fn early_data(buf: &[u8], dcid: &Cid) -> Option<Range<usize>> {
     None
 }
 
-/// See [`SERVER_NOTE`].
-fn note(peer: &Peer, opening: &Opening, padding: usize) -> [u8; SERVER_NOTE] {
-    let mut note = [0; SERVER_NOTE];
-    note[..CID].copy_from_slice(&peer.scid);
-    // An empty range until there are Initials.
-    note[CID] = 1;
-    if let (Some(shape), Some(last)) = (&opening.shape, opening.last_pn) {
-        note[CID] = shape.first_pn;
-        note[CID + 1] = last;
+fn note(peer: &Peer, opening: &Opening, padding: usize) -> Vec<u8> {
+    let (packets, cipher_suite) = match (&opening.shape, opening.last_pn) {
+        (Some(shape), Some(last)) => (shape.first_pn..last + 1, shape.hello.cipher_suite()),
+        (Some(shape), None) => (1..1, shape.hello.cipher_suite()),
+        _ => (1..1, calibox_chrome_quic::CIPHER_SUITES[0]),
+    };
+    Note {
+        scid: peer.scid,
+        packets,
+        cipher_suite,
+        padding,
     }
-    note[CID + 2..].copy_from_slice(&(padding as u16).to_be_bytes());
-    note
+    .encode()
 }
 
 struct Opening {
@@ -125,6 +129,8 @@ struct Opening {
 struct Peer {
     psk: usize,
     scid: Cid,
+    /// The SNI observed in the client's ClientHello, for per-site downlink datagram sizing.
+    sni: Mutex<Option<String>>,
     /// The address is proven: it returned `scid`, or ADTP authenticated a packet from it.
     proven: AtomicBool,
     /// Heard from since the last sweep.
@@ -173,6 +179,7 @@ pub(super) struct Server {
     warned: Mutex<Option<Instant>>,
     /// Derived from the PSKs, so that connection IDs stay valid over a restart.
     secret: [u8; 32],
+    cid_cipher: Aes128,
     table: RwLock<Table>,
     moved: Mutex<HashMap<SocketAddr, (usize, Cid)>>,
     any_moved: AtomicBool,
@@ -181,6 +188,8 @@ pub(super) struct Server {
 impl Server {
     pub(super) fn new(psks: &[[u8; 32]]) -> Self {
         let secret = blake3::derive_key("calibox adtp-udp-quic connection id", psks.as_flattened());
+        let cid_key = blake3::derive_key("calibox adtp-udp-quic cid header", &secret);
+        let cid_cipher = Aes128::new_from_slice(&cid_key[..16]).expect("16-byte key");
         let shape = blake3::derive_key("calibox adtp-udp-quic shape", &secret);
         Self {
             veils: psks.iter().map(|psk| Veil::new(psk, true)).collect(),
@@ -191,6 +200,7 @@ impl Server {
             shapes: Arc::new(Shapes::new(StdRng::from_seed(shape))),
             warned: Mutex::default(),
             secret,
+            cid_cipher,
             table: RwLock::default(),
             moved: Mutex::default(),
             any_moved: AtomicBool::new(false),
@@ -201,29 +211,101 @@ impl Server {
         &self.shapes
     }
 
-    /// The connection ID for a path: five pseudorandom bytes, then the PSK index and a zero byte,
-    /// masked. It is the same for every retransmission of an opening.
-    fn mint(&self, opening: &Cid, src: SocketAddr, psk: usize) -> Cid {
+    pub(super) fn max_datagram_payload(&self) -> usize {
+        self.shapes.get("").full.datagram()
+    }
+
+    pub(super) fn max_datagram_payload_for(&self, dst: SocketAddr) -> usize {
+        let sni = self
+            .table
+            .read()
+            .unwrap()
+            .peers
+            .get(&dst)
+            .and_then(|peer| peer.sni.lock().unwrap().clone());
+        self.shapes
+            .get(sni.as_deref().unwrap_or(""))
+            .full
+            .datagram()
+    }
+
+    fn cid_round(&self, round: u8, half: u16) -> u16 {
+        let mut block = aes::Block::default();
+        block[0] = round;
+        block[1..3].copy_from_slice(&half.to_be_bytes());
+        self.cid_cipher.encrypt_block(&mut block);
+        u16::from_be_bytes([block[0], block[1]])
+    }
+
+    fn encrypt_cid_head(&self, word: u32) -> [u8; 4] {
+        let (mut a, mut b) = ((word >> 16) as u16, word as u16);
+        for round in 0..CID_ROUNDS {
+            (a, b) = (b, a ^ self.cid_round(round, b));
+        }
+        ((u32::from(a) << 16) | u32::from(b)).to_be_bytes()
+    }
+
+    fn decrypt_cid_head(&self, raw: [u8; 4]) -> u32 {
+        let word = u32::from_be_bytes(raw);
+        let (mut a, mut b) = ((word >> 16) as u16, word as u16);
+        for round in (0..CID_ROUNDS).rev() {
+            (a, b) = (b ^ self.cid_round(round, a), a);
+        }
+        (u32::from(a) << 16) | u32::from(b)
+    }
+
+    /// Mint a deterministic variable-length (`4..=20`B) connection ID encoding its own length and
+    /// `psk` index under `secret`, so short-header packets remain self-identifying across address
+    /// changes and server restarts.
+    pub(super) fn mint(&self, opening: &[u8], src: SocketAddr, psk: usize, scid_len: usize) -> Cid {
+        let len = scid_len.clamp(MIN_CID, MAX_CID);
         let mut hasher = blake3::Hasher::new_keyed(&self.secret);
         hasher.update(opening).update(src.to_string().as_bytes());
-        let mut cid = [0; CID];
-        cid[..5].copy_from_slice(&hasher.finalize().as_bytes()[..5]);
-        cid[5..7].copy_from_slice(&(psk as u16).to_be_bytes());
-        self.mask_cid(&mut cid);
-        cid
-    }
-
-    fn mask_cid(&self, cid: &mut Cid) {
-        let mask = blake3::keyed_hash(&self.secret, &cid[..5]);
-        for (byte, m) in cid[5..].iter_mut().zip(mask.as_bytes()) {
-            *byte ^= m;
+        let digest = hasher.finalize();
+        let h = digest.as_bytes();
+        let nonce11 = u16::from_be_bytes([h[0], h[1]]) & 0x07ff;
+        let word = (u32::from(nonce11) << 21)
+            | (u32::from((len - MIN_CID) as u8) << 16)
+            | u32::from(psk as u16);
+        let mut cid = [0u8; MAX_CID];
+        cid[..4].copy_from_slice(&self.encrypt_cid_head(word));
+        let check_len = (len - MIN_CID).min(2);
+        let extra = len - MIN_CID - check_len;
+        cid[4..4 + extra].copy_from_slice(&h[2..2 + extra]);
+        if check_len > 0 {
+            let mac = blake3::keyed_hash(&self.secret, &cid[..len - check_len]);
+            cid[len - check_len..len].copy_from_slice(&mac.as_bytes()[..check_len]);
         }
+        Cid::from_slice(&cid[..len]).expect("clamped to MIN_CID..=MAX_CID")
     }
 
-    fn psk_of(&self, mut cid: Cid) -> Option<usize> {
-        self.mask_cid(&mut cid);
-        let psk = usize::from(u16::from_be_bytes([cid[5], cid[6]]));
-        (cid[7] == 0 && psk < self.veils.len()).then_some(psk)
+    fn decode_cid(&self, rest: &[u8]) -> Option<(Cid, usize)> {
+        let head: [u8; 4] = rest.get(..MIN_CID)?.try_into().ok()?;
+        let word = self.decrypt_cid_head(head);
+        let len_off = ((word >> 16) & 0x1f) as usize;
+        let len = MIN_CID + len_off;
+        if len > MAX_CID || rest.len() < len {
+            return None;
+        }
+        let psk = usize::from(word as u16);
+        if psk >= self.veils.len() {
+            return None;
+        }
+        let slice = &rest[..len];
+        let check_len = (len - MIN_CID).min(2);
+        if check_len > 0 {
+            let mac = blake3::keyed_hash(&self.secret, &slice[..len - check_len]);
+            if slice[len - check_len..] != mac.as_bytes()[..check_len] {
+                return None;
+            }
+        }
+        Some((Cid::from_slice(slice)?, psk))
+    }
+
+    fn psk_of(&self, cid: &[u8]) -> Option<usize> {
+        self.decode_cid(cid)
+            .filter(|(decoded, _)| decoded.len() == cid.len())
+            .map(|(_, psk)| psk)
     }
 
     /// Run `data` with the keys for `dst` if `packet` can go out as a plain data packet.
@@ -299,7 +381,8 @@ impl Server {
         }));
         let first = opening.last_pn.map_or(shape.first_pn, |pn| pn + 1);
         let count = shape.initials() as u8;
-        let own = 1 + SEAL_OVERHEAD + SERVER_NOTE + packet.len();
+        let scid_len = peer.scid.len();
+        let own = 1 + SEAL_OVERHEAD + Note::encoded_len(scid_len) + packet.len();
         let size = |parts: &[Part]| parts.iter().map(Part::len).sum::<usize>();
         let mut datagrams = shape.datagrams.clone();
 
@@ -351,7 +434,7 @@ impl Server {
             for part in parts {
                 match part {
                     Part::Initial(frames, len) => {
-                        let len = len.saturating_sub(initial_overhead(0, CID));
+                        let len = len.saturating_sub(initial_overhead(0, scid_len));
                         let frames = initial_frames(frames, &hello, len, |out| {
                             // Clients count from one, see `Initials`.
                             ack_frame(out, 1..opening.received.largest + 1);
@@ -360,17 +443,17 @@ impl Server {
                         pn += 1;
                     }
                     Part::Handshake(len) => {
-                        let len = len.saturating_sub(opaque_overhead(0, CID)).max(20);
+                        let len = len.saturating_sub(opaque_overhead(0, scid_len)).max(20);
                         let body = noise(&mut rng, len);
                         opaque(&mut datagram, HANDSHAKE, &[], &peer.scid, &body);
                     }
                     Part::Short(len) => {
                         let packet = if i == place { packet } else { &[] };
-                        let own = 1 + SEAL_OVERHEAD + SERVER_NOTE + packet.len();
+                        let own = 1 + SEAL_OVERHEAD + Note::encoded_len(scid_len) + packet.len();
                         let padding = len.saturating_sub(own);
-                        let note = note(peer, opening, padding);
+                        let note_bytes = note(peer, opening, padding);
                         let veil = &self.veils[peer.psk];
-                        veil.put_sealed(&mut datagram, &[], &note, packet, padding);
+                        veil.put_sealed(&mut datagram, &[], &note_bytes, packet, padding);
                     }
                 }
             }
@@ -388,19 +471,34 @@ impl Server {
             };
             return self.accept_long(buf, src, time);
         }
-        let Some(dcid) = buf.get(1..1 + CID).and_then(|c| Cid::try_from(c).ok()) else {
+        let Some(rest) = buf.get(1..) else {
             return Arrival::Foreign;
         };
-        let known = self.known_psk(src, &dcid);
-        let Some(psk) = known.or_else(|| self.psk_of(dcid)) else {
-            return Arrival::Foreign;
+        let known = self.known_short(src, rest);
+        let (dcid, psk, is_known) = match known {
+            Some((dcid, psk)) => (dcid, psk, true),
+            None => {
+                let Some((dcid, psk)) = self.decode_cid(rest) else {
+                    return Arrival::Foreign;
+                };
+                if !self.veils[psk].peek_short(buf, dcid.len()) {
+                    return Arrival::Foreign;
+                }
+                (dcid, psk, false)
+            }
         };
-        let packet = match self.veils[psk].open_short(buf, CID) {
+        let packet = match self.veils[psk].open_short(buf, dcid.len()) {
             Some(Short::Data(packet)) => packet,
             Some(Short::Sealed(plain)) if !plain.is_empty() => plain,
-            _ => return Arrival::QUIET,
+            _ => {
+                return if is_known {
+                    Arrival::QUIET
+                } else {
+                    Arrival::Foreign
+                };
+            }
         };
-        if known.is_none() {
+        if !is_known {
             let mut moved = self.moved.lock().unwrap();
             if moved.len() >= MAX_MOVED {
                 moved.clear();
@@ -409,6 +507,22 @@ impl Server {
             self.any_moved.store(true, Ordering::Release);
         }
         Arrival::packet(packet)
+    }
+
+    #[inline]
+    fn known_short(&self, src: SocketAddr, rest: &[u8]) -> Option<(Cid, usize)> {
+        let table = self.table.read().unwrap();
+        let peer = table
+            .peers
+            .get(&src)
+            .filter(|p| rest.starts_with(&p.scid))?;
+        if !peer.proven.load(Ordering::Relaxed) {
+            peer.proven.store(true, Ordering::Relaxed);
+        }
+        if !peer.active.load(Ordering::Relaxed) {
+            peer.active.store(true, Ordering::Relaxed);
+        }
+        Some((peer.scid, peer.psk))
     }
 
     /// The PSK of a peer that uses the connection ID we gave to its address, which proves the
@@ -427,9 +541,7 @@ impl Server {
     }
 
     pub(super) fn accept_long(&self, buf: &mut [u8], src: SocketAddr, time: Time) -> Arrival {
-        let Some(dcid) =
-            parse_long(buf).and_then(|long| Cid::try_from(&buf[long.dcid.clone()]).ok())
-        else {
+        let Some(dcid) = parse_long(buf).and_then(|long| Cid::from_slice(&buf[long.dcid])) else {
             return Arrival::Foreign;
         };
         if self.known_psk(src, &dcid).is_some() {
@@ -439,7 +551,7 @@ impl Server {
         let Some((psk, minted)) =
             proofs.find_map(|(psk, proof)| Some((psk, proof.read(&dcid, time.now)?)))
         else {
-            return match self.psk_of(dcid) {
+            return match self.psk_of(&dcid) {
                 Some(_) => Arrival::QUIET,
                 None => Arrival::Foreign,
             };
@@ -564,9 +676,17 @@ impl Server {
 
     /// `src` has shown that it is one of our clients, with a packet of the opening `dcid`.
     fn meet(&self, src: SocketAddr, psk: usize, dcid: Cid, resumed: bool, received: Received) {
-        let scid = self.mint(&dcid, src, psk);
+        let sni = received.name.clone();
+        let scid_len = self.shapes.get(sni.as_deref().unwrap_or("")).full.scid_len;
+        let scid = self.mint(&dcid, src, psk, scid_len);
+
         let mut table = self.table.write().unwrap();
-        if let Some(peer) = table.peers.get_mut(&src).filter(|p| p.scid == scid) {
+        if let Some(peer) = table.peers.get_mut(&src)
+            && peer.opening.get_mut().unwrap().dcid == dcid
+        {
+            if let Some(ref name) = sni {
+                *peer.sni.get_mut().unwrap() = Some(name.clone());
+            }
             let opening = peer.opening.get_mut().unwrap();
             opening.flight_due |= received.largest > 0;
             let known = &mut opening.received;
@@ -589,6 +709,7 @@ impl Server {
             Peer {
                 psk,
                 scid,
+                sni: Mutex::new(sni),
                 proven: AtomicBool::new(false),
                 active: AtomicBool::new(true),
                 opening: Mutex::new(opening),
@@ -639,6 +760,7 @@ impl Server {
             Peer {
                 psk,
                 scid,
+                sni: Mutex::new(None),
                 proven: AtomicBool::new(true),
                 active: AtomicBool::new(true),
                 opening: Mutex::new(opening),

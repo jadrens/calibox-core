@@ -34,8 +34,24 @@ pub type CarrierFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Sen
 
 /// Unified outer packet carrier interface (ADTP v1 §3.4).
 pub trait PacketCarrier: Send + Sync {
+    /// Maximum datagram payload size for this carrier (e.g. Chrome uplink cap 1250B).
+    fn max_datagram_payload(&self, is_ipv6: bool) -> Option<usize> {
+        let _ = is_ipv6;
+        None
+    }
+
+    /// Maximum datagram payload size for this carrier towards `peer`.
+    fn max_datagram_payload_for(&self, peer: SocketAddr) -> Option<usize> {
+        self.max_datagram_payload(peer.is_ipv6())
+    }
+
     /// Maximum ADTP inner packet payload size (bytes) for the given link MTU and IP family.
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize;
+
+    /// Maximum ADTP inner packet payload size (bytes) towards `peer`.
+    fn max_inner_payload_for(&self, link_mtu: usize, peer: SocketAddr) -> usize {
+        self.max_inner_payload(link_mtu, peer.is_ipv6())
+    }
 
     /// Local bound socket address (used for diagnostics and migration tests).
     fn local_addr(&self) -> io::Result<SocketAddr>;

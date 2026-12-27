@@ -163,7 +163,8 @@ fn extension(ty: u16, rng: &mut impl RngCore, sni: &str, hidden: &[u8]) -> Vec<u
         EXT_SUPPORTED_VERSIONS => vec![2, 3, 4],
         EXT_PSK_KEY_EXCHANGE_MODES => vec![1, 1],
         EXT_KEY_SHARE => key_shares(rng, hidden),
-        EXT_QUIC_TRANSPORT_PARAMETERS => transport_parameters(),
+        EXT_QUIC_TRANSPORT_PARAMETERS => transport_parameters_with_initial_rtt(None),
+        EXT_TRUST_ANCHORS => TRUST_ANCHORS_BODY.to_vec(),
         EXT_ENCRYPTED_CLIENT_HELLO => grease_ech(),
         _ => unreachable!("extension {ty} of the Chrome list has no body here"),
     }
@@ -174,25 +175,32 @@ fn extension(ty: u16, rng: &mut impl RngCore, sni: &str, hidden: &[u8]) -> Vec<u
 pub(super) enum Form<'a> {
     /// A first one. The ML-KEM key hides these bytes, at most [`HIDDEN`] and random ones after them.
     Full(&'a [u8]),
-    /// A later one, with a session ticket and early data.
-    Resumed,
+    /// A later one, with a session ticket, early data, and `0x3127` initial RTT (microseconds).
+    Resumed(u64),
 }
 
 /// Chrome's ClientHello. A resumption adds two extensions.
 pub(super) fn client_hello(rng: &mut impl RngCore, sni: &str, form: Form) -> Vec<u8> {
-    let hidden = match form {
-        Form::Full(hidden) => hidden,
-        Form::Resumed => &[],
+    let (hidden, initial_rtt) = match form {
+        Form::Full(hidden) => (hidden, None),
+        Form::Resumed(rtt_us) => (&[][..], Some(rtt_us)),
     };
     let mut extensions: Vec<_> = EXTENSIONS
         .into_iter()
-        .map(|ty| (ty, extension(ty, rng, sni, hidden)))
+        .map(|ty| {
+            let body = if ty == EXT_QUIC_TRANSPORT_PARAMETERS {
+                transport_parameters_with_initial_rtt(initial_rtt)
+            } else {
+                extension(ty, rng, sni, hidden)
+            };
+            (ty, body)
+        })
         .collect();
-    if matches!(form, Form::Resumed) {
+    if matches!(form, Form::Resumed(_)) {
         extensions.push((EXT_EARLY_DATA, Vec::new()));
     }
     extensions.shuffle(rng);
-    if matches!(form, Form::Resumed) {
+    if matches!(form, Form::Resumed(_)) {
         extensions.push((EXT_PRE_SHARED_KEY, ticket(rng)));
     }
 
@@ -280,6 +288,10 @@ impl ServerHello {
 
     /// The answer of a server that prefers what Chrome prefers.
     pub(super) fn usual() -> Self {
+        Self::with_cipher_suite(CIPHER_SUITES[0])
+    }
+
+    pub(super) fn with_cipher_suite(suite: u16) -> Self {
         let mut list = Vec::new();
         put16(&mut list, EXT_KEY_SHARE);
         let mut key = Vec::new();
@@ -291,10 +303,14 @@ impl ServerHello {
         let mut body = vec![3, 3];
         body.extend_from_slice(&[0; 32]);
         body.push(0);
-        put16(&mut body, CIPHER_SUITES[0]);
+        put16(&mut body, suite);
         body.push(0);
         vec16(&mut body, &list);
         Self::parse(message(2, &body)).expect("a well-formed ServerHello")
+    }
+
+    pub(super) fn cipher_suite(&self) -> u16 {
+        u16::from_be_bytes([self.message[39], self.message[40]])
     }
 
     /// `None` for a message we could not make ourselves.
@@ -449,11 +465,70 @@ mod tests {
         let (name, got) = read_client_hello(&full).unwrap();
         assert_eq!(name, "www.example.com");
         assert!(got == hidden);
-        let resumed = client_hello(&mut rng, "a.example", Form::Resumed);
+        let resumed = client_hello(&mut rng, "a.example", Form::Resumed(180_000));
         assert_eq!(read_client_hello(&resumed).unwrap().0, "a.example");
         for end in 0..full.len() {
             read_client_hello(&full[..end]);
             ServerHello::parse(full[..end].to_vec());
+        }
+    }
+
+    #[test]
+    fn client_hello_carries_trust_anchors_and_resumed_only_initial_rtt() {
+        let mut rng = StdRng::seed_from_u64(34);
+        let parse_exts = |msg: &[u8]| {
+            let mut rest = &msg[4 + 2 + 32..];
+            take8(&mut rest).unwrap();
+            take16(&mut rest).unwrap();
+            take8(&mut rest).unwrap();
+            let mut exts = take16(&mut rest).unwrap();
+            let mut out = std::collections::BTreeMap::new();
+            while !exts.is_empty() {
+                let ty = take_type(&mut exts).unwrap();
+                let body = take16(&mut exts).unwrap();
+                out.insert(ty, body.to_vec());
+            }
+            out
+        };
+        let has_initial_rtt = |tp: &[u8]| {
+            let mut rest = tp;
+            while !rest.is_empty() {
+                let (id, n) = crate::wire::decode_varint(rest).unwrap();
+                rest = &rest[n..];
+                let (len, m) = crate::wire::decode_varint(rest).unwrap();
+                rest = &rest[m..];
+                let val = &rest[..len as usize];
+                rest = &rest[len as usize..];
+                if id == TP_INITIAL_RTT_US {
+                    let (v, k) = crate::wire::decode_varint(val).unwrap();
+                    assert_eq!(k, val.len());
+                    return Some(v);
+                }
+            }
+            None
+        };
+
+        let full = parse_exts(&client_hello(
+            &mut rng,
+            "full.example",
+            Form::Full(&[7; 32]),
+        ));
+        assert_eq!(full[&EXT_TRUST_ANCHORS], TRUST_ANCHORS_BODY);
+        assert_eq!(has_initial_rtt(&full[&EXT_QUIC_TRANSPORT_PARAMETERS]), None);
+
+        let resumed = parse_exts(&client_hello(
+            &mut rng,
+            "resumed.example",
+            Form::Resumed(229_906),
+        ));
+        assert_eq!(resumed[&EXT_TRUST_ANCHORS], TRUST_ANCHORS_BODY);
+        assert_eq!(
+            has_initial_rtt(&resumed[&EXT_QUIC_TRANSPORT_PARAMETERS]),
+            Some(229_906)
+        );
+
+        for suite in CIPHER_SUITES {
+            assert_eq!(ServerHello::with_cipher_suite(suite).cipher_suite(), suite);
         }
     }
 
