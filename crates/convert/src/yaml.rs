@@ -16,6 +16,8 @@ struct YamlParser {
     pos: usize,
     anchors: HashMap<String, Value>,
     verbatim_numbers: bool,
+    depth: usize,
+    alias_budget: usize,
 }
 
 fn is_verbatim_number_key(key: &str) -> bool {
@@ -23,6 +25,26 @@ fn is_verbatim_number_key(key: &str) -> bool {
         key,
         "short-id" | "short-ids" | "short_id" | "short_ids" | "shortId" | "shortIds"
     )
+}
+
+const MAX_YAML_DEPTH: usize = 128;
+const MAX_YAML_ALIAS_NODES: usize = 262_144;
+
+fn value_node_count(v: &Value, cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        count = count.saturating_add(1);
+        if count > cap {
+            return count;
+        }
+        match cur {
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Object(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    count
 }
 
 fn line_starts_block_scalar(text: &str) -> bool {
@@ -137,6 +159,8 @@ pub fn parse_yaml_document(input: &str) -> Result<Value> {
         pos: 0,
         anchors: HashMap::new(),
         verbatim_numbers: false,
+        depth: 0,
+        alias_budget: MAX_YAML_ALIAS_NODES,
     };
     parser.skip_blank();
     if parser.at_eof() {
@@ -185,7 +209,34 @@ impl YamlParser {
         None
     }
 
+    fn resolve_alias(&mut self, alias: &str, line_no: usize) -> Result<Value> {
+        let target = self
+            .anchors
+            .get(alias)
+            .with_context(|| format!("line {line_no}: undefined YAML alias *{alias}"))?;
+        let cost = value_node_count(target, self.alias_budget);
+        ensure!(
+            cost <= self.alias_budget,
+            "line {line_no}: YAML alias expansion exceeds complexity limit"
+        );
+        let cloned = target.clone();
+        self.alias_budget -= cost;
+        Ok(cloned)
+    }
+
     fn parse_node(&mut self, min_indent: usize) -> Result<Value> {
+        ensure!(
+            self.depth < MAX_YAML_DEPTH,
+            "line {}: YAML nesting exceeds {MAX_YAML_DEPTH} levels",
+            self.current_line_number()
+        );
+        self.depth += 1;
+        let res = self.parse_node_inner(min_indent);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_node_inner(&mut self, min_indent: usize) -> Result<Value> {
         self.skip_blank();
         let Some(line) = self.lines.get(self.pos) else {
             return Ok(Value::Null);
@@ -218,11 +269,7 @@ impl YamlParser {
 
         if let Some(alias) = parse_alias_token(&text) {
             self.pos += 1;
-            return self
-                .anchors
-                .get(alias)
-                .cloned()
-                .with_context(|| format!("line {line_no}: undefined YAML alias *{alias}"));
+            return self.resolve_alias(alias, line_no);
         }
 
         if is_seq_item(&text) {
@@ -343,6 +390,22 @@ impl YamlParser {
         line_no: usize,
         rest: &str,
     ) -> Result<Value> {
+        ensure!(
+            self.depth < MAX_YAML_DEPTH,
+            "line {line_no}: YAML nesting exceeds {MAX_YAML_DEPTH} levels"
+        );
+        self.depth += 1;
+        let res = self.parse_mapping_value_inner(map_indent, line_no, rest);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_mapping_value_inner(
+        &mut self,
+        map_indent: usize,
+        line_no: usize,
+        rest: &str,
+    ) -> Result<Value> {
         if let Some((anchor, after_anchor)) = split_anchor(rest) {
             let val = self.parse_mapping_value(map_indent, line_no, after_anchor)?;
             self.anchors.insert(anchor.to_owned(), val.clone());
@@ -350,11 +413,7 @@ impl YamlParser {
         }
         if let Some(alias) = parse_alias_token(rest) {
             self.pos += 1;
-            return self
-                .anchors
-                .get(alias)
-                .cloned()
-                .with_context(|| format!("line {line_no}: undefined YAML alias *{alias}"));
+            return self.resolve_alias(alias, line_no);
         }
         if rest.is_empty() || rest.starts_with('#') {
             self.pos += 1;
@@ -478,10 +537,19 @@ impl YamlParser {
                 }
                 buf.push_str(&line.text);
             }
-            let mut cursor =
-                FlowCursor::new(&buf, start_line, &mut self.anchors, self.verbatim_numbers);
+            let mut budget_attempt = self.alias_budget;
+            let mut cursor = FlowCursor::new(
+                &buf,
+                start_line,
+                &self.anchors,
+                &mut budget_attempt,
+                self.depth,
+                self.verbatim_numbers,
+            );
             match cursor.parse_flow_leading() {
                 Ok((val, used_lines)) => {
+                    self.anchors.extend(cursor.local_anchors);
+                    self.alias_budget = budget_attempt;
                     self.pos += used_lines;
                     return Ok(val);
                 }
@@ -802,7 +870,9 @@ struct FlowCursor<'a> {
     src: &'a str,
     pos: usize,
     line_no: usize,
-    anchors: &'a mut HashMap<String, Value>,
+    base_anchors: &'a HashMap<String, Value>,
+    local_anchors: HashMap<String, Value>,
+    alias_budget: &'a mut usize,
     /// Set when parsing stopped because the input ended, i.e. more lines may complete it.
     incomplete: bool,
     depth: usize,
@@ -817,16 +887,20 @@ impl<'a> FlowCursor<'a> {
     fn new(
         src: &'a str,
         line_no: usize,
-        anchors: &'a mut HashMap<String, Value>,
+        base_anchors: &'a HashMap<String, Value>,
+        alias_budget: &'a mut usize,
+        initial_depth: usize,
         verbatim_numbers: bool,
     ) -> Self {
         Self {
             src,
             pos: 0,
             line_no,
-            anchors,
+            base_anchors,
+            local_anchors: HashMap::new(),
+            alias_budget,
             incomplete: false,
-            depth: 0,
+            depth: initial_depth,
             verbatim_numbers,
         }
     }
@@ -889,7 +963,7 @@ impl<'a> FlowCursor<'a> {
             let after_anchor_pos = rest.len() - rest[1 + anchor.len()..].trim_start().len();
             self.pos += after_anchor_pos;
             let val = self.parse_value()?;
-            self.anchors.insert(anchor, val.clone());
+            self.local_anchors.insert(anchor, val.clone());
             return Ok(val);
         }
         if let Some(after) = rest.strip_prefix('*') {
@@ -898,11 +972,20 @@ impl<'a> FlowCursor<'a> {
                 .unwrap_or(after.len());
             let name = &after[..end];
             self.pos += 1 + end;
-            return self
-                .anchors
+            let target = self
+                .local_anchors
                 .get(name)
-                .cloned()
-                .with_context(|| format!("line {}: undefined YAML alias *{name}", self.line_no));
+                .or_else(|| self.base_anchors.get(name))
+                .with_context(|| format!("line {}: undefined YAML alias *{name}", self.line_no))?;
+            let cost = value_node_count(target, *self.alias_budget);
+            ensure!(
+                cost <= *self.alias_budget,
+                "line {}: YAML alias expansion exceeds complexity limit",
+                self.line_no
+            );
+            let cloned = target.clone();
+            *self.alias_budget -= cost;
+            return Ok(cloned);
         }
         match rest.as_bytes()[0] {
             b'{' => self.parse_flow_map(),
@@ -1200,5 +1283,46 @@ fn write_yaml_scalar_str(s: &str, out: &mut String) {
         out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}")));
     } else {
         out.push_str(s);
+    }
+}
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use super::*;
+
+    #[test]
+    fn yaml_block_and_anchor_recursion_depth_is_bounded() {
+        let mut deep_seq = String::new();
+        for i in 0..200 {
+            deep_seq.push_str(&"  ".repeat(i));
+            deep_seq.push_str("-\n");
+        }
+        assert!(parse_yaml_document(&deep_seq).is_err());
+
+        let mut chained_anchors = String::from("k:");
+        for i in 0..200 {
+            chained_anchors.push_str(&format!(" &a{i}"));
+        }
+        chained_anchors.push_str(" 1\n");
+        assert!(parse_yaml_document(&chained_anchors).is_err());
+    }
+
+    #[test]
+    fn yaml_billion_laughs_alias_bomb_is_rejected_in_block_and_flow() {
+        let mut bomb = String::from("a0: &a0 [1, 2, 3, 4]\n");
+        for i in 1..=25 {
+            let p = i - 1;
+            bomb.push_str(&format!("a{i}: &a{i} [*a{p}, *a{p}, *a{p}, *a{p}]\n"));
+        }
+        assert!(parse_yaml_document(&bomb).is_err());
+
+        let mut block_bomb = String::from("a0: &a0\n  - 1\n  - 2\n  - 3\n  - 4\n");
+        for i in 1..=25 {
+            let p = i - 1;
+            block_bomb.push_str(&format!(
+                "a{i}: &a{i}\n  - *a{p}\n  - *a{p}\n  - *a{p}\n  - *a{p}\n"
+            ));
+        }
+        assert!(parse_yaml_document(&block_bomb).is_err());
     }
 }

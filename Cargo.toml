@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+default-members = ["."]
 resolver = "3"
 
 [package]

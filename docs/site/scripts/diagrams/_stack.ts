@@ -1,4 +1,4 @@
-// Layer-stack helpers shared by dirtls-layers and ss-transport-uot.
+// Layer-stack helpers for ss-transport-uot.
 import { type Canvas, type L, type Tone } from "./lib";
 
 export const LABEL_W = 116;

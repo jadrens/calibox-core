@@ -3,14 +3,18 @@
 //! Experimental Rust translation of `AFK-in-RL/tsubasa` v2 Stream Mode.
 //!
 //! Provides a rateless stripe-based reliable multiplexed stream transport over UDP
-//! with zero single-packet retransmission, two-half GF(2^8) RLNC repair, idempotent
-//! `TALLY` feedback, and BBR/limiter-knee rate control.
+//! and FakeTCP with zero single-packet retransmission, two-half GF(2^8) RLNC repair,
+//! idempotent `TALLY` feedback, and BBR/limiter-knee rate control.
 
+pub mod autowire;
 pub mod cc;
 pub mod crypto;
+pub mod faketcp;
 pub mod fec;
+pub mod hellos;
 pub mod link;
 pub mod mimic;
+pub mod mtu;
 pub mod obfs;
 pub mod pathmemory;
 pub mod ports;
@@ -34,31 +38,74 @@ fn enabled() -> bool {
     true
 }
 
+/// Outer wire carrier transport (`udp`, `faketcp`, or `auto`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Transport {
+    #[default]
+    Udp,
+    Faketcp,
+    Auto,
+}
+
+impl Transport {
+    pub fn uses_udp(self) -> bool {
+        matches!(self, Self::Udp | Self::Auto)
+    }
+
+    pub fn uses_faketcp(self) -> bool {
+        matches!(self, Self::Faketcp | Self::Auto)
+    }
+}
+
 /// Decorative 5-byte outer prefix mode when `obfs` is enabled.
+///
+/// `Auto` (the default) uses `Plain` over UDP (zero distinctive header) and `Tls`
+/// (`0x17 0x03 0x03 | len`) over FakeTCP, matching upstream `313.05`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ObfsPrefix {
     #[default]
+    Auto,
     None,
     Tls,
 }
 
 impl ObfsPrefix {
     pub fn to_mode(self) -> obfs::Mode {
+        self.to_mode_for(false)
+    }
+
+    pub fn to_mode_for(self, faketcp: bool) -> obfs::Mode {
         match self {
+            Self::Auto => {
+                if faketcp {
+                    obfs::Mode::Tls
+                } else {
+                    obfs::Mode::Plain
+                }
+            }
             Self::None => obfs::Mode::Plain,
             Self::Tls => obfs::Mode::Tls,
         }
     }
 }
 
-/// Carrier mimicry mode for the outer UDP wire format.
+/// Carrier mimicry mode for the outer wire format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LookMode {
     #[default]
     None,
     Quic,
+    Tls,
+}
+
+/// Optional ClientHello shape hint (`browser` skips 310/312 one-key discovery on first contact).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HelloMode {
+    Browser,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -76,6 +123,8 @@ pub struct Inbound {
     pub password: Option<String>,
     #[serde(default)]
     pub users: Vec<User>,
+    #[serde(default)]
+    pub transport: Transport,
     #[serde(default)]
     pub obfs: bool,
     #[serde(default)]
@@ -129,8 +178,9 @@ impl Default for Inbound {
         Self {
             password: None,
             users: Vec::new(),
+            transport: Transport::Udp,
             obfs: false,
-            obfs_prefix: ObfsPrefix::None,
+            obfs_prefix: ObfsPrefix::Auto,
             look: LookMode::None,
             pq: true,
             tail_repair: true,
@@ -158,6 +208,13 @@ impl Default for Inbound {
 
 impl Inbound {
     pub fn check(&self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        ensure!(
+            self.transport == Transport::Udp,
+            "tsubasa inbound transport={:?} is only supported on Linux (refusing to fall back to UDP)",
+            self.transport
+        );
+
         let mut seen = std::collections::HashSet::new();
         let mut count = 0usize;
         if let Some(pw) = &self.password {
@@ -181,8 +238,13 @@ impl Inbound {
             "tsubasa inbound requires password or at least one user"
         );
         ensure!(
-            !(self.look == LookMode::Quic && self.obfs),
-            "tsubasa inbound cannot combine look=quic with obfs=true"
+            !(self.look != LookMode::None && self.obfs),
+            "tsubasa inbound cannot combine look={:?} with obfs=true",
+            self.look
+        );
+        ensure!(
+            !(self.look == LookMode::Tls && self.transport == Transport::Udp),
+            "tsubasa inbound look=tls requires transport=faketcp or transport=auto"
         );
         if let Some(r) = &self.max_rate {
             let _ = parse_rate_bps(r)?;
@@ -274,6 +336,8 @@ pub struct Proxy {
     pub servers: Vec<String>,
     pub password: String,
     #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
     pub obfs: bool,
     #[serde(default)]
     pub obfs_prefix: ObfsPrefix,
@@ -281,6 +345,8 @@ pub struct Proxy {
     pub look: LookMode,
     #[serde(default)]
     pub look_name: Option<String>,
+    #[serde(default)]
+    pub hello: Option<HelloMode>,
     #[serde(default = "enabled")]
     pub pq: bool,
     #[serde(default = "enabled")]
@@ -332,10 +398,12 @@ impl Default for Proxy {
             port: 0,
             servers: Vec::new(),
             password: String::new(),
+            transport: Transport::Udp,
             obfs: false,
-            obfs_prefix: ObfsPrefix::None,
+            obfs_prefix: ObfsPrefix::Auto,
             look: LookMode::None,
             look_name: None,
+            hello: None,
             pq: true,
             tail_repair: true,
             allow_udp: true,
@@ -363,6 +431,13 @@ impl Default for Proxy {
 
 impl Proxy {
     pub fn check(&self) -> Result<()> {
+        #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+        ensure!(
+            self.transport == Transport::Udp,
+            "tsubasa outbound transport={:?} is only supported on Linux and Windows x86_64",
+            self.transport
+        );
+
         ensure!(!self.server.trim().is_empty(), "tsubasa server is required");
         ensure!(self.port != 0, "tsubasa port must be nonzero");
         ensure!(
@@ -370,8 +445,13 @@ impl Proxy {
             "tsubasa outbound password must not be empty"
         );
         ensure!(
-            !(self.look == LookMode::Quic && self.obfs),
-            "tsubasa outbound cannot combine look=quic with obfs=true"
+            !(self.look != LookMode::None && self.obfs),
+            "tsubasa outbound cannot combine look={:?} with obfs=true",
+            self.look
+        );
+        ensure!(
+            !(self.look == LookMode::Tls && self.transport != Transport::Faketcp),
+            "tsubasa outbound look=tls requires transport=faketcp"
         );
         for addr in &self.servers {
             let _ = link::parse_host_port(addr)?;
@@ -431,15 +511,34 @@ impl Proxy {
 
 /// Converts a parsed `tsubasa://` share-link configuration into a validated [`Proxy`].
 pub fn from_link_config(cfg: &subscribe::LinkConfig) -> Result<Proxy> {
+    let transport = match cfg.transport.trim().to_ascii_lowercase().as_str() {
+        "" | "udp" => Transport::Udp,
+        "faketcp" => Transport::Faketcp,
+        "faketcp-auto" | "auto" => Transport::Auto,
+        other => bail!("tsubasa: unsupported transport {other:?}"),
+    };
     let obfs_prefix = match cfg.obfs_prefix.trim().to_ascii_lowercase().as_str() {
-        "" | "none" => ObfsPrefix::None,
-        "tls" => ObfsPrefix::Tls,
+        "" | "auto" => ObfsPrefix::Auto,
+        "none" => ObfsPrefix::None,
+        "tls" => {
+            if cfg.obfs {
+                ObfsPrefix::Auto
+            } else {
+                ObfsPrefix::Tls
+            }
+        }
         other => bail!("tsubasa: unsupported obfs prefix {other:?}"),
     };
     let look = match cfg.look.trim().to_ascii_lowercase().as_str() {
         "" | "none" => LookMode::None,
         "quic" => LookMode::Quic,
+        "tls" => LookMode::Tls,
         other => bail!("tsubasa: unsupported look mode {other:?}"),
+    };
+    let hello = match cfg.hello.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "browser" => Some(HelloMode::Browser),
+        other => bail!("tsubasa: unsupported hello mode {other:?}"),
     };
     let policy = match cfg.policy.as_deref() {
         Some(raw) if !raw.trim().is_empty() => raw.parse::<sizing::Policy>()?,
@@ -456,11 +555,13 @@ pub fn from_link_config(cfg: &subscribe::LinkConfig) -> Result<Proxy> {
         port: cfg.port,
         servers,
         password: cfg.password.clone(),
+        transport,
         obfs: cfg.obfs && look == LookMode::None,
         obfs_prefix,
         look,
         look_name: (!cfg.look_name.is_empty()).then(|| cfg.look_name.clone()),
-        pq: cfg.pq || look == LookMode::Quic,
+        hello,
+        pq: cfg.pq || look != LookMode::None,
         mtu: cfg.mtu,
         window: cfg.window.clone(),
         policy,
@@ -493,4 +594,196 @@ pub fn parse_rate_bps(raw: &str) -> Result<f64> {
         other => bail!("unknown rate suffix '{other}' in '{raw}'"),
     };
     Ok(bits_per_sec / 8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{
+        CAP_ANY_CUT, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, CAPABILITIES, Psk,
+        ReplayCache, client_hello,
+    };
+    use crate::hellos::Hellos;
+    use crate::mimic::{
+        MimicAcceptor, MimicDialer, MimicOutcome, SegAcceptor, SegClient, SegFrom, SegVerdict,
+        Shape, TLS_SEGMENT,
+    };
+
+    // Upstream capability sets for 310.34 and 312.25 peers.
+    const CAPS_310: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM;
+    const CAPS_312: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | (1 << 12) | (1 << 15);
+
+    #[test]
+    fn capability_negotiation_with_310_312_and_313_peers() {
+        let psk = Psk::from_raw([0x61; 32]);
+        let cache = ReplayCache::new();
+        let hellos = Hellos::new();
+
+        // 1. Plain handshake: new capabilities activate only when both ends announce them.
+        for (label, peer_caps) in [("310", CAPS_310), ("312", CAPS_312)] {
+            let init = client_hello(&psk, CAPABILITIES).unwrap();
+            let (resp, srv) = cache.accept_init(&psk, &init.bytes, peer_caps).unwrap();
+            let cli = init.state.finish(&resp).unwrap();
+
+            assert!(
+                !cli.has_cap(CAP_TWO_KEYS),
+                "{label}: CAP_TWO_KEYS must not activate"
+            );
+            assert!(
+                !cli.has_cap(CAP_ANY_CUT),
+                "{label}: CAP_ANY_CUT must not activate"
+            );
+            assert!(
+                !cli.has_cap(1 << 12),
+                "{label}: unannounced CapBack must not activate"
+            );
+            assert!(
+                !cli.has_cap(1 << 15),
+                "{label}: unannounced Cap312 must not activate"
+            );
+            assert!(!cli.peer_announced(CAP_TWO_KEYS));
+            assert!(srv.peer_announced(CAP_TWO_KEYS));
+            assert!(srv.peer_announced(CAP_ANY_CUT));
+
+            hellos.answered("legacy.example.com:443", cli.peer_announced(CAP_TWO_KEYS));
+            assert!(!hellos.take("legacy.example.com:443", false));
+        }
+
+        // 313 <-> 313 plain handshake activates CAP_TWO_KEYS and CAP_ANY_CUT.
+        let init_313 = client_hello(&psk, CAPABILITIES).unwrap();
+        let (resp_313, srv_313) = cache
+            .accept_init(&psk, &init_313.bytes, CAPABILITIES)
+            .unwrap();
+        let cli_313 = init_313.state.finish(&resp_313).unwrap();
+        assert!(cli_313.has_cap(CAP_TWO_KEYS));
+        assert!(cli_313.has_cap(CAP_ANY_CUT));
+        assert!(srv_313.has_cap(CAP_TWO_KEYS));
+        assert!(srv_313.has_cap(CAP_ANY_CUT));
+        hellos.answered(
+            "edge313.example.com:443",
+            cli_313.peer_announced(CAP_TWO_KEYS),
+        );
+        assert!(hellos.take("edge313.example.com:443", false));
+
+        // 2. QUIC mimic: 313 MimicAcceptor accepts 310/312 one-key and 313 two-key flights;
+        //    313 MimicDialer in one-key mode succeeds against simulated 310 and 312 servers.
+        let srv_acc_313 = MimicAcceptor::new(vec![psk.clone()], CAPABILITIES, Shape::default());
+        for (port, old_caps) in [(31000u16, CAPS_310), (31200u16, CAPS_312)] {
+            let peer: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let mut old_dialer = MimicDialer::new_with_mode(
+                &psk,
+                old_caps,
+                "www.example.com",
+                Shape::default(),
+                true,
+            )
+            .unwrap();
+            let mut accepted = None;
+            for pkt in old_dialer.initial_datagrams().unwrap() {
+                if let Some(MimicOutcome::Session(out)) =
+                    srv_acc_313.on_datagram(peer, &pkt).unwrap()
+                {
+                    accepted = Some(*out);
+                }
+            }
+            let out = accepted.expect("313 server must accept 310/312 QUIC flight");
+            assert!(!out.session.has_cap(CAP_TWO_KEYS));
+            assert!(!out.session.has_cap(CAP_ANY_CUT));
+
+            let mut cli_sess = None;
+            for pkt in &out.reply_datagrams {
+                if let Some((s, _)) = old_dialer.on_datagram(pkt).unwrap() {
+                    cli_sess = Some(s);
+                }
+            }
+            let cli_sess = cli_sess.expect("310/312 client must open 313 server reply");
+            assert_eq!(cli_sess.id(), out.session.id());
+
+            // Reverse direction: 313 client first-contact (`one_key = true`) -> 310/312 server.
+            let old_acc = MimicAcceptor::new(vec![psk.clone()], old_caps, Shape::default());
+            let mut new_dialer = MimicDialer::new_with_mode(
+                &psk,
+                CAPABILITIES,
+                "www.example.com",
+                Shape::default(),
+                true,
+            )
+            .unwrap();
+            let mut srv_out = None;
+            for pkt in new_dialer.initial_datagrams().unwrap() {
+                if let Some(MimicOutcome::Session(o)) = old_acc.on_datagram(peer, &pkt).unwrap() {
+                    srv_out = Some(*o);
+                }
+            }
+            let srv_out = srv_out.expect("310/312 server must accept one-key 313 client");
+            let mut got_cli = None;
+            for pkt in &srv_out.reply_datagrams {
+                if let Some((s, _)) = new_dialer.on_datagram(pkt).unwrap() {
+                    got_cli = Some(s);
+                }
+            }
+            let got_cli = got_cli.unwrap();
+            assert!(!got_cli.peer_announced(CAP_TWO_KEYS));
+            assert!(!got_cli.has_cap(CAP_TWO_KEYS));
+        }
+
+        // 3. TLS segment mimic over FakeTCP: 310/312 peers get 1400B-cut 2-slice replies,
+        //    while 313 peers with CAP_ANY_CUT get a 1-slice unsplit reply.
+        let seg_acc_313 = SegAcceptor::new(vec![psk.clone()], CAPABILITIES);
+        for (port, old_caps) in [(31001u16, CAPS_310), (31201u16, CAPS_312)] {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let mut old_cli =
+                SegClient::new(&psk, old_caps, "www.example.com", true, false).unwrap();
+            let hello = old_cli.hello();
+            assert_eq!(hello.len(), 2);
+            assert_eq!(
+                seg_acc_313
+                    .offer(
+                        SegFrom {
+                            addr,
+                            at: 0,
+                            most: TLS_SEGMENT,
+                        },
+                        &hello[0]
+                    )
+                    .verdict,
+                SegVerdict::Wait
+            );
+            let offered = seg_acc_313.offer(
+                SegFrom {
+                    addr,
+                    at: hello[0].len() as isize,
+                    most: TLS_SEGMENT,
+                },
+                &hello[1],
+            );
+            assert_eq!(offered.verdict, SegVerdict::Answered);
+            assert_eq!(offered.out.len(), 2);
+            assert_eq!(offered.out[0].len(), TLS_SEGMENT);
+            let srv_sess = offered.session.unwrap();
+            assert!(!srv_sess.has_cap(CAP_ANY_CUT));
+            let (cli_sess, _) = old_cli.on_segment(&offered.out[0]).unwrap().unwrap();
+            assert_eq!(cli_sess.id(), srv_sess.id());
+        }
+    }
+
+    #[test]
+    fn config_transport_and_look_validation() {
+        let proxy = |transport, look| Proxy {
+            server: "example.com".into(),
+            port: 443,
+            password: "example-password".into(),
+            transport,
+            look,
+            ..Proxy::default()
+        };
+        assert!(proxy(Transport::Udp, LookMode::Tls).check().is_err());
+        assert!(proxy(Transport::Auto, LookMode::Tls).check().is_err());
+
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+        {
+            proxy(Transport::Faketcp, LookMode::Tls).check().unwrap();
+            proxy(Transport::Auto, LookMode::Quic).check().unwrap();
+        }
+    }
 }

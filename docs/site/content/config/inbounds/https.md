@@ -34,7 +34,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-经 TLS 加密的 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．在 HTTP、SOCKS5 和 Mixed 等本地代理入站中，只有 `type: https` 可以使用 `tls` 字段．
+经 TLS 加密的 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．在 HTTP、SOCKS5 和 Mixed 等本地代理入站中，只有 `type: https` 可以使用 `tls` 字段．协议介绍见 [HTTP](/docs/protocols/http/)．
 
 **`name`**: `string`
 

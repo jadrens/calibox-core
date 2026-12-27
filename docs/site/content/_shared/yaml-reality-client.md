@@ -6,7 +6,7 @@ flow: xtls-rprx-vision                  # Vision．xtls-rprx-vision-udp443 放�
 # mldsa65-verify: '<ML-DSA-65 key>'     # 校验后量子签名．默认：无
 # client-fingerprint: chrome            # 唯一可用的值．默认：chrome
 # client-ver: '26.3.27'                 # 供服务端的 ver-limit 检查．默认：26.3.27
-# tfo: false                            # TCP Fast Open，仅 Linux 和 Android．默认：false
+# tfo: false                            # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
 # tcp-congestion:                       # 默认：使用 DirTLS 时为以下值，否则为系统设置
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # 其他实现不支持的参数，需要 Vision．默认：无

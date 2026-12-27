@@ -9,6 +9,7 @@ mod tcp_cc;
 mod tcp_cc_config;
 #[cfg(test)]
 mod tests;
+mod tfo;
 mod tfo_config;
 mod udp_batch;
 
@@ -32,6 +33,8 @@ pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
 };
 pub use options::{Congestion, HappyEyeballsOptions, IpVersion, deserialize_congestion};
+#[cfg(windows)]
+pub use socket::effective_outbound_ifindex;
 #[cfg(unix)]
 pub use socket::install_protection;
 pub use socket::{
@@ -47,5 +50,6 @@ pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
 };
 pub use tcp_cc_config::TcpCongestionConfig;
+pub use tfo::{Tfo, deserialize_tfo_switch};
 pub use tfo_config::WithTfo;
 pub use udp_batch::{UdpBatch, configure_udp_batch};

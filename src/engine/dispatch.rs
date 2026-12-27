@@ -860,6 +860,52 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn record_tcp_dial_result(
+        &self,
+        leaf: &str,
+        ok: bool,
+        close: &calibox_transport::CancellationToken,
+    ) {
+        if ok {
+            self.groups.record_dial_success(leaf);
+        } else if !close.is_cancelled() {
+            self.on_outbound_dial_failure(leaf);
+        }
+    }
+
+    pub(crate) async fn dial_tcp_node(
+        &self,
+        node: &dyn Handler,
+        flow: Flow,
+        leaf: &str,
+        close: &calibox_transport::CancellationToken,
+    ) -> Result<Option<Stream>> {
+        let Some(connect_res) = close
+            .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow)))
+            .await
+        else {
+            return Ok(None);
+        };
+        match connect_res {
+            Ok(Ok(stream)) => {
+                self.groups.record_dial_success(leaf);
+                Ok(Some(stream))
+            }
+            Ok(Err(error)) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(leaf);
+                }
+                Err(error)
+            }
+            Err(error) => {
+                if !close.is_cancelled() {
+                    self.on_outbound_dial_failure(leaf);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     pub(crate) async fn connect_tcp(
         &self,
         mut flow: Flow,
@@ -883,28 +929,10 @@ impl Dispatcher {
         let leaf = decision.chains[0].clone();
         let user_name = decision.user_name.clone();
         let node = self.tcp_outbound(&decision);
-        let connect_res = close
-            .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow.clone())))
-            .await
+        let stream = self
+            .dial_tcp_node(&*node, flow.clone(), &leaf, &close)
+            .await?
             .context("TCP connection cancelled")?;
-        let stream = match connect_res {
-            Ok(Ok(s)) => {
-                self.groups.record_dial_success(&leaf);
-                s
-            }
-            Ok(Err(e)) => {
-                if !close.is_cancelled() {
-                    self.on_outbound_dial_failure(&leaf);
-                }
-                return Err(e);
-            }
-            Err(e) => {
-                if !close.is_cancelled() {
-                    self.on_outbound_dial_failure(&leaf);
-                }
-                return Err(e.into());
-            }
-        };
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
                 let guard = a.enter_unlimited_opt();

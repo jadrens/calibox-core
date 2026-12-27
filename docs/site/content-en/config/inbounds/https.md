@@ -34,7 +34,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-An HTTP/1.1 and `CONNECT` proxy over TLS. TCP only. Of the HTTP, SOCKS5 and Mixed inbounds, only `type: https` accepts `tls`.
+An HTTP/1.1 and `CONNECT` proxy over TLS. TCP only. Of the HTTP, SOCKS5 and Mixed inbounds, only `type: https` accepts `tls`. For the protocol, see [HTTP](/docs/protocols/http/).
 
 **`name`**: `string`
 

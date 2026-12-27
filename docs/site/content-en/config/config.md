@@ -230,7 +230,7 @@ How to handle [`proxy.tun.forward-icmp`](/docs/config/tun/) when privileges are 
 
 **`tcp-cc`**: `string`
 
-How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them. On Windows, outbounds need administrator rights and [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion), and this option always applies to inbounds.
+How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. When omitted, the default `bbr` of DirTLS falls back as with `kernel-default`, and all other cases follow `default`; setting `tcp-cc: error` rejects it too. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them. On Windows, outbounds need administrator rights and [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion), and this option always applies to inbounds.
 
 > Note: Each fallback produces a warning. It is written to the log, printed by `--check` and listed by `GET /warnings`.
 
@@ -268,11 +268,11 @@ The update sources. All are optional and independent of each other. Each is upda
 | `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
 | `ui` | The web dashboard in [`api.ui`](/docs/config/api/), from a ZIP file. The directory is replaced, so it must not contain anything else |
 
+If `data-dir` lacks one of these databases, the file of the same name next to the core program is used. Updates are always written to `data-dir`.
+
 - `url`: Required. Must use HTTPS, or HTTP on a loopback address, and must not contain a user name or password. At most 10 redirects are followed.
 - `interval`: The time between updates of this source. Default value is `24h`. `0` means never; an update through the API still works. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
 A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
 
-A reload can change the sources of the databases, but not those of `core` and `ui`.
-
-> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval` for any source, and can add, remove or change the `url` of the database sources (`geoip`, `geosite`, `asn`). It cannot add or remove `core` or `ui`, or change their `url`; this requires a restart.

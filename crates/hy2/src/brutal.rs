@@ -13,28 +13,20 @@ use std::{
 };
 
 pub const RX: &str = "hysteria-cc-rx";
+pub const MIN_RATE: u64 = 65_536;
 
-// Xray Bandwidth uses binary prefixes for bits/s. The wire and Quinn use bytes/s.
-pub fn bandwidth(input: &str) -> Result<u64> {
-    let text = input.trim();
-    let end = text
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(text.len());
-    let value: f64 = text[..end].parse()?;
-    let power = match text[end..].trim().to_ascii_lowercase().as_str() {
-        "" | "bps" => 0,
-        "kbps" => 1,
-        "mbps" => 2,
-        "gbps" => 3,
-        "tbps" => 4,
-        _ => anyhow::bail!("invalid Brutal bandwidth unit"),
-    };
-    let bits = value * 1024_f64.powi(power);
+pub fn check_rate(bytes_per_sec: u64) -> Result<u64> {
     ensure!(
-        bits >= 524288.0 && bits < u64::MAX as f64,
-        "Brutal rate must be at least 65536 bytes/s and fit in u64 bits/s"
+        bytes_per_sec >= MIN_RATE,
+        "Brutal rate must be at least {MIN_RATE} bytes/s"
     );
-    Ok(bits as u64 / 8)
+    Ok(bytes_per_sec)
+}
+
+// Hysteria 2 defines kbps/mbps/gbps/tbps in SI base 1000; the wire (`Hysteria-CC-RX`) and Quinn use bytes/s.
+#[cfg(test)]
+pub fn bandwidth(input: &str) -> Result<u64> {
+    check_rate(calibox_transport::units::parse_bit_rate(input)?)
 }
 
 #[derive(Clone, Copy)]
@@ -283,20 +275,41 @@ mod tests {
     use super::*;
     #[test]
     fn rate_units_and_limits() {
-        assert_eq!(bandwidth("0.5 Mbps").unwrap(), 65536);
-        assert_eq!(bandwidth("1 gbps").unwrap(), 134217728);
+        assert_eq!(bandwidth("100 Mbps").unwrap(), 12_500_000);
+        assert_eq!(bandwidth("64 mbps").unwrap(), 8_000_000);
+        assert_eq!(bandwidth("1 gbps").unwrap(), 125_000_000);
+        assert_eq!(bandwidth("525 kbps").unwrap(), 65_625);
+        assert_eq!(bandwidth("0.5 mibps").unwrap(), 65_536);
+        assert_eq!(bandwidth("512 kibps").unwrap(), 65_536);
+        assert_eq!(bandwidth("12.5 MB/s").unwrap(), 12_500_000);
         for text in [
             "",
             "0",
+            "0.5 Mbps",
             "511 kbps",
+            "524 kbps",
             "1.2.3 Mbps",
             "-1 Gbps",
             "999999999 Tbps",
             "NaN",
             "1 G",
         ] {
-            assert!(bandwidth(text).is_err());
+            assert!(bandwidth(text).is_err(), "{text}");
         }
+        let quic: crate::options::Quic = serde_json::from_value(serde_json::json!({
+            "congestion": "brutal",
+            "brutal": { "up": "100 Mbps", "down": 8_000_000 }
+        }))
+        .unwrap();
+        let policy = quic.brutal().unwrap().unwrap();
+        assert_eq!((policy.up, policy.down), (12_500_000, 8_000_000));
+
+        let bad_zero: crate::options::Quic = serde_json::from_value(serde_json::json!({
+            "congestion": "brutal",
+            "brutal": { "up": "0 Mbps", "down": "10 Mbps" }
+        }))
+        .unwrap();
+        assert!(bad_zero.brutal().is_err());
     }
     #[test]
     fn negotiated_rate_is_per_connection() {

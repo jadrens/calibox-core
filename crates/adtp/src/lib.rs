@@ -51,3 +51,53 @@ pub use optimizer::{
     PathProfileCache, UtilityObservation, UtilityOptimizer, UtilityWeights, analytic_redundancy,
     evaluate_utility, target_failure_prob,
 };
+
+#[doc(hidden)]
+pub mod fuzz {
+    use std::net::SocketAddr;
+
+    use crate::carrier::ftcp::{
+        Stack,
+        fastopen::parse_options,
+        flow::{Endpoint, Role, Segment},
+        segment::{checksum_ok, next_frame, parse_ip, parse_ipv4, parse_tcp},
+    };
+
+    pub fn fuzz_quic_carrier(data: &[u8]) {
+        crate::carrier::quic::fuzz_entry(data);
+        crate::carrier::obfs::fuzz_entry(data);
+    }
+
+    pub fn fuzz_faketcp(data: &[u8]) {
+        let _ = parse_options(data);
+        let _ = parse_ipv4(data);
+        if let Some(tcp) = parse_tcp(data) {
+            let mut rest = &data[tcp.header_len..];
+            while let Some((_frame, tail)) = next_frame(rest) {
+                rest = tail;
+            }
+        }
+        if let Some((src, dst, seg)) = parse_ip(data)
+            && let Some(tcp) = parse_tcp(seg)
+        {
+            let _ = checksum_ok(src, dst, seg);
+            let payload = &seg[tcp.header_len..];
+            let peer = SocketAddr::new(src, tcp.src_port);
+            for role in [Role::Server, Role::Client] {
+                let stack = Stack::new(
+                    Endpoint {
+                        role,
+                        port: tcp.dst_port,
+                        mtu_v4: 1500,
+                        mtu_v6: 1500,
+                    },
+                    true,
+                );
+                let segment = Segment::new(peer, dst, &tcp, payload);
+                let _ = stack.on_segment(&segment);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        crate::carrier::mimic::fuzz_entry(data);
+    }
+}

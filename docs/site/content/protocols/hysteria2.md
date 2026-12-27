@@ -1,9 +1,15 @@
 ---
 title: Hysteria 2
 sidebar_position: 3
+section: proxy
+level: L4UT
 ---
 
 # Hysteria 2
+
+Hysteria 2 是基于 QUIC 的抗丢包代理协议，通常用于优化丢包高、质量差的线路．两端都设置带宽后，它使用 [Brutal 拥塞控制](#brutal-yong-se-kong-zhi-yu-diu-bao-bu-chang)，按设定的速率发送，不会像传统算法那样一遇到丢包就大幅降速．
+
+它的流量全部经 UDP 传输，而中国大陆的网络对 UDP 的 QoS 较为严重，常常表现为间歇性断联．此外，持续的大流量 UDP 有时会被服务器商误判为 DDoS 攻击，触发风控，导致服务器被限速或暂时断网．因此它常被当作备用协议，与基于 TCP 的协议搭配使用．
 
 ## 协议定义
 
@@ -36,7 +42,7 @@ Hysteria 2（`calibox-hy2`）是基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`�
 
 ### Brutal 拥塞控制与丢包补偿
 
-速率单位沿用 Xray 的 1024 进制，即 `1 Mbps = 131072 B/s`，下限为 `0.5 Mbps`．
+比特率按 SI 1000 进制换算（`1 Mbps = 125000 B/s`，1024 进制用 `kibps` / `mibps` / `gibps`），下限为 `65536 B/s`（约 `525 kbps`）．
 
 - `brutal`：发送速率取 `min(本端 up, 对端通告 down)`．任一值缺失，或对端通告 `auto`/`0` 时，该方向回落到标准 BBR．
 - `force-brutal`：忽略对端的下行通告，始终按本端 `up` 发送．

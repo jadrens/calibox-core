@@ -930,6 +930,18 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+#[doc(hidden)]
+pub fn fuzz_url(s: &str) {
+    let _ = unescape(s);
+    let _ = query_pairs(s);
+    if let Some(query) = url_query(s) {
+        query_set(&mut query.to_owned(), "x_pad", "1");
+    }
+    if let Ok(value) = HeaderValue::from_str(s) {
+        let _ = cookie(&HeaderMap::from_iter([(header::COOKIE, value)]), "sid");
+    }
+}
+
 // ------------------------------------------------------------------ padding
 
 /// HPACK static Huffman code lengths in bits (RFC 7541 appendix B).

@@ -6,7 +6,7 @@ flow: xtls-rprx-vision                  # Vision. xtls-rprx-vision-udp443 allows
 # mldsa65-verify: '<ML-DSA-65 key>'     # Check the post-quantum signature. Default: none
 # client-fingerprint: chrome            # The only value. Default: chrome
 # client-ver: '26.3.27'                 # Checked by ver-limit of the server. Default: 26.3.27
-# tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+# tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 # tcp-congestion:                       # Default: these values with DirTLS, else the OS setting
 #   <!-- quote: yaml-tcp-congestion -->
 # ext:                                  # Not in other implementations, needs Vision. Default: none

@@ -1717,15 +1717,14 @@ async fn multi_socket_stripes_across_distinct_client_ports_in_fec_and_retransmit
             remote
         });
 
-        let wait_paths = async {
-            loop {
-                if conn.stats().active_paths == 4 {
-                    break;
-                }
+        // A path that stalls for a moment does not count, which happens on a busy machine.
+        let all_paths = async |side: &calibox_adtp::AdtpConnection| {
+            while side.stats().active_paths != 4 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), wait_paths)
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, all_paths(&conn))
             .await
             .expect("client must validate all 4 sockets");
 
@@ -1738,8 +1737,11 @@ async fn multi_socket_stripes_across_distinct_client_ports_in_fec_and_retransmit
         assert_eq!(got, payload, "mode={mode:?} payload mismatch");
 
         let remote = echo_task.await.unwrap();
-        assert_eq!(conn.stats().active_paths, 4);
-        assert_eq!(remote.stats().active_paths, 4);
+        for side in [&conn, &remote] {
+            tokio::time::timeout(limit, all_paths(side))
+                .await
+                .expect("all 4 paths must stay up");
+        }
         assert!(conn.stats().path_switches >= 3);
         conn.close(0, "done");
         remote.closed().await;

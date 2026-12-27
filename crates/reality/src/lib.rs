@@ -44,3 +44,38 @@ pub use reality_tls13_messages::probe_client_hello;
 fn allocate_vec(size: usize) -> Vec<u8> {
     vec![0; size]
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+
+    pub fn fuzz_wire(data: &[u8]) {
+        if let Ok(s) = std::str::from_utf8(data) {
+            let _ = probe_client_hello(s);
+        }
+        let _ = in_place::Offer::parse(data);
+        let _ = in_place::InPlace::new(&[0x11; 32], &[0x22; 32], data);
+        let _ = reality_util::extract_client_random(data);
+        let _ = reality_util::extract_session_id_slice(data);
+        let _ = reality_util::extract_server_cipher_suite(data);
+        let _ = reality_util::extract_client_cipher_suites(data);
+        let _ = reality_util::extract_client_key_shares(data);
+        let _ = reality_util::extract_server_key_share(data);
+        let _ = reality_client_verify::extract_certificate_der(data);
+        let _ = reality_client_verify::verify_certificate_hmac(data, &[0x33; 32]);
+        let _ = reality_client_verify::extract_ed25519_public_key(data);
+        let _ = reality_client_verify::extract_certificate_verify_signature(data);
+
+        if data.len() <= u16::MAX as usize
+            && let Ok(key) = reality_aead::AeadKey::new(
+                reality_cipher_suite::CipherSuite::AES_128_GCM_SHA256,
+                &[0x44; 16],
+            )
+        {
+            let mut buf = data.to_vec();
+            let mut seq = 0u64;
+            let mut dec = reality_records::RecordDecryptor::new(&key, &[0x55; 12], &mut seq);
+            let _ = dec.decrypt_record_in_place(&mut buf, data.len() as u16);
+        }
+    }
+}

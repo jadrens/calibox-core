@@ -888,7 +888,7 @@ fn sanitize_upstream_response(resolver: &Resolver, response: &mut Message) {
 
 /// Builds an error response for a request that could not be processed.
 /// Returns `None` when the datagram is not a DNS query at all.
-fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 || data[2] & 0x80 != 0 {
         return None;
     }

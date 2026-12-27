@@ -100,6 +100,7 @@ function DocArticleInner({ doc, headings, idsByLine, anchorTwins, groups, prev, 
           >
             <MarkdownContent
               content={doc.content}
+              level={doc.level}
               headings={headings}
               idsByLine={idsByLine}
               currentSlug={doc.slug}

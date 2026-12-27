@@ -25,7 +25,7 @@ inbounds:
         # persistent-keepalive: 0                  # Seconds between keepalives. Default: 0, off
 ```
 
-A WireGuard server. Any WireGuard client can connect. It runs in user space, so it needs no root, network interface or system route. It listens on UDP.
+A WireGuard server. Any WireGuard client can connect. It runs in user space, so it needs no root, network interface or system route. It listens on UDP. For the protocol, see [WireGuard](/docs/protocols/wireguard/).
 
 Traffic from clients is handled like traffic from [TUN](/docs/config/tun/): it goes through `dns`, `sniffer` and `route`. To let clients use the DNS of the core, set any DNS address in the client, and keep `dns.enable` and `dns.hijack-dns` on.
 

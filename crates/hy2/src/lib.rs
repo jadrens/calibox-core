@@ -169,3 +169,65 @@ impl Inbound {
 fn enabled() -> bool {
     true
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let _ = wire::response(data);
+        let mut slice = data;
+        let _ = poll_once(wire::field(&mut slice));
+        let mut req_slice = data;
+        let _ = poll_once(wire::read_request(&mut req_slice));
+
+        let mut rx = udp::Receiver::default();
+        let _ = poll_once(rx.decode(data));
+        if data.len() > 4 {
+            let mid = data.len() / 2;
+            let _ = poll_once(rx.decode(&data[..mid]));
+            let _ = poll_once(rx.decode(&data[mid..]));
+        }
+
+        // Differential check: SIMD vs scalar Salamander obfuscation/deobfuscation.
+        let (pw, rest) = if data.len() >= 12 {
+            data.split_at(8)
+        } else {
+            (b"fuzzpass".as_slice(), data)
+        };
+        let salt = [0xA5u8; obfs::SALT_LEN];
+        let simd = obfs::Salamander::new(pw, None, true);
+        let scalar = obfs::Salamander::new(pw, None, false);
+        let (mut out_simd, mut out_scalar) = (Vec::new(), Vec::new());
+        simd.seal(salt, rest, &mut out_simd);
+        scalar.seal(salt, rest, &mut out_scalar);
+        assert_eq!(out_simd, out_scalar);
+
+        let mut open_a = data.to_vec();
+        let mut open_b = data.to_vec();
+        let n_a = simd.open(&mut open_a, 0, data.len(), 0);
+        let n_b = scalar.open(&mut open_b, 0, data.len(), 0);
+        assert_eq!(n_a, n_b);
+        if let Some(n) = n_a {
+            assert_eq!(&open_a[..n], &open_b[..n]);
+        }
+
+        if let Ok(s) = std::str::from_utf8(data) {
+            let _ = wire::split_target(s);
+            let _ = hop::Ports::parse(s);
+        }
+    }
+}

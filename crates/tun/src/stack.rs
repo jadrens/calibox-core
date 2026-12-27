@@ -244,6 +244,19 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn from_config(
+        inbound: String,
+        handler: Arc<dyn Handler>,
+        config: &Config,
+    ) -> Arc<Self> {
+        Arc::new(
+            Self::new(inbound, handler, config.max_tcp_sessions)
+                .with_user(config.user)
+                .with_relay_buffer_size(config.relay_buffer_size)
+                .with_icmp_concurrency(config.icmp_concurrency),
+        )
+    }
+
     pub(crate) fn with_relay_buffer_size(mut self, size: Option<usize>) -> Self {
         if let Some(size) = size {
             self.relay_buffer_size = size;
@@ -493,12 +506,7 @@ pub async fn run(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
-    let dispatcher = Arc::new(
-        Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_user(config.user)
-            .with_relay_buffer_size(config.relay_buffer_size)
-            .with_icmp_concurrency(config.icmp_concurrency),
-    );
+    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
     run_with_dispatcher(device, config, dispatcher).await
 }
 
@@ -525,12 +533,7 @@ pub(crate) async fn run_inherited(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
-    let dispatcher = Arc::new(
-        Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_user(config.user)
-            .with_relay_buffer_size(config.relay_buffer_size)
-            .with_icmp_concurrency(config.icmp_concurrency),
-    );
+    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
     run_with_mode(
         device,
         config,
@@ -550,12 +553,7 @@ pub(crate) async fn run_windows(
     handler: Arc<dyn Handler>,
     if_index: u32,
 ) -> Result<()> {
-    let dispatcher = Arc::new(
-        Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_user(config.user)
-            .with_relay_buffer_size(config.relay_buffer_size)
-            .with_icmp_concurrency(config.icmp_concurrency),
-    );
+    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
     run_inner(
         device,
         config,

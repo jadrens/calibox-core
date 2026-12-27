@@ -26,6 +26,7 @@ outbounds:
     password: '<password>'                      # 没有 user 时必填
     # user: alice                               # 代替 password，引用顶层 users
     # allow-udp: true                           # 默认：true
+    # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     # idle-session-check-interval: 30s          # 检查空闲连接的间隔．默认：30s
     # idle-session-timeout: 30s                 # 空闲多久后关闭．默认：30s
     # min-idle-session: 0                       # 至少保留的空闲连接数．默认：0
@@ -40,7 +41,7 @@ outbounds:
     #   # alpn: [h2]                                # 须与服务端一致．默认：不发送
 ```
 
-AnyTLS 出站，基于 TCP 和 TLS．多个请求共用连接，数据包按服务端下发的规则填充，以隐藏长度特征．
+AnyTLS 出站，基于 TCP 和 TLS．多个请求共用连接，数据包按服务端下发的规则填充，以隐藏长度特征．协议细节见 [AnyTLS](/docs/protocols/anytls/)．
 
 **`name`**: `string`
 
@@ -98,13 +99,19 @@ TLS 设置．可选．出站始终使用 TLS．
 
 是否支持转发 UDP．默认为 `true`．
 
+**`tfo`**: `boolean | 'auto'`
+
+是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，其他平台警告一次并回退为普通 TCP．默认为 `false`．
+
+`auto`：先尝试 TCP Fast Open．带数据的 SYN 丢失，或之后收不到回应时，暂停对该服务器使用，后续连接改用普通 TCP．暂停从 10 分钟开始，每次失败加倍，切换网络后重新尝试．有些网络会丢弃带数据的 SYN，此时 `true` 会使连接超时．
+
 **`idle-session-check-interval`**: `integer` | `string`
 
-检查空闲连接的间隔．默认为 `30s`．整数表示秒，也可以写成 `500ms`、`30s` 或 `1m`．
+检查空闲连接的间隔，必须大于 `0`．默认为 `30s`．整数表示秒，也可以写成 `500ms`、`30s` 或 `1m`．
 
 **`idle-session-timeout`**: `integer` | `string`
 
-连接空闲多久后关闭．默认为 `30s`．
+连接空闲多久后关闭，必须大于 `0`．默认为 `30s`．
 
 **`min-idle-session`**: `integer`
 

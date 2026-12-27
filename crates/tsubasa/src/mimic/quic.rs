@@ -45,6 +45,20 @@ pub const DATA_OVERHEAD_SERVER: usize = 1;
 
 const SHORT_HDR_INNER: usize = 12; // session id (4) + counter (8)
 const SHORT_SAMPLE_LEN: usize = 16;
+const EARLY_HEADER_LEN: usize = 1 + 4 + 1 + SHORT_CONN_ID_LEN + 1 + 2;
+
+/// Reports whether `b` is a QUIC v1 0-RTT early-data packet (`shortheader.go:IsEarly`).
+pub fn is_early_packet(b: &[u8]) -> bool {
+    b.len() > EARLY_HEADER_LEN
+        && (b[0] & 0xf0) == 0xd0
+        && b[1..5] == [0, 0, 0, 1]
+        && usize::from(b[5]) == SHORT_CONN_ID_LEN
+        && b[6 + SHORT_CONN_ID_LEN] == 0
+        && usize::from(u16::from_be_bytes([
+            b[EARLY_HEADER_LEN - 2],
+            b[EARLY_HEADER_LEN - 1],
+        ])) == (0x4000 | (b.len() - EARLY_HEADER_LEN))
+}
 
 /// Reads a QUIC variable-length integer (RFC 9000 §16), returning `(value, bytes_read)`.
 pub fn read_varint(b: &[u8]) -> Option<(u64, usize)> {
@@ -373,21 +387,41 @@ pub fn long_header_cids(b: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Cleartext byte overhead of an Initial long header with 0-byte token, 2-byte length, and 1-byte PN.
 pub fn initial_header_overhead(dcid: &[u8], scid: &[u8]) -> usize {
-    1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1 + 2 + 1
+    initial_header_overhead_with_token(dcid, scid, &[])
+}
+
+/// Cleartext byte overhead of an Initial long header with `token`, 2-byte length, and 1-byte PN.
+pub fn initial_header_overhead_with_token(dcid: &[u8], scid: &[u8], token: &[u8]) -> usize {
+    1 + 4 + 1 + dcid.len() + 1 + scid.len() + varint_len(token.len() as u64) + token.len() + 2 + 1
 }
 
 /// Builds an unprotected Initial long header through a 1-byte packet number.
 pub fn build_initial_header(dcid: &[u8], scid: &[u8], payload_len: usize, pn: u64) -> Vec<u8> {
-    let mut h = Vec::with_capacity(initial_header_overhead(dcid, scid));
-    h.push(0xc0);
+    build_initial_header_pn(dcid, scid, &[], payload_len, pn, 1)
+}
+
+/// Builds an unprotected Initial long header with `token` through a `pn_len`-byte packet number (1..=4).
+pub fn build_initial_header_pn(
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    payload_len: usize,
+    pn: u64,
+    pn_len: usize,
+) -> Vec<u8> {
+    assert!((1..=4).contains(&pn_len));
+    let mut h = Vec::with_capacity(initial_header_overhead_with_token(dcid, scid, token) + pn_len);
+    h.push(0xc0 | ((pn_len - 1) as u8));
     h.extend_from_slice(&[0, 0, 0, 1]);
     h.push(dcid.len() as u8);
     h.extend_from_slice(dcid);
     h.push(scid.len() as u8);
     h.extend_from_slice(scid);
-    h.push(0); // zero-length token
+    append_varint(&mut h, token.len() as u64, 0);
+    h.extend_from_slice(token);
     append_varint(&mut h, payload_len as u64, 2);
-    h.push(pn as u8);
+    let pnb = (pn as u32).to_be_bytes();
+    h.extend_from_slice(&pnb[4 - pn_len..]);
     h
 }
 
@@ -400,7 +434,20 @@ pub fn initial_packet(
     frames: &[u8],
     size: usize,
 ) -> Result<Vec<u8>> {
-    let overhead = initial_header_overhead(dcid, scid);
+    initial_packet_with_token(keys, dcid, scid, &[], pn, frames, size)
+}
+
+/// Seals a single QUIC Initial packet carrying `token` and padded with PADDING frames to `size` bytes.
+pub fn initial_packet_with_token(
+    keys: &InitialKeys,
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    pn: u64,
+    frames: &[u8],
+    size: usize,
+) -> Result<Vec<u8>> {
+    let overhead = initial_header_overhead_with_token(dcid, scid, token);
     ensure!(
         size > overhead + AEAD_TAG_LEN,
         "mimic: Initial size too small"
@@ -413,84 +460,167 @@ pub fn initial_packet(
     let mut padded = Vec::with_capacity(room);
     padded.extend_from_slice(frames);
     padded.resize(room, FRAME_PADDING as u8);
-    let hdr = build_initial_header(dcid, scid, 1 + padded.len() + AEAD_TAG_LEN, pn);
+    let hdr = build_initial_header_pn(dcid, scid, token, 1 + padded.len() + AEAD_TAG_LEN, pn, 1);
     let pkt = keys.seal(&hdr, 1, pn, &padded)?;
     ensure!(pkt.len() == size, "mimic: Initial packet length mismatch");
     Ok(pkt)
 }
 
-/// Packs a ClientHello byte stream into `datagram_size`-byte QUIC Initial packets.
-const CHAFF_RESERVE: usize = 64;
+fn crypto_header_len(off: usize, len: usize) -> usize {
+    1 + varint_len(off as u64) + varint_len(len as u64)
+}
 
-/// Builds a QUIC Initial payload of exactly `room` bytes carrying `piece` starting at stream
-/// offset `off`, split into 3..=10 `CRYPTO` frames interleaved with 2..=8 `PING` frames and
-/// `PADDING` runs (matches Go `internal/mimic/chaff.go`).
-pub fn chaff_payload(piece: &[u8], off: usize, room: usize) -> Vec<u8> {
-    assert!(
-        room >= CHAFF_RESERVE && piece.len() <= room - CHAFF_RESERVE,
-        "mimic: chaff piece exceeds datagram room"
-    );
-    if piece.is_empty() {
-        return vec![FRAME_PADDING as u8; room];
+/// Draws how many leading bytes of the ClientHello go in the first Initial packet (`55..=86`),
+/// matching Chrome 159 (`internal/mimic/chaff.go:front`).
+pub fn draw_front() -> usize {
+    55 + (OsRng.next_u32() as usize % 32)
+}
+
+/// Client Initial packet number byte width: Chrome encodes packet number `2` in 2 bytes and others in 1.
+pub fn client_pn_len(pn: u64) -> usize {
+    if pn == 2 { 2 } else { 1 }
+}
+
+/// Splits a ClientHello of `n` bytes across Initial packets matching Chrome 159 (`chaff.go:share`):
+/// packet 1 carries `[0..front]` and `[end..n]`, packet 2 carries `[front..end]`.
+pub fn share_runs(n: usize, room: usize, front: usize) -> Vec<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let mut end = n;
+    if n > 0 {
+        let most = crypto_header_len(n - 1, n);
+        if front > 0 && front < n && room > 2 * most && n > room - 2 * most {
+            let denom = room - most;
+            let packets = (n + room - 1) / denom;
+            let each = (n + most).div_ceil(packets);
+            at = front;
+            end = n
+                .saturating_sub(each.saturating_sub(most + front))
+                .max(front);
+            out.push(vec![(0, front), (end, n)]);
+        }
     }
+    while out.is_empty() || at < end {
+        let pn_len = client_pn_len((out.len() + 1) as u64);
+        let hdr = crypto_header_len(at, end - at);
+        let step = (room + 1).saturating_sub(pn_len + hdr).max(1);
+        let to = end.min(at + step);
+        out.push(vec![(at, to)]);
+        at = to;
+    }
+    out
+}
+
+/// Scatters `runs` of `stream` across `CRYPTO` frames (with minimal varints), `2..=10` `PING` frames,
+/// and random `PADDING` runs totaling `room` bytes (`internal/mimic/chaff.go:scatter`).
+pub fn scatter_payload(stream: &[u8], runs: &[(usize, usize)], room: usize) -> Vec<u8> {
+    let run_size = |(from, to): (usize, usize)| -> usize {
+        if to == from {
+            0
+        } else {
+            crypto_header_len(from, to - from) + (to - from)
+        }
+    };
+    let used: usize = runs.iter().copied().map(run_size).sum();
+    assert!(room >= used, "mimic: runs exceed packet room");
+    let mut left = room - used;
+
     let mut rng_buf = [0u8; 8];
     OsRng.fill_bytes(&mut rng_buf);
     let mut s = u64::from_le_bytes(rng_buf) | 1;
-    let mut next_u64 = || -> u64 {
+    let mut rand_n = |bound: usize| -> usize {
+        if bound <= 1 {
+            return 0;
+        }
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
-        s
+        (s as usize) % bound
     };
 
-    let n_frames = (3 + (next_u64() as usize % 8)).min(piece.len());
-    let n_pings = 2 + (next_u64() as usize % 7);
+    let non_empty: Vec<(usize, usize)> = runs
+        .iter()
+        .copied()
+        .filter(|&(from, to)| to > from)
+        .collect();
+    if non_empty.is_empty() {
+        return vec![FRAME_PADDING as u8; room];
+    }
 
-    let mut cuts = Vec::with_capacity(n_frames + 1);
-    cuts.push(0usize);
-    while cuts.len() < n_frames {
-        let c = 1 + (next_u64() as usize % (piece.len() - 1));
-        if !cuts.contains(&c) {
-            cuts.push(c);
+    let drawn = left > 0;
+    let mut pieces = non_empty;
+    if drawn {
+        let max_end = pieces.iter().map(|&(_, to)| to).max().unwrap_or(0);
+        let min_from = pieces.iter().map(|&(from, _)| from).min().unwrap_or(0);
+        let most = crypto_header_len(max_end, max_end.saturating_sub(min_from));
+        let splits = 2 + rand_n(9);
+        for _ in 0..splits {
+            let i = rand_n(pieces.len());
+            let (from, to) = pieces[i];
+            if left < most || to - from < 2 {
+                continue;
+            }
+            let cut = from + 1 + rand_n(to - from - 1);
+            let a = (from, cut);
+            let b = (cut, to);
+            let extra = (run_size(a) + run_size(b)).saturating_sub(run_size((from, to)));
+            if extra > left {
+                continue;
+            }
+            left -= extra;
+            pieces[i] = a;
+            pieces.push(b);
         }
     }
-    cuts.sort_unstable();
-    cuts.push(piece.len());
 
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(n_frames + n_pings);
-    let mut used = 0usize;
-    for w in cuts.windows(2) {
-        if w[0] == w[1] {
-            continue;
-        }
-        let mut f = Vec::with_capacity(1 + varint_len((off + w[0]) as u64) + 2 + (w[1] - w[0]));
-        append_crypto_frame(&mut f, (off + w[0]) as u64, &piece[w[0]..w[1]], 0, 2);
-        used += f.len();
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(pieces.len() * 2 + 12);
+    for (from, to) in pieces {
+        let mut f = Vec::with_capacity(crypto_header_len(from, to - from) + (to - from));
+        append_crypto_frame(&mut f, from as u64, &stream[from..to], 0, 0);
         frames.push(f);
     }
-    for _ in 0..n_pings {
-        frames.push(vec![FRAME_PING as u8]);
-        used += 1;
+    if drawn {
+        let pings = (2 + rand_n(9)).min(left);
+        for _ in 0..pings {
+            frames.push(vec![FRAME_PING as u8]);
+        }
+        left -= pings;
+        let frame_count = frames.len();
+        for _ in 0..frame_count {
+            let n = rand_n(left + 1);
+            frames.push(vec![FRAME_PADDING as u8; n]);
+            left -= n;
+        }
     }
-    // Fisher-Yates shuffle.
-    for i in (1..frames.len()).rev() {
-        let j = next_u64() as usize % (i + 1);
-        frames.swap(i, j);
+    frames.push(vec![FRAME_PADDING as u8; left]);
+    if drawn {
+        for i in (1..frames.len()).rev() {
+            let j = rand_n(i + 1);
+            frames.swap(i, j);
+        }
     }
 
-    let mut payload = Vec::with_capacity(room);
-    let mut pad_left = room.saturating_sub(used);
-    for (idx, f) in frames.iter().enumerate() {
-        if idx > 0 && pad_left > 0 && (next_u64() & 1) == 0 {
-            let take = 1 + (next_u64() as usize % pad_left.min(24));
-            let take = take.min(pad_left);
-            payload.resize(payload.len() + take, FRAME_PADDING as u8);
-            pad_left -= take;
-        }
-        payload.extend_from_slice(f);
+    let mut out = Vec::with_capacity(room);
+    for f in frames {
+        out.extend_from_slice(&f);
     }
-    payload.resize(room, FRAME_PADDING as u8);
-    payload
+    debug_assert_eq!(out.len(), room);
+    out
+}
+
+/// Convenience single-piece chaff wrapper around [`scatter_payload`].
+pub fn chaff_payload(piece: &[u8], off: usize, room: usize) -> Vec<u8> {
+    if piece.is_empty() {
+        return vec![FRAME_PADDING as u8; room];
+    }
+    let _ = off;
+    assert!(
+        room >= crypto_header_len(off, piece.len()) + piece.len(),
+        "mimic: chaff piece exceeds datagram room"
+    );
+    let mut padded_stream = vec![0u8; off + piece.len()];
+    padded_stream[off..].copy_from_slice(piece);
+    scatter_payload(&padded_stream, &[(off, off + piece.len())], room)
 }
 
 pub fn assemble_client_initial(
@@ -500,6 +630,29 @@ pub fn assemble_client_initial(
     hello: &[u8],
     datagram_size: usize,
     first_pn: u64,
+) -> Result<Vec<Vec<u8>>> {
+    assemble_client_initial_with_front(
+        keys,
+        dcid,
+        scid,
+        &[],
+        hello,
+        datagram_size,
+        first_pn,
+        draw_front(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_client_initial_with_front(
+    keys: &InitialKeys,
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    hello: &[u8],
+    datagram_size: usize,
+    first_pn: u64,
+    front: usize,
 ) -> Result<Vec<Vec<u8>>> {
     ensure!(
         datagram_size >= 1200,
@@ -513,40 +666,27 @@ pub fn assemble_client_initial(
         hello.len() <= MAX_CRYPTO_STREAM,
         "mimic: handshake bytes exceed CRYPTO stream bound"
     );
-    let overhead = initial_header_overhead(dcid, scid);
+    let overhead = initial_header_overhead_with_token(dcid, scid, token);
     ensure!(
         datagram_size > overhead + AEAD_TAG_LEN,
         "mimic: datagram size too small"
     );
     let room = datagram_size - overhead - AEAD_TAG_LEN;
-    ensure!(
-        room > CHAFF_RESERVE + 16,
-        "mimic: datagram size too small for chaff headers"
-    );
+    ensure!(room >= 256, "mimic: datagram size too small for headers");
 
-    let share = room - CHAFF_RESERVE;
-    let max_datagrams = hello.len() / share + 2;
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    let mut pn = first_pn;
-    let mut first = true;
-    while first || off < hello.len() {
-        first = false;
-        ensure!(
-            out.len() < max_datagrams,
-            "mimic: flight exceeded expected datagram bound"
-        );
-        let take = share.min(hello.len() - off);
-        let frames = chaff_payload(&hello[off..off + take], off, room);
-        off += take;
-        let hdr = build_initial_header(dcid, scid, 1 + frames.len() + AEAD_TAG_LEN, pn);
-        let pkt = keys.seal(&hdr, 1, pn, &frames)?;
+    let plan = share_runs(hello.len(), room, front);
+    let mut out = Vec::with_capacity(plan.len());
+    for (i, runs) in plan.into_iter().enumerate() {
+        let pn = first_pn + i as u64;
+        let pn_len = client_pn_len(pn);
+        let hdr = build_initial_header_pn(dcid, scid, token, 1 + room + AEAD_TAG_LEN, pn, pn_len);
+        let frames = scatter_payload(hello, &runs, room + 1 - pn_len);
+        let pkt = keys.seal(&hdr, pn_len, pn, &frames)?;
         ensure!(
             pkt.len() == datagram_size,
             "mimic: assembled datagram size mismatch"
         );
         out.push(pkt);
-        pn += 1;
     }
     Ok(out)
 }
@@ -752,9 +892,50 @@ pub fn append_crypto_frame(
 
 /// Appends a minimal ACK frame acknowledging `largest`.
 pub fn append_ack_frame(out: &mut Vec<u8>, largest: u64) {
+    append_ack_ranges(out, &[largest]);
+}
+
+/// Appends an RFC 9000 §19.3 ACK frame acknowledging all packet numbers in `numbers`
+/// (in any order and with duplicates), matching `quicassemble.go:ackFrame`.
+pub fn append_ack_ranges(out: &mut Vec<u8>, numbers: &[u64]) {
+    if numbers.is_empty() {
+        out.push(FRAME_ACK as u8);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    let mut sorted = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &pn in sorted.iter().rev() {
+        if let Some(last_run) = runs.last_mut()
+            && last_run.0 == pn + 1
+        {
+            last_run.0 = pn;
+        } else {
+            runs.push((pn, pn));
+        }
+    }
+
     out.push(FRAME_ACK as u8);
-    append_varint(out, largest, 0);
-    out.extend_from_slice(&[0, 0, 0]); // delay=0, range_count=0, first_range=0
+    append_varint(out, runs[0].1, 0);
+    out.push(0); // ack_delay = 0
+    append_varint(out, (runs.len() - 1) as u64, 0);
+    append_varint(out, runs[0].1 - runs[0].0, 0);
+    for pair in runs.windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        append_varint(out, prev.0 - cur.1 - 2, 0);
+        append_varint(out, cur.1 - cur.0, 0);
+    }
+}
+
+/// Builds a standalone ACK frame acknowledging all packet numbers in `numbers`.
+pub fn ack_frame(numbers: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    append_ack_ranges(&mut out, numbers);
+    out
 }
 
 /// Reassembles out-of-order, duplicated, or overlapping CRYPTO frames within `MAX_CRYPTO_STREAM`.
@@ -861,29 +1042,58 @@ impl ShortHeader {
         }
     }
 
-    /// Reports whether `wire` begins with a QUIC short-header first byte (`0b01xxxxxx`).
+    /// Reports whether `wire` begins with a QUIC short-header first byte (`0b01xxxxxx`)
+    /// or a QUIC v1 0-RTT early-data header.
     pub fn is_short_header(wire: &[u8]) -> bool {
-        wire.first().is_some_and(|b| (b & 0xc0) == 0x40)
+        wire.first().is_some_and(|b| (b & 0xc0) == 0x40) || is_early_packet(wire)
     }
 
     /// Returns the 8-byte DCID slice of a client-to-server short-header packet, if present.
     pub fn peek_dcid(wire: &[u8]) -> Option<&[u8]> {
-        if Self::is_short_header(wire) && wire.len() > SHORT_CONN_ID_LEN {
+        if wire.first().is_some_and(|b| (b & 0xc0) == 0x40) && wire.len() > SHORT_CONN_ID_LEN {
             Some(&wire[1..1 + SHORT_CONN_ID_LEN])
+        } else if is_early_packet(wire) {
+            Some(&wire[6..6 + SHORT_CONN_ID_LEN])
         } else {
             None
         }
     }
 
-    fn conn_id(&self, hdr: &[u8]) -> [u8; SHORT_CONN_ID_LEN] {
+    fn id_block(&self, hdr: &[u8], flow: Option<&[u8]>) -> [u8; 16] {
         let mut block = [0u8; 16];
         block[..4].copy_from_slice(&hdr[..4]);
         block[4] = hdr[4] & 0x7f;
+        if let Some(f) = flow {
+            block[5] = 1;
+            let n = f.len().min(4);
+            block[6..6 + n].copy_from_slice(&f[..n]);
+        }
         let mut ga = GenericArray::from(block);
         self.cid.encrypt_block(&mut ga);
-        let mut out = [0u8; SHORT_CONN_ID_LEN];
-        out.copy_from_slice(&ga[..SHORT_CONN_ID_LEN]);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&ga);
         out
+    }
+
+    fn conn_id(&self, hdr: &[u8]) -> [u8; SHORT_CONN_ID_LEN] {
+        let b = self.id_block(hdr, None);
+        let mut out = [0u8; SHORT_CONN_ID_LEN];
+        out.copy_from_slice(&b[..SHORT_CONN_ID_LEN]);
+        out
+    }
+
+    fn flow_conn_id(&self, flow: &[u8], hdr: &[u8]) -> [u8; SHORT_CONN_ID_LEN] {
+        let b = self.id_block(hdr, Some(flow));
+        let mut out = [0u8; SHORT_CONN_ID_LEN];
+        out[..4].copy_from_slice(&flow[..4]);
+        out[4..].copy_from_slice(&b[..4]);
+        out
+    }
+
+    fn known(&self, id: &[u8], hdr: &[u8]) -> bool {
+        let a = self.conn_id(hdr);
+        let b = self.flow_conn_id(&id[..4], hdr);
+        (a.ct_eq(id) | b.ct_eq(id)).unwrap_u8() == 1
     }
 
     fn mask(&self, sample: &[u8]) -> [u8; 16] {
@@ -894,12 +1104,15 @@ impl ShortHeader {
         out
     }
 
-    fn recv_header_at(&self) -> usize {
-        if self.client {
-            1
+    fn header_at(&self, wire: &[u8]) -> Option<usize> {
+        let at = if !self.client && is_early_packet(wire) {
+            EARLY_HEADER_LEN
+        } else if wire.first().is_some_and(|b| (b & 0xc0) == 0x40) {
+            if self.client { 1 } else { DATA_OVERHEAD_CLIENT }
         } else {
-            1 + SHORT_CONN_ID_LEN
-        }
+            return None;
+        };
+        (wire.len() >= at + SHORT_HDR_INNER + SHORT_SAMPLE_LEN).then_some(at)
     }
 
     /// Wraps an inner data packet (`sid[4] | counter[8] | sealed`) into a QUIC short-header datagram.
@@ -910,6 +1123,9 @@ impl ShortHeader {
     }
 
     /// Clears `out` and writes the QUIC short-header form of `pkt` into it.
+    ///
+    /// Bit 5 (`0x20`, the QUIC spin bit) is always left clear (`0x40 | (m[12] & 0x1f)`),
+    /// matching real browsers and `PROTOCOL.md` §8.4.
     pub fn wrap_into(&self, pkt: &[u8], out: &mut Vec<u8>) {
         assert!(
             pkt.len() >= SHORT_HDR_INNER + SHORT_SAMPLE_LEN,
@@ -917,9 +1133,7 @@ impl ShortHeader {
         );
         out.clear();
         out.reserve(self.overhead() + pkt.len());
-        let mut first = [0u8; 1];
-        OsRng.fill_bytes(&mut first);
-        out.push(0x40 | (first[0] & 0x3f));
+        out.push(0x40);
         if self.client {
             let id = self.conn_id(pkt);
             out.extend_from_slice(&id);
@@ -930,44 +1144,33 @@ impl ShortHeader {
         for (dst, mb) in out[at..at + SHORT_HDR_INNER].iter_mut().zip(m.iter()) {
             *dst ^= *mb;
         }
+        out[0] = 0x40 | (m[SHORT_HDR_INNER] & 0x1f);
     }
 
     /// Unwraps a QUIC short-header datagram back to `sid[4] | counter[8] | sealed`.
     pub fn unwrap(&self, wire: &[u8]) -> Option<Vec<u8>> {
-        let at = self.recv_header_at();
-        if wire.len() < at + SHORT_HDR_INNER + SHORT_SAMPLE_LEN || !Self::is_short_header(wire) {
-            return None;
-        }
+        let at = self.header_at(wire)?;
         let mut out = wire[at..].to_vec();
         let m = self.mask(&out[SHORT_HDR_INNER..]);
         for (dst, mb) in out[..SHORT_HDR_INNER].iter_mut().zip(m.iter()) {
             *dst ^= *mb;
         }
-        if !self.client {
-            let id = self.conn_id(&out[..5]);
-            if id.ct_eq(&wire[1..1 + SHORT_CONN_ID_LEN]).unwrap_u8() != 1 {
-                return None;
-            }
+        if at == DATA_OVERHEAD_CLIENT && !self.known(&wire[1..at], &out[..5]) {
+            return None;
         }
         Some(out)
     }
 
     /// Unmasks only the session ID (and checks the DCID on the server side).
     pub fn peek_sid(&self, wire: &[u8]) -> Option<u32> {
-        let at = self.recv_header_at();
-        if wire.len() < at + SHORT_HDR_INNER + SHORT_SAMPLE_LEN || !Self::is_short_header(wire) {
-            return None;
-        }
+        let at = self.header_at(wire)?;
         let m = self.mask(&wire[at + SHORT_HDR_INNER..]);
         let mut hdr = [0u8; 5];
         for (dst, (wb, mb)) in hdr.iter_mut().zip(wire[at..at + 5].iter().zip(m.iter())) {
             *dst = wb ^ mb;
         }
-        if !self.client {
-            let id = self.conn_id(&hdr);
-            if id.ct_eq(&wire[1..1 + SHORT_CONN_ID_LEN]).unwrap_u8() != 1 {
-                return None;
-            }
+        if at == DATA_OVERHEAD_CLIENT && !self.known(&wire[1..at], &hdr) {
+            return None;
         }
         Some(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
     }
@@ -1163,6 +1366,17 @@ mod tests {
         assert_eq!(wire_s2c.len(), c2s.len() + DATA_OVERHEAD_SERVER);
         assert_eq!(c.peek_sid(&wire_s2c), Some(0x1122_3344));
         assert_eq!(c.unwrap(&wire_s2c).as_deref(), Some(c2s.as_slice()));
+
+        // Spin bit (0x20) must remain clear on every short-header packet in both directions.
+        for i in 0..256u64 {
+            let mut pkt = vec![0x11, 0x22, 0x33, 0x44];
+            pkt.extend_from_slice(&i.to_be_bytes());
+            let mut tag = [0u8; 32];
+            OsRng.fill_bytes(&mut tag);
+            pkt.extend_from_slice(&tag);
+            assert_eq!(c.wrap(&pkt)[0] & 0x20, 0);
+            assert_eq!(s.wrap(&pkt)[0] & 0x20, 0);
+        }
     }
 
     #[test]
@@ -1188,8 +1402,73 @@ mod tests {
                 other => panic!("unexpected frame in chaff payload: {other:?}"),
             }
         }
-        assert!((3..=10).contains(&crypto_count));
-        assert!((2..=8).contains(&ping_count));
+        assert!((3..=11).contains(&crypto_count));
+        assert!((2..=10).contains(&ping_count));
         assert_eq!(asm.contiguous(), piece);
+    }
+
+    #[test]
+    fn chrome159_first_flight_layout_and_multi_range_ack() {
+        let dcid = [0x9a; SHORT_CONN_ID_LEN];
+        let secrets = derive_initial_secrets(&dcid).unwrap();
+        let hello: Vec<u8> = (0..1913usize).map(|i| (i % 251) as u8).collect();
+        let front = 70usize;
+        let flight = assemble_client_initial_with_front(
+            &secrets.client,
+            &dcid,
+            &[],
+            &[],
+            &hello,
+            1250,
+            1,
+            front,
+        )
+        .unwrap();
+        assert_eq!(flight.len(), 2);
+        assert_eq!(flight[0].len(), 1250);
+        assert_eq!(flight[1].len(), 1250);
+
+        let h0 = parse_initial_header(&flight[0]).unwrap();
+        let (hdr0, pn0, pay0) = secrets.client.open(&flight[0], h0.pn_offset, -1).unwrap();
+        assert_eq!(pn0, 1);
+        assert_eq!(hdr0[0] & 0x03, 0); // 1-byte PN on packet 1
+
+        let h1 = parse_initial_header(&flight[1]).unwrap();
+        let (hdr1, pn1, pay1) = secrets.client.open(&flight[1], h1.pn_offset, 1).unwrap();
+        assert_eq!(pn1, 2);
+        assert_eq!(hdr1[0] & 0x03, 1); // 2-byte PN on packet 2
+
+        // Packet 1 alone has front + tail (not contiguous past `front`).
+        let mut asm0 = CryptoAssembler::new();
+        for f in parse_frames(&pay0).unwrap() {
+            if let QuicFrame::Crypto { offset, data } = f {
+                assert!(asm0.add(offset, data));
+            }
+        }
+        assert_eq!(asm0.contiguous(), &hello[..front]);
+
+        // Adding packet 2 completes the full ClientHello.
+        for f in parse_frames(&pay1).unwrap() {
+            if let QuicFrame::Crypto { offset, data } = f {
+                assert!(asm0.add(offset, data));
+            }
+        }
+        assert_eq!(asm0.contiguous(), hello);
+
+        // Multi-range ACK frame encodes out-of-order / non-contiguous packet numbers accurately.
+        let ack = ack_frame(&[8, 1, 2, 0, 5, 7, 2]);
+        let parsed = parse_frames(&ack).unwrap();
+        assert_eq!(
+            parsed,
+            vec![QuicFrame::Ack {
+                largest: 8,
+                delay: 0,
+                first_range: 1, // 7..=8
+                ranges: vec![
+                    (0, 0), // gap=0 -> 5..=5
+                    (1, 2), // gap=1 -> 0..=2
+                ],
+            }]
+        );
     }
 }

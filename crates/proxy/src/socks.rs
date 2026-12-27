@@ -12,6 +12,7 @@ use tokio::{
 };
 
 pub use udp::associate;
+pub(crate) use udp::unpack as unpack_udp;
 
 const CONNECT: u8 = 1;
 const UDP_ASSOCIATE: u8 = 3;
@@ -24,7 +25,7 @@ async fn field(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-async fn read_target(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+pub(crate) async fn read_target(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
     let target = AddressFormat::SOCKS.read(input).await?;
     ensure!(!target.host.is_empty(), "empty SOCKS5 host name");
     Ok(target)

@@ -1079,3 +1079,55 @@ mod tests {
         assert_eq!(result.domain.as_deref(), Some("a.example"));
     }
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let _ = http::parse_http(data);
+        let _ = tls::parse_tls_record(data);
+        let _ = tls::parse_client_hello_handshake(data);
+        let _ = detect::tcp(data, ProtocolSet::ALL);
+        let _ = detect::udp(data, ProtocolSet::ALL);
+
+        let mut reasm = quic::QuicReassembler::new();
+        let _ = reasm.feed(data);
+        if data.len() > 2 {
+            let mid = data.len() / 2;
+            let mut split_reasm = quic::QuicReassembler::new();
+            let _ = split_reasm.feed(&data[..mid]);
+            let _ = split_reasm.feed(&data[mid..]);
+        }
+
+        if let Ok(sniffer) = Sniffer::new(Config {
+            enable: true,
+            parse_pure_ip: true,
+            force_dns_mapping: true,
+            ..Config::default()
+        }) {
+            let src: SocketAddr = "10.0.0.2:54321".parse().unwrap();
+            let dst_ip: IpAddr = "198.18.0.10".parse().unwrap();
+            for port in [80u16, 443, 22] {
+                let base_plan = sniffer.tcp_plan(src, Some(dst_ip), "198.18.0.10", port, true);
+                if let Some(plan) =
+                    sniffer.detect_tcp(base_plan, src, Some(dst_ip), port, ProtocolSet::ALL)
+                {
+                    let _ = sniffer.sniff_tcp(plan, data);
+                    let _ = sniffer.finish_tcp(plan, data);
+                }
+            }
+            let base_udp = sniffer.udp_plan(src, Some(dst_ip), "198.18.0.10", 443, true);
+            if let Some(uplan) = sniffer.detect_udp(base_udp, src, Some(dst_ip), ProtocolSet::ALL) {
+                let mut q = QuicSniffer::new(uplan);
+                let _ = q.feed(&sniffer, data);
+                let _ = q.finish();
+            }
+        }
+
+        if let Ok(s) = std::str::from_utf8(data) {
+            let _ = normalize_domain(s);
+            let _ = DomainPattern::parse(s);
+        }
+    }
+}

@@ -322,7 +322,13 @@ impl Salamander {
 
     /// Decodes `packet[from..to]` to `packet[at..]` and returns the payload
     /// length, or None for a packet too short to carry a payload.
-    fn open(&self, packet: &mut [u8], from: usize, to: usize, at: usize) -> Option<usize> {
+    pub(crate) fn open(
+        &self,
+        packet: &mut [u8],
+        from: usize,
+        to: usize,
+        at: usize,
+    ) -> Option<usize> {
         let len = (to - from).checked_sub(SALT_LEN).filter(|n| *n > 0)?;
         let key = self.key(&packet[from..from + SALT_LEN]);
         packet.copy_within(from + SALT_LEN..from + SALT_LEN + len, at);

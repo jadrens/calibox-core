@@ -235,3 +235,37 @@ pub fn convert(text: &str, format: Option<Format>, opts: &Options) -> Result<Con
         warnings: warnings.take(),
     })
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+
+    pub fn fuzz_convert(text: &str) {
+        let _ = json::parse(text);
+        if let Ok(val) = yaml::parse_yaml_document(text) {
+            let _ = yaml::to_yaml_string(&val);
+        }
+        let opts = Options::default();
+        let _ = convert(text, None, &opts);
+        for fmt in [
+            Format::Clash,
+            Format::Xray,
+            Format::SingBox,
+            Format::Calibox,
+        ] {
+            let _ = convert(text, Some(fmt), &opts);
+        }
+        for kind in [
+            "DOMAIN",
+            "DOMAIN-SUFFIX",
+            "DOMAIN-KEYWORD",
+            "IP-CIDR",
+            "DST-PORT",
+            "NETWORK",
+        ] {
+            if let Some(expr) = rule::Expr::atom(kind, text) {
+                let _ = expr.rules("DIRECT", false);
+            }
+        }
+    }
+}

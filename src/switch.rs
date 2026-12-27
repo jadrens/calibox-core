@@ -28,6 +28,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const SHARDS: usize = 16;
 const UDP_DRAIN_WINDOW: Duration = Duration::from_millis(1500);
+/// How long the old association may block a datagram once a migration has started.
+const UDP_SEND_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub(crate) struct UdpMigrateCmd {
@@ -660,34 +662,61 @@ impl Datagram for SwitchUdp {
                 }
             }
 
+            if self.migrate_rx.has_changed().unwrap_or(false) {
+                continue;
+            }
+
             let pkt = packet.take().context("UDP packet already consumed")?;
+            let retry_pkt = self.connecting.is_some().then(|| pkt.clone());
             let cur = self.current.as_mut().context("UDP session closed")?;
             enum SendWait {
                 Closed,
-                MigrateChanged,
+                Stalled,
                 Sent(Result<()>),
             }
+            let migrating = self.connecting.is_some();
+            let migrate_rx = &mut self.migrate_rx;
+            let stalled = async move {
+                if !migrating && migrate_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(UDP_SEND_GRACE).await;
+            };
             let wait = tokio::select! {
                 biased;
                 _ = self.close.cancelled() => SendWait::Closed,
-                Ok(()) = self.migrate_rx.changed() => SendWait::MigrateChanged,
                 res = cur.send(pkt) => SendWait::Sent(res),
+                () = stalled => SendWait::Stalled,
             };
             match wait {
                 SendWait::Closed => anyhow::bail!("UDP session closed"),
-                SendWait::MigrateChanged => {
-                    self.check_migrate_cmd()?;
-                    return Ok(());
-                }
                 SendWait::Sent(Ok(())) => return Ok(()),
+                SendWait::Stalled => {
+                    self.check_migrate_cmd()?;
+                    self.current = None;
+                    let Some(retry) = retry_pkt else {
+                        anyhow::ensure!(self.connecting.is_some(), "UDP session stalled");
+                        tracing::debug!(
+                            "lost a UDP datagram that a stalled association held as migration began"
+                        );
+                        return Ok(());
+                    };
+                    packet = Some(retry);
+                }
                 SendWait::Sent(Err(err)) => {
-                    if self.connecting.is_some() || self.migrate_rx.has_changed().unwrap_or(false) {
+                    if let Some(retry) = retry_pkt {
                         tracing::debug!(
                             %err,
-                            "dropping failed current UDP association during send while migration is active"
+                            "retrying UDP datagram after current association failed during migration"
                         );
                         self.current = None;
-                        self.check_migrate_cmd()?;
+                        packet = Some(retry);
+                        continue;
+                    }
+                    self.check_migrate_cmd()?;
+                    if self.connecting.is_some() {
+                        self.current = None;
+                        tracing::debug!(%err, "lost a UDP datagram because its association failed as migration began");
                         return Ok(());
                     }
                     return Err(err);
@@ -1225,5 +1254,156 @@ mod tests {
             w_res.unwrap().unwrap_err().kind(),
             std::io::ErrorKind::ConnectionReset
         );
+    }
+
+    #[tokio::test]
+    async fn send_never_drops_or_duplicates_packet_during_hot_migration() {
+        struct GatedSendAssoc {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            sent_tx: mpsc::UnboundedSender<Vec<u8>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Datagram for GatedSendAssoc {
+            async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.sent_tx
+                    .send(packet)
+                    .map_err(|_| anyhow::anyhow!("gated send closed"))
+            }
+            async fn recv(&mut self) -> Result<Vec<u8>> {
+                std::future::pending().await
+            }
+        }
+
+        // 1. Migration signal arriving while `cur.send(pkt)` is suspended must neither drop nor duplicate `pkt`.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sent_a_tx, mut sent_a_rx) = mpsc::unbounded_channel();
+        let (sent_b_tx, mut sent_b_rx) = mpsc::unbounded_channel();
+        let assoc_a: Association = Box::new(GatedSendAssoc {
+            started: started.clone(),
+            release: release.clone(),
+            sent_tx: sent_a_tx,
+        });
+        let connect_b: CustomUdpConnectFn = Arc::new(move |_| {
+            let sent_tx = sent_b_tx.clone();
+            Box::pin(async move {
+                let (_r_tx, r_rx) = mpsc::unbounded_channel();
+                Ok(Box::new(MockAssoc {
+                    peer: None,
+                    sent_tx,
+                    recv_rx: r_rx,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }) as Association)
+            })
+        });
+        let (mut udp, tx, _close) = make_test_switch_udp("A", assoc_a, connect_b);
+        let send_task = tokio::spawn(async move {
+            udp.send(b"in-flight".to_vec()).await.unwrap();
+            udp
+        });
+        started.notified().await;
+        tx.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let mut udp = timeout(Duration::from_secs(1), send_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_a_rx.try_recv().unwrap(), b"in-flight");
+        assert!(sent_a_rx.try_recv().is_err());
+        assert!(sent_b_rx.try_recv().is_err());
+
+        // Subsequent send picks up the migration and delivers on B.
+        release.notify_one();
+        udp.send(b"after-switch".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        udp.send(b"on-b".to_vec()).await.unwrap();
+        assert_eq!(sent_b_rx.recv().await.unwrap(), b"on-b");
+
+        // 2. When `current.send(pkt)` fails during an active migration window, `pkt` is retried once on B.
+        let (assoc_dead, dead_rx, _recv_dead, _) = make_mock_assoc(None);
+        drop(dead_rx);
+        let (sent_b2_tx, mut sent_b2_rx) = mpsc::unbounded_channel();
+        let gate_b2 = Arc::new(tokio::sync::Notify::new());
+        let gate_b2_c = gate_b2.clone();
+        let connect_b2: CustomUdpConnectFn = Arc::new(move |_| {
+            let gate = gate_b2_c.clone();
+            let sent_tx = sent_b2_tx.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                let (_r_tx, r_rx) = mpsc::unbounded_channel();
+                Ok(Box::new(MockAssoc {
+                    peer: None,
+                    sent_tx,
+                    recv_rx: r_rx,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }) as Association)
+            })
+        });
+        let (mut udp2, tx2, _close2) = make_test_switch_udp("A", assoc_dead, connect_b2);
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate_b2.notify_one();
+        });
+        timeout(Duration::from_secs(1), udp2.send(b"retried-once".to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        release_task.await.unwrap();
+        assert_eq!(sent_b2_rx.try_recv().unwrap(), b"retried-once");
+        assert!(sent_b2_rx.try_recv().is_err());
+
+        // 3. A current association that blocks must not hold up the migration.
+        let (sent_tx, _sent_rx) = mpsc::unbounded_channel();
+        let blocked: Association = Box::new(GatedSendAssoc {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            sent_tx,
+        });
+        let (sent_b3_tx, mut sent_b3_rx) = mpsc::unbounded_channel();
+        let connect_b3: CustomUdpConnectFn = Arc::new(move |_| {
+            let sent_tx = sent_b3_tx.clone();
+            Box::pin(async move {
+                let (_r_tx, r_rx) = mpsc::unbounded_channel();
+                Ok(Box::new(MockAssoc {
+                    peer: None,
+                    sent_tx,
+                    recv_rx: r_rx,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }) as Association)
+            })
+        });
+        let (mut udp3, tx3, _close3) = make_test_switch_udp("A", blocked, connect_b3);
+        tx3.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        timeout(Duration::from_secs(2), udp3.send(b"unblocked".to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_b3_rx.try_recv().unwrap(), b"unblocked");
+
+        // 4. A command that starts nothing does not hide the error of the association.
+        let (assoc_dead, dead_rx, _recv_dead, _) = make_mock_assoc(None);
+        drop(dead_rx);
+        let connect: CustomUdpConnectFn =
+            Arc::new(|_| Box::pin(async { anyhow::bail!("not expected") }));
+        let (mut udp4, tx4, _close4) = make_test_switch_udp("A", assoc_dead, connect);
+        tx4.send_replace(None);
+        assert!(udp4.send(b"x".to_vec()).await.is_err());
+        assert!(udp4.current.is_some());
     }
 }

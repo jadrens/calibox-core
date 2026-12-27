@@ -15,13 +15,18 @@ const FEATURED_SLUGS = new Set([
   "config/dns",
   "protocols/adtp",
   "protocols/dirtls",
+  "protocols/vless",
   "protocols/hysteria2",
+  "protocols/tuic",
   "protocols/shadowsocks",
+  "protocols/anytls",
   "protocols/lfp",
+  "protocols/wireguard",
   "other/cli",
   "other/benchmarks",
   "other/webapi",
   "other/flow",
+  "other/levels",
   "other/architecture",
 ]);
 

@@ -17,7 +17,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-A SOCKS5 proxy that supports TCP `CONNECT` and `UDP ASSOCIATE`. The handshake timeout is `30s`. Each control connection can have at most `64` UDP target sessions, and the idle timeout is `60s`.
+A SOCKS5 proxy that supports TCP `CONNECT` and `UDP ASSOCIATE`. The handshake timeout is `30s`. Each control connection can have at most `64` UDP target sessions, and the idle timeout is `60s`. For the protocol, see [SOCKS5](/docs/protocols/socks5/).
 
 **`name`**: `string`
 

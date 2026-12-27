@@ -491,6 +491,17 @@ impl UtilityOptimizer {
         }
     }
 
+    /// A short response can mark the next flight application-limited. Once
+    /// a full initial window arrives with a queue, use its physical delivery
+    /// rate for the startup brake, even if delay variation looks like jitter.
+    pub(crate) fn queued_startup_window(&self, delivered: u64) -> bool {
+        !self.is_legacy()
+            && self.phase == OptPhase::ColdStart
+            && !self.has_bw_sample
+            && self.startup_queued
+            && delivered >= self.overrides.initial_cwnd(self.startup)
+    }
+
     /// Feed a new RTT / `FEC_ACK` observation and run the 3-timescale update.
     pub fn on_observation(&mut self, obs: UtilityObservation) -> OptimizerDecision {
         self.last_feats = None;
@@ -878,7 +889,25 @@ impl UtilityOptimizer {
             && instant_loss > (self.startup_min_loss.unwrap_or(0.0) * 3.0 + 0.08).max(0.14)
             && prev_smoothed_raw > 1_200_000.0
             && raw_rate_sample <= prev_smoothed_raw * 1.03;
-        let policer_cliff = policer_cliff || raw_wall_cliff;
+        // Short responses can leave the first bulk flight marked app-limited.
+        // If most of that large flight disappears in long runs without a queue,
+        // the initial pacer has likely overrun a shallow bucket. No measured
+        // bandwidth exists yet to support the usual relative-rate checks.
+        let startup_overrun = v2
+            && self.phase == OptPhase::ColdStart
+            && !self.has_bw_sample
+            && !self.resuming_from_cache
+            && !is_ultra_low_rtt
+            && !is_high_jitter
+            && clean_history
+            && self.clean_pkts >= 128
+            && unqueued
+            && instant_q_us < 4_500.0
+            && obs.phys_received >= 128
+            && instant_loss >= 0.50
+            && obs.burst_len >= 4.0
+            && obs.delivery_rate_bps >= 1_200_000.0;
+        let policer_cliff = policer_cliff || raw_wall_cliff || startup_overrun;
 
         let startup_random_high = eff_q_us < 4_000.0
             && rate_growing
@@ -1098,7 +1127,15 @@ impl UtilityOptimizer {
                 } else {
                     rate_sample
                 };
-                let cap = (base_delivery * 0.992).max(prev_bw * 0.85);
+                let cap = if startup_overrun {
+                    // The initial estimate is a preset, so it cannot floor the cap.
+                    self.push_bw_sample(obs.delivery_rate_bps);
+                    self.g_max_bps = obs.delivery_rate_bps;
+                    self.has_bw_sample = true;
+                    obs.delivery_rate_bps * 0.992
+                } else {
+                    (base_delivery * 0.992).max(prev_bw * 0.85)
+                };
                 self.clamp_bw_window(cap);
                 self.policer_bw_cap_bps = Some(cap);
                 self.policer_cap_rtts = 40;
@@ -1158,6 +1195,20 @@ impl UtilityOptimizer {
 
         // 1) COLD START + FAST LOOP (every RTT)
         if self.phase == OptPhase::ColdStart {
+            // The first ACK train may span gaps in a short response. Keeping
+            // that ceiling after clean feedback limits growth to 5% per RTT,
+            // below the 8% required to keep startup alive.
+            if v2
+                && self.clean_rtts >= 2
+                && unqueued
+                && !self.startup_queued
+                && !is_high_jitter
+                && self.w_max_ratio.is_none()
+                && self.overrides.probe_limit_percent.is_none()
+                && self.startup != Startup::Conservative
+            {
+                self.initial_train.limit = None;
+            }
             let rate_grew = rate_sample > self.last_goodput_bps * 1.08;
             if !is_app_lim && !rate_grew && self.rtt_count >= 3 {
                 self.cold_start_plateau = self.cold_start_plateau.saturating_add(1);
@@ -1397,7 +1448,14 @@ impl UtilityOptimizer {
         }
 
         if guardrail_triggered {
-            if v2 && self.p_base >= 0.02 && !congestive_loss_surge {
+            // Keep draining a standing queue, but reserve repeated multiplicative
+            // cuts for loss above the pre-window baseline. On a path already
+            // losing 20%, the absolute 15% trigger fires on every queued RTT.
+            let baseline_loss = self.startup_min_loss.is_some_and(|loss| loss >= 0.015)
+                && self.w_max_ratio.is_none()
+                && p_comp >= 0.15
+                && instant_loss <= p_comp + 0.05;
+            if v2 && self.p_base >= 0.02 && (!congestive_loss_surge || baseline_loss) {
                 let target_x = if standing_q_us > q_thresh_us * 1.8 {
                     0.85
                 } else {

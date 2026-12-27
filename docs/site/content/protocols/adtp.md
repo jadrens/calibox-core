@@ -1,6 +1,7 @@
 ---
 title: ADTP
 sidebar_position: 1
+section: wrapper
 ---
 
 # ADTP
@@ -31,6 +32,29 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `chk2` | `2b` | 前 14 bit 的 2-bit XOR-fold 校验（非零种子 `0x01`），校验失败时静默丢弃 |
 | `conn_id` | `32b` | 连接 ID；`conn_id & 1 == 0` 为 FEC 模式，`1` 为重传模式 |
 | `packet_number` | `32b` | 单调递增的包号 |
+
+### 帧类型
+
+包体由一个或多个连续编码的帧组成，变长整数采用 QUIC 风格的 1/2/4/8 字节编码（RFC 9000 §16）．除标注“不触发 ACK”的帧外，其余帧均置位 `FLAG_ACK_ELICITING`；重传模式（`cid & 1 == 1`）拒收仅限 `fec` 模式的帧：
+
+| 编号 | 帧名称 | 适用模式 | 说明 |
+| :---: | --- | :---: | --- |
+| `0x00` | `PADDING` | 通用 | 零字节填充（如 DPLPMTUD 探测包 `PING + PADDING`），连续 `0x00` 批量跳过；不触发 ACK |
+| `0x01` | `PING` | 通用 | 保活探测、单向接收触发 RTT 采样、DPLPMTUD 与断路探活 |
+| `0x02` | `STREAM` | 通用 | 多路复用可靠字节流数据与 `FIN`（携带 `fin`、`stream_id`、`offset`、`len`、`data`） |
+| `0x03` | `STREAM_RESET` | 通用 | 发送方中止流的发送方向，携带 `stream_id`、`error_code` 与最终偏移 `final_size` 以归还连接级接收窗口额度 |
+| `0x04` | `DATAGRAM` | 通用 | 无队头阻塞的不可靠数据报（携带 `len`、`data`），不经 ARQ 重传 |
+| `0x05` | `WINDOW_UPDATE` | 通用 | 接收窗口额度更新（`stream_id == 0` 为连接级窗口，`> 0` 为单流窗口，携带 `max_offset`） |
+| `0x06` | `PATH_CHALLENGE` | 通用 | 8 字节路径验证质询（用于多套接字建链、端口跳跃与异常 `RST` 后的路径确认） |
+| `0x07` | `PATH_RESPONSE` | 通用 | 原样回显 8 字节 `PATH_CHALLENGE` 载荷，完成双向路径验证 |
+| `0x08` | `CLOSE` | 通用 | 关闭整条连接，携带 `error_code` 与 UTF-8 `reason` |
+| `0x09` | `RETX_ACK` | 仅 `retransmit` | 纯重传模式确认帧（`largest_acked`、`ack_delay_us`、`recv_ranges`）；不触发 ACK |
+| `0x0A` | `FEC_ACK` | 仅 `fec` | 三合一确认帧，分别报告物理接收区间 `recv_ranges`、FEC 恢复区间 `fec_ranges`，以及时延/抖动与秩亏遥测（`d_avg_us`、`d_p95_us`、`rank_deficit`）；不触发 ACK |
+| `0x0B` | `FEC_REPAIR` | 仅 `fec` | GF(2⁸) 随机线性组合修复包，覆盖源序号区间 `first_sn .. first_sn + len`（携带 `seed` 与编码载荷） |
+| `0x0C` | `DIAL_UPDATE` | 仅 `fec` | 运行时轻量更新对端 `dial` 旋钮（单调序号 `seq: u32`、`dial: i8`，范围 `-100..=100`） |
+| `0x0D` | `STOP_SENDING` | 通用 | 接收方通知对端不再读取 `stream_id`（如本地句柄关闭或拒绝超出 `max-streams` 的新流，携带 `error_code`）；对端中止该流发送并回复带 `final_size` 的 `STREAM_RESET`（`0x03`），避免泄漏连接级流控窗口 |
+| `0x0E` | `FEC_FEEDBACK` | 仅 `fec` | 接收方在突发或尾部丢包超出前向修复覆盖时，请求对 `first_sn .. first_sn + len` 补发 `needed` 个新的修复组合；不触发 ACK |
+| `0x11` | `FEC_SOURCE` | 仅 `fec` | 标记受 FEC 保护的源数据包，并携带单向递增的源符号序号 `sn`（从 `0` 起算） |
 
 ### Fake-TCP 外层头与抗 GRO 帧定界
 
@@ -265,6 +289,14 @@ WinDivert 不存在或无法使用时，才会尝试 `ftcp-win.sys`．
 `fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](#fu-wu-duan-pei-zhi)．
 
 默认的自动 FEC 在确认丢包前不发修复包．当 `dial: 0` 且使用 `analytic` 时，如果稀疏流量已出现丢包，发送端会尝试将冗余率提高到 22%，增量受可用带宽限制．如果已有冗余更高则保留原值．出现排队或限速迹象时不再追加．当突发丢包或尾部丢包超出前向修复覆盖能力时，接收端还会通过 `FecFeedback`（`0x0E`）报告窗口缺口，由发送端按历史符号补发差额修复包．
+
+默认 FEC 起速时，首批 ACK 到达的间隔用于限制发送速率。连续两个观察窗口无丢包、无解码缺口且链路没有明显排队或抖动时，发送端会解除这项初始限制。如果已出现排队且实际确认的数据量达到初始窗口，发送端会用该窗口的交付速率约束起速。保守启动、显式设置 `probe-limit-percent` 或采用 `legacy` 时保留原有策略。
+
+非 `legacy` 的 FEC 发送端在连续无损的短请求之后，可能还没有测到可用带宽。如果第一个大窗口出现长串连续丢包，丢包比例达到一半，且没有明显排队或抖动，发送端会按实际交付速率暂时限速，避免额外的冗余包加重过载。
+
+在默认 `analytic` 策略下，大流持续积压时，若按基础 RTT 估算一个重传周期能发送至少两个 FEC 窗口的数据，且链路接近饱和或出现持续排队，发送端可在四个基础重传周期后提前停止主动冗余。低于 3% 丢包的满载流仍可按实测 RTT 提前切换。近期数据报、突发丢包和稀疏小流会阻止提前切换。
+
+若起速阶段就有丢包，且近期丢包基线达到 15%，发送端遇到排队仍会降速，但不会仅因丢包持续高于 15% 就反复按比例降速。丢包超过基线 5 个百分点或检测到限速时，仍采用原有的退让策略。
 
 基础 RTT 超过 360 ms 时，非 `legacy` 的 FEC 控制器会延长默认起速观察期并收紧稳态排队阈值．显式设置的 `fec-max-rounds` 仍然优先．
 

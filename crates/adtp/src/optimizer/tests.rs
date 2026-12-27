@@ -1298,6 +1298,39 @@ fn window(rtt_ms: f64, rate: f64, lost: u64, received: u64) -> UtilityObservatio
     }
 }
 
+#[test]
+fn first_bulk_overrun_after_clean_short_responses_uses_physical_delivery() {
+    let run = |clean_windows, received, burst_len| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(120_000.0);
+        for _ in 0..clean_windows {
+            opt.set_interval_app_limited(true);
+            opt.on_observation(window(120.0, 500_000.0, 0, 48));
+        }
+        assert!(!opt.has_bw_sample);
+        opt.set_interval_app_limited(true);
+        opt.on_observation(UtilityObservation {
+            burst_len,
+            goodput_bps: 15_000_000.0,
+            ..window(120.5, 12_000_000.0, received * 2, received)
+        });
+        opt
+    };
+
+    let opt = run(8, 240, 20.0);
+    assert!(opt.has_bw_sample);
+    assert_eq!(opt.phase, OptPhase::Steady);
+    assert!(opt.policer_cooldown > 0);
+    assert_eq!(opt.p_base, 0.0);
+    assert_eq!(opt.decision().y, 0.0);
+    assert!((12_000_000.0..12_500_000.0).contains(&opt.decision().pacing_rate_bps));
+
+    // A short history, small sample or scattered losses do not identify a bucket.
+    for other in [run(1, 240, 20.0), run(8, 32, 20.0), run(8, 240, 1.5)] {
+        assert!(other.policer_bw_cap_bps.is_none());
+    }
+}
+
 /// Loss on a paced (application-limited) flow is not the overshoot of a push it never made.
 #[test]
 fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
@@ -1459,6 +1492,126 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
         opt.src_pkt_rate = 500.0;
         opt.src_byte_rate = 600_000.0;
     });
+}
+
+#[test]
+fn queued_first_flight_arms_the_startup_brake() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.observe_min_rtt(120_000.0);
+    let flight = opt.overrides.initial_cwnd(opt.startup);
+    assert!(!opt.queued_startup_window(flight));
+    opt.on_startup_ack(1300, false, 160_000, Instant::now());
+    assert!(!opt.queued_startup_window(flight - 1));
+    assert!(opt.queued_startup_window(flight));
+    let decision = opt.on_observation(window(160.0, 12_000_000.0, 0, 1000));
+    assert!(decision.pacing_rate_bps <= 12_000_000.0 * 1.035);
+    assert!(!opt.queued_startup_window(flight));
+}
+
+#[test]
+fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.initial_train.limit = Some(3_000_000);
+    let sample = window(120.0, 3_000_000.0, 0, 270);
+    let first = opt.on_observation(sample);
+    assert!(first.pacing_rate_bps <= 3_150_001.0);
+
+    let limited = |change: fn(&mut UtilityOptimizer)| {
+        let mut guarded = opt.clone();
+        change(&mut guarded);
+        assert!(guarded.on_observation(sample).pacing_rate_bps <= 3_150_001.0);
+    };
+    limited(|o| o.startup_queued = true);
+    limited(|o| o.set_startup(Startup::Conservative));
+    limited(|o| o.overrides.probe_limit_percent = Some(100));
+    limited(|o| o.set_recovery(crate::config::RecoveryPolicy::Legacy, 0.25, true));
+
+    let reopened = opt.on_observation(sample);
+    assert!(reopened.pacing_rate_bps > 3_000_000.0 * 1.08);
+    let delivered = run_lagged_link(&mut opt, 12_000_000.0, 120_000.0, 2, 6);
+    assert!(delivered.iter().any(|&rate| rate >= 11_000_000.0));
+}
+
+#[test]
+fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
+    let mut bulk = UtilityOptimizer::new(0, 1300, 48);
+    bulk.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
+    bulk.d0_us = 120_000.0;
+    bulk.has_bw_sample = true;
+    bulk.bw_est_bps = 12_000_000.0;
+    bulk.src_byte_rate = 11_000_000.0;
+    bulk.app_limited_ema = 0.1;
+    bulk.busy_secs = 1.0;
+    bulk.p_fast = 0.01;
+    bulk.y = 0.04;
+    bulk.refresh_plan();
+    assert_eq!(bulk.decision().y, 0.0);
+
+    let protected = |change: fn(&mut UtilityOptimizer)| {
+        let mut opt = bulk.clone();
+        change(&mut opt);
+        opt.refresh_plan();
+        assert!(opt.decision().y > 0.0);
+    };
+    protected(|opt| opt.busy_secs = 0.3);
+    protected(|opt| opt.src_byte_rate = 5_000_000.0);
+    protected(|opt| opt.last_app_limited = true);
+    protected(|opt| opt.thin_ema = 0.6);
+    protected(|opt| opt.note_datagram_sent(Instant::now()));
+    protected(|opt| opt.l_burst = 3.0);
+    protected(|opt| opt.p_fast = 0.05);
+}
+
+#[test]
+fn standing_queue_drains_more_sharply_on_excess_loss() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.phase = OptPhase::Steady;
+    opt.rtt_count = 10;
+    opt.observe_min_rtt(120_000.0);
+    opt.has_bw_sample = true;
+    opt.push_bw_sample(12_500_000.0);
+    opt.p_base = 0.20;
+    opt.p_slow = 0.20;
+    opt.p_fast = 0.20;
+    opt.startup_min_loss = Some(0.12);
+    opt.x = 0.85;
+    for _ in 0..3 {
+        opt.record_rtt_sample(200_000.0);
+    }
+    let mut surge = opt.clone();
+    let mut clean_start = opt.clone();
+    clean_start.startup_min_loss = Some(0.0);
+    let normal = opt.on_observation(window(200.0, 10e6, 200, 800));
+    let overloaded = surge.on_observation(window(200.0, 10e6, 350, 650));
+    assert!(opt.draining_queue && surge.draining_queue);
+    assert_eq!(normal.x, 0.85);
+    assert!(overloaded.x < normal.x);
+    assert!(clean_start.on_observation(window(200.0, 10e6, 200, 800)).x < normal.x);
+}
+
+#[test]
+fn bulk_can_overlap_retransmission_with_two_coding_windows() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.d0_us = 120_000.0;
+    opt.has_bw_sample = true;
+    opt.bw_est_bps = 1_000_000.0;
+    opt.src_byte_rate = 850_000.0;
+    opt.app_limited_ema = 0.1;
+    opt.busy_secs = 1.0;
+    opt.p_fast = 0.10;
+    opt.y = 0.2;
+    // A standing queue must not make the window count look larger.
+    opt.recent_rtts.push_back(250_000.0);
+    opt.src_pkt_rate = 600.0;
+    assert!(!opt.capacity_limited());
+    opt.src_pkt_rate = 700.0;
+    assert!(opt.capacity_limited());
+    opt.src_byte_rate = 500_000.0;
+    assert!(!opt.capacity_limited());
+    opt.last_unqueued = false;
+    assert!(opt.capacity_limited());
+    opt.note_datagram_sent(Instant::now());
+    assert!(!opt.capacity_limited());
 }
 
 /// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.

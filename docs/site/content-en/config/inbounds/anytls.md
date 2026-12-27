@@ -31,7 +31,7 @@ inbounds:
       - password: '<password>'                  # Required
       # - user: alice                           # Or refer to the top-level users
     # allow-udp: true                           # Relay UDP. Default: true
-    # tfo: false                                # TCP Fast Open. Default: false
+    # tfo: false                                # TCP Fast Open (true / false / auto). Default: false
     # fallback: '127.0.0.1:8080'                # Receives connections with a wrong password. Default: closed
     # fallback-for-alpn:                        # Fallback by ALPN. Needs tls
     #   h2: '127.0.0.1:8081'
@@ -42,7 +42,7 @@ inbounds:
       # alpn: [h2, http/1.1]                      # Default: not negotiated
 ```
 
-An AnyTLS inbound. It listens on TCP.
+An AnyTLS inbound. It listens on TCP. For the protocol, see [AnyTLS](/docs/protocols/anytls/).
 
 **`name`**: `string`
 
@@ -72,9 +72,9 @@ Whether to enable UDP. Default value is `true`.
 
 The server certificates. Without them the connection is not encrypted, so omit them only behind a program that already handles TLS.
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-Whether to enable TCP Fast Open. Default value is `false`.
+Whether to enable TCP Fast Open. Default value is `false`. `auto` enables it where the platform supports it. Clients decide whether to use it.
 
 **`tcp-congestion`**: [`object`](/docs/config/outbounds/vless/#transport-config-tcp-congestion)
 

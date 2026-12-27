@@ -607,6 +607,15 @@ mod tests {
             }
         }
         if !overflowed {
+            let in_ci = std::env::var_os("CI").is_some_and(|v| {
+                let s = v.to_string_lossy();
+                let t = s.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            });
+            assert!(
+                !in_ci,
+                "could not provoke ENOBUFS on this kernel; silent skip is forbidden when CI is set"
+            );
             eprintln!("could not provoke ENOBUFS on this kernel; skipping");
             return;
         }

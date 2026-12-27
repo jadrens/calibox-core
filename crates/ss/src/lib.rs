@@ -411,12 +411,15 @@ pub async fn prepare_with_options(
             let (listener, udp_bind_addr, external_guard) = if server_plugin.is_external() {
                 let internal_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
                 let listener =
-                    tfo::bind_listener(internal_listen, config.transport.tfo, None).await?;
+                    tfo::bind_listener(internal_listen, config.transport.tfo.for_listener(), None)
+                        .await?;
                 let internal_addr = listener.local_addr()?;
                 let guard = server_plugin.spawn_external(listen, internal_addr)?;
                 (listener, listen, guard)
             } else {
-                let listener = tfo::bind_listener(listen, config.transport.tfo, interface).await?;
+                let listener =
+                    tfo::bind_listener(listen, config.transport.tfo.for_listener(), interface)
+                        .await?;
                 let addr = listener.local_addr()?;
                 (listener, addr, None)
             };
@@ -748,5 +751,40 @@ mod tests {
         assert_eq!(client.peer_addr()?, addr);
         assert_eq!(server.local_addr()?, addr);
         Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let mut address = data;
+        let _ = poll_once(calibox_transport::AddressFormat::SOCKS.read(&mut address));
+
+        for with_addr in [false, true] {
+            let mut rest = data;
+            for _ in 0..16 {
+                match uot::try_parse_frame(rest, with_addr) {
+                    Ok(Some((consumed, _, _))) if consumed > 0 && consumed <= rest.len() => {
+                        rest = &rest[consumed..];
+                    }
+                    _ => break,
+                }
+            }
+        }
     }
 }

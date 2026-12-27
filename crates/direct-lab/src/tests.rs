@@ -74,7 +74,7 @@ fn parse_records(bytes: &[u8]) -> Vec<([u8; 2], Vec<u8>)> {
 #[test]
 fn config_parses_all_positions_and_rejects_invalid_values() {
     let def = DirectLabOptions::default();
-    assert!(!def.tfo);
+    assert!(!def.tfo.enabled());
     assert!(def.happy_eyeballs.enable);
     assert!(!def.tls_record_clienthello_split.enable);
     assert_eq!(
@@ -206,7 +206,7 @@ fn config_parses_all_positions_and_rejects_invalid_values() {
     )
     .unwrap();
     full.validate().unwrap();
-    assert!(full.tfo);
+    assert!(full.tfo.enabled());
     assert!(full.tls_record_clienthello_split.heterogeneous_version);
     assert!(!full.tls_record_clienthello_split.split_write);
     assert_eq!(full.tls_record_clienthello_split.write_delay_ms, 10);

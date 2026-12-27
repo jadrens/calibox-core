@@ -282,3 +282,53 @@ impl Handler for Outbound {
         .context("SOCKS5 UDP timeout")?
     }
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+    use hyper::{
+        HeaderMap,
+        header::{HeaderName, HeaderValue},
+        http::uri::Authority,
+    };
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let mut slice = data;
+        let _ = poll_once(socks::read_target(&mut slice));
+        let _ = poll_once(socks::unpack_udp(data));
+
+        if let Ok(s) = std::str::from_utf8(data) {
+            if let Ok(auth) = s.parse::<Authority>() {
+                let _ = http::destination(&auth, None);
+                let _ = http::destination(&auth, Some(80));
+            }
+            let mut headers = HeaderMap::new();
+            for line in s.lines().take(16) {
+                if let Some((k, v)) = line.split_once(':')
+                    && let (Ok(name), Ok(val)) = (
+                        k.trim().parse::<HeaderName>(),
+                        HeaderValue::from_str(v.trim()),
+                    )
+                {
+                    headers.append(name, val);
+                }
+            }
+            let mut h2 = headers.clone();
+            http::strip_hop_headers(&mut headers, false);
+            http::strip_hop_headers(&mut h2, true);
+        }
+    }
+}

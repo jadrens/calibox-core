@@ -62,7 +62,7 @@ async fn run_controller(
 | `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 `level` 过滤（省略时默认取当前运行态 `log-level`），内存提供 `inuse` 和 `oslimit` |
 | `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析和引导缓存，保留 Fake-IP 租约 |
 | `PUT /configs`、`POST /restart` | 加载配置、进程内重启（响应附带 `Connection: close`） |
-| `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501（响应附带 `Connection: close`） |
+| `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从当前配置的更新源下载并校验（`core` 与 `ui` 的源在启动时固定），缺少对应更新源时返回 501（响应附带 `Connection: close`） |
 | `GET /rules` | `{"rules":[...]}` |
 | `GET /connections` | HTTP 返回一次快照，WebSocket 持续推送。`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探域名，未命中时为空字符串 |
 | `DELETE /connections`、`DELETE /connections/{id}` | 关闭全部或单条连接 |

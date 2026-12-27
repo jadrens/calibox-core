@@ -1,9 +1,15 @@
 ---
 title: Hysteria 2
 sidebar_position: 3
+section: proxy
+level: L4UT
 ---
 
 # Hysteria 2
+
+Hysteria 2 is a loss-tolerant proxy protocol based on QUIC, usually used to get more out of poor links with high packet loss. When both ends set their bandwidth, it uses Brutal congestion control, which sends at the configured rate instead of slowing down sharply on loss as traditional algorithms do.
+
+All of its traffic runs over UDP. Networks in mainland China often apply heavy QoS limits to UDP, which often shows up as connections that drop from time to time. Sustained heavy UDP traffic can also be mistaken for a DDoS attack by the server provider, whose protection may then throttle the server or cut it off for a while. For these reasons it is often kept as a backup, next to a protocol based on TCP.
 
 ## Definition
 
@@ -29,7 +35,7 @@ Hysteria 2 (`calibox-hy2`) is a proxy protocol over QUIC / HTTP/3, built on `xra
 
 ## Core Mechanisms
 
-**Brutal congestion control** uses 1024-base rates with a minimum of `0.5 Mbps`.
+**Brutal congestion control** uses SI 1000-base bit rates (`1 Mbps = 125000 B/s`, or `kibps` / `mibps` / `gibps` for 1024-base) with a minimum of `65536 B/s` (about `525 kbps`).
 
 - `brutal` paces at `min(local up, peer down)`. If a rate is missing, auto, or 0, it falls back to BBR.
 - `force-brutal` ignores the peer `down`.

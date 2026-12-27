@@ -44,7 +44,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-tls-client -->
         # alpn: [h2, http/1.1]                      # Default: none
-        # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 ```yaml typical ws
@@ -62,7 +62,7 @@ tag: outbounds
       type: ws
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 ```yaml typical wss
@@ -82,7 +82,7 @@ tag: outbounds
       type: wss
       config:
         <!-- quote: yaml-ws -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
         tls:                                          # Default: {}
           <!-- quote: yaml-tls-client -->
           # alpn: [http/1.1]                          # Default: none
@@ -106,7 +106,7 @@ tag: outbounds
       config:
         <!-- quote: yaml-xhttp-common -->
         <!-- quote: yaml-xhttp-client -->
-        # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
         tls:                                          # Default: none, plain HTTP
           <!-- quote: yaml-tls-client -->
           alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -176,10 +176,10 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
-Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
+Connects to a VLESS server. See [VLESS](/docs/protocols/vless/) and [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
 **`name`**: `string`
 
@@ -276,9 +276,11 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*`:
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 Whether to enable TCP Fast Open. Effective on Linux and Android; other platforms warn once and fall back to plain TCP. Default value is `false`.
+
+`auto`: TCP Fast Open is tried first. If a SYN with data gets lost, or no answer follows, it is paused for this server and the next connections use plain TCP. The pause starts at 10 minutes, doubles with each failure and ends when the network changes. Some networks drop a SYN with data, and with `true` connections then time out.
 
 ### `type: reality`
 
@@ -358,7 +360,7 @@ transport:
   config:
     <!-- quote: yaml-tls-client -->
     # alpn: [h2, http/1.1]                      # Default: none
-    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`server-name`**: `string`
@@ -399,7 +401,7 @@ transport:
   type: ws
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`path`**: `string`
@@ -434,7 +436,7 @@ transport:
   type: wss
   config:
     <!-- quote: yaml-ws -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
     tls:                                          # Default: {}
       <!-- quote: yaml-tls-client -->
       # alpn: [http/1.1]                          # Default: none
@@ -463,7 +465,7 @@ transport:
   config:
     <!-- quote: yaml-xhttp-common -->
     <!-- quote: yaml-xhttp-client -->
-    # tfo: false                                  # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                  # TCP Fast Open (true / false / auto), Linux and Android. Default: false
     tls:                                          # Default: none, plain HTTP
       <!-- quote: yaml-tls-client -->
       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]

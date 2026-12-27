@@ -5,17 +5,18 @@ calibox-core is free software: you can redistribute it and/or modify it under th
 GNU General Public License as published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version. It comes without any warranty. See LICENSE.
 
-It contains code of other authors, listed in README.md and in the THIRD-PARTY.md files. Their
+It contains code of other authors, listed in the THIRD-PARTY.md files. Their
 copyright notices and license texts are kept next to that code and must stay there.
 
 
-Optional feature `tsubasa`: no commercial use
+Released packages and the feature `tsubasa`: no commercial use
 
 crates/tsubasa is adapted from https://github.com/AFK-in-RL/tsubasa and is not covered by the GNU
 General Public License. Its license is the PolyForm Noncommercial License 1.0.0, see
-crates/tsubasa/LICENSE and crates/tsubasa/NOTICE. Normal builds do not contain it.
+crates/tsubasa/LICENSE and crates/tsubasa/NOTICE. Packages released after
+alpha-v0.1.0 contain it. A build from source contains it only with `--features tsubasa`.
 
-A build with `--features tsubasa` contains that code, so it must not be used for any commercial
+A program that contains that code must not be used for any commercial
 purpose, including paid services, without permission from the author of tsubasa.
 
 Additional permission under section 7 of the GNU General Public License, version 3: you may

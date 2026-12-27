@@ -130,6 +130,35 @@ where
     }
 }
 
+pub fn parse_bit_rate(input: &str) -> Result<u64> {
+    let (num_str, unit) = split_num_unit(input)?;
+    if let Some(scale) = bit_rate_unit_scale(if unit.is_empty() { "bps" } else { &unit }) {
+        return scale_to_bytes(num_str, scale, true);
+    }
+    if let Some(byte_unit) = unit
+        .strip_suffix("/sec")
+        .or_else(|| unit.strip_suffix("/s"))
+        .map(str::trim_end)
+        && !matches!(byte_unit, "k" | "m" | "g" | "t")
+        && let Some(scale) = byte_unit_scale(byte_unit)
+    {
+        return scale_to_bytes(num_str, scale, false);
+    }
+    anyhow::bail!("unsupported bit rate unit '{unit}'")
+}
+
+pub fn deserialize_opt_bit_rate<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match NumOrStr::deserialize(deserializer)? {
+        NumOrStr::Num(v) => Ok(Some(v)),
+        NumOrStr::Str(s) => parse_bit_rate(&s).map(Some).map_err(D::Error::custom),
+    }
+}
+
 pub fn deserialize_opt_byte_rate<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>

@@ -1,0 +1,82 @@
+[package]
+name = "calibox-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+calibox-adtp = { path = "../crates/adtp" }
+calibox-convert = { path = "../crates/convert" }
+calibox-dirtls = { path = "../crates/dirtls" }
+calibox-dns = { path = "../crates/dns" }
+calibox-hy2 = { path = "../crates/hy2" }
+calibox-link = { path = "../crates/link" }
+calibox-proxy = { path = "../crates/proxy" }
+calibox-reality = { path = "../crates/reality" }
+calibox-route = { path = "../crates/route" }
+calibox-sniffer = { path = "../crates/sniffer" }
+calibox-ss = { path = "../crates/ss" }
+calibox-tun = { path = "../crates/tun" }
+
+[[bin]]
+name = "reality_tls"
+path = "fuzz_targets/reality_tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dirtls_wire"
+path = "fuzz_targets/dirtls_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "adtp_wire"
+path = "fuzz_targets/adtp_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "faketcp_packet"
+path = "fuzz_targets/faketcp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sniffer"
+path = "fuzz_targets/sniffer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_packet"
+path = "fuzz_targets/dns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "convert_sub"
+path = "fuzz_targets/convert_sub.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_wire"
+path = "fuzz_targets/proxy_wire.rs"
+test = false
+doc = false
+bench = false

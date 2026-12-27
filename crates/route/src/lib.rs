@@ -570,3 +570,18 @@ impl Compiler<'_, '_> {
         Ok(rules)
     }
 }
+
+#[doc(hidden)]
+pub mod fuzz {
+    use super::*;
+
+    pub fn fuzz_rule(text: &str) {
+        let mut parser = parser::Parser::new(Path::new("/nonexistent"), RoutePerf::default());
+        for line in text.lines().take(32) {
+            let _ = parse_slot_directive(line);
+            let _ = parser.rule(line);
+            let _ = parser.condition(line);
+            let _ = parser.set_entry(line);
+        }
+    }
+}

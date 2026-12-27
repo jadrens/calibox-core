@@ -20,7 +20,7 @@ tag: inbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -41,7 +41,7 @@ tag: inbounds
       type: tcp-plug-obfs
       config:
         mode: http                            # http | tls. Default: http
-        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -72,7 +72,7 @@ tag: inbounds
         tls: false                            # Default: false
         # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
         # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
-        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -228,9 +228,9 @@ For plugins, `config` can also be a SIP003 string separated by semicolons.
 
 This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
-Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
+Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`. `auto` enables it where the platform supports it. Clients decide whether to use it.
 
 ### `type: tcp-plug-obfs`
 
@@ -239,7 +239,7 @@ transport:
   type: tcp-plug-obfs
   config:
     mode: http                            # http | tls. Default: http
-    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`mode`**: `string`
@@ -270,7 +270,7 @@ transport:
     tls: false                            # Default: false
     # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
     # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
-    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`host`**: `string`

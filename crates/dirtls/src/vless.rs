@@ -131,11 +131,19 @@ pub(crate) type StandardRetryFn = Box<
 type StandardRetryFut = Pin<Box<dyn Future<Output = Result<calibox_transport::Stream>> + Send>>;
 
 const MAX_ZERO_RTT_REPLAY: usize = 65536;
+const EARLY_DATA_COALESCE_DELAY: Duration = Duration::from_millis(20);
+
+enum CoalesceState {
+    Idle,
+    Waiting(Pin<Box<tokio::time::Sleep>>),
+    Flushing,
+}
 
 pub(crate) struct StandardClientStream {
     inner: calibox_transport::Stream,
     state: ResponseHeaderState,
     pending_write: Vec<u8>,
+    coalesce: CoalesceState,
     retry: Option<StandardRetryFn>,
     replay_buf: Vec<u8>,
     reconnecting: Option<StandardRetryFut>,
@@ -154,6 +162,7 @@ impl StandardClientStream {
                 filled: 0,
             },
             pending_write,
+            coalesce: CoalesceState::Idle,
             retry,
             replay_buf: Vec::new(),
             reconnecting: None,
@@ -205,6 +214,26 @@ impl AsyncRead for StandardClientStream {
         'outer: loop {
             if this.reconnecting.is_some() {
                 ready!(this.poll_reconnecting(cx))?;
+            }
+            // When 0-RTT WebSocket early-data defers the VLESS header until the first
+            // client write, server-first protocols (SSH/SMTP/MySQL) never write before
+            // reading the greeting. Bound coalescing to EARLY_DATA_COALESCE_DELAY so the
+            // VLESS header and WS upgrade still flush cleanly on server-first streams.
+            if !this.pending_write.is_empty() || matches!(this.coalesce, CoalesceState::Flushing) {
+                if matches!(this.coalesce, CoalesceState::Idle) {
+                    this.coalesce = CoalesceState::Waiting(Box::pin(tokio::time::sleep(
+                        EARLY_DATA_COALESCE_DELAY,
+                    )));
+                }
+                if let CoalesceState::Waiting(timer) = &mut this.coalesce {
+                    ready!(timer.as_mut().poll(cx));
+                    this.coalesce = CoalesceState::Flushing;
+                }
+                if matches!(this.coalesce, CoalesceState::Flushing) {
+                    ready!(this.poll_drain_pending(cx))?;
+                    ready!(Pin::new(this.inner.as_mut()).poll_flush(cx))?;
+                    this.coalesce = CoalesceState::Idle;
+                }
             }
             match &mut this.state {
                 ResponseHeaderState::Header { buf, filled } => {
@@ -313,6 +342,7 @@ impl AsyncWrite for StandardClientStream {
                 }
                 if n >= prefix_len {
                     this.pending_write.clear();
+                    this.coalesce = CoalesceState::Idle;
                     let app_written = n - prefix_len;
                     if this.retry.is_some() && app_written > 0 {
                         if this.replay_buf.len() + app_written <= MAX_ZERO_RTT_REPLAY {
@@ -349,6 +379,7 @@ impl AsyncWrite for StandardClientStream {
             ready!(this.poll_reconnecting(cx))?;
         }
         ready!(this.poll_drain_pending(cx))?;
+        this.coalesce = CoalesceState::Idle;
         Pin::new(this.inner.as_mut()).poll_flush(cx)
     }
 
@@ -358,6 +389,7 @@ impl AsyncWrite for StandardClientStream {
             ready!(this.poll_reconnecting(cx))?;
         }
         ready!(this.poll_drain_pending(cx))?;
+        this.coalesce = CoalesceState::Idle;
         Pin::new(this.inner.as_mut()).poll_shutdown(cx)
     }
 }
@@ -1417,6 +1449,25 @@ mod addons_tests {
         s_bad.write_all(&[END, 0, 1, 0, 0, CONTINUE]).await?;
         let mut bad_reader = Reader::new(c_bad, id, true);
         assert!(bad_reader.read().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_pending_write_flushes_on_server_first_read() -> Result<()> {
+        let (client, mut server) = duplex(1024);
+        let mut client =
+            StandardClientStream::with_options(Box::new(client), b"header".to_vec(), None);
+        let server = tokio::spawn(async move {
+            let mut header = [0u8; 6];
+            server.read_exact(&mut header).await?;
+            assert_eq!(&header, b"header");
+            server.write_all(b"\0\0SSH-2.0").await?;
+            Ok::<_, anyhow::Error>(server)
+        });
+        let mut banner = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut banner)).await??;
+        assert_eq!(&banner, b"SSH-2.0");
+        server.await??;
         Ok(())
     }
 }

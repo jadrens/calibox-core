@@ -1,11 +1,17 @@
 ---
 title: LFP
 sidebar_position: 5
+section: proxy
+level: L3
 ---
 
 # LFP
 
-LFP carries IP packets over a reliable byte stream. It is the same kind of protocol as VLESS: it only identifies the user, and leaves encryption and camouflage to the `transport` around it.
+LFP is an extremely lightweight proxy protocol at L3, the network layer. It carries IP packets over a reliable byte stream and can be wrapped in another transport. It usually adds only 1 byte to each packet. Like VLESS, it only identifies the user, and leaves encryption and camouflage to the `transport` around it.
+
+LFP was designed to resist proxy detection. Through an ordinary proxy, a website measures different delays for the TCP and TLS handshakes, and can tell from this that the visitor uses a proxy. LFP keeps the two the same.
+
+> Note: Over a reliable transport such as TCP, LFP runs into the TCP-in-TCP problem: after packet loss, both the inner and the outer layer retransmit, so delay goes up and speed goes down. LFP keeps its [queues short](#queues) to reduce this, but cannot remove it, so it may perform poorly on links with high packet loss.
 
 ## The problem it solves
 

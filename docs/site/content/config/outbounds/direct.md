@@ -20,7 +20,7 @@ outbounds:
   - name: DIRECT                                # 名称，不能重复，DIRECT 覆盖内置节点．必填
     type: direct                                # 必填
     <!-- quote: yaml-bind -->
-    # tfo: false                                # TCP Fast Open，仅 Linux 和 Android．默认：false
+    # tfo: false                                # TCP Fast Open（true / false / auto），仅 Linux 和 Android．默认：false
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # 默认：系统设置
@@ -53,9 +53,11 @@ outbounds:
 
 覆盖进程级的 `SO_MARK`．可选．取值范围为 `1–2147483647`．
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 是否启用 TCP Fast Open．默认为 `false`．在 Linux 和 Android 上使用 `TCP_FASTOPEN_CONNECT`．
+
+`auto`：先尝试 TCP Fast Open．带数据的 SYN 丢失，或之后收不到回应时，暂停对该服务器使用，后续连接改用普通 TCP．暂停从 10 分钟开始，每次失败加倍，切换网络后重新尝试．有些网络会丢弃带数据的 SYN，此时 `true` 会使连接超时．
 
 **`happy-eyeballs`**: [`object`](#happy-eyeballs)
 

@@ -20,7 +20,7 @@ outbounds:
   - name: DIRECT                                # Unique name. DIRECT replaces the built-in one. Required
     type: direct                                # Required
     <!-- quote: yaml-bind -->
-    # tfo: false                                # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                                # TCP Fast Open (true / false / auto), Linux and Android. Default: false
     <!-- quote: yaml-happy-eyeballs -->
 
     # tcp-congestion:                       # Default: the OS setting
@@ -53,9 +53,11 @@ When only one address family is configured, targets of the other family fail wit
 
 The `SO_MARK` of this outbound, which overrides the process-level mark. Optional. The valid range is `1–2147483647`.
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 Whether to enable `TCP_FASTOPEN_CONNECT`. Default value is `false`. Linux and Android only.
+
+`auto`: TCP Fast Open is tried first. If a SYN with data gets lost, or no answer follows, it is paused for this server and the next connections use plain TCP. The pause starts at 10 minutes, doubles with each failure and ends when the network changes. Some networks drop a SYN with data, and with `true` connections then time out.
 
 **`happy-eyeballs`**: [`object`](#happy-eyeballs)
 

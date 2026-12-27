@@ -14,6 +14,8 @@ export type FormattedConn = {
   chainGroup: string;
   /** 完整代理链，由外向内每一跳 */
   chainsFull: string;
+  /** 原始 chains 快照（叶子在前），用于零分配检测 trans-conn 热迁移后的实时链路变更 */
+  rawChains?: readonly string[];
   /** Direct / Proxy / Reject */
   outboundType: string;
   rule: string;
@@ -51,3 +53,6 @@ export const connectionsTotalState = atom<{ download: number; upload: number }>(
 
 // 最大已关闭连接数量限制
 export const MAX_CLOSED_CONNECTIONS = 100;
+
+// 当前连接流绑定的后端标识，用于跨后端切换时隔离快照，避免旧后端连接被误判为已关闭
+export const connectionsBackendKeyAtom = atom<string | null>(null);

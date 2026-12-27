@@ -17,7 +17,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．普通 HTTP 请求逐个选路．认证失败时返回 `407`．拨号失败时返回 `502`，不会改为直连．
+HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．普通 HTTP 请求逐个选路．认证失败时返回 `407`．拨号失败时返回 `502`，不会改为直连．协议介绍见 [HTTP](/docs/protocols/http/)．
 
 **`name`**: `string`
 

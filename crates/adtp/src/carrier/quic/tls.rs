@@ -299,8 +299,12 @@ impl ServerHello {
 
     /// `None` for a message we could not make ourselves.
     pub(super) fn parse(message: Vec<u8>) -> Option<Self> {
+        if message.len() > 4096 {
+            return None;
+        }
         let fields = message.strip_prefix(&[2])?.get(3 + 2 + 32..)?;
-        if message[Self::RANDOM].starts_with(&Self::RETRY) {
+        let declared = u32::from_be_bytes([0, message[1], message[2], message[3]]) as usize;
+        if declared + 4 != message.len() || message[Self::RANDOM].starts_with(&Self::RETRY) {
             return None;
         }
         let mut rest = fields;
@@ -308,6 +312,7 @@ impl ServerHello {
         take_type(&mut rest)?;
         rest = rest.strip_prefix(&[0])?;
         let mut extensions = take16(&mut rest)?;
+        rest.is_empty().then_some(())?;
         let mut found = None;
         while !extensions.is_empty() {
             let ty = take_type(&mut extensions)?;
@@ -317,7 +322,8 @@ impl ServerHello {
                 let after = rest.len() + extensions.len();
                 let group = take_type(&mut body)?;
                 let key = take16(&mut body)?;
-                let end = message.len() - after - body.len();
+                body.is_empty().then_some(())?;
+                let end = message.len() - after;
                 found = Some((group, end - key.len()..end));
             }
         }
@@ -469,5 +475,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn server_hello_rejects_trailing_garbage_and_mismatched_lengths() {
+        let mut valid = ServerHello::usual().draw(&mut StdRng::seed_from_u64(99));
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert_eq!(ServerHello::parse(trailing), None);
+
+        // Shrink handshake declared length by 2 while keeping buffer length unchanged.
+        let bad_len = (valid.len() as u32 - 6).to_be_bytes();
+        valid[1..4].copy_from_slice(&bad_len[1..]);
+        assert_eq!(ServerHello::parse(valid), None);
     }
 }

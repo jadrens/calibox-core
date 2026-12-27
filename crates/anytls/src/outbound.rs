@@ -49,9 +49,6 @@ impl Outbound {
     }
 
     fn build(config: Proxy, name: String, upstream: Upstream) -> Result<Self> {
-        if config.tfo {
-            bail!("tcp_fast_open is not supported with anytls outbound");
-        }
         if config.server.is_empty() || config.port == 0 {
             bail!("anytls outbound requires non-empty server and non-zero port");
         }
@@ -69,7 +66,7 @@ impl Outbound {
             .context("invalid anytls tls server-name / SNI")?;
 
         let connect_opts = ConnectOptions {
-            tfo: false,
+            tfo: config.tfo,
             happy_eyeballs: config.happy_eyeballs.resolve(),
             congestion: config
                 .congestion
@@ -99,15 +96,16 @@ impl Outbound {
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Stream>> + Send>>
         });
 
-        let min_timer = std::time::Duration::from_secs(5);
-        let check_interval = match config.idle_session_check_interval {
-            Some(d) if d > min_timer => d,
-            _ => DEFAULT_IDLE_CHECK_INTERVAL,
-        };
-        let idle_timeout = match config.idle_session_timeout {
-            Some(d) if d > min_timer => d,
-            _ => DEFAULT_IDLE_TIMEOUT,
-        };
+        let check_interval = config
+            .idle_session_check_interval
+            .unwrap_or(DEFAULT_IDLE_CHECK_INTERVAL);
+        if check_interval.is_zero() {
+            bail!("anytls outbound idle-session-check-interval must be greater than 0");
+        }
+        let idle_timeout = config.idle_session_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
+        if idle_timeout.is_zero() {
+            bail!("anytls outbound idle-session-timeout must be greater than 0");
+        }
         let metadata = config
             .client_metadata
             .clone()

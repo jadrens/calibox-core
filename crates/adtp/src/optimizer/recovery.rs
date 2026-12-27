@@ -218,13 +218,31 @@ impl UtilityOptimizer {
             (Some(_), None) => true,
             _ => false,
         };
-        if datagrams_active {
-            let cap = self.bw_est_bps * (1.0 - self.effective_loss()).max(0.2);
-            if !self.has_bw_sample || self.src_byte_rate < 0.75 * cap {
-                return false;
-            }
+        let loss = self.effective_loss();
+        let cap = self.bw_est_bps * (1.0 - loss).max(0.2);
+        let near_capacity = self.has_bw_sample && self.src_byte_rate >= 0.75 * cap;
+        if datagrams_active && !near_capacity {
+            return false;
         }
         let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
+        // On a full reliable stream a small repair share makes T_arq / y very
+        // long. Once several recovery cycles overlap, ARQ can run alongside
+        // new data. Keep the normal tail budget for bursts and mixed traffic.
+        // A standing queue lengthens the measured RTT. It cannot increase
+        // the number of coding windows that fit on the unqueued path.
+        let base_arq = 1.25 * self.d0_us / 1_000_000.0;
+        let bulk = self.has_bw_sample
+            && self.src_pkt_rate * base_arq >= 2.0 * f64::from(self.window_k)
+            && (near_capacity || !self.last_unqueued)
+            && self.busy_secs >= 4.0 * base_arq;
+        if self.recovery == RecoveryPolicy::Analytic
+            && !datagrams_active
+            && !self.last_app_limited
+            && self.l_burst < 2.0
+            && (bulk || (near_capacity && loss < 0.03 && self.busy_secs >= 4.0 * t_arq))
+        {
+            return true;
+        }
         self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)
     }
 

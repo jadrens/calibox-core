@@ -5,7 +5,7 @@ sidebar_position: 5
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 28 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Target`、`Stream`、`Handler`、`Upstream`）定义在 `crates/core` 中．
+`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 34 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Target`、`Stream`、`Handler`、`Upstream`）定义在 `crates/core` 中．
 
 核心的启动步骤，以及连接和 DNS 查询的处理顺序，见[启动与流量处理顺序](/docs/other/flow/)．
 
@@ -14,7 +14,7 @@ sidebar_position: 5
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
 | L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows 套接字、进程查询与系统代理，TUN，HTTP 与 SOCKS5，DNS，HY2，ADTP，WireGuard，Tailscale，eBPF 加载，拥塞控制与进程查找，`direct-lab`，Chrome 的 QUIC 握手 |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-tsubasa`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-kernel-module`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows 套接字、进程查询与系统代理，TUN，HTTP 与 SOCKS5，DNS，Chrome 的 QUIC 握手，HY2，TUIC，AnyTLS，ADTP，可选 `tsubasa` 协议，WireGuard，Tailscale，eBPF 加载，拥塞控制、Android 内核拥塞控制模块加载与进程查找，`direct-lab` |
 | L2 配置与复合协议 | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss`, `calibox-lfp` | 15 块 YAML 模型、共用的传输层（TLS、WebSocket、XHTTP、`adtp-*`）、VLESS/DirTLS、SS/SS2022、LFP |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |

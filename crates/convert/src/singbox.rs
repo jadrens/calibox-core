@@ -182,10 +182,8 @@ fn convert_outbound(
     {
         p.insert("udp".to_owned(), json!(false));
     }
-    if matches!(kind, "vless" | "shadowsocks") {
+    if matches!(kind, "vless" | "shadowsocks" | "anytls") {
         copy(src, "tcp_fast_open", &mut p, "tfo");
-    } else if kind == "anytls" && yaml_bool(src.get("tcp_fast_open")) == Some(true) {
-        return Err("tcp_fast_open is not supported with anytls outbound".to_owned());
     }
     if object(src, "multiplex").is_some_and(|m| {
         yaml_bool(m.get("enabled")) == Some(true) && yaml_bool(m.get("padding")) == Some(true)
@@ -545,7 +543,7 @@ fn convert_route_rule(
         ));
         return false;
     };
-    match condition(rule, state, b, 0) {
+    match condition(rule, state, b, 0, &mut { MAX_RULE_NODES }) {
         Ok(expr) => {
             b.rules.extend(expr.rules(&target, state.resolve));
             expr == Expr::Any
@@ -558,20 +556,26 @@ fn convert_route_rule(
 }
 
 const MAX_DEPTH: usize = 32;
+const MAX_RULE_NODES: usize = 16_384;
 
 fn condition(
     rule: &Object,
     state: &Routing<'_>,
     b: &Builder<'_>,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Expr, String> {
     if depth > MAX_DEPTH {
         return Err("rules are nested too deeply".to_owned());
     }
+    if *budget == 0 {
+        return Err("rule expansion exceeds complexity limit".to_owned());
+    }
+    *budget -= 1;
     let expr = if text(rule, "type") == Some("logical") {
         let mut parts = Vec::new();
         for item in array(rule, "rules").iter().filter_map(Value::as_object) {
-            parts.push(condition(item, state, b, depth + 1)?);
+            parts.push(condition(item, state, b, depth + 1, budget)?);
         }
         if parts.is_empty() {
             return Err("logical rule without conditions".to_owned());
@@ -582,7 +586,7 @@ fn condition(
             _ => return Err("logical rule without a mode".to_owned()),
         }
     } else {
-        default_condition(rule, state, b, depth)?
+        default_condition(rule, state, b, depth, budget)?
     };
     if yaml_bool(rule.get("invert")) == Some(true) && expr != Expr::Any {
         return Ok(Expr::Not(Box::new(expr)));
@@ -597,6 +601,7 @@ fn default_condition(
     state: &Routing<'_>,
     b: &Builder<'_>,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Expr, String> {
     let mut destination = Vec::new();
     let mut source = Vec::new();
@@ -665,7 +670,7 @@ fn default_condition(
                     return Err("rule sets matching the source IP are not supported".to_owned());
                 }
                 for tag in &items {
-                    destination.push(rule_set(tag, state, b, depth)?);
+                    destination.push(rule_set(tag, state, b, depth, budget)?);
                 }
             }
             "source_geoip" => source.extend(each(&|v| Expr::atom("SRC-GEOIP", rule::geoip(v)))?),
@@ -719,7 +724,13 @@ fn default_condition(
     Ok(Expr::all(parts))
 }
 
-fn rule_set(tag: &str, state: &Routing<'_>, b: &Builder<'_>, depth: usize) -> Result<Expr, String> {
+fn rule_set(
+    tag: &str,
+    state: &Routing<'_>,
+    b: &Builder<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Expr, String> {
     let set = state
         .sets
         .get(tag)
@@ -727,7 +738,7 @@ fn rule_set(tag: &str, state: &Routing<'_>, b: &Builder<'_>, depth: usize) -> Re
     if text(set, "type").unwrap_or("inline") == "inline" {
         let mut parts = Vec::new();
         for rule in array(set, "rules").iter().filter_map(Value::as_object) {
-            parts.push(condition(rule, state, b, depth + 1)?);
+            parts.push(condition(rule, state, b, depth + 1, budget)?);
         }
         if parts.is_empty() {
             return Err(format!("rule set {tag:?} is empty"));
@@ -906,5 +917,47 @@ fn convert_misc(config: &Object, b: &mut Builder<'_>) {
     if find_process == Some(true) {
         b.clash
             .insert("find-process-mode".to_owned(), json!("always"));
+    }
+}
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use crate::{Format, Options, convert};
+
+    #[test]
+    fn exponential_inline_rule_set_dag_is_bounded() {
+        let mut rule_sets = Vec::new();
+        for i in 0..20 {
+            let next = format!("s{}", i + 1);
+            rule_sets.push(serde_json::json!({
+                "tag": format!("s{i}"),
+                "type": "inline",
+                "rules": [
+                    { "rule_set": [next.clone(), next.clone(), next.clone(), next] }
+                ]
+            }));
+        }
+        rule_sets.push(serde_json::json!({
+            "tag": "s20",
+            "type": "inline",
+            "rules": [{ "domain": ["example.com"] }]
+        }));
+        let doc = serde_json::json!({
+            "outbounds": [{
+                "type": "shadowsocks",
+                "tag": "hk",
+                "server": "192.0.2.1",
+                "server_port": 8388,
+                "method": "aes-128-gcm",
+                "password": "secret"
+            }],
+            "route": {
+                "rule_set": rule_sets,
+                "rules": [{ "rule_set": "s0", "outbound": "hk" }]
+            }
+        });
+        let raw = serde_json::to_string(&doc).unwrap();
+        let converted = convert(&raw, Some(Format::SingBox), &Options::default()).unwrap();
+        assert!(!converted.warnings.is_empty());
     }
 }

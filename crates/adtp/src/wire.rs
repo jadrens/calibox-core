@@ -86,36 +86,38 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {
 }
 
 fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16> {
-    if *pos + 2 > buf.len() {
-        return Err(AdtpError::Wire("unexpected EOF reading u16".into()));
-    }
-    let v = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]);
-    *pos += 2;
-    Ok(v)
+    let bytes = read_bytes(buf, pos, 2)?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
-    if *pos + 4 > buf.len() {
-        return Err(AdtpError::Wire("unexpected EOF reading u32".into()));
-    }
-    let v = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
-    *pos += 4;
-    Ok(v)
+    let bytes = read_bytes(buf, pos, 4)?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
-    if *pos + len > buf.len() {
-        return Err(AdtpError::Wire("unexpected EOF reading slice".into()));
-    }
-    let slice = &buf[*pos..*pos + len];
-    *pos += len;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| AdtpError::Wire("length overflow reading slice".into()))?;
+    let slice = buf
+        .get(*pos..end)
+        .ok_or_else(|| AdtpError::Wire("unexpected EOF reading slice".into()))?;
+    *pos = end;
     Ok(slice)
 }
 
 fn read_varint_at(buf: &[u8], pos: &mut usize) -> Result<u64> {
-    let (v, n) = decode_varint(&buf[*pos..])?;
+    let tail = buf
+        .get(*pos..)
+        .ok_or_else(|| AdtpError::Wire("unexpected EOF reading varint".into()))?;
+    let (v, n) = decode_varint(tail)?;
     *pos += n;
     Ok(v)
+}
+
+fn read_len_varint_at(buf: &[u8], pos: &mut usize) -> Result<usize> {
+    let v = read_varint_at(buf, pos)?;
+    usize::try_from(v).map_err(|_| AdtpError::Wire("varint length exceeds usize".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,7 +1465,7 @@ impl Frame {
                 let fin = read_u8(buf, pos)? != 0;
                 let stream_id = read_varint_at(buf, pos)?;
                 let offset = read_varint_at(buf, pos)?;
-                let len = read_varint_at(buf, pos)? as usize;
+                let len = read_len_varint_at(buf, pos)?;
                 let data = Bytes::copy_from_slice(read_bytes(buf, pos, len)?);
                 Ok(Frame::Stream {
                     stream_id,
@@ -1483,7 +1485,7 @@ impl Frame {
                 })
             }
             0x04 => {
-                let len = read_varint_at(buf, pos)? as usize;
+                let len = read_len_varint_at(buf, pos)?;
                 let data = Bytes::copy_from_slice(read_bytes(buf, pos, len)?);
                 Ok(Frame::Datagram { data })
             }
@@ -1509,7 +1511,7 @@ impl Frame {
             }
             0x08 => {
                 let error_code = read_varint_at(buf, pos)?;
-                let len = read_varint_at(buf, pos)? as usize;
+                let len = read_len_varint_at(buf, pos)?;
                 let raw = read_bytes(buf, pos, len)?;
                 let reason = String::from_utf8_lossy(raw).into_owned();
                 Ok(Frame::Close { error_code, reason })
@@ -1517,7 +1519,7 @@ impl Frame {
             0x09 => {
                 let largest_acked = read_varint_at(buf, pos)?;
                 let ack_delay_us = read_varint_at(buf, pos)?;
-                let n = read_varint_at(buf, pos)? as usize;
+                let n = read_len_varint_at(buf, pos)?;
                 if n > 256 {
                     return Err(AdtpError::Wire("too many recv_ranges in RetxAck".into()));
                 }
@@ -1536,7 +1538,7 @@ impl Frame {
             0x0A => {
                 let largest_acked = read_varint_at(buf, pos)?;
                 let ack_delay_us = read_varint_at(buf, pos)?;
-                let n_r = read_varint_at(buf, pos)? as usize;
+                let n_r = read_len_varint_at(buf, pos)?;
                 if n_r > 256 {
                     return Err(AdtpError::Wire("too many recv_ranges in FecAck".into()));
                 }
@@ -1546,7 +1548,7 @@ impl Frame {
                     let l = read_varint_at(buf, pos)?;
                     recv_ranges.push((s, l));
                 }
-                let n_f = read_varint_at(buf, pos)? as usize;
+                let n_f = read_len_varint_at(buf, pos)?;
                 if n_f > 256 {
                     return Err(AdtpError::Wire("too many fec_ranges in FecAck".into()));
                 }
@@ -1576,7 +1578,7 @@ impl Frame {
                 if len == 0 || usize::from(len) > MAX_FEC_WINDOW {
                     return Err(AdtpError::Wire("invalid window in FecRepair".into()));
                 }
-                let size = read_varint_at(buf, pos)? as usize;
+                let size = read_len_varint_at(buf, pos)?;
                 let payload = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
                 Ok(Frame::FecRepair(FecRepair {
                     first_sn,
@@ -1653,7 +1655,7 @@ pub fn decode_frames_bytes(buf: &Bytes) -> Result<Vec<Frame>> {
             let fin = read_u8(slice, &mut pos)? != 0;
             let stream_id = read_varint_at(slice, &mut pos)?;
             let offset = read_varint_at(slice, &mut pos)?;
-            let len = read_varint_at(slice, &mut pos)? as usize;
+            let len = read_len_varint_at(slice, &mut pos)?;
             let _ = read_bytes(slice, &mut pos, len)?;
             let data = buf.slice(pos - len..pos);
             frames.push(Frame::Stream {
@@ -1664,7 +1666,7 @@ pub fn decode_frames_bytes(buf: &Bytes) -> Result<Vec<Frame>> {
             });
         } else if ty == 0x04 {
             pos += 1;
-            let len = read_varint_at(slice, &mut pos)? as usize;
+            let len = read_len_varint_at(slice, &mut pos)?;
             let _ = read_bytes(slice, &mut pos, len)?;
             let data = buf.slice(pos - len..pos);
             frames.push(Frame::Datagram { data });
@@ -1892,5 +1894,20 @@ mod tests {
                 "len={len} needed={needed}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_varint_lengths_and_near_max_offsets_do_not_overflow() {
+        // 8-byte QUIC/ADTP varint encoding 2^61 (exceeds buffer and 32-bit usize).
+        let mut wire = vec![0x02, 0x00, 0x00]; // Frame::Stream { fin: false, stream_id: 0, ... }
+        encode_varint((1u64 << 61) + 7, &mut wire); // offset
+        encode_varint((1u64 << 61) + 9, &mut wire); // data_len
+        assert!(Frame::decode_one(&wire, &mut 0).is_err());
+        assert!(decode_frames_bytes(&Bytes::from(wire)).is_err());
+
+        // Near-usize::MAX cursor position must return Err rather than overflowing `pos + len`.
+        let mut pos = usize::MAX - 1;
+        assert!(read_u16(&[0x12, 0x34], &mut pos).is_err());
+        assert!(read_u32(&[0x12, 0x34, 0x56, 0x78], &mut pos).is_err());
     }
 }

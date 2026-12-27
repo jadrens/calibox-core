@@ -20,7 +20,7 @@ tag: outbounds
     transport:
       type: tcp
       config:
-        tfo: false                            # TCP Fast Open, Linux and Android. Default: false
+        tfo: false                            # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -45,7 +45,7 @@ tag: outbounds
         mode: http                            # http | tls. Default: http
         host: cover.example.org               # Domain to show. Default: server
         uri: /                                # Path for http. Default: /
-        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -74,7 +74,7 @@ tag: outbounds
         tls: false                            # Default: false
         disable-cert-verify: false            # Accept any certificate. Default: false
         # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
-        # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+        # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 
     # tcp-congestion:                         # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -256,9 +256,11 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
 
-**`tfo`**: `boolean`
+**`tfo`**: `boolean | 'auto'`
 
 Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
+
+`auto`: TCP Fast Open is tried first. If a SYN with data gets lost, or no answer follows, it is paused for this server and the next connections use plain TCP. The pause starts at 10 minutes, doubles with each failure and ends when the network changes. Some networks drop a SYN with data, and with `true` connections then time out.
 
 ### `type: tcp-plug-obfs`
 
@@ -269,7 +271,7 @@ transport:
     mode: http                            # http | tls. Default: http
     host: cover.example.org               # Domain to show. Default: server
     uri: /                                # Path for http. Default: /
-    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`mode`**: `string`
@@ -306,7 +308,7 @@ transport:
     tls: false                            # Default: false
     disable-cert-verify: false            # Accept any certificate. Default: false
     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
-    # tfo: false                          # TCP Fast Open, Linux and Android. Default: false
+    # tfo: false                          # TCP Fast Open (true / false / auto), Linux and Android. Default: false
 ```
 
 **`host`**: `string`
