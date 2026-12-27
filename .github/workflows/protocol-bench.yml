@@ -6,6 +6,7 @@ name: Protocol Benchmark
 # - SOCKS5, HTTPS and Shadowsocks: throughput and memory against mihomo, sing-box and Xray
 #   (tools/protocol_bench/throughput.py)
 # Either push to a proto-bench/** branch, or run it by hand. proto-bench/loss** only runs the lossy path.
+# proto-bench/loss-trace** runs only ADTP Fake-TCP fec and ADTP fec at 20% and 1% loss for 30 rounds each.
 # Every round of a comparison stays on one runner.
 on:
   push:
@@ -53,7 +54,7 @@ jobs:
       # Leaves runners for the other workflows of the account.
       max-parallel: 6
       matrix:
-        loss: [0, 1, 5, 10, 20, 30]
+        loss: ${{ fromJSON(startsWith(github.ref_name, 'proto-bench/loss-trace') && '[20, 1]' || '[0, 1, 5, 10, 20, 30]') }}
         part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -65,42 +66,60 @@ jobs:
           path: bin
       # Under the PolyForm Noncommercial licence: built here and not passed on.
       - uses: actions/checkout@v4
+        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           repository: AFK-in-RL/tsubasa
           ref: fb306e7c80cdd577c937dc8847dd81ec7ca94836
           path: ext/tsubasa
           persist-credentials: false
       - uses: actions/checkout@v4
+        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           repository: AFK-in-RL/yamabiko
           ref: e5522fb3c2d447bba7ada99ec410facb0746251a
           path: ext/yamabiko
           persist-credentials: false
       - uses: actions/setup-go@v5
+        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           go-version-file: ext/tsubasa/go.mod
           cache: false
       - name: Prepare
         run: |
           chmod +x bin/calibox-core
-          go build -C ext/tsubasa -o "$PWD/bin/tsubasa-tun" ./cmd/tsubasa-tun
-          go build -C ext/yamabiko -o "$PWD/bin/yamabiko" ./cmd/yamabiko
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends wireguard-tools
-          if ! sudo modprobe -a sch_netem tcp_bbr wireguard; then
+          if [[ "${{ github.ref_name }}" != proto-bench/loss-trace* ]]; then
+            go build -C ext/tsubasa -o "$PWD/bin/tsubasa-tun" ./cmd/tsubasa-tun
+            go build -C ext/yamabiko -o "$PWD/bin/yamabiko" ./cmd/yamabiko
+            sudo apt-get update -q
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends wireguard-tools
+            mods=(sch_netem tcp_bbr wireguard)
+          else
+            mods=(sch_netem tcp_bbr)
+          fi
+          if ! sudo modprobe -a "${mods[@]}"; then
+            sudo apt-get update -q
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends "linux-modules-extra-$(uname -r)"
-            sudo modprobe -a sch_netem tcp_bbr wireguard
+            sudo modprobe -a "${mods[@]}"
           fi
       - name: Run
         run: |
-          sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --tsubasa bin --only "ADTP|tsubasa" \
-            --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
-            --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
+          if [[ "${{ github.ref_name }}" == proto-bench/loss-trace* ]]; then
+            sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core \
+              --stack "ADTP Fake-TCP fec, AES-128" "ADTP fec" \
+              --loss ${{ matrix.loss }} --rounds 10 --first-round $((10 * ${{ matrix.part }})) \
+              --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
+          else
+            sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --tsubasa bin --only "ADTP|tsubasa" \
+              --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
+              --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-loss-${{ matrix.loss }}-${{ matrix.part }}
-          path: loss-*.json
+          path: |
+            loss-*.json
+            loss-*-traces
 
   dirtls:
     needs: build

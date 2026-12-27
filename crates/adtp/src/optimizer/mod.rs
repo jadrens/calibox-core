@@ -399,6 +399,71 @@ impl UtilityOptimizer {
     }
 
     #[inline]
+    pub(crate) fn bw_est_bps(&self) -> f64 {
+        self.bw_est_bps
+    }
+
+    #[inline]
+    pub(crate) fn p_fast_loss(&self) -> f64 {
+        self.p_fast
+    }
+
+    #[inline]
+    pub(crate) fn p_base_loss(&self) -> f64 {
+        self.p_base
+    }
+
+    #[inline]
+    pub(crate) fn has_policer_cap(&self) -> bool {
+        self.policer_bw_cap_bps.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_wmax_cap(&self) -> bool {
+        self.w_max_ratio.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_train_cap(&self) -> bool {
+        self.initial_train.limit.is_some()
+    }
+
+    pub(crate) fn trace_state(&self) -> &'static str {
+        if self.resuming_from_cache {
+            "FEC:Resume"
+        } else {
+            match self.phase {
+                OptPhase::ColdStart => {
+                    if self.initial_train.limit.is_some() {
+                        "FEC:ColdStart_TrainCap"
+                    } else if self.startup_queued {
+                        "FEC:ColdStart_Queued"
+                    } else {
+                        "FEC:ColdStart"
+                    }
+                }
+                OptPhase::Steady => {
+                    if self.probe_rtt_rtts > 0 {
+                        "FEC:ProbeRTT"
+                    } else if self.drain_rtts > 0 || self.draining_queue {
+                        "FEC:Drain"
+                    } else if self.probing_bw {
+                        "FEC:ProbeBW"
+                    } else if self.policer_bw_cap_bps.is_some() && self.w_max_ratio.is_some() {
+                        "FEC:Steady_PolicerWmax"
+                    } else if self.policer_bw_cap_bps.is_some() {
+                        "FEC:Steady_PolicerCap"
+                    } else if self.w_max_ratio.is_some() {
+                        "FEC:Steady_WmaxCap"
+                    } else {
+                        "FEC:Steady"
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub fn set_window_k(&mut self, k: u8) {
         self.window_k = k.clamp(4, 64);
     }

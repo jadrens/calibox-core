@@ -16,6 +16,7 @@ mod listener;
 mod liveness;
 mod opening;
 mod pool;
+mod trace;
 mod types;
 
 pub use connection::AdtpConnection;
