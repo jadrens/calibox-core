@@ -1,0 +1,136 @@
+---
+title: Tsubasa 入站
+sidebar_label: Tsubasa
+sidebar_position: 14.082
+description: Tsubasa v2 监听端，支持 UDP、Linux FakeTCP 与浏览器 QUIC / TLS 1.3 伪装．
+tag: inbounds
+---
+
+# Tsubasa 入站
+
+```yaml typical
+inbounds:
+  - name: local-tsubasa
+    type: tsubasa
+    listen: '0.0.0.0:443'
+    password: '<password>'
+    transport: auto
+    look: quic
+    look-site: 'cover.example.org:443'
+```
+
+```yaml full
+inbounds:
+  - name: local-tsubasa                         # 名称，不能重复．必填
+    type: tsubasa                               # 必填（需启用 --features tsubasa 编译）
+    listen: '0.0.0.0:443'                       # IP:port 或列表．必填
+    # interface-name: eth0                      # 绑定网卡．默认：不绑定
+    password: '<password>'                      # 与 users 二选一
+    # users:                                    # 多用户凭据列表
+    #   - name: alice
+    #     password: '<password>'
+    # transport: udp                            # udp | faketcp | auto（faketcp/auto 仅限 Linux）．默认：udp
+    # ports: '15300-15310'                      # 额外多端口列表或区间（最多 64 个端口）
+    # workers: 1                                # Linux SO_REUSEPORT 接收协程数．默认：1
+    # allow-udp: true                           # 转发 UDP．默认：true
+    # pq: true                                  # ML-KEM-768 后量子密钥升级．默认：true
+    # obfs: false                               # 外层 AES-256-CTR 混淆．默认：false
+    # obfs-prefix: auto                         # auto | none | tls．默认：auto
+    # look: none                                # none | quic | tls．默认：none
+    # look-site: 'cover.example.org:443'        # 陌生 UDP/TCP 探测回落转发目标．默认：客户端请求的公共 SNI:443
+    # mtu: 1320                                 # 外层载荷上限字节数．默认：1320
+    # window: '300-600'                         # 丢包尺寸窗口（lo-hi 或 none）
+    # policy: auto                              # auto | pad-up | split | pad-only．默认：auto
+    # tail-repair: true                         # 条带尾部前向冗余修复．默认：true
+    # stream-window: 8388608                    # 单流接收窗口字节数（0 使用默认 8 MiB）
+    # conn-window: 33554432                     # 连接总接收窗口字节数（0 使用默认 32 MiB）
+    # send-buffer: 8388608                      # 单流发送缓冲字节数（0 使用默认 8 MiB）
+    # max-streams: 1024                         # 最大并发流数（0 使用默认 1024）
+    # max-rate: '500Mbps'                       # 流发送总速率上限（如 100M、1Gbps）
+    # idle-timeout: 120                         # 流空闲超时秒数．默认：120
+    # report-interval: 0                        # 统计日志输出间隔秒数（0 关闭）
+    # carry-listen: '0.0.0.0:15443'             # 中继链入口 UDP 监听地址（须与 carry-password 同时配置）
+    # carry-password: '<carry-password>'        # 中继链入口共享口令
+```
+
+Tsubasa v2 入站（实验特性，仅在编译期启用 `--features tsubasa` 时可用）．服务端会自动识别客户端采用的裸包、外层混淆、QUIC 伪装或 FakeTCP TLS 1.3 记录伪装并按相同封装应答．
+
+**`name`**: `string`
+
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
+
+**`type`**: `string`
+
+必填，填写 `tsubasa`．
+
+**`listen`**: `字符串或字符串列表`
+
+监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+
+**`interface-name`**: `string`
+
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．
+
+**`password` / `users`**: `string` / `对象列表`
+
+共享口令或多用户列表，至少配置其中之一，口令不能为空．`users` 中每一项包含 `password` 与可选的 `name`．
+
+**`transport`**: `string`
+
+外层传输载体，可选值为 `udp`、`faketcp` 和 `auto`，默认为 `udp`．
+
+- `udp`：仅监听 UDP 端口．
+- `faketcp`：仅监听 Linux FakeTCP（使用内核监听套接字配合 `SO_ATTACH_FILTER` 与 `TCP_REPAIR` 接管已认证连接，不修改主机防火墙规则）．需要 Linux 以及 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`；在非 Linux 平台上配置会在校验阶段直接报错．
+- `auto`：同时在同一端口监听 UDP 和 Linux FakeTCP，供 `transport: auto` 客户端按链路质量无缝切换；若 TCP 端口已被本机其他服务占用则仅通过 UDP 提供服务．权限不足时按 [`config.on-unprivileged`](/docs/config/config/#on-unprivileged) 退回 `udp`．
+
+**`ports`**: `string`
+
+除 `listen` 主端口外额外监听的端口列表或区间（如 `'15300-15310'` 或 `'15300,15310-15312'`），总端口数不超过 `64`．服务端会通过 `FIELD_PORTS` 将可用端口集合下发给客户端．
+
+**`workers`**: `integer`
+
+Linux 下每个 UDP 端口通过 `SO_REUSEPORT` 并行接收的协程数．可选，默认为 `1`．
+
+**`allow-udp`**: `boolean`
+
+是否允许转发内层 UDP 流量．默认为 `true`．
+
+**`pq`**: `boolean`
+
+是否启用 ML-KEM-768 后量子密钥协商．默认为 `true`（启用 `look: quic` 或 `look: tls` 时始终内联完成 1-RTT 混合后量子握手）．
+
+**`obfs` / `obfs-prefix`**: `boolean` / `string`
+
+外层 AES-256-CTR 混淆开关与 5 字节装饰头模式（`auto`、`none`、`tls`，默认 `auto`：UDP 下无固定头，FakeTCP 下采用 `0x17 0x03 0x03` TLS 记录头）．不能与 `look: quic` 同时开启．
+
+**`look`**: `string`
+
+外层协议伪装模式，可选值为 `none`、`quic` 和 `tls`，默认为 `none`．`look: tls` 要求 `transport` 为 `faketcp` 或 `auto`．
+
+**`look-site`**: `string`
+
+未通过认证的陌生连接转发目标（`host:port`）．UDP 下按 3 倍放大上限转发 QUIC 探测包；FakeTCP 下将未认证的内核 TCP 连接从首字节起无损转交给该站点，不暴露代理身份．省略时，FakeTCP 会回落到已认证客户端握手中声明的公共互联网 `SNI:443`（自动拒绝私网、回环及保留地址）．
+
+**`mtu` / `window` / `policy`**: `integer` / `string` / `string`
+
+外层载荷上限（默认 `1320`，范围 `256..=1472`）、丢包尺寸规避窗口（如 `'300-600'`）与规避策略（`auto`、`pad-up`、`split`、`pad-only`，默认 `auto`）．
+
+**`tail-repair`**: `boolean`
+
+是否在条带末尾主动附带前向纠删冗余包．默认为 `true`．
+
+**`stream-window` / `conn-window` / `send-buffer` / `max-streams`**: `integer`
+
+单流接收窗口（默认 `8 MiB`）、连接总接收窗口（默认 `32 MiB`）、单流发送缓冲（默认 `8 MiB`）与最大并发流数（默认 `1024`）．填 `0` 或省略时使用默认值．
+
+**`max-rate`**: `string`
+
+所有连接共享的流发送总速率上限（按比特每秒解析，如 `'100M'`、`'500Mbps'`、`'1G'`）．可选，省略时不限速．
+
+**`idle-timeout` / `report-interval`**: `integer`
+
+流空闲超时秒数（默认 `120`）与周期性状态统计日志间隔秒数（默认关闭）．
+
+**`carry-listen` / `carry-password`**: `string`
+
+多跳中继链入口的 UDP 监听地址（`IP:port`）及外层中继口令，两者必须同时配置．

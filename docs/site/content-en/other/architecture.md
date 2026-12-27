@@ -5,7 +5,7 @@ sidebar_position: 5
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 28 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Target`, `Stream`, `Handler`, `Upstream`) are defined in `crates/core`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 34 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Target`, `Stream`, `Handler`, `Upstream`) are defined in `crates/core`.
 
 For the steps of startup, and what connections and DNS queries go through, see [Startup and Traffic Order](/docs/other/flow/).
 
@@ -14,7 +14,7 @@ For the steps of startup, and what connections and DNS queries go through, see [
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | Shared types, REALITY, groups, sniffing, rules and LuaJIT, bandwidth and priority, MITM and capture, WebAPI, conversion of Clash, Xray and sing-box files |
-| L1 Platform & Transport | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows sockets, process lookup and system proxy, TUN, HTTP and SOCKS5, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF loader, congestion control and process lookup, `direct-lab`, the QUIC handshake of Chrome |
+| L1 Platform & Transport | `calibox-linux`, `calibox-windows`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-chrome-quic`, `calibox-hy2`, `calibox-tuic`, `calibox-anytls`, `calibox-adtp`, `calibox-tsubasa`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-kernel-module`, `calibox-sock-owner`, `calibox-direct-lab` | Linux/Windows sockets, process lookup and system proxy, TUN, HTTP and SOCKS5, DNS, the QUIC handshake of Chrome, HY2, TUIC, AnyTLS, ADTP, optional `tsubasa` protocol, WireGuard, Tailscale, eBPF loader, congestion control, Android kernel congestion-control module loader and process lookup, `direct-lab` |
 | L2 Config & Protocols | `calibox-config`, `calibox-link`, `calibox-dirtls`, `calibox-ss`, `calibox-lfp` | 15-block YAML schema, the shared transports (TLS, WebSocket, XHTTP, `adtp-*`), VLESS/DirTLS, SS/SS2022, LFP |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |

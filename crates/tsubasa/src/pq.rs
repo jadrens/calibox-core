@@ -170,7 +170,7 @@ pub enum HybridAccept {
     Session {
         user_idx: usize,
         reply: HybridReply,
-        session: Session,
+        session: Box<Session>,
     },
     PathJoin {
         user_idx: usize,
@@ -285,6 +285,16 @@ impl HybridInitiator {
             path_join,
         };
         Ok((state, init))
+    }
+
+    pub(crate) fn can_open(&self, reply: &HybridReply) -> bool {
+        match self.verify_reply(reply) {
+            Ok(_) => true,
+            Err(err) => !matches!(
+                err.downcast_ref::<CryptoError>(),
+                Some(CryptoError::AuthFailed | CryptoError::ShortPacket)
+            ),
+        }
     }
 
     fn verify_reply(&self, reply: &HybridReply) -> Result<(u32, u8, u64)> {
@@ -556,7 +566,7 @@ pub fn accept_hybrid_init_multi_or_path(
     Ok(HybridAccept::Session {
         user_idx: key_idx,
         reply,
-        session,
+        session: Box::new(session),
     })
 }
 
@@ -576,7 +586,7 @@ pub fn accept_hybrid_init_multi(
             user_idx,
             reply,
             session,
-        }) => Ok((user_idx, reply, session)),
+        }) => Ok((user_idx, reply, *session)),
         Ok(HybridAccept::PathJoin { .. }) => Err(CryptoError::Malformed.into()),
         Err((err, _)) => Err(err),
     }

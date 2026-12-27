@@ -34,6 +34,7 @@ const SHUTDOWN_RECV: i32 = 1;
 const PRIORITY_SEND: i16 = 30_000;
 
 const OUTBOUND: u32 = 1 << 17;
+const IPV6: u32 = 1 << 20;
 const IP_CHECKSUM: u32 = 1 << 21;
 const TCP_CHECKSUM: u32 = 1 << 22;
 
@@ -55,6 +56,19 @@ impl Address {
         reserved: 0,
         layer_data: [0; 16],
     };
+
+    /// Outbound address optionally pinned to a specific network interface index (`0` = routed).
+    pub const fn outbound_on(if_idx: u32, ipv6: bool) -> Self {
+        let mut layer_data = [0u32; 16];
+        layer_data[0] = if_idx;
+        let bits = OUTBOUND | IP_CHECKSUM | TCP_CHECKSUM | if ipv6 { IPV6 } else { 0 };
+        Self {
+            timestamp: 0,
+            bits,
+            reserved: 0,
+            layer_data,
+        }
+    }
 
     /// The system or the network adapter has verified the TCP checksum.
     pub fn tcp_checksum_verified(&self) -> bool {
@@ -364,7 +378,16 @@ impl Sender {
     pub fn send(&self, packets: &[u8], count: usize) -> io::Result<()> {
         const ADDRESSES: [Address; MAX_BATCH] = [Address::OUTBOUND; MAX_BATCH];
         static OUTGOING: [Address; MAX_BATCH] = ADDRESSES;
-        let addresses = &OUTGOING[..count];
+        self.send_with_addresses(packets, &OUTGOING[..count])
+    }
+
+    /// Sends `count` IP packets using an explicit [`Address`] (e.g. pinned to an outbound `IfIdx`).
+    pub fn send_on(&self, packets: &[u8], count: usize, addr: Address) -> io::Result<()> {
+        let addresses = [addr; MAX_BATCH];
+        self.send_with_addresses(packets, &addresses[..count])
+    }
+
+    fn send_with_addresses(&self, packets: &[u8], addresses: &[Address]) -> io::Result<()> {
         // SAFETY: both buffers are readable for the lengths given here.
         let done = unsafe {
             (self.0.library.send)(

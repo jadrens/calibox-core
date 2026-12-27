@@ -546,6 +546,20 @@ pub fn bind_interface(
     set_unicast_interface(socket, index, index)
 }
 
+/// Resolves the effective outbound interface index on Windows from `bind.interface` or the
+/// active TUN bypass interface index (`None` when unbound).
+#[cfg(windows)]
+pub fn effective_outbound_ifindex(bind: &BindOptions, is_ipv4: bool) -> io::Result<Option<u32>> {
+    if let Some(iface) = bind.interface.as_deref() {
+        return resolve_interface_index(iface).map(Some);
+    }
+    Ok(if is_ipv4 {
+        outbound_interface_v4()
+    } else {
+        outbound_interface_v6()
+    })
+}
+
 #[cfg(not(any(unix, windows)))]
 pub fn bind_interface<T>(_: &T, interface: &str) -> io::Result<()> {
     validate_interface_name(interface)?;

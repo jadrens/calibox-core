@@ -73,6 +73,8 @@ def main() -> None:
     files["windows.yaml"] = (root / "examples/windows.yaml").read_bytes()
     for name in ("LICENSE", "NOTICE"):
         files[f"{name}.txt"] = (root / name).read_bytes()
+    tsubasa = [(root / "crates/tsubasa" / name).read_bytes() for name in ("NOTICE", "LICENSE")]
+    files["LICENSE-tsubasa.txt"] = b"\n".join(tsubasa)
     with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             archive.writestr(f"calibox-core/{name}", data)
