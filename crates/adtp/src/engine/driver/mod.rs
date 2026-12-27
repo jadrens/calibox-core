@@ -1158,15 +1158,27 @@ mod tests {
         mpsc::UnboundedReceiver<AdtpStream>,
         mpsc::Receiver<Bytes>,
     ) {
+        make_driver(peer, cache, AdtpMode::Retransmit)
+    }
+
+    fn make_driver(
+        peer: SocketAddr,
+        cache: Arc<PathProfileCache>,
+        mode: AdtpMode,
+    ) -> (
+        ConnDriver,
+        mpsc::UnboundedReceiver<AdtpStream>,
+        mpsc::Receiver<Bytes>,
+    ) {
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let (datagram_tx, datagram_rx) = mpsc::channel(16);
         let stats = Arc::new(RwLock::new(ConnectionStats::default()));
         let mut cfg = ClientConfig::default();
-        cfg.mode = AdtpMode::Retransmit;
+        cfg.mode = mode;
         let drv = ConnDriver::new(ConnInitParams {
-            cid: 3,
+            cid: 2 | u32::from(mode.as_u8()),
             is_client: true,
-            mode: AdtpMode::Retransmit,
+            mode,
             dial: 0,
             peer_addr: peer,
             carrier: Arc::new(DummyCarrier),
@@ -1201,6 +1213,62 @@ mod tests {
             early_rx: None,
         });
         (drv, accept_stream_rx, datagram_rx)
+    }
+
+    #[test]
+    fn fec_observes_slow_datagrams_but_not_idle_control_traffic() {
+        let (mut drv, _streams, _datagrams) = make_driver(
+            "198.51.100.30:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        let start = Instant::now();
+        let exchange = |drv: &mut ConnDriver, ms, data| {
+            let sent_at = start + Duration::from_millis(ms);
+            let pn = drv.path.arq.alloc_pn();
+            let packet = SentPacket {
+                pn,
+                sent_at,
+                bytes: 512,
+                ack_eliciting: true,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                retx_gen: 0,
+                frames: Vec::new(),
+            };
+            drv.record_sent_at(packet, data, data, u64::MAX, sent_at);
+            drv.on_ack(
+                pn,
+                0,
+                &[(pn, 1)],
+                &[],
+                0,
+                0,
+                0,
+                sent_at + Duration::from_millis(120),
+            );
+        };
+        let observations = |drv: &ConnDriver| {
+            let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
+                unreachable!()
+            };
+            optimizer.rtt_count()
+        };
+        // A request followed by a download. Window updates are acknowledged
+        // but cannot teach the pacer that the uplink carries only 4 KiB/s.
+        exchange(&mut drv, 0, true);
+        for n in 1..=10 {
+            exchange(&mut drv, n * 130, false);
+        }
+        assert_eq!(observations(&drv), 0);
+        assert_eq!(drv.path.arq.bytes_in_flight, 0);
+
+        // Delivery every 130 ms is continuous, even though the accumulated
+        // bytes never reach 6 KiB. The 260 ms span closes the observation.
+        for n in 0..3 {
+            exchange(&mut drv, 2_000 + n * 130, true);
+        }
+        assert_eq!(observations(&drv), 1);
     }
 
     #[test]
