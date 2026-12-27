@@ -8,6 +8,39 @@ tag: inbounds
 
 # VLESS 入站
 
+```yaml typical dirtls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality
+      config:
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # 其他访问者看到的网站
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+        flow: xtls-rprx-vision
+        ext:                                    # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与客户端相同
+```
+
+```yaml full dirtls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      type: reality
+      config:
+        # 其他参数同 reality
+        server-names: [cover.example.org]
+        target: 'cover.example.org:443'       # 其他访问者看到的网站
+        private-key: '<X25519 private key>'
+        short-ids: ['<short id>']
+        flow: xtls-rprx-vision
+        ext:                                    # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与客户端相同
+```
+
 ```yaml typical reality
 <!-- quote: yaml-vless-inbound-typical -->
     transport:
@@ -27,39 +60,6 @@ tag: inbounds
       type: reality
       config:
         <!-- quote: yaml-reality-server -->
-```
-
-```yaml typical dirtls
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      type: reality
-      config:
-        server-names: [cover.example.org]
-        target: 'cover.example.org:443'       # 其他访问者看到的网站
-        private-key: '<X25519 private key>'
-        short-ids: ['<short id>']
-        flow: xtls-rprx-vision
-        ext:
-          dirtls:
-            enable: true
-            secret: '<DirTLS secret>'           # 与客户端相同
-```
-
-```yaml full dirtls
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      type: reality
-      config:
-        # 其他参数同 reality
-        server-names: [cover.example.org]
-        target: 'cover.example.org:443'       # 其他访问者看到的网站
-        private-key: '<X25519 private key>'
-        short-ids: ['<short id>']
-        flow: xtls-rprx-vision
-        ext:
-          dirtls:
-            enable: true
-            secret: '<DirTLS secret>'           # 与客户端相同
 ```
 
 ```yaml typical tls
@@ -221,6 +221,8 @@ tag: inbounds
 
 VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输．协议细节见 [VLESS](/docs/protocols/vless/) 和 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．
 
+> 提示：两端都使用 Calibox 时，建议启用 DirTLS：没有 TLS in TLS 特征，延迟和加密开销也更低．生成密钥和检查是否生效的方法见[启用 DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls)．
+
 **`name`**: `string`
 
 入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
@@ -298,6 +300,10 @@ transport:
     private-key: '<X25519 private key>'
     short-ids: ['<short id>']
     flow: xtls-rprx-vision
+    ext:                                # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+      dirtls:
+        enable: true
+        secret: '<DirTLS secret>'           # 与客户端相同
 ```
 
 ```yaml full
