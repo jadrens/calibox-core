@@ -1461,6 +1461,74 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
     });
 }
 
+#[test]
+fn queued_first_flight_arms_the_startup_brake() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.observe_min_rtt(120_000.0);
+    let flight = opt.overrides.initial_cwnd(opt.startup);
+    assert!(!opt.queued_startup_window(flight));
+    opt.on_startup_ack(1300, false, 160_000, Instant::now());
+    assert!(!opt.queued_startup_window(flight - 1));
+    assert!(opt.queued_startup_window(flight));
+    let decision = opt.on_observation(window(160.0, 12_000_000.0, 0, 1000));
+    assert!(decision.pacing_rate_bps <= 12_000_000.0 * 1.035);
+    assert!(!opt.queued_startup_window(flight));
+}
+
+#[test]
+fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 48);
+    opt.initial_train.limit = Some(3_000_000);
+    let sample = window(120.0, 3_000_000.0, 0, 270);
+    let first = opt.on_observation(sample);
+    assert!(first.pacing_rate_bps <= 3_150_001.0);
+
+    let limited = |change: fn(&mut UtilityOptimizer)| {
+        let mut guarded = opt.clone();
+        change(&mut guarded);
+        assert!(guarded.on_observation(sample).pacing_rate_bps <= 3_150_001.0);
+    };
+    limited(|o| o.startup_queued = true);
+    limited(|o| o.set_startup(Startup::Conservative));
+    limited(|o| o.overrides.probe_limit_percent = Some(100));
+    limited(|o| o.set_recovery(crate::config::RecoveryPolicy::Legacy, 0.25, true));
+
+    let reopened = opt.on_observation(sample);
+    assert!(reopened.pacing_rate_bps > 3_000_000.0 * 1.08);
+    let delivered = run_lagged_link(&mut opt, 12_000_000.0, 120_000.0, 2, 6);
+    assert!(delivered.iter().any(|&rate| rate >= 11_000_000.0));
+}
+
+#[test]
+fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
+    let mut bulk = UtilityOptimizer::new(0, 1300, 48);
+    bulk.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
+    bulk.d0_us = 120_000.0;
+    bulk.has_bw_sample = true;
+    bulk.bw_est_bps = 12_000_000.0;
+    bulk.src_byte_rate = 11_000_000.0;
+    bulk.app_limited_ema = 0.1;
+    bulk.busy_secs = 1.0;
+    bulk.p_fast = 0.01;
+    bulk.y = 0.04;
+    bulk.refresh_plan();
+    assert_eq!(bulk.decision().y, 0.0);
+
+    let protected = |change: fn(&mut UtilityOptimizer)| {
+        let mut opt = bulk.clone();
+        change(&mut opt);
+        opt.refresh_plan();
+        assert!(opt.decision().y > 0.0);
+    };
+    protected(|opt| opt.busy_secs = 0.3);
+    protected(|opt| opt.src_byte_rate = 5_000_000.0);
+    protected(|opt| opt.last_app_limited = true);
+    protected(|opt| opt.thin_ema = 0.6);
+    protected(|opt| opt.note_datagram_sent(Instant::now()));
+    protected(|opt| opt.l_burst = 3.0);
+    protected(|opt| opt.p_fast = 0.05);
+}
+
 /// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.
 fn run_lagged_link(
     opt: &mut UtilityOptimizer,

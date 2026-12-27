@@ -275,6 +275,4 @@ If `data-dir` lacks one of these databases, the file of the same name next to th
 
 A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
 
-A reload can change the sources of the databases, but not those of `core` and `ui`.
-
-> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval` for any source, and can add, remove or change the `url` of the database sources (`geoip`, `geosite`, `asn`). It cannot add or remove `core` or `ui`, or change their `url`; this requires a restart.

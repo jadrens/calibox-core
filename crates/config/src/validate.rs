@@ -93,6 +93,9 @@ impl Config {
             i.node
                 .validate_ftcp_modes()
                 .with_context(|| format!("inbound {}", i.node.name))?;
+            i.node
+                .validate_tsubasa(true)
+                .with_context(|| format!("inbound {}", i.node.name))?;
         }
         self.reserve_ports()?;
         for o in &self.outbounds {
@@ -100,6 +103,8 @@ impl Config {
                 validate_interface_name(iface)?;
             }
             o.validate_ftcp_modes()
+                .with_context(|| format!("outbound {}", o.name))?;
+            o.validate_tsubasa(false)
                 .with_context(|| format!("outbound {}", o.name))?;
             if let Some(mark) = o.routing_mark {
                 ensure!(

@@ -603,12 +603,13 @@ impl ConnDriver {
                     let dt = elapsed.as_secs_f64().max(0.001);
                     let goodput_bps = *interval_goodput_bytes as f64 / dt;
                     let window_delivery_bps = *interval_delivery_bytes as f64 / dt;
-                    let delivery_bps =
-                        if !*interval_has_non_app_limited && *interval_max_sampler_bps > 0 {
-                            (*interval_max_sampler_bps as f64).max(window_delivery_bps)
-                        } else {
-                            window_delivery_bps
-                        };
+                    let app_limited = !*interval_has_non_app_limited
+                        && !optimizer.queued_startup_window(*interval_delivery_bytes);
+                    let delivery_bps = if app_limited && *interval_max_sampler_bps > 0 {
+                        (*interval_max_sampler_bps as f64).max(window_delivery_bps)
+                    } else {
+                        window_delivery_bps
+                    };
                     let burst_len = if *interval_burst_cnt > 0 {
                         *interval_burst_sum / *interval_burst_cnt as f64
                     } else {
@@ -626,7 +627,7 @@ impl ConnDriver {
                         f64::from(sender_p95)
                     };
 
-                    optimizer.set_interval_app_limited(!*interval_has_non_app_limited);
+                    optimizer.set_interval_app_limited(app_limited);
                     let decision = optimizer.on_observation(UtilityObservation {
                         rtt_us: rtt_us as f64,
                         d_avg_us: d_avg,

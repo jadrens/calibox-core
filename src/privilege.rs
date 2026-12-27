@@ -108,11 +108,22 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
         .outbounds
         .iter()
         .any(|node| syn_bait_fail_open(node).is_some());
-    if wants_syn_bait
+    #[cfg(feature = "tsubasa")]
+    let wants_tsubasa_windivert = cfg
+        .outbounds
+        .iter()
+        .any(|node| matches!(node.tsubasa_transport(), Ok(Some("faketcp"))));
+    #[cfg(not(feature = "tsubasa"))]
+    let wants_tsubasa_windivert = false;
+    if (wants_syn_bait || wants_tsubasa_windivert)
         && caps.can_syn_bait()
         && let Err(error) = calibox_windows::probe_windivert()
     {
-        tracing::debug!("no driver for syn-bait: {error}");
+        if wants_tsubasa_windivert {
+            tracing::warn!("no WinDivert driver for tsubasa faketcp: {error}");
+        } else {
+            tracing::debug!("no driver for syn-bait: {error}");
+        }
         caps.windows_windivert = false;
     }
 
@@ -241,7 +252,15 @@ pub(crate) fn apply_unprivileged_policy(
         );
     }
     for ib in &cfg.inbounds {
+        #[cfg(feature = "tsubasa")]
+        let tsubasa_degrading = ib
+            .node
+            .tsubasa_transport()?
+            .is_some_and(|t| t != "udp" && !caps.can_tsubasa_faketcp_server());
+        #[cfg(not(feature = "tsubasa"))]
+        let tsubasa_degrading = false;
         if no_fake_tcp(&ib.node, caps)?.is_none()
+            && !tsubasa_degrading
             && (caps.net_bind_service || ib.listen.port() >= 1024)
         {
             let _ = occupied_ports.try_reserve_inbound(ib)?;
@@ -523,6 +542,270 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
     cfg.inbounds = kept_inbounds;
+
+    // 2.5. Tsubasa FakeTCP (`transport: faketcp | auto`) on outbounds and inbounds.
+    #[cfg(feature = "tsubasa")]
+    {
+        let client_needs: &[&str] = if caps.windows_ftcp {
+            if !caps.net_admin {
+                &["Administrator"]
+            } else {
+                &["WinDivert"]
+            }
+        } else if caps.linux_ftcp_tun {
+            &["CAP_NET_RAW"]
+        } else {
+            &["linux_or_windows_x86_64"]
+        };
+        let client_reason = if caps.windows_ftcp {
+            if !caps.net_admin {
+                "needs an elevated Administrator token for WinDivert"
+            } else {
+                "cannot load verified WinDivert.dll / WinDivert64.sys"
+            }
+        } else if caps.linux_ftcp_tun {
+            "needs CAP_NET_RAW"
+        } else {
+            "is only supported on Linux and Windows x86_64"
+        };
+
+        for node in &mut cfg.outbounds {
+            let Some(transport) = node.tsubasa_transport()? else {
+                continue;
+            };
+            if transport == "udp" || caps.can_tsubasa_faketcp_client() {
+                continue;
+            }
+            if transport == "auto" {
+                mutated = true;
+                node.set_tsubasa_transport_udp();
+                warnings.push(RuntimeWarning::privilege(
+                    "priv.tsubasa_faketcp.auto_udp",
+                    "tsubasa-faketcp",
+                    format!("outbound:{}", node.name),
+                    client_needs.iter().copied(),
+                    "fallback-udp",
+                    Some("auto".to_owned()),
+                    Some("udp".to_owned()),
+                    format!(
+                        "outbound '{}' (tsubasa transport: auto) pinned to 'udp' because FakeTCP {client_reason}",
+                        node.name
+                    ),
+                ));
+                continue;
+            }
+            let adtp_policy = &policy.adtp_ftcp;
+            match adtp_policy.action {
+                AdtpFtcpAction::Error => {
+                    bail!(
+                        "outbound '{}' uses tsubasa 'transport: faketcp', which {client_reason}; set config.on-unprivileged.adtp-ftcp to fallback-udp or disable",
+                        node.name
+                    );
+                }
+                AdtpFtcpAction::FallbackUdp => {
+                    mutated = true;
+                    let mut port_note = String::new();
+                    let mut from_desc = "faketcp".to_owned();
+                    let mut to_desc = "udp".to_owned();
+                    if let Some(formula) = &adtp_policy.port
+                        && let Some(old_port) = node.server_port()
+                    {
+                        let new_port = formula
+                            .eval_port(old_port)
+                            .map_err(|e| anyhow::anyhow!("outbound '{}' {e}", node.name))?;
+                        if node.set_server_port(new_port) {
+                            from_desc = format!("faketcp (port {old_port})");
+                            to_desc = format!("udp (port {new_port})");
+                            port_note = format!(" and remapped port {old_port} -> {new_port}");
+                        }
+                    }
+                    node.set_tsubasa_transport_udp();
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.tsubasa_faketcp.fallback_udp",
+                        "tsubasa-faketcp",
+                        format!("outbound:{}", node.name),
+                        client_needs.iter().copied(),
+                        "fallback-udp",
+                        Some(from_desc),
+                        Some(to_desc),
+                        format!(
+                            "outbound '{}' degraded from tsubasa 'faketcp' to 'udp'{port_note}",
+                            node.name
+                        ),
+                    ));
+                }
+                AdtpFtcpAction::FallbackTcp | AdtpFtcpAction::Disable => {
+                    mutated = true;
+                    let reason = format!("tsubasa 'transport: faketcp' {client_reason}");
+                    node.mark_disabled(reason.clone());
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.tsubasa_faketcp.disable",
+                        "tsubasa-faketcp",
+                        format!("outbound:{}", node.name),
+                        client_needs.iter().copied(),
+                        "disable",
+                        Some("faketcp".to_owned()),
+                        Some("disabled".to_owned()),
+                        format!("outbound '{}' disabled: {reason}", node.name),
+                    ));
+                }
+            }
+        }
+
+        let mut kept_tsubasa_inbounds = Vec::with_capacity(cfg.inbounds.len());
+        for mut inbound in cfg.inbounds.drain(..) {
+            let Some(transport) = inbound.node.tsubasa_transport()? else {
+                kept_tsubasa_inbounds.push(inbound);
+                continue;
+            };
+            if transport == "udp" || caps.can_tsubasa_faketcp_server() {
+                kept_tsubasa_inbounds.push(inbound);
+                continue;
+            }
+            if !caps.linux_ftcp_tun {
+                bail!(
+                    "tsubasa inbound '{}' transport '{transport}' is only supported on Linux",
+                    inbound.node.name
+                );
+            }
+            let mut srv_needs = Vec::new();
+            if !caps.net_raw {
+                srv_needs.push("CAP_NET_RAW");
+            }
+            if !caps.net_admin {
+                srv_needs.push("CAP_NET_ADMIN");
+            }
+            let srv_reason = format!("needs {}", srv_needs.join(" and "));
+            let transport_owned = transport.to_owned();
+
+            if transport_owned == "auto" {
+                mutated = true;
+                inbound.node.set_tsubasa_transport_udp();
+                if caps.net_bind_service || inbound.listen.port() >= 1024 {
+                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
+                        match on_conflict {
+                            PortConflictPolicy::Error => {
+                                bail!(
+                                    "degraded inbound '{}' listen {} conflicts with another listener",
+                                    inbound.node.name,
+                                    inbound.listen
+                                );
+                            }
+                            PortConflictPolicy::Skip => continue,
+                        }
+                    }
+                }
+                warnings.push(RuntimeWarning::privilege(
+                    "priv.tsubasa_faketcp.auto_udp",
+                    "tsubasa-faketcp",
+                    format!("inbound:{}", inbound.node.name),
+                    srv_needs,
+                    "fallback-udp",
+                    Some(format!("auto ({})", inbound.listen)),
+                    Some(format!("udp ({})", inbound.listen)),
+                    format!(
+                        "inbound '{}' (tsubasa transport: auto) serving over UDP only because FakeTCP {srv_reason}",
+                        inbound.node.name
+                    ),
+                ));
+                kept_tsubasa_inbounds.push(inbound);
+                continue;
+            }
+
+            let adtp_policy = &policy.adtp_ftcp;
+            match adtp_policy.action {
+                AdtpFtcpAction::Error => {
+                    bail!(
+                        "inbound '{}' uses tsubasa 'transport: faketcp', which {srv_reason}; set config.on-unprivileged.adtp-ftcp to fallback-udp or disable",
+                        inbound.node.name
+                    );
+                }
+                AdtpFtcpAction::FallbackUdp => {
+                    mutated = true;
+                    let old_addr = inbound.listen;
+                    let mut target_port = old_addr.port();
+                    if let Some(formula) = &adtp_policy.port {
+                        target_port = formula
+                            .eval_port(old_addr.port())
+                            .map_err(|e| anyhow::anyhow!("inbound '{}' {e}", inbound.node.name))?;
+                    }
+                    if !caps.net_bind_service && target_port < 1024 {
+                        let name = inbound.node.name.clone();
+                        match &policy.privileged_port {
+                            PrivilegedPortPolicy::Error => {
+                                bail!(
+                                    "inbound '{name}' ({old_addr} -> port {target_port}) uses a privileged port (< 1024) which requires CAP_NET_BIND_SERVICE; set config.on-unprivileged.privileged-port"
+                                );
+                            }
+                            PrivilegedPortPolicy::Skip => {
+                                warnings.push(RuntimeWarning::privilege(
+                                    "priv.port.skip",
+                                    "privileged-port",
+                                    format!("inbound:{name}"),
+                                    ["CAP_NET_BIND_SERVICE"],
+                                    "skip",
+                                    Some(old_addr.to_string()),
+                                    None,
+                                    format!("inbound '{name}' on privileged port {old_addr} skipped after tsubasa faketcp fallback"),
+                                ));
+                                continue;
+                            }
+                            PrivilegedPortPolicy::Remap { .. } => {
+                                target_port =
+                                    remap_privileged_port(target_port, &policy.privileged_port)?
+                                        .expect("remap returns Some");
+                            }
+                        }
+                    }
+                    inbound.listen.set_port(target_port);
+                    inbound.node.set_tsubasa_transport_udp();
+                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
+                        match on_conflict {
+                            PortConflictPolicy::Error => {
+                                bail!(
+                                    "degraded inbound '{}' listen {} (from {old_addr}) conflicts with another listener",
+                                    inbound.node.name,
+                                    inbound.listen
+                                );
+                            }
+                            PortConflictPolicy::Skip => continue,
+                        }
+                    }
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.tsubasa_faketcp.fallback_udp",
+                        "tsubasa-faketcp",
+                        format!("inbound:{}", inbound.node.name),
+                        srv_needs,
+                        "fallback-udp",
+                        Some(format!("faketcp ({old_addr})")),
+                        Some(format!("udp ({})", inbound.listen)),
+                        format!(
+                            "inbound '{}' degraded from tsubasa 'faketcp' on {old_addr} to 'udp' on {}",
+                            inbound.node.name, inbound.listen
+                        ),
+                    ));
+                    kept_tsubasa_inbounds.push(inbound);
+                }
+                AdtpFtcpAction::FallbackTcp | AdtpFtcpAction::Disable => {
+                    mutated = true;
+                    let name = inbound.node.name.clone();
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.tsubasa_faketcp.disable",
+                        "tsubasa-faketcp",
+                        format!("inbound:{name}"),
+                        srv_needs,
+                        "disable",
+                        Some(format!("faketcp ({})", inbound.listen)),
+                        Some("disabled".to_owned()),
+                        format!(
+                            "inbound '{name}' skipped: tsubasa 'transport: faketcp' {srv_reason}"
+                        ),
+                    ));
+                }
+            }
+        }
+        cfg.inbounds = kept_tsubasa_inbounds;
+    }
 
     // 3. Privileged listen ports (< 1024) require CAP_NET_BIND_SERVICE.
     if !caps.net_bind_service {
@@ -2242,5 +2525,82 @@ route: ['MATCH,dirtls-out']
         assert!(
             apply_unprivileged_policy(&mut build_dirtls("", non_default_cc), &win_user).is_err()
         );
+    }
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn tsubasa_faketcp_and_auto_privilege_handling() {
+        let auto_yaml = r#"
+inbounds:
+  - name: tsu-in
+    type: tsubasa
+    listen: 127.0.0.1:18443
+    password: example-test-password-1
+    transport: auto
+outbounds:
+  - name: tsu-out
+    type: tsubasa
+    server: 127.0.0.1
+    port: 18443
+    password: example-test-password-1
+    transport: auto
+route: ['MATCH,tsu-out']
+"#;
+        let mut unpriv_linux = Capabilities::unprivileged(false);
+        unpriv_linux.linux_ftcp_tun = true;
+        let mut cfg = parse_cfg(auto_yaml);
+        let warns = apply_unprivileged_policy(&mut cfg, &unpriv_linux).unwrap();
+        assert_eq!(
+            cfg.inbounds[0].node.tsubasa_transport().unwrap(),
+            Some("udp")
+        );
+        assert_eq!(cfg.outbounds[0].tsubasa_transport().unwrap(), Some("udp"));
+        assert_eq!(warns.len(), 2);
+
+        let faketcp_yaml = r#"
+inbounds:
+  - name: socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: tsu-ftcp
+    type: tsubasa
+    server: 198.51.100.10
+    port: 443
+    password: example-test-password-2
+    transport: faketcp
+route: ['MATCH,tsu-ftcp']
+"#;
+        let win_unpriv = Capabilities::from_windows_elevation(false, false);
+        assert!(apply_unprivileged_policy(&mut parse_cfg(faketcp_yaml), &win_unpriv).is_err());
+
+        let fallback_yaml =
+            format!("config: {{ on-unprivileged: {{ adtp-ftcp: fallback-udp }} }}\n{faketcp_yaml}");
+        let mut degraded = parse_cfg(&fallback_yaml);
+        let warns = apply_unprivileged_policy(&mut degraded, &win_unpriv).unwrap();
+        assert_eq!(
+            degraded.outbounds[0].tsubasa_transport().unwrap(),
+            Some("udp")
+        );
+        assert_eq!(warns[0].code, "priv.tsubasa_faketcp.fallback_udp");
+
+        // Windows inbound `transport: faketcp` MUST fail rather than falling back to UDP.
+        let win_inbound_yaml = r#"
+config: { on-unprivileged: { adtp-ftcp: fallback-udp } }
+inbounds:
+  - name: tsu-win-in
+    type: tsubasa
+    listen: 0.0.0.0:18443
+    password: example-test-password-3
+    transport: faketcp
+outbounds:
+  - name: direct
+    type: direct
+route: ['MATCH,direct']
+"#;
+        let win_admin = Capabilities::from_windows_elevation(true, false);
+        let err =
+            apply_unprivileged_policy(&mut parse_cfg(win_inbound_yaml), &win_admin).unwrap_err();
+        assert!(err.to_string().contains("only supported on Linux"), "{err}");
     }
 }

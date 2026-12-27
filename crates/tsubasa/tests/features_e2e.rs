@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use calibox_transport::udp::Association;
 use calibox_transport::{Flow, Handler, Origin, Stream};
 use calibox_tsubasa::{
-    Inbound, LookMode, ObfsPrefix, Outbound, Proxy, prepare_with_interface, sizing,
+    Inbound, LookMode, ObfsPrefix, Outbound, Proxy, Transport, prepare_with_interface, sizing,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -476,6 +476,7 @@ async fn run_go_client(
     server_addr: SocketAddr,
     target_addr: SocketAddr,
     password: &str,
+    transport: &str,
     obfs: bool,
     obfs_prefix: &str,
     look: &str,
@@ -493,6 +494,8 @@ async fn run_go_client(
                 &server_addr.to_string(),
                 "-password",
                 password,
+                "-transport",
+                transport,
                 &format!("-obfs={obfs}"),
                 "-obfs-prefix",
                 obfs_prefix,
@@ -514,7 +517,7 @@ async fn run_go_client(
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success() && stdout.contains(&format!("OK {size}")),
-        "go client failed (look={look} obfs={obfs} prefix={obfs_prefix}): status={} stdout={stdout:?} stderr={stderr:?}",
+        "go client failed (transport={transport} look={look} obfs={obfs} prefix={obfs_prefix}): status={} stdout={stdout:?} stderr={stderr:?}",
         out.status
     );
 }
@@ -523,6 +526,7 @@ fn spawn_go_server(
     probe: &str,
     listen_addr: SocketAddr,
     password: &str,
+    transport: &str,
     obfs: bool,
     obfs_prefix: &str,
     look: &str,
@@ -537,6 +541,8 @@ fn spawn_go_server(
             &listen_addr.to_string(),
             "-password",
             password,
+            "-transport",
+            transport,
             &format!("-obfs={obfs}"),
             "-obfs-prefix",
             obfs_prefix,
@@ -554,7 +560,7 @@ fn spawn_go_server(
         .expect("failed reading READY line");
     assert!(
         n > 0 && line.starts_with("READY "),
-        "go server did not print READY (look={look} obfs={obfs} prefix={obfs_prefix}): {line:?}"
+        "go server did not print READY (transport={transport} look={look} obfs={obfs} prefix={obfs_prefix}): {line:?}"
     );
     KillOnDrop(child)
 }
@@ -570,6 +576,8 @@ async fn go_interop_all_modes() {
 
     struct Case {
         name: &'static str,
+        transport: Transport,
+        go_transport: &'static str,
         pq: bool,
         obfs: bool,
         obfs_prefix: ObfsPrefix,
@@ -582,6 +590,8 @@ async fn go_interop_all_modes() {
     let cases = [
         Case {
             name: "plain_pq",
+            transport: Transport::Udp,
+            go_transport: "udp",
             pq: true,
             obfs: false,
             obfs_prefix: ObfsPrefix::None,
@@ -592,6 +602,8 @@ async fn go_interop_all_modes() {
         },
         Case {
             name: "obfs_tls_pq",
+            transport: Transport::Udp,
+            go_transport: "udp",
             pq: true,
             obfs: true,
             obfs_prefix: ObfsPrefix::Tls,
@@ -602,6 +614,8 @@ async fn go_interop_all_modes() {
         },
         Case {
             name: "look_quic",
+            transport: Transport::Udp,
+            go_transport: "udp",
             pq: true,
             obfs: false,
             obfs_prefix: ObfsPrefix::None,
@@ -610,16 +624,49 @@ async fn go_interop_all_modes() {
             go_look: "quic",
             look_name: "www.example.com",
         },
+        Case {
+            name: "faketcp_obfs_pq",
+            transport: Transport::Faketcp,
+            go_transport: "faketcp",
+            pq: true,
+            obfs: true,
+            obfs_prefix: ObfsPrefix::Auto,
+            go_prefix: "",
+            look: LookMode::None,
+            go_look: "",
+            look_name: "",
+        },
+        Case {
+            name: "faketcp_look_tls",
+            transport: Transport::Faketcp,
+            go_transport: "faketcp",
+            pq: true,
+            obfs: false,
+            obfs_prefix: ObfsPrefix::Auto,
+            go_prefix: "",
+            look: LookMode::Tls,
+            go_look: "tls",
+            look_name: "www.example.com",
+        },
     ];
 
     for c in &cases {
         // 1. Go server <-> Rust Outbound
         let go_addr = pick_udp_port();
-        let go_srv = spawn_go_server(&probe, go_addr, pw, c.obfs, c.go_prefix, c.go_look);
+        let go_srv = spawn_go_server(
+            &probe,
+            go_addr,
+            pw,
+            c.go_transport,
+            c.obfs,
+            c.go_prefix,
+            c.go_look,
+        );
         let proxy = Proxy {
             server: "127.0.0.1".into(),
             port: go_addr.port(),
             password: pw.into(),
+            transport: c.transport,
             pq: c.pq,
             obfs: c.obfs,
             obfs_prefix: c.obfs_prefix,
@@ -642,6 +689,7 @@ async fn go_interop_all_modes() {
         let rs_addr = pick_udp_port();
         let inbound = Inbound {
             password: Some(pw.into()),
+            transport: c.transport,
             pq: c.pq,
             obfs: c.obfs,
             obfs_prefix: c.obfs_prefix,
@@ -665,6 +713,7 @@ async fn go_interop_all_modes() {
             rs_addr,
             tcp_addr,
             pw,
+            c.go_transport,
             c.obfs,
             c.go_prefix,
             c.go_look,
