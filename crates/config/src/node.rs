@@ -474,7 +474,8 @@ impl Node {
     }
 
     /// Returns `true` if a non-system TCP congestion control configuration is
-    /// present at top-level `tcp-congestion` or `transport.config.tcp-congestion`.
+    /// active at top-level `tcp-congestion` or `transport.config.tcp-congestion`
+    /// (including DirTLS's built-in BBR default when omitted).
     pub fn has_tcp_congestion(&self) -> bool {
         if self
             .options
@@ -483,17 +484,14 @@ impl Node {
         {
             return true;
         }
-        self.options
-            .get("transport")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("config"))
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("tcp-congestion"))
-            .is_some_and(tcp_congestion_value_active)
+        match self.transport_tcp_congestion() {
+            Some(v) => tcp_congestion_value_active(v),
+            None => self.uses_dirtls(),
+        }
     }
 
     /// Returns `true` if top-level `tcp-congestion` or `transport.config.tcp-congestion`
-    /// selects an eBPF-backed congestion control implementation.
+    /// selects an eBPF-backed congestion control implementation (including by default).
     pub fn tcp_congestion_requires_ebpf(&self) -> bool {
         if self
             .options
@@ -502,29 +500,53 @@ impl Node {
         {
             return true;
         }
-        self.options
-            .get("transport")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("config"))
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("tcp-congestion"))
-            .is_some_and(tcp_congestion_value_requires_ebpf)
+        match self.transport_tcp_congestion() {
+            Some(v) => tcp_congestion_value_requires_ebpf(v),
+            None => self.uses_dirtls(),
+        }
     }
 
     /// Whether connections of this node ask for eBPF congestion control first, also by default.
     pub fn uses_ebpf_congestion(&self) -> bool {
-        let transport = self.options.get("transport");
         self.tcp_congestion_requires_ebpf()
-            || self.uses_dirtls()
-                && transport
-                    .and_then(|t| t.get("config"))
-                    .and_then(|c| c.get("tcp-congestion"))
-                    .is_none_or(Value::is_null)
     }
 
-    /// Whether REALITY has the DirTLS extension.
+    /// Whether this node is a DirTLS node whose `tcp-congestion` equals the built-in DirTLS
+    /// default (whether omitted or explicitly written out with those default values).
+    pub fn has_default_dirtls_tcp_congestion(&self) -> bool {
+        if !self.uses_dirtls()
+            || self
+                .options
+                .get("tcp-congestion")
+                .is_some_and(|v| !v.is_null())
+        {
+            return false;
+        }
+        let Some(val) = self.transport_tcp_congestion() else {
+            return true;
+        };
+        let default_cc = calibox_transport::net::TcpCongestionConfig::default()
+            .resolve()
+            .ok()
+            .flatten();
+        serde_json::from_value::<calibox_transport::net::TcpCongestionConfig>(val.clone())
+            .ok()
+            .and_then(|cfg| cfg.resolve().ok().flatten())
+            .is_some_and(|cc| Some(cc) == default_cc)
+    }
+
+    fn transport_tcp_congestion(&self) -> Option<&Value> {
+        self.options
+            .get("transport")?
+            .get("config")?
+            .get("tcp-congestion")
+            .filter(|v| !v.is_null())
+    }
+
+    /// Whether VLESS REALITY has the DirTLS extension enabled.
     fn uses_dirtls(&self) -> bool {
-        self.transport_type() == Some("reality")
+        self.kind == "vless"
+            && self.transport_type() == Some("reality")
             && self
                 .options
                 .get("transport")
@@ -553,20 +575,23 @@ impl Node {
             .and_then(Value::as_object_mut)
             .and_then(|t| t.get_mut("config"))
             .and_then(Value::as_object_mut)
-            && cfg
-                .get("tcp-congestion")
-                .is_some_and(tcp_congestion_value_active)
         {
-            if is_dirtls_splice {
-                // DirTLS defaults `None` to BBR eBPF; override explicitly to `system`.
-                cfg.insert(
-                    "tcp-congestion".into(),
-                    serde_json::json!({ "algorithm": "system" }),
-                );
-            } else {
-                cfg.remove("tcp-congestion");
+            let active = match cfg.get("tcp-congestion").filter(|v| !v.is_null()) {
+                Some(v) => tcp_congestion_value_active(v),
+                None => is_dirtls_splice,
+            };
+            if active {
+                if is_dirtls_splice {
+                    // DirTLS defaults `None` to BBR eBPF; override explicitly to `system`.
+                    cfg.insert(
+                        "tcp-congestion".into(),
+                        serde_json::json!({ "algorithm": "system" }),
+                    );
+                } else {
+                    cfg.remove("tcp-congestion");
+                }
+                cleared = true;
             }
-            cleared = true;
         }
         cleared
     }

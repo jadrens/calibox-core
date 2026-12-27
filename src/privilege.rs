@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use calibox_config::{
-    AdtpFtcpAction, Config, IcmpPrivilegePolicy, Inbound, Node, PortConflictPolicy,
+    AdtpFtcpAction, Config, IcmpPrivilegePolicy, Node, PortConflictPolicy, PortTracker,
     PrivilegedPortPolicy, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy, TproxyPrivilegePolicy,
     TunPrivilegePolicy,
 };
@@ -10,105 +10,6 @@ use calibox_transport::ftcp::FtcpMode;
 use calibox_transport::privilege::{Capabilities, RuntimeWarning};
 use calibox_tun::ForwardIcmp;
 use std::collections::HashSet;
-use std::net::IpAddr;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Proto {
-    Tcp,
-    Udp,
-}
-
-#[derive(Default)]
-struct PortTracker {
-    entries: Vec<(IpAddr, Proto, u16, u16)>,
-}
-
-fn ips_collide(a: IpAddr, b: IpAddr) -> bool {
-    let a = a.to_canonical();
-    let b = b.to_canonical();
-    if a == b {
-        return true;
-    }
-    match (a, b) {
-        (IpAddr::V4(x), IpAddr::V4(y)) => x.is_unspecified() || y.is_unspecified(),
-        (IpAddr::V6(x), IpAddr::V6(y)) => x.is_unspecified() || y.is_unspecified(),
-        (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified(),
-    }
-}
-
-fn parse_hy2_hop_ranges(inbound: &Inbound) -> Vec<(u16, u16)> {
-    let Some(spec) = inbound.node.hop_ports() else {
-        return Vec::new();
-    };
-    let mut ranges = Vec::new();
-    for item in spec.split(',') {
-        let (first, last) = item.split_once('-').unwrap_or((item, item));
-        let Ok(first) = first.trim().parse::<u16>() else {
-            continue;
-        };
-        let Ok(last) = last.trim().parse::<u16>() else {
-            continue;
-        };
-        if first != 0 && first <= last {
-            ranges.push((first, last));
-        }
-    }
-    ranges
-}
-
-impl PortTracker {
-    fn conflicts(&self, ip: IpAddr, proto: Proto, first: u16, last: u16) -> bool {
-        self.entries
-            .iter()
-            .any(|&(other_ip, other_proto, other_first, other_last)| {
-                other_proto == proto
-                    && first <= other_last
-                    && other_first <= last
-                    && ips_collide(ip, other_ip)
-            })
-    }
-
-    fn insert_range(&mut self, ip: IpAddr, proto: Proto, first: u16, last: u16) {
-        self.entries.push((ip, proto, first, last));
-    }
-
-    fn try_reserve_single(
-        &mut self,
-        ip: IpAddr,
-        uses_tcp: bool,
-        uses_udp: bool,
-        port: u16,
-    ) -> bool {
-        if uses_tcp && self.conflicts(ip, Proto::Tcp, port, port) {
-            return false;
-        }
-        if uses_udp && self.conflicts(ip, Proto::Udp, port, port) {
-            return false;
-        }
-        if uses_tcp {
-            self.insert_range(ip, Proto::Tcp, port, port);
-        }
-        if uses_udp {
-            self.insert_range(ip, Proto::Udp, port, port);
-        }
-        true
-    }
-
-    fn reserve_inbound(&mut self, ib: &Inbound) {
-        let (uses_tcp, uses_udp) = ib.node.listen_networks();
-        let ip = ib.listen.ip();
-        let port = ib.listen.port();
-        if uses_tcp {
-            self.insert_range(ip, Proto::Tcp, port, port);
-        }
-        if uses_udp {
-            self.insert_range(ip, Proto::Udp, port, port);
-        }
-        for (first, last) in parse_hy2_hop_ranges(ib) {
-            self.insert_range(ip, Proto::Udp, first, last);
-        }
-    }
-}
 
 fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Option<u16>> {
     match policy {
@@ -226,7 +127,10 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
         caps.windows_windivert = false;
     }
 
-    let asks = cfg.outbounds.iter().any(Node::has_tcp_congestion);
+    let asks = cfg
+        .outbounds
+        .iter()
+        .any(|node| node.has_tcp_congestion() && !node.has_default_dirtls_tcp_congestion());
     // The default of DirTLS, which is no reason to complain.
     let likes = cfg.outbounds.iter().any(Node::uses_ebpf_congestion);
     if caps.windows_tcp_cc_driver && (asks || likes) {
@@ -326,28 +230,24 @@ pub(crate) fn apply_unprivileged_policy(
         _ => PortConflictPolicy::Error,
     };
 
-    // Pre-seed protocol- and IP-aware occupied port tracker with listeners that will not
-    // be relocated in Steps 2 or 3 (including HY2 `hop-ports` ranges).
+    // Pre-seed protocol-, interface-, and IP-aware occupied port tracker with listeners that
+    // will not be relocated in Steps 2 or 3 (including HY2 `hop-ports` ranges).
     let mut occupied_ports = PortTracker::default();
     if cfg.api.enable && (caps.net_bind_service || cfg.api.listen.port() >= 1024) {
-        occupied_ports.insert_range(
+        let _ = occupied_ports.try_reserve(
+            None,
             cfg.api.listen.ip(),
-            Proto::Tcp,
-            cfg.api.listen.port(),
+            true,
+            false,
             cfg.api.listen.port(),
         );
     }
     if cfg.dns.enable && (caps.net_bind_service || cfg.dns.listen.port() >= 1024) {
-        occupied_ports.insert_range(
+        let _ = occupied_ports.try_reserve(
+            None,
             cfg.dns.listen.ip(),
-            Proto::Tcp,
-            cfg.dns.listen.port(),
-            cfg.dns.listen.port(),
-        );
-        occupied_ports.insert_range(
-            cfg.dns.listen.ip(),
-            Proto::Udp,
-            cfg.dns.listen.port(),
+            true,
+            true,
             cfg.dns.listen.port(),
         );
     }
@@ -363,7 +263,7 @@ pub(crate) fn apply_unprivileged_policy(
             && !tsubasa_degrading
             && (caps.net_bind_service || ib.listen.port() >= 1024)
         {
-            occupied_ports.reserve_inbound(ib);
+            let _ = occupied_ports.try_reserve_inbound(ib)?;
         }
     }
 
@@ -578,13 +478,7 @@ pub(crate) fn apply_unprivileged_policy(
                 } else {
                     inbound.node.set_transport_adtp_udp();
                 }
-                let (uses_tcp, uses_udp) = inbound.node.listen_networks();
-                if !occupied_ports.try_reserve_single(
-                    inbound.listen.ip(),
-                    uses_tcp,
-                    uses_udp,
-                    target_port,
-                ) {
+                if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
                     let name = inbound.node.name.clone();
                     match on_conflict {
                         PortConflictPolicy::Error => {
@@ -788,13 +682,7 @@ pub(crate) fn apply_unprivileged_policy(
                 mutated = true;
                 inbound.node.set_tsubasa_transport_udp();
                 if caps.net_bind_service || inbound.listen.port() >= 1024 {
-                    let (uses_tcp, uses_udp) = inbound.node.listen_networks();
-                    if !occupied_ports.try_reserve_single(
-                        inbound.listen.ip(),
-                        uses_tcp,
-                        uses_udp,
-                        inbound.listen.port(),
-                    ) {
+                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -871,13 +759,7 @@ pub(crate) fn apply_unprivileged_policy(
                     }
                     inbound.listen.set_port(target_port);
                     inbound.node.set_tsubasa_transport_udp();
-                    let (uses_tcp, uses_udp) = inbound.node.listen_networks();
-                    if !occupied_ports.try_reserve_single(
-                        inbound.listen.ip(),
-                        uses_tcp,
-                        uses_udp,
-                        target_port,
-                    ) {
+                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -952,7 +834,7 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    if !occupied_ports.try_reserve_single(old.ip(), true, false, mapped) {
+                    if !occupied_ports.try_reserve(None, old.ip(), true, false, mapped) {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -1022,7 +904,7 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    if !occupied_ports.try_reserve_single(old.ip(), true, true, mapped) {
+                    if !occupied_ports.try_reserve(None, old.ip(), true, true, mapped) {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -1097,14 +979,8 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    let (uses_tcp, uses_udp) = ib.node.listen_networks();
-                    let hop_ranges = parse_hy2_hop_ranges(&ib);
-                    let hop_conflict = hop_ranges.iter().any(|&(first, last)| {
-                        occupied_ports.conflicts(old.ip(), Proto::Udp, first, last)
-                    });
-                    if hop_conflict
-                        || !occupied_ports.try_reserve_single(old.ip(), uses_tcp, uses_udp, mapped)
-                    {
+                    ib.listen.set_port(mapped);
+                    if occupied_ports.try_reserve_inbound(&ib)?.is_err() {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -1128,11 +1004,7 @@ pub(crate) fn apply_unprivileged_policy(
                             }
                         }
                     } else {
-                        for (first, last) in hop_ranges {
-                            occupied_ports.insert_range(old.ip(), Proto::Udp, first, last);
-                        }
                         mutated = true;
-                        ib.listen.set_port(mapped);
                         warnings.push(RuntimeWarning::privilege(
                             "priv.port.remap",
                             "privileged-port",
@@ -1253,11 +1125,14 @@ pub(crate) fn apply_unprivileged_policy(
     }
 
     // 5. Socket binding (`interface-name` -> SO_BINDTODEVICE / IP_UNICAST_IF, `routing-mark` -> SO_MARK).
-    for (scope, node) in cfg
+    let mut cleared_inbound_ifaces: Vec<Option<String>> = vec![None; cfg.inbounds.len()];
+    let mut any_inbound_iface_cleared = false;
+    for (scope, cleared_slot, node) in cfg
         .inbounds
         .iter_mut()
-        .map(|i| ("inbound", &mut i.node))
-        .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", o)))
+        .zip(&mut cleared_inbound_ifaces)
+        .map(|(i, slot)| ("inbound", Some(slot), &mut i.node))
+        .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", None, o)))
     {
         if let Some(iface) = node.interface_name.clone()
             && !caps.can_bind_interface
@@ -1272,6 +1147,10 @@ pub(crate) fn apply_unprivileged_policy(
                 SocketBindPrivilegePolicy::Ignore => {
                     mutated = true;
                     node.interface_name = None;
+                    if let Some(slot) = cleared_slot {
+                        *slot = Some(iface.clone());
+                        any_inbound_iface_cleared = true;
+                    }
                     warnings.push(RuntimeWarning::privilege(
                         "priv.socket_bind.ignore_interface",
                         "socket-bind",
@@ -1324,6 +1203,55 @@ pub(crate) fn apply_unprivileged_policy(
                         ),
                     ));
                 }
+            }
+        }
+    }
+    if any_inbound_iface_cleared {
+        let mut post_bind_ports = PortTracker::default();
+        if cfg.dns.enable {
+            let _ = post_bind_ports.try_reserve(
+                None,
+                cfg.dns.listen.ip(),
+                true,
+                true,
+                cfg.dns.listen.port(),
+            );
+        }
+        if cfg.api.enable {
+            let _ = post_bind_ports.try_reserve(
+                None,
+                cfg.api.listen.ip(),
+                true,
+                false,
+                cfg.api.listen.port(),
+            );
+        }
+        for (idx, ib) in cfg.inbounds.iter().enumerate() {
+            if post_bind_ports.try_reserve_inbound(ib)?.is_err() {
+                let cur_iface = cleared_inbound_ifaces[idx].as_deref().unwrap_or("<none>");
+                if let Some(prev) = (0..idx).find(|&prev| {
+                    let mut pair = PortTracker::default();
+                    let _ = pair.try_reserve_inbound(&cfg.inbounds[prev]);
+                    !matches!(pair.try_reserve_inbound(ib), Ok(Ok(())))
+                }) {
+                    let prev_ib = &cfg.inbounds[prev];
+                    let prev_iface = cleared_inbound_ifaces[prev].as_deref().unwrap_or("<none>");
+                    bail!(
+                        "cannot ignore interface-name on inbound '{}' ({}, interface-name '{}'): without CAP_NET_RAW, its listen port conflicts with inbound '{}' ({}, interface-name '{}')",
+                        ib.node.name,
+                        ib.listen,
+                        cur_iface,
+                        prev_ib.node.name,
+                        prev_ib.listen,
+                        prev_iface,
+                    );
+                }
+                bail!(
+                    "cannot ignore interface-name on inbound '{}' ({}, interface-name '{}'): without CAP_NET_RAW, its listen port conflicts with another listener",
+                    ib.node.name,
+                    ib.listen,
+                    cur_iface,
+                );
             }
         }
     }
@@ -1408,6 +1336,8 @@ pub(crate) fn apply_unprivileged_policy(
     // missing eBPF or kernel algorithm falls back at connect time, so keep the setting. On
     // Windows a driver does it, for connections that we open.
     if !caps.linux_tcp_cc {
+        let explicit_tcp_cc_error =
+            cfg.config.on_unprivileged.tcp_cc == Some(TcpCcPrivilegePolicy::Error);
         for (scope, node) in cfg
             .inbounds
             .iter_mut()
@@ -1417,7 +1347,15 @@ pub(crate) fn apply_unprivileged_policy(
             if !node.has_tcp_congestion() || (scope == "outbound" && caps.windows_tcp_cc_driver) {
                 continue;
             }
-            match policy.tcp_cc {
+            let effective_policy = match policy.tcp_cc {
+                TcpCcPrivilegePolicy::Error
+                    if !explicit_tcp_cc_error && node.has_default_dirtls_tcp_congestion() =>
+                {
+                    TcpCcPrivilegePolicy::KernelDefault
+                }
+                other => other,
+            };
+            match effective_policy {
                 TcpCcPrivilegePolicy::Error => {
                     let needs = match scope {
                         _ if !caps.windows_ftcp => "Linux, Android or Windows",
@@ -2392,6 +2330,200 @@ route: ['MATCH,ss-out']
                 .filter(|w| w.code == "priv.tcp_cc.kernel_default")
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn port_tracker_respects_interface_name_and_explains_ignore_collisions() {
+        // 1. With `can_bind_interface` (e.g. CAP_NET_RAW without CAP_NET_BIND_SERVICE),
+        // two inbounds on separate interfaces may remap to the same unprivileged port
+        // without falsely colliding with each other or with an existing listener on another NIC.
+        let yaml_low = r#"
+config:
+  on-unprivileged:
+    privileged-port: "x + 10000"
+inbounds:
+  - { name: lan-a, type: mixed, listen: 0.0.0.0:80, interface-name: eth0 }
+  - { name: lan-b, type: mixed, listen: 0.0.0.0:80, interface-name: eth1 }
+  - { name: lan-c, type: mixed, listen: 0.0.0.0:10080, interface-name: eth2 }
+route: ['MATCH,DIRECT']
+"#;
+        let mut caps_bind_iface = Capabilities::unprivileged(false);
+        caps_bind_iface.can_bind_interface = true;
+        let mut cfg_ok = parse_cfg(yaml_low);
+        let warns = apply_unprivileged_policy(&mut cfg_ok, &caps_bind_iface).unwrap();
+        assert_eq!(cfg_ok.inbounds.len(), 3);
+        assert_eq!(cfg_ok.inbounds[0].listen.port(), 10080);
+        assert_eq!(cfg_ok.inbounds[1].listen.port(), 10080);
+        assert_eq!(cfg_ok.inbounds[2].listen.port(), 10080);
+        assert_eq!(
+            cfg_ok.inbounds[0].node.interface_name.as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(
+            cfg_ok.inbounds[1].node.interface_name.as_deref(),
+            Some("eth1")
+        );
+        assert_eq!(
+            warns.iter().filter(|w| w.code == "priv.port.remap").count(),
+            2
+        );
+
+        // 2. Without `can_bind_interface`, `socket-bind: ignore` must NOT silently drop an inbound;
+        // when clearing `interface-name` causes two inbounds to share a port, it fails with a
+        // descriptive error naming both inbounds and their ignored interfaces.
+        let yaml_ignore_collision = r#"
+config:
+  on-unprivileged:
+    socket-bind: ignore
+    privileged-port:
+      formula: "x + 10000"
+      on-conflict: skip
+inbounds:
+  - { name: lan-a, type: mixed, listen: 0.0.0.0:8080, interface-name: eth0 }
+  - { name: lan-b, type: mixed, listen: 0.0.0.0:8080, interface-name: eth1 }
+route: ['MATCH,DIRECT']
+"#;
+        let err = apply_unprivileged_policy(
+            &mut parse_cfg(yaml_ignore_collision),
+            &Capabilities::unprivileged(false),
+        )
+        .unwrap_err()
+        .to_string();
+        for expected in [
+            "lan-b",
+            "eth1",
+            "lan-a",
+            "eth0",
+            "CAP_NET_RAW",
+            "0.0.0.0:8080",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn dirtls_implicit_and_explicit_default_tcp_cc_behave_identically() {
+        let build_dirtls = |unpriv_block: &str, cc_line: &str| {
+            parse_cfg(&format!(
+                r#"
+{unpriv_block}
+inbounds:
+  - name: dirtls-in
+    type: vless
+    listen: 127.0.0.1:18443
+    users:
+      - {{ name: u1, uuid: 11111111-1111-1111-1111-111111111111 }}
+    transport:
+      type: reality
+      config:
+        flow: xtls-rprx-vision
+        server-name: cover.example
+        target: 127.0.0.1:443
+        private-key: MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI
+        {cc_line}
+        ext:
+          dirtls: {{ enable: true, secret: s }}
+outbounds:
+  - name: dirtls-out
+    type: vless
+    server: 127.0.0.1
+    port: 18443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: reality
+      config:
+        flow: xtls-rprx-vision-udp443
+        server-name: cover.example
+        public-key: MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI
+        {cc_line}
+        ext:
+          dirtls: {{ enable: true, secret: s }}
+route: ['MATCH,dirtls-out']
+"#
+            ))
+        };
+
+        let explicit_default_cc = "tcp-congestion: { algorithm: bbr, prefer: ebpf, bbr-profile: standard, warm-start: true, ecn: auto }";
+        let unsupported = Capabilities::conservative(false);
+        let win_user = Capabilities::from_windows_elevation(false, false);
+        let win_admin = Capabilities::from_windows_elevation(true, false);
+
+        // 1. Default `on-unprivileged` (no explicit `tcp-cc: error`) and explicit `kernel-default`
+        // both start normally on unsupported platforms, emit `priv.tcp_cc.kernel_default`,
+        // and write `{"algorithm": "system"}` — identically for omitted vs explicit default BBR.
+        for unpriv in [
+            "",
+            "config: { on-unprivileged: error }",
+            "config: { on-unprivileged: { tcp-cc: kernel-default } }",
+            "config: { on-unprivileged: degrade }",
+        ] {
+            for caps in [&unsupported, &win_user] {
+                let mut implicit_cfg = build_dirtls(unpriv, "");
+                let mut explicit_cfg = build_dirtls(unpriv, explicit_default_cc);
+                let w_imp = apply_unprivileged_policy(&mut implicit_cfg, caps).unwrap();
+                let w_exp = apply_unprivileged_policy(&mut explicit_cfg, caps).unwrap();
+                assert_eq!(w_imp, w_exp, "{unpriv}");
+                assert_eq!(
+                    w_imp
+                        .iter()
+                        .filter(|w| w.code == "priv.tcp_cc.kernel_default")
+                        .count(),
+                    2
+                );
+                assert!(!implicit_cfg.inbounds[0].node.has_tcp_congestion());
+                assert!(!implicit_cfg.outbounds[0].has_tcp_congestion());
+                assert_eq!(
+                    implicit_cfg.inbounds[0].node.option("transport").unwrap()["config"]["tcp-congestion"],
+                    serde_json::json!({ "algorithm": "system" })
+                );
+                assert_eq!(
+                    implicit_cfg.outbounds[0].option("transport").unwrap()["config"]["tcp-congestion"],
+                    serde_json::json!({ "algorithm": "system" })
+                );
+                assert_eq!(
+                    implicit_cfg.outbounds[0].option("transport"),
+                    explicit_cfg.outbounds[0].option("transport")
+                );
+            }
+        }
+
+        // 2. On Windows with `tcp-cc-win.sys`, DirTLS outbound keeps BBR while DirTLS inbound
+        // degrades to `system` identically for implicit and explicit default BBR.
+        let mut win_imp = build_dirtls("", "");
+        let mut win_exp = build_dirtls("", explicit_default_cc);
+        let w_win_imp = apply_unprivileged_policy(&mut win_imp, &win_admin).unwrap();
+        let w_win_exp = apply_unprivileged_policy(&mut win_exp, &win_admin).unwrap();
+        assert_eq!(w_win_imp, w_win_exp);
+        assert!(!win_imp.inbounds[0].node.has_tcp_congestion());
+        assert!(win_imp.outbounds[0].has_tcp_congestion());
+        assert!(win_exp.outbounds[0].has_tcp_congestion());
+
+        // 3. Explicit `tcp-cc: error` rejects both implicit and explicit default DirTLS BBR.
+        for caps in [&unsupported, &win_user, &win_admin] {
+            let err_imp = apply_unprivileged_policy(
+                &mut build_dirtls("config: { on-unprivileged: { tcp-cc: error } }", ""),
+                caps,
+            )
+            .unwrap_err()
+            .to_string();
+            let err_exp = apply_unprivileged_policy(
+                &mut build_dirtls(
+                    "config: { on-unprivileged: { tcp-cc: error } }",
+                    explicit_default_cc,
+                ),
+                caps,
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err_imp, err_exp);
+            assert!(err_imp.contains("configures tcp-congestion"), "{err_imp}");
+        }
+
+        // 4. Non-default `tcp-congestion` on DirTLS still errors under default `on-unprivileged`.
+        let non_default_cc = "tcp-congestion: { algorithm: bbr, bbr-profile: aggressive }";
+        assert!(
+            apply_unprivileged_policy(&mut build_dirtls("", non_default_cc), &win_user).is_err()
         );
     }
 
