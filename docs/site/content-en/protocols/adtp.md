@@ -267,9 +267,9 @@ Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender 
 
 By default, FEC startup uses the spacing of the first ACKs to limit pacing. After two loss-free observation windows without a decoding deficit, the sender can retire that limit if it sees no significant queue, jitter or policing. When the first queued window delivers at least the initial flight size, its delivery rate can limit startup pacing. Conservative startup, an explicit `probe-limit-percent` and `legacy` retain their existing behavior.
 
-With the default `analytic` policy, a continuously backlogged reliable stream using most of the path can stop proactive repairs after four estimated retransmission cycles when estimated loss is below 3%. Recent datagrams, thin traffic and burst losses prevent this early switch. The sender re-evaluates the decision as traffic and loss change.
+With the default `analytic` policy, a backlogged reliable stream can stop proactive repairs after four retransmission cycles estimated from the base RTT. This requires at least two FEC windows of data per cycle and either near-capacity traffic or a standing queue. Saturated streams with less than 3% loss can also switch early based on the measured RTT. Recent datagrams, thin traffic and bursts of loss prevent an early switch.
 
-When a connection carries UDP after a download, FEC estimates uplink capacity separately for each path. After two smoothed RTTs without new data, acknowledgments of control traffic such as window updates still inform loss detection and RTT tracking but no longer set the sending rate. At low rates, the idle check uses the gap between deliveries so that a steady trickle of small packets can complete a sampling window.
+On paths with loss throughout startup and a recent loss baseline of at least 15%, the sender slows down to drain a queue without repeatedly cutting its rate solely because loss exceeds 15%. Loss more than five percentage points above baseline or a detected policer retains the original backoff behavior.
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
