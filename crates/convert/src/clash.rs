@@ -4,7 +4,7 @@
 //! input to a Clash profile. Pruning, defaults and VPN restrictions therefore live only here.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
 };
@@ -103,7 +103,7 @@ pub fn convert_clash(
     }
 
     // 3. outbounds (converted from proxies; unsupported types skipped with warning)
-    let (mut outbounds, converted_proxies) = convert_proxies(clash.get("proxies"), warnings);
+    let (mut outbounds, mut converted_proxies) = convert_proxies(clash.get("proxies"), warnings);
     let mut valid_outbounds: HashSet<String> = outbounds
         .iter()
         .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
@@ -117,41 +117,246 @@ pub fn convert_clash(
         .collect();
     concrete_dialer_nodes.insert("DIRECT".to_owned());
 
-    // 4. groups (converted & pruned)
-    let mut groups = convert_groups(
-        clash.get("proxy-groups"),
-        &valid_outbounds,
-        &concrete_dialer_nodes,
-        &converted_proxies,
-        warnings,
-    );
+    // 4. groups & dialer-proxy chains (iteratively pruned to a cycle-free fixed point,
+    // matching `Builder::link` and `Dialers::new` / `Dialers::check_defaults` MAX_DEPTH = 16).
+    let mut groups;
+    loop {
+        let group_warnings = Warnings::default();
+        groups = convert_groups(
+            clash.get("proxy-groups"),
+            &valid_outbounds,
+            &concrete_dialer_nodes,
+            &converted_proxies,
+            &group_warnings,
+        );
+        let dialer_group_members: HashMap<String, Vec<String>> = groups
+            .iter()
+            .filter(|g| g.get("type").and_then(Value::as_str) == Some("dialer"))
+            .filter_map(|g| {
+                let name = g.get("name")?.as_str()?.to_owned();
+                let members: Vec<String> = g
+                    .get("proxies")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                Some((name, members))
+            })
+            .collect();
+        let mut direct_outbounds: HashSet<String> = outbounds
+            .iter()
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("direct"))
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        direct_outbounds.insert("DIRECT".to_owned());
 
-    // Prune dangling dialer references on outbounds (matching Dialers::new constraints).
-    let dialer_groups: HashSet<String> = groups
-        .iter()
-        .filter(|g| g.get("type").and_then(Value::as_str) == Some("dialer"))
-        .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    for node in &mut outbounds {
-        let Some(obj) = node.as_object_mut() else {
-            continue;
-        };
-        let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        let hy2_with_ports =
-            obj.get("type").and_then(Value::as_str) == Some("hy2") && obj.get("ports").is_some();
-        if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
-            && (hy2_with_ports
-                || dialer == node_name
-                || (!concrete_dialer_nodes.contains(dialer) && !dialer_groups.contains(dialer)))
-        {
-            obj.remove("dialer-proxy");
-        }
-        if let Some(Value::Array(allowed)) = obj.get_mut("allowed-dialer-group") {
-            allowed.retain(|v| v.as_str().is_some_and(|s| dialer_groups.contains(s)));
-            if allowed.is_empty() {
-                obj.remove("allowed-dialer-group");
+        const MAX_DIALER_DEPTH: usize = 16;
+        let mut ready_depth: HashMap<String, usize> =
+            direct_outbounds.iter().map(|n| (n.clone(), 0)).collect();
+        for node in &outbounds {
+            let Some(name) = node.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if ready_depth.contains_key(name) {
+                continue;
+            }
+            let is_external_sip003 = node
+                .get("transport")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                == Some("tcp-plug-sip003");
+            let dialer = node
+                .get("dialer-proxy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if dialer.is_none() || dialer == Some("DIRECT") {
+                ready_depth.insert(name.to_owned(), 1);
+            } else if !is_external_sip003
+                && dialer.is_some_and(|via| direct_outbounds.contains(via))
+            {
+                ready_depth.insert(name.to_owned(), 1);
             }
         }
+        for _ in 0..MAX_DIALER_DEPTH {
+            let mut progressed = false;
+            for node in &outbounds {
+                let Some(name) = node.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if ready_depth.contains_key(name) {
+                    continue;
+                }
+                let is_external_sip003 = node
+                    .get("transport")
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("tcp-plug-sip003");
+                if is_external_sip003 {
+                    continue;
+                }
+                let Some(via) = node
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let upstream_depth = if concrete_dialer_nodes.contains(via) {
+                    ready_depth.get(via).copied()
+                } else if let Some(members) = dialer_group_members.get(via)
+                    && !members.is_empty()
+                    && members.iter().all(|m| ready_depth.contains_key(m))
+                {
+                    members
+                        .iter()
+                        .filter_map(|m| ready_depth.get(m))
+                        .max()
+                        .copied()
+                } else {
+                    None
+                };
+                if let Some(d) = upstream_depth
+                    && d + 1 <= MAX_DIALER_DEPTH
+                {
+                    ready_depth.insert(name.to_owned(), d + 1);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let not_ready: Vec<&Value> = outbounds
+            .iter()
+            .filter(|n| {
+                n.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !ready_depth.contains_key(name))
+            })
+            .collect();
+        if !not_ready.is_empty() {
+            let definitely_gone: HashSet<String> = not_ready
+                .iter()
+                .filter(|node| {
+                    let is_external_sip003 = node
+                        .get("transport")
+                        .and_then(|t| t.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("tcp-plug-sip003");
+                    if is_external_sip003 {
+                        return true;
+                    }
+                    let Some(via) = node
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return true;
+                    };
+                    let waiting_on_partial_group =
+                        dialer_group_members.get(via).is_some_and(|members| {
+                            members
+                                .iter()
+                                .filter_map(|m| ready_depth.get(m))
+                                .max()
+                                .is_some_and(|&d| d + 1 <= MAX_DIALER_DEPTH)
+                        });
+                    !waiting_on_partial_group
+                })
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let gone: HashSet<String> = if !definitely_gone.is_empty() {
+                definitely_gone
+            } else {
+                not_ready
+                    .iter()
+                    .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            };
+            for node in &outbounds {
+                if let Some(name) = node.get("name").and_then(Value::as_str)
+                    && gone.contains(name)
+                {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: its upstream outbound is not available"
+                    ));
+                }
+            }
+            for name in &gone {
+                valid_outbounds.remove(name);
+                concrete_dialer_nodes.remove(name);
+            }
+            outbounds.retain(|v| {
+                v.get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|n| !gone.contains(n))
+            });
+            converted_proxies.retain(|(name, _)| !gone.contains(name));
+            continue;
+        }
+
+        for msg in group_warnings.take() {
+            warnings.push(msg);
+        }
+        let dialer_groups: HashSet<String> = dialer_group_members.into_keys().collect();
+        for node in &mut outbounds {
+            let Some(obj) = node.as_object_mut() else {
+                continue;
+            };
+            let node_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if obj.get("type").and_then(Value::as_str) == Some("hy2")
+                && obj
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|d| !d.is_empty() && d != "DIRECT")
+            {
+                let mut stripped_hop = obj.remove("ports").is_some();
+                obj.remove("hop-interval");
+                if let Some(ext) = obj.get_mut("ext").and_then(Value::as_object_mut) {
+                    if ext.remove("hop-ports").is_some() {
+                        stripped_hop = true;
+                    }
+                    if stripped_hop || ext.contains_key("hop-interval") {
+                        ext.remove("hop-interval");
+                    }
+                    if ext.is_empty() {
+                        obj.remove("ext");
+                    }
+                }
+                if let Some(quic) = obj.get_mut("quic").and_then(Value::as_object_mut) {
+                    if quic.remove("hop-ports").is_some() {
+                        stripped_hop = true;
+                    }
+                    if stripped_hop || quic.contains_key("hop-interval") {
+                        quic.remove("hop-interval");
+                    }
+                    if quic.is_empty() {
+                        obj.remove("quic");
+                    }
+                }
+                if stripped_hop {
+                    warnings.push(format!(
+                        "proxy {node_name:?}: port hopping is off behind an upstream hop"
+                    ));
+                }
+            }
+            if let Some(Value::Array(allowed)) = obj.get_mut("allowed-dialer-group") {
+                allowed.retain(|v| v.as_str().is_some_and(|s| dialer_groups.contains(s)));
+                if allowed.is_empty() {
+                    obj.remove("allowed-dialer-group");
+                }
+            }
+        }
+        break;
     }
 
     // Ensure at least one selector group if defaults enabled and proxies exist without groups.
@@ -604,14 +809,15 @@ fn copy_common_dialer(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
     if let Some(dialer) = src
         .get("dialer-proxy")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         dst.insert("dialer-proxy".to_owned(), json!(dialer));
     }
     if let Some(allowed) = src.get("allowed-dialer-group").and_then(Value::as_array) {
         let list: Vec<Value> = allowed
             .iter()
-            .filter_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
             .map(|s| json!(s))
             .collect();
         if !list.is_empty() {
@@ -1690,6 +1896,174 @@ fn convert_tuic_proxy(
     Some(dst)
 }
 
+fn parse_sip003_plugin_opts(raw: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    let mut key = String::new();
+    let mut val = String::new();
+    let mut in_val = false;
+    let mut escaped = false;
+
+    let flush = |map: &mut Map<String, Value>, k: &mut String, v: &mut String, has_v: bool| {
+        if k.is_empty() {
+            v.clear();
+            return;
+        }
+        let k_owned = std::mem::take(k);
+        let v_owned = std::mem::take(v);
+        if has_v {
+            map.insert(k_owned, Value::String(v_owned));
+        } else {
+            map.insert(k_owned, Value::Bool(true));
+        }
+    };
+
+    for c in raw.chars() {
+        if escaped {
+            if in_val {
+                val.push(c);
+            } else {
+                key.push(c);
+            }
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            ';' => {
+                flush(&mut map, &mut key, &mut val, in_val);
+                in_val = false;
+            }
+            '=' if !in_val => in_val = true,
+            _ => {
+                if in_val {
+                    val.push(c);
+                } else {
+                    key.push(c);
+                }
+            }
+        }
+    }
+    flush(&mut map, &mut key, &mut val, in_val);
+    map
+}
+
+fn v2ray_bool(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "y" | "on" => Some(true),
+            "0" | "false" | "no" | "n" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn convert_v2ray_plugin_opts(
+    name: &str,
+    raw_opts: Option<&Value>,
+    warnings: &Warnings,
+) -> Option<Value> {
+    let parsed_string;
+    let map = match raw_opts {
+        None | Some(Value::Null) => return Some(json!({ "type": "ws-plug-v2ray" })),
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            return Some(json!({ "type": "ws-plug-v2ray" }));
+        }
+        Some(Value::Object(map)) => map,
+        Some(Value::String(s)) => {
+            parsed_string = parse_sip003_plugin_opts(s);
+            &parsed_string
+        }
+        Some(_) => {
+            warnings.push(format!(
+                "proxy {name:?} skipped: invalid v2ray-plugin options"
+            ));
+            return None;
+        }
+    };
+
+    if let Some(mode_val) = map.get("mode").filter(|v| is_set(v)) {
+        let Some(mode) = scalar_as_string(mode_val).map(|s| s.trim().to_owned()) else {
+            warnings.push(format!("proxy {name:?} skipped: invalid v2ray-plugin mode"));
+            return None;
+        };
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case("websocket") {
+            warnings.push(format!(
+                "proxy {name:?} skipped: v2ray-plugin mode {mode} is not supported"
+            ));
+            return None;
+        }
+    }
+    if v2ray_bool(map.get("mux")) == Some(true) {
+        warnings.push(format!(
+            "proxy {name:?} skipped: v2ray-plugin mux is not supported"
+        ));
+        return None;
+    }
+    if v2ray_bool(map.get("v2ray-http-upgrade")) == Some(true) {
+        warnings.push(format!(
+            "proxy {name:?} skipped: v2ray-plugin http-upgrade is not supported"
+        ));
+        return None;
+    }
+
+    let mut clean = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "mode" => {
+                if scalar_as_string(v).is_some_and(|s| !s.trim().is_empty()) {
+                    clean.insert("mode".to_owned(), json!("websocket"));
+                }
+            }
+            "mux" => {
+                if let Some(b) = v2ray_bool(Some(v)) {
+                    clean.insert("mux".to_owned(), json!(b));
+                }
+            }
+            "v2ray-http-upgrade" => {}
+            "host" | "path" => {
+                if let Some(s) = scalar_as_string(v).filter(|s| !s.is_empty()) {
+                    clean.insert(k.clone(), json!(s));
+                }
+            }
+            "tls" => {
+                if let Some(b) = v2ray_bool(Some(v)) {
+                    clean.insert("tls".to_owned(), json!(b));
+                }
+            }
+            "skip-cert-verify" | "disable-cert-verify" => {
+                if let Some(b) = v2ray_bool(Some(v))
+                    && (k == "disable-cert-verify" || !clean.contains_key("disable-cert-verify"))
+                {
+                    clean.insert("disable-cert-verify".to_owned(), json!(b));
+                }
+            }
+            "headers" => {
+                if let Some(hdrs) = v.as_object() {
+                    let mut clean_hdrs = Map::new();
+                    for (hk, hv) in hdrs {
+                        if let Some(hs) = scalar_as_string(hv) {
+                            clean_hdrs.insert(hk.clone(), json!(hs));
+                        }
+                    }
+                    if !clean_hdrs.is_empty() {
+                        clean.insert("headers".to_owned(), Value::Object(clean_hdrs));
+                    }
+                }
+            }
+            other => {
+                if is_set(v) {
+                    warnings.push(format!(
+                        "proxy {name:?}: ignored v2ray-plugin option {other}"
+                    ));
+                }
+            }
+        }
+    }
+    Some(json!({ "type": "ws-plug-v2ray", "config": clean }))
+}
+
 fn convert_ss_proxy(
     name: &str,
     src: &Map<String, Value>,
@@ -1758,17 +2132,15 @@ fn convert_ss_proxy(
                 Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
                 None => json!({ "type": "tcp-plug-obfs" }),
             },
-            "v2ray-plugin" => match src.get("plugin-opts").cloned() {
-                Some(mut opts) => {
-                    if let Some(map) = opts.as_object_mut()
-                        && let Some(skip) = map.remove("skip-cert-verify")
-                    {
-                        map.insert("disable-cert-verify".to_owned(), skip);
-                    }
-                    json!({ "type": "ws-plug-v2ray", "config": opts })
-                }
-                None => json!({ "type": "ws-plug-v2ray" }),
-            },
+            p if p.eq_ignore_ascii_case("v2ray-plugin") => {
+                convert_v2ray_plugin_opts(name, src.get("plugin-opts"), warnings)?
+            }
+            other if other.eq_ignore_ascii_case("shadow-tls") => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: shadow-tls plugin is not supported"
+                ));
+                return None;
+            }
             other => {
                 let mut cfg = Map::new();
                 cfg.insert("plugin".to_owned(), json!(other));
