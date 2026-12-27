@@ -107,7 +107,7 @@ Tsubasa v2 出站（实验特性，仅在编译期启用 `--features tsubasa` �
 外层浏览器握手伪装：
 
 - `look: quic`：UDP 下模拟 Chrome QUIC Initial / Handshake 握手（含多区间 ACK、完成后确认包与 ShortHeader 清零 spin bit）；在 FakeTCP 路径上自动采用浏览器 TLS 1.3 握手与 ApplicationData 记录封装．
-- `look: tls`：专用于 `transport: faketcp` 或 `transport: auto` 的浏览器 TLS 1.3 握手与记录层伪装．
+- `look: tls`：浏览器 TLS 1.3 握手与记录层伪装，只能用于 `transport: faketcp`．`transport: auto` 请使用 `look: quic`．
 - `look-name`：ClientHello 中的 SNI 域名，省略时取 `server`．
 - `hello: browser`：可选．首次连接即发送两份独立 X25519 公钥的浏览器原生 ClientHello（默认首次连接采用兼容上游 310/312 的单密钥探测，确认服务端支持 `CAP_TWO_KEYS` 后自动记忆并切换为双密钥）．
 

@@ -769,29 +769,21 @@ mod tests {
 
     #[test]
     fn config_transport_and_look_validation() {
-        // `look: tls` over pure UDP outbound must fail validation.
-        let bad_tls_udp = Proxy {
+        let proxy = |transport, look| Proxy {
             server: "example.com".into(),
             port: 443,
             password: "example-password".into(),
-            transport: Transport::Udp,
-            look: LookMode::Tls,
+            transport,
+            look,
             ..Proxy::default()
         };
-        assert!(bad_tls_udp.check().is_err());
+        assert!(proxy(Transport::Udp, LookMode::Tls).check().is_err());
+        assert!(proxy(Transport::Auto, LookMode::Tls).check().is_err());
 
-        // `look: tls` over `faketcp` or `auto` succeeds on supported client platforms.
         #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-        for transport in [Transport::Faketcp, Transport::Auto] {
-            let ok_proxy = Proxy {
-                server: "example.com".into(),
-                port: 443,
-                password: "example-password".into(),
-                transport,
-                look: LookMode::Tls,
-                ..Proxy::default()
-            };
-            ok_proxy.check().unwrap();
+        {
+            proxy(Transport::Faketcp, LookMode::Tls).check().unwrap();
+            proxy(Transport::Auto, LookMode::Quic).check().unwrap();
         }
     }
 }
