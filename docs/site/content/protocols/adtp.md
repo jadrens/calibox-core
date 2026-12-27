@@ -33,6 +33,29 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `conn_id` | `32b` | 连接 ID；`conn_id & 1 == 0` 为 FEC 模式，`1` 为重传模式 |
 | `packet_number` | `32b` | 单调递增的包号 |
 
+### 帧类型
+
+包体由一个或多个连续编码的帧组成，变长整数采用 QUIC 风格的 1/2/4/8 字节编码（RFC 9000 §16）．除标注“不触发 ACK”的帧外，其余帧均置位 `FLAG_ACK_ELICITING`；重传模式（`cid & 1 == 1`）拒收仅限 `fec` 模式的帧：
+
+| 编号 | 帧名称 | 适用模式 | 说明 |
+| :---: | --- | :---: | --- |
+| `0x00` | `PADDING` | 通用 | 零字节填充（如 DPLPMTUD 探测包 `PING + PADDING`），连续 `0x00` 批量跳过；不触发 ACK |
+| `0x01` | `PING` | 通用 | 保活探测、单向接收触发 RTT 采样、DPLPMTUD 与断路探活 |
+| `0x02` | `STREAM` | 通用 | 多路复用可靠字节流数据与 `FIN`（携带 `fin`、`stream_id`、`offset`、`len`、`data`） |
+| `0x03` | `STREAM_RESET` | 通用 | 发送方中止流的发送方向，携带 `stream_id`、`error_code` 与最终偏移 `final_size` 以归还连接级接收窗口额度 |
+| `0x04` | `DATAGRAM` | 通用 | 无队头阻塞的不可靠数据报（携带 `len`、`data`），不经 ARQ 重传 |
+| `0x05` | `WINDOW_UPDATE` | 通用 | 接收窗口额度更新（`stream_id == 0` 为连接级窗口，`> 0` 为单流窗口，携带 `max_offset`） |
+| `0x06` | `PATH_CHALLENGE` | 通用 | 8 字节路径验证质询（用于多套接字建链、端口跳跃与异常 `RST` 后的路径确认） |
+| `0x07` | `PATH_RESPONSE` | 通用 | 原样回显 8 字节 `PATH_CHALLENGE` 载荷，完成双向路径验证 |
+| `0x08` | `CLOSE` | 通用 | 关闭整条连接，携带 `error_code` 与 UTF-8 `reason` |
+| `0x09` | `RETX_ACK` | 仅 `retransmit` | 纯重传模式确认帧（`largest_acked`、`ack_delay_us`、`recv_ranges`）；不触发 ACK |
+| `0x0A` | `FEC_ACK` | 仅 `fec` | 三合一确认帧，分别报告物理接收区间 `recv_ranges`、FEC 恢复区间 `fec_ranges`，以及时延/抖动与秩亏遥测（`d_avg_us`、`d_p95_us`、`rank_deficit`）；不触发 ACK |
+| `0x0B` | `FEC_REPAIR` | 仅 `fec` | GF(2⁸) 随机线性组合修复包，覆盖源序号区间 `first_sn .. first_sn + len`（携带 `seed` 与编码载荷） |
+| `0x0C` | `DIAL_UPDATE` | 仅 `fec` | 运行时轻量更新对端 `dial` 旋钮（单调序号 `seq: u32`、`dial: i8`，范围 `-100..=100`） |
+| `0x0D` | `STOP_SENDING` | 通用 | 接收方通知对端不再读取 `stream_id`（如本地句柄关闭或拒绝超出 `max-streams` 的新流，携带 `error_code`）；对端中止该流发送并回复带 `final_size` 的 `STREAM_RESET`（`0x03`），避免泄漏连接级流控窗口 |
+| `0x0E` | `FEC_FEEDBACK` | 仅 `fec` | 接收方在突发或尾部丢包超出前向修复覆盖时，请求对 `first_sn .. first_sn + len` 补发 `needed` 个新的修复组合；不触发 ACK |
+| `0x11` | `FEC_SOURCE` | 仅 `fec` | 标记受 FEC 保护的源数据包，并携带单向递增的源符号序号 `sn`（从 `0` 起算） |
+
 ### Fake-TCP 外层头与抗 GRO 帧定界
 
 数据阶段的 Fake-TCP 外层头固定为 `Data Offset = 5`，即 20B 的标准 TCP 头．外层头不得携带 TCP Timestamp 选项（Kind=8），否则中间设备可能依据 PAWS 丢弃乱序或延迟到达的数据包．

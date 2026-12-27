@@ -70,7 +70,7 @@ const hy2CcLifecycle: Diagram = {
         title: { zh: "丢包补偿 · Parrot", en: "Loss comp · Parrot" },
         tone: "violet",
         lines: [
-          { zh: "5×1s 桶，≥ 50 样本，上限 +25%", en: "5×1s buckets, ≥ 50 samples, ≤ +25%" },
+          { zh: "5×1s 桶，≥ 50 样本，上限 2.5×（60%）", en: "5×1s buckets, ≥ 50 samples, ≤ 2.5× (60%)" },
           { zh: "send-earlydata → 关闭 Parrot", en: "send-earlydata → Parrot off" },
           { zh: "ech-config → 关闭 Parrot", en: "ech-config → Parrot off" },
         ],

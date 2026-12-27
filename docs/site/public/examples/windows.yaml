@@ -1,17 +1,20 @@
 version: 1
 
-# calibox-core Windows 10/11 configuration example.
+# calibox-core Windows 10/11 desktop client configuration example.
+# For the complete reference covering all 15 top-level blocks and every protocol/field,
+# see `examples/linux.yaml` or `docs/config/overview`.
 #
 # Validate with:
 #   calibox-core.exe --check -c examples/windows.yaml
 #
 # Notes:
 # - All user-space protocols (VLESS/DirTLS/REALITY, Hysteria 2 with UDP BBR/Brutal,
-#   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/tcp-oob/QUIC evasion),
+#   TUIC v5, AnyTLS, Shadowsocks/SS2022, HTTP/HTTPS/SOCKS5, LFP outbound, WireGuard,
+#   Tailscale, ADTP-UDP/OBFS/QUIC, direct-lab split/tcp-oob/QUIC evasion),
 #   proxy groups, Fake-IP DNS, LuaJIT rules, IN-INTERFACE rules (matched by local address),
 #   WinINET system-proxy, PROCESS-NAME/PATH lookups, and unprivileged ICMP echo work natively
 #   on Windows.
-# - Linux-only kernel features (tcp-congestion of inbounds, tproxy,
+# - Linux-only kernel features (lfp inbound, tcp-congestion of inbounds, tproxy,
 #   auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
 #   `config.on-unprivileged` if sharing a configuration file across Linux and Windows.
 # - proxy.tun needs an administrator, and official Wintun 0.14.1 amd64 wintun.dll next to

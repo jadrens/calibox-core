@@ -195,7 +195,7 @@ route:
 
 </details>
 
-各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的示例见 [`linux.yaml`](examples/linux.yaml) 和 [`windows.yaml`](examples/windows.yaml)。
+各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的参考示例见 [`linux.yaml`](examples/linux.yaml)，Windows 桌面客户端示例见 [`windows.yaml`](examples/windows.yaml)。
 
 ### 4. 打开面板
 

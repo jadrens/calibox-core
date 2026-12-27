@@ -29,6 +29,27 @@ ADTP (Adaptive Datagram Transport Protocol, `calibox-adtp`) is a low-latency mul
 | `conn_id` | `32b` | Connection ID. `& 1 == 0` is FEC, `& 1 == 1` is retransmit |
 | `packet_number` | `32b` | Monotonic packet number |
 
+A packet payload carries one or more back-to-back frames using QUIC-style 1/2/4/8-byte variable-length integers (RFC 9000 §16). Every frame sets `FLAG_ACK_ELICITING` unless marked non-ACK-eliciting below, and retransmit mode (`cid & 1 == 1`) rejects FEC-only frames:
+
+| Type | Frame | Mode | Purpose |
+| :---: | --- | :---: | --- |
+| `0x00` | `PADDING` | Both | Zero-byte padding (such as `PING + PADDING` for DPLPMTUD); consecutive `0x00` bytes are skipped in bulk. Non-ACK-eliciting |
+| `0x01` | `PING` | Both | Keepalive, RTT sampling on receive-only paths, DPLPMTUD and dead-path probing |
+| `0x02` | `STREAM` | Both | Multiplexed reliable stream data and `FIN` (`fin`, `stream_id`, `offset`, `len`, `data`) |
+| `0x03` | `STREAM_RESET` | Both | Aborts the send direction of `stream_id` with `error_code` and `final_size`, returning connection-level receive window credit |
+| `0x04` | `DATAGRAM` | Both | Unreliable datagram without head-of-line blocking (`len`, `data`); never retransmitted by ARQ |
+| `0x05` | `WINDOW_UPDATE` | Both | Flow-control receive window credit (`stream_id == 0` for the connection window, `> 0` for one stream, `max_offset`) |
+| `0x06` | `PATH_CHALLENGE` | Both | 8-byte path validation challenge for multi-socket setup, port hopping and recovery after an out-of-window `RST` |
+| `0x07` | `PATH_RESPONSE` | Both | Echoes the 8-byte `PATH_CHALLENGE` payload to complete bidirectional path validation |
+| `0x08` | `CLOSE` | Both | Closes the connection with `error_code` and a UTF-8 `reason` |
+| `0x09` | `RETX_ACK` | `retransmit` only | Retransmit-mode acknowledgement (`largest_acked`, `ack_delay_us`, `recv_ranges`). Non-ACK-eliciting |
+| `0x0A` | `FEC_ACK` | `fec` only | 3-in-1 acknowledgement reporting physical `recv_ranges`, recovered `fec_ranges`, and receiver delay/jitter/rank-deficit telemetry (`d_avg_us`, `d_p95_us`, `rank_deficit`). Non-ACK-eliciting |
+| `0x0B` | `FEC_REPAIR` | `fec` only | GF(2⁸) random linear combination repair packet over `first_sn .. first_sn + len` (`seed` and encoded payload) |
+| `0x0C` | `DIAL_UPDATE` | `fec` only | Runtime `dial` update (`seq: u32`, `dial: i8` in `-100..=100`) |
+| `0x0D` | `STOP_SENDING` | Both | Tells the peer that `stream_id` is no longer read (for example after dropping a stream handle or refusing streams past `max-streams`, carrying `error_code`); the peer aborts its send side and answers with `STREAM_RESET` (`0x03`) carrying `final_size` so connection-level flow-control credit is not leaked |
+| `0x0E` | `FEC_FEEDBACK` | `fec` only | Requests `needed` fresh repair combinations over `first_sn .. first_sn + len` when burst or tail loss exceeds proactive repairs. Non-ACK-eliciting |
+| `0x11` | `FEC_SOURCE` | `fec` only | Marks an FEC-protected source packet and carries its per-direction source symbol number `sn` (counting from `0`) |
+
 Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP Timestamp option. Each packet is prefixed with `[u16 be_len]` to withstand NAPI GRO coalescing.
 
 | Carrier | Outer Proto | Overhead (v4 / v6) | Privileges & Platform | RST Prevention |
