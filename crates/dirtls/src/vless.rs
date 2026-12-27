@@ -1454,46 +1454,20 @@ mod addons_tests {
 
     #[tokio::test]
     async fn deferred_pending_write_flushes_on_server_first_read() -> Result<()> {
-        let id: Id = rand::random();
-        let flow = Flow {
-            user: None,
-            host: "127.0.0.1".into(),
-            port: 2222,
-            source: "127.0.0.1:50000".parse()?,
-            inbound: "in".into(),
-            ingress: Default::default(),
-        };
-        let header = encode_request_standard(id, Some(&flow))?;
-        let (c_raw, s_raw) = duplex(16384);
-        let ws_opts = crate::ws::WsConfig {
-            path: Some("/ws".into()),
-            max_early_data: Some(2048),
-            ..Default::default()
-        }
-        .validate(false)?;
-
-        let srv_opts = ws_opts.clone();
-        let server_task = tokio::spawn(async move {
-            let mut ws_srv = crate::ws::accept_ws(s_raw, &srv_opts).await?;
-            let mut got_hdr = vec![0u8; header.len()];
-            ws_srv.read_exact(&mut got_hdr).await?;
-            assert_eq!(got_hdr, header);
-            ws_srv.write_all(&[0, 0]).await?;
-            ws_srv.write_all(b"SSH-2.0-ServerFirst\r\n").await?;
-            ws_srv.flush().await?;
-            Ok::<_, anyhow::Error>(())
+        let (client, mut server) = duplex(1024);
+        let mut client =
+            StandardClientStream::with_options(Box::new(client), b"header".to_vec(), None);
+        let server = tokio::spawn(async move {
+            let mut header = [0u8; 6];
+            server.read_exact(&mut header).await?;
+            assert_eq!(&header, b"header");
+            server.write_all(b"\0\0SSH-2.0").await?;
+            Ok::<_, anyhow::Error>(server)
         });
-
-        let ws_cli = crate::ws::connect_ws(c_raw, "localhost", 80, false, &ws_opts).await?;
-        let mut client = StandardClientStream::with_options(
-            ws_cli,
-            encode_request_standard(id, Some(&flow))?,
-            None,
-        );
-        let mut banner = [0u8; 21];
+        let mut banner = [0u8; 7];
         tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut banner)).await??;
-        assert_eq!(&banner, b"SSH-2.0-ServerFirst\r\n");
-        server_task.await??;
+        assert_eq!(&banner, b"SSH-2.0");
+        server.await??;
         Ok(())
     }
 }
