@@ -8,6 +8,39 @@ tag: outbounds
 
 # VLESS 出站
 
+```yaml typical dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:                                    # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与服务端相同
+```
+
+```yaml full dirtls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      type: reality
+      config:
+        # 其他参数同 reality
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        flow: xtls-rprx-vision
+        ext:                                    # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'           # 与服务端相同
+            max-ech: 240                        # 拼接后 ECH 载荷的最大字节数．默认：240
+            ech-overflow: reality-chrome        # reality-chrome | ignore．默认：reality-chrome
+```
+
 ```yaml typical reality
 <!-- quote: yaml-vless-outbound-typical -->
     transport:
@@ -181,6 +214,8 @@ tag: outbounds
 
 VLESS 出站．协议细节见 [VLESS](/docs/protocols/vless/) 和 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．
 
+> 提示：两端都使用 Calibox 时，建议启用 DirTLS：没有 TLS in TLS 特征，延迟和加密开销也更低．生成密钥和检查是否生效的方法见[启用 DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls)．
+
 **`name`**: `string`
 
 节点名称．必填，不能重复．
@@ -265,7 +300,7 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以启用 DirTLS |
+| [`reality`](#type-reality) | 借用真实网站的 TLS 握手，不需要自己的证书．与 Xray 互通，两端都用 Calibox 时可以[启用 DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls) |
 | [`tls`](#type-tls) | 普通 TLS |
 | [`ws`](#type-ws) | WebSocket，不加密 |
 | [`wss`](#type-wss) | WebSocket 加 TLS |
@@ -291,6 +326,10 @@ transport:
     public-key: '<X25519 public key>'
     short-id: '<short id>'
     flow: xtls-rprx-vision
+    ext:                                # 启用 DirTLS，两端都要写．与 Xray 互通时删去 ext
+      dirtls:
+        enable: true
+        secret: '<DirTLS secret>'           # 与服务端相同
 ```
 
 ```yaml full

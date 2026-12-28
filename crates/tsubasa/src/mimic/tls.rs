@@ -424,7 +424,10 @@ impl SegAcceptor {
     }
 
     pub fn offer(&self, from: SegFrom, seg: &[u8]) -> SegOffered {
-        let now = Instant::now();
+        self.offer_at(from, seg, Instant::now())
+    }
+
+    fn offer_at(&self, from: SegFrom, seg: &[u8], now: Instant) -> SegOffered {
         let mut map = self.flights.lock();
 
         if let Some(f) = map.get(&from.addr)
@@ -438,7 +441,15 @@ impl SegAcceptor {
             if map.len() >= ACCEPTOR_MAX_FLIGHTS {
                 map.retain(|_, old| now.duration_since(old.born) <= ACCEPTOR_REMEMBER);
                 if map.len() >= ACCEPTOR_MAX_FLIGHTS {
-                    return Self::empty(SegVerdict::Wait);
+                    let oldest = map
+                        .iter()
+                        .filter(|(_, old)| old.answer.is_none())
+                        .min_by_key(|(_, old)| old.born)
+                        .map(|(k, _)| *k);
+                    let Some(victim) = oldest else {
+                        return Self::empty(SegVerdict::Wait);
+                    };
+                    map.remove(&victim);
                 }
             }
             map.insert(
@@ -626,7 +637,7 @@ impl SegAcceptor {
                 reply,
                 join,
             }) => (user_idx, reply, None, Some(join)),
-            Err((_, Some(refusal))) => (0, refusal, None, None),
+            Err((_, Some((user_idx, refusal)))) => (user_idx, refusal, None, None),
             Err((_, None)) => return None,
         };
 
@@ -863,5 +874,61 @@ mod tests {
         assert_eq!(ans_312.out[0].len(), TLS_SEGMENT);
         let (cli_312_sess, _) = client_312.on_segment(&ans_312.out[0]).unwrap().unwrap();
         assert_eq!(cli_312_sess.id(), ans_312.session.unwrap().id());
+    }
+
+    #[test]
+    fn seg_acceptor_evicts_oldest_incomplete_flight_when_full() {
+        let psk = Psk::from_raw([0x53; 32]);
+        let acceptor = SegAcceptor::new(vec![psk.clone()], CAPABILITIES);
+        let base = Instant::now();
+        let partial = [
+            REC_HANDSHAKE,
+            0x03,
+            0x01,
+            0x04,
+            0x00,
+            0x01,
+            0x00,
+            0x03,
+            0xfc,
+            0x03,
+            0x03,
+        ];
+
+        for i in 0..ACCEPTOR_MAX_FLIGHTS {
+            let addr = SocketAddr::from(([10, 0, (i >> 8) as u8, (i & 0xff) as u8], 40000));
+            let res = acceptor.offer_at(
+                SegFrom {
+                    addr,
+                    at: 0,
+                    most: 0,
+                },
+                &partial,
+                base + Duration::from_millis(i as u64),
+            );
+            assert_eq!(res.verdict, SegVerdict::Wait);
+        }
+
+        let client = SegClient::new(&psk, CAPABILITIES, "www.example.com", false, false).unwrap();
+        let hello = client.hello();
+        let real_addr: SocketAddr = "198.51.100.7:50000".parse().unwrap();
+        let res = acceptor.offer_at(
+            SegFrom {
+                addr: real_addr,
+                at: 0,
+                most: 0,
+            },
+            &hello[0],
+            base + Duration::from_secs(2),
+        );
+        assert_eq!(res.verdict, SegVerdict::Answered);
+        assert!(res.session.is_some());
+
+        let flights = acceptor.flights.lock();
+        assert_eq!(flights.len(), ACCEPTOR_MAX_FLIGHTS);
+        let oldest_addr = SocketAddr::from(([10, 0, 0, 0], 40000));
+        let second_addr = SocketAddr::from(([10, 0, 0, 1], 40000));
+        assert!(!flights.contains_key(&oldest_addr));
+        assert!(flights.contains_key(&second_addr));
     }
 }

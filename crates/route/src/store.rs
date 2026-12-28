@@ -224,7 +224,9 @@ impl RouteStore {
         calibox_transport::protect_database(&db_path);
         let conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open route db {}", db_path.display()))?;
-        Self::init(conn, false)
+        let store = Self::init(conn, false)?;
+        calibox_transport::protect_database(&db_path);
+        Ok(store)
     }
 
     /// Rules that are gone when the process ends.

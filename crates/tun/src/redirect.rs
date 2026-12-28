@@ -51,6 +51,9 @@ fn bind_listener(is_v6: bool) -> Result<TcpListener> {
         socket.set_only_v6(true)?;
     }
     socket.set_nonblocking(true)?;
+    // Bind unspecified so both `output` redir (127.0.0.1 / ::1) and `prerouting` redir
+    // (rewritten to the ingress TUN or bridge interface address) reach this listener.
+    // Direct un-redirected connections are dropped via `target == local` in `serve`.
     let addr: SocketAddr = if is_v6 {
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
     } else {
@@ -334,6 +337,9 @@ impl Redirect {
             cfg!(target_os = "android"),
             port_v4,
             port_v6,
+            &config.device,
+            config.allow_lan,
+            &config.include_interface,
             &config.exclude_interface,
             &excluded_with_fib,
             &excluded_without_fib,
@@ -408,6 +414,9 @@ impl Redirect {
             cfg!(target_os = "android"),
             self.port_v4,
             self.port_v6,
+            &self.config.device,
+            self.config.allow_lan,
+            &self.config.include_interface,
             &self.config.exclude_interface,
             &next,
             &self.uid_ranges,

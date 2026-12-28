@@ -47,6 +47,14 @@ An empty `secret` is only possible on a loopback address. The controller then ch
 
 These checks stop websites from calling the API through your browser. They are not used when a `secret` is set.
 
+Without a `secret`, only the following operations are permitted; all other endpoints return `403` with an explanation:
+
+- Status queries and streams (`GET /`, `/version`, `/warnings`, `/configs`, `/configs/overrides`, `/proxies*`, `/group*`, `/dialers*`, `/rules`, `/route/slots`, `/route/rules`, `/users`, `/stats`, `/stats/history`, `/connections`, `/traffic`, `/logs`, `/memory`, `/dns/query`, `/mitm/ca`, `/mitm/hosts`, `/mitm/rules`, `/capture/status`)
+- Node selection, delay tests, connection closing and cache flushes (`PUT`/`DELETE /proxies/{name}`, `PUT`/`DELETE /dialers/{name}`, `GET /proxies/{name}/delay`, `GET /group/{name}/delay`, `DELETE /connections*`, `POST /cache/dns/flush`, `POST /cache/fakeip/flush`, `POST /network/changed`)
+- Reloading the startup configuration file (`PUT /configs` with an empty body or `path` equal to the startup file and no `payload`)
+
+A `secret` is required for `PUT /configs` (with `payload` or another `path`), `PATCH /configs`, `DELETE /configs/overrides*`, `POST /restart`, `POST /upgrade*`, `DELETE /stats*`, `POST`/`PATCH`/`DELETE /route/rules*`, `GET /mitm/ca.crt`, `POST /mitm/ca/regenerate`, `PUT /mitm/hosts`, `POST`/`PATCH`/`DELETE /mitm/rules*`, `PATCH /capture/status`, `GET`/`DELETE /capture/requests*` and `GET /capture/ws`.
+
 ## Browser access
 
 Responses allow every origin (`Access-Control-Allow-Origin: *`), the methods `GET`, `POST`, `PUT`, `PATCH` and `DELETE`, and the headers `Authorization` and `Content-Type`. Requests from a public website to a private network address are allowed too. A dashboard on another host therefore needs the `secret`, but no extra setting.

@@ -37,6 +37,7 @@ pub use model::{
     evaluate_utility, fec_block_fail_prob, simulate_delivery_delay_us, tail_deadband_us,
     target_failure_prob,
 };
+pub(crate) use recovery::MAX_DATAGRAM_REPAIRS;
 
 use model::{MAX_CWND_BYTES, ULTRA_LOW_RTT_US, dial_redundancy_cap};
 use spsa::SpsaState;
@@ -108,6 +109,8 @@ pub struct UtilityOptimizer {
     startup_sampled_pkts: u64,
     startup_lost_pkts: u64,
     last_datagram_at: Option<Instant>,
+    /// Repairs for sparse datagrams, see `datagram_repair_share`.
+    datagram_repairs: recovery::RepairBudget,
     pub(super) startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
@@ -250,6 +253,7 @@ impl UtilityOptimizer {
             startup_sampled_pkts: 0,
             startup_lost_pkts: 0,
             last_datagram_at: None,
+            datagram_repairs: recovery::RepairBudget::default(),
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
@@ -392,6 +396,71 @@ impl UtilityOptimizer {
     #[inline]
     pub fn is_resuming_from_cache(&self) -> bool {
         self.resuming_from_cache
+    }
+
+    #[inline]
+    pub(crate) fn bw_est_bps(&self) -> f64 {
+        self.bw_est_bps
+    }
+
+    #[inline]
+    pub(crate) fn p_fast_loss(&self) -> f64 {
+        self.p_fast
+    }
+
+    #[inline]
+    pub(crate) fn p_base_loss(&self) -> f64 {
+        self.p_base
+    }
+
+    #[inline]
+    pub(crate) fn has_policer_cap(&self) -> bool {
+        self.policer_bw_cap_bps.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_wmax_cap(&self) -> bool {
+        self.w_max_ratio.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_train_cap(&self) -> bool {
+        self.initial_train.limit.is_some()
+    }
+
+    pub(crate) fn trace_state(&self) -> &'static str {
+        if self.resuming_from_cache {
+            "FEC:Resume"
+        } else {
+            match self.phase {
+                OptPhase::ColdStart => {
+                    if self.initial_train.limit.is_some() {
+                        "FEC:ColdStart_TrainCap"
+                    } else if self.startup_queued {
+                        "FEC:ColdStart_Queued"
+                    } else {
+                        "FEC:ColdStart"
+                    }
+                }
+                OptPhase::Steady => {
+                    if self.probe_rtt_rtts > 0 {
+                        "FEC:ProbeRTT"
+                    } else if self.drain_rtts > 0 || self.draining_queue {
+                        "FEC:Drain"
+                    } else if self.probing_bw {
+                        "FEC:ProbeBW"
+                    } else if self.policer_bw_cap_bps.is_some() && self.w_max_ratio.is_some() {
+                        "FEC:Steady_PolicerWmax"
+                    } else if self.policer_bw_cap_bps.is_some() {
+                        "FEC:Steady_PolicerCap"
+                    } else if self.w_max_ratio.is_some() {
+                        "FEC:Steady_WmaxCap"
+                    } else {
+                        "FEC:Steady"
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -889,7 +958,25 @@ impl UtilityOptimizer {
             && instant_loss > (self.startup_min_loss.unwrap_or(0.0) * 3.0 + 0.08).max(0.14)
             && prev_smoothed_raw > 1_200_000.0
             && raw_rate_sample <= prev_smoothed_raw * 1.03;
-        let policer_cliff = policer_cliff || raw_wall_cliff;
+        // Short responses can leave the first bulk flight marked app-limited.
+        // If most of that large flight disappears in long runs without a queue,
+        // the initial pacer has likely overrun a shallow bucket. No measured
+        // bandwidth exists yet to support the usual relative-rate checks.
+        let startup_overrun = v2
+            && self.phase == OptPhase::ColdStart
+            && !self.has_bw_sample
+            && !self.resuming_from_cache
+            && !is_ultra_low_rtt
+            && !is_high_jitter
+            && clean_history
+            && self.clean_pkts >= 128
+            && unqueued
+            && instant_q_us < 4_500.0
+            && obs.phys_received >= 128
+            && instant_loss >= 0.50
+            && obs.burst_len >= 4.0
+            && obs.delivery_rate_bps >= 1_200_000.0;
+        let policer_cliff = policer_cliff || raw_wall_cliff || startup_overrun;
 
         let startup_random_high = eff_q_us < 4_000.0
             && rate_growing
@@ -1109,7 +1196,15 @@ impl UtilityOptimizer {
                 } else {
                     rate_sample
                 };
-                let cap = (base_delivery * 0.992).max(prev_bw * 0.85);
+                let cap = if startup_overrun {
+                    // The initial estimate is a preset, so it cannot floor the cap.
+                    self.push_bw_sample(obs.delivery_rate_bps);
+                    self.g_max_bps = obs.delivery_rate_bps;
+                    self.has_bw_sample = true;
+                    obs.delivery_rate_bps * 0.992
+                } else {
+                    (base_delivery * 0.992).max(prev_bw * 0.85)
+                };
                 self.clamp_bw_window(cap);
                 self.policer_bw_cap_bps = Some(cap);
                 self.policer_cap_rtts = 40;

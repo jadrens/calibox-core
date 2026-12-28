@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Check the tag
@@ -52,7 +52,7 @@ jobs:
     if: ${{ !inputs.run }}
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -64,14 +64,14 @@ jobs:
           - { target: android-arm64, runner: ubuntu-24.04, rust: aarch64-linux-android }
           - { target: android-x86_64, runner: ubuntu-24.04, rust: x86_64-linux-android }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.rust }}
           rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
       - name: Install musl and nfpm
@@ -86,9 +86,9 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/nfpm.tar.gz" "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_$arch.tar.gz"
           echo "$sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c
           sudo tar -C /usr/local/bin -xzf "$RUNNER_TEMP/nfpm.tar.gz" nfpm
-      - uses: ilammy/setup-nasm@v1
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
         if: matrix.target == 'windows-x86_64'
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.target == 'windows-arm64'
         with:
           arch: arm64
@@ -99,16 +99,20 @@ jobs:
       - name: Run it on Linux
         if: startsWith(matrix.target, 'linux')
         run: |
-          mkdir run && tar -C run --strip-components=1 -xzf dist/*.tar.gz
-          run/calibox-core -V
-          run/calibox-core --check -c run/linux.yaml
+          for archive in dist/*.tar.gz; do
+            rm -rf run && mkdir run && tar -C run --strip-components=1 -xzf "$archive"
+            run/calibox-core -V
+            run/calibox-core --check -c run/linux.yaml
+          done
       - name: Run it on Windows
         if: startsWith(matrix.target, 'windows')
         run: |
-          mkdir run && (cd run && 7z x ../dist/*.zip > /dev/null)
-          run/calibox-core/calibox-core.exe -V
-          run/calibox-core/calibox-core.exe --check -c run/calibox-core/windows.yaml
-      - uses: actions/upload-artifact@v4
+          for archive in dist/*.zip; do
+            rm -rf run && mkdir run && (cd run && 7z x "../$archive" > /dev/null)
+            run/calibox-core/calibox-core.exe -V
+            run/calibox-core/calibox-core.exe --check -c run/calibox-core/windows.yaml
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: dist/*
@@ -129,10 +133,10 @@ jobs:
         arch: [x86_64, arm64]
         image: ${{ fromJSON(inputs.run && inputs.images || '["debian:11", "ubuntu:20.04", "rockylinux:8", "fedora:latest", "opensuse/leap:15.6"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: linux-${{ matrix.arch }}
           path: dist
@@ -182,7 +186,7 @@ jobs:
           done
           echo "CI has not passed for $COMMIT"
           exit 1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -191,16 +195,22 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          [ "$(ls | wc -l)" = 10 ]
+          [ "$(ls | wc -l)" = 20 ] && [ "$(ls *-noncommercial.* | wc -l)" = 10 ]
           sha256sum * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" .
           cat SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*
       - name: Publish
         run: |
           flags=()
           case "$TAG" in alpha-* | beta-*) flags+=(--prerelease) ;; esac
+          cat > notes.md <<'EOF'
+          | 安装包 / Package | 商业用途 / Commercial use | tsubasa |
+          | --- | --- | --- |
+          | 文件名不带 `-noncommercial` / Without `-noncommercial` in the name | 可以，须遵守 GPL-3.0 / Allowed under the GPL-3.0 | 不含 / Not included |
+          | 文件名带 `-noncommercial` / With `-noncommercial` in the name | **不可以 / Not allowed** | 包含 / Included |
+          EOF
           gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --verify-tag \
-            --title "calibox-core $TAG" --generate-notes "${flags[@]}"
+            --title "calibox-core $TAG" --notes-file notes.md --generate-notes "${flags[@]}"

@@ -139,6 +139,8 @@ struct Routed {
     protocol: Option<Protocol>,
     /// What the detection found, if a rule asked for it.
     sniffed: Option<SniffResult>,
+    /// The IP resolved on demand when an IP rule evaluated a domain target.
+    resolved_ip: Option<std::net::IpAddr>,
 }
 
 /// Goes through the rules and looks up what they need on the way. `known` was looked up before.
@@ -159,6 +161,7 @@ async fn route(
         detection.as_ref().is_some_and(|detection| detection.domain),
     );
     let mut sniffed = None;
+    let mut resolved_ip = None;
     loop {
         match evaluation.step()? {
             Step::Matched(target, rule) => {
@@ -169,6 +172,7 @@ async fn route(
                     owner: evaluation.into_owner(),
                     protocol,
                     sniffed,
+                    resolved_ip,
                 });
             }
             Step::Owner(mut need) => {
@@ -195,6 +199,7 @@ async fn route(
                     Some(domain) => resolve_route_ip(dns, domain, ctx.port).await,
                     None => None,
                 };
+                resolved_ip = ip;
                 evaluation.set_ip(ip);
             }
             Step::End => anyhow::bail!("no route matched"),
@@ -549,7 +554,13 @@ impl Dispatcher {
         } else {
             pre.restored_host
         };
-        let route_ip = if pre.is_fake_ip {
+        let sniffed_replaces_ip = override_dest
+            && pre.original.is_some()
+            && !pre.is_fake_ip
+            && sniff_host
+                .as_deref()
+                .is_some_and(|h| h.parse::<std::net::IpAddr>().is_err());
+        let mut route_ip = if pre.is_fake_ip || sniffed_replaces_ip {
             None
         } else {
             pre.original.map(|s| s.ip())
@@ -591,6 +602,7 @@ impl Dispatcher {
                 protocol: sniff_proto,
             },
         };
+        let mut routed_resolved_ip = None;
         let (target, rule, owner, protocol) = match routing.mode {
             Mode::Rule => {
                 let router = self.router.clone();
@@ -645,6 +657,8 @@ impl Dispatcher {
                     )
                     .await?
                 };
+                routed_resolved_ip = routed.resolved_ip;
+                route_ip = route_ip.or(routed_resolved_ip);
                 sniff_host = sniff_host.or(routed.sniffed.and_then(|s| s.domain));
                 (
                     routed.target,
@@ -657,6 +671,27 @@ impl Dispatcher {
             Mode::Direct => ("DIRECT".into(), None, owner, sniff_proto),
         };
         let protocol = protocol.map(Protocol::as_str);
+        let relookup = pre
+            .mapped_domain
+            .as_ref()
+            .filter(|domain| {
+                !override_dest
+                    && sniff_host
+                        .as_deref()
+                        .is_none_or(|sniffed| sniffed.eq_ignore_ascii_case(domain))
+                    && self.dns.relooks_up(domain)
+            })
+            .map(|domain| Relookup {
+                ip: flow.target.host.to_string(),
+                domain: domain.clone(),
+            })
+            .or_else(|| {
+                let ip = routed_resolved_ip.filter(|_| sniffed_replaces_ip)?;
+                Some(Relookup {
+                    ip: ip.to_string(),
+                    domain: dial_host.to_string(),
+                })
+            });
         flow.target.host = dial_host;
         let flow_key = calibox_group::FlowKey {
             source_ip: Some(source.ip().to_canonical()),
@@ -672,20 +707,6 @@ impl Dispatcher {
         let name = &chains[0];
         // The domain that was used for routing: another one can share the address, and
         // can have been looked up since.
-        let relookup = pre
-            .mapped_domain
-            .as_ref()
-            .filter(|domain| {
-                !override_dest
-                    && sniff_host
-                        .as_deref()
-                        .is_none_or(|sniffed| sniffed.eq_ignore_ascii_case(domain))
-                    && self.dns.relooks_up(domain)
-            })
-            .map(|domain| Relookup {
-                ip: flow.target.host.to_string(),
-                domain: domain.clone(),
-            });
         if let Some(relookup) = &relookup {
             flow.target.host = relookup.host(self.direct_nodes.contains(name)).into();
         }
@@ -1193,5 +1214,196 @@ impl Dispatcher {
             session = qos.datagram(session);
         }
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod sniffer_routing_tests {
+    use super::*;
+    use crate::engine::Engine;
+    use crate::platform::Native;
+    use calibox_config::Config;
+    use calibox_transport::{Origin as FlowOrigin, Target};
+    use hickory_proto::{
+        op::{Message, MessageType, ResponseCode},
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dispatcher_re_evaluates_ip_and_domain_rules_when_sniffer_replaces_destination() {
+        let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = dns_sock.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let changing_hits = Arc::new(AtomicUsize::new(0));
+        let queries_srv = Arc::clone(&queries);
+        let changing_srv = Arc::clone(&changing_hits);
+
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                queries_srv.fetch_add(1, Ordering::SeqCst);
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_desired(req.recursion_desired())
+                    .set_recursion_available(true)
+                    .set_response_code(ResponseCode::NoError);
+                if let Some(q) = req.queries().first() {
+                    resp.add_query(q.clone());
+                    if q.query_type() == RecordType::A {
+                        let name = q.name().to_ascii();
+                        let (ip, ttl) = match name.trim_end_matches('.') {
+                            "service.example.test" => (Ipv4Addr::new(198, 51, 100, 20), 60),
+                            "local.example.test" => (Ipv4Addr::LOCALHOST, 60),
+                            "changing.example.test" => {
+                                let hit = changing_srv.fetch_add(1, Ordering::SeqCst);
+                                let ip = if hit == 0 {
+                                    Ipv4Addr::new(198, 51, 100, 30)
+                                } else {
+                                    Ipv4Addr::LOCALHOST
+                                };
+                                (ip, 0)
+                            }
+                            _ => (Ipv4Addr::new(198, 51, 100, 99), 60),
+                        };
+                        resp.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::A(A(ip))));
+                    }
+                }
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = dns_sock.send_to(&wire, peer).await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "config:\n  data-dir: '{}'\n\
+             inbounds:\n  - {{ name: in-socks, type: socks5, listen: '127.0.0.1:19870' }}\n\
+             outbounds:\n\
+             \x20 - {{ name: proxy-orig, type: socks5, server: 127.0.0.1, port: 19871 }}\n\
+             \x20 - {{ name: proxy-domain, type: socks5, server: 127.0.0.1, port: 19872 }}\n\
+             dns:\n  enable: false\n  ipv6: false\n  ns: ['udp://{dns_addr}']\n\
+             sniffer:\n  enable: true\n  override-dest: true\n\
+             route:\n\
+             \x20 - 'DST-IP-CIDR,9.9.9.9/32,proxy-orig,no-resolve'\n\
+             \x20 - 'DOMAIN,fast.example.test,proxy-domain'\n\
+             \x20 - 'DST-IP-CIDR,8.8.8.8/32,proxy-orig'\n\
+             \x20 - 'DST-IP-CIDR,127.0.0.0/8,REJECT'\n\
+             \x20 - 'DOMAIN,service.example.test,proxy-domain'\n\
+             \x20 - 'MATCH,DIRECT'\n",
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("config.yaml"), &yaml).unwrap();
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None).unwrap();
+        let dispatcher = engine.dispatcher();
+        let client_src = "127.0.0.1:45678".parse().unwrap();
+
+        // 1. No resolving IP rule reached before DOMAIN match: original IP 9.9.9.9 does not match,
+        //    DOMAIN rule matches, and zero DNS queries are issued.
+        let mut flow1 = Flow::new(
+            Target::new("9.9.9.9", 80),
+            FlowOrigin::new("in-socks", client_src),
+        );
+        let pre1 = dispatcher.prepare(&flow1).await.unwrap();
+        let dec1 = dispatcher
+            .dispatch(
+                &mut flow1,
+                pre1,
+                "tcp",
+                Some(SniffResult {
+                    protocol: Protocol::Http,
+                    domain: Some("fast.example.test".into()),
+                    override_destination: true,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec1.chains, vec!["proxy-domain"]);
+        assert_eq!(flow1.target.host, Host::from("fast.example.test"));
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+
+        // 2. Resolving IP rule evaluates sniffed domain's IP (198.51.100.20) instead of original 8.8.8.8,
+        //    so 8.8.8.8/32 does not match and DOMAIN rule matches while keeping domain host for proxy.
+        let mut flow2 = Flow::new(
+            Target::new("8.8.8.8", 80),
+            FlowOrigin::new("in-socks", client_src),
+        );
+        let pre2 = dispatcher.prepare(&flow2).await.unwrap();
+        let dec2 = dispatcher
+            .dispatch(
+                &mut flow2,
+                pre2,
+                "tcp",
+                Some(SniffResult {
+                    protocol: Protocol::Http,
+                    domain: Some("service.example.test".into()),
+                    override_destination: true,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec2.chains, vec!["proxy-domain"]);
+        assert_eq!(flow2.target.host, Host::from("service.example.test"));
+
+        // 3. Sniffed domain resolving to 127.0.0.1 is matched by DST-IP-CIDR,127.0.0.0/8,REJECT
+        //    rather than using the original 1.1.1.1 target IP.
+        let mut flow3 = Flow::new(
+            Target::new("1.1.1.1", 80),
+            FlowOrigin::new("in-socks", client_src),
+        );
+        let pre3 = dispatcher.prepare(&flow3).await.unwrap();
+        assert!(
+            dispatcher
+                .dispatch(
+                    &mut flow3,
+                    pre3,
+                    "tcp",
+                    Some(SniffResult {
+                        protocol: Protocol::Http,
+                        domain: Some("local.example.test".into()),
+                        override_destination: true,
+                    }),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // 4. When DIRECT is selected after an IP rule resolved the sniffed domain, the dial host
+        //    is pinned to that resolved IP so dialing does not re-resolve to a different address.
+        let mut flow4 = Flow::new(
+            Target::new("1.1.1.1", 80),
+            FlowOrigin::new("in-socks", client_src),
+        );
+        let pre4 = dispatcher.prepare(&flow4).await.unwrap();
+        let dec4 = dispatcher
+            .dispatch(
+                &mut flow4,
+                pre4,
+                "tcp",
+                Some(SniffResult {
+                    protocol: Protocol::Http,
+                    domain: Some("changing.example.test".into()),
+                    override_destination: true,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec4.chains, vec!["DIRECT"]);
+        assert_eq!(
+            flow4.target.host,
+            Host::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 30)))
+        );
+        assert_eq!(changing_hits.load(Ordering::SeqCst), 1);
+
+        dns_task.abort();
     }
 }

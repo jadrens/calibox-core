@@ -28,9 +28,10 @@ inbounds:                        # 必填，至少一个入站
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/inbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
 | `tuic` | [TUIC](/docs/config/inbounds/tuic/) |
-| `vless` | [VLESS](/docs/config/inbounds/vless/) |
+| `vless` | [VLESS](/docs/config/inbounds/vless/)，包括 REALITY 和 [DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls) |
 | `lfp` | [LFP](/docs/config/inbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
+| `sudoku` | [Sudoku](/docs/config/inbounds/sudoku/) |
 | `tsubasa` | [Tsubasa](/docs/config/inbounds/tsubasa/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
 

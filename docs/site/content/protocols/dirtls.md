@@ -22,6 +22,117 @@ section: wrapper
 
 DirTLS 一行指目标使用 TLS 1.3 的情况．其他目标改用 REALITY 和 Vision，见[三条握手路径](#san-tiao-wo-shou-lu-jing)．
 
+## 启用 DirTLS
+
+DirTLS 没有单独的 `type`，它是 VLESS 的 `reality` 传输中的一个开关，写在 `transport.config.ext.dirtls`．两端都要使用 Calibox，并且都要打开．
+
+**已经在用 REALITY + Vision**：在服务端和客户端的 `config` 中各加上同样的 `ext`，其他内容不变：
+
+```yaml
+transport:
+  type: reality
+  config:
+    # 原有的 REALITY 参数
+    flow: xtls-rprx-vision
+    ext:
+      dirtls:
+        enable: true
+        secret: '<DirTLS 密钥>'
+```
+
+先改服务端，再改客户端．服务端打开后，没有打开 DirTLS 的客户端仍能以普通 REALITY 连接．
+
+**从头配置**：先生成密钥．私钥只填在服务端，其余各项两端都要用到：
+
+```sh
+openssl genpkey -algorithm X25519 -out reality.pem
+openssl pkey -in reality.pem -outform DER | tail -c 32 | basenc --base64url | tr -d =          # 私钥
+openssl pkey -in reality.pem -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d =  # 公钥
+openssl rand -hex 4    # short-id
+openssl rand -hex 16   # DirTLS 密钥
+uuidgen                # UUID
+```
+
+服务端．`server-name` 和 `target` 填同一个支持 TLS 1.3 的真实网站：
+
+```yaml
+inbounds:
+  - name: vless-in
+    type: vless
+    listen: '0.0.0.0:443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: reality
+      config:
+        server-name: www.example.com
+        target: 'www.example.com:443'
+        private-key: '<私钥>'
+        short-ids: ['<short-id>']
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS 密钥>'
+
+route:
+  - DST-GEOIP,LAN,REJECT
+  - MATCH,DIRECT
+```
+
+客户端．`server-name`、`short-id`、UUID 和 DirTLS 密钥与服务端相同：
+
+```yaml
+inbounds:
+  - name: local
+    type: mixed
+    listen: '127.0.0.1:17897'
+
+outbounds:
+  - name: my-server
+    type: vless
+    server: '<服务器地址>'
+    port: 443
+    uuid: '<UUID>'
+    transport:
+      type: reality
+      config:
+        server-name: www.example.com
+        public-key: '<公钥>'
+        short-id: '<short-id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS 密钥>'
+
+route:
+  - DST-GEOIP,LAN,DIRECT
+  - MATCH,my-server
+```
+
+### 确认已经生效
+
+> 注意：网页能打开不代表 DirTLS 已经生效．它不可用时会退回普通的 REALITY 和 Vision，连接照常工作．
+
+在客户端把 [`config.log-level`](/docs/config/config/) 设为 `debug`，访问一个 HTTPS 网站，再查看日志：
+
+| 客户端日志 | 含义 |
+| --- | --- |
+| `dirtls client splice negotiated` | DirTLS 已经生效 |
+| `dirtls REALITY fallback negotiated` | 这条连接使用了普通 REALITY |
+
+个别连接使用 REALITY 是正常的，例如目标不支持 TLS 1.3，或[补包策略](#bu-bao-ce-lve-mo-ni-chrome-de-grease)选择了 REALITY．如果始终没有第一种日志，按下表检查：
+
+| 现象 | 原因 |
+| --- | --- |
+| 启动时报错 `requires a Vision flow` | 缺少 `flow: xtls-rprx-vision` |
+| 启动时报错 `needs a secret` | 打开了 DirTLS，但没有填写 `secret` |
+| 第一次访问 HTTPS 网站失败，之后正常，但一直使用 REALITY | 两端的 `secret` 不同，或服务端没有打开 DirTLS |
+| 完全正常，但一直使用 REALITY | 客户端没有打开 DirTLS |
+
+全部参数见 [VLESS 入站](/docs/config/inbounds/vless/#transport-config-ext)和 [VLESS 出站](/docs/config/outbounds/vless/#transport-config-ext)．
+
 ## REALITY
 
 REALITY（`calibox-reality`）不需要自己的域名和证书．服务端指定一个支持 TLS 1.3 的真实网站作为 `target`，客户端用该网站的域名发起握手：
@@ -49,7 +160,7 @@ REALITY（`calibox-reality`）不需要自己的域名和证书．服务端指�
 
 ## DirTLS
 
-DirTLS（`calibox-dirtls`）通过 `transport.config.ext.dirtls.enable: true` 启用．它消除了 TLS 1.3 的双层加密和多余的 TCP 往返．
+DirTLS（`calibox-dirtls`）的配置方法见[启用 DirTLS](#qi-yong-dirtls)．它消除了 TLS 1.3 的双层加密和多余的 TCP 往返．
 
 ### 三条握手路径
 
@@ -76,8 +187,9 @@ DirTLS（`calibox-dirtls`）通过 `transport.config.ext.dirtls.enable: true` �
 
 - 加密分两层，都是以 HMAC-SHA512 为轮函数的四轮 Feistel．外层密钥来自 `dirtls.secret`，内层密钥来自用户．改动 ClientHello 的任何一位都会让整个块变成乱码，连接随后转到 `target`．
 - 时间最多相差 `60` 秒．服务端记住用过的块，拒绝重放．
-- 应用带 ECH 时，块中没有放临时公钥的空间，密钥只取决于 `secret` 和用户．客户端配置泄露后，以前录下的流量能被解出访问过哪些域名，但不包括源站 TLS 保护的内容．
-- 原地升级时，客户端在第一个应用记录中发送 X25519 公钥，双方更换密钥后才传输数据．
+- 应用不带 ECH 时，64 字节块附带临时 X25519 公钥并与服务端静态私钥协商会话密钥，隐藏块与原地升级均验证服务端静态密钥．
+- 应用带 ECH 时，32 字节块中没有放临时公钥的空间，隐藏块与原地升级握手的认证密钥只由 `dirtls.secret` 和用户 `uuid` 派生，不使用服务端静态私钥．多人共用同一服务端时应为每人配置独立的 `uuid`；若该组密钥日后泄露，以前录下的握手可被解出隐藏块里的目标域名，但不包括源站 TLS 保护的内容．
+- 原地升级时，客户端在第一个应用记录中发送临时 X25519 公钥，与服务端的临时密钥交换并更换应用层密钥后才传输数据．
 
 ### 补包策略：模拟 Chrome 的 GREASE
 

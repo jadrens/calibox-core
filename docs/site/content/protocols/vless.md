@@ -32,7 +32,7 @@ UUID 未知或请求无效时，服务端转到匹配的 `fallbacks`，没有设
 | --- | --- | --- |
 | `tcp` | 无 | 裸 TCP，省略 `transport` 时的默认值 |
 | `tls` | TLS | 需要自己的证书 |
-| `reality` | TLS 1.3 | 借用真实网站的握手，见 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/) |
+| `reality` | TLS 1.3 | 借用真实网站的握手，见 [REALITY / Vision / DirTLS](/docs/protocols/dirtls/)．DirTLS 也在这里打开，见[启用 DirTLS](/docs/protocols/dirtls/#qi-yong-dirtls) |
 | `ws` / `wss` | 无 / TLS | WebSocket |
 | `xhttp` | 可选 TLS | 用普通 HTTP 请求承载 |
 | `adtp-*` | 可选 | 用于丢包高的线路，见 [ADTP](/docs/protocols/adtp/) |

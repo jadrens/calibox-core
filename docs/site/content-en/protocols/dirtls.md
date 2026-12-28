@@ -22,6 +22,117 @@ These three build on each other and form the `reality` transport of [VLESS](/doc
 
 The row for DirTLS is about targets with TLS 1.3. Others use REALITY and Vision, see [Three handshake paths](#three-handshake-paths).
 
+## Turn on DirTLS
+
+DirTLS has no `type` of its own. It is a switch of the `reality` transport of VLESS, at `transport.config.ext.dirtls`. Both ends must be Calibox, and both must turn it on.
+
+**You already use REALITY + Vision**: add the same `ext` to `config` on the server and on the client. The rest stays:
+
+```yaml
+transport:
+  type: reality
+  config:
+    # Your REALITY settings
+    flow: xtls-rprx-vision
+    ext:
+      dirtls:
+        enable: true
+        secret: '<DirTLS secret>'
+```
+
+Change the server first, then the clients. Clients without DirTLS can still connect to that server with ordinary REALITY.
+
+**You start from nothing**: generate the keys first. The private key only goes into the server. Both ends need the others:
+
+```sh
+openssl genpkey -algorithm X25519 -out reality.pem
+openssl pkey -in reality.pem -outform DER | tail -c 32 | basenc --base64url | tr -d =          # private key
+openssl pkey -in reality.pem -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d =  # public key
+openssl rand -hex 4    # short-id
+openssl rand -hex 16   # DirTLS secret
+uuidgen                # UUID
+```
+
+The server. `server-name` and `target` are the same real website, which must support TLS 1.3:
+
+```yaml
+inbounds:
+  - name: vless-in
+    type: vless
+    listen: '0.0.0.0:443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: reality
+      config:
+        server-name: www.example.com
+        target: 'www.example.com:443'
+        private-key: '<private key>'
+        short-ids: ['<short-id>']
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'
+
+route:
+  - DST-GEOIP,LAN,REJECT
+  - MATCH,DIRECT
+```
+
+The client. `server-name`, `short-id`, the UUID and the DirTLS secret are those of the server:
+
+```yaml
+inbounds:
+  - name: local
+    type: mixed
+    listen: '127.0.0.1:17897'
+
+outbounds:
+  - name: my-server
+    type: vless
+    server: '<server address>'
+    port: 443
+    uuid: '<UUID>'
+    transport:
+      type: reality
+      config:
+        server-name: www.example.com
+        public-key: '<public key>'
+        short-id: '<short-id>'
+        flow: xtls-rprx-vision
+        ext:
+          dirtls:
+            enable: true
+            secret: '<DirTLS secret>'
+
+route:
+  - DST-GEOIP,LAN,DIRECT
+  - MATCH,my-server
+```
+
+### Check that it works
+
+> Warning: a website that opens does not prove that DirTLS is in use. Without DirTLS, connections fall back to ordinary REALITY and Vision, and still work.
+
+Set [`config.log-level`](/docs/config/config/) to `debug` on the client, open an HTTPS website, and look at the log:
+
+| Client log | Meaning |
+| --- | --- |
+| `dirtls client splice negotiated` | DirTLS is in use |
+| `dirtls REALITY fallback negotiated` | This connection uses ordinary REALITY |
+
+Some connections with REALITY are normal, for example if the target does not support TLS 1.3, or if the [padding](#padding-looking-like-chrome-s-grease) calls for it. If the first message never appears, check this table:
+
+| What you see | Cause |
+| --- | --- |
+| `requires a Vision flow` at startup | `flow: xtls-rprx-vision` is missing |
+| `needs a secret` at startup | DirTLS is on, but `secret` is missing |
+| The first HTTPS website fails, later ones work, but always with REALITY | `secret` differs between the ends, or DirTLS is off on the server |
+| Everything works, but always with REALITY | DirTLS is off on the client |
+
+For all options, see the [VLESS inbound](/docs/config/inbounds/vless/#transport-config-ext) and the [VLESS outbound](/docs/config/outbounds/vless/#transport-config-ext).
+
 ## REALITY
 
 REALITY (`calibox-reality`) needs no domain or certificate of your own. The server names a real website with TLS 1.3 as its `target`, and the client starts a handshake with the domain of that website:
@@ -48,7 +159,7 @@ It only switches to direct forwarding if the inner connection is TLS 1.3, its ci
 
 ## DirTLS
 
-`transport.config.ext.dirtls.enable: true` turns DirTLS (`calibox-dirtls`) on. It avoids double TLS 1.3 encryption and extra TCP round trips.
+[Turn on DirTLS](#turn-on-dirtls) shows how to configure DirTLS (`calibox-dirtls`). It avoids double TLS 1.3 encryption and extra TCP round trips.
 
 ### Three handshake paths
 
@@ -66,8 +177,9 @@ The client replaces the SNI with the cover name and puts an encrypted block of 3
 
 - Two layers encrypt it, each a four-round Feistel cipher with HMAC-SHA512. The outer key comes from `dirtls.secret`, the inner one from the user. A change of any bit of the ClientHello garbles the whole block, and the connection goes to `target`.
 - The clocks may differ by `60` seconds. The server remembers used blocks and refuses replays.
-- If the application sends ECH, the block has no room for an ephemeral key, and its keys only depend on the secret and the user. Whoever gets hold of a client configuration can find out which domains earlier recorded traffic went to, but not the content that the origin's TLS protects.
-- For an in-place upgrade, the client sends an X25519 key in its first application record. Both sides change their keys before any data.
+- When the application sends no ECH, the 64-byte block carries an ephemeral X25519 public key negotiated against the server's static private key, binding both the hidden block and any in-place upgrade to the server's static key.
+- When the application sends ECH, the 32-byte block has no room for an ephemeral key, so the keys for the hidden block and for the in-place upgrade handshake depend only on `dirtls.secret` and the user's `uuid`, without using the server's static private key. Give each user on a shared server a separate `uuid`; if those keys leak later, earlier recorded handshakes reveal the target domains in the hidden blocks, though not the content protected by the origin's TLS.
+- For an in-place upgrade, the client sends an ephemeral X25519 key in its first application record and exchanges it with the server's ephemeral key before any data is sent.
 
 ### Padding: looking like Chrome's GREASE
 

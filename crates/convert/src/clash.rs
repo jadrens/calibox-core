@@ -4,7 +4,7 @@
 //! input to a Clash profile. Pruning, defaults and VPN restrictions therefore live only here.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
 };
@@ -103,7 +103,7 @@ pub fn convert_clash(
     }
 
     // 3. outbounds (converted from proxies; unsupported types skipped with warning)
-    let (mut outbounds, converted_proxies) = convert_proxies(clash.get("proxies"), warnings);
+    let (mut outbounds, mut converted_proxies) = convert_proxies(clash.get("proxies"), warnings);
     let mut valid_outbounds: HashSet<String> = outbounds
         .iter()
         .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
@@ -117,41 +117,234 @@ pub fn convert_clash(
         .collect();
     concrete_dialer_nodes.insert("DIRECT".to_owned());
 
-    // 4. groups (converted & pruned)
-    let mut groups = convert_groups(
-        clash.get("proxy-groups"),
-        &valid_outbounds,
-        &concrete_dialer_nodes,
-        &converted_proxies,
-        warnings,
-    );
+    // 4. groups & dialer-proxy chains (iteratively pruned to a cycle-free fixed point,
+    // matching `Builder::link` and `Dialers::new` / `Dialers::check_defaults` MAX_DEPTH = 16).
+    let mut groups;
+    loop {
+        let group_warnings = Warnings::default();
+        groups = convert_groups(
+            clash.get("proxy-groups"),
+            &valid_outbounds,
+            &concrete_dialer_nodes,
+            &converted_proxies,
+            &group_warnings,
+        );
+        let dialer_group_members: HashMap<String, Vec<String>> = groups
+            .iter()
+            .filter(|g| g.get("type").and_then(Value::as_str) == Some("dialer"))
+            .filter_map(|g| {
+                let name = g.get("name")?.as_str()?.to_owned();
+                let members: Vec<String> = g
+                    .get("proxies")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                Some((name, members))
+            })
+            .collect();
+        let mut direct_outbounds: HashSet<String> = outbounds
+            .iter()
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("direct"))
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        direct_outbounds.insert("DIRECT".to_owned());
 
-    // Prune dangling dialer references on outbounds (matching Dialers::new constraints).
-    let dialer_groups: HashSet<String> = groups
-        .iter()
-        .filter(|g| g.get("type").and_then(Value::as_str) == Some("dialer"))
-        .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    for node in &mut outbounds {
-        let Some(obj) = node.as_object_mut() else {
-            continue;
-        };
-        let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        let hy2_with_ports = obj.get("type").and_then(Value::as_str) == Some("hy2")
-            && obj.get("ext").and_then(|e| e.get("hop-ports")).is_some();
-        if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
-            && (hy2_with_ports
-                || dialer == node_name
-                || (!concrete_dialer_nodes.contains(dialer) && !dialer_groups.contains(dialer)))
-        {
-            obj.remove("dialer-proxy");
-        }
-        if let Some(Value::Array(allowed)) = obj.get_mut("allowed-dialer-group") {
-            allowed.retain(|v| v.as_str().is_some_and(|s| dialer_groups.contains(s)));
-            if allowed.is_empty() {
-                obj.remove("allowed-dialer-group");
+        const MAX_DIALER_DEPTH: usize = 16;
+        let mut ready_depth: HashMap<String, usize> =
+            direct_outbounds.iter().map(|n| (n.clone(), 0)).collect();
+        for node in &outbounds {
+            let Some(name) = node.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if ready_depth.contains_key(name) {
+                continue;
+            }
+            let is_external_sip003 = node
+                .get("transport")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                == Some("tcp-plug-sip003");
+            let dialer = node
+                .get("dialer-proxy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if dialer.is_none() || dialer == Some("DIRECT") {
+                ready_depth.insert(name.to_owned(), 1);
+            } else if !is_external_sip003
+                && dialer.is_some_and(|via| direct_outbounds.contains(via))
+            {
+                ready_depth.insert(name.to_owned(), 1);
             }
         }
+        for _ in 0..MAX_DIALER_DEPTH {
+            let mut progressed = false;
+            for node in &outbounds {
+                let Some(name) = node.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if ready_depth.contains_key(name) {
+                    continue;
+                }
+                let is_external_sip003 = node
+                    .get("transport")
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("tcp-plug-sip003");
+                if is_external_sip003 {
+                    continue;
+                }
+                let Some(via) = node
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let upstream_depth = if concrete_dialer_nodes.contains(via) {
+                    ready_depth.get(via).copied()
+                } else if let Some(members) = dialer_group_members.get(via)
+                    && !members.is_empty()
+                    && members.iter().all(|m| ready_depth.contains_key(m))
+                {
+                    members
+                        .iter()
+                        .filter_map(|m| ready_depth.get(m))
+                        .max()
+                        .copied()
+                } else {
+                    None
+                };
+                if let Some(d) = upstream_depth
+                    && d + 1 <= MAX_DIALER_DEPTH
+                {
+                    ready_depth.insert(name.to_owned(), d + 1);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let not_ready: Vec<&Value> = outbounds
+            .iter()
+            .filter(|n| {
+                n.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !ready_depth.contains_key(name))
+            })
+            .collect();
+        if !not_ready.is_empty() {
+            let definitely_gone: HashSet<String> = not_ready
+                .iter()
+                .filter(|node| {
+                    let is_external_sip003 = node
+                        .get("transport")
+                        .and_then(|t| t.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("tcp-plug-sip003");
+                    if is_external_sip003 {
+                        return true;
+                    }
+                    let Some(via) = node
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return true;
+                    };
+                    let waiting_on_partial_group =
+                        dialer_group_members.get(via).is_some_and(|members| {
+                            members
+                                .iter()
+                                .filter_map(|m| ready_depth.get(m))
+                                .max()
+                                .is_some_and(|&d| d + 1 <= MAX_DIALER_DEPTH)
+                        });
+                    !waiting_on_partial_group
+                })
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let gone: HashSet<String> = if !definitely_gone.is_empty() {
+                definitely_gone
+            } else {
+                not_ready
+                    .iter()
+                    .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            };
+            for node in &outbounds {
+                if let Some(name) = node.get("name").and_then(Value::as_str)
+                    && gone.contains(name)
+                {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: its upstream outbound is not available"
+                    ));
+                }
+            }
+            for name in &gone {
+                valid_outbounds.remove(name);
+                concrete_dialer_nodes.remove(name);
+            }
+            outbounds.retain(|v| {
+                v.get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|n| !gone.contains(n))
+            });
+            converted_proxies.retain(|(name, _)| !gone.contains(name));
+            continue;
+        }
+
+        for msg in group_warnings.take() {
+            warnings.push(msg);
+        }
+        let dialer_groups: HashSet<String> = dialer_group_members.into_keys().collect();
+        for node in &mut outbounds {
+            let Some(obj) = node.as_object_mut() else {
+                continue;
+            };
+            let node_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if obj.get("type").and_then(Value::as_str) == Some("hy2")
+                && obj
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|d| !d.is_empty() && d != "DIRECT")
+            {
+                let mut stripped_hop = false;
+                if let Some(ext) = obj.get_mut("ext").and_then(Value::as_object_mut) {
+                    if ext.remove("hop-ports").is_some() {
+                        stripped_hop = true;
+                    }
+                    if stripped_hop || ext.contains_key("hop-interval") {
+                        ext.remove("hop-interval");
+                    }
+                    if ext.is_empty() {
+                        obj.remove("ext");
+                    }
+                }
+                if stripped_hop {
+                    warnings.push(format!(
+                        "proxy {node_name:?}: port hopping is off behind an upstream hop"
+                    ));
+                }
+            }
+            if let Some(Value::Array(allowed)) = obj.get_mut("allowed-dialer-group") {
+                allowed.retain(|v| v.as_str().is_some_and(|s| dialer_groups.contains(s)));
+                if allowed.is_empty() {
+                    obj.remove("allowed-dialer-group");
+                }
+            }
+        }
+        break;
     }
 
     // Ensure at least one selector group if defaults enabled and proxies exist without groups.
@@ -611,14 +804,15 @@ fn copy_common_dialer(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
     if let Some(dialer) = src
         .get("dialer-proxy")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         dst.insert("dialer-proxy".to_owned(), json!(dialer));
     }
     if let Some(allowed) = src.get("allowed-dialer-group").and_then(Value::as_array) {
         let list: Vec<Value> = allowed
             .iter()
-            .filter_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
             .map(|s| json!(s))
             .collect();
         if !list.is_empty() {
@@ -658,8 +852,9 @@ fn convert_one_proxy(
         "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
         "tuic" => convert_tuic_proxy(name, src, warnings),
         "anytls" => convert_anytls_proxy(name, src, warnings),
+        "sudoku" => convert_sudoku_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
-        "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
+        "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
         _ => {
             warnings.push(format!(
                 "proxy {name:?} skipped: unsupported type {raw_kind}"
@@ -827,6 +1022,7 @@ fn convert_vless_proxy(
             if let Some(skip) = yaml_bool(src.get("skip-cert-verify")) {
                 tls.insert("disable-cert-verify".to_owned(), json!(skip));
             }
+            let skip = yaml_bool(src.get("skip-cert-verify"));
             if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
                 let items: Vec<Value> = alpn
                     .iter()
@@ -836,13 +1032,8 @@ fn convert_vless_proxy(
                     tls.insert("alpn".to_owned(), Value::Array(items));
                 }
             }
-            if let Some(ca) = src
-                .get("ca-file")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                tls.insert("ca-file".to_owned(), json!(ca));
-            }
+            insert_subscription_ca(src, &mut tls, name, skip == Some(true), warnings);
+            insert_subscription_client_mtls(src, &mut tls, name, warnings);
             if let Some(ech) = src
                 .get("ech-config")
                 .and_then(Value::as_str)
@@ -1120,18 +1311,13 @@ fn convert_hy2_proxy(
     };
     let mut tls = Map::new();
     let skip_cert = yaml_bool(src.get("skip-cert-verify"));
-    for (key, own) in [
-        ("sni", "server-name"),
-        ("ca", "ca-file"),
-        ("ech-config", "ech-config"),
-    ] {
-        if key == "ca" && skip_cert == Some(true) {
-            continue;
-        }
+    for (key, own) in [("sni", "server-name"), ("ech-config", "ech-config")] {
         if let Some(value) = text(key) {
             tls.insert(own.to_owned(), json!(value));
         }
     }
+    insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
+    insert_subscription_client_mtls(src, &mut tls, name, warnings);
     if let Some(raw_pin) = src
         .get("pin-sha256")
         .or_else(|| src.get("fingerprint"))
@@ -1165,7 +1351,17 @@ fn convert_hy2_proxy(
         dst.insert("tls".to_owned(), Value::Object(tls));
     }
     if let Some(Value::Object(sec)) = src.get("security") {
-        dst.insert("security".to_owned(), Value::Object(sec.clone()));
+        let allowed = sec
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "obfs" | "none"));
+        if allowed {
+            dst.insert("security".to_owned(), Value::Object(sec.clone()));
+        } else {
+            warnings.push(format!(
+                "proxy {name:?}: ignored unsupported security block in subscription"
+            ));
+        }
     } else {
         match src.get("obfs") {
             Some(Value::String(kind)) if kind.eq_ignore_ascii_case("salamander") => {
@@ -1268,16 +1464,118 @@ fn extract_mihomo_ech(src: &Map<String, Value>, name: &str, warnings: &Warnings)
     }
 }
 
-fn insert_pem_or_path(tls: &mut Map<String, Value>, raw: &str, pem_key: &str, file_key: &str) {
+fn find_canon_val<'a>(src: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    for &wanted in names {
+        if let Some(v) = src.get(wanted) {
+            return Some(v);
+        }
+    }
+    for (k, v) in src {
+        let ck = crate::canon_key(k);
+        if names.contains(&ck.as_str()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn find_canon_pem_or_str(src: &Map<String, Value>, names: &[&str]) -> Option<String> {
+    let val = find_canon_val(src, names)?;
+    match val {
+        Value::Array(items) => {
+            let lines: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        other => scalar_as_string(other),
+    }
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+fn insert_inline_pem_or_warn(
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    raw: &str,
+    pem_key: &str,
+    label: &str,
+    warnings: &Warnings,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.starts_with("-----BEGIN") {
+    if trimmed.starts_with("-----BEGIN ") {
         let lines: Vec<Value> = trimmed.lines().map(|l| json!(l)).collect();
         tls.insert(pem_key.to_owned(), Value::Array(lines));
     } else {
-        tls.insert(file_key.to_owned(), json!(trimmed));
+        warnings.push(format!(
+            "proxy {proxy_name:?}: ignored local {label} path in subscription"
+        ));
+    }
+}
+
+fn insert_subscription_ca(
+    src: &Map<String, Value>,
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    skip_cert_verify: bool,
+    warnings: &Warnings,
+) {
+    let Some(ca) = find_canon_pem_or_str(src, &["ca-str", "ca", "ca-file", "certificate-path"])
+    else {
+        return;
+    };
+    if skip_cert_verify && !ca.starts_with("-----BEGIN ") {
+        return;
+    }
+    insert_inline_pem_or_warn(tls, proxy_name, &ca, "ca", "CA certificate", warnings);
+}
+
+fn insert_subscription_client_mtls(
+    src: &Map<String, Value>,
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    warnings: &Warnings,
+) {
+    if let Some(cert) = find_canon_pem_or_str(
+        src,
+        &[
+            "client-cert",
+            "certificate",
+            "client-cert-file",
+            "client-certificate-path",
+        ],
+    ) {
+        insert_inline_pem_or_warn(
+            tls,
+            proxy_name,
+            &cert,
+            "client-cert",
+            "client certificate",
+            warnings,
+        );
+    }
+    if let Some(key) = find_canon_pem_or_str(
+        src,
+        &[
+            "client-key",
+            "private-key",
+            "client-key-file",
+            "client-key-path",
+        ],
+    ) {
+        insert_inline_pem_or_warn(
+            tls,
+            proxy_name,
+            &key,
+            "client-key",
+            "client private key",
+            warnings,
+        );
+    }
+    if tls.contains_key("client-cert") != tls.contains_key("client-key") {
+        tls.remove("client-cert");
+        tls.remove("client-key");
     }
 }
 
@@ -1355,6 +1653,7 @@ fn convert_anytls_proxy(
     let mut tls = Map::new();
     if let Some(Value::Object(own_tls)) = src.get("tls") {
         tls = own_tls.clone();
+        let _ = crate::sanitize_tls_map(&mut tls, false, "outbound", name, "tls", warnings);
     } else {
         if let Some(sni) = src
             .get("sni")
@@ -1372,16 +1671,7 @@ fn convert_anytls_proxy(
         if let Some(skip) = skip_cert {
             tls.insert("disable-cert-verify".to_owned(), json!(skip));
         }
-        if skip_cert != Some(true)
-            && let Some(ca) = src
-                .get("ca")
-                .or_else(|| src.get("ca-file"))
-                .and_then(scalar_as_string)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
-        }
+        insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
         if let Some(raw_pin) = src
             .get("pin-sha256")
             .or_else(|| src.get("fingerprint"))
@@ -1405,12 +1695,7 @@ fn convert_anytls_proxy(
                 tls.insert("alpn".to_owned(), Value::Array(items));
             }
         }
-        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
-        }
-        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
-        }
+        insert_subscription_client_mtls(src, &mut tls, name, warnings);
         if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
             tls.insert("ech-config".to_owned(), json!(ech));
         }
@@ -1421,6 +1706,345 @@ fn convert_anytls_proxy(
 
     copy_common_dialer(src, &mut dst);
     Some(dst)
+}
+
+fn convert_sudoku_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let raw_server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let override_ip = src
+        .get("ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(private_key) = src
+        .get("key")
+        .or_else(|| src.get("private-key"))
+        .and_then(scalar_as_string)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return None;
+    };
+
+    let Some(server_key) = src
+        .get("server-key")
+        .and_then(scalar_as_string)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        warnings.push(format!(
+            "proxy {name:?} skipped: Sudoku v1 is not supported; Sudoku v2 requires server-key"
+        ));
+        return None;
+    };
+
+    for v1_key in [
+        "aead-method",
+        "enable-pure-downlink",
+        "http-mask",
+        "http-mask-mode",
+        "http-mask-tls",
+        "http-mask-host",
+        "path-root",
+        "multiplex",
+        "http-mask-multiplex",
+        "custom-table",
+        "custom-tables",
+    ] {
+        let present = match src.get(v1_key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(_) => true,
+        };
+        if present {
+            warnings.push(format!(
+                "proxy {name:?} skipped: Sudoku v1 option {v1_key:?} is not supported in Sudoku v2"
+            ));
+            return None;
+        }
+    }
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("sudoku"));
+    dst.insert(
+        "server".to_owned(),
+        json!(override_ip.unwrap_or(raw_server)),
+    );
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("private-key".to_owned(), json!(private_key));
+    dst.insert("server-key".to_owned(), json!(server_key));
+
+    if let Some(val) = src.get("padding-rate") {
+        let rate = val
+            .as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+        match rate {
+            Some(r) if r.is_finite() && (0.0..=1.0).contains(&r) => {
+                dst.insert("padding-rate".to_owned(), json!(r));
+            }
+            _ => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku padding-rate must be within [0, 1]"
+                ));
+                return None;
+            }
+        }
+    }
+
+    let mut udp_mode_str = "on";
+    if let Some(raw_mode) = src
+        .get("udp-mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw_mode.to_ascii_lowercase().as_str() {
+            "on" => {
+                udp_mode_str = "on";
+                dst.insert("udp-mode".to_owned(), json!("on"));
+            }
+            "off" => {
+                udp_mode_str = "off";
+                dst.insert("udp-mode".to_owned(), json!("off"));
+            }
+            "force" => {
+                udp_mode_str = "force";
+                dst.insert("udp-mode".to_owned(), json!("force"));
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported Sudoku udp-mode {other:?}"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(conns_val) = src.get("conns") {
+        if let Some(c) = conns_val.as_u64() {
+            if (1..=64).contains(&c) {
+                dst.insert("conns".to_owned(), json!(c));
+            } else if c > 64 {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku conns {c} exceeds maximum 64"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(tt) = src
+        .get("table-type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match tt.to_ascii_lowercase().as_str() {
+            "prefer_ascii" | "prefer-ascii" | "ascii" => {
+                dst.insert("table-type".to_owned(), json!("prefer-ascii"));
+            }
+            "prefer_entropy" | "prefer-entropy" | "entropy" => {
+                dst.insert("table-type".to_owned(), json!("prefer-entropy"));
+            }
+            "up_ascii_down_entropy" | "up_entropy_down_ascii" => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: directional Sudoku v1 table-type {tt:?} is not supported in Sudoku v2"
+                ));
+                return None;
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported Sudoku table-type {other:?}"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("allow-udp".to_owned(), json!(udp));
+    }
+    if let Some(tfo) = parse_tfo_value(src.get("tfo")) {
+        dst.insert("tfo".to_owned(), tfo);
+    }
+
+    if let Some(hm) = src.get("httpmask").and_then(Value::as_object) {
+        for v1_hm in ["mode", "path-root", "multiplex"] {
+            if hm
+                .get(v1_hm)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku v1 httpmask option {v1_hm:?} is not supported in Sudoku v2"
+                ));
+                return None;
+            }
+        }
+        let disabled = yaml_bool(hm.get("disable")).unwrap_or(false);
+        if !disabled {
+            let tls_on = yaml_bool(hm.get("tls")).unwrap_or(false);
+            if udp_mode_str == "force" && !tls_on {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku httpmask with udp-mode 'force' requires httpmask.tls"
+                ));
+                return None;
+            }
+            let mut mask = Map::new();
+            mask.insert("enable".to_owned(), json!(true));
+            if tls_on {
+                mask.insert("tls".to_owned(), json!(true));
+            }
+            if let Some(host) = hm
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if host.contains('/') {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: Sudoku httpmask.host must be host or host:port"
+                    ));
+                    return None;
+                }
+                mask.insert("host".to_owned(), json!(host));
+            }
+            dst.insert("httpmask".to_owned(), Value::Object(mask));
+        }
+    }
+
+    let mut tls = Map::new();
+    if let Some(Value::Object(own_tls)) = src.get("tls") {
+        tls = own_tls.clone();
+    } else {
+        if let Some(sni) = src
+            .get("sni")
+            .or_else(|| src.get("servername"))
+            .and_then(scalar_as_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("server-name".to_owned(), json!(sni));
+        }
+        let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+        if let Some(skip) = skip_cert {
+            tls.insert("disable-cert-verify".to_owned(), json!(skip));
+        }
+        if skip_cert != Some(true)
+            && let Some(ca) = src
+                .get("ca")
+                .or_else(|| src.get("ca-file"))
+                .and_then(scalar_as_string)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        {
+            tls.insert("ca-file".to_owned(), json!(ca));
+        }
+        if let Some(raw_pin) = src
+            .get("pin-sha256")
+            .or_else(|| src.get("fingerprint"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && let Some(pin) = normalize_hy2_pin(raw_pin)
+        {
+            tls.insert("pin-sha256".to_owned(), json!(pin));
+        }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+#[cfg(test)]
+mod sudoku_convert_tests {
+    use crate::{Options, convert};
+    use serde_json::json;
+
+    #[test]
+    fn converts_clash_sudoku_v2_and_warns_on_v1() {
+        let clash = r#"
+proxies:
+  - name: s-v2
+    type: sudoku
+    server: sudoku.example.com
+    port: 443
+    key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
+    server-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+    padding-rate: 0.15
+    udp-mode: force
+    conns: 4
+    table-type: prefer_entropy
+    httpmask:
+      disable: false
+      tls: true
+      host: cdn.example.com
+  - name: s-v1-missing-srvkey
+    type: sudoku
+    server: old.example.com
+    port: 8443
+    key: secret-v1-password
+  - name: s-v1-directional
+    type: sudoku
+    server: old2.example.com
+    port: 8443
+    key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
+    server-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+    table-type: up_ascii_down_entropy
+"#;
+        let out = convert(clash, None, &Options::default()).unwrap();
+        let nodes = out.config["outbounds"].as_array().unwrap();
+        let v2 = nodes.iter().find(|n| n["name"] == "s-v2").unwrap();
+        assert_eq!(v2["type"], json!("sudoku"));
+        assert_eq!(v2["udp-mode"], json!("force"));
+        assert_eq!(v2["conns"], json!(4));
+        assert_eq!(v2["table-type"], json!("prefer-entropy"));
+        assert_eq!(v2["httpmask"]["enable"], json!(true));
+        assert_eq!(v2["httpmask"]["tls"], json!(true));
+        assert_eq!(v2["httpmask"]["host"], json!("cdn.example.com"));
+        assert!(nodes.iter().all(|n| n["name"] != "s-v1-missing-srvkey"));
+        assert!(nodes.iter().all(|n| n["name"] != "s-v1-directional"));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("s-v1-missing-srvkey") && w.contains("Sudoku v1"))
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .all(|w| !w.contains("secret-v1-password"))
+        );
+    }
+
+    #[test]
+    fn converts_sudoku_share_links() {
+        let link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?padding-rate=0.1&udp=off&low-entropy=true#hk+sudoku%2601";
+        let bad_path_link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?httpht=%7B%22enable%22%3Atrue%2C%22host%22%3A%22https%3A%2F%2Fcdn.example.com%2Fsub%22%7D#bad-path";
+        let input = format!("{link}\n{bad_path_link}");
+        let out = convert(&input, None, &Options::default()).unwrap();
+        let nodes = out.config["outbounds"].as_array().unwrap();
+        let node = nodes.iter().find(|n| n["name"] == "hk+sudoku&01").unwrap();
+        assert_eq!(node["type"], json!("sudoku"));
+        assert_eq!(node["server"], json!("203.0.113.7"));
+        assert_eq!(node["port"], json!(443));
+        assert_eq!(node["udp-mode"], json!("off"));
+        assert_eq!(node["table-type"], json!("prefer-entropy"));
+        assert!(nodes.iter().all(|n| n["name"] != "bad-path"));
+        assert!(out.warnings.iter().any(|w| w.contains("bad-path")));
+    }
 }
 
 fn convert_tuic_proxy(
@@ -1618,6 +2242,7 @@ fn convert_tuic_proxy(
     let mut tls = Map::new();
     if let Some(Value::Object(own_tls)) = src.get("tls") {
         tls = own_tls.clone();
+        let _ = crate::sanitize_tls_map(&mut tls, false, "outbound", name, "tls", warnings);
     } else {
         let explicit_sni = src
             .get("sni")
@@ -1637,16 +2262,7 @@ fn convert_tuic_proxy(
         if let Some(skip) = skip_cert {
             tls.insert("disable-cert-verify".to_owned(), json!(skip));
         }
-        if skip_cert != Some(true)
-            && let Some(ca) = src
-                .get("ca")
-                .or_else(|| src.get("ca-file"))
-                .and_then(scalar_as_string)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
-        }
+        insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
         if let Some(raw_pin) = src
             .get("pin-sha256")
             .or_else(|| src.get("fingerprint"))
@@ -1677,12 +2293,7 @@ fn convert_tuic_proxy(
             }
             _ => {}
         }
-        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
-        }
-        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
-        }
+        insert_subscription_client_mtls(src, &mut tls, name, warnings);
         if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
             tls.insert("ech-config".to_owned(), json!(ech));
         }
@@ -1693,6 +2304,174 @@ fn convert_tuic_proxy(
 
     copy_common_dialer(src, &mut dst);
     Some(dst)
+}
+
+fn parse_sip003_plugin_opts(raw: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    let mut key = String::new();
+    let mut val = String::new();
+    let mut in_val = false;
+    let mut escaped = false;
+
+    let flush = |map: &mut Map<String, Value>, k: &mut String, v: &mut String, has_v: bool| {
+        if k.is_empty() {
+            v.clear();
+            return;
+        }
+        let k_owned = std::mem::take(k);
+        let v_owned = std::mem::take(v);
+        if has_v {
+            map.insert(k_owned, Value::String(v_owned));
+        } else {
+            map.insert(k_owned, Value::Bool(true));
+        }
+    };
+
+    for c in raw.chars() {
+        if escaped {
+            if in_val {
+                val.push(c);
+            } else {
+                key.push(c);
+            }
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            ';' => {
+                flush(&mut map, &mut key, &mut val, in_val);
+                in_val = false;
+            }
+            '=' if !in_val => in_val = true,
+            _ => {
+                if in_val {
+                    val.push(c);
+                } else {
+                    key.push(c);
+                }
+            }
+        }
+    }
+    flush(&mut map, &mut key, &mut val, in_val);
+    map
+}
+
+fn v2ray_bool(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "y" | "on" => Some(true),
+            "0" | "false" | "no" | "n" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn convert_v2ray_plugin_opts(
+    name: &str,
+    raw_opts: Option<&Value>,
+    warnings: &Warnings,
+) -> Option<Value> {
+    let parsed_string;
+    let map = match raw_opts {
+        None | Some(Value::Null) => return Some(json!({ "type": "ws-plug-v2ray" })),
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            return Some(json!({ "type": "ws-plug-v2ray" }));
+        }
+        Some(Value::Object(map)) => map,
+        Some(Value::String(s)) => {
+            parsed_string = parse_sip003_plugin_opts(s);
+            &parsed_string
+        }
+        Some(_) => {
+            warnings.push(format!(
+                "proxy {name:?} skipped: invalid v2ray-plugin options"
+            ));
+            return None;
+        }
+    };
+
+    if let Some(mode_val) = map.get("mode").filter(|v| is_set(v)) {
+        let Some(mode) = scalar_as_string(mode_val).map(|s| s.trim().to_owned()) else {
+            warnings.push(format!("proxy {name:?} skipped: invalid v2ray-plugin mode"));
+            return None;
+        };
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case("websocket") {
+            warnings.push(format!(
+                "proxy {name:?} skipped: v2ray-plugin mode {mode} is not supported"
+            ));
+            return None;
+        }
+    }
+    if v2ray_bool(map.get("mux")) == Some(true) {
+        warnings.push(format!(
+            "proxy {name:?} skipped: v2ray-plugin mux is not supported"
+        ));
+        return None;
+    }
+    if v2ray_bool(map.get("v2ray-http-upgrade")) == Some(true) {
+        warnings.push(format!(
+            "proxy {name:?} skipped: v2ray-plugin http-upgrade is not supported"
+        ));
+        return None;
+    }
+
+    let mut clean = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "mode" => {
+                if scalar_as_string(v).is_some_and(|s| !s.trim().is_empty()) {
+                    clean.insert("mode".to_owned(), json!("websocket"));
+                }
+            }
+            "mux" => {
+                if let Some(b) = v2ray_bool(Some(v)) {
+                    clean.insert("mux".to_owned(), json!(b));
+                }
+            }
+            "v2ray-http-upgrade" => {}
+            "host" | "path" => {
+                if let Some(s) = scalar_as_string(v).filter(|s| !s.is_empty()) {
+                    clean.insert(k.clone(), json!(s));
+                }
+            }
+            "tls" => {
+                if let Some(b) = v2ray_bool(Some(v)) {
+                    clean.insert("tls".to_owned(), json!(b));
+                }
+            }
+            "skip-cert-verify" | "disable-cert-verify" => {
+                if let Some(b) = v2ray_bool(Some(v))
+                    && (k == "disable-cert-verify" || !clean.contains_key("disable-cert-verify"))
+                {
+                    clean.insert("disable-cert-verify".to_owned(), json!(b));
+                }
+            }
+            "headers" => {
+                if let Some(hdrs) = v.as_object() {
+                    let mut clean_hdrs = Map::new();
+                    for (hk, hv) in hdrs {
+                        if let Some(hs) = scalar_as_string(hv) {
+                            clean_hdrs.insert(hk.clone(), json!(hs));
+                        }
+                    }
+                    if !clean_hdrs.is_empty() {
+                        clean.insert("headers".to_owned(), Value::Object(clean_hdrs));
+                    }
+                }
+            }
+            other => {
+                if is_set(v) {
+                    warnings.push(format!(
+                        "proxy {name:?}: ignored v2ray-plugin option {other}"
+                    ));
+                }
+            }
+        }
+    }
+    Some(json!({ "type": "ws-plug-v2ray", "config": clean }))
 }
 
 fn convert_ss_proxy(
@@ -1752,35 +2531,37 @@ fn convert_ss_proxy(
     if let Some(udp) = yaml_bool(src.get("udp")) {
         dst.insert("allow-udp".to_owned(), json!(udp));
     }
-    if let Some(plugin) = src
-        .get("plugin")
+    if let Some(plugin) = find_canon_val(src, &["plugin"])
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let raw_plugin_opts = find_canon_val(src, &["plugin-opts"]);
         let transport_val = match plugin {
-            "obfs" | "simple-obfs" | "obfs-local" => match src.get("plugin-opts") {
-                Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
-                None => json!({ "type": "tcp-plug-obfs" }),
-            },
-            "v2ray-plugin" => match src.get("plugin-opts").cloned() {
-                Some(mut opts) => {
-                    if let Some(map) = opts.as_object_mut()
-                        && let Some(skip) = map.remove("skip-cert-verify")
-                    {
-                        map.insert("disable-cert-verify".to_owned(), skip);
-                    }
-                    json!({ "type": "ws-plug-v2ray", "config": opts })
+            p if matches!(
+                p.to_ascii_lowercase().as_str(),
+                "obfs" | "simple-obfs" | "obfs-local"
+            ) =>
+            {
+                match raw_plugin_opts {
+                    Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
+                    None => json!({ "type": "tcp-plug-obfs" }),
                 }
-                None => json!({ "type": "ws-plug-v2ray" }),
-            },
+            }
+            p if p.eq_ignore_ascii_case("v2ray-plugin") => {
+                convert_v2ray_plugin_opts(name, raw_plugin_opts, warnings)?
+            }
+            other if other.eq_ignore_ascii_case("shadow-tls") => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: shadow-tls plugin is not supported"
+                ));
+                return None;
+            }
             other => {
-                let mut cfg = Map::new();
-                cfg.insert("plugin".to_owned(), json!(other));
-                if let Some(opts) = src.get("plugin-opts") {
-                    cfg.insert("opts".to_owned(), opts.clone());
-                }
-                json!({ "type": "tcp-plug-sip003", "config": cfg })
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported external plugin {other}"
+                ));
+                return None;
             }
         };
         dst.insert("transport".to_owned(), transport_val);
@@ -1800,6 +2581,7 @@ fn convert_basic_proxy(
     name: &str,
     raw_kind: &str,
     src: &Map<String, Value>,
+    warnings: &Warnings,
 ) -> Option<Map<String, Value>> {
     let server = src
         .get("server")
@@ -1852,12 +2634,10 @@ fn convert_basic_proxy(
         {
             tls.insert("server-name".to_owned(), json!(sni));
         }
-        if let Some(ca) = src
-            .get("ca-file")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
+        if find_canon_pem_or_str(src, &["ca", "ca-file", "ca-str"]).is_some() {
+            warnings.push(format!(
+                "proxy {name:?}: ignored custom CA file path in subscription"
+            ));
         }
         if !tls.is_empty() {
             dst.insert("tls".to_owned(), Value::Object(tls));
@@ -2730,7 +3510,7 @@ pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
             }
             continue;
         }
-        if let Ok(url) = url::Url::parse(normalized)
+        if let Ok(mut url) = url::Url::parse(normalized)
             && matches!(
                 url.scheme(),
                 "udp" | "tcp" | "tls" | "quic" | "https" | "http"
@@ -2743,7 +3523,8 @@ pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
                     .host_str()
                     .is_some_and(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()))
         {
-            out.push(json!(normalized));
+            let _ = crate::strip_dns_url_ca_file(&mut url);
+            out.push(json!(url.as_str().trim_end_matches('?')));
         }
     }
     out
@@ -2844,21 +3625,7 @@ fn is_valid_clash_update_url(raw: &str) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }
-        _ => false,
-    }
+    url.host_str().is_some_and(|h| !h.is_empty()) && url.scheme() == "https"
 }
 
 /// Mirrors the checks of `calibox_config::BindAddresses`.
@@ -3027,7 +3794,7 @@ proxies:
     }
 
     #[test]
-    fn hy2_with_hop_ports_strips_incompatible_dialer_proxy() {
+    fn hy2_behind_a_dialer_proxy_loses_its_hop_ports() {
         let clash_yaml = r#"
 proxies:
   - name: transit
@@ -3052,11 +3819,8 @@ proxies:
         let conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
         let outbounds = conv.config["outbounds"].as_array().unwrap();
         let hop = outbounds.iter().find(|n| n["name"] == "hy2-hop").unwrap();
-        assert_eq!(hop["ext"]["hop-ports"], json!("20000-20010"));
-        assert!(
-            hop.get("dialer-proxy").is_none(),
-            "HY2 node with hop-ports must strip incompatible dialer-proxy"
-        );
+        assert_eq!(hop["dialer-proxy"], json!("transit"));
+        assert!(hop["ext"].get("hop-ports").is_none());
         let fixed = outbounds.iter().find(|n| n["name"] == "hy2-fixed").unwrap();
         assert_eq!(fixed["dialer-proxy"], json!("transit"));
     }

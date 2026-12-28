@@ -143,32 +143,36 @@ def wireguard(lab):
     return "10.251.0.1", None
 
 
-def tsubasa(streams):
+def tsubasa(streams, look="", transport="udp"):
     def start(lab):
         lab.congestion("cubic" if streams else "bbr")
         env, tun = {"TSUBASA_PASSWORD": secrets.token_urlsafe(24)}, f"{lab.args.tsubasa}/tsubasa-tun"
         lab.daemon("srv", tun, "-mode", "server", "-listen", ":39900", "-tun", "ts0", "-tun-addr", "10.252.0.1/24",
-                   "-fec", *(["-streams"] if streams else []), **env)
+                   "-fec", "-transport", transport, *(["-streams"] if streams else []), **env)
         if not streams:
             lab.daemon("cli", tun, "-mode", "client", "-server", f"{SERVER}:39900", "-tun", "ts0",
-                       "-tun-addr", "10.252.0.2/24", "-fec", **env)
+                       "-tun-addr", "10.252.0.2/24", "-fec", "-transport", transport, **env)
             return "10.252.0.1", None
         (lab.dir / "yamabiko.toml").write_text(
             f'exits = ["lab={SERVER}:39900"]\nsocks-listen = "127.0.0.1:{PROXY}"\n'
-            "[fec]\nenabled = true\n[streams]\ntcp = true\n")
+            f'transport = "{transport}"\n{look}' "[fec]\nenabled = true\n[streams]\ntcp = true\n")
         lab.daemon("cli", f"{lab.args.tsubasa}/yamabiko", "-config", "yamabiko.toml", **env)
         return "10.252.0.1", PROXY
     return start
 
 
-def adtp(mode, cipher=None):
+def adtp(mode, cipher=None, carrier="adtp-udp"):
     def start(lab):
         lab.congestion("cubic")
         user, key = str(uuid.uuid4()), secrets.token_hex(32)
         ends = {}
         for ns, secret in (("srv", {"psks": [key]}), ("cli", {"psk": key})):
             config = {"mode": mode, **({"cipher": cipher, **secret} if cipher else {})}
-            ends[ns] = {"type": "adtp-udp", "config": config}
+            if carrier == "adtp-udp-quic" and ns == "cli":
+                config["sni"] = "www.example.com"
+            if carrier == "adtp-ftcp":
+                config["ftcp-mode"] = "raw"
+            ends[ns] = {"type": carrier, "config": config}
         configs = {
             "srv": {"inbounds": [{"name": "in", "type": "vless", "listen": f"{SERVER}:39900",
                                   "users": [{"uuid": user}], "transport": ends["srv"]}], "route": ["MATCH,DIRECT"]},
@@ -180,7 +184,10 @@ def adtp(mode, cipher=None):
             home = lab.dir / f"calibox-{ns}"
             home.mkdir(exist_ok=True)
             (home / "config.yaml").write_text(json.dumps({"dns": {"enable": False}, **config}))
-            lab.daemon(ns, lab.args.calibox, "-c", home / "config.yaml", HOME=str(home))
+            env = {"HOME": str(home)}
+            if not lab.args.no_trace:
+                env["CALIBOX_ADTP_TRACE"] = str(home / "adtp.trace")
+            lab.daemon(ns, lab.args.calibox, "-c", home / "config.yaml", **env)
         return SERVER, PROXY
     return start
 
@@ -190,9 +197,15 @@ STACKS = {
     "TCP BBR, no tunnel": plain("bbr"),
     "WireGuard, TCP BBR": wireguard,
     "tsubasa-tun, TCP BBR": tsubasa(False),
+    "tsubasa-tun, Fake-TCP, TCP BBR": tsubasa(False, transport="faketcp"),
     "tsubasa streams": tsubasa(True),
+    "tsubasa streams, Fake-TCP": tsubasa(True, transport="faketcp"),
+    # No strangers come here, so neither side needs the website that it would show them.
+    "tsubasa streams, QUIC look": tsubasa(True, 'look = "quic"\nlook-name = "www.example.com"\n[obfs]\nenabled = false\n'),
     "ADTP fec": adtp("fec"),
     "ADTP fec, AES-128": adtp("fec", "aes-128-gcm"),
+    "ADTP QUIC fec, AES-128": adtp("fec", "aes-128-gcm", "adtp-udp-quic"),
+    "ADTP Fake-TCP fec, AES-128": adtp("fec", "aes-128-gcm", "adtp-ftcp"),
     "ADTP retransmit": adtp("retransmit"),
 }
 
@@ -255,7 +268,7 @@ def measure(lab, name):
     if lab.daemons:
         out |= {"cpu_s_per_gb": (lab.cpu() - cpu) / max(size, 1) * 1e9, "peak_rss_mib": max(lab.rss())}
     # A stream has retransmitted datagrams, so UDP is measured only where a stack is meant to carry it.
-    if name != "tsubasa streams" and "TCP cubic" not in name:
+    if "tsubasa streams" not in name and "TCP cubic" not in name:
         time.sleep(2)
         count = PPS * lab.args.udp_secs
         receiver = subprocess.Popen(["ip", "netns", "exec", "srv", sys.executable, "-c", RECEIVER, str(lab.args.udp_secs + 4)],
@@ -303,21 +316,107 @@ def check(lab, offered):
     return arrived
 
 
+def slugify(text):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_")
+
+
+def resolve_stacks(ap, specs, only):
+    if specs:
+        picked = []
+        for spec in specs:
+            if spec in STACKS:
+                match = spec
+            else:
+                candidates = [k for k in STACKS if k.startswith(spec)]
+                if len(candidates) != 1:
+                    ap.error(f"unknown or ambiguous stack: {spec!r}")
+                match = candidates[0]
+            if match not in picked:
+                picked.append(match)
+        if only:
+            picked = [n for n in picked if re.search(only, n)]
+        return picked
+    return [n for n in STACKS if not only or re.search(only, n)]
+
+
+def collect_round_trace(folder):
+    trace = {}
+    for ns in ("srv", "cli"):
+        path = Path(folder) / f"calibox-{ns}" / "adtp.trace"
+        if path.is_file():
+            text = path.read_text(errors="replace")
+            if text:
+                trace[ns] = text
+    return trace
+
+
+def attach_slow_traces(rows, traces, loss, result_trace_dir):
+    by_stack = {}
+    for r in rows:
+        if r.get("loss") == loss and "stack" in r and "mbps" in r and "error" not in r:
+            by_stack.setdefault(r["stack"], []).append(r)
+    for name, ok in by_stack.items():
+        for r in ok:
+            r.pop("trace", None)
+            r.pop("trace_role", None)
+        if len(ok) < 2:
+            continue
+        med = statistics.median(r["mbps"] for r in ok)
+        if med <= 0:
+            continue
+        slow = [r for r in ok if r["mbps"] < 0.7 * med]
+        if not slow:
+            continue
+        normals = [r for r in ok if r["mbps"] >= 0.7 * med and traces.get((loss, name, r["round"]))]
+        if not normals:
+            normals = [r for r in ok if r["mbps"] >= 0.7 * med]
+        normal_pick = min(normals, key=lambda r: abs(r["mbps"] - med)) if normals else None
+        chosen = list(slow) + ([normal_pick] if normal_pick is not None else [])
+        slug = slugify(name)
+        for r in chosen:
+            tag = "normal" if r is normal_pick else "slow"
+            tr = traces.get((loss, name, r["round"]))
+            if not tr:
+                continue
+            r["trace_role"] = tag
+            r["trace"] = tr
+            result_trace_dir.mkdir(parents=True, exist_ok=True)
+            for ns, text in tr.items():
+                (result_trace_dir / f"loss-{loss:g}-round-{r['round']}-{slug}-{tag}-{ns}.tsv").write_text(text)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calibox", type=os.path.abspath, required=True)
-    ap.add_argument("--tsubasa", type=os.path.abspath, required=True, help="directory with tsubasa-tun and yamabiko")
+    ap.add_argument("--tsubasa", type=os.path.abspath, help="directory with tsubasa-tun and yamabiko")
     ap.add_argument("--loss", type=float, nargs="+", default=[0, 1, 5, 10, 20, 30], help="percent each way")
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--first-round", type=int, default=0, help="for rounds that are split between machines")
+    ap.add_argument("--round", type=int, nargs="+", action="extend", help="specific round numbers to run")
     ap.add_argument("--delay", type=int, default=60, help="ms each way")
     ap.add_argument("--rate", type=int, default=100, help="Mbit/s")
     ap.add_argument("--secs", type=int, default=15, help="length of a download")
     ap.add_argument("--udp-secs", type=int, default=8)
-    ap.add_argument("--only", help="part of the name of the stacks to run")
+    ap.add_argument("--stack", "--stacks", dest="stacks", nargs="+", action="extend",
+                    help="exact names (or unique prefixes) of the stacks to run")
+    ap.add_argument("--only", help="regular expression for the names of the stacks to run")
+    ap.add_argument("--trace-dir", type=Path, help="directory saving every round's ADTP trace")
+    ap.add_argument("--no-trace", action="store_true", help="disable CALIBOX_ADTP_TRACE collection")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
-    names = [n for n in STACKS if not args.only or args.only in n]
+    names = resolve_stacks(ap, args.stacks, args.only)
+    if not names:
+        ap.error("no protocol stacks selected")
+    if any("tsubasa" in n for n in names) and not args.tsubasa:
+        ap.error("--tsubasa is required when running tsubasa stacks")
+    round_ids = list(dict.fromkeys(args.round)) if args.round else list(
+        range(args.first_round, args.first_round + args.rounds)
+    )
+    all_trace_dir = args.trace_dir or (args.out.parent / f"{args.out.stem}-all-traces")
+    result_trace_dir = args.out.parent / f"{args.out.stem}-traces"
     rows = []
+    traces = {}
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     for loss in args.loss:
         with tempfile.TemporaryDirectory() as folder:
             lab = Lab(folder, loss, args)
@@ -326,7 +425,7 @@ def main():
             lab.web.terminate()
             lab.web.wait()
             lab.down()
-        for i in range(args.rounds):
+        for i in round_ids:
             turn = i * 3 % len(names)
             for name in names[turn:] + names[:turn]:
                 row = {"loss": loss, "round": i, "stack": name}
@@ -341,12 +440,21 @@ def main():
                             print(log.read()[-1500:], file=sys.stderr)
                     finally:
                         lab.stop()
+                        trace = collect_round_trace(folder)
+                        if trace:
+                            traces[(loss, name, i)] = trace
+                            all_trace_dir.mkdir(parents=True, exist_ok=True)
+                            slug = slugify(name)
+                            for ns, text in trace.items():
+                                (all_trace_dir / f"loss-{loss:g}-round-{i}-{slug}-{ns}.tsv").write_text(text)
                         lab.web.terminate()
                         lab.web.wait()
                         lab.down()
                 print(json.dumps(row), file=sys.stderr, flush=True)
                 rows.append(row)
                 args.out.write_text(json.dumps(rows, indent=1))
+        attach_slow_traces(rows, traces, loss, result_trace_dir)
+        args.out.write_text(json.dumps(rows, indent=1))
 
 
 if __name__ == "__main__":

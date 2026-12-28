@@ -41,6 +41,7 @@ Returns the running configuration without secrets, users, nodes and rules.
     "auto-route-lan": false,
     "route-exclude-address": [],
     "exclude-interface": [],
+    "include-interface": [],
     "exclude-uid": [],
     "exclude-uid-range": [],
     "routing-mark": 2026,
@@ -238,6 +239,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 | --- | --- |
 | `204` | The new configuration is running |
 | `400` | Unknown field, another path, or invalid configuration. The previous configuration keeps running |
+| `403` | `payload` or another `path` was sent while `api.secret` is not set |
 
 **Side effects**
 

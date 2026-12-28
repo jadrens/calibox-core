@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Throughput, latency, new-connection rate, CPU attribution and peak memory of proxy cores.
+"""Maximum throughput and memory of proxy cores for SOCKS5, HTTPS and Shadowsocks.
 
-Four processes on loopback: a Rust epoll load client, the core under test, an optional proxy server
-(sing-box) and a Rust epoll origin. Every trial starts fresh core/server processes, and the order
-of the cores rotates between rounds. Every item records the CPU usage of all participating
-processes and flags whether the tested core is the bottleneck.
+Four processes on loopback: a load client, the core under test, a proxy server and an origin. The
+core takes the load on a SOCKS5 port and passes it on with the protocol under test. The server is
+the same sing-box for every core. The core has one CPU to itself, the server two, and the origin
+and the load, which copy next to nothing, share the last one.
+
+Every trial starts fresh processes, and the order of the cores rotates between rounds.
 """
 
 import argparse
@@ -12,25 +14,25 @@ import json
 import os
 import re
 import resource
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-HOST = "127.0.0.1"
-ALL_CORES = ("calibox", "concord", "mihomo", "sing-box", "xray")
-DEFAULT_CORES = ("calibox", "concord", "mihomo")
-KEY = "AAECAwQFBgcICQoLDA0ODw=="  # Loopback benchmark key only.
+HOST, TICK, CORES = "127.0.0.1", os.sysconf("SC_CLK_TCK"), ("calibox", "mihomo", "sing-box", "xray")
+KEY = "AAECAwQFBgcICQoLDA0ODw=="  # Only for loopback.
 PROTOCOLS = {
-    "direct": None,
-    "socks5": None,
-    "https": None,
+    "direct": None, "socks5": None, "https": None,
     "ss-aes-128-gcm": ("aes-128-gcm", "bench"),
     "ss-2022-aes-128": ("2022-blake3-aes-128-gcm", KEY),
 }
-DEFAULT_PROTOCOLS = ("direct", "ss-aes-128-gcm")
+BLOCK = memoryview(bytes(1 << 20))
 
 
 def free_port():
@@ -38,81 +40,16 @@ def free_port():
         return s.getsockname()[1]
 
 
-def cpu_layout(cpus, protocol):
-    cpus = sorted(cpus)
-    core_cpus = {cpus[0]}
-    if protocol == "direct":
-        client_cpus = {cpus[1 % len(cpus)]}
-        origin_cpus = {cpus[2 % len(cpus)]}
-        server_cpus = set()
-    elif len(cpus) >= 5:
-        client_cpus = {cpus[1]}
-        origin_cpus = {cpus[2]}
-        server_cpus = set(cpus[3:])
-    else:
-        client_cpus = {cpus[1 % len(cpus)]}
-        origin_cpus = {cpus[1 % len(cpus)]}
-        server_cpus = set(cpus[2:]) if len(cpus) >= 3 else {cpus[-1]}
-    return {
-        "core": core_cpus,
-        "server": server_cpus,
-        "client": client_cpus,
-        "origin": origin_cpus,
-    }
-
-
-def resolve_loadgen(explicit, bins):
-    if explicit:
-        return explicit.resolve(strict=True)
-    in_bins = bins / "protocol-bench-loadgen"
-    if in_bins.is_file():
-        return in_bins.resolve(strict=True)
-    repo_target = Path(__file__).resolve().parents[2] / "target" / "release" / "protocol-bench-loadgen"
-    return repo_target.resolve(strict=True)
-
-
 def server_config(protocol, port, folder):
     inbound = {"listen": HOST, "listen_port": port}
     if protocol == "socks5":
         inbound |= {"type": "socks"}
     elif protocol == "https":
-        inbound |= {
-            "type": "http",
-            "tls": {"enabled": True, "certificate_path": f"{folder}/cert.pem", "key_path": f"{folder}/key.pem"},
-        }
+        inbound |= {"type": "http", "tls": {"enabled": True, "certificate_path": f"{folder}/cert.pem", "key_path": f"{folder}/key.pem"}}
     else:
         method, password = PROTOCOLS[protocol]
         inbound |= {"type": "shadowsocks", "method": method, "password": password}
     return {"log": {"disabled": True}, "inbounds": [inbound], "outbounds": [{"type": "direct"}]}
-
-
-def concord_profile(protocol, listen, port):
-    ss = PROTOCOLS[protocol]
-    direct = protocol == "direct"
-    lines = [
-        f"socks-port: {listen}",
-        f"bind-address: {HOST}",
-        "allow-lan: false",
-        "mode: rule",
-        "log-level: error",
-        "ipv6: false",
-        "find-process-mode: off",
-        "geo-auto-update: false",
-        "unified-delay: false",
-        "dns:",
-        "  enable: false",
-    ]
-    if not direct:
-        out = {"name": "out", "server": HOST, "port": port, "udp": False}
-        if ss:
-            out |= {"type": "ss", "cipher": ss[0], "password": ss[1]}
-        elif protocol == "https":
-            out |= {"type": "http", "tls": True, "sni": "bench.test", "skip-cert-verify": True}
-        else:
-            out |= {"type": "socks5"}
-        lines.extend(["proxies:", f"  - {json.dumps(out)}"])
-    lines.extend(["rules:", f"  - MATCH,{'DIRECT' if direct else 'out'}", ""])
-    return "\n".join(lines)
 
 
 def core_config(core, protocol, listen, port, folder):
@@ -127,12 +64,9 @@ def core_config(core, protocol, listen, port, folder):
         else:
             out |= {"type": "socks5"}
         return {
-            "config": {"log-level": "error"},
-            "dns": {"enable": False},
-            "api": {"enable": False},
+            "config": {"log-level": "error"}, "dns": {"enable": False}, "api": {"enable": False},
             "inbounds": [{"name": "in", "type": "socks5", "listen": f"{HOST}:{listen}"}],
-            "outbounds": [] if direct else [out],
-            "route": ["MATCH,DIRECT" if direct else "MATCH,out"],
+            "outbounds": [] if direct else [out], "route": ["MATCH,DIRECT" if direct else "MATCH,out"],
         }
     if core == "mihomo":
         out = {"name": "out", "server": HOST, "port": port, "udp": False}
@@ -143,16 +77,9 @@ def core_config(core, protocol, listen, port, folder):
         else:
             out |= {"type": "socks5"}
         return {
-            "socks-port": listen,
-            "bind-address": HOST,
-            "allow-lan": False,
-            "mode": "rule",
-            "log-level": "silent",
-            "ipv6": False,
-            "dns": {"enable": False},
-            "profile": {"store-selected": False},
-            "proxies": [] if direct else [out],
-            "rules": ["MATCH,DIRECT" if direct else "MATCH,out"],
+            "socks-port": listen, "bind-address": HOST, "allow-lan": False, "mode": "rule", "log-level": "silent",
+            "ipv6": False, "dns": {"enable": False}, "profile": {"store-selected": False},
+            "proxies": [] if direct else [out], "rules": ["MATCH,DIRECT" if direct else "MATCH,out"],
         }
     if core == "sing-box":
         out = {"server": HOST, "server_port": port}
@@ -164,22 +91,14 @@ def core_config(core, protocol, listen, port, folder):
             out |= {"type": "http", "tls": {"enabled": True, "server_name": "bench.test", "certificate_path": ca}}
         else:
             out |= {"type": "socks"}
-        return {
-            "log": {"disabled": True},
-            "inbounds": [{"type": "socks", "listen": HOST, "listen_port": listen}],
-            "outbounds": [out],
-        }
+        return {"log": {"disabled": True}, "inbounds": [{"type": "socks", "listen": HOST, "listen_port": listen}], "outbounds": [out]}
     out = {"protocol": "freedom"}
     if ss:
         out = {"protocol": "shadowsocks", "settings": {"address": HOST, "port": port, "method": ss[0], "password": ss[1]}}
     elif not direct:
         out = {"protocol": "socks" if protocol == "socks5" else "http", "settings": {"address": HOST, "port": port}}
         if protocol == "https":
-            tls = {
-                "serverName": "bench.test",
-                "disableSystemRoot": True,
-                "certificates": [{"usage": "verify", "certificateFile": ca}],
-            }
+            tls = {"serverName": "bench.test", "disableSystemRoot": True, "certificates": [{"usage": "verify", "certificateFile": ca}]}
             out["streamSettings"] = {"network": "raw", "security": "tls", "tlsSettings": tls}
     return {
         "log": {"loglevel": "none"},
@@ -188,41 +107,64 @@ def core_config(core, protocol, listen, port, folder):
     }
 
 
-def core_command(name, protocol, listen, port, folder, home, calibox_bin, bins):
-    if name == "concord":
-        profile = home / "profile.yaml"
-        profile.write_text(concord_profile(protocol, listen, port))
-        return [bins / "concord", "run", "-d", home, "-f", profile]
-    cfg = json.dumps(core_config(name, protocol, listen, port, folder))
-    (home / "config.yaml").write_text(cfg)
-    (home / "config.json").write_text(cfg)
-    return {
-        "calibox": [calibox_bin, "-c", home / "config.yaml"],
-        "mihomo": [bins / "mihomo", "-d", home, "-f", home / "config.yaml"],
-        "sing-box": [bins / "sing-box", "run", "-c", home / "config.json"],
-        "xray": [bins / "xray", "run", "-c", home / "config.json"],
-    }[name]
+def read_exact(s, size):
+    data = b""
+    while len(data) < size:
+        part = s.recv(size - len(data))
+        if not part:
+            raise EOFError("connection closed")
+        data += part
+    return data
+
+
+def drain(s, on_bytes=lambda n: None):
+    """Reads without copying: Linux throws the bytes away in the kernel."""
+    scratch = bytearray(1 << 20)
+    while n := s.recv_into(scratch, len(scratch), socket.MSG_TRUNC):
+        on_bytes(n)
+
+
+def origin(listener):
+    """D: sends until the peer goes away. U: reads until then. C: sends one byte and waits."""
+
+    def serve(s):
+        with s:
+            try:
+                op = read_exact(s, 1)
+                if op == b"D":
+                    while True:
+                        s.send(BLOCK)
+                if op == b"C":
+                    s.sendall(b"!")
+                drain(s)
+            except (OSError, EOFError):
+                pass
+
+    threading.stack_size(1 << 18)
+    while True:
+        s, _ = listener.accept()
+        threading.Thread(target=serve, args=(s,), daemon=True).start()
+
+
+def dial(port, target, op):
+    s = socket.create_connection((HOST, port), timeout=20)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.sendall(b"\x05\x01\x00")
+    if read_exact(s, 2) != b"\x05\x00":
+        raise RuntimeError("SOCKS5 greeting failed")
+    s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(HOST) + struct.pack("!H", target))
+    if (reply := read_exact(s, 10))[1]:
+        raise RuntimeError(f"SOCKS5 failed: {reply.hex()}")
+    s.sendall(op)
+    return s
 
 
 class Proc:
     def __init__(self, cmd, cpus, port, folder, name):
         self.log = open(Path(folder, f"{name}.log"), "w+")
-        threads = str(max(1, len(cpus)))
-        env = {
-            **os.environ,
-            "GOMAXPROCS": threads,
-            "TOKIO_WORKER_THREADS": threads,
-            "HOME": str(folder),
-        }
-        affinity = set(cpus)
-        self.p = subprocess.Popen(
-            [str(x) for x in cmd],
-            stdout=self.log,
-            stderr=self.log,
-            cwd=folder,
-            env=env,
-            preexec_fn=lambda: os.sched_setaffinity(0, affinity),
-        )
+        env = {**os.environ, "GOMAXPROCS": str(len(cpus)), "HOME": str(folder)}
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=self.log, cwd=folder, env=env,
+                                  preexec_fn=lambda: os.sched_setaffinity(0, cpus))
         end = time.monotonic() + 20
         while True:
             try:
@@ -231,292 +173,114 @@ class Proc:
             except OSError:
                 if self.p.poll() is not None or time.monotonic() > end:
                     self.log.seek(0)
-                    raise RuntimeError(f"{name} did not start: {self.log.read()[-1000:]}")
+                    raise RuntimeError(f"{name} did not start: {self.log.read()[-800:]}")
                 time.sleep(0.05)
 
-    @property
-    def pid(self):
-        return self.p.pid
+    def cpu(self):
+        fields = Path(f"/proc/{self.p.pid}/stat").read_text().rpartition(")")[2].split()
+        return (int(fields[11]) + int(fields[12])) / TICK
 
     def mib(self, what="VmRSS"):
-        text = Path(f"/proc/{self.p.pid}/status").read_text()
-        return int(re.search(rf"{what}:\s+(\d+)", text)[1]) / 1024
+        return int(re.search(rf"{what}:\s+(\d+)", Path(f"/proc/{self.p.pid}/status").read_text())[1]) / 1024
 
     def stop(self):
+        self.p.terminate()
         try:
-            self.p.terminate()
-            try:
-                self.p.wait(5)
-            except subprocess.TimeoutExpired:
-                self.p.kill()
-                self.p.wait()
-        finally:
-            self.log.close()
+            self.p.wait(5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
 
 
-class OriginProc:
-    def __init__(self, loadgen, cpus, folder):
-        self.err = open(Path(folder, "origin.log"), "w+")
-        affinity = set(cpus)
-        self.p = subprocess.Popen(
-            [str(loadgen), "origin", "--watch-stdin"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self.err,
-            text=True,
-            preexec_fn=lambda: os.sched_setaffinity(0, affinity),
-        )
-        line = self.p.stdout.readline().strip()
-        if not line:
-            self.err.seek(0)
-            raise RuntimeError(f"origin failed to start: {self.err.read()[-800:]}")
-        info = json.loads(line)
-        self.ports = {k: int(info[k]) for k in ("down", "up", "rr", "crr")}
-        self.pid = int(info["pid"])
+def flows(core, server, port, target, op, count, secs):
+    """Gbit/s of `count` flows together over `secs`, after a warm-up."""
+    done, stop = [0] * count, threading.Event()
+    streams = [dial(port, target, op) for _ in range(count)]
 
-    def stop(self):
+    def run(i):
+        def add(n):
+            done[i] += n
+
         try:
-            if self.p.stdin:
-                self.p.stdin.close()
-            self.p.terminate()
-            try:
-                self.p.wait(3)
-            except subprocess.TimeoutExpired:
-                self.p.kill()
-                self.p.wait()
-        finally:
-            if self.p.stdout:
-                self.p.stdout.close()
-            self.err.close()
+            if op == b"D":
+                drain(streams[i], add)
+            while not stop.is_set():
+                add(streams[i].send(BLOCK))
+        except OSError:
+            pass
 
-
-def run_loadgen(loadgen, subcmd, cpus, proxy_port, target_port, core_pid, origin_pid, server_pid=None, extra=()):
-    cmd = [
-        str(loadgen),
-        subcmd,
-        "--proxy",
-        f"{HOST}:{proxy_port}",
-        "--target",
-        f"{HOST}:{target_port}",
-        "--core-pid",
-        str(core_pid),
-        "--origin-pid",
-        str(origin_pid),
-        "--server-pid",
-        str(server_pid or 0),
-        *(str(x) for x in extra),
-    ]
-    affinity = set(cpus)
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=90,
-        preexec_fn=lambda: os.sched_setaffinity(0, affinity),
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"loadgen {subcmd} failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
-    return json.loads(res.stdout.strip())
-
-
-def wait_proxy_ready(loadgen, cpus, listen, crr_port):
-    for attempt in range(30):
-        res = subprocess.run(
-            [
-                str(loadgen),
-                "probe",
-                "--proxy",
-                f"{HOST}:{listen}",
-                "--target",
-                f"{HOST}:{crr_port}",
-                "--timeout-ms",
-                "1000",
-            ],
-            capture_output=True,
-            text=True,
-            preexec_fn=lambda: os.sched_setaffinity(0, set(cpus)),
-        )
-        if res.returncode == 0:
-            return
-        if attempt == 29:
-            raise RuntimeError(f"proxy readiness probe failed: {res.stderr.strip()}")
-        time.sleep(0.1)
-
-
-def hold(port, target):
-    s = socket.create_connection((HOST, port), timeout=10)
-    try:
-        s.sendall(b"\x05\x01\x00")
-        reply = s.recv(2, socket.MSG_WAITALL)
-        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(HOST) + target.to_bytes(2, "big"))
-        reply += s.recv(10, socket.MSG_WAITALL)
-        if len(reply) != 12 or reply[3] != 0:
-            raise OSError(f"SOCKS5 failed: {reply!r}")
-        s.sendall(bytes(64))
-        if len(s.recv(64, socket.MSG_WAITALL)) != 64:
-            raise OSError("no echo")
-        return s
-    except BaseException:
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(count)]
+    for t in threads:
+        t.start()
+    time.sleep(0.7)
+    start, before = time.monotonic(), (sum(done), core.cpu(), server.cpu() if server else 0)
+    time.sleep(secs)
+    size, cpu, server_cpu = sum(done) - before[0], core.cpu() - before[1], (server.cpu() if server else 0) - before[2]
+    took = time.monotonic() - start
+    stop.set()
+    for s in streams:
+        s.shutdown(socket.SHUT_RDWR)
+    for t in threads:
+        t.join(10)
+    for s in streams:
         s.close()
-        raise
+    if not size:
+        raise RuntimeError("no data")
+    return {"gbps": size * 8 / took / 1e9, "cpu_s_per_gb": cpu / size * 1e9, "cores": cpu / took, "server_cores": server_cpu / took}
 
 
-def classify_bottleneck(kind, res, layout):
-    core_c = res["core_cores"]
-    server_c = res["server_cores"]
-    client_c = res["client_cores"]
-    origin_c = res["origin_cores"]
-
-    core_u = core_c / len(layout["core"])
-    has_server = bool(layout["server"])
-    server_u = (server_c / len(layout["server"])) if has_server else 0.0
-    shared_load = layout["client"] == layout["origin"]
-    client_u = client_c / len(layout["client"])
-    origin_u = origin_c / len(layout["origin"])
-    load_u = (client_c + origin_c) / len(layout["client"]) if shared_load else max(client_u, origin_u)
-
-    if kind == "rr":
-        # Single-connection 64B ping-pong serializes one packet around the loop, so no process saturates 1.0 core.
-        roles = [("core", core_c), ("client", client_c), ("origin", origin_c)]
-        if has_server:
-            roles.append(("server", server_c))
-        top_name, top_val = max(roles, key=lambda kv: kv[1])
-        if shared_load and (client_c + origin_c) >= max(0.85, core_c + 0.15):
-            return False, f"client+origin ({client_c + origin_c:.2f}c vs core {core_c:.2f}c)"
-        if top_name != "core":
-            return False, f"{top_name} ({top_val:.2f}c > core {core_c:.2f}c)"
-        return True, "core"
-
-    if has_server and server_u >= max(0.85, core_u - 0.05):
-        return False, f"server ({server_c:.2f}/{len(layout['server'])}c)"
-    if has_server and kind in ("down", "up") and server_c >= 0.92 and core_u < 0.85:
-        return False, f"server 1-flow 1-core ceiling ({server_c:.2f}c, core {core_c:.2f}c)"
-    if shared_load and load_u >= max(0.85, core_u - 0.05):
-        return False, f"client+origin ({client_c + origin_c:.2f}/{len(layout['client'])}c)"
-    if client_u >= max(0.85, core_u - 0.05):
-        return False, f"client ({client_c:.2f}/{len(layout['client'])}c)"
-    if origin_u >= max(0.85, core_u - 0.05):
-        return False, f"origin ({origin_c:.2f}/{len(layout['origin'])}c)"
-    if core_u < 0.70:
-        others = [("client", client_u), ("origin", origin_u)]
-        if shared_load:
-            others.append(("client+origin", load_u))
-        if has_server:
-            others.append(("server", server_u))
-        top_other, top_u = max(others, key=lambda kv: kv[1])
-        if top_u >= core_u:
-            return False, f"{top_other} (core {core_c:.2f}c unsaturated)"
-        return False, f"unsaturated (core {core_c:.2f}c)"
-    return True, "core"
-
-
-def attach_process_cpu(row, prefix, res, layout):
-    for role in ("core", "server", "client", "origin"):
-        row[f"{prefix}_{role}_cores"] = res[f"{role}_cores"]
-    is_core, reason = classify_bottleneck(prefix, res, layout)
-    row[f"{prefix}_core_bottleneck"] = is_core
-    row[f"{prefix}_bottleneck"] = reason
-
-
-def trial(name, protocol, args, origin, layout, folder):
+def trial(name, protocol, args, target, folder):
     port, listen, server, core = free_port(), free_port(), None, None
     home = Path(tempfile.mkdtemp(dir=folder))
-    duration_ms = int(round(args.secs * 1000))
     try:
         if protocol != "direct":
             (home / "server.json").write_text(json.dumps(server_config(protocol, port, folder)))
-            server = Proc([args.bins / "sing-box", "run", "-c", home / "server.json"], layout["server"], port, home, "server")
-        cmd = core_command(name, protocol, listen, port, folder, home, args.calibox, args.bins)
-        core = Proc(cmd, layout["core"], listen, home, name)
-        wait_proxy_ready(args.loadgen, layout["client"], listen, origin.ports["crr"])
-        time.sleep(0.5)
+            server = Proc([args.bins / "sing-box", "run", "-c", home / "server.json"], args.server_cpus, port, home, "server")
+        (home / "config.yaml").write_text(json.dumps(core_config(name, protocol, listen, port, folder)))
+        (home / "config.json").write_text((home / "config.yaml").read_text())
+        cmd = {
+            "calibox": [args.calibox, "-c", home / "config.yaml"],
+            "mihomo": [args.bins / "mihomo", "-d", home, "-f", home / "config.yaml"],
+            "sing-box": [args.bins / "sing-box", "run", "-c", home / "config.json"],
+            "xray": [args.bins / "xray", "run", "-c", home / "config.json"],
+        }[name]
+        core = Proc(cmd, args.core_cpus, listen, home, name)
+        # mihomo listens a moment before it accepts requests.
+        for attempt in range(20):
+            try:
+                with dial(listen, target, b"C") as s:
+                    read_exact(s, 1)
+                break
+            except (OSError, EOFError):
+                if attempt == 19:
+                    raise
+                time.sleep(0.1)
+        time.sleep(1.5)
+        row = {"idle_mib": core.mib()}
+        for key, op, count in (("down_1", b"D", 1), ("down_8", b"D", 8), ("up_8", b"U", 8)):
+            row |= {f"{key}_{k}": v for k, v in flows(core, server, listen, target, op, count, args.secs).items()}
+        row["bulk_peak_mib"] = core.mib("VmHWM")
 
-        server_pid = server.pid if server else None
-        row = {
-            "idle_mib": core.mib("VmRSS"),
-            "core_cpu_limit": len(layout["core"]),
-            "server_cpu_limit": len(layout["server"]),
-            "client_cpu_limit": len(layout["client"]),
-            "origin_cpu_limit": len(layout["origin"]),
-            "shared_load_cpu": layout["client"] == layout["origin"],
-        }
+        def once(_):
+            with dial(listen, target, b"C") as s:
+                read_exact(s, 1)
 
-        down = run_loadgen(
-            args.loadgen,
-            "down",
-            layout["client"],
-            listen,
-            origin.ports["down"],
-            core.pid,
-            origin.pid,
-            server_pid,
-            ("--flows", 1, "--warmup-ms", 700, "--duration-ms", duration_ms),
-        )
-        row["down_gbps"] = down["gbps"]
-        row["down_cpu_s_per_gb"] = down["cpu_s_per_gb"]
-        row["down_peak_mib"] = max(down["peak_mib"], core.mib("VmHWM"))
-        attach_process_cpu(row, "down", down, layout)
+        with ThreadPoolExecutor(16) as pool:
+            start, cpu = time.monotonic(), core.cpu()
+            list(pool.map(once, range(args.conns)))
+            row |= {"conns_per_s": args.conns / (time.monotonic() - start), "cpu_ms_per_conn": (core.cpu() - cpu) / args.conns * 1000}
+            before = core.mib()
 
-        up = run_loadgen(
-            args.loadgen,
-            "up",
-            layout["client"],
-            listen,
-            origin.ports["up"],
-            core.pid,
-            origin.pid,
-            server_pid,
-            ("--flows", 1, "--warmup-ms", 700, "--duration-ms", duration_ms),
-        )
-        row["up_gbps"] = up["gbps"]
-        row["up_cpu_s_per_gb"] = up["cpu_s_per_gb"]
-        attach_process_cpu(row, "up", up, layout)
+            def hold(_):
+                s = dial(listen, target, b"C")
+                read_exact(s, 1)
+                return s
 
-        rr = run_loadgen(
-            args.loadgen,
-            "rr",
-            layout["client"],
-            listen,
-            origin.ports["rr"],
-            core.pid,
-            origin.pid,
-            server_pid,
-            ("--size", 64, "--warmup-ms", 500, "--duration-ms", duration_ms),
-        )
-        row["rr_tps"] = rr["tps"]
-        row["rr_p50_us"] = rr["p50_us"]
-        row["rr_p99_us"] = rr["p99_us"]
-        row["rr_cpu_us_per_tx"] = rr["cpu_us_per_tx"]
-        attach_process_cpu(row, "rr", rr, layout)
-
-        crr = run_loadgen(
-            args.loadgen,
-            "crr",
-            layout["client"],
-            listen,
-            origin.ports["crr"],
-            core.pid,
-            origin.pid,
-            server_pid,
-            ("--conns", args.conns, "--concurrency", args.concurrency, "--warmup", max(args.concurrency, args.conns // 10)),
-        )
-        row["conns_per_s"] = crr["conns_per_s"]
-        row["cpu_ms_per_conn"] = crr["cpu_ms_per_conn"]
-        row["crr_p99_ms"] = crr["p99_ms"]
-        row["crr_errors"] = crr["errors"]
-        attach_process_cpu(row, "crr", crr, layout)
-
-        held = []
-        try:
-            for _ in range(args.held):
-                held.append(hold(listen, origin.ports["rr"]))
-            time.sleep(1.5)
-            row["held_mib"] = core.mib("VmRSS")
-        finally:
-            for s in held:
-                s.close()
-
-        row["trial_peak_mib"] = core.mib("VmHWM")
+            held = list(pool.map(hold, range(args.held)))
+        time.sleep(1.5)
+        row |= {"held_mib": core.mib(), "kib_per_conn": (core.mib() - before) / args.held * 1024}
+        for s in held:
+            s.close()
         return row
     finally:
         for p in (core, server):
@@ -527,75 +291,46 @@ def trial(name, protocol, args, origin, layout, folder):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calibox", type=Path, required=True)
-    ap.add_argument("--bins", type=Path, required=True, help="directory with concord, mihomo, sing-box (and optional xray)")
-    ap.add_argument("--loadgen", type=Path, default=None, help="path to protocol-bench-loadgen binary")
-    ap.add_argument("--cores", nargs="+", choices=ALL_CORES, default=list(DEFAULT_CORES))
-    ap.add_argument("--protocols", nargs="+", choices=PROTOCOLS, default=list(DEFAULT_PROTOCOLS))
+    ap.add_argument("--bins", type=Path, required=True, help="directory with mihomo, sing-box and xray")
+    ap.add_argument("--protocols", nargs="+", choices=PROTOCOLS, default=list(PROTOCOLS))
     ap.add_argument("--rounds", type=int, default=6)
-    ap.add_argument("--secs", type=float, default=3.0)
+    ap.add_argument("--secs", type=float, default=3)
     ap.add_argument("--conns", type=int, default=1500)
     ap.add_argument("--held", type=int, default=1000)
-    ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
-
-    args.calibox = args.calibox.resolve(strict=True)
-    args.bins = args.bins.resolve(strict=True)
-    args.loadgen = resolve_loadgen(args.loadgen, args.bins)
-
+    args.calibox, args.bins = args.calibox.resolve(strict=True), args.bins.resolve(strict=True)
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
-    cpus = sorted(os.sched_getaffinity(0))
-    cores = tuple(dict.fromkeys(args.cores))
+    cpus = sorted(os.sched_getaffinity(0))[:4]
+    args.core_cpus, load, args.server_cpus = {cpus[0]}, {cpus[1]}, set(cpus[2:])
     rows = []
-
-    with tempfile.TemporaryDirectory() as folder:
-        if "https" in args.protocols:
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-days",
-                    "2",
-                    "-subj",
-                    "/CN=bench.test",
-                    "-addext",
-                    "subjectAltName=DNS:bench.test",
-                    "-addext",
-                    "basicConstraints=critical,CA:FALSE",
-                    "-keyout",
-                    "key.pem",
-                    "-out",
-                    "cert.pem",
-                ],
-                cwd=folder,
-                check=True,
-                capture_output=True,
-            )
-
-        for protocol in args.protocols:
-            layout = cpu_layout(cpus, protocol)
-            origin = OriginProc(args.loadgen, layout["origin"], folder)
-            try:
+    with tempfile.TemporaryDirectory() as folder, socket.create_server((HOST, 0), backlog=1024) as listener:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-days", "2", "-subj", "/CN=bench.test", "-addext", "subjectAltName=DNS:bench.test",
+                        "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", "key.pem", "-out", "cert.pem"],
+                       cwd=folder, check=True, capture_output=True)
+        os.sched_setaffinity(0, load)
+        child = os.fork()
+        if not child:
+            origin(listener)
+        target = listener.getsockname()[1]
+        try:
+            for protocol in args.protocols:
                 for i in range(args.rounds):
-                    turn = i % len(cores)
-                    for name in cores[turn:] + cores[:turn]:
+                    turn = i % len(CORES)
+                    for name in CORES[turn:] + CORES[:turn]:
                         row = {"protocol": protocol, "core": name, "round": i}
                         try:
-                            row |= trial(name, protocol, args, origin, layout, folder)
+                            row |= trial(name, protocol, args, target, folder)
                         except Exception as error:
                             row["error"] = repr(error)
                         print(json.dumps(row), file=sys.stderr, flush=True)
                         rows.append(row)
                         args.out.write_text(json.dumps(rows, indent=1))
-            finally:
-                origin.stop()
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
 
 
 if __name__ == "__main__":

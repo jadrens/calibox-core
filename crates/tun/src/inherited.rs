@@ -95,6 +95,7 @@ pub fn prepare_fd(
             && !config.auto_route_lan
             && config.route_exclude_address.is_empty()
             && config.exclude_interface.is_empty()
+            && config.include_interface.is_empty()
             && config.exclude_uid.is_empty()
             && config.exclude_uid_range.is_empty(),
         "VpnService requires host-managed routing"
@@ -189,6 +190,10 @@ mod tests {
             },
             Config {
                 exclude_interface: vec!["ap0".into()],
+                ..Config::default()
+            },
+            Config {
+                include_interface: vec!["docker0".into()],
                 ..Config::default()
             },
             Config {
