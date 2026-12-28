@@ -1,5 +1,5 @@
 use crate::{
-    CLIENT, CLIENT_V4, CLIENT_V6, HANDSHAKE, MTU, RESUME, UNSENT_LIMIT,
+    CLIENT, CLIENT_V4, CLIENT_V6, HANDSHAKE, MTU, RESUME,
     config::OutboundConfig,
     frame::{self, Addons, Head, Id, Kind, Reader},
     link::{self, Queue},
@@ -70,7 +70,7 @@ impl Outbound {
             &config.server,
             config.port,
             config.transport,
-            Some(UNSENT_LIMIT),
+            Some(config.unsent_buffer as u32),
             adtp_perf,
         )?;
         Ok(Self {

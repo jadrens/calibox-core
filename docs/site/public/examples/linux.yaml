@@ -456,6 +456,7 @@ inbounds:                                       # 入站监听器列表（至少
   #     - uuid: '<用户 UUID>'                   # 用户 UUID（也可写 user: alice 引用全局用户）
   #   pool: [10.213.0.0/16]                     # 隧道使用的内网地址段（默认 [10.213.0.0/16]，可再加一个 IPv6 网段）
   #   allow-private: false                      # 是否允许客户端访问服务端的内网（默认 false）
+  #   unsent-buffer: 48KiB                      # 外层套接字中未发送数据的上限（默认 48KiB，范围 4KiB-4MiB）
   #   transport: { type: tcp }                  # 传输层，写法同 VLESS 入站（reality 不支持 flow 和 ext）
 
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
@@ -939,6 +940,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   uuid: '<用户 UUID>'                       # 用户 UUID（或改用 user: alice 引用全局用户）
   #   dns: ['tls://1.1.1.1']                    # 通过隧道查询的 DNS，语法同 dns.ns（可选，省略时由 dns.proxy-ns 解析域名）
   #   allow-udp: true                           # 是否允许 UDP（默认 true）
+  #   unsent-buffer: 48KiB                      # 外层套接字中未发送数据的上限（默认 48KiB，范围 4KiB-4MiB）
   #   transport: { type: tls }                  # 传输层，写法同 VLESS 出站（reality 不支持 flow 和 ext）
 
   # - name: tailnet                             # [可选] Tailscale 出站（用户态运行，不创建网卡）

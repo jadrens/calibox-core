@@ -35,6 +35,7 @@ inbounds:
       # - user: alice                           # Or refer to the top-level users
     # pool: [10.213.0.0/16]                     # Private addresses for the tunnels. Default: [10.213.0.0/16]
     # allow-private: false                      # Let clients reach the server's private networks. Default: false
+    # unsent-buffer: 48KiB                      # Unsent data in the socket, 4KiB-4MiB. Default: 48KiB
 
     transport:                                  # As in the VLESS inbound. Required
       type: reality
@@ -89,6 +90,12 @@ For IPv6, add an IPv6 network, for example `[10.213.0.0/16, 'fd00:10::/64']`. Th
 **`allow-private`**: `boolean`
 
 Whether clients can reach the private networks of the server. Defaults to `false`. Clients can never reach the server itself, other clients and `169.254.0.0/16`.
+
+**`unsent-buffer`**: `string` or `integer`
+
+The most unsent data that the outer TCP socket holds. It affects downloads. Defaults to `48KiB`. The valid range is `4KiB–4MiB`. A number without a unit means bytes.
+
+On a busy line, a smaller value means a shorter delay for new connections. If it is too small, a fast line may not reach its full speed; try `128KiB` or more there. The same option of the [client](/docs/config/outbounds/lfp/) decides about the other direction. It only works on Linux and Android, and not for transports over UDP.
 
 ## Where traffic goes
 

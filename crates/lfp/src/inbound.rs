@@ -1,5 +1,5 @@
 use crate::{
-    HANDSHAKE, MTU, UNSENT_LIMIT,
+    HANDSHAKE, MTU,
     config::InboundConfig,
     flows::{Buffers, Ingress},
     frame::{self, Addons, Id, Kind, Reader},
@@ -41,7 +41,12 @@ impl Server {
     pub fn new(name: &str, config: InboundConfig, adtp_perf: Option<AdtpPerf>) -> Result<Self> {
         config.check()?;
         Ok(Self {
-            carrier: carrier::Server::new(name, config.transport, Some(UNSENT_LIMIT), adtp_perf)?,
+            carrier: carrier::Server::new(
+                name,
+                config.transport,
+                Some(config.unsent_buffer as u32),
+                adtp_perf,
+            )?,
             users: (config.users.iter().enumerate())
                 .map(|(index, user)| (user.uuid.into_bytes(), index))
                 .collect(),

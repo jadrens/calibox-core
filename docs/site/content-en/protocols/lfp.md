@@ -87,4 +87,4 @@ Each connection has a queue of its own, and they take turns. The first packets o
 
 If both ends of a connection support ECN, packets are marked once the wait stays above 20 ms, so the sender slows down before packets are lost.
 
-The outer socket holds at most 128 KiB of unsent data.
+By default, the outer socket holds at most 48 KiB of unsent data. `unsent-buffer` changes this.

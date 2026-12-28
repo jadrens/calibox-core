@@ -34,6 +34,7 @@ outbounds:
     # user: alice                               # 代替 uuid，引用顶层 users
     # dns: ['tls://1.1.1.1']                    # 通过隧道查询．默认：隧道外的 dns.proxy-ns
     # allow-udp: true                           # 默认：true
+    # unsent-buffer: 48KiB                      # 套接字中未发送的数据，4KiB-4MiB．默认：48KiB
     <!-- quote: yaml-dial -->
 
     transport:                                  # 与 VLESS 出站相同．必填
@@ -83,6 +84,12 @@ LFP 客户端．网站测得的 TCP 延迟与 TLS 延迟一致，看不出中间
 **`allow-udp`**: `boolean`
 
 是否允许 UDP．默认为 `true`．设为 `false` 后也不能传输 ping．
+
+**`unsent-buffer`**: `string` 或 `integer`
+
+外层 TCP 套接字中最多保留的未发送数据，影响上传．默认为 `48KiB`，取值范围为 `4KiB–4MiB`．不写单位时为字节数．
+
+线路占满时，值越小，新连接的延迟越低．值太小时，高速线路可能达不到最高速度，可以改为 `128KiB` 或更大．另一个方向由[服务端](/docs/config/inbounds/lfp/)的同名选项决定．仅在 Linux 和 Android 上生效，对使用 UDP 的传输无效．
 
 **`transport`**: `object`
 

@@ -563,6 +563,7 @@ inbounds:                                       # Inbound listener list (at leas
   #     - uuid: '<user UUID>'                   # User UUID (or user: alice to refer to a global user)
   #   pool: [10.213.0.0/16]                     # Private networks for the tunnels (default [10.213.0.0/16], plus at most one IPv6 network)
   #   allow-private: false                      # Whether clients can reach the server's private networks (default false)
+  #   unsent-buffer: 48KiB                      # Most unsent data in the outer socket (default 48KiB, range 4KiB-4MiB)
   #   transport: { type: tcp }                  # Transport, written as in the VLESS inbound (reality without flow and ext)
 
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
@@ -1046,6 +1047,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   uuid: '<user UUID>'                       # User UUID (or user: alice to refer to a global user)
   #   dns: ['tls://1.1.1.1']                    # DNS to ask through the tunnel, written like dns.ns (optional, defaults to resolving with dns.proxy-ns)
   #   allow-udp: true                           # Whether to enable UDP (default true)
+  #   unsent-buffer: 48KiB                      # Most unsent data in the outer socket (default 48KiB, range 4KiB-4MiB)
   #   transport: { type: tls }                  # Transport, written as in the VLESS outbound (reality without flow and ext)
 
   # - name: tailnet                             # [optional] Tailscale outbound (runs in user space, no network interface)

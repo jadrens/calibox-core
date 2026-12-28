@@ -38,5 +38,3 @@ const MTU: u16 = 1500;
 const HANDSHAKE: Duration = Duration::from_secs(8);
 /// How long a tunnel waits for its client after the connection is lost.
 const RESUME: Duration = Duration::from_secs(60);
-/// What the system may hold back. The rest waits in our queue, where old packets are dropped.
-const UNSENT_LIMIT: u32 = 128 * 1024;

@@ -34,6 +34,7 @@ outbounds:
     # user: alice                               # Instead of uuid, refers to the top-level users
     # dns: ['tls://1.1.1.1']                    # Asked through the tunnel. Default: dns.proxy-ns outside of it
     # allow-udp: true                           # Default: true
+    # unsent-buffer: 48KiB                      # Unsent data in the socket, 4KiB-4MiB. Default: 48KiB
     <!-- quote: yaml-dial -->
 
     transport:                                  # As in the VLESS outbound. Required
@@ -83,6 +84,12 @@ Without it, `dns.proxy-ns` resolves all domains outside the tunnel. The answers 
 **`allow-udp`**: `boolean`
 
 Whether to allow UDP. Defaults to `true`. With `false`, it does not carry pings either.
+
+**`unsent-buffer`**: `string` or `integer`
+
+The most unsent data that the outer TCP socket holds. It affects uploads. Defaults to `48KiB`. The valid range is `4KiB–4MiB`. A number without a unit means bytes.
+
+On a busy line, a smaller value means a shorter delay for new connections. If it is too small, a fast line may not reach its full speed; try `128KiB` or more there. The same option of the [server](/docs/config/inbounds/lfp/) decides about the other direction. It only works on Linux and Android, and not for transports over UDP.
 
 **`transport`**: `object`
 

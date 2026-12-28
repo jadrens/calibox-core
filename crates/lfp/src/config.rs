@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use calibox_dirtls::carrier::{ClientTransport, ServerTransport};
 use calibox_dns::TunnelResolver;
+use calibox_transport::units::deserialize_byte_size;
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -8,6 +9,18 @@ use uuid::Uuid;
 
 fn yes() -> bool {
     true
+}
+
+fn default_unsent_buffer() -> u64 {
+    48 << 10
+}
+
+fn check_unsent_buffer(bytes: u64) -> Result<()> {
+    ensure!(
+        (4 << 10..=4 << 20).contains(&bytes),
+        "unsent-buffer must be between 4KiB and 4MiB"
+    );
+    Ok(())
 }
 
 fn default_pool() -> Vec<IpNet> {
@@ -31,11 +44,19 @@ pub struct InboundConfig {
     /// Whether clients may reach the networks behind the server.
     #[serde(default)]
     pub(crate) allow_private: bool,
+    /// How many bytes the system may hold back. The rest waits in our queue, where flows take turns
+    /// and old packets are dropped.
+    #[serde(
+        default = "default_unsent_buffer",
+        deserialize_with = "deserialize_byte_size"
+    )]
+    pub(crate) unsent_buffer: u64,
 }
 
 impl InboundConfig {
     pub fn check(&self) -> Result<()> {
         ensure!(!self.users.is_empty(), "users must not be empty");
+        check_unsent_buffer(self.unsent_buffer)?;
         let mut seen = HashSet::new();
         for user in &self.users {
             ensure!(seen.insert(user.uuid), "two users have the same uuid");
@@ -66,6 +87,13 @@ pub struct OutboundConfig {
     pub(crate) dns: Vec<String>,
     #[serde(default = "yes", rename = "allow-udp")]
     pub(crate) udp: bool,
+    /// How many bytes the system may hold back. The rest waits in our queue, where flows take turns
+    /// and old packets are dropped.
+    #[serde(
+        default = "default_unsent_buffer",
+        deserialize_with = "deserialize_byte_size"
+    )]
+    pub(crate) unsent_buffer: u64,
 }
 
 impl OutboundConfig {
@@ -74,6 +102,7 @@ impl OutboundConfig {
             !self.server.trim().is_empty() && self.port != 0,
             "server and port are required"
         );
+        check_unsent_buffer(self.unsent_buffer)?;
         for ip in TunnelResolver::new(&self.dns)?.server_ips() {
             ensure!(
                 !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback(),
@@ -108,10 +137,12 @@ mod tests {
     #[test]
     fn checks_inbounds() {
         inbound("allow-private", json!(true)).unwrap();
+        inbound("unsent-buffer", json!("4KiB")).unwrap();
         inbound("pool", json!(["10.0.0.0/30"])).unwrap();
         inbound("pool", json!(["10.0.0.0/8", "fd00::/64"])).unwrap();
         for (field, value) in [
             ("users", json!([])),
+            ("unsent-buffer", json!(48)),
             ("users", json!([{ "uuid": UUID }, { "uuid": UUID }])),
             ("users", json!([{ "uuid": "x" }])),
             ("pool", json!([])),
@@ -128,8 +159,10 @@ mod tests {
     #[test]
     fn checks_outbounds() {
         outbound("dns", json!(["1.1.1.1", "https://1.1.1.1/dns-query"])).unwrap();
+        outbound("unsent-buffer", json!("4MiB")).unwrap();
         for (field, value) in [
             ("server", json!("")),
+            ("unsent-buffer", json!("5MiB")),
             ("port", json!(0)),
             ("uuid", json!("x")),
             ("dns", json!(["127.0.0.1"])),

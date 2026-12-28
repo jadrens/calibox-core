@@ -35,6 +35,7 @@ inbounds:
       # - user: alice                           # 或引用顶层 users
     # pool: [10.213.0.0/16]                     # 隧道使用的内网地址．默认：[10.213.0.0/16]
     # allow-private: false                      # 允许客户端访问服务端的内网．默认：false
+    # unsent-buffer: 48KiB                      # 套接字中未发送的数据，4KiB-4MiB．默认：48KiB
 
     transport:                                  # 与 VLESS 入站相同．必填
       type: reality
@@ -89,6 +90,12 @@ LFP 服务端．直连的 IP 数据包由内核转发，LFP 自己不终结 TCP 
 **`allow-private`**: `boolean`
 
 是否允许客户端访问服务端所在的内网．默认为 `false`．无论如何设置，客户端都不能访问服务端本机、其他客户端和 `169.254.0.0/16`．
+
+**`unsent-buffer`**: `string` 或 `integer`
+
+外层 TCP 套接字中最多保留的未发送数据，影响下载．默认为 `48KiB`，取值范围为 `4KiB–4MiB`．不写单位时为字节数．
+
+线路占满时，值越小，新连接的延迟越低．值太小时，高速线路可能达不到最高速度，可以改为 `128KiB` 或更大．另一个方向由[客户端](/docs/config/outbounds/lfp/)的同名选项决定．仅在 Linux 和 Android 上生效，对使用 UDP 的传输无效．
 
 ## 流量去向
 
