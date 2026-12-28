@@ -4356,7 +4356,7 @@ route:
 
         fn fill_pattern(seed: u8, len: usize) -> Vec<u8> {
             let mut out = vec![0u8; len];
-            let mut s = u64::from(seed) * 0x9E37_79B9_7F4A_7C15 + 7;
+            let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) + 7;
             for chunk in out.chunks_mut(8) {
                 s ^= s >> 12;
                 s ^= s << 25;
@@ -4772,7 +4772,13 @@ route:
             let (mut s, _) = listener.accept().await.unwrap();
             let mut g = [0u8; 3];
             s.read_exact(&mut g).await.unwrap();
-            s.write_all(&[5, 0]).await.unwrap();
+            s.write_all(&[5, g[2]]).await.unwrap();
+            if g[2] == 2 {
+                let mut login = [0u8; b"\x01\x07limited\x02pw".len()];
+                s.read_exact(&mut login).await.unwrap();
+                assert_eq!(&login, b"\x01\x07limited\x02pw");
+                s.write_all(&[1, 0]).await.unwrap();
+            }
             let mut req = [0u8; 10];
             s.read_exact(&mut req).await.unwrap();
             s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1b, 0xbd])

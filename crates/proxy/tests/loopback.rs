@@ -465,7 +465,7 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
 
 fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    let mut s = u64::from(seed) * 0x9E37_79B9_7F4A_7C15 + 1;
+    let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) + 1;
     for chunk in out.chunks_mut(8) {
         s ^= s >> 12;
         s ^= s << 25;
