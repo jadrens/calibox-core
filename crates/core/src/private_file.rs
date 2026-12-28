@@ -727,4 +727,76 @@ mod windows_tests {
 
         let _ = fs::remove_dir_all(&outer);
     }
+
+    fn set_null_dacl(dir: &Path) {
+        let w_dir = wide(dir.as_os_str());
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                w_dir.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn windows_null_dacl_directory_still_protects_new_dir_and_files() {
+        let outer =
+            std::env::temp_dir().join(format!("calibox-win-null-dacl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outer);
+        fs::create_dir_all(&outer).unwrap();
+        set_null_dacl(&outer);
+
+        let outer_sddl = read_dacl_sddl(&outer);
+        assert!(
+            outer_sddl.contains("NO_ACCESS_CONTROL"),
+            "expected NULL DACL on outer dir, got {outer_sddl}"
+        );
+        assert!(!create_private_dir_if_new(&outer).unwrap());
+        assert_eq!(read_dacl_sddl(&outer), outer_sddl);
+
+        let private_dir = outer.join("private");
+        assert!(create_private_dir_if_new(&private_dir).unwrap());
+        assert!(!create_private_dir_if_new(&private_dir).unwrap());
+        let dir_sddl = read_dacl_sddl(&private_dir);
+        assert!(
+            dir_sddl.starts_with("D:P("),
+            "expected protected non-empty DACL on new private dir, got {dir_sddl}"
+        );
+        assert!(!dir_sddl.contains("NO_ACCESS_CONTROL"), "{dir_sddl}");
+        assert!(!dir_sddl.contains(";;;BU)"), "{dir_sddl}");
+        assert!(!dir_sddl.contains(";;;WD)"), "{dir_sddl}");
+
+        let new_db = outer.join("state.db");
+        protect_database(&new_db);
+        assert!(new_db.is_file());
+        let db_sddl = read_dacl_sddl(&new_db);
+        assert!(
+            db_sddl.starts_with("D:P("),
+            "expected protected non-empty DACL on db in null-DACL dir, got {db_sddl}"
+        );
+        assert!(!db_sddl.contains("NO_ACCESS_CONTROL"), "{db_sddl}");
+        assert!(!db_sddl.contains(";;;BU)"), "{db_sddl}");
+        assert!(!db_sddl.contains(";;;WD)"), "{db_sddl}");
+
+        let secret = outer.join("secret.key");
+        fs::write(&secret, b"secret").unwrap();
+        protect_file(&secret);
+        let file_sddl = read_dacl_sddl(&secret);
+        assert!(
+            file_sddl.starts_with("D:P("),
+            "expected protected non-empty DACL on file in null-DACL dir, got {file_sddl}"
+        );
+        assert!(!file_sddl.contains("NO_ACCESS_CONTROL"), "{file_sddl}");
+        assert!(!file_sddl.contains(";;;BU)"), "{file_sddl}");
+        assert!(!file_sddl.contains(";;;WD)"), "{file_sddl}");
+        assert_eq!(fs::read(&secret).unwrap(), b"secret");
+
+        let _ = fs::remove_dir_all(&outer);
+    }
 }
