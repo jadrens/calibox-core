@@ -3375,6 +3375,7 @@ mod protocol_tests {
                 let reply = TcpReply {
                     ok: b"ok",
                     err: b"no",
+                    ..Default::default()
                 };
                 engine.relay_tcp(socket, flow, reply).await
             });
@@ -4219,6 +4220,7 @@ route:
         let socks_reply = calibox_transport::TcpReply {
             ok: b"OK",
             err: b"NO",
+            ..Default::default()
         };
 
         // 1. Client self-cancel before SOCKS5 reply while `stall` is dialing must not count as dial failure.
@@ -4236,6 +4238,7 @@ route:
                     calibox_transport::TcpReply {
                         ok: b"OK",
                         err: b"NO",
+                        ..Default::default()
                     },
                 )
                 .await
@@ -4286,6 +4289,7 @@ route:
                     calibox_transport::TcpReply {
                         ok: b"OK",
                         err: b"NO",
+                        ..Default::default()
                     },
                 )
                 .await
@@ -4607,6 +4611,7 @@ route:
         let reply = calibox_transport::TcpReply {
             ok: &SOCKS_OK,
             err: &SOCKS_ERR,
+            ..Default::default()
         };
 
         // 1. SOCKS5 outbound splice: inbound pipelined prefix + sniffing + client half-close
