@@ -191,7 +191,7 @@ route:
 
     let logs = captured_logs.lock().await;
     ensure!(
-        !logs.iter().any(|l| l.contains("client DIRECT TCP splice")),
+        !logs.iter().any(|l| l.contains("client raw TCP splice")),
         "expected DIRECT TCP splice to be omitted when perf.linux.tcp-splice: false"
     );
     let _ = child.kill().await;
