@@ -481,6 +481,13 @@ async fn large_transfers_do_not_hold_up_new_connections() -> Result<()> {
 async fn carries_tcp_and_udp_but_not_to_private_networks() -> Result<()> {
     internet();
     let tcp = json!({ "type": "tcp" });
+    // The server has these networks itself.
+    for net in ["10.99.0.0/24", "10.99.0.128/25", "10.0.0.0/8"] {
+        let Err(error) = server(tcp.clone(), json!({ "pool": [net] })).await else {
+            panic!("{net} was accepted");
+        };
+        assert!(error.to_string().contains("of outside"), "{error}");
+    }
     let pool = json!({ "pool": ["10.213.0.0/16", "fd6c:6670:1::/64"] });
     let (address, serving) = server(tcp.clone(), pool).await?;
     let client = client(address, tcp, USER)?;

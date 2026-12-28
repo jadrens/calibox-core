@@ -828,7 +828,42 @@ impl Node {
         if self.protocol().is_some_and(|p| p.local_proxy) {
             fields.insert("type".into(), Value::String(self.kind.clone()));
         }
-        serde_json::from_value(Value::Object(fields))
-            .map_err(|_| anyhow::anyhow!("invalid {} settings for {}", self.kind, self.name))
+        serde_json::from_value(Value::Object(fields)).map_err(|error| {
+            let field = wrong_field(&error.to_string()).unwrap_or_default();
+            anyhow::anyhow!("invalid {} settings for {}{field}", self.kind, self.name)
+        })
+    }
+}
+
+/// Names the field that is unknown or missing. The rest of the message can contain a password.
+fn wrong_field(error: &str) -> Option<String> {
+    ["unknown field", "missing field"].iter().find_map(|kind| {
+        let rest = error.strip_prefix(kind)?.strip_prefix(" `")?;
+        Some(format!(": {kind} {}", rest.split_once('`')?.0))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_wrong_fields_but_no_values() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Settings {
+            #[allow(dead_code)]
+            port: u16,
+        }
+        for (settings, message) in [
+            (r#"{"port":1,"prot":2}"#, Some(": unknown field prot")),
+            ("{}", Some(": missing field port")),
+            (r#"{"port":"secret"}"#, None),
+        ] {
+            let error = serde_json::from_str::<Value>(settings)
+                .and_then(serde_json::from_value::<Settings>)
+                .unwrap_err();
+            assert_eq!(wrong_field(&error.to_string()).as_deref(), message);
+        }
     }
 }
