@@ -15,11 +15,13 @@ import time
 from pathlib import Path
 
 from throughput import (
+    PROTOCOLS,
     OriginProc,
     Proc,
     core_command,
     cpu_layout,
     free_port,
+    make_certificate,
     resolve_loadgen,
     run_loadgen,
     server_config,
@@ -418,7 +420,7 @@ def main():
     ap.add_argument("--calibox", type=Path, required=True, help="calibox-core binary built with symbols")
     ap.add_argument("--bins", type=Path, required=True, help="directory with concord and sing-box")
     ap.add_argument("--loadgen", type=Path, default=None)
-    ap.add_argument("--protocol", choices=("direct", "ss-aes-128-gcm"), required=True)
+    ap.add_argument("--protocol", choices=PROTOCOLS, required=True)
     ap.add_argument("--cores", nargs="+", choices=("calibox", "concord"), default=["calibox", "concord"])
     ap.add_argument("--perf-secs", type=float, default=3.0)
     ap.add_argument("--perf-conns", type=int, default=6000)
@@ -448,6 +450,7 @@ def main():
     }
 
     with tempfile.TemporaryDirectory() as folder:
+        make_certificate(folder)
         origin = OriginProc(args.loadgen, layout["origin"], folder)
         try:
             for workload in WORKLOADS:

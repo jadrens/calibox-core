@@ -62,6 +62,36 @@ def cpu_layout(cpus, protocol):
     }
 
 
+def make_certificate(folder):
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=bench.test",
+            "-addext",
+            "subjectAltName=DNS:bench.test",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ],
+        cwd=folder,
+        check=True,
+        capture_output=True,
+    )
+
+
 def resolve_loadgen(explicit, bins):
     if explicit:
         return explicit.resolve(strict=True)
@@ -562,33 +592,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as folder:
         if "https" in args.protocols:
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-days",
-                    "2",
-                    "-subj",
-                    "/CN=bench.test",
-                    "-addext",
-                    "subjectAltName=DNS:bench.test",
-                    "-addext",
-                    "basicConstraints=critical,CA:FALSE",
-                    "-keyout",
-                    "key.pem",
-                    "-out",
-                    "cert.pem",
-                ],
-                cwd=folder,
-                check=True,
-                capture_output=True,
-            )
+            make_certificate(folder)
 
         for protocol in args.protocols:
             layout = cpu_layout(cpus, protocol)
