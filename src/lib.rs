@@ -9,6 +9,7 @@ mod delay;
 mod dialer;
 mod engine;
 mod fullcone;
+pub mod keygen_cli;
 mod mem;
 mod pipeline;
 mod platform;

@@ -142,6 +142,13 @@ impl Node {
 
     /// Whether the protocol itself runs over UDP, so that a dialer must support it.
     pub fn runs_over_udp(&self) -> bool {
+        if self.kind == "sudoku" {
+            return self
+                .options
+                .get("udp-mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("force"));
+        }
         self.protocol().is_some_and(|p| p.network == Network::Udp)
     }
 
@@ -160,6 +167,18 @@ impl Node {
                 Some("faketcp") => (true, false),
                 Some("auto") => (true, true),
                 _ => (false, true),
+            };
+        }
+        if self.kind == "sudoku" {
+            return match self
+                .options
+                .get("udp-mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some(m) if m.eq_ignore_ascii_case("off") => (true, false),
+                Some(m) if m.eq_ignore_ascii_case("force") => (false, true),
+                _ => (true, true),
             };
         }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {
@@ -254,10 +273,32 @@ impl Node {
         }
     }
 
+    pub fn tsubasa_look(&self) -> Option<&str> {
+        if self.kind != "tsubasa" {
+            return None;
+        }
+        self.options.get("look").and_then(Value::as_str)
+    }
+
     pub(crate) fn validate_tsubasa(&self, inbound: bool) -> Result<()> {
         let Some(transport) = self.tsubasa_transport()? else {
             return Ok(());
         };
+        if self.tsubasa_look() == Some("tls") {
+            if inbound {
+                ensure!(
+                    transport != "udp",
+                    "tsubasa inbound '{}' look 'tls' requires transport 'faketcp' or 'auto'",
+                    self.name
+                );
+            } else {
+                ensure!(
+                    transport == "faketcp",
+                    "tsubasa outbound '{}' look 'tls' requires transport 'faketcp'",
+                    self.name
+                );
+            }
+        }
         if inbound {
             #[cfg(not(target_os = "linux"))]
             ensure!(
@@ -289,6 +330,10 @@ impl Node {
         }
         self.options
             .insert("transport".into(), Value::String("udp".into()));
+        if self.tsubasa_look() == Some("tls") {
+            self.options
+                .insert("look".into(), Value::String("quic".into()));
+        }
         true
     }
 

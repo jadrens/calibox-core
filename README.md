@@ -31,7 +31,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 | | |
 | --- | --- |
 | **接管流量** | [TUN](https://jadrens.github.io/calibox-core/zh/docs/config/tun/)、TPROXY、[HTTP / HTTPS](https://jadrens.github.io/calibox-core/zh/docs/protocols/http/)、[SOCKS5](https://jadrens.github.io/calibox-core/zh/docs/protocols/socks5/) |
-| **代理协议** | [VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/vless/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[TUIC v5](https://jadrens.github.io/calibox-core/zh/docs/protocols/tuic/)、[Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[AnyTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/anytls/)、[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/protocols/wireguard/)，都可以做客户端和服务端 |
+| **代理协议** | [VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/vless/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[TUIC v5](https://jadrens.github.io/calibox-core/zh/docs/protocols/tuic/)、[Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[AnyTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/anytls/)、[Sudoku](https://jadrens.github.io/calibox-core/zh/docs/protocols/sudoku/)、[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/protocols/wireguard/)，都可以做客户端和服务端 |
 | **VLESS 传输** | [REALITY / Vision / DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、TLS、WebSocket、XHTTP、ADTP |
 | **组网** | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/)（仅客户端） |
 | **[路由](https://jadrens.github.io/calibox-core/zh/docs/config/route/)** | 按域名、IP、端口、进程、用户等分流，支持逻辑组合和 Lua 脚本 |
@@ -49,6 +49,13 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 | Linux | x86_64、arm64 | `.deb`、`.rpm`、`.tar.gz` |
 | Windows | x86_64、arm64 | `.zip` |
 | Android | arm64、x86_64 | `.tar.gz`，内含供 App 加载的 `libcalibox.so`，见 [Android](#android) |
+
+`alpha-v0.1.0` 之后，每个包都有两种版本，除 tsubasa 外功能相同：
+
+| 文件名 | 商业用途 | tsubasa 协议 |
+| --- | --- | --- |
+| 不带后缀 | 可以，须遵守 GPL-3.0 | 不含 |
+| 带 `-noncommercial` | **不可以** | 包含 |
 
 Linux 上可以直接安装：
 
@@ -205,7 +212,7 @@ route:
 
 ## 性能
 
-数据来自 GitHub Actions，取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。ADTP 的数据来自 [2026-12-28 的运行](https://github.com/jadrens/calibox-core/actions/runs/52140782820)，DirTLS 的数据来自 [2026-12-27 的运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)，其余见各节。
+数据来自 GitHub Actions，取多轮中位数。CI 使用共享虚拟机，绝对数值仅供参考，主要看同一张表内的差距。ADTP 的数据来自 [2026-12-28 的运行](https://github.com/jadrens/calibox-core/actions/runs/52152219664)，DirTLS 的数据来自 [2026-12-27 的运行](https://github.com/jadrens/calibox-core/actions/runs/52117089834)，其余见各节。
 
 ### ADTP 与 tsubasa
 
@@ -215,29 +222,29 @@ route:
 
 | 每个方向的丢包率 | ADTP<br>UDP | tsubasa<br>UDP | ADTP<br>QUIC 伪装 | tsubasa<br>QUIC 伪装 | ADTP<br>Fake-TCP | tsubasa<br>Fake-TCP |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0% | 92.6 | 92.6 | 92.1 | **92.6** | 91.6 | **92.0** |
-| 1% | 90.4 | **91.7** | 90.6 | **91.4** | 90.4 | **90.9** |
-| 5% | **89.0** | 88.5 | 88.9 | **89.1** | 89.3 | **90.3** |
-| 10% | **87.4** | 86.1 | **87.8** | 85.7 | 86.0 | **89.5** |
-| 20% | **86.4** | 81.4 | **84.5** | 81.7 | 81.1 | **87.6** |
-| 30% | **80.3** | 75.9 | **77.6** | 75.5 | 81.0 | **84.7** |
+| 0% | 92.3 | **92.6** | 92.2 | **92.5** | 91.6 | **92.0** |
+| 1% | 90.8 | **91.3** | 90.7 | **91.4** | 90.1 | **90.9** |
+| 5% | 88.7 | 88.7 | **89.2** | 88.7 | 88.9 | **90.3** |
+| 10% | **88.1** | 85.8 | **88.6** | 85.7 | 85.7 | **89.5** |
+| 20% | **85.5** | 82.0 | **87.4** | 80.7 | 81.8 | **88.5** |
+| 30% | **78.7** | 74.7 | **80.4** | 75.8 | 83.1 | **85.1** |
 
 - 丢包不超过 5% 时两者基本持平。丢包更高时，ADTP 的 UDP 和 QUIC 更快，tsubasa 的 Fake-TCP 更快。
 - 使用 Fake-TCP 时，ADTP 每 GB 的 CPU 用量不到 tsubasa 的一半。
-- ADTP 在高丢包下波动更大：20% 丢包时，Fake-TCP 有一轮只有 32.7 Mbit/s。30% 丢包时，64 KiB 小文件的响应时间为 249–334 ms，tsubasa 为 155–174 ms。
+- ADTP 在高丢包下波动更大：20% 丢包时，Fake-TCP 各轮为 77.1–86.8 Mbit/s，tsubasa 为 87.9–89.0，更早的两次测试中 ADTP 还各有一轮低于 35。30% 丢包时，64 KiB 小文件的响应时间为 315–396 ms，tsubasa 为 167–177 ms。
 
 转发 UDP 数据（每秒 200 个 500 字节的报文），tsubasa 使用 TUN 模式：
 
 | 每个方向的丢包率 | ADTP<br>99% 延迟 | tsubasa<br>99% 延迟 | ADTP<br>实际发送量 | tsubasa<br>实际发送量 |
 | ---: | ---: | ---: | ---: | ---: |
-| 0% | 60 ms | 60 ms | **1.21 倍** | 1.28 倍 |
-| 1% | 61 ms | **60 ms** | **1.32 倍** | 1.86 倍 |
-| 5% | 104 ms | **60 ms** | **1.51 倍** | 2.45 倍 |
-| 10% | 104 ms | **65 ms** | **1.68 倍** | 3.00 倍 |
-| 20% | 117 ms | **70 ms** | **1.97 倍** | 3.58 倍 |
-| 30% | 196 ms | **70 ms** | **2.07 倍** | 4.63 倍 |
+| 0% | 61 ms | 61 ms | **1.21 倍** | 1.28 倍 |
+| 1% | 64 ms | **60 ms** | 1.97 倍 | **1.87 倍** |
+| 5% | 63 ms | 63 ms | 2.64 倍 | **2.44 倍** |
+| 10% | **64 ms** | 65 ms | **2.96 倍** | 2.98 倍 |
+| 20% | 69 ms | **65 ms** | 3.70 倍 | **3.62 倍** |
+| 30% | 93 ms | **65 ms** | **4.59 倍** | 4.80 倍 |
 
-两者都能补回几乎全部丢失的报文。tsubasa 发送更多冗余数据，延迟更低；ADTP 更省流量。
+两者都补回了全部丢失的报文，线路本身的延迟为 60 ms。丢包不超过 20% 时延迟相近，30% 时 tsubasa 更低。发送量也大致相同。
 
 ### 与 Concord 比较
 
@@ -306,4 +313,4 @@ Copyright 2026 Jadren
 本项目采用 [GNU General Public License v3.0](LICENSE) 或其更新版本（GPL-3.0-or-later）。改编、移植和参考的其他项目，以及内核态代码的许可证，见[第三方代码与参考](THIRD-PARTY.md)。
 
 > [!WARNING]
-> **`alpha-v0.1.0` 之后发布的安装包不可商用，** 因为它们包含 `tsubasa`。`crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。从源码编译时默认不含它，加上 `--features tsubasa` 才会包含。包含它的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
+> **文件名带 `-noncommercial` 的安装包不可商用，** 因为它们包含 `tsubasa`。不带这个后缀的安装包不含它，可以在遵守 GPL 的前提下商用。`crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。从源码编译时默认不含它，加上 `--features tsubasa` 才会包含。包含它的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。

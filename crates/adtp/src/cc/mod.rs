@@ -87,6 +87,15 @@ pub trait CongestionController: Send + Sync {
     fn startup_profile(&self) -> &'static str {
         "base"
     }
+    fn state_name(&self) -> &'static str {
+        "CC"
+    }
+    fn est_bw_bps(&self) -> u64 {
+        self.pacing_rate_bps()
+    }
+    fn est_loss_rate(&self) -> Option<f64> {
+        None
+    }
     fn cwnd_bytes(&self) -> u64;
     fn pacing_rate_bps(&self) -> u64;
     fn on_packet_sent(&mut self, bytes: u64, now: Instant);

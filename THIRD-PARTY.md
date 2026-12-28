@@ -17,6 +17,7 @@
 | [Xray-core](https://github.com/XTLS/Xray-core) | XTLS | VLESS 加密、Vision、XUDP 和 XHTTP | [`crates/dirtls/`](crates/dirtls/THIRD-PARTY.md)、[`crates/link/`](crates/link/THIRD-PARTY.md) |
 | [Xray-core 分支](https://github.com/jadrens/Xray-core) | Jadren | DirTLS | [`crates/dirtls/`](crates/dirtls/THIRD-PARTY.md) |
 | [BBR v3](https://github.com/google/bbr) | Google | `cb_bbr*` 的拥塞模型，按 eBPF 的限制做了修改 | [`tools/kernel/ebpf/tcp-cc/`](tools/kernel/ebpf/tcp-cc) |
+| [tsudoku](https://github.com/SUDOKU-ASCII/tsudoku) | saba | Sudoku v2（`tsudoku/1` 编解码、握手、`tsumux` 与 `httpht`） | [`crates/sudoku/`](crates/sudoku/THIRD-PARTY.md) |
 
 **借鉴**：参考算法、数据或协议行为，代码自行编写。
 

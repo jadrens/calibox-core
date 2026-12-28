@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use calibox_transport::net::{BindOptions, effective_outbound_ifindex, udp_socket_with_bind};
+use calibox_transport::net::{
+    BindOptions, bind_interface, effective_outbound_ifindex, mark_with_bind, udp_socket_with_bind,
+};
 use calibox_windows::windivert::{Address, MAX_BATCH, Receiver, Sender};
 use parking_lot::Mutex as SyncMutex;
 use rand::RngCore;
@@ -83,14 +85,15 @@ impl ClientConn {
         let out_addr = Address::outbound_on(if_idx, !is_v4);
 
         let sender = Sender::shared()?;
-        let (reserved_port, local_addr, receiver) = reserve_and_open_divert(local_ip, remote)?;
+        let (reserved_port, local_addr, receiver) =
+            reserve_and_open_divert(local_ip, remote, bind)?;
 
         let (tx, rx_chan) = mpsc::channel(CHANNEL_BATCHES);
         let recv_ref = Arc::clone(&receiver);
         let local_port = local_addr.port();
         std::thread::Builder::new()
             .name("tsubasa-ftcp-rx".into())
-            .spawn(move || divert_read_loop(&recv_ref, local_port, remote, tx))?;
+            .spawn(move || divert_read_loop(&recv_ref, local_addr, remote, tx))?;
 
         let ep = Endpoint::new_client(local_ip, local_port, remote.ip(), remote.port(), isn);
         if let Some(m) = probed_mtu {
@@ -401,9 +404,54 @@ fn probe_route(remote: SocketAddr, bind: &BindOptions) -> io::Result<(IpAddr, Op
     Ok((local_ip, mtu))
 }
 
+fn build_divert_filter(local: SocketAddr, remote: SocketAddr) -> String {
+    let (dst_field, src_field) = if remote.is_ipv4() {
+        ("ip.DstAddr", "ip.SrcAddr")
+    } else {
+        ("ipv6.DstAddr", "ipv6.SrcAddr")
+    };
+    format!(
+        "(inbound or loopback) and tcp and {} == {} and tcp.DstPort == {} and {} == {} and tcp.SrcPort == {}",
+        dst_field,
+        local.ip(),
+        local.port(),
+        src_field,
+        remote.ip(),
+        remote.port()
+    )
+}
+
+fn configure_reserved_socket(sock: &Socket, bind: &BindOptions) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, setsockopt,
+    };
+
+    let val: i32 = 1;
+    // SAFETY: `sock` is a live Winsock handle and `val` is a valid 4-byte BOOL option slot.
+    let rc = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            std::ptr::from_ref(&val).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    mark_with_bind(sock, bind)?;
+    if let Some(iface) = bind.interface.as_deref() {
+        bind_interface(sock, iface)?;
+    }
+    Ok(())
+}
+
 fn reserve_and_open_divert(
     local_ip: IpAddr,
     remote: SocketAddr,
+    bind: &BindOptions,
 ) -> io::Result<(Socket, SocketAddr, Arc<Receiver>)> {
     let mut last_err = None;
     for _ in 0..PORT_ATTEMPTS {
@@ -414,6 +462,7 @@ fn reserve_and_open_divert(
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
+        configure_reserved_socket(&sock, bind)?;
         if let Err(err) = sock.bind(&bind_addr.into()) {
             last_err = Some(err);
             continue;
@@ -423,18 +472,7 @@ fn reserve_and_open_divert(
             .as_socket()
             .map(canonical_addr)
             .unwrap_or(bind_addr);
-        let ip_field = if remote.is_ipv4() {
-            "ip.SrcAddr"
-        } else {
-            "ipv6.SrcAddr"
-        };
-        let filter = format!(
-            "(inbound or loopback) and tcp and tcp.DstPort == {} and {} == {} and tcp.SrcPort == {}",
-            local.port(),
-            ip_field,
-            remote.ip(),
-            remote.port()
-        );
+        let filter = build_divert_filter(local, remote);
         let receiver = Receiver::open(&filter)?;
         return Ok((sock, local, Arc::new(receiver)));
     }
@@ -448,7 +486,7 @@ fn reserve_and_open_divert(
 
 fn divert_read_loop(
     receiver: &Receiver,
-    local_port: u16,
+    local: SocketAddr,
     remote: SocketAddr,
     tx: mpsc::Sender<Vec<Vec<u8>>>,
 ) {
@@ -479,7 +517,8 @@ fn divert_read_loop(
             let pkt = &rest[..total];
             rest = &rest[total..];
             if let Ok(seg) = parse_segment(pkt)
-                && seg.dst_port == local_port
+                && seg.dst_port == local.port()
+                && seg.dst_ip == local.ip()
                 && seg.src_port == remote.port()
                 && seg.src_ip == remote.ip()
             {
@@ -520,6 +559,8 @@ impl ServerListener {
 
     pub fn end_alert(&self, _peer: SocketAddr, _alert: &[u8]) {}
 
+    pub fn close_peer(&self, _peer: SocketAddr) {}
+
     pub fn say(&self, _slices: &[Vec<u8>], _to: SocketAddr) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -556,5 +597,45 @@ impl ServerListener {
             io::ErrorKind::Unsupported,
             "faketcp server is only supported on Linux",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn divert_filter_constrains_destination_ip_for_v4_and_v6() {
+        let f4 = build_divert_filter(
+            "192.0.2.10:50123".parse().unwrap(),
+            "198.51.100.5:443".parse().unwrap(),
+        );
+        assert_eq!(
+            f4,
+            "(inbound or loopback) and tcp and ip.DstAddr == 192.0.2.10 and tcp.DstPort == 50123 and ip.SrcAddr == 198.51.100.5 and tcp.SrcPort == 443"
+        );
+
+        let f6 = build_divert_filter(
+            "[2001:200::10]:50124".parse().unwrap(),
+            "[2606:4700:4700::1111]:443".parse().unwrap(),
+        );
+        assert_eq!(
+            f6,
+            "(inbound or loopback) and tcp and ipv6.DstAddr == 2001:200::10 and tcp.DstPort == 50124 and ipv6.SrcAddr == 2606:4700:4700::1111 and tcp.SrcPort == 443"
+        );
+    }
+
+    #[test]
+    fn reserved_socket_blocks_reuseaddr_hijack() {
+        let bind_opts = BindOptions::default();
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let sock1 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        configure_reserved_socket(&sock1, &bind_opts).unwrap();
+        sock1.bind(&bind_addr.into()).unwrap();
+        let bound = sock1.local_addr().unwrap().as_socket().unwrap();
+
+        let sock2 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        sock2.set_reuse_address(true).unwrap();
+        assert!(sock2.bind(&bound.into()).is_err());
     }
 }

@@ -32,7 +32,10 @@ SSRUST_VER="v1.25.0"
 SSRUST_URL="https://github.com/shadowsocks/shadowsocks-rust/releases/download/${SSRUST_VER}/shadowsocks-${SSRUST_VER}.x86_64-unknown-linux-gnu.tar.xz"
 SSRUST_SHA256="874f817fcf3e6d7681ec715a1c13c686c6eaae936524d102639b38364f3966ae"
 
-STAMP="xray=${XRAY_SHA256};mihomo=${MIHOMO_SHA256};singbox=${SINGBOX_SHA256};hysteria=${HYSTERIA_SHA256};ssrust=${SSRUST_SHA256}"
+TSUDOKU_REPO="https://github.com/SUDOKU-ASCII/tsudoku.git"
+TSUDOKU_COMMIT="853aaf6ea9e3bf03cf75402841efc94bb65f7e95"
+
+STAMP="xray=${XRAY_SHA256};mihomo=${MIHOMO_SHA256};singbox=${SINGBOX_SHA256};hysteria=${HYSTERIA_SHA256};ssrust=${SSRUST_SHA256};tsudoku=${TSUDOKU_COMMIT}"
 
 if [ -f "$MANIFEST" ] && [ -f "$BIN_DIR/.stamp" ] && [ "$(cat "$BIN_DIR/.stamp")" = "$STAMP" ]; then
   if (cd "$BIN_DIR" && sha256sum -c --status "$MANIFEST" 2>/dev/null); then
@@ -43,7 +46,7 @@ fi
 
 # Invalidate cached binaries whenever pinned versions/checksums change.
 if [ ! -f "$BIN_DIR/.stamp" ] || [ "$(cat "$BIN_DIR/.stamp")" != "$STAMP" ]; then
-  rm -f "$BIN_DIR/xray" "$BIN_DIR/mihomo" "$BIN_DIR/sing-box" "$BIN_DIR/hysteria" "$BIN_DIR/ssserver" "$BIN_DIR/sslocal" "$MANIFEST"
+  rm -f "$BIN_DIR/xray" "$BIN_DIR/mihomo" "$BIN_DIR/sing-box" "$BIN_DIR/hysteria" "$BIN_DIR/ssserver" "$BIN_DIR/sslocal" "$BIN_DIR/tsudoku" "$MANIFEST"
 fi
 
 WORK="$(mktemp -d)"
@@ -104,13 +107,29 @@ if [ ! -x "$BIN_DIR/ssserver" ] || [ ! -x "$BIN_DIR/sslocal" ]; then
   pids+=("$!")
 fi
 
+if [ ! -x "$BIN_DIR/tsudoku" ]; then
+  (
+    mkdir -p "$WORK/tsudoku-src"
+    git -C "$WORK/tsudoku-src" init -q
+    git -C "$WORK/tsudoku-src" fetch --depth 1 "$TSUDOKU_REPO" "$TSUDOKU_COMMIT"
+    git -C "$WORK/tsudoku-src" checkout -q --detach FETCH_HEAD
+    [ "$(git -C "$WORK/tsudoku-src" rev-parse HEAD)" = "$TSUDOKU_COMMIT" ] || {
+      echo "commit mismatch for tsudoku" >&2
+      exit 1
+    }
+    (cd "$WORK/tsudoku-src" && GOTOOLCHAIN=auto CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$WORK/tsudoku" ./cmd/tsudoku)
+    install -m 0755 "$WORK/tsudoku" "$BIN_DIR/tsudoku"
+  ) &
+  pids+=("$!")
+fi
+
 for pid in "${pids[@]}"; do
   wait "$pid"
 done
 
 (
   cd "$BIN_DIR"
-  sha256sum xray mihomo sing-box hysteria ssserver sslocal > "$MANIFEST"
+  sha256sum xray mihomo sing-box hysteria ssserver sslocal tsudoku > "$MANIFEST"
 )
 printf '%s\n' "$STAMP" > "$BIN_DIR/.stamp"
 echo "interop binaries installed and verified in $BIN_DIR" >&2

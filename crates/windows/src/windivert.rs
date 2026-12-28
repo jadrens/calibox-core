@@ -242,6 +242,51 @@ fn explain(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), text)
 }
 
+fn validate_recv_buffers(buf_len: usize, addr_count: usize) -> io::Result<(u32, u32)> {
+    if addr_count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert recv requires at least one address slot",
+        ));
+    }
+    let buf_len = u32::try_from(buf_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert recv buffer exceeds u32::MAX",
+        )
+    })?;
+    let capped = addr_count.min(MAX_BATCH);
+    let addr_bytes = u32::try_from(capped * size_of::<Address>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert address buffer exceeds u32::MAX",
+        )
+    })?;
+    Ok((buf_len, addr_bytes))
+}
+
+fn validate_send_buffers(packets_len: usize, count: usize) -> io::Result<(u32, u32)> {
+    if count == 0 || count > MAX_BATCH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert send batch count must be in 1..=MAX_BATCH",
+        ));
+    }
+    let packets_len = u32::try_from(packets_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert send buffer exceeds u32::MAX",
+        )
+    })?;
+    let addr_bytes = u32::try_from(count * size_of::<Address>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WinDivert address buffer exceeds u32::MAX",
+        )
+    })?;
+    Ok((packets_len, addr_bytes))
+}
+
 /// Takes the packets that match a filter off the network.
 pub struct Receiver(Handle);
 
@@ -262,14 +307,14 @@ impl Receiver {
         buf: &mut [u8],
         addresses: &mut [Address],
     ) -> io::Result<Option<(usize, usize)>> {
+        let (buf_len, mut size) = validate_recv_buffers(buf.len(), addresses.len())?;
         let mut bytes = 0;
-        let mut size = size_of_val(&addresses[..addresses.len().min(MAX_BATCH)]) as u32;
-        // SAFETY: both buffers are writable for the lengths given here.
+        // SAFETY: both buffers are non-empty and writable for the checked lengths given here.
         let done = unsafe {
             (self.0.library.recv)(
                 self.0.raw,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                buf_len,
                 &mut bytes,
                 0,
                 addresses.as_mut_ptr(),
@@ -304,15 +349,15 @@ impl Divert {
 
     /// Waits for one packet, or returns `None` after [`Self::shutdown`].
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, Address)>> {
+        let (buf_len, mut size) = validate_recv_buffers(buf.len(), 1)?;
         let mut bytes = 0;
         let mut addr = Address::default();
-        let mut size = size_of::<Address>() as u32;
-        // SAFETY: `buf` and `addr` are writable for the lengths given here.
+        // SAFETY: `buf` and `addr` are writable for the checked lengths given here.
         let done = unsafe {
             (self.0.library.recv)(
                 self.0.raw,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                buf_len,
                 &mut bytes,
                 0,
                 &mut addr,
@@ -332,16 +377,17 @@ impl Divert {
 
     /// Re-injects one packet along the path recorded in `addr`.
     pub fn send(&self, packet: &[u8], addr: &Address) -> io::Result<()> {
-        // SAFETY: `packet` and `addr` are readable for the lengths given here.
+        let (packet_len, addr_bytes) = validate_send_buffers(packet.len(), 1)?;
+        // SAFETY: `packet` and `addr` are readable for the checked lengths given here.
         let done = unsafe {
             (self.0.library.send)(
                 self.0.raw,
                 packet.as_ptr().cast(),
-                packet.len() as u32,
+                packet_len,
                 std::ptr::null_mut(),
                 0,
                 addr,
-                size_of::<Address>() as u32,
+                addr_bytes,
                 std::ptr::null_mut(),
             )
         };
@@ -376,6 +422,12 @@ impl Sender {
 
     /// Sends `count` IP packets that lie one behind the other in `packets`.
     pub fn send(&self, packets: &[u8], count: usize) -> io::Result<()> {
+        if count > MAX_BATCH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WinDivert send batch count exceeds MAX_BATCH",
+            ));
+        }
         const ADDRESSES: [Address; MAX_BATCH] = [Address::OUTBOUND; MAX_BATCH];
         static OUTGOING: [Address; MAX_BATCH] = ADDRESSES;
         self.send_with_addresses(packets, &OUTGOING[..count])
@@ -383,21 +435,28 @@ impl Sender {
 
     /// Sends `count` IP packets using an explicit [`Address`] (e.g. pinned to an outbound `IfIdx`).
     pub fn send_on(&self, packets: &[u8], count: usize, addr: Address) -> io::Result<()> {
+        if count > MAX_BATCH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WinDivert send batch count exceeds MAX_BATCH",
+            ));
+        }
         let addresses = [addr; MAX_BATCH];
         self.send_with_addresses(packets, &addresses[..count])
     }
 
     fn send_with_addresses(&self, packets: &[u8], addresses: &[Address]) -> io::Result<()> {
-        // SAFETY: both buffers are readable for the lengths given here.
+        let (packets_len, addr_bytes) = validate_send_buffers(packets.len(), addresses.len())?;
+        // SAFETY: both buffers are readable for the checked lengths given here.
         let done = unsafe {
             (self.0.library.send)(
                 self.0.raw,
                 packets.as_ptr().cast(),
-                packets.len() as u32,
+                packets_len,
                 std::ptr::null_mut(),
                 0,
                 addresses.as_ptr(),
-                size_of_val(addresses) as u32,
+                addr_bytes,
                 std::ptr::null_mut(),
             )
         };
@@ -411,6 +470,62 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" fn stub_open(_: *const u8, _: i32, _: i16, _: u64) -> HANDLE {
+        INVALID_HANDLE_VALUE
+    }
+
+    unsafe extern "C" fn stub_recv(
+        _: HANDLE,
+        _: *mut c_void,
+        _: u32,
+        _: *mut u32,
+        _: u64,
+        _: *mut Address,
+        _: *mut u32,
+        _: *mut c_void,
+    ) -> i32 {
+        panic!("FFI recv must not be called when buffer validation fails");
+    }
+
+    unsafe extern "C" fn stub_send(
+        _: HANDLE,
+        _: *const c_void,
+        _: u32,
+        _: *mut u32,
+        _: u64,
+        _: *const Address,
+        _: u32,
+        _: *mut c_void,
+    ) -> i32 {
+        panic!("FFI send must not be called when batch validation fails");
+    }
+
+    unsafe extern "C" fn stub_shutdown(_: HANDLE, _: i32) -> i32 {
+        1
+    }
+
+    unsafe extern "C" fn stub_set_param(_: HANDLE, _: i32, _: u64) -> i32 {
+        1
+    }
+
+    unsafe extern "C" fn stub_close(_: HANDLE) -> i32 {
+        1
+    }
+
+    fn stub_handle() -> Handle {
+        Handle {
+            library: Library {
+                open: stub_open,
+                recv: stub_recv,
+                send: stub_send,
+                shutdown: stub_shutdown,
+                set_param: stub_set_param,
+                close: stub_close,
+            },
+            raw: INVALID_HANDLE_VALUE,
+        }
+    }
 
     #[test]
     fn addresses_have_the_layout_of_windivert_h() {
@@ -435,5 +550,38 @@ mod tests {
         assert!(denied.to_string().contains("administrator"), "{denied}");
         let blocked = explain(io::Error::from_raw_os_error(ERROR_DRIVER_BLOCKED as i32));
         assert!(blocked.to_string().contains("1275"), "{blocked}");
+    }
+
+    #[test]
+    fn batch_and_buffer_bounds_reject_overflow_and_empty_addresses() {
+        let sender = Sender(stub_handle());
+        let err = sender.send(&[0u8; 40], MAX_BATCH + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err_on = sender
+            .send_on(&[0u8; 40], MAX_BATCH + 1, Address::OUTBOUND)
+            .unwrap_err();
+        assert_eq!(err_on.kind(), io::ErrorKind::InvalidInput);
+        let err_zero = sender.send(&[], 0).unwrap_err();
+        assert_eq!(err_zero.kind(), io::ErrorKind::InvalidInput);
+
+        let receiver = Receiver(stub_handle());
+        let mut buf = [0u8; 64];
+        let err_empty = receiver.recv(&mut buf, &mut []).unwrap_err();
+        assert_eq!(err_empty.kind(), io::ErrorKind::InvalidInput);
+
+        assert_eq!(
+            validate_recv_buffers((u32::MAX as usize) + 1, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_send_buffers((u32::MAX as usize) + 1, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let (_, capped_bytes) = validate_recv_buffers(1500, MAX_BATCH + 10).unwrap();
+        assert_eq!(capped_bytes as usize, MAX_BATCH * size_of::<Address>());
     }
 }

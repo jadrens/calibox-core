@@ -824,6 +824,15 @@ pub struct StreamMuxer {
     accept_tx: mpsc::UnboundedSender<AdtpStream>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MuxTraceSnapshot {
+    pub(crate) fc_headroom: u64,
+    pub(crate) stream_queued_bytes: usize,
+    pub(crate) conn_fc_blocked: bool,
+    pub(crate) stream_fc_blocked: bool,
+    pub(crate) rx_hol_blocked: bool,
+}
+
 impl StreamMuxer {
     pub fn new(
         is_client: bool,
@@ -877,6 +886,52 @@ impl StreamMuxer {
     pub fn set_stream_limits(&mut self, local_max: u64, peer_max: u64) {
         self.local_max_streams = local_max.max(1);
         self.peer_max_streams = peer_max.max(1);
+    }
+
+    /// Snapshot of flow-control headroom and queued send bytes for diagnostic tracing.
+    pub(crate) fn trace_snapshot(&self) -> MuxTraceSnapshot {
+        let conn_avail = self
+            .conn_send_max_offset
+            .saturating_sub(self.conn_send_offset);
+        let mut stream_queued_bytes = 0usize;
+        let mut backlogged_avail = 0u64;
+        let mut has_backlogged = false;
+        let mut open_avail = 0u64;
+        let mut has_open_send = false;
+        let mut rx_hol_blocked = false;
+        for s in self.streams.values() {
+            let st = s.lock().unwrap();
+            if st.conn_closed || st.reset_error.is_some() {
+                continue;
+            }
+            let buf_len = st.send_buf.len();
+            stream_queued_bytes = stream_queued_bytes.saturating_add(buf_len);
+            let stream_win = st.send_peer_max_offset.saturating_sub(st.send_next_offset);
+            if buf_len > 0 {
+                has_backlogged = true;
+                backlogged_avail = backlogged_avail.saturating_add(stream_win);
+            } else if !st.send_fin_sent {
+                has_open_send = true;
+                open_avail = open_avail.max(stream_win);
+            }
+            if !st.reorder.is_empty() && st.recv_max_offset <= st.recv_highwater {
+                rx_hol_blocked = true;
+            }
+        }
+        let fc_headroom = if has_backlogged {
+            conn_avail.min(backlogged_avail)
+        } else if has_open_send {
+            conn_avail.min(open_avail)
+        } else {
+            conn_avail
+        };
+        MuxTraceSnapshot {
+            fc_headroom,
+            stream_queued_bytes,
+            conn_fc_blocked: stream_queued_bytes > 0 && conn_avail == 0,
+            stream_fc_blocked: stream_queued_bytes > 0 && conn_avail > 0 && backlogged_avail == 0,
+            rx_hol_blocked,
+        }
     }
 
     /// True when opening another local stream would exceed the peer's `max_streams`.

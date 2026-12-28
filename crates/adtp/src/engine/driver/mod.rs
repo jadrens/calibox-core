@@ -31,6 +31,7 @@ use super::controller::ModeController;
 use super::liveness::{Liveness, patience};
 use super::opening::Opened;
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
+use super::trace::{ConnTrace, StallInputs, TraceRow};
 use super::types::{
     ConnCommand, ConnectionStats, InboundPkt, MTU_BLACKHOLE_LOSSES, is_msg_too_big,
 };
@@ -152,6 +153,8 @@ pub(super) struct ConnDriver {
     pub(super) packets_sent: u64,
     pub(super) retransmissions: u64,
     pub(super) fec_frames_rejected: u64,
+    pub(super) send_batch_errors: u64,
+    pub(super) trace: Option<Box<ConnTrace>>,
     pub(super) last_stats_sync: Instant,
     pub(super) stats_dirty: bool,
     // Reusable scratch buffers eliminating per-packet heap allocations on TX.
@@ -271,6 +274,8 @@ impl ConnDriver {
             packets_sent: 0,
             retransmissions: 0,
             fec_frames_rejected: 0,
+            send_batch_errors: 0,
+            trace: ConnTrace::from_env(now),
             last_stats_sync: now,
             stats_dirty: false,
             tx_plain_buf: Vec::with_capacity(usize::from(p.mtu_cfg.max).max(1500)),
@@ -298,6 +303,9 @@ impl ConnDriver {
             drv.dial_path(id as u8);
         }
         drv.sync_stats();
+        if drv.trace.is_some() {
+            drv.maybe_trace(now, true);
+        }
         drv
     }
 
@@ -582,6 +590,9 @@ impl ConnDriver {
                 "adtp path MTU fallback"
             );
             self.path.current_mtu = self.path.initial_mtu;
+            if let Some(ref mut tr) = self.trace {
+                tr.interval_mtu_fallback = true;
+            }
         }
     }
 
@@ -602,6 +613,10 @@ impl ConnDriver {
     /// React to a failed carrier send. `EMSGSIZE` means the local path cannot carry the
     /// current packet size at all, so shrink immediately instead of waiting for loss.
     pub(super) fn on_send_error(&mut self, e: &std::io::Error, now: Instant) {
+        self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+        if let Some(ref mut tr) = self.trace {
+            tr.interval_send_err = true;
+        }
         if is_msg_too_big(e) {
             self.fallback_to_initial_mtu(now);
         }
@@ -645,6 +660,9 @@ impl ConnDriver {
             }
             // Flush outbound packets whenever possible
             self.flush_tx().await;
+            if self.trace.is_some() {
+                self.maybe_trace(Instant::now(), false);
+            }
             let fec_tail = self.paths().filter_map(Path::fec_tail_at).min();
             let pacer_deadline = self.paths().filter_map(|p| p.pacer_deadline).min();
             if fec_tail.is_some() || pacer_deadline.is_some() {
@@ -705,6 +723,9 @@ impl ConnDriver {
         }
 
         self.sync_stats();
+        if self.trace.is_some() {
+            self.maybe_trace(Instant::now(), true);
+        }
         self.mux.close_all(self.close_reason);
         if let Some(cb) = self.on_close.take() {
             cb(self.cid);
@@ -811,6 +832,9 @@ impl ConnDriver {
         self.for_each_path(|c| {
             if c.path.is_dead(now) && answering {
                 c.path.set_stalled(now);
+                if let Some(ref mut tr) = c.trace {
+                    tr.interval_path_stalled = true;
+                }
                 c.path_switches += 1;
                 let queued = std::mem::take(&mut c.path.ctrl_queue);
                 for pkt in c.path.arq.abandon_in_flight(now) {
@@ -873,6 +897,9 @@ impl ConnDriver {
         self.mux.gc_closed_streams();
         self.for_each_path(|c| c.note_app_limited(c.max_frame_budget()));
         self.sync_stats();
+        if self.trace.is_some() {
+            self.maybe_trace(now, false);
+        }
     }
 
     /// Make the peer answer if any route still reaches it.
@@ -900,6 +927,9 @@ impl ConnDriver {
     fn on_path_timer(&mut self, now: Instant) {
         // TLP / PTO tail-loss check
         if let Some(probes) = self.path.arq.check_tlp_timeout(now) {
+            if let Some(ref mut tr) = self.trace {
+                tr.note_rto(now, self.path.arq.unanswered_timeouts());
+            }
             if let ModeController::Retransmit { cc, .. } = &mut self.path.ctrl {
                 cc.cancel_resume();
                 self.path.retx_peak = None;
@@ -1119,6 +1149,156 @@ impl ConnDriver {
                 st.cc_algo = Some(*cc_algo);
             }
         }
+    }
+
+    pub(super) fn maybe_trace(&mut self, now: Instant, force: bool) {
+        let Some(ref mut tr) = self.trace else {
+            return;
+        };
+        if !tr.should_emit(now, force) {
+            return;
+        }
+        let id = if self.multi() {
+            paths::schedule(self.paths()).first().map_or(0, |p| p.0)
+        } else {
+            self.path.id
+        };
+        let path = self.paths().find(|p| p.id == id).unwrap_or(&self.path);
+        let mux_snap = self.mux.trace_snapshot();
+        let retx_bytes: usize = self
+            .retransmit_queue
+            .iter()
+            .map(|(f, _)| match f {
+                Frame::Stream { data, .. } => data.len(),
+                _ => 16,
+            })
+            .sum();
+        let dgram_bytes: usize = self.datagram_queue.iter().map(Bytes::len).sum();
+        let repair_bytes: usize = path.pending_repairs.iter().map(|r| r.payload.len()).sum();
+        let tx_queue_bytes = mux_snap
+            .stream_queued_bytes
+            .saturating_add(retx_bytes)
+            .saturating_add(dgram_bytes)
+            .saturating_add(repair_bytes);
+
+        let cwnd_bytes = path.ctrl.cwnd_bytes();
+        let pacing_bps = path.pacer.rate(path.ctrl.pacing_rate_bps());
+        let (
+            bw_est_bps,
+            state,
+            loss_est,
+            repair_ratio,
+            p_fast,
+            p_base,
+            policer_capped,
+            wmax_capped,
+            train_capped,
+        ) = match &path.ctrl {
+            ModeController::Fec {
+                optimizer,
+                last_redundancy_bps,
+                ..
+            } => (
+                optimizer.bw_est_bps().round().max(0.0) as u64,
+                optimizer.trace_state(),
+                optimizer.effective_loss(),
+                f64::from(*last_redundancy_bps) / 10_000.0,
+                optimizer.p_fast_loss(),
+                optimizer.p_base_loss(),
+                optimizer.has_policer_cap(),
+                optimizer.has_wmax_cap(),
+                optimizer.has_train_cap(),
+            ),
+            ModeController::Retransmit { cc, .. } => {
+                let total =
+                    path.arq.total_phys_acked + path.arq.total_fec_recovered + path.arq.total_lost;
+                let arq_loss = if total > 0 {
+                    path.arq.total_lost as f64 / total as f64
+                } else {
+                    0.0
+                };
+                let est = cc.est_loss_rate().unwrap_or(arq_loss);
+                (
+                    cc.est_bw_bps(),
+                    cc.state_name(),
+                    est,
+                    0.0,
+                    est,
+                    arq_loss,
+                    false,
+                    false,
+                    false,
+                )
+            }
+        };
+
+        let in_flight_bytes = path.arq.bytes_in_flight;
+        let pacer_waiting = path.pacer_deadline.is_some();
+        let path_stalled = path.stalled.is_some();
+        let path_doubt = path.doubt.is_some();
+        let app_limited = path.arq.is_app_limited();
+        let path_id = path.id;
+        let srtt_us = path.arq.rtt.srtt_us;
+        let min_rtt_us = path.arq.rtt.min_rtt_us;
+        let packets_recv = path.packets_recv;
+        let packets_lost = path.arq.total_lost;
+        let fec_recovered_peer = path.arq.total_fec_recovered;
+        let batch_errors = self
+            .send_batch_errors
+            .saturating_add(path.link.carrier.aux_batch_errors());
+        let role = if self.is_client { "cli" } else { "srv" };
+        let cid = self.cid;
+        let packets_sent = self.packets_sent;
+        let retransmissions = self.retransmissions;
+
+        let Some(ref mut tr) = self.trace else {
+            return;
+        };
+        let sink = Arc::clone(&tr.sink);
+        let stall_reason = tr.format_reason(
+            now,
+            &StallInputs {
+                mux: mux_snap,
+                tx_queue_bytes,
+                in_flight_bytes,
+                cwnd_bytes,
+                pacer_waiting,
+                path_stalled,
+                path_doubt,
+                app_limited,
+                policer_capped,
+                wmax_capped,
+                train_capped,
+            },
+        );
+        sink.write_row(
+            now,
+            &TraceRow {
+                cwnd_bytes,
+                pacing_bps,
+                bw_est_bps,
+                state,
+                in_flight_bytes,
+                loss_est,
+                repair_ratio,
+                fc_headroom: mux_snap.fc_headroom,
+                tx_queue_bytes,
+                stall_reason,
+                batch_errors,
+                cid,
+                role,
+                path_id,
+                srtt_us,
+                min_rtt_us,
+                p_fast,
+                p_base,
+                packets_sent,
+                packets_recv,
+                packets_lost,
+                retransmissions,
+                fec_recovered_peer,
+            },
+        );
     }
 }
 
@@ -1490,5 +1670,131 @@ mod tests {
             .expect("16-RTT periodic retx save must publish learned path before close");
         assert!(!published.reverse);
         assert!(published.rate >= 4_000_000, "got rate={}", published.rate);
+    }
+
+    struct PartialBatchCarrier {
+        batch_accept: usize,
+        wire_packets: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl PacketCarrier for PartialBatchCarrier {
+        fn max_inner_payload(&self, link_mtu: usize, _is_ipv6: bool) -> usize {
+            link_mtu.saturating_sub(28)
+        }
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("127.0.0.1:40001".parse().unwrap())
+        }
+        fn supports_segments(&self) -> bool {
+            true
+        }
+        fn try_send_segments_count(
+            &self,
+            _dst: SocketAddr,
+            data: &[u8],
+            segment: u16,
+        ) -> std::io::Result<usize> {
+            let seg = usize::from(segment);
+            let mut out = self.wire_packets.lock().unwrap();
+            for chunk in data.chunks(seg).take(self.batch_accept) {
+                out.push(chunk.to_vec());
+            }
+            Ok(self.batch_accept)
+        }
+        fn send_inner<'a>(&'a self, _dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+            self.wire_packets.lock().unwrap().push(packet.to_vec());
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_inner<'a>(&'a self, _buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+            Box::pin(async { std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_batch_carrier_sends_remaining_packets_once_and_counts_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let carrier = Arc::new(PartialBatchCarrier {
+            batch_accept: 2,
+            wire_packets: std::sync::Mutex::new(Vec::new()),
+        });
+        let (mut drv, _s_rx, _d_rx) = make_driver(
+            "198.51.100.40:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        drv.carrier = carrier.clone();
+        drv.path.link.carrier = carrier.clone();
+        drv.path.batch_enabled = true;
+
+        let mut stream = drv.mux.open_stream();
+        stream.write_all(&vec![0xAB; 6_000]).await.unwrap();
+        drv.flush_tx().await;
+
+        let sent_on_wire = carrier.wire_packets.lock().unwrap().len();
+        assert!(
+            sent_on_wire >= 4,
+            "expected >=4 packets, got {sent_on_wire}"
+        );
+        assert_eq!(sent_on_wire, drv.path.arq.in_flight_count());
+        assert_eq!(drv.send_batch_errors, 1);
+    }
+
+    #[test]
+    fn trace_emits_50ms_rows_with_all_required_fields() {
+        use crate::engine::trace::{ConnTrace, TraceSink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "calibox-adtp-trace-test-{}-{}.tsv",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let start = Instant::now();
+        let sink = TraceSink::open_at(&path, start).unwrap();
+        let (mut drv, _s_rx, _d_rx) = make_driver(
+            "198.51.100.41:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        assert!(drv.trace.is_none(), "trace must stay off by default");
+        drv.trace = Some(ConnTrace::with_sink(sink, start));
+
+        // t = 0ms emits initial row; t = 20ms (< 50ms) emits nothing; t = 55ms emits second row.
+        drv.maybe_trace(start, false);
+        drv.maybe_trace(start + Duration::from_millis(20), false);
+        let pn = drv.path.arq.alloc_pn();
+        drv.path.arq.on_packet_sent(SentPacket {
+            pn,
+            sent_at: start,
+            bytes: 1200,
+            ack_eliciting: true,
+            is_pmtud_probe: false,
+            is_fec_repair: false,
+            retx_gen: 0,
+            frames: vec![Frame::Ping],
+        });
+        drv.send_batch_errors = 2;
+        if let Some(ref mut tr) = drv.trace {
+            tr.interval_batch_partial = true;
+            tr.note_rto(start + Duration::from_millis(40), 1);
+        }
+        drv.maybe_trace(start + Duration::from_millis(55), false);
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3, "expected header + 2 rows, got:\n{content}");
+        assert!(lines[0].starts_with("# t_ms\tcwnd\tpacing_bps\tbw_est_bps\tstate\tin_flight\tloss_est\trepair_ratio\tfc_headroom\ttx_queue\tstall_reason\tbatch_errors"));
+        let cols: Vec<&str> = lines[2].split('\t').collect();
+        assert!(cols.len() >= 12);
+        assert_eq!(cols[0], "55");
+        assert!(cols[4].starts_with("FEC:"));
+        assert_eq!(cols[5], "1200");
+        assert!(cols[10].contains("pto1@15ms"));
+        assert!(cols[10].contains("batch_partial"));
+        assert_eq!(cols[11], "2");
     }
 }

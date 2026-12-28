@@ -87,6 +87,13 @@ fn syn_bait_fail_open(node: &Node) -> Option<bool> {
     }
 }
 
+#[cfg(any(all(windows, feature = "tsubasa"), all(test, feature = "tsubasa")))]
+fn wants_tsubasa_windivert_probe(cfg: &Config) -> bool {
+    cfg.outbounds
+        .iter()
+        .any(|node| matches!(node.tsubasa_transport(), Ok(Some("faketcp" | "auto"))))
+}
+
 /// Loads the drivers that the nodes need now, because only then it shows whether Windows lets them
 /// run. If it does not, `config.on-unprivileged` applies.
 #[cfg(windows)]
@@ -109,10 +116,7 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
         .iter()
         .any(|node| syn_bait_fail_open(node).is_some());
     #[cfg(feature = "tsubasa")]
-    let wants_tsubasa_windivert = cfg
-        .outbounds
-        .iter()
-        .any(|node| matches!(node.tsubasa_transport(), Ok(Some("faketcp"))));
+    let wants_tsubasa_windivert = wants_tsubasa_windivert_probe(cfg);
     #[cfg(not(feature = "tsubasa"))]
     let wants_tsubasa_windivert = false;
     if (wants_syn_bait || wants_tsubasa_windivert)
@@ -580,7 +584,17 @@ pub(crate) fn apply_unprivileged_policy(
             }
             if transport == "auto" {
                 mutated = true;
+                let rewrote_look = node.tsubasa_look() == Some("tls");
                 node.set_tsubasa_transport_udp();
+                let look_note = if rewrote_look {
+                    tracing::warn!(
+                        outbound = %node.name,
+                        "tsubasa: changed look from 'tls' to 'quic' when pinning transport=auto to udp"
+                    );
+                    "; changed look from 'tls' to 'quic'"
+                } else {
+                    ""
+                };
                 warnings.push(RuntimeWarning::privilege(
                     "priv.tsubasa_faketcp.auto_udp",
                     "tsubasa-faketcp",
@@ -590,7 +604,7 @@ pub(crate) fn apply_unprivileged_policy(
                     Some("auto".to_owned()),
                     Some("udp".to_owned()),
                     format!(
-                        "outbound '{}' (tsubasa transport: auto) pinned to 'udp' because FakeTCP {client_reason}",
+                        "outbound '{}' (tsubasa transport: auto) pinned to 'udp' because FakeTCP {client_reason}{look_note}",
                         node.name
                     ),
                 ));
@@ -621,7 +635,17 @@ pub(crate) fn apply_unprivileged_policy(
                             port_note = format!(" and remapped port {old_port} -> {new_port}");
                         }
                     }
+                    let rewrote_look = node.tsubasa_look() == Some("tls");
                     node.set_tsubasa_transport_udp();
+                    let look_note = if rewrote_look {
+                        tracing::warn!(
+                            outbound = %node.name,
+                            "tsubasa: changed look from 'tls' to 'quic' on fallback-udp"
+                        );
+                        "; changed look from 'tls' to 'quic'"
+                    } else {
+                        ""
+                    };
                     warnings.push(RuntimeWarning::privilege(
                         "priv.tsubasa_faketcp.fallback_udp",
                         "tsubasa-faketcp",
@@ -631,7 +655,7 @@ pub(crate) fn apply_unprivileged_policy(
                         Some(from_desc),
                         Some(to_desc),
                         format!(
-                            "outbound '{}' degraded from tsubasa 'faketcp' to 'udp'{port_note}",
+                            "outbound '{}' degraded from tsubasa 'faketcp' to 'udp'{port_note}{look_note}",
                             node.name
                         ),
                     ));
@@ -682,6 +706,7 @@ pub(crate) fn apply_unprivileged_policy(
 
             if transport_owned == "auto" {
                 mutated = true;
+                let rewrote_look = inbound.node.tsubasa_look() == Some("tls");
                 inbound.node.set_tsubasa_transport_udp();
                 if caps.net_bind_service || inbound.listen.port() >= 1024 {
                     if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
@@ -697,6 +722,15 @@ pub(crate) fn apply_unprivileged_policy(
                         }
                     }
                 }
+                let look_note = if rewrote_look {
+                    tracing::warn!(
+                        inbound = %inbound.node.name,
+                        "tsubasa: changed look from 'tls' to 'quic' when degrading transport=auto to udp"
+                    );
+                    "; changed look from 'tls' to 'quic'"
+                } else {
+                    ""
+                };
                 warnings.push(RuntimeWarning::privilege(
                     "priv.tsubasa_faketcp.auto_udp",
                     "tsubasa-faketcp",
@@ -706,7 +740,7 @@ pub(crate) fn apply_unprivileged_policy(
                     Some(format!("auto ({})", inbound.listen)),
                     Some(format!("udp ({})", inbound.listen)),
                     format!(
-                        "inbound '{}' (tsubasa transport: auto) serving over UDP only because FakeTCP {srv_reason}",
+                        "inbound '{}' (tsubasa transport: auto) serving over UDP only because FakeTCP {srv_reason}{look_note}",
                         inbound.node.name
                     ),
                 ));
@@ -760,6 +794,7 @@ pub(crate) fn apply_unprivileged_policy(
                         }
                     }
                     inbound.listen.set_port(target_port);
+                    let rewrote_look = inbound.node.tsubasa_look() == Some("tls");
                     inbound.node.set_tsubasa_transport_udp();
                     if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
                         match on_conflict {
@@ -773,6 +808,15 @@ pub(crate) fn apply_unprivileged_policy(
                             PortConflictPolicy::Skip => continue,
                         }
                     }
+                    let look_note = if rewrote_look {
+                        tracing::warn!(
+                            inbound = %inbound.node.name,
+                            "tsubasa: changed look from 'tls' to 'quic' on fallback-udp"
+                        );
+                        "; changed look from 'tls' to 'quic'"
+                    } else {
+                        ""
+                    };
                     warnings.push(RuntimeWarning::privilege(
                         "priv.tsubasa_faketcp.fallback_udp",
                         "tsubasa-faketcp",
@@ -782,7 +826,7 @@ pub(crate) fn apply_unprivileged_policy(
                         Some(format!("faketcp ({old_addr})")),
                         Some(format!("udp ({})", inbound.listen)),
                         format!(
-                            "inbound '{}' degraded from tsubasa 'faketcp' on {old_addr} to 'udp' on {}",
+                            "inbound '{}' degraded from tsubasa 'faketcp' on {old_addr} to 'udp' on {}{look_note}",
                             inbound.node.name, inbound.listen
                         ),
                     ));
@@ -2604,5 +2648,127 @@ route: ['MATCH,direct']
         let err =
             apply_unprivileged_policy(&mut parse_cfg(win_inbound_yaml), &win_admin).unwrap_err();
         assert!(err.to_string().contains("only supported on Linux"), "{err}");
+    }
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn tsubasa_udp_fallback_rewrites_look_tls_to_quic_and_warns() {
+        let mut unpriv_linux = Capabilities::unprivileged(false);
+        unpriv_linux.linux_ftcp_tun = true;
+
+        // 1. Inbound `transport: auto` + `look: tls` degrades to `transport: udp` + `look: quic`.
+        let auto_tls_yaml = r#"
+inbounds:
+  - name: tsu-auto-tls
+    type: tsubasa
+    listen: 127.0.0.1:18443
+    password: example-test-password-1
+    transport: auto
+    look: tls
+outbounds:
+  - name: direct
+    type: direct
+route: ['MATCH,direct']
+"#;
+        let mut cfg_auto = parse_cfg(auto_tls_yaml);
+        let warns_auto = apply_unprivileged_policy(&mut cfg_auto, &unpriv_linux).unwrap();
+        assert_eq!(
+            cfg_auto.inbounds[0].node.tsubasa_transport().unwrap(),
+            Some("udp")
+        );
+        assert_eq!(cfg_auto.inbounds[0].node.tsubasa_look(), Some("quic"));
+        assert!(
+            warns_auto[0]
+                .message
+                .contains("changed look from 'tls' to 'quic'"),
+            "{:?}",
+            warns_auto
+        );
+
+        // 2. Inbound & Outbound `transport: faketcp` + `look: tls` under `fallback-udp`.
+        let fb_tls_yaml = r#"
+config: { on-unprivileged: { adtp-ftcp: fallback-udp } }
+inbounds:
+  - name: tsu-ftcp-in
+    type: tsubasa
+    listen: 127.0.0.1:18444
+    password: example-test-password-2
+    transport: faketcp
+    look: tls
+outbounds:
+  - name: tsu-ftcp-out
+    type: tsubasa
+    server: 198.51.100.10
+    port: 18444
+    password: example-test-password-2
+    transport: faketcp
+    look: tls
+route: ['MATCH,tsu-ftcp-out']
+"#;
+        let mut cfg_fb = parse_cfg(fb_tls_yaml);
+        let warns_fb = apply_unprivileged_policy(&mut cfg_fb, &unpriv_linux).unwrap();
+        assert_eq!(
+            cfg_fb.inbounds[0].node.tsubasa_transport().unwrap(),
+            Some("udp")
+        );
+        assert_eq!(cfg_fb.inbounds[0].node.tsubasa_look(), Some("quic"));
+        assert_eq!(
+            cfg_fb.outbounds[0].tsubasa_transport().unwrap(),
+            Some("udp")
+        );
+        assert_eq!(cfg_fb.outbounds[0].tsubasa_look(), Some("quic"));
+        assert_eq!(warns_fb.len(), 2);
+        assert!(
+            warns_fb
+                .iter()
+                .all(|w| w.message.contains("changed look from 'tls' to 'quic'")),
+            "{:?}",
+            warns_fb
+        );
+        assert_eq!(cfg_fb.outbounds[0].tsubasa_look(), Some("quic"));
+
+        // 3. Explicit invalid `transport: udp` + `look: tls` is rejected at `Config::validate()`.
+        let bad_yaml = r#"
+inbounds:
+  - name: socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: bad-tsu
+    type: tsubasa
+    server: 198.51.100.10
+    port: 443
+    password: example-test-password-3
+    transport: udp
+    look: tls
+route: ['MATCH,bad-tsu']
+"#;
+        assert!(Config::parse(Path::new("/etc/calibox/bad.yaml"), bad_yaml).is_err());
+    }
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn windows_windivert_probe_predicate_includes_auto_and_faketcp() {
+        let make = |transport: &str| {
+            parse_cfg(&format!(
+                r#"
+inbounds:
+  - name: socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: tsu
+    type: tsubasa
+    server: 198.51.100.10
+    port: 443
+    password: example-test-password
+    transport: {transport}
+route: ['MATCH,tsu']
+"#
+            ))
+        };
+        assert!(!wants_tsubasa_windivert_probe(&make("udp")));
+        assert!(wants_tsubasa_windivert_probe(&make("faketcp")));
+        assert!(wants_tsubasa_windivert_probe(&make("auto")));
     }
 }

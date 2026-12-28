@@ -52,7 +52,7 @@ jobs:
     if: ${{ !inputs.run }}
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -99,15 +99,19 @@ jobs:
       - name: Run it on Linux
         if: startsWith(matrix.target, 'linux')
         run: |
-          mkdir run && tar -C run --strip-components=1 -xzf dist/*.tar.gz
-          run/calibox-core -V
-          run/calibox-core --check -c run/linux.yaml
+          for archive in dist/*.tar.gz; do
+            rm -rf run && mkdir run && tar -C run --strip-components=1 -xzf "$archive"
+            run/calibox-core -V
+            run/calibox-core --check -c run/linux.yaml
+          done
       - name: Run it on Windows
         if: startsWith(matrix.target, 'windows')
         run: |
-          mkdir run && (cd run && 7z x ../dist/*.zip > /dev/null)
-          run/calibox-core/calibox-core.exe -V
-          run/calibox-core/calibox-core.exe --check -c run/calibox-core/windows.yaml
+          for archive in dist/*.zip; do
+            rm -rf run && mkdir run && (cd run && 7z x "../$archive" > /dev/null)
+            run/calibox-core/calibox-core.exe -V
+            run/calibox-core/calibox-core.exe --check -c run/calibox-core/windows.yaml
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
@@ -191,7 +195,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          [ "$(ls | wc -l)" = 10 ]
+          [ "$(ls | wc -l)" = 20 ] && [ "$(ls *-noncommercial.* | wc -l)" = 10 ]
           sha256sum * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" .
           cat SHA256SUMS
@@ -202,5 +206,11 @@ jobs:
         run: |
           flags=()
           case "$TAG" in alpha-* | beta-*) flags+=(--prerelease) ;; esac
+          cat > notes.md <<'EOF'
+          | 安装包 / Package | 商业用途 / Commercial use | tsubasa |
+          | --- | --- | --- |
+          | 文件名不带 `-noncommercial` / Without `-noncommercial` in the name | 可以，须遵守 GPL-3.0 / Allowed under the GPL-3.0 | 不含 / Not included |
+          | 文件名带 `-noncommercial` / With `-noncommercial` in the name | **不可以 / Not allowed** | 包含 / Included |
+          EOF
           gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --verify-tag \
-            --title "calibox-core $TAG" --generate-notes "${flags[@]}"
+            --title "calibox-core $TAG" --notes-file notes.md --generate-notes "${flags[@]}"
