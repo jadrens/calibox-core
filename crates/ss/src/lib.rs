@@ -596,25 +596,8 @@ fn build_client(
 ) -> Result<Client> {
     let bind = &upstream.bind;
     check_target(&config.server, config.port)?;
-    let uses_adtp = matches!(config.transport.kind, OrAdtp::Adtp(_));
     check_congestion(&config.transport.kind, &config.tcp_congestion)?;
-    let uot_version = if uses_adtp && config.udp {
-        match &config.udp_over_tcp {
-            UdpOverTcp::Disabled => {
-                if let Some(ver) = config.udp_over_tcp_version {
-                    ensure!(matches!(ver, 1 | 2), "invalid udp-over-tcp version");
-                    Some(ver)
-                } else {
-                    None
-                }
-            }
-            UdpOverTcp::Bool(false) => None,
-            UdpOverTcp::Config(cfg) if !cfg.enabled => None,
-            _ => config.udp_over_tcp.resolve(config.udp_over_tcp_version)?,
-        }
-    } else {
-        config.udp_over_tcp.resolve(config.udp_over_tcp_version)?
-    };
+    let uot_version = config.udp_over_tcp.resolve(config.udp_over_tcp_version)?;
     let (client_plugin, adtp) = match config.transport.kind {
         OrAdtp::Adtp(adtp) => {
             let (server, port) = (&config.server, config.port);
@@ -866,6 +849,106 @@ mod tests {
         assert_eq!(client.peer_addr()?, addr);
         assert_eq!(server.local_addr()?, addr);
         Ok(())
+    }
+
+    #[test]
+    fn adtp_udp_over_tcp_version_alone_does_not_enable_uot() {
+        let ss_key = base64::engine::general_purpose::STANDARD.encode([0x22u8; 16]);
+        let psk = "33".repeat(32);
+
+        let resolve_uot = |extra: serde_json::Value, is_adtp: bool| -> Result<Option<u8>> {
+            let mut obj = serde_json::json!({
+                "server": "127.0.0.1",
+                "port": 443,
+                "cipher": "2022-blake3-aes-128-gcm",
+                "password": ss_key,
+                "allow-udp": true,
+            });
+            if is_adtp {
+                obj["transport"] = serde_json::json!({
+                    "type": "adtp-udp",
+                    "config": { "psk": psk }
+                });
+            }
+            if let Some(map) = extra.as_object() {
+                for (k, v) in map {
+                    obj[k] = v.clone();
+                }
+            }
+            let proxy: Proxy = serde_json::from_value(obj)?;
+            let client = build_client("ss2022", proxy, Upstream::default(), None)?;
+            Ok(client.uot_version)
+        };
+
+        for is_adtp in [true, false] {
+            // Omitted udp-over-tcp + udp-over-tcp-version alone must NOT enable UoT
+            assert_eq!(resolve_uot(serde_json::json!({}), is_adtp).unwrap(), None);
+            assert_eq!(
+                resolve_uot(serde_json::json!({ "udp-over-tcp-version": 1 }), is_adtp).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_uot(serde_json::json!({ "udp-over-tcp-version": 2 }), is_adtp).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_uot(
+                    serde_json::json!({ "udp-over-tcp": false, "udp-over-tcp-version": 2 }),
+                    is_adtp
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_uot(
+                    serde_json::json!({
+                        "udp-over-tcp": { "enabled": false, "version": 1 },
+                        "udp-over-tcp-version": 2
+                    }),
+                    is_adtp
+                )
+                .unwrap(),
+                None
+            );
+
+            // When UoT is enabled, udp-over-tcp-version takes precedence
+            assert_eq!(
+                resolve_uot(serde_json::json!({ "udp-over-tcp": true }), is_adtp).unwrap(),
+                Some(2)
+            );
+            assert_eq!(
+                resolve_uot(
+                    serde_json::json!({ "udp-over-tcp": true, "udp-over-tcp-version": 1 }),
+                    is_adtp
+                )
+                .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                resolve_uot(
+                    serde_json::json!({ "udp-over-tcp": 2, "udp-over-tcp-version": 1 }),
+                    is_adtp
+                )
+                .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                resolve_uot(
+                    serde_json::json!({
+                        "udp-over-tcp": { "enabled": true, "version": 1 },
+                        "udp-over-tcp-version": 2
+                    }),
+                    is_adtp
+                )
+                .unwrap(),
+                Some(2)
+            );
+
+            // Invalid version is rejected even when UoT is disabled
+            assert!(
+                resolve_uot(serde_json::json!({ "udp-over-tcp-version": 3 }), is_adtp).is_err()
+            );
+        }
     }
 }
 
