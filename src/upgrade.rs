@@ -176,7 +176,7 @@ fn fetch_missing_geo(
             }
         }
         result?.persist(geo_destination(&missing.dir, file)?)?;
-        tracing::info!(file, "database installed");
+        tracing::info!("database installed file={file}");
         Ok(())
     };
     let handle = resolver.and_then(|_| tokio::runtime::Handle::try_current().ok());
@@ -194,9 +194,10 @@ fn fetch_missing_geo(
     })
 }
 
-/// The apps look for this line to show the progress. `total` is 0 if it is not known.
+/// The apps look for this line to show the progress. `total` is 0 if it is not known. The values are
+/// in the message, because the log of the API leaves out fields that it does not know.
 fn log_progress(file: &str, received: u64, total: u64) {
-    tracing::info!(file, received, total, "downloading a missing database");
+    tracing::info!("downloading a missing database file={file} received={received} total={total}");
 }
 
 /// Downloads a database next to its destination and checks it.
