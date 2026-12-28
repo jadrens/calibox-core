@@ -3,18 +3,18 @@
 mod config;
 mod dns;
 mod inbound;
-pub mod nat;
 mod outbound;
 mod stack;
 mod tunnel;
 
+pub use calibox_tun::nat;
 pub use config::{InboundConfig, OutboundConfig};
 pub use inbound::prepare;
 pub use outbound::Outbound;
 /// For other tunnels that carry IP packets.
 pub use {
     dns::Names,
-    outbound::{Target, connect, ping},
+    outbound::{Target, connect, of_family, ping},
     stack::Stack,
 };
 

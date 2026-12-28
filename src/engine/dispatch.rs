@@ -425,7 +425,8 @@ impl Dispatcher {
     pub(super) async fn path(&self, mut flow: Flow, network: &'static str) -> Result<Path> {
         ensure!(!flow.target.host.is_empty(), "invalid target");
         let pre = self.prepare_inner(&flow).await?;
-        ensure!(!pre.is_fake_ip, "only the core can reach a Fake-IP");
+        ensure!(!pre.unmapped_fake_ip, "nothing is known about this Fake-IP");
+        let is_fake_ip = pre.is_fake_ip;
         let sniffing = self.routing.load().sniffing;
         let asks = match network {
             "tcp" if sniffing => {
@@ -465,6 +466,8 @@ impl Dispatcher {
         }
         Ok(match self.packet_paths.get(leaf) {
             Some(Path::Tunnel) if network != "tcp" => Path::Handler,
+            // Only the core and the outbounds know the address behind it.
+            Some(Path::Kernel) if is_fake_ip => Path::Handler,
             Some(path) => *path,
             None => Path::Handler,
         })

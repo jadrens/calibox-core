@@ -123,6 +123,8 @@ struct Passing {
     client: SocketAddr,
     source: SocketAddr,
     target: SocketAddr,
+    /// Where the client sends its packets, which can be a Fake-IP.
+    seen: SocketAddr,
     deliver: Deliver,
 }
 
@@ -203,11 +205,13 @@ impl Stack {
             && let Some(passing) = state.passing.get(&to.port())
             && (from, to) == (passing.target, passing.source)
         {
-            let (client, deliver) = (passing.client, passing.deliver.clone());
+            let (client, target, seen) = (passing.client, passing.target, passing.seen);
+            let deliver = passing.deliver.clone();
             let mtu = state.device.mtu as u16;
             drop(state);
             let mut packet = packet.to_vec();
             nat::rewrite_tcp(&mut packet, Side::Destination, to, client);
+            nat::rewrite_tcp(&mut packet, Side::Source, target, seen);
             nat::limit_mss(&mut packet, mtu);
             deliver(packet);
             return;
@@ -389,7 +393,7 @@ impl Stack {
     }
 
     /// Lets the packets of a TCP connection from `client` through, with an address and a port of
-    /// this tunnel.
+    /// this tunnel. The client can send them to another address than `target`.
     pub fn open_packets(
         self: &Arc<Self>,
         source: IpAddr,
@@ -404,6 +408,7 @@ impl Stack {
             client,
             source,
             target,
+            seen: target,
             deliver,
         };
         state.passing.insert(source.port(), passing);
@@ -456,11 +461,21 @@ impl PacketFlow for PassingFlow {
         if state.closed {
             return false;
         }
-        let device = &mut state.device;
+        let State {
+            device, passing, ..
+        } = &mut *state;
+        let Some((_, seen)) = nat::tcp_ends(&packet) else {
+            return true;
+        };
+        let Some(passing) = passing.get_mut(&self.source.port()) else {
+            return false;
+        };
+        passing.seen = seen;
         // TCP sends again what is lost here.
         if packet.len() <= device.mtu
             && device.others.len() < MAX_QUEUE
             && nat::rewrite_tcp(&mut packet, Side::Source, self.client, self.source)
+            && nat::rewrite_tcp(&mut packet, Side::Destination, seen, passing.target)
         {
             nat::limit_mss(&mut packet, device.mtu as u16);
             device.others.push_back(packet);
@@ -468,6 +483,10 @@ impl PacketFlow for PassingFlow {
             self.stack.work.notify_one();
         }
         true
+    }
+
+    fn is_closed(&self) -> bool {
+        self.stack.is_closed()
     }
 }
 

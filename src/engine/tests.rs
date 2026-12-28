@@ -678,8 +678,11 @@ dns:
 outbounds:
   - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
   - {{ name: loopback, type: direct, bind-address: 127.0.0.1 }}
+  - {{ name: tunnel, type: lfp, server: 127.0.0.1, port: 9, uuid: 00000000-0000-4000-8000-000000000001, transport: {{ type: tcp }} }}
 route:
   - DOMAIN,web.example.test,web
+  - DOMAIN,tunnel.example.test,tunnel
+  - DOMAIN,direct.example.test,DIRECT
   - DST-IP-CIDR,127.0.0.2/32,REJECT
   - NETWORK,icmp,loopback
   - MATCH,REJECT
@@ -721,6 +724,22 @@ route:
         // No domain has this address.
         let unmapped = Ipv4Addr::from(u32::from(fake) + 100);
         assert!(ping(unmapped, 3).await.is_err());
+
+        // TCP packets go by the domain, too. Only a tunnel can find the address behind it.
+        let tunnel = resolve_fake_ip(dns_addr, "tunnel.example.test").await?;
+        let direct = resolve_fake_ip(dns_addr, "direct.example.test").await?;
+        assert!(engine.has_tunnels());
+        for (target, path) in [
+            (tunnel, Path::Tunnel),
+            (web, Path::Handler),
+            (direct, Path::Handler),
+            (unmapped, Path::Handler),
+        ] {
+            let source = SocketAddr::from(([172, 17, 20, 101], 40000));
+            let target = Target::new(IpAddr::V4(target), 443);
+            let flow = Flow::new(target, Origin::new("mixed-in", source));
+            assert_eq!(engine.path(&flow, "tcp").await, path);
+        }
         Ok(())
     }
 

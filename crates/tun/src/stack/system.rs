@@ -22,7 +22,9 @@ use super::{
     frag::Reassembler,
     may_be_fragmented,
     nat::{SYN_TIMEOUT, Table},
-    packet_builder, parse, udp_packet, udp_session_limit, write_fragmented, write_slice,
+    packet_builder, parse,
+    passing::{self, Passing},
+    udp_packet, udp_session_limit, write_fragmented, write_slice,
 };
 
 #[derive(Clone, Copy)]
@@ -129,6 +131,7 @@ enum Event {
     Packet(usize),
     Accept(TcpStream, SocketAddr),
     Datagram(SocketAddr, Vec<u8>),
+    Passing(passing::Event),
 }
 
 #[cfg(target_os = "windows")]
@@ -448,12 +451,16 @@ fn rewrite_unfragmented(
     config: &Config,
     v4: Option<&Relay>,
     v6: Option<&Relay>,
+    passing: &mut Passing,
     tcp_map: &mut Table,
     udp_map: &mut Table,
     dispatcher: &Arc<Dispatcher>,
     udp: &mut calibox_transport::udp::Sessions<UdpKey>,
     icmp_tx: &mpsc::Sender<Vec<u8>>,
 ) -> RewrittenPacket {
+    if passing.take(pkt) {
+        return RewrittenPacket::None;
+    }
     let relay = |ip: SocketAddr| {
         if ip.is_ipv4() { v4 } else { v6 }
     };
@@ -590,6 +597,7 @@ fn process_inbound_packet(
     v4: Option<&Relay>,
     v6: Option<&Relay>,
     reassembler: &mut Reassembler,
+    passing: &mut Passing,
     tcp_map: &mut Table,
     udp_map: &mut Table,
     dispatcher: &Arc<Dispatcher>,
@@ -598,20 +606,20 @@ fn process_inbound_packet(
 ) -> RewrittenPacket {
     if !may_be_fragmented(raw) {
         return rewrite_unfragmented(
-            raw, config, v4, v6, tcp_map, udp_map, dispatcher, udp, icmp_tx,
+            raw, config, v4, v6, passing, tcp_map, udp_map, dispatcher, udp, icmp_tx,
         );
     }
     let mut owned = match defragment(raw, reassembler) {
         Some(std::borrow::Cow::Borrowed(_)) => {
             return rewrite_unfragmented(
-                raw, config, v4, v6, tcp_map, udp_map, dispatcher, udp, icmp_tx,
+                raw, config, v4, v6, passing, tcp_map, udp_map, dispatcher, udp, icmp_tx,
             );
         }
         Some(std::borrow::Cow::Owned(buf)) => buf,
         None => return RewrittenPacket::None,
     };
     match rewrite_unfragmented(
-        &mut owned, config, v4, v6, tcp_map, udp_map, dispatcher, udp, icmp_tx,
+        &mut owned, config, v4, v6, passing, tcp_map, udp_map, dispatcher, udp, icmp_tx,
     ) {
         RewrittenPacket::InPlace(out_len) => {
             owned.truncate(out_len);
@@ -675,6 +683,7 @@ pub(super) async fn run(
         });
     }
     let mut reassembler = Reassembler::default();
+    let mut passing = Passing::new(dispatcher.clone());
     let mut tick = interval(Duration::from_secs(10));
     let buf_len = usize::from(mtu).max(1500) + 64;
     let mut buf = vec![0; buf_len];
@@ -690,6 +699,7 @@ pub(super) async fn run(
                 continue;
             }
             result = device.read_packet_vec(&mut buf) => Event::Packet(result.context("read TUN packet")?),
+            event = passing.next() => Event::Passing(event),
             Some(peer) = closed_rx.recv() => {
                 tcp_map.close(peer);
                 continue;
@@ -751,6 +761,7 @@ pub(super) async fn run(
                         v4.as_ref(),
                         v6.as_ref(),
                         &mut reassembler,
+                        &mut passing,
                         &mut tcp_map,
                         &mut udp_map,
                         &dispatcher,
@@ -780,6 +791,37 @@ pub(super) async fn run(
                         Some(next_n) => n = next_n,
                         None => break,
                     }
+                }
+            }
+            Event::Passing(passing::Event::Write(packet)) => {
+                if let Err(error) = write_fragmented(&device, packet, mtu).await {
+                    debug!(%error, "TUN packet write failed");
+                }
+            }
+            Event::Passing(passing::Event::Stack(mut packet)) => {
+                let rewritten = process_inbound_packet(
+                    &mut packet,
+                    &config,
+                    v4.as_ref(),
+                    v6.as_ref(),
+                    &mut reassembler,
+                    &mut passing,
+                    &mut tcp_map,
+                    &mut udp_map,
+                    &dispatcher,
+                    &mut udp,
+                    &icmp_tx,
+                );
+                let packet = match rewritten {
+                    RewrittenPacket::InPlace(len) => {
+                        packet.truncate(len);
+                        packet
+                    }
+                    RewrittenPacket::Owned(packet) => packet,
+                    RewrittenPacket::None => continue,
+                };
+                if let Err(error) = write_fragmented(&device, packet, mtu).await {
+                    debug!(%error, "TUN packet write failed");
                 }
             }
             Event::Accept(stream, peer) => {
@@ -1139,6 +1181,7 @@ mod tests {
             Some(&relay),
             None,
             &mut reassembler,
+            &mut Passing::new(dispatcher.clone()),
             &mut tcp_map,
             &mut udp_map,
             &dispatcher,
@@ -1165,6 +1208,7 @@ mod tests {
                 Some(&relay),
                 None,
                 &mut reassembler,
+                &mut Passing::new(dispatcher.clone()),
                 &mut tcp_map,
                 &mut udp_map,
                 &dispatcher,
@@ -1182,6 +1226,7 @@ mod tests {
             Some(&relay),
             None,
             &mut reassembler,
+            &mut Passing::new(dispatcher.clone()),
             &mut tcp_map,
             &mut udp_map,
             &dispatcher,
@@ -1210,6 +1255,7 @@ mod tests {
                 Some(&relay),
                 None,
                 &mut reassembler,
+                &mut Passing::new(dispatcher.clone()),
                 &mut tcp_map,
                 &mut udp_map,
                 &dispatcher,
@@ -1235,6 +1281,7 @@ mod tests {
             Some(&relay),
             None,
             &mut reassembler,
+            &mut Passing::new(dispatcher.clone()),
             &mut tcp_map,
             &mut udp_map,
             &dispatcher,

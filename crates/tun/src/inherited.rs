@@ -108,8 +108,9 @@ pub fn prepare_fd(
         "inherited TUN started"
     );
     let device = Device::from_owned_fd(fd)?;
-    Ok(Box::pin(stack::run_inherited(
-        device, config, inbound, handler,
+    let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
+    Ok(Box::pin(stack::run_tun(
+        device, config, dispatcher, true, None,
     )))
 }
 

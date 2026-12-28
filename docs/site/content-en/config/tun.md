@@ -73,7 +73,7 @@ Whether to install the routes that send the traffic of this machine to TUN. Defa
 
 **`auto-redirect`**: `boolean`
 
-Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`.
+Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`. When it is on, connections through `lfp` and `wireguard` outbounds do not keep [the TCP fingerprint of the system](/docs/protocols/lfp/#tcp-fingerprint).
 
 **`strict-route`**: `boolean`
 

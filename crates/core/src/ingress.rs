@@ -291,6 +291,9 @@ impl Handler for Tagged {
     ) -> Result<icmp::IcmpEchoReply> {
         self.handler.ping_icmp(self.tag(flow), echo).await
     }
+    fn has_tunnels(&self) -> bool {
+        self.handler.has_tunnels()
+    }
     fn wants_ingress(&self) -> bool {
         self.handler.wants_ingress()
     }

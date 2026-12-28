@@ -166,6 +166,12 @@ pub(crate) fn targets(
     Ok(targets)
 }
 
+/// The first target that packets of `client` can reach without a translation of the IP version.
+pub fn of_family(targets: &[Target], client: SocketAddr) -> Option<Target> {
+    let same = |(_, target): &&Target| target.is_ipv4() == client.is_ipv4();
+    targets.iter().find(same).copied()
+}
+
 /// Tries the targets in order.
 pub async fn connect(stack: &Arc<Stack>, targets: Vec<Target>) -> Result<Stream> {
     let limit = CONNECT_TIMEOUT / targets.len() as u32;
@@ -214,12 +220,12 @@ impl Handler for Outbound {
         flow: Flow,
         deliver: Deliver,
     ) -> Result<Option<Box<dyn PacketFlow>>> {
-        if flow.target.host.ip().is_none() {
-            return Ok(None);
-        }
         let open = self.tunnel().await?;
-        let (source, target) = self.targets(&open, &flow).await?[0];
         let client = flow.origin.client.source;
+        let targets = self.targets(&open, &flow).await?;
+        let Some((source, target)) = of_family(&targets, client) else {
+            return Ok(None);
+        };
         let flow = (open.tunnel.stack).open_packets(source, target, client, deliver)?;
         Ok(Some(Box::new(flow)))
     }

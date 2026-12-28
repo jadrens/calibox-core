@@ -56,6 +56,10 @@ pub type Deliver = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 pub trait PacketFlow: Send + Sync {
     /// Returns `false` if the connection cannot go on.
     fn send(&self, packet: Vec<u8>) -> bool;
+    /// Whether it was closed, although nothing was sent since.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// Counts the packets of a flow that the kernel forwards.
@@ -212,6 +216,10 @@ pub trait Handler: Send + Sync {
         _echo: icmp::IcmpEchoRequest,
     ) -> Result<icmp::IcmpEchoReply> {
         anyhow::bail!("this outbound cannot carry ICMP")
+    }
+    /// Whether [`Self::path`] can give [`Path::Tunnel`]. This is asked for every new connection.
+    fn has_tunnels(&self) -> bool {
+        false
     }
     /// Whether the interface, the DSCP and the mark in [`Origin::ingress`] are of use.
     fn wants_ingress(&self) -> bool {

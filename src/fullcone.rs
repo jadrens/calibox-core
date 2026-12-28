@@ -115,6 +115,9 @@ impl Handler for PacketHandler {
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
         self.engine.ping_icmp(flow, echo).await
     }
+    fn has_tunnels(&self) -> bool {
+        self.engine.has_tunnels()
+    }
     fn wants_ingress(&self) -> bool {
         self.engine.wants_ingress()
     }

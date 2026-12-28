@@ -259,6 +259,9 @@ impl calibox_transport::PacketFlow for CountedPackets {
         }
         sent
     }
+    fn is_closed(&self) -> bool {
+        self.counted.close.is_cancelled() || self.inner.is_closed()
+    }
 }
 
 #[async_trait::async_trait]
@@ -923,11 +926,15 @@ impl Handler for Engine {
         mut flow: Flow,
         deliver: calibox_transport::Deliver,
     ) -> Result<Option<Box<dyn calibox_transport::PacketFlow>>> {
-        // The rules may put a domain there, but the packets are for this address.
+        // The rules may put a domain there, but the packets are for this address. Only the outbound
+        // can find the one behind a Fake-IP.
+        let is_fake_ip = self.dispatcher().prepare(&flow).await?.is_fake_ip;
         let target = flow.target.clone();
         let close = self.flow_close_token();
         let counted = self.count_flow(&mut flow, "tcp", close).await?;
-        flow.target = target;
+        if !is_fake_ip {
+            flow.target = target;
+        }
         let received = counted.meter.clone();
         let deliver: calibox_transport::Deliver = Arc::new(move |packet: Vec<u8>| {
             received.download(packet.len());
@@ -947,6 +954,9 @@ impl Handler for Engine {
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
         ensure!(!self.stats.retired.is_cancelled(), "retired generation");
         self.dispatcher().ping(flow, echo).await
+    }
+    fn has_tunnels(&self) -> bool {
+        (self.packet_paths.values()).any(|path| *path == calibox_transport::Path::Tunnel)
     }
     fn wants_ingress(&self) -> bool {
         self.router.read().uses_ingress()

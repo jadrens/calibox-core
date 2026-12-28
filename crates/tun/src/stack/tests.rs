@@ -611,8 +611,8 @@ async fn dispatcher_from_config_propagates_user_to_flows() {
         user: Some(7),
         ..Config::default()
     };
-    let dispatcher = Dispatcher::from_config("lfp-in".into(), handler.clone(), &config);
-    let service = run_with_dispatcher(device, config, dispatcher);
+    let dispatcher = Dispatcher::from_config("lfp-in".into(), handler.clone(), &config, false);
+    let service = run_tun(device, config, dispatcher, false, None);
 
     let send_recv = async {
         let mut request = Vec::new();

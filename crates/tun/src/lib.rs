@@ -14,12 +14,14 @@ mod inherited;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod nat;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod netlink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod nft;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod outbound;
+pub mod passage;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod redirect;
 #[cfg(target_os = "linux")]
@@ -436,16 +438,16 @@ fn prepare_linux_device(
         endpoint_independent_nat = config.endpoint_independent_nat,
         "TUN started"
     );
-    let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config);
+    let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
     Ok(Box::pin(async move {
         let _routes_guard = routes;
         if let Some(redirect) = redirect {
             tokio::select! {
-                r = stack::run_with_dispatcher(device, config, dispatcher.clone()) => r,
+                r = stack::run_tun(device, config, dispatcher.clone(), false, None) => r,
                 r = redirect.serve(dispatcher) => r,
             }
         } else {
-            stack::run_with_dispatcher(device, config, dispatcher).await
+            stack::run_tun(device, config, dispatcher, false, None).await
         }
     }))
 }
@@ -492,10 +494,11 @@ pub async fn prepare(
             auto_route = config.auto_route,
             "macOS utun started"
         );
+        let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
         Ok(Box::pin(async move {
             let routes = routes;
             tokio::select! {
-                result = stack::run(&device, config, inbound, handler) => result,
+                result = stack::run_tun(&device, config, dispatcher, false, None) => result,
                 () = routes.follow_default_route() => unreachable!("follows until cancelled"),
             }
         }))
@@ -512,10 +515,11 @@ pub async fn prepare(
             auto_route = config.auto_route,
             "Windows Wintun started"
         );
+        let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
         Ok(Box::pin(async move {
             let routes = routes;
             tokio::select! {
-                result = stack::run_windows(&device, config, inbound, handler, if_index) => result,
+                result = stack::run_tun(&device, config, dispatcher, false, Some(if_index)) => result,
                 () = routes.follow_default_route() => unreachable!("follows until cancelled"),
             }
         }))

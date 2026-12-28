@@ -1,6 +1,7 @@
 //! Which packets of a client the kernel forwards, and which have to become connections first.
 use crate::MTU;
-use calibox_transport::{Deliver, Flow, Handler, Origin, PacketCount, PacketFlow, Path};
+use calibox_transport::{Deliver, Flow, Handler, Origin, Path};
+use calibox_tun::passage::{IDLE, Passage};
 use calibox_wireguard::nat::{self, ICMP, ICMPV6, Side, TCP, UDP};
 use parking_lot::Mutex;
 use std::{
@@ -9,27 +10,17 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::{
     sync::mpsc::{self, Receiver, Sender},
     task::AbortHandle,
 };
 
-/// The rules are asked again for a flow that was silent for so long.
-const IDLE: Duration = Duration::from_secs(120);
 const MAX_KNOWN: usize = 8192;
 /// Packets that wait for the stack.
 const QUEUE: usize = 512;
-/// A connection that passes through a tunnel may be silent for so long, as RFC 5382 asks.
-const SILENT: Duration = Duration::from_secs(2 * 60 * 60 + 4 * 60);
-/// The same, once one side has closed it.
-const CLOSING: Duration = Duration::from_secs(4 * 60);
-const RESET: Duration = Duration::from_secs(10);
-const SWEEP: Duration = Duration::from_secs(10);
-const FIN: u8 = 1;
 const SYN: u8 = 2;
-const RST: u8 = 4;
 const ACK: u8 = 16;
 
 /// The sizes for connections that the kernel does not forward.
@@ -65,157 +56,6 @@ struct Known {
     /// The number of the packet that opened a TCP connection.
     syn: Option<u32>,
     used: Instant,
-}
-
-enum Passing {
-    /// With the packet that opens the connection.
-    Opening(Vec<u8>),
-    Open(Box<dyn PacketFlow>),
-    Counted(Box<dyn PacketCount>),
-    /// Silent for too long.
-    Expired,
-    Closed,
-}
-
-/// A flow whose packets stay as they are: they go through the tunnel of an outbound, or the
-/// kernel forwards them and they are only counted.
-pub(crate) struct Passage {
-    passing: Mutex<Passing>,
-    /// When the connection is forgotten.
-    ends: Mutex<Instant>,
-    limit: Mutex<Duration>,
-}
-
-impl Passage {
-    fn new(passing: Passing, limit: Duration) -> Arc<Self> {
-        Arc::new(Self {
-            passing: Mutex::new(passing),
-            ends: Mutex::new(Instant::now() + limit),
-            limit: Mutex::new(limit),
-        })
-    }
-
-    fn count(count: Box<dyn PacketCount>, protocol: u8) -> Arc<Self> {
-        let limit = if protocol == TCP { SILENT } else { IDLE };
-        let passage = Self::new(Passing::Counted(count), limit);
-        tokio::spawn(Self::expire(Arc::downgrade(&passage)));
-        passage
-    }
-
-    async fn expire(passage: Weak<Self>) {
-        loop {
-            tokio::time::sleep(SWEEP).await;
-            let Some(passage) = passage.upgrade() else {
-                return;
-            };
-            if passage.is_over() {
-                return;
-            }
-            if *passage.ends.lock() < Instant::now() {
-                *passage.passing.lock() = Passing::Expired;
-                return;
-            }
-        }
-    }
-
-    fn open(handler: Arc<dyn Handler>, flow: Flow, syn: Vec<u8>, deliver: Deliver) -> Arc<Self> {
-        let passage = Self::new(Passing::Opening(syn), SILENT);
-        let weak = Arc::downgrade(&passage);
-        let seen = weak.clone();
-        let deliver: Deliver = Arc::new(move |packet: Vec<u8>| {
-            if let Some(passage) = seen.upgrade() {
-                passage.saw(&packet);
-                deliver(packet);
-            }
-        });
-        tokio::spawn(async move {
-            let opened = handler.open_packets(flow, deliver).await;
-            let Some(passage) = weak.upgrade() else {
-                return;
-            };
-            let next = match opened {
-                Ok(Some(flow)) => Passing::Open(flow),
-                // The client sends its packet again, and then the stack answers.
-                Ok(None) => Passing::Closed,
-                Err(error) => {
-                    tracing::debug!(%error, "no tunnel for a connection");
-                    Passing::Closed
-                }
-            };
-            let before = std::mem::replace(&mut *passage.passing.lock(), next);
-            if let Passing::Opening(syn) = before {
-                passage.send(&syn);
-            }
-            drop(passage);
-            Self::expire(weak).await;
-        });
-        passage
-    }
-
-    fn saw(&self, packet: &[u8]) {
-        let mut limit = self.limit.lock();
-        if let Some((TCP, start)) = nat::transport(packet)
-            && let Some(flags) = packet.get(start + 13)
-        {
-            if flags & RST != 0 {
-                *limit = RESET;
-            } else if flags & FIN != 0 {
-                *limit = CLOSING.min(*limit);
-            }
-        }
-        *self.ends.lock() = Instant::now() + *limit;
-    }
-
-    /// Returns `false` if the connection is gone.
-    pub(crate) fn send(&self, packet: &[u8]) -> bool {
-        let mut passing = self.passing.lock();
-        match &*passing {
-            Passing::Opening(_) => true,
-            Passing::Open(flow) => {
-                self.saw(packet);
-                let sent = flow.send(packet.to_vec());
-                if !sent {
-                    *passing = Passing::Closed;
-                }
-                sent
-            }
-            Passing::Counted(count) => {
-                self.saw(packet);
-                let goes_on = count.upload(packet.len());
-                if !goes_on {
-                    *passing = Passing::Closed;
-                }
-                goes_on
-            }
-            Passing::Expired | Passing::Closed => false,
-        }
-    }
-
-    /// Counts a packet from the kernel. Returns `false` if the flow was closed.
-    pub(crate) fn received(&self, packet: &[u8]) -> bool {
-        let mut passing = self.passing.lock();
-        if let Passing::Counted(count) = &*passing {
-            self.saw(packet);
-            if !count.download(packet.len()) {
-                *passing = Passing::Closed;
-            }
-        }
-        !matches!(*passing, Passing::Closed)
-    }
-
-    fn is_over(&self) -> bool {
-        matches!(*self.passing.lock(), Passing::Expired | Passing::Closed)
-    }
-
-    /// Whether the rules have to be asked again for the flow. A TCP connection that was closed on
-    /// purpose stays closed.
-    fn is_forgotten(&self, protocol: u8) -> bool {
-        match *self.passing.lock() {
-            Passing::Expired => true,
-            Passing::Closed => protocol != TCP,
-            _ => false,
-        }
-    }
 }
 
 /// The flows of one tunnel that are counted, for the packets that the kernel sends back.
@@ -517,6 +357,8 @@ mod tests {
     use super::*;
     use anyhow::{Result, bail};
     use calibox_transport::Stream;
+    use calibox_transport::{PacketCount, PacketFlow};
+    use std::time::Duration;
 
     /// Only port 80 and pings are for the kernel. Notes what it was asked.
     #[derive(Default)]
@@ -758,26 +600,5 @@ mod tests {
         let ping = packet(ICMP, 0, &[8, 0, 0, 0, 0, 9, 0, 1]);
         let way = flows.way(&ping, SOURCE.into(), TARGET.into()).await;
         assert!(matches!(way, Way::Kernel(None)));
-    }
-
-    #[test]
-    fn forgets_closed_connections_sooner() {
-        let passage = Passage {
-            passing: Mutex::new(Passing::Closed),
-            ends: Mutex::new(Instant::now()),
-            limit: Mutex::new(SILENT),
-        };
-        for (flags, limit) in [
-            (ACK, SILENT),
-            (FIN | ACK, CLOSING),
-            (ACK, CLOSING),
-            (RST, RESET),
-            (FIN | ACK, RESET),
-        ] {
-            passage.saw(&tcp(22, flags));
-            assert_eq!(*passage.limit.lock(), limit);
-            let left = passage.ends.lock().duration_since(Instant::now());
-            assert!(left <= limit && left > limit - Duration::from_secs(5));
-        }
     }
 }

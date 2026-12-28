@@ -19,9 +19,9 @@ use tokio::{
 
 use super::{Config, Dispatcher, PacketDevice, run_with_mode, tcp::Clock};
 
-struct MemDevice {
-    rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+pub(super) struct MemDevice {
+    pub(super) rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    pub(super) tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl PacketDevice for MemDevice {

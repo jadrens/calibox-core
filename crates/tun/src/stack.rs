@@ -14,6 +14,7 @@ use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 pub(crate) mod frag;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod nat;
+mod passing;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod system;
 mod tcp;
@@ -36,7 +37,11 @@ use tokio::{
 use tracing::debug;
 
 #[cfg(test)]
+mod passing_tests;
+#[cfg(test)]
 mod portable_tests;
+#[cfg(test)]
+use portable_tests::MemDevice;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -82,6 +87,8 @@ pub(crate) struct Dispatcher {
     tcp_limit: usize,
     relay_buffer_size: usize,
     last_overflow: std::sync::Mutex<Option<Instant>>,
+    /// Whether packets may go through the tunnel of an outbound as they are.
+    passes: bool,
 }
 
 pub(super) enum Incoming<'a> {
@@ -241,6 +248,7 @@ impl Dispatcher {
             tcp_slots: Arc::new(Semaphore::new(slots)),
             icmp_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_ICMP)),
             last_overflow: Default::default(),
+            passes: false,
         }
     }
 
@@ -248,9 +256,11 @@ impl Dispatcher {
         inbound: String,
         handler: Arc<dyn Handler>,
         config: &Config,
+        passes: bool,
     ) -> Arc<Self> {
+        let new = Self::new(inbound, handler, config.max_tcp_sessions);
         Arc::new(
-            Self::new(inbound, handler, config.max_tcp_sessions)
+            Self { passes, ..new }
                 .with_user(config.user)
                 .with_relay_buffer_size(config.relay_buffer_size)
                 .with_icmp_concurrency(config.icmp_concurrency),
@@ -499,73 +509,38 @@ fn udp_packet(source: SocketAddr, target: SocketAddr, reply: &[u8]) -> Result<Ve
 }
 
 /// Runs the stack on any source of IP packets. Only the `smoltcp` stack works without a real
-/// interface. Reads must be cancellation safe.
+/// interface. Reads must be cancellation safe. Every connection ends here.
 pub async fn run(
     device: impl PacketDevice,
     config: Config,
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
-    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
-    run_with_dispatcher(device, config, dispatcher).await
+    let dispatcher = Dispatcher::from_config(inbound, handler, &config, false);
+    run_tun(device, config, dispatcher, false, None).await
 }
 
-pub(crate) async fn run_with_dispatcher(
+pub(crate) async fn run_tun(
     device: impl PacketDevice,
     config: Config,
     dispatcher: Arc<Dispatcher>,
+    inherited_fd: bool,
+    win_if_index: Option<u32>,
 ) -> Result<()> {
-    run_with_mode(
-        device,
-        config,
-        dispatcher,
-        false,
-        tcp::Clock::Monotonic,
-        None,
-    )
-    .await
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) async fn run_inherited(
-    device: impl PacketDevice,
-    config: Config,
-    inbound: String,
-    handler: Arc<dyn Handler>,
-) -> Result<()> {
-    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
-    run_with_mode(
-        device,
-        config,
-        dispatcher,
-        true,
-        tcp::Clock::Monotonic,
-        None,
-    )
-    .await
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) async fn run_windows(
-    device: impl PacketDevice,
-    config: Config,
-    inbound: String,
-    handler: Arc<dyn Handler>,
-    if_index: u32,
-) -> Result<()> {
-    let dispatcher = Dispatcher::from_config(inbound, handler, &config);
+    let clock = tcp::Clock::Monotonic;
     run_inner(
         device,
         config,
         dispatcher,
-        false,
-        Some(if_index),
-        tcp::Clock::Monotonic,
+        inherited_fd,
+        win_if_index,
+        clock,
         None,
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_with_mode<D: PacketDevice>(
     device: D,
     config: Config,
@@ -652,6 +627,7 @@ async fn run_inner<D: PacketDevice>(
     let mut frag_tick = interval(Duration::from_secs(10));
     let mut buf = vec![0; usize::from(mtu).max(1500) + 64];
     let mut egress_batch: Vec<Vec<u8>> = Vec::with_capacity(MAX_PACKET_BATCH);
+    let mut passing = passing::Passing::new(dispatcher.clone());
 
     loop {
         let next_tcp_delay = tcp_stack.poll_egress(&mut egress_batch);
@@ -690,6 +666,7 @@ async fn run_inner<D: PacketDevice>(
                         &buf[..n],
                         config.forward_icmp,
                         &mut reassembler,
+                        &mut passing,
                         &tcp_stack,
                         &dispatcher,
                         &mut tcp,
@@ -707,6 +684,21 @@ async fn run_inner<D: PacketDevice>(
                     }
                 }
             }
+            event = passing.next() => match event {
+                passing::Event::Write(packet) => egress_batch.push(packet),
+                passing::Event::Stack(packet) => handle_inbound_packet(
+                    &packet,
+                    config.forward_icmp,
+                    &mut reassembler,
+                    &mut passing,
+                    &tcp_stack,
+                    &dispatcher,
+                    &mut tcp,
+                    &mut udp,
+                    &icmp_tx,
+                    &mut egress_batch,
+                ),
+            },
             Some(result) = tcp.join_next() => {
                 match result {
                     Ok(Err(_)) => debug!("TUN TCP connection failed"),
@@ -742,6 +734,7 @@ fn handle_inbound_packet(
     raw: &[u8],
     forward_icmp: ForwardIcmp,
     reassembler: &mut frag::Reassembler,
+    passing: &mut passing::Passing,
     tcp_stack: &Arc<tcp::TcpStack>,
     dispatcher: &Arc<Dispatcher>,
     tcp_tasks: &mut JoinSet<Result<()>>,
@@ -752,6 +745,9 @@ fn handle_inbound_packet(
     let Some(bytes) = defragment(raw, reassembler) else {
         return;
     };
+    if passing.take(&bytes) {
+        return;
+    }
     match parse(&bytes, forward_icmp) {
         Some(Incoming::Tcp {
             source,

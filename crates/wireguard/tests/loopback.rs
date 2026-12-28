@@ -631,6 +631,33 @@ async fn passes_packets_of_other_connections() {
     // It confirms the first packet.
     assert_eq!(answer[28..32], [0, 0, 0, 2]);
 
+    assert!(!passing.is_closed());
+    // The client can use another address, such as a Fake-IP. It never sees the real one.
+    let fake: SocketAddrV4 = "198.18.0.7:80".parse().unwrap();
+    let client: SocketAddrV4 = "10.213.0.2:40001".parse().unwrap();
+    let flow = Flow::new(SocketAddr::from(target), Origin::new("test", client.into()));
+    let (sender, mut delivered) = mpsc::unbounded_channel();
+    let deliver: Deliver = Arc::new(move |packet| drop(sender.send(packet)));
+    let other = outbound.open_packets(flow, deliver).await.unwrap().unwrap();
+    assert!(other.send(syn(client, fake)));
+    let answer = timeout(Duration::from_secs(5), delivered.recv());
+    let answer = answer.await.unwrap().unwrap();
+    let ends = calibox_wireguard::nat::tcp_ends(&answer).unwrap();
+    assert_eq!(ends, (fake.into(), client.into()));
+    assert_eq!(answer[33] & 0x12, 0x12);
+    let sum = |data: &[u8]| {
+        let words = data
+            .chunks(2)
+            .map(|word| u32::from(word[0]) << 8 | u32::from(*word.get(1).unwrap_or(&0)));
+        let sum: u32 = words.sum();
+        (sum & 0xffff) + (sum >> 16)
+    };
+    assert_eq!(sum(&answer[..20]), 0xffff);
+    let len = answer.len() as u16 - 20;
+    let pseudo = [&answer[12..20], &[0, 6], &len.to_be_bytes()].concat();
+    assert_eq!(sum(&[&pseudo[..], &answer[20..]].concat()), 0xffff);
+
     outbound.on_network_changed();
+    assert!(passing.is_closed());
     assert!(!passing.send(syn(client, target)));
 }

@@ -75,7 +75,7 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 **`auto-redirect`**: `boolean`
 
-是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．
+是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．启用后，经 `lfp` 和 `wireguard` 出站的连接不再保留[系统的 TCP 指纹](/docs/protocols/lfp/#tcp-zhi-wen)．
 
 **`strict-route`**: `boolean`
 
