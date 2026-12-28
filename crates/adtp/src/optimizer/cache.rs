@@ -272,7 +272,7 @@ impl PathProfileCache {
     }
 
     pub(crate) fn resume_fec(&self, ip: IpAddr, optimizer: &mut UtilityOptimizer) -> bool {
-        let normal = optimizer.startup == Startup::Normal;
+        let normal = optimizer.pacing.startup == Startup::Normal;
         self.lookup(ip, Instant::now(), normal)
             .is_some_and(|(profile, full)| optimizer.seed_trial(&profile, full))
     }
@@ -324,7 +324,7 @@ impl PathProfileCache {
                 ip,
                 profile,
                 Instant::now(),
-                optimizer.stable_rtts >= 3,
+                optimizer.bw.stable_rtts >= 3,
                 None,
             );
         }
@@ -349,7 +349,7 @@ impl PathProfileCache {
                 ip,
                 profile,
                 Instant::now(),
-                optimizer.stable_rtts >= 3,
+                optimizer.bw.stable_rtts >= 3,
                 Some(delta),
             );
         }

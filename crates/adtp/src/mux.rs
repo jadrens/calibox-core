@@ -1395,6 +1395,30 @@ impl StreamMuxer {
         staged.iter().any(sendable)
     }
 
+    /// True if any open stream has queued bytes blocked by connection or stream flow control.
+    pub fn is_flow_control_blocked(&self) -> bool {
+        let conn_avail = self
+            .conn_send_max_offset
+            .saturating_sub(self.conn_send_offset);
+        let blocked = |id: &u64| {
+            self.streams.get(id).is_some_and(|s| {
+                let st = s.lock().unwrap();
+                !st.conn_closed
+                    && st.reset_error.is_none()
+                    && !st.send_buf.is_empty()
+                    && (conn_avail == 0 || st.sendable_bytes() == 0)
+            })
+        };
+        if self.drr_queue.iter().any(blocked) {
+            return true;
+        }
+        if !self.ready.has_staged.load(Ordering::Acquire) {
+            return false;
+        }
+        let staged = self.ready.staged.lock().unwrap().clone();
+        staged.iter().any(blocked)
+    }
+
     /// Mark all streams as closed and wake all pending readers/writers.
     pub fn close_all(&mut self, reason: &'static str) {
         for s in self.streams.values() {
