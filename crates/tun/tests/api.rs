@@ -34,6 +34,7 @@ fn public_contract() {
         auto_route_lan,
         route_exclude_address,
         exclude_interface,
+        include_interface,
         exclude_uid,
         exclude_uid_range,
         routing_mark,
@@ -50,6 +51,7 @@ fn public_contract() {
         dns_enabled,
         dns_hijack,
         fake_ip_ranges,
+        allow_lan,
     } = config;
     assert_eq!(file_descriptor, None);
     assert_eq!(tcp_buffer_size, None);
@@ -60,6 +62,8 @@ fn public_contract() {
     assert!(!dns_enabled);
     assert!(!dns_hijack);
     assert!(fake_ip_ranges.is_empty());
+    assert!(!allow_lan);
+    assert!(include_interface.is_empty());
     assert_eq!(mtu, 1420);
     assert!(!auto_route);
     assert!(!auto_redirect);
@@ -166,11 +170,28 @@ fn supported_stacks_and_validation() {
         "auto-redirect": true,
         "strict-route": true,
         "exclude-interface": ["ap0", "wlan0"],
+        "include-interface": ["docker0", "virbr0"],
         "exclude-uid": [1000],
         "exclude-uid-range": ["2000:2010"]
     }))
     .unwrap();
     assert!(ok_excl.addresses().is_ok());
+
+    // include-interface requires auto-redirect and must not overlap exclude-interface
+    let bad_incl_no_redir: Config = serde_json::from_value(json!({
+        "auto-route": true,
+        "include-interface": ["docker0"]
+    }))
+    .unwrap();
+    assert!(bad_incl_no_redir.addresses().is_err());
+
+    let bad_incl_overlap: Config = serde_json::from_value(json!({
+        "auto-redirect": true,
+        "include-interface": ["docker0"],
+        "exclude-interface": ["docker0"]
+    }))
+    .unwrap();
+    assert!(bad_incl_overlap.addresses().is_err());
 
     for (raw, expected) in [
         ("blackhole", ForwardIcmp::Blackhole),

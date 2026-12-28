@@ -161,6 +161,7 @@ fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
         || opts.auto_route_lan
         || !opts.route_exclude_address.is_empty()
         || !opts.exclude_interface.is_empty()
+        || !opts.include_interface.is_empty()
         || !opts.exclude_uid.is_empty()
         || !opts.exclude_uid_range.is_empty()
 }
@@ -172,6 +173,7 @@ fn clear_host_managed_tun_routing(opts: &mut calibox_tun::Config) {
     opts.auto_route_lan = false;
     opts.route_exclude_address.clear();
     opts.exclude_interface.clear();
+    opts.include_interface.clear();
     opts.exclude_uid.clear();
     opts.exclude_uid_range.clear();
 }

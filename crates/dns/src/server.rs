@@ -514,10 +514,25 @@ impl Resolver {
         ensure!(data.len() <= 4096, "oversized DNS request");
         match self.exchange_inner(&data, udp).await {
             Ok(response) => Ok(response),
-            Err(error) if error.is::<crate::Retired>() => Err(error),
-            Err(error) => match failure_response(&data) {
+            Err(ExchangeFailure::Retired(error)) => Err(error),
+            Err(ExchangeFailure::Decode(error)) => match formerr_response(&data) {
                 Some(response) => {
-                    tracing::debug!(%error, "DNS request failed; answering with an error response");
+                    tracing::debug!(%error, "DNS request malformed; answering with FORMERR");
+                    Ok(response)
+                }
+                None => Err(error),
+            },
+            Err(ExchangeFailure::Busy(error)) => match failure_response(&data) {
+                Some(response) => {
+                    tracing::debug!(%error, "DNS resolver busy; answering with an error response");
+                    Ok(response)
+                }
+                None => Err(error),
+            },
+            Err(ExchangeFailure::Respond(request, error)) => match servfail(&request).to_vec().ok()
+            {
+                Some(response) => {
+                    tracing::debug!(%error, "DNS request failed; answering with SERVFAIL");
                     Ok(response)
                 }
                 None => Err(error),
@@ -525,14 +540,28 @@ impl Resolver {
         }
     }
 
-    async fn exchange_inner(&self, data: &[u8], udp: bool) -> Result<Vec<u8>> {
-        let permit = timeout(QUERY_PERMIT_TIMEOUT, self.queries.clone().acquire_owned())
-            .await
-            .context("DNS query concurrency limit timed out")??;
+    async fn exchange_inner(
+        &self,
+        data: &[u8],
+        udp: bool,
+    ) -> std::result::Result<Vec<u8>, ExchangeFailure> {
+        let permit = match timeout(QUERY_PERMIT_TIMEOUT, self.queries.clone().acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(err)) => return Err(ExchangeFailure::Busy(err.into())),
+            Err(_) => {
+                return Err(ExchangeFailure::Busy(anyhow::anyhow!(
+                    "DNS query concurrency limit timed out"
+                )));
+            }
+        };
+        let request = match crate::decode_dns_message(data) {
+            Ok(req) => req,
+            Err(err) => return Err(ExchangeFailure::Decode(err)),
+        };
         let resolver = self.clone();
-        let fut = async move {
+        let fut = async {
             let _permit = permit;
-            let request = Message::from_vec(data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
             let mut response = resolver.respond(&request).await?;
             let name = request
@@ -544,9 +573,15 @@ impl Resolver {
             }
             encode_response(response, limit)
         };
-        timeout(self.upstream.total_timeout().max(EXCHANGE_TIMEOUT), fut)
-            .await
-            .context("DNS exchange timed out")?
+        match timeout(self.upstream.total_timeout().max(EXCHANGE_TIMEOUT), fut).await {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) if err.is::<crate::Retired>() => Err(ExchangeFailure::Retired(err)),
+            Ok(Err(err)) => Err(ExchangeFailure::Respond(Box::new(request), err)),
+            Err(_) => Err(ExchangeFailure::Respond(
+                Box::new(request),
+                anyhow::anyhow!("DNS exchange timed out"),
+            )),
+        }
     }
 
     async fn respond(&self, request: &Message) -> Result<Message> {
@@ -886,21 +921,83 @@ fn sanitize_upstream_response(resolver: &Resolver, response: &mut Message) {
     }
 }
 
-/// Builds an error response for a request that could not be processed.
-/// Returns `None` when the datagram is not a DNS query at all.
-pub(crate) fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
+enum ExchangeFailure {
+    Retired(anyhow::Error),
+    Decode(anyhow::Error),
+    Busy(anyhow::Error),
+    Respond(Box<Message>, anyhow::Error),
+}
+
+fn copy_questions_no_ptr(data: &[u8], qdcount: u16) -> Option<Vec<u8>> {
+    if qdcount == 0 {
+        return Some(Vec::new());
+    }
+    if qdcount > 16 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = 0usize;
+    for _ in 0..qdcount {
+        let mut qname_bytes = 0usize;
+        loop {
+            let &len = data.get(pos)?;
+            if len & 0xc0 != 0 {
+                return None;
+            }
+            pos += 1;
+            qname_bytes += 1 + usize::from(len);
+            if qname_bytes > 255 {
+                return None;
+            }
+            if len == 0 {
+                break;
+            }
+            labels += 1;
+            if labels > 128 {
+                return None;
+            }
+            pos = pos.checked_add(usize::from(len))?;
+            if pos > data.len() {
+                return None;
+            }
+        }
+        pos = pos.checked_add(4)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    Some(data[12..pos].to_vec())
+}
+
+fn formerr_response(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 || data[2] & 0x80 != 0 {
         return None;
     }
-    if let Ok(request) = Message::from_vec(data) {
-        return servfail(&request).to_vec().ok();
-    }
-    // Unparseable body: header-only FORMERR echoing ID, opcode and RD.
     let mut response = vec![0u8; 12];
     response[..2].copy_from_slice(&data[..2]);
     response[2] = 0x80 | (data[2] & 0x79);
     response[3] = 0x80 | 1;
     Some(response)
+}
+
+pub(crate) fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || data[2] & 0x80 != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]);
+    if crate::validate_dns_wire_counts(data).is_ok()
+        && let Some(qsec) = copy_questions_no_ptr(data, qdcount)
+    {
+        let mut response = Vec::with_capacity(12 + qsec.len());
+        response.extend_from_slice(&data[..2]);
+        response.push(0x80 | (data[2] & 0x79));
+        response.push(0x80 | 2);
+        response.extend_from_slice(&qdcount.to_be_bytes());
+        response.extend_from_slice(&[0; 6]);
+        response.extend_from_slice(&qsec);
+        return Some(response);
+    }
+    formerr_response(data)
 }
 
 /// The response if `dns-filter` rejected every answer. Other errors are returned.
@@ -1025,6 +1122,9 @@ pub async fn prepare(
 
 async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Result<()> {
     let mut buf = [0; 4096];
+    let udp_inflight = Arc::new(Semaphore::new(
+        resolver.max_concurrent.saturating_mul(4).max(64),
+    ));
     loop {
         let resolver = resolver.clone();
         tokio::select! {
@@ -1037,9 +1137,14 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
                     }
                     Err(error) => return Err(error.into()),
                 };
+                let Ok(udp_permit) = udp_inflight.clone().try_acquire_owned() else {
+                    tracing::debug!(%addr, "dropping DNS UDP request: in-flight queue full");
+                    continue;
+                };
                 let bytes = buf[..n].to_vec();
                 let socket = udp.clone();
                 tokio::spawn(async move {
+                    let _udp_permit = udp_permit;
                     match resolver.exchange_udp(bytes).await {
                         Ok(response) => {
                             let _ = socket.send_to(&response, addr).await;
@@ -1292,5 +1397,78 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_bounds_tests {
+    use super::*;
+    use hickory_proto::{op::Query, rr::Name};
+    use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_resolver_returns_servfail_with_question_and_rejects_inflated_headers()
+    -> Result<()> {
+        let cfg = serde_json::from_value(json!({
+            "hosts": { "enable": true, "entries": { "busy.example.test": "192.0.2.55" } },
+            "fake-ip": { "mode": "sequential" }
+        }))?;
+        let resolver = Resolver::new(cfg, "")?;
+
+        let mut req = Message::new();
+        req.set_id(0x7a7b)
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .add_query(Query::query(
+                Name::from_ascii("busy.example.test.")?,
+                RecordType::A,
+            ));
+        let wire = req.to_vec()?;
+
+        // 1. Hold all query permits so exchange_udp hits the unparsed busy path;
+        //    response must be SERVFAIL echoing the original question.
+        let held = resolver
+            .queries
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_QUERIES as u32)
+            .await?;
+        let busy_raw = resolver.exchange_udp(wire.clone()).await?;
+        let busy_msg = Message::from_vec(&busy_raw)?;
+        assert_eq!(busy_msg.id(), 0x7a7b);
+        assert_eq!(busy_msg.message_type(), MessageType::Response);
+        assert_eq!(busy_msg.response_code(), ResponseCode::ServFail);
+        assert_eq!(busy_msg.queries(), req.queries());
+        drop(held);
+
+        // 2. 12-byte header claiming 0xFFFF records in every section is rejected before decoding
+        //    and answered with a 12-byte FORMERR.
+        let mut inflated = vec![0u8; 12];
+        inflated[0..2].copy_from_slice(&[0x11, 0x22]);
+        inflated[4..12].copy_from_slice(&[0xff; 8]);
+        assert!(crate::decode_dns_message(&inflated).is_err());
+        let resp = resolver.exchange_udp(inflated).await?;
+        assert_eq!(resp.len(), 12);
+        assert_eq!(resp[3] & 0x0f, 1);
+
+        // 3. Intact question section followed by a truncated additional record is unparseable
+        //    and must return FORMERR rather than SERVFAIL.
+        let mut trailing_bad = wire.clone();
+        trailing_bad[10..12].copy_from_slice(&1u16.to_be_bytes());
+        trailing_bad.extend_from_slice(&[0x00, 0x00, 0x29]);
+        let bad_resp = resolver.exchange_udp(trailing_bad).await?;
+        assert_eq!(bad_resp.len(), 12);
+        assert_eq!(bad_resp[3] & 0x0f, 1);
+
+        // 4. Compression pointer in question section on the unparsed fallback path falls back to FORMERR.
+        let mut ptr_pkt = vec![0u8; 18];
+        ptr_pkt[0..2].copy_from_slice(&[0x33, 0x44]);
+        ptr_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        ptr_pkt[12] = 0xc0;
+        ptr_pkt[13] = 0x0c;
+        let resp_ptr = failure_response(&ptr_pkt).expect("response");
+        assert_eq!(resp_ptr.len(), 12);
+        assert_eq!(resp_ptr[3] & 0x0f, 1);
+        Ok(())
     }
 }

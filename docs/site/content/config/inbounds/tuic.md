@@ -40,9 +40,11 @@ inbounds:
     # zero-rtt-handshake: false                 # 使用 0-RTT．默认：false
     # heartbeat: 10s                            # 保活间隔．默认：10s
     # idle-timeout: 30s                         # 连接空闲多久后关闭．默认：30s
+    # keep-alive-period: 0s                     # QUIC 传输层保活间隔（0 关闭）．默认：关闭
     # stream-receive-window: 8MiB               # 单个流的接收窗口．默认：8MiB
     # connection-receive-window: 20MiB          # 整个连接的接收窗口．默认：20MiB
     # max-concurrent-streams: 1024              # 对端可同时打开的流数．默认：1024
+    # initial-packet-size: 1200                 # QUIC 初始包长（字节，最小 1200）．默认：1200
     # disable-path-mtu-discovery: false         # 不探测更大的包长．默认：false
 
     tls:                                          # 必填
@@ -104,6 +106,10 @@ QUIC 拥塞控制算法．可选值为 `cubic`、`bbr` 和 `new_reno`，默认�
 
 连接空闲多久后关闭．默认为 `30s`．
 
+**`keep-alive-period`**: `integer` | `string`
+
+QUIC 传输层保活间隔．可选，省略或设为 `0` 时关闭．整数表示秒，也可以写成 `500ms`、`30s` 或 `1m`．
+
 **`stream-receive-window` / `connection-receive-window`**: `integer` | `string`
 
 单个流和整个连接的接收窗口．默认为 `8MiB` 和 `20MiB`．可以填写字节数，也可以写成 `8MiB`．
@@ -111,6 +117,10 @@ QUIC 拥塞控制算法．可选值为 `cubic`、`bbr` 和 `new_reno`，默认�
 **`max-concurrent-streams`**: `integer`
 
 对端可以同时打开的流数．默认为 `1024`．
+
+**`initial-packet-size`**: `integer`
+
+QUIC 初始数据包大小（字节），小于 `1200` 时按 `1200` 处理．可选，省略时使用默认值 `1200`．
 
 **`disable-path-mtu-discovery`**: `boolean`
 

@@ -614,7 +614,7 @@ mod map_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_reads_accepted_interface_lazily_and_invalidates_on_network_change() {
-        use crate::{Origin, Path, Target};
+        use crate::{Origin, Target};
         use std::sync::Mutex;
         use tokio::net::{TcpListener, TcpStream};
         use windows_sys::Win32::NetworkManagement::{

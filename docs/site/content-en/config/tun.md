@@ -26,7 +26,8 @@ proxy:
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
     # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
-    # exclude-interface: ['docker0']                  # Interfaces that bypass TUN. Default: []
+    # exclude-interface: ['ap0']                      # Interfaces that bypass TUN. Default: []
+    # include-interface: ['docker0']                  # Bridges redirected when allow-lan is off. Default: []
     # exclude-uid: [1001]                             # Users that bypass TUN. Default: []
     # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
     # routing-mark: 2026                              # Mark of the core's own sockets, 1-2147483647. Default: 2026
@@ -90,7 +91,11 @@ Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be
 
 **`exclude-interface`**: `list of strings`
 
-Interfaces whose traffic bypasses TUN, such as `docker0` or `ap0`. Default value is `[]`.
+Interfaces whose traffic bypasses TUN, such as `ap0`. Default value is `[]`. Must not overlap with `include-interface`.
+
+**`include-interface`**: `list of strings`
+
+Additional ingress interfaces (such as container or VM bridges like `docker0`, `cni0` or `virbr0`) whose forwarded TCP traffic is accepted by `auto-redirect` in `prerouting` when `allow-lan` is off. Default value is `[]`. Requires `auto-redirect`; Linux and Android only. To accept forwarded traffic on all non-excluded LAN interfaces, bind a local proxy inbound to a non-loopback address or enable `allow-lan` through the API.
 
 **`exclude-uid`**: `list of integers`
 
@@ -168,7 +173,7 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | Reserved | `nop` |
 
-- `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. The `dns.fake-ip` ranges are never excluded.
+- `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. When `allow-lan` is off, `output` redirects local host traffic while `prerouting` only redirects traffic from `device` and `include-interface` (the listener stays on the unspecified address so connections rewritten to the TUN or bridge interface address can reach it, and direct un-redirected connections are dropped); enabling `allow-lan` opens `prerouting` to other non-excluded interfaces. The `dns.fake-ip` ranges are never excluded.
 - With `auto-route-lan: true`, the rule with priority `8798` is left out.
 - The rules and routes are removed on a clean exit. If the core was killed, they stay until it starts again with `auto-route`. Use `ip rule` and `ip route show table 2026` to find them.
 - A reload keeps the interface if `device`, `mtu` and `addresses` have not changed.

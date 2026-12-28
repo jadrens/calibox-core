@@ -22,6 +22,7 @@ mod builder;
 mod clash;
 mod json;
 mod rule;
+mod sanitize;
 mod singbox;
 pub mod util;
 mod xray;
@@ -33,6 +34,156 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 pub use clash::{convert_clash, convert_nameservers};
+pub use sanitize::sanitize_native_subscription;
+
+pub(crate) const TLS_FILE_KEYS: &[&str] = &[
+    "ca-file",
+    "client-ca-file",
+    "client-cert-file",
+    "client-key-file",
+    "cert-file",
+    "key-file",
+    "certificate-path",
+    "client-certificate-path",
+    "client-key-path",
+];
+
+pub(crate) fn canon_key(k: &str) -> String {
+    k.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+pub(crate) fn get_canon<'a>(map: &'a Map<String, Value>, target: &str) -> Option<&'a Value> {
+    map.iter()
+        .find(|(k, _)| canon_key(k) == target)
+        .map(|(_, v)| v)
+}
+
+pub(crate) fn remove_canon_keys(map: &mut Map<String, Value>, targets: &[&str]) -> Vec<String> {
+    let matched: Vec<String> = map
+        .keys()
+        .filter(|k| targets.contains(&canon_key(k).as_str()))
+        .cloned()
+        .collect();
+    for k in &matched {
+        map.remove(k);
+    }
+    matched
+}
+
+fn has_nonempty_inline_pem_or_lines(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty())),
+        _ => false,
+    }
+}
+
+pub(crate) fn strip_dns_url_ca_file(url: &mut url::Url) -> bool {
+    if url.query().is_none() {
+        return false;
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !pairs.iter().any(|(k, _)| canon_key(k) == "ca-file") {
+        return false;
+    }
+    let kept: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(k, _)| canon_key(k) != "ca-file")
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+    }
+    true
+}
+
+pub(crate) fn sanitize_tls_map(
+    tls: &mut Map<String, Value>,
+    is_inbound: bool,
+    section: &str,
+    label: &str,
+    prefix: &str,
+    warnings: &Warnings,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut had_server_cert_paths = false;
+    for k in remove_canon_keys(tls, TLS_FILE_KEYS) {
+        if matches!(
+            canon_key(&k).as_str(),
+            "cert-file" | "key-file" | "certificate-path"
+        ) {
+            had_server_cert_paths = true;
+        }
+        warnings.push(format!(
+            "subscription: {section} {label:?}: removed {prefix}.{k}"
+        ));
+        changed = true;
+    }
+
+    let has_client_cert =
+        get_canon(tls, "client-cert").is_some_and(has_nonempty_inline_pem_or_lines);
+    let has_client_key = get_canon(tls, "client-key").is_some_and(has_nonempty_inline_pem_or_lines);
+    if has_client_cert != has_client_key {
+        for k in remove_canon_keys(tls, &["client-cert", "client-key"]) {
+            warnings.push(format!(
+                "subscription: {section} {label:?}: removed unpaired {prefix}.{k}"
+            ));
+            changed = true;
+        }
+    }
+
+    let mut saw_certs_field = false;
+    let mut has_surviving_inline_cert = false;
+    for (k, v) in tls.iter_mut() {
+        if canon_key(k) != "certs" {
+            continue;
+        }
+        saw_certs_field = true;
+        if let Some(arr) = v.as_array_mut() {
+            let before = arr.len();
+            arr.retain_mut(|entry| {
+                let Some(cert_obj) = entry.as_object_mut() else {
+                    return false;
+                };
+                for ck in remove_canon_keys(
+                    cert_obj,
+                    &["cert-file", "key-file", "certificate-path", "key-path"],
+                ) {
+                    had_server_cert_paths = true;
+                    warnings.push(format!(
+                        "subscription: {section} {label:?}: removed {prefix}.certs.{ck}"
+                    ));
+                    changed = true;
+                }
+                let ok_cert =
+                    get_canon(cert_obj, "cert").is_some_and(has_nonempty_inline_pem_or_lines);
+                let ok_key =
+                    get_canon(cert_obj, "key").is_some_and(has_nonempty_inline_pem_or_lines);
+                ok_cert && ok_key
+            });
+            if arr.len() != before {
+                changed = true;
+            }
+            if !arr.is_empty() {
+                has_surviving_inline_cert = true;
+            }
+        }
+    }
+
+    let inbound_certs_depleted =
+        is_inbound && !has_surviving_inline_cert && (saw_certs_field || had_server_cert_paths);
+    (changed, inbound_certs_depleted)
+}
 
 /// A configuration format that can be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +208,10 @@ impl Format {
                 Self::Clash
             };
         };
+        let has_root = |target: &str| root.keys().any(|k| canon_key(k) == target);
         if ["proxies", "proxy-groups", "proxy-providers", "rules"]
             .iter()
-            .any(|key| root.contains_key(*key))
+            .any(|key| has_root(key))
         {
             return Self::Clash;
         }
@@ -67,19 +219,30 @@ impl Format {
             ["outbounds", "inbounds", "endpoints"]
                 .iter()
                 .any(|section| {
-                    util::array(root, section)
-                        .iter()
-                        .any(|item| item.get(key).is_some())
+                    root.iter()
+                        .filter(|(k, _)| canon_key(k) == *section)
+                        .filter_map(|(_, v)| v.as_array())
+                        .flatten()
+                        .any(|item| {
+                            item.as_object()
+                                .is_some_and(|obj| obj.keys().any(|k| canon_key(k) == key))
+                        })
                 })
         };
-        if root.get("routing").is_some_and(Value::is_object) || entry_has("protocol") {
+        if root
+            .iter()
+            .any(|(k, v)| canon_key(k) == "routing" && v.is_object())
+            || entry_has("protocol")
+        {
             Self::Xray
-        } else if root.get("route").is_some_and(Value::is_object)
-            || root.contains_key("endpoints")
+        } else if root
+            .iter()
+            .any(|(k, v)| canon_key(k) == "route" && v.is_object())
+            || has_root("endpoints")
             || (entry_has("type") && !entry_has("name"))
         {
             Self::SingBox
-        } else if root.contains_key("inbounds") || root.contains_key("route") {
+        } else if has_root("inbounds") || has_root("route") {
             Self::Calibox
         } else {
             Self::Clash
@@ -88,10 +251,11 @@ impl Format {
 
     /// Whether a mapping is already a calibox-core configuration.
     pub fn is_native(root: &Map<String, Value>) -> bool {
-        (root.contains_key("inbounds") || root.contains_key("route"))
-            && !["proxies", "proxy-groups", "rules"]
+        let has_root = |target: &str| root.keys().any(|k| canon_key(k) == target);
+        (has_root("inbounds") || has_root("route"))
+            && !["proxies", "proxy-groups", "proxy-providers", "rules"]
                 .iter()
-                .any(|key| root.contains_key(*key))
+                .any(|key| has_root(key))
     }
 }
 
@@ -174,6 +338,8 @@ pub struct Conversion {
     pub config: Map<String, Value>,
     /// What was left out or changed, in reading order.
     pub warnings: Vec<String>,
+    /// Whether subscription-only filtering altered a native configuration.
+    pub sanitized: bool,
 }
 
 impl Conversion {
@@ -218,21 +384,250 @@ fn normalize_as(doc: Value, format: Format, warnings: &Warnings) -> Result<Map<S
     Ok(root)
 }
 
+fn rfc3986_percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<String, Value>>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty()
+        || !lines
+            .iter()
+            .all(|l| l.starts_with("sudoku://") || l.starts_with("tsudoku://"))
+    {
+        return None;
+    }
+
+    let mut proxies = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let label = format!("sudoku-{}", idx + 1);
+        let Ok(u) = url::Url::parse(line) else {
+            warnings.push(format!("link #{}: skipped invalid Sudoku URL", idx + 1));
+            continue;
+        };
+        let Some(pw) = u.password().filter(|s| !s.is_empty()) else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing server-key or private-key",
+                idx + 1
+            ));
+            continue;
+        };
+        let server_key = rfc3986_percent_decode(u.username());
+        let private_key = rfc3986_percent_decode(pw);
+        let Some(host) = u
+            .host_str()
+            .map(|h| h.trim_matches(['[', ']']))
+            .filter(|h| !h.is_empty())
+        else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing host",
+                idx + 1
+            ));
+            continue;
+        };
+        let Some(port) = u.port().filter(|&p| p > 0) else {
+            warnings.push(format!(
+                "link #{}: skipped Sudoku link missing port",
+                idx + 1
+            ));
+            continue;
+        };
+        let name = u
+            .fragment()
+            .map(rfc3986_percent_decode)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(label);
+
+        let mut proxy = Map::new();
+        proxy.insert("name".to_owned(), Value::String(name.clone()));
+        proxy.insert("type".to_owned(), Value::String("sudoku".to_owned()));
+        proxy.insert("server".to_owned(), Value::String(host.to_owned()));
+        proxy.insert("port".to_owned(), Value::from(port));
+        proxy.insert("server-key".to_owned(), Value::String(server_key));
+        proxy.insert("key".to_owned(), Value::String(private_key));
+
+        let mut skip = false;
+        for (k, v) in u.query_pairs() {
+            let trimmed = v.trim().trim_matches('"');
+            match k.as_ref() {
+                "padding-rate" => {
+                    proxy.insert("padding-rate".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "udp" | "udp-mode" => {
+                    proxy.insert("udp-mode".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "low-entropy" => {
+                    let tt = match trimmed {
+                        "true" | "1" => "prefer-entropy",
+                        "false" | "0" => "prefer-ascii",
+                        _ => trimmed,
+                    };
+                    proxy.insert("table-type".to_owned(), Value::String(tt.to_owned()));
+                }
+                "table-type" => {
+                    proxy.insert("table-type".to_owned(), Value::String(trimmed.to_owned()));
+                }
+                "conns" => match trimmed.parse::<u64>() {
+                    Ok(c) if (1..=64).contains(&c) => {
+                        proxy.insert("conns".to_owned(), Value::from(c));
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "proxy {name:?} skipped: invalid Sudoku conns {trimmed:?}"
+                        ));
+                        skip = true;
+                        break;
+                    }
+                },
+                "httpht" => {
+                    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&v) else {
+                        warnings.push(format!(
+                            "proxy {name:?} skipped: invalid Sudoku httpht JSON parameter"
+                        ));
+                        skip = true;
+                        break;
+                    };
+                    let enable = obj.get("enable").and_then(Value::as_bool).unwrap_or(false);
+                    if enable {
+                        let mut hm = Map::new();
+                        hm.insert("disable".to_owned(), Value::Bool(false));
+                        if let Some(raw_h) = obj
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if raw_h.contains("://") {
+                                let Ok(hu) = url::Url::parse(raw_h) else {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: invalid Sudoku httpht.host URL"
+                                    ));
+                                    skip = true;
+                                    break;
+                                };
+                                if !matches!(hu.scheme(), "http" | "https") {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: unsupported Sudoku httpht.host scheme"
+                                    ));
+                                    skip = true;
+                                    break;
+                                }
+                                if hu.path() != "/" && !hu.path().is_empty() {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: non-root Sudoku httpht path is not supported"
+                                    ));
+                                    skip = true;
+                                    break;
+                                }
+                                hm.insert("tls".to_owned(), Value::Bool(hu.scheme() == "https"));
+                                let Some(hh) = hu.host_str() else {
+                                    warnings.push(format!(
+                                        "proxy {name:?} skipped: Sudoku httpht.host missing hostname"
+                                    ));
+                                    skip = true;
+                                    break;
+                                };
+                                let hval = match hu.port() {
+                                    Some(hp) => format!("{hh}:{hp}"),
+                                    None => hh.to_owned(),
+                                };
+                                hm.insert("host".to_owned(), Value::String(hval));
+                            } else {
+                                hm.insert("host".to_owned(), Value::String(raw_h.to_owned()));
+                            }
+                        }
+                        proxy.insert("httpmask".to_owned(), Value::Object(hm));
+                    }
+                }
+                "expose" => {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: Sudoku reverse proxy expose is not supported"
+                    ));
+                    skip = true;
+                    break;
+                }
+                "mode" | "rules" | "dns" | "listen" | "log" => {}
+                other => {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: unknown Sudoku link parameter {other:?}"
+                    ));
+                    skip = true;
+                    break;
+                }
+            }
+        }
+        if !skip {
+            proxies.push(Value::Object(proxy));
+        }
+    }
+
+    if proxies.is_empty() {
+        return Some(Err(anyhow::anyhow!("no valid Sudoku v2 links found")));
+    }
+    let mut root = Map::new();
+    root.insert("proxies".to_owned(), Value::Array(proxies));
+    Some(Ok(root))
+}
+
 /// Converts a configuration. `format` is detected when `None`.
 pub fn convert(text: &str, format: Option<Format>, opts: &Options) -> Result<Conversion> {
     ensure!(!text.trim().is_empty(), "empty configuration");
+    let warnings = Warnings::default();
+    if matches!(format, None | Some(Format::Clash))
+        && let Some(res) = try_parse_sudoku_links(text, &warnings)
+    {
+        let root = res?;
+        let config = convert_clash(&root, opts, &warnings)?;
+        return Ok(Conversion {
+            format: Format::Clash,
+            config,
+            warnings: warnings.take(),
+            sanitized: false,
+        });
+    }
     let doc = parse_document(text)?;
     let format = format.unwrap_or_else(|| Format::detect(&doc));
-    let warnings = Warnings::default();
     let root = normalize_as(doc, format, &warnings)?;
-    let config = match format {
-        Format::Calibox => root,
-        _ => convert_clash(&root, opts, &warnings)?,
+    let (config, sanitized) = match format {
+        Format::Calibox => {
+            let mut root = root;
+            if let Some(ver) = get_canon(&root, "version") {
+                if ver.as_u64() == Some(1) {
+                    remove_canon_keys(&mut root, &["version"]);
+                } else if let Some(n) = ver.as_u64() {
+                    bail!("unsupported configuration version {n}: expected version 1");
+                }
+            }
+            let sanitized = sanitize_native_subscription(&mut root, &warnings);
+            (root, sanitized)
+        }
+        _ => (convert_clash(&root, opts, &warnings)?, false),
     };
     Ok(Conversion {
         format,
         config,
         warnings: warnings.take(),
+        sanitized,
     })
 }
 

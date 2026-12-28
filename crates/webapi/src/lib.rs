@@ -87,6 +87,10 @@ pub trait Control: Send + Sync {
     async fn manage(&self, _action: &str, _body: Value) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
+    /// 判断给定路径是否指向启动时的配置文件。
+    fn is_startup_config_path(&self, _path: &str) -> bool {
+        false
+    }
     fn flush_fakeip(&self) -> Result<(), ControlError>;
 
     /// 可选。整体校验并应用 PATCH 对象。
@@ -310,6 +314,7 @@ pub struct CaptureFramesQuery {
 pub enum ControlError {
     Invalid,
     InvalidDialer,
+    Forbidden(&'static str),
     NotFound,
     Unsupported,
     Timeout,
@@ -324,6 +329,7 @@ impl IntoResponse for ControlError {
                 StatusCode::BAD_REQUEST,
                 "Invalid dialer chain or unsupported transport",
             ),
+            Self::Forbidden(reason) => (StatusCode::FORBIDDEN, reason),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "Timeout"),
             Self::Unsupported => (StatusCode::NOT_IMPLEMENTED, "Not implemented"),
@@ -431,6 +437,14 @@ impl App {
         )
             .into_response())
     }
+
+    pub(crate) fn require_secret(&self, reason: &'static str) -> Result<(), ControlError> {
+        if self.secret.is_some() {
+            Ok(())
+        } else {
+            Err(ControlError::Forbidden(reason))
+        }
+    }
 }
 
 async fn authorize_rest(State(app): State<App>, request: Request, next: Next) -> Response {
@@ -515,6 +529,7 @@ async fn set_dialer(
 }
 
 async fn patch_configs(State(app): State<App>, body: Bytes) -> Result<StatusCode, ControlError> {
+    app.require_secret("Modifying runtime configuration requires api.secret")?;
     let patch: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !patch.is_object() {
         return Err(ControlError::Invalid);
@@ -578,13 +593,41 @@ async fn flush_dns(State(app): State<App>) -> Result<StatusCode, ControlError> {
     Ok(StatusCode::NO_CONTENT)
 }
 async fn manage(State(app): State<App>, uri: Uri, body: Bytes) -> Result<Response, ControlError> {
+    match uri.path() {
+        "/restart" => {
+            app.require_secret("Restarting the core process requires api.secret")?;
+        }
+        "/upgrade" | "/upgrade/geo" | "/upgrade/ui" => {
+            app.require_secret("Upgrading core, geo databases, or UI files requires api.secret")?;
+        }
+        _ => {}
+    }
     let body = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?
     };
-    if !body.is_object() {
-        return Err(ControlError::Invalid);
+    let obj = body.as_object().ok_or(ControlError::Invalid)?;
+    if uri.path() == "/configs" && app.secret.is_none() {
+        if obj
+            .get("payload")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            return Err(ControlError::Forbidden(
+                "Loading inline configuration payload requires api.secret",
+            ));
+        }
+        if let Some(path_val) = obj.get("path")
+            && !path_val.is_null()
+            && path_val.as_str() != Some("")
+        {
+            let path_str = path_val.as_str().ok_or(ControlError::Invalid)?;
+            if !app.control.is_startup_config_path(path_str) {
+                return Err(ControlError::Forbidden(
+                    "Loading another configuration path requires api.secret",
+                ));
+            }
+        }
     }
     app.control.manage(uri.path(), body).await?;
     Ok(([(header::CONNECTION, "close")], StatusCode::NO_CONTENT).into_response())
@@ -638,6 +681,7 @@ async fn config_overrides(State(app): State<App>) -> Result<Json<Value>, Control
 }
 
 async fn clear_config_overrides(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying configuration overrides requires api.secret")?;
     let raw = tokio::task::spawn_blocking(move || app.control.delete_config_override(None))
         .await
         .map_err(|_| ControlError::Internal)??;
@@ -648,6 +692,7 @@ async fn delete_one_config_override(
     State(app): State<App>,
     Path(key): Path<String>,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying configuration overrides requires api.secret")?;
     let key = key.trim().to_owned();
     if key.is_empty() {
         return Err(ControlError::Invalid);
@@ -679,6 +724,7 @@ async fn rules(State(app): State<App>) -> Json<Value> {
 }
 
 async fn mitm_ca_crt(State(app): State<App>) -> Result<Response, ControlError> {
+    app.require_secret("Exporting or generating MITM CA certificate requires api.secret")?;
     let pem = tokio::task::spawn_blocking(move || app.control.mitm_ca_pem())
         .await
         .map_err(|_| ControlError::Internal)??;
@@ -705,6 +751,7 @@ async fn patch_capture_status(
     State(app): State<App>,
     body: Bytes,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying capture or MITM status requires api.secret")?;
     let patch: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !patch.is_object() {
         return Err(ControlError::Invalid);
@@ -722,6 +769,7 @@ async fn capture_requests(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Reading captured traffic requires api.secret")?;
     let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
     app.control.capture_requests(query).map(Json)
 }
@@ -730,6 +778,7 @@ async fn capture_request_detail(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Reading captured traffic requires api.secret")?;
     let id: u64 = id.parse().map_err(|_| ControlError::Invalid)?;
     tokio::task::spawn_blocking(move || app.control.capture_request_detail(id))
         .await
@@ -745,6 +794,7 @@ async fn mitm_ca_info(State(app): State<App>) -> Result<Json<Value>, ControlErro
 }
 
 async fn mitm_ca_regenerate(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Regenerating MITM CA certificate requires api.secret")?;
     tokio::task::spawn_blocking(move || app.control.mitm_ca_regenerate())
         .await
         .map_err(|_| ControlError::Internal)?
@@ -759,6 +809,7 @@ async fn mitm_hosts(State(app): State<App>) -> Result<Json<Value>, ControlError>
 }
 
 async fn put_mitm_hosts(State(app): State<App>, body: Bytes) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying MITM hosts requires api.secret")?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
         return Err(ControlError::Invalid);
@@ -780,6 +831,7 @@ async fn create_mitm_rule(
     State(app): State<App>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ControlError> {
+    app.require_secret("Modifying MITM rules requires api.secret")?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
         return Err(ControlError::Invalid);
@@ -795,6 +847,7 @@ async fn update_mitm_rule(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying MITM rules requires api.secret")?;
     let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
@@ -810,6 +863,7 @@ async fn delete_mitm_rule(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ControlError> {
+    app.require_secret("Modifying MITM rules requires api.secret")?;
     let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
     tokio::task::spawn_blocking(move || app.control.delete_mitm_rule(id))
         .await
@@ -832,6 +886,7 @@ async fn create_route_rule(
     State(app): State<App>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ControlError> {
+    app.require_secret("Modifying dynamic route rules requires api.secret")?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
         return Err(ControlError::Invalid);
@@ -847,6 +902,7 @@ async fn update_route_rule(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Modifying dynamic route rules requires api.secret")?;
     let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !payload.is_object() {
@@ -862,6 +918,7 @@ async fn delete_route_rule(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ControlError> {
+    app.require_secret("Modifying dynamic route rules requires api.secret")?;
     let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
     tokio::task::spawn_blocking(move || app.control.delete_route_rule(id))
         .await
@@ -877,6 +934,7 @@ async fn capture_request_frames(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Json<Value>, ControlError> {
+    app.require_secret("Reading captured traffic requires api.secret")?;
     let id: u64 = id.parse().map_err(|_| ControlError::Invalid)?;
     let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
     tokio::task::spawn_blocking(move || app.control.capture_request_frames(id, query))
@@ -886,6 +944,7 @@ async fn capture_request_frames(
 }
 
 async fn clear_capture_requests(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    app.require_secret("Clearing captured traffic requires api.secret")?;
     app.control.clear_capture_requests()?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -899,6 +958,7 @@ async fn traffic_stats(
 }
 
 async fn reset_traffic_stats(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    app.require_secret("Clearing traffic statistics requires api.secret")?;
     app.control.reset_stats()?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -942,6 +1002,7 @@ async fn stats_history(
 }
 
 async fn clear_stats_history(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    app.require_secret("Clearing traffic statistics requires api.secret")?;
     tokio::task::spawn_blocking(move || app.control.clear_stats_history())
         .await
         .map_err(|_| ControlError::Internal)??;
@@ -1432,6 +1493,200 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<Value>(&body).unwrap()["message"],
                 "Bad request"
+            );
+        }
+
+        server.abort();
+    }
+
+    struct PolicyMockControl;
+
+    #[async_trait::async_trait]
+    impl Control for PolicyMockControl {
+        fn configs(&self) -> Value {
+            json!({"mode": "rule"})
+        }
+        fn config_overrides(&self) -> Result<Value, ControlError> {
+            Ok(json!({"persist_enabled": false, "yaml_default": false, "count": 0, "items": []}))
+        }
+        fn proxies(&self) -> Value {
+            json!({"default": {"name": "default", "type": "Selector", "all": ["DIRECT"], "now": "DIRECT", "history": []}})
+        }
+        fn dialers(&self, _name: Option<&str>) -> Result<Value, ControlError> {
+            Ok(json!({"dialers": {}}))
+        }
+        fn set_dialer(&self, _name: &str, _choice: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn rules(&self) -> Value {
+            json!([])
+        }
+        fn route_slots(&self) -> Result<Value, ControlError> {
+            Ok(json!({"slots": ["default"]}))
+        }
+        fn route_rules(&self) -> Result<Value, ControlError> {
+            Ok(json!({"slots": ["default"], "rules": [], "inactive": []}))
+        }
+        fn connections(&self) -> Value {
+            json!({"connections": []})
+        }
+        fn close_connections(&self, _id: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn traffic(&self) -> Value {
+            json!({"up": 0, "down": 0})
+        }
+        fn stats(&self, _scope: StatsScope) -> Result<Value, ControlError> {
+            Ok(json!({"uploadTotal": 0, "downloadTotal": 0}))
+        }
+        fn stats_history(&self, _query: HistoryQuery) -> Result<Value, ControlError> {
+            Ok(json!({"series": []}))
+        }
+        fn select(&self, _group: &str, _name: &str) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn unselect(&self, _group: &str) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn flush_dns(&self) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn flush_fakeip(&self) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn mitm_ca_info(&self) -> Result<Value, ControlError> {
+            Ok(json!({"ready": false}))
+        }
+        fn mitm_hosts(&self) -> Result<Value, ControlError> {
+            Ok(json!({"hosts": [], "excluded_hosts": []}))
+        }
+        fn mitm_rules(&self) -> Result<Value, ControlError> {
+            Ok(json!({"rules": []}))
+        }
+        fn capture_status(&self) -> Result<Value, ControlError> {
+            Ok(json!({"capture_enabled": false, "mitm_enabled": false}))
+        }
+        fn is_startup_config_path(&self, path: &str) -> bool {
+            path == "/etc/calibox/startup.yaml"
+        }
+        async fn manage(&self, action: &str, _body: Value) -> Result<(), ControlError> {
+            match action {
+                "/configs" | "/network/changed" => Ok(()),
+                _ => Err(ControlError::Unsupported),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn secretless_loopback_allows_status_selection_and_startup_reload_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, None, Arc::new(PolicyMockControl)));
+
+        for (method, path, body, expected) in [
+            ("GET", "/", None, 200),
+            ("GET", "/version", None, 200),
+            ("GET", "/warnings", None, 200),
+            ("GET", "/configs", None, 200),
+            ("GET", "/configs/overrides", None, 200),
+            ("GET", "/proxies", None, 200),
+            ("GET", "/proxies/default", None, 200),
+            ("PUT", "/proxies/default", Some(r#"{"name":"DIRECT"}"#), 204),
+            ("DELETE", "/proxies/default", None, 204),
+            ("GET", "/group", None, 200),
+            ("GET", "/dialers", None, 200),
+            ("GET", "/dialers/edge", None, 200),
+            ("PUT", "/dialers/edge", Some(r#"{"name":"DIRECT"}"#), 204),
+            ("DELETE", "/dialers/edge", None, 204),
+            ("GET", "/users", None, 200),
+            ("GET", "/rules", None, 200),
+            ("GET", "/route/slots", None, 200),
+            ("GET", "/route/rules", None, 200),
+            ("GET", "/stats", None, 200),
+            ("GET", "/stats/history", None, 200),
+            ("GET", "/connections", None, 200),
+            ("DELETE", "/connections", None, 204),
+            ("DELETE", "/connections/1", None, 204),
+            ("POST", "/network/changed", None, 204),
+            ("POST", "/cache/dns/flush", None, 204),
+            ("POST", "/cache/fakeip/flush", None, 204),
+            ("GET", "/mitm/ca", None, 200),
+            ("GET", "/mitm/hosts", None, 200),
+            ("GET", "/mitm/rules", None, 200),
+            ("GET", "/capture/status", None, 200),
+            ("PUT", "/configs", None, 204),
+            ("PUT", "/configs", Some("{}"), 204),
+            ("PUT", "/configs", Some(r#"{"path":"","payload":""}"#), 204),
+            (
+                "PUT",
+                "/configs",
+                Some(r#"{"path":"/etc/calibox/startup.yaml"}"#),
+                204,
+            ),
+        ] {
+            let (status, _, resp) = raw_http(addr, method, path, None, body).await;
+            assert_eq!(
+                status, expected,
+                "{method} {path} ({body:?}) expected {expected}, got {status}: {resp}"
+            );
+        }
+
+        for (method, path, body) in [
+            (
+                "PUT",
+                "/configs",
+                Some(r#"{"payload":"route: ['MATCH,DIRECT']"}"#),
+            ),
+            (
+                "PUT",
+                "/configs",
+                Some(r#"{"path":"/etc/calibox/other.yaml"}"#),
+            ),
+            ("PATCH", "/configs", Some(r#"{"mode":"global"}"#)),
+            ("DELETE", "/configs/overrides", None),
+            ("DELETE", "/configs/overrides/mode", None),
+            ("POST", "/restart", None),
+            ("POST", "/upgrade", None),
+            ("POST", "/upgrade/geo", None),
+            ("POST", "/upgrade/ui", None),
+            ("GET", "/mitm/ca.crt", None),
+            ("POST", "/mitm/ca/regenerate", None),
+            ("PUT", "/mitm/hosts", Some(r#"{"hosts":[]}"#)),
+            (
+                "POST",
+                "/mitm/rules",
+                Some(r#"{"rule":"^https?://a\\.test - reject"}"#),
+            ),
+            ("PATCH", "/mitm/rules/1", Some(r#"{"enabled":false}"#)),
+            ("DELETE", "/mitm/rules/1", None),
+            (
+                "PATCH",
+                "/capture/status",
+                Some(r#"{"capture_enabled":true}"#),
+            ),
+            ("GET", "/capture/requests", None),
+            ("DELETE", "/capture/requests", None),
+            ("GET", "/capture/requests/1", None),
+            ("GET", "/capture/requests/1/frames", None),
+            ("GET", "/capture/ws", None),
+            ("GET", "/capture/ws?exchange_id=bad", None),
+            ("POST", "/route/rules", Some(r#"{"rule":"MATCH,DIRECT"}"#)),
+            ("PATCH", "/route/rules/1", Some(r#"{"enabled":false}"#)),
+            ("DELETE", "/route/rules/1", None),
+            ("DELETE", "/stats", None),
+            ("DELETE", "/stats/history", None),
+        ] {
+            let (status, head, resp) = raw_http(addr, method, path, None, body).await;
+            assert_eq!(
+                status, 403,
+                "{method} {path} ({body:?}) without secret must return 403, got {status}: {resp}"
+            );
+            assert!(head.contains("content-type: application/json"));
+            let parsed: Value = serde_json::from_str(&resp).unwrap();
+            let msg = parsed["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("api.secret"),
+                "expected clear explanation in 403 response for {method} {path}, got {msg:?}"
             );
         }
 

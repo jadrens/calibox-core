@@ -89,6 +89,11 @@ pub trait PacketCarrier: Send + Sync {
         None
     }
 
+    /// Count of carrier-internal batch send errors outside `try_send_segments_count`.
+    fn aux_batch_errors(&self) -> u64 {
+        0
+    }
+
     /// Size limit of packets with early data, which leave right behind a `CLIENT_HELLO` to `dst`.
     /// `None` if the carrier cannot send them.
     fn max_early_payload(&self, link_mtu: usize, dst: SocketAddr) -> Option<usize> {

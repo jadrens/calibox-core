@@ -20,6 +20,11 @@ stop=8
 
 /// Sentinel emitted by [`PaddingFactory::generate_record_payload_sizes`] for `c`.
 pub const CHECK_MARK: i32 = -1;
+pub const MAX_PADDING_STOP: u32 = 64;
+pub const MAX_PADDING_RULES: usize = 32;
+pub const MAX_PADDING_ENTRIES_PER_RULE: usize = 64;
+pub const MAX_PADDING_ENTRY_LEN: u32 = 65_535;
+pub const MAX_PADDING_TOTAL_PER_PKT: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaddingEntry {
@@ -66,19 +71,33 @@ impl PaddingFactory {
             let key = k.trim();
             let val = v.trim();
             if key == "stop" {
-                stop = Some(val.parse::<u32>().map_err(|e| {
+                let parsed = val.parse::<u32>().map_err(|e| {
                     anyhow::anyhow!(
                         "anytls padding scheme line {}: invalid stop: {e}",
                         line_idx + 1
                     )
-                })?);
+                })?;
+                if parsed > MAX_PADDING_STOP {
+                    bail!(
+                        "anytls padding scheme line {}: stop {parsed} exceeds limit {MAX_PADDING_STOP}",
+                        line_idx + 1
+                    );
+                }
+                stop = Some(parsed);
                 continue;
             }
             let Ok(pkt) = key.parse::<u32>() else {
                 continue;
             };
             let mut entries = Vec::new();
+            let mut total_bytes: u64 = 0;
             for part in val.split(',') {
+                if entries.len() >= MAX_PADDING_ENTRIES_PER_RULE {
+                    bail!(
+                        "anytls padding scheme line {}: too many entries",
+                        line_idx + 1
+                    );
+                }
                 let token = part.trim();
                 if token.is_empty() {
                     continue;
@@ -101,6 +120,12 @@ impl PaddingFactory {
                         )
                     })?;
                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    if hi > MAX_PADDING_ENTRY_LEN {
+                        bail!(
+                            "anytls padding scheme line {}: range max {hi} exceeds limit {MAX_PADDING_ENTRY_LEN}",
+                            line_idx + 1
+                        );
+                    }
                     if lo == 0 || hi == 0 {
                         continue;
                     }
@@ -112,14 +137,30 @@ impl PaddingFactory {
                             line_idx + 1
                         )
                     })?;
+                    if n > MAX_PADDING_ENTRY_LEN {
+                        bail!(
+                            "anytls padding scheme line {}: size {n} exceeds limit {MAX_PADDING_ENTRY_LEN}",
+                            line_idx + 1
+                        );
+                    }
                     if n == 0 {
                         continue;
                     }
                     (n, n)
                 };
+                total_bytes = total_bytes.saturating_add(u64::from(max));
+                if total_bytes > MAX_PADDING_TOTAL_PER_PKT {
+                    bail!(
+                        "anytls padding scheme line {}: total padding exceeds limit",
+                        line_idx + 1
+                    );
+                }
                 entries.push(PaddingEntry::Range { min, max });
             }
             if !entries.is_empty() {
+                if rules.len() >= MAX_PADDING_RULES && !rules.contains_key(&pkt) {
+                    bail!("anytls padding scheme exceeds rule count limit {MAX_PADDING_RULES}");
+                }
                 rules.insert(pkt, entries);
             }
         }
@@ -222,4 +263,24 @@ pub fn md5_lower_hex(data: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn padding_rejects_excessive_entries_and_total() {
+        let many_entries = std::iter::repeat_n("4096", MAX_PADDING_ENTRIES_PER_RULE + 1)
+            .collect::<Vec<_>>()
+            .join(",");
+        let scheme_entries = format!("stop=2\n0={many_entries}\n");
+        assert!(PaddingFactory::parse(scheme_entries.as_bytes()).is_err());
+
+        let heavy = std::iter::repeat_n("65535", 5)
+            .collect::<Vec<_>>()
+            .join(",");
+        let scheme_total = format!("stop=2\n0={heavy}\n");
+        assert!(PaddingFactory::parse(scheme_total.as_bytes()).is_err());
+    }
 }

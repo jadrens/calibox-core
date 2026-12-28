@@ -140,7 +140,7 @@ pub(super) struct Path {
     /// Nothing comes back although packets are in flight. Others take over its data.
     pub(super) stalled: Option<Instant>,
     /// Silent since then, and pinged. It gets no more data until it answers.
-    doubt: Option<Instant>,
+    pub(super) doubt: Option<Instant>,
     probe: Option<Probe>,
     replaced: Vec<(Link, Instant)>,
     /// When `link` became the 5-tuple of this path.

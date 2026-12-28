@@ -326,9 +326,11 @@ fn clash_tfo_goes_into_the_transport() {
         json!({ "tls": true, "disable-cert-verify": true, "tfo": true })
     );
 
-    let other = &node(&c, "outbounds", "other")["transport"]["config"];
-    assert!(other.get("tfo").is_none());
-    assert!(warned(&c, "ignored tfo"));
+    assert!(!names(&c, "outbounds").contains(&"other".to_owned()));
+    assert!(warned(
+        &c,
+        "\"other\" skipped: unsupported external plugin some-plugin"
+    ));
 }
 
 #[test]
@@ -927,7 +929,6 @@ rules:
         "behind-cycle",
         "missing-up",
         "reject-up",
-        "sip003-chained",
         "self-via-dg",
         "hop-17",
     ] {
@@ -937,6 +938,14 @@ rules:
             c.warnings
         );
     }
+    assert!(
+        warned(
+            &c,
+            "\"sip003-chained\" skipped: unsupported external plugin custom-plugin"
+        ),
+        "expected warning for sip003-chained: {:?}",
+        c.warnings
+    );
 }
 
 #[test]
@@ -1010,4 +1019,145 @@ rules:
     ] {
         assert!(!log.contains(secret), "warning leaked {secret}: {log}");
     }
+}
+
+#[test]
+fn subscription_sanitization_handles_anchors_casing_inline_keys_and_cascades() {
+    let native = r#"
+version: 1
+config:
+  DATA_DIR: /var/lib/custom
+  UPDATES:
+    geoip:
+      url: https://updates.example.com/geoip.dat
+api:
+  enable: true
+  listen: 127.0.0.1:19090
+  UI: /srv/dashboard
+MITM:
+  enable: true
+CAPTURE:
+  enable: true
+inbounds:
+  - name: sip-in
+    type: ss
+    listen: 127.0.0.1:8388
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: TCP_PLUG_SIP003
+      config:
+        plugin: helper-bin
+  - name: v2ray-str-in
+    type: ss
+    listen: 127.0.0.1:8389
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: ws-plug-v2ray
+      config: "tls;host=ws.example.com;cert=-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----;key=-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+outbounds:
+  - name: anchor-src
+    type: hy2
+    server: 192.0.2.10
+    port: 443
+    auth: pw
+    security:
+      type: masque
+      config:
+        type: file
+        dir: /srv/www
+    tls: &tls_tpl
+      server-name: hy2.example.com
+      CA_FILE: /etc/ssl/ca.pem
+      CLIENT_CERT_FILE: /etc/ssl/client.crt
+      client-key:
+        - "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+      ca:
+        - "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+  - name: ts-out
+    type: tailscale
+    STATE_DIR: /var/lib/tailscale-custom
+    CA_FILE: /etc/ssl/ts.pem
+    tls:
+      <<: *tls_tpl
+  - name: ftcp-out
+    type: vless
+    server: 192.0.2.11
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    transport:
+      type: adtp-ftcp
+      config:
+        psk: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        EBPF_OBJECT: /opt/custom.o
+  - name: ext-out
+    type: ss
+    server: 192.0.2.12
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: obfs-helper
+  - name: detour-over-ext
+    type: socks5
+    server: 192.0.2.13
+    port: 1080
+    dialer-proxy: ext-out
+groups:
+  - name: PrunedDialer
+    type: dialer
+    proxies: [ext-out]
+  - name: PrunedSelect
+    type: select
+    proxies: [ext-out, detour-over-ext]
+  - name: MainSelect
+    type: select
+    proxies: [detour-over-ext, anchor-src]
+route:
+  - "IN-NAME,sip-in,MainSelect"
+  - "DOMAIN,one.example.com,PrunedSelect"
+  - "MATCH,PrunedSelect"
+"#;
+
+    let c = run(native);
+    assert_eq!(c.format, Format::Calibox);
+    assert!(c.sanitized);
+    assert!(c.config.get("MITM").is_none());
+    assert!(c.config.get("CAPTURE").is_none());
+    assert!(c.config["config"].get("DATA_DIR").is_none());
+    assert!(c.config["config"].get("UPDATES").is_none());
+    assert!(c.config["api"].get("UI").is_none());
+
+    assert_eq!(names(&c, "inbounds"), ["v2ray-str-in"]);
+    let v2_in_cfg = c.config["inbounds"][0]["transport"]["config"]
+        .as_str()
+        .unwrap();
+    assert!(v2_in_cfg.contains("-----BEGIN CERTIFICATE-----"));
+    assert!(v2_in_cfg.contains("-----BEGIN PRIVATE KEY-----"));
+
+    assert_eq!(names(&c, "outbounds"), ["anchor-src", "ts-out", "ftcp-out"]);
+    let hy2 = node(&c, "outbounds", "anchor-src");
+    assert!(hy2.get("security").is_none());
+    assert!(hy2["tls"].get("CA_FILE").is_none());
+    assert!(hy2["tls"].get("CLIENT_CERT_FILE").is_none());
+    assert!(hy2["tls"].get("client-key").is_none());
+    assert!(hy2["tls"].get("ca").is_some());
+
+    let ts = node(&c, "outbounds", "ts-out");
+    assert!(ts.get("STATE_DIR").is_none());
+    assert!(ts.get("CA_FILE").is_none());
+    assert!(ts["tls"].get("CA_FILE").is_none());
+
+    let ftcp = node(&c, "outbounds", "ftcp-out");
+    assert!(ftcp["transport"]["config"].get("EBPF_OBJECT").is_none());
+
+    assert_eq!(names(&c, "groups"), ["MainSelect"]);
+    assert_eq!(
+        node(&c, "groups", "MainSelect")["proxies"],
+        json!(["anchor-src"])
+    );
+    assert_eq!(c.config["route"], json!(["MATCH,MainSelect"]));
 }

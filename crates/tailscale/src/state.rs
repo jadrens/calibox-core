@@ -54,6 +54,8 @@ impl Identity {
         };
         if saved.is_none() {
             identity.save()?;
+        } else {
+            calibox_transport::protect_file(&identity.path);
         }
         Ok(identity)
     }
@@ -66,22 +68,29 @@ impl Identity {
         };
         let write = || -> io::Result<()> {
             let dir = self.path.parent().unwrap_or(Path::new("."));
-            let mut builder = fs::DirBuilder::new();
             let mut options = fs::OpenOptions::new();
             #[cfg(unix)]
             {
-                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-                builder.mode(0o700);
+                use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            builder.recursive(true).create(dir)?;
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = calibox_transport::create_private_dir_if_new(dir)?;
             let new = self.path.with_extension("tmp");
             // Left over from a crash, perhaps with other permissions.
             let _ = fs::remove_file(&new);
             let mut out = options.write(true).create_new(true).open(&new)?;
+            calibox_transport::protect_file(&new);
             io::Write::write_all(&mut out, &serde_json::to_vec_pretty(&file)?)?;
             out.sync_all()?;
-            fs::rename(&new, &self.path)
+            drop(out);
+            fs::rename(&new, &self.path)?;
+            calibox_transport::protect_file(&self.path);
+            Ok(())
         };
         write().with_context(|| format!("cannot write {}", self.path.display()))
     }

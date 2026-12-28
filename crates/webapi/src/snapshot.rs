@@ -139,6 +139,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "addresses"
                 | "route-exclude-address"
                 | "exclude-interface"
+                | "include-interface"
                 | "exclude-uid-range" => strings(value),
                 "exclude-uid" => value
                     .as_array()

@@ -57,6 +57,18 @@ impl CongestionController for BrutalCc {
         }
     }
 
+    fn state_name(&self) -> &'static str {
+        if self.guarded {
+            "BrutalGuarded"
+        } else {
+            "Brutal"
+        }
+    }
+
+    fn est_bw_bps(&self) -> u64 {
+        self.target_rate_bps
+    }
+
     fn cwnd_bytes(&self) -> u64 {
         self.cwnd
     }
