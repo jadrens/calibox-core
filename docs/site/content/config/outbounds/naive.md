@@ -31,7 +31,7 @@ outbounds:
 
 **`username`** / **`password`**: `string`
 
-登录用户名和密码．也可以写成 `auth: { username, password }`，两种写法不能同时使用．
+登录用户名和密码，配置时须成对填写且不能为空．也可以写成 `auth: { username, password }` 或用 `user` 引用顶层 [`users`](/docs/config/users/)，不能同时混用．
 
 **`quic`**: `boolean`
 
@@ -43,7 +43,7 @@ HTTP/3 的拥塞控制算法．默认为 `'cubic'`．
 
 **`insecure-concurrency`**: `integer`
 
-同时使用的连接数，最大 `64`．默认为 `1`．增加连接数会让流量更容易被识别．
+同时使用的连接数，范围 `1–64`．默认为 `1`．增加连接数会让流量更容易被识别．
 
 **`connection-rotation-interval`**: `integer` | `string`
 
@@ -73,6 +73,14 @@ UDP over TCP 设置，`version` 为 `1` 或 `2`．默认启用版本 `2`．
 
 TLS 客户端选项：`server-name`、`alpn`、`ca-file`、`ca`、`pin-sha256`、`client-cert-file`、`client-key-file`、`client-cert`、`client-key`、`ech-config`、`disable-sni`、`disable-cert-verify`．
 
-**`tfo`**: `'off'` | `'on'` | `'auto'` / **`happy-eyeballs`**: `object` / **`tcp-congestion`**: `string`
+**`tfo`**: `boolean | 'auto'`
 
-出站 TCP 连接的 Fast Open、Happy Eyeballs 与拥塞控制参数．可选．
+是否启用 TCP Fast Open．仅在 Linux 和 Android 上生效，默认为 `false`．
+
+**`happy-eyeballs`**: [`object`](/docs/config/outbounds/direct/#happy-eyeballs)
+
+双栈并发拨号参数（`enable`、`try-delay-ms`、`ipver-prefer`、`interleave`、`max-concurrent-try`）．可选，默认启用．
+
+**`tcp-congestion`**: [`object`](/docs/config/outbounds/vless/#transport-config-tcp-congestion)
+
+出站 TCP 连接的拥塞控制．可选，省略时保持系统默认．

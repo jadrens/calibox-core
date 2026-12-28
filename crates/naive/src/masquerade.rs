@@ -113,12 +113,16 @@ impl DecoySite {
                 headers,
                 content,
             } => {
-                let status = StatusCode::from_u16(*status_code)
-                    .with_context(|| format!("invalid masquerade status-code {status_code}"))?;
+                ensure!(
+                    (200..=599).contains(status_code),
+                    "invalid naive masquerade status-code {status_code} (expected 200..=599)"
+                );
                 ensure!(
                     *status_code != 407,
                     "naive masquerade status-code 407 leaks forward-proxy identity"
                 );
+                let status = StatusCode::from_u16(*status_code)
+                    .with_context(|| format!("invalid masquerade status-code {status_code}"))?;
                 let mut map = HeaderMap::new();
                 for (k, v) in headers {
                     let name = HeaderName::from_bytes(k.trim().as_bytes())

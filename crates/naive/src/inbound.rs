@@ -207,7 +207,10 @@ fn prepare_with_bound(
         None => DecoySite::from_config(&Masquerade::NotFound)?,
     };
     let acceptor = match &config.tls {
-        Some(tls) => Some(TlsAcceptor::from(build_tcp_server_config(tls)?)),
+        Some(tls) => Some(TlsAcceptor::from(build_tcp_server_config(
+            tls,
+            config.fallback_for_alpn.as_ref(),
+        )?)),
         None => None,
     };
     let congestion = config
@@ -301,7 +304,8 @@ async fn handle_tcp_client(
             .get_ref()
             .1
             .alpn_protocol()
-            .map(|b| String::from_utf8_lossy(b).into_owned());
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_owned);
         (Box::new(tls_stream), alpn)
     } else {
         (Box::new(tcp), None)

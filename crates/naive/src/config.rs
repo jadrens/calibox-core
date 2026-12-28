@@ -31,7 +31,6 @@ pub const MAX_RECEIVE_WINDOW: u32 = 0x7fff_ffff;
 #[serde(deny_unknown_fields)]
 pub struct Auth {
     pub username: String,
-    #[serde(default)]
     pub password: String,
 }
 
@@ -46,6 +45,10 @@ impl Auth {
         ensure!(
             !self.username.is_empty(),
             "naive username must not be empty"
+        );
+        ensure!(
+            !self.password.is_empty(),
+            "naive password must not be empty"
         );
         ensure!(
             !self.username.contains(':'),
@@ -77,7 +80,6 @@ pub struct InboundUser {
     #[serde(default)]
     pub name: Option<String>,
     pub username: String,
-    #[serde(default)]
     pub password: String,
 }
 
@@ -185,7 +187,7 @@ pub struct Proxy {
     pub quic: bool,
     #[serde(default = "default_outbound_quic_cc", alias = "congestion-control")]
     pub quic_congestion_control: QuicCongestion,
-    #[serde(default)]
+    #[serde(default = "default_insecure_concurrency")]
     pub insecure_concurrency: usize,
     #[serde(default, alias = "headers")]
     pub extra_headers: BTreeMap<String, String>,
@@ -228,17 +230,15 @@ impl Proxy {
         }
         match (&self.username, &self.password) {
             (None, None) => Ok(None),
-            (Some(u), None) if u.is_empty() => Ok(None),
-            (None, Some(p)) if p.is_empty() => Ok(None),
-            (Some(u), Some(p)) if u.is_empty() && p.is_empty() => Ok(None),
-            (Some(u), pw) => {
+            (Some(u), Some(p)) => {
                 let auth = Auth {
                     username: u.clone(),
-                    password: pw.clone().unwrap_or_default(),
+                    password: p.clone(),
                 };
                 auth.validate()?;
                 Ok(Some(auth))
             }
+            (Some(_), None) => bail!("naive outbound username requires password"),
             (None, Some(_)) => bail!("naive outbound password requires username"),
         }
     }
@@ -316,8 +316,8 @@ impl Proxy {
         );
         ensure!(self.port != 0, "naive outbound port must be non-zero");
         ensure!(
-            self.insecure_concurrency <= 64,
-            "naive outbound insecure-concurrency must be <= 64"
+            (1..=64).contains(&self.insecure_concurrency),
+            "naive outbound insecure-concurrency must be between 1 and 64"
         );
         let _ = self.resolved_auth()?;
         let _ = self.validated_extra_headers()?;
@@ -554,8 +554,9 @@ impl Inbound {
             auth.validate()
                 .with_context(|| format!("naive inbound users[{idx}]"))?;
             ensure!(
-                seen.insert((u.username.as_str(), u.password.as_str())),
-                "duplicate naive inbound user credentials at users[{idx}]"
+                seen.insert(u.username.as_str()),
+                "duplicate naive inbound username '{}' at users[{idx}]",
+                u.username
             );
         }
 
@@ -588,7 +589,7 @@ impl Inbound {
         if let Some(map) = &self.fallback_for_alpn {
             for (alpn, fb) in map {
                 ensure!(
-                    !alpn.is_empty() && !fb.server.trim().is_empty() && fb.port != 0,
+                    (1..=255).contains(&alpn.len()) && !fb.server.trim().is_empty() && fb.port != 0,
                     "naive inbound fallback-for-alpn entry '{alpn}' is invalid"
                 );
             }
@@ -615,7 +616,7 @@ impl Inbound {
             crate::masquerade::DecoySite::validate(masquerade)?;
         }
         if let Some(tls) = &self.tls {
-            let _ = crate::tls::build_tcp_server_config(tls)?;
+            let _ = crate::tls::build_tcp_server_config(tls, self.fallback_for_alpn.as_ref())?;
             if use_udp {
                 let _ = crate::tls::build_quic_server_config(
                     tls,
@@ -631,6 +632,10 @@ impl Inbound {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_insecure_concurrency() -> usize {
+    1
 }
 
 fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(

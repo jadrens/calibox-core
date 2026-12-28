@@ -16,8 +16,6 @@ NaiveProxy 在 TLS 上的 HTTP/2 或 HTTP/3 连接里，用 `CONNECT` 请求建�
 - **认证**：使用 HTTP Basic 用户名和密码，由 TLS 加密．
 - **填充**：双方协商后，为请求头和每个方向的前 8 次读写加入随机长度的填充，之后的数据原样传输．
 - **UDP**：通过 UDP over TCP（`sing-uot` v1 / v2）转发．官方 NaiveProxy 服务端不支持 UDP，连接它时请设置 `allow-udp: false`．
-- **伪装网站**：没有正确密码的访问者只会看到 `masquerade` 指定的网站，不会收到 `407`．默认的 `404` 页面过于简单，建议配置真实网站．
-
-> 注意：HTTP/2 出站的 TLS 握手不是 Chrome 的握手，可以和官方客户端区分．
+- **伪装网站**：没有正确密码的访问者只会看到 `masquerade` 指定的网站（普通请求返回伪装站内容，未认证 `CONNECT` 按普通 Web 服务器返回 `405`），不会收到 `407`．默认的 `404` 页面过于简单，建议配置真实网站．
 
 完整参数见 [NaiveProxy 入站](/docs/config/inbounds/naive/)和 [NaiveProxy 出站](/docs/config/outbounds/naive/)．
