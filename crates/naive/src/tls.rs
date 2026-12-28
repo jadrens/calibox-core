@@ -1,11 +1,12 @@
-//! TCP TLS (`tokio-rustls`) and Chrome-shaped QUIC TLS (`shaped-rustls` + `xray-quinn`
-//! + `calibox-chrome-quic`) builders and `dialer-proxy` UDP socket adapter for `calibox-naive`.
+//! Chrome-shaped TCP TLS (`shaped-rustls`), TCP server TLS (`tokio-rustls`), and
+//! Chrome-shaped QUIC TLS (`shaped-rustls` + `xray-quinn` + `calibox-chrome-quic`)
+//! builders and `dialer-proxy` UDP socket adapter for `calibox-naive`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::future::Future;
-use std::io::{self, IoSliceMut};
+use std::future::{Future, poll_fn};
+use std::io::{self, BufRead as _, IoSlice, IoSliceMut, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -19,9 +20,10 @@ use calibox_transport::tls::ServerTls;
 use calibox_transport::udp::Association;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use rand::{rngs::OsRng, seq::SliceRandom};
+use rand::{RngCore as _, rngs::OsRng, seq::SliceRandom};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls as tcp_rustls;
@@ -30,7 +32,7 @@ use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude
 use crate::config::{ClientTls, QuicCongestion};
 
 // ============================================================================
-// Shared PEM & Pin Helpers
+// Shared PEM, Certificate SNI & Pin Helpers
 // ============================================================================
 
 fn parse_pins(pins: &[String]) -> Result<Vec<[u8; 32]>> {
@@ -127,25 +129,17 @@ fn extract_cert_sni_patterns(leaf_der: &[u8]) -> Result<Vec<SniPattern>> {
 }
 
 // ============================================================================
-// TCP TLS (`tokio_rustls::rustls`) Client & Server
+// TCP Server TLS (`tokio_rustls::rustls`) for `inbound.rs`
 // ============================================================================
 
-mod tcp_impl {
+mod tcp_server_impl {
     use super::*;
-    use tcp_rustls::client::WebPkiServerVerifier;
-    use tcp_rustls::client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-    };
-    use tcp_rustls::crypto::{
-        CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
-    };
+    use tcp_rustls::crypto::aws_lc_rs;
     use tcp_rustls::pki_types::pem::PemObject;
-    use tcp_rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+    use tcp_rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tcp_rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
     use tcp_rustls::sign::CertifiedKey;
-    use tcp_rustls::{
-        ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
-    };
+    use tcp_rustls::{RootCertStore, ServerConfig};
 
     fn parse_certs_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
@@ -189,204 +183,6 @@ mod tcp_impl {
             (Some(_), Some(_)) => bail!("naive key-file and key are mutually exclusive"),
             (None, None) => bail!("naive certificate missing key / key-file"),
         }
-    }
-
-    fn load_optional_client_auth(
-        tls: &ClientTls,
-    ) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>> {
-        let cert_pem = if let Some(lines) = &tls.client_cert {
-            Some(lines.join("\n").into_bytes())
-        } else if let Some(path) = &tls.client_cert_file {
-            Some(
-                fs::read(path)
-                    .with_context(|| format!("read naive client-cert-file '{}'", path.display()))?,
-            )
-        } else {
-            None
-        };
-        let key_pem = if let Some(lines) = &tls.client_key {
-            Some(lines.join("\n").into_bytes())
-        } else if let Some(path) = &tls.client_key_file {
-            Some(
-                fs::read(path)
-                    .with_context(|| format!("read naive client-key-file '{}'", path.display()))?,
-            )
-        } else {
-            None
-        };
-        match (cert_pem, key_pem) {
-            (Some(c), Some(k)) => Ok(Some((parse_certs_pem(&c)?, parse_key_pem(&k)?))),
-            (None, None) => Ok(None),
-            _ => bail!("naive client cert and key must both be provided"),
-        }
-    }
-
-    #[derive(Debug)]
-    struct InsecureVerifier(Arc<CryptoProvider>);
-
-    impl ServerCertVerifier for InsecureVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> std::result::Result<ServerCertVerified, tcp_rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            msg: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, tcp_rustls::Error> {
-            verify_tls12_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
-        }
-        fn verify_tls13_signature(
-            &self,
-            msg: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, tcp_rustls::Error> {
-            verify_tls13_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.signature_verification_algorithms.supported_schemes()
-        }
-    }
-
-    #[derive(Debug)]
-    struct PinnedVerifier {
-        inner: Arc<dyn ServerCertVerifier>,
-        pins: Vec<[u8; 32]>,
-    }
-
-    impl ServerCertVerifier for PinnedVerifier {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            intermediates: &[CertificateDer<'_>],
-            server_name: &ServerName<'_>,
-            ocsp: &[u8],
-            now: UnixTime,
-        ) -> std::result::Result<ServerCertVerified, tcp_rustls::Error> {
-            let hash = Sha256::digest(end_entity.as_ref());
-            let matched = self
-                .pins
-                .iter()
-                .any(|p| bool::from(p.as_slice().ct_eq(hash.as_slice())));
-            if !matched {
-                return Err(tcp_rustls::Error::General(
-                    "naive server certificate pin-sha256 mismatch".into(),
-                ));
-            }
-            self.inner
-                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-        }
-        fn verify_tls12_signature(
-            &self,
-            msg: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, tcp_rustls::Error> {
-            self.inner.verify_tls12_signature(msg, cert, dss)
-        }
-        fn verify_tls13_signature(
-            &self,
-            msg: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, tcp_rustls::Error> {
-            self.inner.verify_tls13_signature(msg, cert, dss)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.inner.supported_verify_schemes()
-        }
-    }
-
-    pub fn build_client(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
-        let provider = Arc::new(aws_lc_rs::default_provider());
-        let client_auth = load_optional_client_auth(tls)?;
-
-        let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
-            Arc::new(InsecureVerifier(Arc::clone(&provider)))
-        } else {
-            let mut roots = RootCertStore::empty();
-            if let Some(path) = &tls.ca_file {
-                let pem = fs::read(path)
-                    .with_context(|| format!("read naive ca-file '{}'", path.display()))?;
-                for cert in parse_certs_pem(&pem)? {
-                    roots.add(cert).context("add naive ca-file cert")?;
-                }
-            }
-            if let Some(lines) = &tls.ca {
-                let pem = lines.join("\n");
-                for cert in parse_certs_pem(pem.as_bytes())? {
-                    roots.add(cert).context("add naive inline ca cert")?;
-                }
-            }
-            if roots.is_empty() {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .context("build naive webpki server verifier")?
-        };
-
-        let verifier: Arc<dyn ServerCertVerifier> =
-            if let Some(pins) = tls.pin_sha256.as_ref().filter(|p| !p.is_empty()) {
-                Arc::new(PinnedVerifier {
-                    inner: inner_verifier,
-                    pins: parse_pins(pins)?,
-                })
-            } else {
-                inner_verifier
-            };
-
-        let builder = ClientConfig::builder_with_provider(provider);
-        let builder =
-            if let Some(raw_ech) = tls.ech_config.as_ref().filter(|s| !s.trim().is_empty()) {
-                let cleaned: String = raw_ech
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(cleaned)
-                    .context("invalid naive ech-config base64")?;
-                let ech_bytes = tcp_rustls::pki_types::EchConfigListBytes::from(decoded);
-                let ech = tcp_rustls::client::EchConfig::new(
-                    ech_bytes,
-                    aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
-                )
-                .context("invalid naive ech-config")?;
-                builder
-                    .with_ech(tcp_rustls::client::EchMode::Enable(ech))
-                    .context("enable naive ech")?
-            } else {
-                builder
-                    .with_safe_default_protocol_versions()
-                    .context("build naive rustls client versions")?
-            };
-
-        let builder = builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier);
-        let mut cfg = match client_auth {
-            Some((certs, key)) => builder
-                .with_client_auth_cert(certs, key)
-                .context("set naive client auth cert")?,
-            None => builder.with_no_client_auth(),
-        };
-
-        cfg.alpn_protocols = match &tls.alpn {
-            Some(list) if !list.is_empty() => list.iter().map(|s| s.as_bytes().to_vec()).collect(),
-            _ => vec![b"h2".to_vec()],
-        };
-        if tls.disable_sni {
-            cfg.enable_sni = false;
-        }
-        Ok(Arc::new(cfg))
     }
 
     #[derive(Debug)]
@@ -496,26 +292,26 @@ mod tcp_impl {
     }
 }
 
-pub use tcp_impl::{
-    build_client as build_tcp_client_config, build_server as build_tcp_server_config,
-};
+pub use tcp_server_impl::build_server as build_tcp_server_config;
 
 // ============================================================================
-// QUIC TLS (`shaped-rustls` + `xray-quinn` + `calibox-chrome-quic`)
+// Chrome-Shaped TCP & QUIC TLS (`shaped-rustls`) + Async TCP Stream Adapter
 // ============================================================================
 
-mod quic_impl {
+mod shaped_impl {
     use super::*;
     use calibox_chrome_quic::*;
     use rustls::client::WebPkiServerVerifier;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::client::{
-        ClientHelloAdvertisedSupportedGroups, ClientHelloAdvertisedSupportedVersions,
-        ClientHelloCertificateCompressionAlgorithms, ClientHelloCipherSuites, ClientHelloContext,
-        ClientHelloCustomizer, ClientHelloExactExtension, ClientHelloExactExtensions,
-        ClientHelloExtensionOrder, ClientHelloExtensionPlan, ClientHelloKeySharePlan,
-        ClientHelloPlan, ClientHelloRawExtension, ClientHelloRawExtensions,
-        ClientHelloSupportedGroups, ClientHelloSupportedVersions,
+        ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
+        ClientHelloAdvertisedSupportedVersions, ClientHelloCertificateCompressionAlgorithms,
+        ClientHelloCipherSuites, ClientHelloContext, ClientHelloCustomizer,
+        ClientHelloExactExtension, ClientHelloExactExtensions, ClientHelloExtensionOrder,
+        ClientHelloExtensionPlan, ClientHelloForcedExtensions, ClientHelloGreaseExtension,
+        ClientHelloGreasePlan, ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan,
+        ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloRawKeyShare,
+        ClientHelloRawKeyShares, ClientHelloSupportedGroups, ClientHelloSupportedVersions,
     };
     use rustls::crypto::{
         CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
@@ -525,11 +321,219 @@ mod quic_impl {
     use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
     use rustls::sign::CertifiedKey;
     use rustls::{
-        CertificateCompressionAlgorithm, CipherSuite, ClientConfig, DigitallySignedStruct,
-        Error as RustlsError, NamedGroup, RootCertStore, ServerConfig, SignatureScheme,
+        CertificateCompressionAlgorithm, CipherSuite, ClientConfig, ClientConnection,
+        DigitallySignedStruct, Error as RustlsError, NamedGroup, ProtocolVersion, RootCertStore,
+        ServerConfig, SignatureScheme,
     };
 
-    const DISABLED_QUIC_EXTENSIONS: [u16; 5] = [0x0005, 0x000b, 0x0017, 0x0023, 0xff01];
+    const EXT_STATUS_REQUEST: u16 = 0x0005;
+    const EXT_EC_POINT_FORMATS: u16 = 0x000b;
+    const EXT_SCT: u16 = 0x0012;
+    const EXT_PADDING: u16 = 0x0015;
+    const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
+    const EXT_SESSION_TICKET: u16 = 0x0023;
+    const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+
+    const DISABLED_QUIC_EXTENSIONS: [u16; 5] = [
+        EXT_STATUS_REQUEST,
+        EXT_EC_POINT_FORMATS,
+        EXT_EXTENDED_MASTER_SECRET,
+        EXT_SESSION_TICKET,
+        EXT_RENEGOTIATION_INFO,
+    ];
+
+    /// Chrome / BoringSSL / official `naive 154+` TCP TLS cipher suite order (preceded by GREASE).
+    const CHROME_TCP_CIPHER_SUITES: [CipherSuite; 15] = [
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+        CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_RSA_WITH_AES_256_GCM_SHA384,
+        CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
+        CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
+    ];
+
+    /// Chrome 154+ BoringSSL TCP TLS `signature_algorithms` list (preceded by GREASE).
+    const CHROME_TCP_SIGNATURE_ALGORITHMS: [u16; 11] = [
+        0x0904, // mldsa44
+        0x0905, // mldsa65
+        0x0906, // mldsa87
+        0x0403, // ecdsa_secp256r1_sha256
+        0x0804, // rsa_pss_rsae_sha256
+        0x0401, // rsa_pkcs1_sha256
+        0x0503, // ecdsa_secp384r1_sha384
+        0x0805, // rsa_pss_rsae_sha384
+        0x0501, // rsa_pkcs1_sha384
+        0x0806, // rsa_pss_rsae_sha512
+        0x0601, // rsa_pkcs1_sha512
+    ];
+
+    /// `h2` ALPS extension payload (`0x44cd` `application_settings`).
+    const H2_ALPS_PROTOCOLS: [u8; 5] = [0x00, 0x03, 0x02, b'h', b'2'];
+
+    fn random_grease() -> u16 {
+        let mut b = [0u8; 1];
+        OsRng.fill_bytes(&mut b);
+        let g = (u16::from(b[0]) & 0xf0) | 0x0a;
+        (g << 8) | g
+    }
+
+    /// Shapes TCP TLS ClientHello to match Chrome / official `naiveproxy` BoringSSL:
+    /// - 32-byte random legacy session ID + TLS 1.3 middlebox fake CCS
+    /// - Independent RFC 8701 GREASE slots (cipher, group+key_share, version, sig, leading/trailing ext)
+    /// - 15 Chrome TLS 1.3 + TLS 1.2 cipher suites
+    /// - Post-quantum `X25519MLKEM768` (`0x11ec`) + `X25519` (`0x001d`) key shares
+    /// - Brotli certificate compression (`0x001b`), OCSP (`0x0005`), SCT (`0x0012`), ALPS (`0x44cd`),
+    ///   Chrome trust anchors (`0xca34`), and fresh X25519 GREASE ECH (`0xfe0d`)
+    /// - Per-handshake random permutation of all non-GREASE middle extensions.
+    #[derive(Debug)]
+    struct ChromeTcpCustomizer;
+
+    impl ClientHelloCustomizer for ChromeTcpCustomizer {
+        fn build_client_hello_plan(
+            &self,
+            context: ClientHelloContext<'_>,
+        ) -> std::result::Result<Option<ClientHelloPlan>, RustlsError> {
+            if context.is_quic {
+                return Ok(None);
+            }
+
+            let grease_cipher = random_grease();
+            let grease_group = random_grease();
+            let grease_ver = random_grease();
+            let grease_sig = random_grease();
+            let grease_ext1 = random_grease();
+            let mut grease_ext2 = random_grease();
+            if grease_ext2 == grease_ext1 {
+                grease_ext2 ^= 0x1010;
+            }
+
+            let sig_byte_len = ((1 + CHROME_TCP_SIGNATURE_ALGORITHMS.len()) * 2) as u16;
+            let mut signatures = Vec::with_capacity(2 + usize::from(sig_byte_len));
+            signatures.extend_from_slice(&sig_byte_len.to_be_bytes());
+            signatures.extend_from_slice(&grease_sig.to_be_bytes());
+            for alg in CHROME_TCP_SIGNATURE_ALGORITHMS {
+                signatures.extend_from_slice(&alg.to_be_bytes());
+            }
+
+            let real_groups: Vec<NamedGroup> = SUPPORTED_GROUPS.map(NamedGroup::from).into();
+            let mut advertised_groups = Vec::with_capacity(1 + real_groups.len());
+            advertised_groups.push(NamedGroup::from(grease_group));
+            advertised_groups.extend_from_slice(&real_groups);
+
+            let has_alpn = !context.alpn_protocols.is_empty();
+            let has_h2 = context.alpn_protocols.iter().any(|p| p.as_slice() == b"h2");
+
+            let mut raw_exts = Vec::with_capacity(2);
+            if has_h2 {
+                raw_exts.push(ClientHelloRawExtension::new(
+                    EXT_APPLICATION_SETTINGS,
+                    H2_ALPS_PROTOCOLS.to_vec(),
+                )?);
+            }
+            raw_exts.push(ClientHelloRawExtension::new(
+                EXT_TRUST_ANCHORS,
+                TRUST_ANCHORS_BODY.to_vec(),
+            )?);
+
+            let exact_exts = vec![
+                ClientHelloExactExtension::new(EXT_SIGNATURE_ALGORITHMS, signatures)?,
+                ClientHelloExactExtension::new(EXT_ENCRYPTED_CLIENT_HELLO, grease_ech())?,
+            ];
+
+            let mut middle = Vec::with_capacity(17);
+            middle.extend_from_slice(&[
+                EXT_SERVER_NAME,
+                EXT_EXTENDED_MASTER_SECRET,
+                EXT_RENEGOTIATION_INFO,
+                EXT_SUPPORTED_GROUPS,
+                EXT_EC_POINT_FORMATS,
+                EXT_SESSION_TICKET,
+            ]);
+            if has_alpn {
+                middle.push(EXT_ALPN);
+            }
+            middle.extend_from_slice(&[
+                EXT_STATUS_REQUEST,
+                EXT_SIGNATURE_ALGORITHMS,
+                EXT_SCT,
+                EXT_KEY_SHARE,
+                EXT_PSK_KEY_EXCHANGE_MODES,
+                EXT_SUPPORTED_VERSIONS,
+                EXT_CERTIFICATE_COMPRESSION,
+            ]);
+            if has_h2 {
+                middle.push(EXT_APPLICATION_SETTINGS);
+            }
+            middle.extend_from_slice(&[EXT_TRUST_ANCHORS, EXT_ENCRYPTED_CLIENT_HELLO]);
+            middle.shuffle(&mut OsRng);
+
+            let middle_len = middle.len();
+            let mut order = middle;
+            order.push(EXT_PADDING);
+
+            let forced = ClientHelloForcedExtensions::new()
+                .with_renegotiation_info_empty()
+                .with_session_ticket_request()
+                .with_signed_certificate_timestamp_empty();
+
+            let grease = ClientHelloGreasePlan::new(grease_cipher)?
+                .with_cipher_suite_position(0)
+                .with_extension(ClientHelloGreaseExtension::new(grease_ext1, 0, Vec::new())?)?
+                .with_extension(ClientHelloGreaseExtension::new(
+                    grease_ext2,
+                    middle_len,
+                    vec![0],
+                )?)?;
+
+            let plan = ClientHelloPlan::new()
+                .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
+                    CHROME_TCP_CIPHER_SUITES.to_vec(),
+                )?)
+                .with_supported_versions(ClientHelloSupportedVersions::try_from(vec![
+                    ProtocolVersion::TLSv1_3,
+                    ProtocolVersion::TLSv1_2,
+                ])?)
+                .with_advertised_supported_versions(
+                    ClientHelloAdvertisedSupportedVersions::try_from(vec![
+                        ProtocolVersion::from(grease_ver),
+                        ProtocolVersion::TLSv1_3,
+                        ProtocolVersion::TLSv1_2,
+                    ])?,
+                )
+                .with_supported_groups(ClientHelloSupportedGroups::try_from(real_groups)?)
+                .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
+                    advertised_groups,
+                )?)
+                .with_key_share_plan(ClientHelloKeySharePlan::try_from(
+                    KEY_SHARES.map(NamedGroup::from).to_vec(),
+                )?)
+                .with_raw_key_shares(ClientHelloRawKeyShares::try_from(vec![
+                    ClientHelloRawKeyShare::new_at(0, NamedGroup::from(grease_group), vec![0])?,
+                ])?)
+                .with_certificate_compression_algorithms(
+                    ClientHelloCertificateCompressionAlgorithms::try_from(vec![
+                        CertificateCompressionAlgorithm::Brotli,
+                    ])?,
+                )
+                .with_forced_extensions(forced)
+                .with_raw_extensions(ClientHelloRawExtensions::try_from(raw_exts)?)
+                .with_exact_extensions(ClientHelloExactExtensions::try_from(exact_exts)?)
+                .with_grease(grease)
+                .with_extension_order(ClientHelloExtensionOrder::try_from(order)?)
+                .with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+
+            Ok(Some(plan))
+        }
+    }
 
     #[derive(Debug)]
     struct ChromeQuicCustomizer;
@@ -562,11 +566,11 @@ mod quic_impl {
                     CIPHER_SUITES.map(CipherSuite::from).to_vec(),
                 )?)
                 .with_supported_versions(ClientHelloSupportedVersions::try_from(vec![
-                    rustls::ProtocolVersion::TLSv1_3,
+                    ProtocolVersion::TLSv1_3,
                 ])?)
                 .with_advertised_supported_versions(
                     ClientHelloAdvertisedSupportedVersions::try_from(vec![
-                        rustls::ProtocolVersion::TLSv1_3,
+                        ProtocolVersion::TLSv1_3,
                     ])?,
                 )
                 .with_supported_groups(ClientHelloSupportedGroups::try_from(groups.clone())?)
@@ -622,7 +626,9 @@ mod quic_impl {
         inline: Option<&[String]>,
     ) -> Result<Vec<CertificateDer<'static>>> {
         match (file, inline) {
-            (Some(path), None) => parse_certs_pem(&fs::read(path)?),
+            (Some(path), None) => parse_certs_pem(
+                &fs::read(path).with_context(|| format!("read naive cert '{}'", path.display()))?,
+            ),
             (None, Some(lines)) => parse_certs_pem(lines.join("\n").as_bytes()),
             (Some(_), Some(_)) => bail!("naive cert-file and cert are mutually exclusive"),
             (None, None) => bail!("naive certificate missing cert / cert-file"),
@@ -634,7 +640,9 @@ mod quic_impl {
         inline: Option<&[String]>,
     ) -> Result<PrivateKeyDer<'static>> {
         match (file, inline) {
-            (Some(path), None) => parse_key_pem(&fs::read(path)?),
+            (Some(path), None) => parse_key_pem(
+                &fs::read(path).with_context(|| format!("read naive key '{}'", path.display()))?,
+            ),
             (None, Some(lines)) => parse_key_pem(lines.join("\n").as_bytes()),
             (Some(_), Some(_)) => bail!("naive key-file and key are mutually exclusive"),
             (None, None) => bail!("naive certificate missing key / key-file"),
@@ -647,14 +655,20 @@ mod quic_impl {
         let cert_pem = if let Some(lines) = &tls.client_cert {
             Some(lines.join("\n").into_bytes())
         } else if let Some(path) = &tls.client_cert_file {
-            Some(fs::read(path)?)
+            Some(
+                fs::read(path)
+                    .with_context(|| format!("read naive client-cert-file '{}'", path.display()))?,
+            )
         } else {
             None
         };
         let key_pem = if let Some(lines) = &tls.client_key {
             Some(lines.join("\n").into_bytes())
         } else if let Some(path) = &tls.client_key_file {
-            Some(fs::read(path)?)
+            Some(
+                fs::read(path)
+                    .with_context(|| format!("read naive client-key-file '{}'", path.display()))?,
+            )
         } else {
             None
         };
@@ -722,7 +736,7 @@ mod quic_impl {
                 .any(|p| bool::from(p.as_slice().ct_eq(hash.as_slice())));
             if !matched {
                 return Err(RustlsError::General(
-                    "naive QUIC server certificate pin-sha256 mismatch".into(),
+                    "naive server certificate pin-sha256 mismatch".into(),
                 ));
             }
             self.inner
@@ -747,6 +761,106 @@ mod quic_impl {
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             self.inner.supported_verify_schemes()
         }
+    }
+
+    fn build_server_verifier(
+        tls: &ClientTls,
+        provider: &Arc<CryptoProvider>,
+    ) -> Result<Arc<dyn ServerCertVerifier>> {
+        let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
+            Arc::new(InsecureVerifier(Arc::clone(provider)))
+        } else {
+            let mut roots = RootCertStore::empty();
+            if let Some(path) = &tls.ca_file {
+                let pem = fs::read(path)
+                    .with_context(|| format!("read naive ca-file '{}'", path.display()))?;
+                for cert in parse_certs_pem(&pem)? {
+                    roots.add(cert).context("add naive ca-file cert")?;
+                }
+            }
+            if let Some(lines) = &tls.ca {
+                for cert in parse_certs_pem(lines.join("\n").as_bytes())? {
+                    roots.add(cert).context("add naive inline ca cert")?;
+                }
+            }
+            if roots.is_empty() {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+                .build()
+                .context("build naive webpki server verifier")?
+        };
+
+        if let Some(pins) = tls.pin_sha256.as_ref().filter(|p| !p.is_empty()) {
+            Ok(Arc::new(PinnedVerifier {
+                inner: inner_verifier,
+                pins: parse_pins(pins)?,
+            }))
+        } else {
+            Ok(inner_verifier)
+        }
+    }
+
+    fn decode_ech_config(raw_ech: &str) -> Result<rustls::client::EchConfig> {
+        let cleaned: String = raw_ech
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .context("invalid naive ech-config base64")?;
+        let ech_bytes = rustls::pki_types::EchConfigListBytes::from(decoded);
+        rustls::client::EchConfig::new(ech_bytes, aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)
+            .context("invalid naive ech-config")
+    }
+
+    pub fn build_tcp_client(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let client_auth = load_optional_client_auth(tls)?;
+        let verifier = build_server_verifier(tls, &provider)?;
+
+        let has_real_ech = tls
+            .ech_config
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let builder = ClientConfig::builder_with_provider(provider);
+        let builder =
+            if let Some(raw_ech) = tls.ech_config.as_ref().filter(|s| !s.trim().is_empty()) {
+                builder
+                    .with_ech(rustls::client::EchMode::Enable(decode_ech_config(raw_ech)?))
+                    .context("enable naive ech")?
+            } else {
+                builder
+                    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                    .context("build naive rustls client versions")?
+            };
+
+        let builder = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        let mut cfg = match client_auth {
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .context("set naive client auth cert")?,
+            None => builder.with_no_client_auth(),
+        };
+
+        // Chrome / official NaiveProxy advertises `["h2", "http/1.1"]` in TLS ALPN by default
+        // and verifies negotiated `"h2"` after handshake. Explicit `tls.alpn` overrides this list.
+        cfg.alpn_protocols = match &tls.alpn {
+            Some(list) if !list.is_empty() => list.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        if tls.disable_sni {
+            cfg.enable_sni = false;
+        }
+        if !has_real_ech && !tls.disable_sni {
+            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg.cert_decompressors
+                .retain(|d| d.algorithm() == CertificateCompressionAlgorithm::Brotli);
+            cfg.client_hello_customizer = Some(Arc::new(ChromeTcpCustomizer));
+        }
+        Ok(Arc::new(cfg))
     }
 
     fn apply_congestion(transport: &mut quinn_proto::TransportConfig, cc: QuicCongestion) {
@@ -777,58 +891,19 @@ mod quic_impl {
     ) -> Result<quinn::ClientConfig> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let client_auth = load_optional_client_auth(tls)?;
-
-        let inner_verifier: Arc<dyn ServerCertVerifier> = if tls.disable_cert_verify {
-            Arc::new(InsecureVerifier(Arc::clone(&provider)))
-        } else {
-            let mut roots = RootCertStore::empty();
-            if let Some(path) = &tls.ca_file {
-                for cert in parse_certs_pem(&fs::read(path)?)? {
-                    roots.add(cert)?;
-                }
-            }
-            if let Some(lines) = &tls.ca {
-                for cert in parse_certs_pem(lines.join("\n").as_bytes())? {
-                    roots.add(cert)?;
-                }
-            }
-            if roots.is_empty() {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()?
-        };
-
-        let verifier: Arc<dyn ServerCertVerifier> =
-            if let Some(pins) = tls.pin_sha256.as_ref().filter(|p| !p.is_empty()) {
-                Arc::new(PinnedVerifier {
-                    inner: inner_verifier,
-                    pins: parse_pins(pins)?,
-                })
-            } else {
-                inner_verifier
-            };
+        let verifier = build_server_verifier(tls, &provider)?;
 
         let has_real_ech = tls
             .ech_config
             .as_ref()
             .is_some_and(|s| !s.trim().is_empty());
         let builder = ClientConfig::builder_with_provider(provider);
-        let builder = if let Some(raw_ech) =
-            tls.ech_config.as_ref().filter(|s| !s.trim().is_empty())
-        {
-            let cleaned: String = raw_ech
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            let decoded = base64::engine::general_purpose::STANDARD.decode(cleaned)?;
-            let ech_bytes = rustls::pki_types::EchConfigListBytes::from(decoded);
-            let ech =
-                rustls::client::EchConfig::new(ech_bytes, aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)?;
-            builder.with_ech(rustls::client::EchMode::Enable(ech))?
-        } else {
-            builder.with_protocol_versions(&[&rustls::version::TLS13])?
-        };
+        let builder =
+            if let Some(raw_ech) = tls.ech_config.as_ref().filter(|s| !s.trim().is_empty()) {
+                builder.with_ech(rustls::client::EchMode::Enable(decode_ech_config(raw_ech)?))?
+            } else {
+                builder.with_protocol_versions(&[&rustls::version::TLS13])?
+            };
 
         let builder = builder
             .dangerous()
@@ -842,17 +917,27 @@ mod quic_impl {
         if tls.disable_sni {
             cfg.enable_sni = false;
         }
-        // Enable Chrome 159 QUIC ClientHello shaping whenever real ECH / disable-sni isn't overriding it.
-        if !has_real_ech && !tls.disable_sni {
+        let chrome = !has_real_ech && !tls.disable_sni;
+        if chrome {
+            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg.cert_decompressors
+                .retain(|d| d.algorithm() == CertificateCompressionAlgorithm::Brotli);
             cfg.client_hello_customizer = Some(Arc::new(ChromeQuicCustomizer));
         }
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
             .context("build naive QUIC client crypto")?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        if chrome {
+            client_cfg.initial_dst_cid_provider(Arc::new(|| {
+                use quinn::ConnectionIdGenerator as _;
+                quinn_proto::RandomConnectionIdGenerator::new(INITIAL_CONNECTION_ID_LEN)
+                    .generate_cid()
+            }));
+        }
 
         let mut transport = quinn_proto::TransportConfig::default();
-        if !has_real_ech && !tls.disable_sni {
+        if chrome {
             calibox_chrome_quic::configure(&mut transport)?;
         }
         transport
@@ -976,11 +1061,402 @@ mod quic_impl {
         server_cfg.transport_config(Arc::new(transport));
         Ok(server_cfg)
     }
+
+    // ------------------------------------------------------------------------
+    // Async Tokio Adapter for `shaped-rustls` TCP Client Connections
+    // ------------------------------------------------------------------------
+
+    struct SyncReadAdapter<'a, 'b, IO> {
+        io: &'a mut IO,
+        cx: &'a mut TaskContext<'b>,
+    }
+
+    impl<IO: AsyncRead + Unpin> io::Read for SyncReadAdapter<'_, '_, IO> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let mut buf = ReadBuf::new(dst);
+            match Pin::new(&mut *self.io).poll_read(self.cx, &mut buf) {
+                Poll::Ready(Ok(())) => Ok(buf.filled().len()),
+                Poll::Ready(Err(e)) => Err(e),
+                Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    struct SyncWriteAdapter<'a, 'b, IO> {
+        io: &'a mut IO,
+        cx: &'a mut TaskContext<'b>,
+    }
+
+    impl<IO: AsyncWrite + Unpin> io::Write for SyncWriteAdapter<'_, '_, IO> {
+        fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+            match Pin::new(&mut *self.io).poll_write(self.cx, src) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            match Pin::new(&mut *self.io).poll_write_vectored(self.cx, bufs) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match Pin::new(&mut *self.io).poll_flush(self.cx) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    /// Async TLS client connector backed by `shaped-rustls` so TCP/H2 connections
+    /// carry the Chrome ClientHello plan.
+    #[derive(Clone)]
+    pub struct ShapedClientTlsConnector {
+        config: Arc<ClientConfig>,
+    }
+
+    impl From<Arc<ClientConfig>> for ShapedClientTlsConnector {
+        fn from(config: Arc<ClientConfig>) -> Self {
+            Self { config }
+        }
+    }
+
+    impl ShapedClientTlsConnector {
+        pub async fn connect<IO>(
+            &self,
+            sni: ServerName<'static>,
+            io: IO,
+        ) -> io::Result<ShapedClientTlsStream<IO>>
+        where
+            IO: AsyncRead + AsyncWrite + Unpin,
+        {
+            let conn = ClientConnection::new(Arc::clone(&self.config), sni)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let mut stream = Some(ShapedClientTlsStream {
+                io,
+                conn,
+                eof: false,
+                need_flush: false,
+                write_closed: false,
+            });
+            poll_fn(|cx| {
+                let s = stream
+                    .as_mut()
+                    .expect("ShapedClientTlsConnector polled after completion");
+                ready!(s.poll_handshake(cx))?;
+                Poll::Ready(Ok(stream.take().expect("stream present")))
+            })
+            .await
+        }
+    }
+
+    pub struct ShapedClientTlsStream<IO> {
+        io: IO,
+        conn: ClientConnection,
+        eof: bool,
+        need_flush: bool,
+        write_closed: bool,
+    }
+
+    impl<IO> ShapedClientTlsStream<IO> {
+        pub fn alpn_protocol(&self) -> Option<&[u8]> {
+            self.conn.alpn_protocol()
+        }
+    }
+
+    impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedClientTlsStream<IO> {
+        fn write_tls_once(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+            let mut writer = SyncWriteAdapter {
+                io: &mut self.io,
+                cx,
+            };
+            match self.conn.write_tls(&mut writer) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.need_flush = true;
+                    }
+                    Poll::Ready(Ok(n))
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        }
+
+        fn read_tls_once(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+            let mut reader = SyncReadAdapter {
+                io: &mut self.io,
+                cx,
+            };
+            let n = match self.conn.read_tls(&mut reader) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            if let Err(tls_err) = self.conn.process_new_packets() {
+                let _ = self.write_tls_once(cx);
+                if self.need_flush {
+                    let _ = Pin::new(&mut self.io).poll_flush(cx);
+                }
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, tls_err)));
+            }
+            // Opportunistically flush post-handshake responses (e.g. KeyUpdate).
+            while self.conn.wants_write() {
+                match self.write_tls_once(cx) {
+                    Poll::Ready(Ok(0)) | Poll::Pending | Poll::Ready(Err(_)) => break,
+                    Poll::Ready(Ok(_)) => {}
+                }
+            }
+            if self.need_flush && Pin::new(&mut self.io).poll_flush(cx).is_ready() {
+                self.need_flush = false;
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_handshake(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            loop {
+                let mut write_blocked = false;
+                let mut read_blocked = false;
+
+                while self.conn.wants_write() {
+                    match self.write_tls_once(cx) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        }
+                        Poll::Ready(Ok(_)) => {}
+                        Poll::Pending => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    }
+                }
+
+                if self.need_flush {
+                    match Pin::new(&mut self.io).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => self.need_flush = false,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => write_blocked = true,
+                    }
+                }
+
+                if !self.conn.is_handshaking() && !self.conn.wants_write() && !self.need_flush {
+                    return Poll::Ready(Ok(()));
+                }
+
+                while !self.eof && self.conn.wants_read() {
+                    match self.read_tls_once(cx) {
+                        Poll::Ready(Ok(0)) => {
+                            self.eof = true;
+                            break;
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            if !self.conn.is_handshaking() || self.conn.wants_write() {
+                                break;
+                            }
+                        }
+                        Poll::Pending => {
+                            read_blocked = true;
+                            break;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    }
+                }
+
+                if self.conn.wants_write() || self.need_flush {
+                    if !write_blocked {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+                if !self.conn.is_handshaking() {
+                    return Poll::Ready(Ok(()));
+                }
+                if self.eof {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "naive TLS handshake EOF",
+                    )));
+                }
+                if write_blocked || read_blocked {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for ShapedClientTlsStream<IO> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let this = self.as_mut().get_mut();
+            let mut io_pending = false;
+
+            while !this.eof && this.conn.wants_read() {
+                match this.read_tls_once(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        this.eof = true;
+                        break;
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Pending => {
+                        io_pending = true;
+                        break;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                }
+            }
+
+            let mut reader = this.conn.reader();
+            match reader.fill_buf() {
+                Ok(chunk) => {
+                    let take = buf.remaining().min(chunk.len());
+                    buf.put_slice(&chunk[..take]);
+                    reader.consume(take);
+                    Poll::Ready(Ok(()))
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !io_pending {
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                }
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ShapedClientTlsStream<IO> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let this = self.as_mut().get_mut();
+            let mut pos = 0;
+
+            while pos < buf.len() {
+                let mut blocked = false;
+                let n = this.conn.writer().write(&buf[pos..])?;
+                pos += n;
+
+                while this.conn.wants_write() {
+                    match this.write_tls_once(cx) {
+                        Poll::Ready(Ok(0)) | Poll::Pending => {
+                            blocked = true;
+                            break;
+                        }
+                        Poll::Ready(Ok(_)) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    }
+                }
+
+                if blocked {
+                    return if pos == 0 {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(pos))
+                    };
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(pos))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            if bufs.iter().all(|b| b.is_empty()) {
+                return Poll::Ready(Ok(0));
+            }
+            let this = self.as_mut().get_mut();
+            loop {
+                let mut blocked = false;
+                let written = this.conn.writer().write_vectored(bufs)?;
+
+                while this.conn.wants_write() {
+                    match this.write_tls_once(cx) {
+                        Poll::Ready(Ok(0)) | Poll::Pending => {
+                            blocked = true;
+                            break;
+                        }
+                        Poll::Ready(Ok(_)) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    }
+                }
+
+                return match (written, blocked) {
+                    (0, true) => Poll::Pending,
+                    (0, false) => continue,
+                    (n, _) => Poll::Ready(Ok(n)),
+                };
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            let this = self.as_mut().get_mut();
+            while this.conn.wants_write() {
+                match ready!(this.write_tls_once(cx))? {
+                    0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    _ => {}
+                }
+            }
+            ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+            this.need_flush = false;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.as_mut().get_mut();
+            if !this.write_closed {
+                this.conn.send_close_notify();
+                this.write_closed = true;
+            }
+            while this.conn.wants_write() {
+                match this.write_tls_once(cx) {
+                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+                        ) =>
+                    {
+                        break;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                }
+            }
+            Pin::new(&mut this.io).poll_shutdown(cx)
+        }
+    }
 }
 
-pub use quic_impl::{
-    EmptyCidGenerator, build_quic_client as build_quic_client_config,
-    build_quic_server as build_quic_server_config,
+pub use shaped_impl::{
+    EmptyCidGenerator, ShapedClientTlsConnector, ShapedClientTlsStream,
+    build_quic_client as build_quic_client_config, build_quic_server as build_quic_server_config,
+    build_tcp_client as build_tcp_client_config,
 };
 
 // ============================================================================
