@@ -2439,15 +2439,11 @@ fn steady_mid_random_loss_stays_compensated_and_unqueued_spsa_keeps_full_rate() 
         let phys_bps = CAP_BPS * (100 - loss_pct) as f64 / 100.0;
         let lost = 200 * loss_pct / 100;
         let recv = 200 - lost;
-        for rate in [
-            3_000_000.0,
-            8_000_000.0,
-            phys_bps,
-            phys_bps,
-            phys_bps,
-            phys_bps,
-        ] {
+        for rate in [3_000_000.0, 8_000_000.0] {
             opt.on_observation(window(121.0, rate, lost, recv));
+        }
+        for _ in 0..8 {
+            opt.on_observation(window(121.0, phys_bps, lost, recv));
         }
         assert_eq!(opt.pacing.phase, OptPhase::Steady);
 
