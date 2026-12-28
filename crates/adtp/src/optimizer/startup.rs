@@ -577,8 +577,8 @@ impl UtilityOptimizer {
                     cwnd_f = cwnd_f.min(cap_cwnd);
                 }
                 if self.delay.probe_rtt_rtts > 0 {
-                    let drain_pace = (0.78 * bw_est_bps * 1.035).max((self.mss * 10) as f64);
-                    let drain_cwnd = (0.90 * bdp_bytes).max(min_cwnd);
+                    let drain_pace = (0.88 * bw_est_bps * 1.035).max((self.mss * 10) as f64);
+                    let drain_cwnd = (1.15 * bdp_bytes).max(min_cwnd);
                     pacing = pacing.min(drain_pace);
                     cwnd_f = cwnd_f.min(drain_cwnd);
                 }
