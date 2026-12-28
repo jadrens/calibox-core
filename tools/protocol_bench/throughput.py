@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 HOST = "127.0.0.1"
-ALL_CORES = ("calibox", "concord", "mihomo", "sing-box", "xray")
+ALL_CORES = ("calibox", "calibox-base", "concord", "mihomo", "sing-box", "xray")
 DEFAULT_CORES = ("calibox", "concord", "mihomo")
 KEY = "AAECAwQFBgcICQoLDA0ODw=="  # Loopback benchmark key only.
 PROTOCOLS = {
@@ -92,6 +92,15 @@ def make_certificate(folder):
     )
 
 
+def resolve_baseline_core(explicit, bins):
+    if explicit:
+        return explicit.resolve(strict=True)
+    cand = bins / "calibox-core-base"
+    if cand.is_file():
+        return cand.resolve(strict=True)
+    return None
+
+
 def resolve_loadgen(explicit, bins):
     if explicit:
         return explicit.resolve(strict=True)
@@ -153,7 +162,7 @@ def concord_profile(protocol, listen, port):
 def core_config(core, protocol, listen, port, folder):
     ss, ca = PROTOCOLS[protocol], f"{folder}/cert.pem"
     direct = protocol == "direct"
-    if core == "calibox":
+    if core in ("calibox", "calibox-base"):
         out = {"name": "out", "server": HOST, "port": port}
         if ss:
             out |= {"type": "ss2022" if ss[0].startswith("2022") else "ss", "cipher": ss[0], "password": ss[1]}
@@ -229,7 +238,7 @@ def core_config(core, protocol, listen, port, folder):
     }
 
 
-def core_command(name, protocol, listen, port, folder, home, calibox_bin, bins):
+def core_command(name, protocol, listen, port, folder, home, calibox_bin, calibox_base_bin, bins):
     if name == "concord":
         profile = home / "profile.yaml"
         profile.write_text(concord_profile(protocol, listen, port))
@@ -239,6 +248,7 @@ def core_command(name, protocol, listen, port, folder, home, calibox_bin, bins):
     (home / "config.json").write_text(cfg)
     return {
         "calibox": [calibox_bin, "-c", home / "config.yaml"],
+        "calibox-base": [calibox_base_bin, "-c", home / "config.yaml"],
         "mihomo": [bins / "mihomo", "-d", home, "-f", home / "config.yaml"],
         "sing-box": [bins / "sing-box", "run", "-c", home / "config.json"],
         "xray": [bins / "xray", "run", "-c", home / "config.json"],
@@ -467,7 +477,7 @@ def trial(name, protocol, args, origin, layout, folder):
         if protocol != "direct":
             (home / "server.json").write_text(json.dumps(server_config(protocol, port, folder)))
             server = Proc([args.bins / "sing-box", "run", "-c", home / "server.json"], layout["server"], port, home, "server")
-        cmd = core_command(name, protocol, listen, port, folder, home, args.calibox, args.bins)
+        cmd = core_command(name, protocol, listen, port, folder, home, args.calibox, args.calibox_base, args.bins)
         core = Proc(cmd, layout["core"], listen, home, name)
         wait_proxy_ready(args.loadgen, layout["client"], listen, origin.ports["crr"])
         time.sleep(0.5)
@@ -571,6 +581,7 @@ def main():
     ap.add_argument("--bins", type=Path, required=True, help="directory with concord, mihomo, sing-box (and optional xray)")
     ap.add_argument("--loadgen", type=Path, default=None, help="path to protocol-bench-loadgen binary")
     ap.add_argument("--cores", nargs="+", choices=ALL_CORES, default=list(DEFAULT_CORES))
+    ap.add_argument("--calibox-base", type=Path, default=None)
     ap.add_argument("--protocols", nargs="+", choices=PROTOCOLS, default=list(DEFAULT_PROTOCOLS))
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--secs", type=float, default=3.0)
@@ -582,12 +593,19 @@ def main():
 
     args.calibox = args.calibox.resolve(strict=True)
     args.bins = args.bins.resolve(strict=True)
+    args.calibox_base = resolve_baseline_core(args.calibox_base, args.bins)
     args.loadgen = resolve_loadgen(args.loadgen, args.bins)
 
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
     cpus = sorted(os.sched_getaffinity(0))
-    cores = tuple(dict.fromkeys(args.cores))
+    core_list = list(dict.fromkeys(args.cores))
+    if args.calibox_base is not None and "calibox-base" not in core_list:
+        idx = core_list.index("calibox") + 1 if "calibox" in core_list else 0
+        core_list.insert(idx, "calibox-base")
+    if "calibox-base" in core_list and args.calibox_base is None:
+        raise FileNotFoundError(f"calibox-base requested, but {args.bins / 'calibox-core-base'} was not found")
+    cores = tuple(core_list)
     rows = []
 
     with tempfile.TemporaryDirectory() as folder:

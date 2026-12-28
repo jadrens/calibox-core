@@ -22,6 +22,10 @@ on:
         description: Also run slow loss and DirTLS suites
         type: boolean
         default: false
+      baseline_ref:
+        description: Optional git ref to build as calibox-base for A/B comparison
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -59,8 +63,29 @@ jobs:
           name: core
           path: dist/*
 
+  build-base:
+    if: ${{ startsWith(github.ref_name, 'proto-bench/ab') || (inputs.baseline_ref || '') != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.baseline_ref || 'main' }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build release core baseline
+        run: |
+          cargo build --release --locked --bin calibox-core
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core-base
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-base
+          path: dist/calibox-core-base
+
   build-profile:
-    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') && !startsWith(github.ref_name, 'proto-bench/ab') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -171,8 +196,8 @@ jobs:
           path: dirtls.json
 
   throughput:
-    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
-    needs: build
+    if: ${{ !cancelled() && !startsWith(github.ref_name, 'proto-bench/loss') && needs.build.result == 'success' && (needs.build-base.result == 'success' || needs.build-base.result == 'skipped') }}
+    needs: [build, build-base]
     name: throughput ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -188,11 +213,19 @@ jobs:
         with:
           name: core
           path: bin
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.build-base.result == 'success' }}
+        with:
+          name: core-base
+          path: bin
       - name: Run
         env:
           ROUNDS: ${{ inputs.rounds || '6' }}
         run: |
           chmod +x bin/calibox-core bin/protocol-bench-loadgen
+          if [ -f bin/calibox-core-base ]; then
+            chmod +x bin/calibox-core-base
+          fi
           ./tests/interop/fetch_external_bins.sh "$PWD/bin"
           ./tools/protocol_bench/fetch_concord.sh "$PWD/bin"
           sudo sysctl -w net.netfilter.nf_conntrack_max=2097152 || true
@@ -213,7 +246,7 @@ jobs:
           path: throughput-*.json
 
   profile:
-    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') && !startsWith(github.ref_name, 'proto-bench/ab') }}
     needs: [build, build-profile]
     name: profile ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
@@ -268,7 +301,7 @@ jobs:
 
   report:
     needs: [loss, dirtls, throughput, profile]
-    if: ${{ !cancelled() && (needs.throughput.result != 'skipped' || needs.profile.result != 'skipped') }}
+    if: ${{ !cancelled() && (needs.loss.result != 'skipped' || needs.dirtls.result != 'skipped' || needs.throughput.result != 'skipped' || needs.profile.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
