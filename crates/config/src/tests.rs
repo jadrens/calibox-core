@@ -475,6 +475,33 @@ route:
 }
 
 #[test]
+fn reality_http_target_paths_are_beside_the_config() {
+    let cfg = Config::parse(
+        Path::new("/etc/calibox/cfg.yaml"),
+        r#"
+inbounds:
+  - name: vless-in
+    type: vless
+    listen: '127.0.0.1:17893'
+    users: [{ uuid: 00000000-0000-0000-0000-000000000001 }]
+    transport:
+      type: reality
+      config:
+        private-key: k
+        server-name: cover.example
+        ext:
+          http-target: { dest: '127.0.0.1:8080', cert-file: ./c.crt, key-file: /abs/c.key }
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .unwrap();
+    let http = &cfg.inbounds[0].node.options["transport"]["config"]["ext"]["http-target"];
+    assert_eq!(http["cert-file"], beside("/etc/calibox", "./c.crt"));
+    assert_eq!(http["key-file"], "/abs/c.key");
+}
+
+#[test]
 fn wildcard_collisions_hy2_hop_ports_and_sip003_string_paths() {
     let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
 

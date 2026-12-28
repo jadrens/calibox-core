@@ -619,6 +619,23 @@ fn sanitize_node_section(
                                             "subscription: {section} {label:?}: dropped REALITY inbound with local socket target"
                                         ));
                                     }
+                                    if let Some(http) = get_canon(cfg, "ext")
+                                        .and_then(Value::as_object)
+                                        .and_then(|ext| get_canon(ext, "http-target"))
+                                        .and_then(Value::as_object)
+                                    {
+                                        let local_dest = get_canon(http, "dest")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(is_unix_endpoint);
+                                        let files = ["cert-file", "key-file"]
+                                            .iter()
+                                            .any(|k| get_canon(http, k).is_some());
+                                        if local_dest || files {
+                                            drop_reason = Some(format!(
+                                                "subscription: {section} {label:?}: dropped REALITY inbound whose http-target uses local files or sockets"
+                                            ));
+                                        }
+                                    }
                                     for (fk, fv) in cfg.iter_mut() {
                                         if canon_key(fk) == "fallbacks"
                                             && let Some(arr) = fv.as_array_mut()
@@ -1468,6 +1485,30 @@ inbounds:
         fallbacks:
           - dest: /var/run/local.sock
           - dest: 127.0.0.1:8080
+  - name: http-target-files
+    type: vless
+    listen: 127.0.0.1:8444
+    users:
+      - uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: reality
+      config:
+        server-names: [example.com]
+        private-key: "inline-x25519-private-key"
+        ext:
+          http-target: { dest: 127.0.0.1:8080, cert-file: /etc/ssl/c.crt, key-file: /etc/ssl/c.key }
+  - name: http-target-inline
+    type: vless
+    listen: 127.0.0.1:8445
+    users:
+      - uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: reality
+      config:
+        server-names: [example.com]
+        private-key: "inline-x25519-private-key"
+        ext:
+          http_target: { dest: 127.0.0.1:8080, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
 outbounds:
   - name: ext-sip003
     type: ss
@@ -1549,6 +1590,8 @@ route:
         assert!(root["dns"]["dns-filter"].as_array().unwrap().is_empty());
 
         let inbounds = root["inbounds"].as_array().unwrap();
+        let names: Vec<&str> = inbounds.iter().filter_map(|i| i["name"].as_str()).collect();
+        assert_eq!(names, ["mixed-in", "reality-in", "http-target-inline"]);
         let reality_in = inbounds.iter().find(|i| i["name"] == "reality-in").unwrap();
         assert_eq!(
             reality_in["transport"]["config"]["private-key"],
