@@ -3929,6 +3929,10 @@ mitm:
   enable: true
 capture:
   enable: true
+dns:
+  enable: true
+  ns:
+    - 192.0.2.53
 inbounds:
   - name: mixed-in
     type: mixed
