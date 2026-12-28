@@ -68,6 +68,12 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
     }
+    if !config.auto_redirect {
+        ensure!(
+            config.include_interface.is_empty(),
+            "include-interface requires auto-redirect"
+        );
+    }
     if !policy_enabled {
         ensure!(
             !config.auto_route_lan,
@@ -121,6 +127,21 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         ensure!(
             unique_ifaces.insert(iface.as_str()),
             "duplicate exclude-interface {iface:?}"
+        );
+    }
+    let mut unique_included = std::collections::HashSet::new();
+    for iface in &config.include_interface {
+        ensure!(
+            valid_interface_name(iface),
+            "invalid include-interface name {iface:?}"
+        );
+        ensure!(
+            unique_included.insert(iface.as_str()),
+            "duplicate include-interface {iface:?}"
+        );
+        ensure!(
+            !unique_ifaces.contains(iface.as_str()),
+            "interface {iface:?} cannot be in both include-interface and exclude-interface"
         );
     }
     parse_uid_ranges(config)?;

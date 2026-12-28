@@ -539,6 +539,7 @@ fn insert_active_ca(
 }
 
 fn enforce_db_permissions(db_path: &Path) -> Result<()> {
+    calibox_transport::protect_database(db_path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -555,8 +556,6 @@ fn enforce_db_permissions(db_path: &Path) -> Result<()> {
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = db_path;
     Ok(())
 }
 

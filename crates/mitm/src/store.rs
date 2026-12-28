@@ -154,7 +154,10 @@ impl MitmStore {
         calibox_transport::protect_database(&path);
         let conn = Connection::open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        Self::init(conn, false).with_context(|| format!("failed to initialize {}", path.display()))
+        let store = Self::init(conn, false)
+            .with_context(|| format!("failed to initialize {}", path.display()))?;
+        calibox_transport::protect_database(&path);
+        Ok(store)
     }
 
     /// Hosts and rules that are gone when the process ends.

@@ -19,6 +19,7 @@ proxy:
     auto-route-lan: false
     route-exclude-address: []
     exclude-interface: []
+    include-interface: []
     exclude-uid: []
     exclude-uid-range: []
     routing-mark: 2026
@@ -38,6 +39,7 @@ proxy:
 - `strict-route`（默认 `false`，需配合 `auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
 - `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
 - `exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。
+- `include-interface`（仅 Linux/Android，需配合 `auto-redirect`）：未开启 `allow-lan` 时，`auto-redirect` 的 `prerouting` 链默认仅接收 `device` 网卡的流量，可通过该项额外放行容器或虚拟机网桥（如 `docker0`、`virbr0`）。
 - `exclude-uid` 与 `exclude-uid-range`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
 - `fullcone` 默认关闭。三栈均支持 TUN DIRECT 数字目标共享外部端口。保留每个目标的路由与计量，按实际来源构造 UDP 回包。
 - `forward-icmp`（默认 `blackhole`）：ping 的处理方式。可选 `blackhole`（丢弃）、`local`（栈内直接回包）、`route`（交给 Handler，按规则选择出站）。

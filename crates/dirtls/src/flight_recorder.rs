@@ -50,7 +50,7 @@ mod imp {
 mod imp {
     use std::{
         fmt::Write as _,
-        fs::{self, File, OpenOptions},
+        fs::{self, File},
         io::{BufWriter, Write},
         path::{Path, PathBuf},
         sync::{
@@ -60,7 +60,7 @@ mod imp {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    const DEFAULT_PATH: &str = "/tmp/calibox-flight-recorder.jsonl";
+    const DEFAULT_PATH: &str = "calibox-flight-recorder.jsonl";
     const DEFAULT_MAX_BYTES: u64 = 100 * 1024 * 1024;
     const MAX_EVENTS: usize = 32;
     const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -84,13 +84,13 @@ mod imp {
 
     impl FileWriter {
         fn new(path: PathBuf, max_bytes: u64) -> Self {
-            let written = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let out = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok()
-                .map(BufWriter::new);
+            let file = calibox_transport::open_private_log(&path, false).ok();
+            let written = file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let out = file.map(BufWriter::new);
             Self {
                 path,
                 max_bytes: max_bytes.max(4096),
@@ -107,13 +107,8 @@ mod imp {
                 let _ = w.flush();
             }
             let backup = rotated_path(&self.path);
-            let _ = fs::rename(&self.path, &backup);
             self.written = 0;
-            self.out = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&self.path)
+            self.out = calibox_transport::rotate_private_log(&self.path, &backup)
                 .ok()
                 .map(BufWriter::new);
         }
@@ -122,10 +117,7 @@ mod imp {
             let bytes = line.len() + 1;
             self.rotate_if_needed(bytes);
             if self.out.is_none() {
-                self.out = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)
+                self.out = calibox_transport::open_private_log(&self.path, false)
                     .ok()
                     .map(BufWriter::new);
             }
@@ -554,6 +546,30 @@ mod imp {
                 w.write_line(&line);
             }
             assert!(rotated_path(&path).exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt, symlink};
+                assert_eq!(
+                    fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    fs::symlink_metadata(rotated_path(&path))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+                let target = dir.path().join("target.txt");
+                fs::write(&target, b"stay").unwrap();
+                let linked = dir.path().join("linked.jsonl");
+                symlink(&target, &linked).unwrap();
+                let mut bad = FileWriter::new(linked, 4096);
+                bad.write_line(&line);
+                assert!(bad.out.is_none());
+                assert_eq!(fs::read(&target).unwrap(), b"stay");
+            }
             // Prevent writing to global sink in unit test.
             r.finished = true;
             ACTIVE_FLOWS.fetch_sub(1, Ordering::Relaxed);
@@ -562,3 +578,57 @@ mod imp {
 }
 
 pub(crate) use imp::FlowRecorder;
+
+#[cfg(all(test, unix))]
+mod private_log_tests {
+    use std::io::Write as _;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn flight_recorder_log_enforces_private_mode_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("calibox-flight-recorder.jsonl");
+
+        // 1. Fresh exclusive creation sets 0600 permissions.
+        {
+            let mut f = calibox_transport::open_private_log(&log_path, false).unwrap();
+            f.write_all(b"{\"ok\":true}\n").unwrap();
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 2. Reopening a permissive 0644 file tightens permissions back to 0600.
+        std::fs::set_permissions(&log_path, PermissionsExt::from_mode(0o644)).unwrap();
+        {
+            let _f = calibox_transport::open_private_log(&log_path, false).unwrap();
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 3. Pre-existing symlink at target or rotated backup is rejected without touching target.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link_log = dir.path().join("linked.jsonl");
+        symlink(&victim, &link_log).unwrap();
+        assert!(calibox_transport::open_private_log(&link_log, false).is_err());
+        assert!(calibox_transport::open_private_log(&link_log, true).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+        let backup_link = dir.path().join("calibox-flight-recorder.jsonl.1");
+        symlink(&victim, &backup_link).unwrap();
+        assert!(calibox_transport::rotate_private_log(&log_path, &backup_link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+}

@@ -1394,7 +1394,8 @@ route:                                          # Route rule list (first match f
 #     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
 #     routing-mark: 2026                        # Anti-loop SO_MARK injected into all outbound sockets when auto-route is on (1..=2147483647) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # Destination CIDR list exempt from auto-route/redirect (requires auto-route or auto-redirect) [requires root / CAP_NET_ADMIN]
-#     exclude-interface: []                     # Ingress NIC list exempt from policy routing and redirect (e.g. ['ap0', 'docker0']; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#     exclude-interface: []                     # Ingress NIC list exempt from policy routing and redirect (e.g. ['ap0']; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#     include-interface: []                     # Bridge interfaces accepted by auto-redirect prerouting when allow-lan is off (e.g. ['docker0', 'virbr0']; requires auto-redirect) [requires root / CAP_NET_ADMIN]
 #     exclude-uid: []                           # Local UID list exempt from policy routing and redirect (e.g. [1000]; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
 #     exclude-uid-range: []                     # Inclusive UID range list exempt from policy routing and redirect (format '1000-1010' or '1000:1010'; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
 #   system-proxy:                               # [optional] Automatic desktop (GNOME gsettings) system proxy setup

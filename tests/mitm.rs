@@ -81,11 +81,13 @@ async fn api_request(
     let mut conn = TcpStream::connect(address).await?;
     let req = if let Some(b) = body {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
             b.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test-secret\r\nConnection: close\r\n\r\n"
+        )
     };
     conn.write_all(req.as_bytes()).await?;
     let mut raw = Vec::new();
@@ -292,6 +294,7 @@ config:
 api:
   enable: true
   listen: '{controller}'
+  secret: test-secret
 dns:
   enable: true
   listen: '{dns_addr}'
@@ -739,6 +742,7 @@ config:
 api:
   enable: true
   listen: '{controller}'
+  secret: test-secret
 dns:
   enable: true
   listen: '{dns_addr}'
@@ -960,6 +964,7 @@ config:
 api:
   enable: true
   listen: '{controller}'
+  secret: test-secret
 dns:
   enable: true
   listen: '{dns_addr}'

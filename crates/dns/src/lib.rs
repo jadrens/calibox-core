@@ -337,6 +337,7 @@ impl Pool {
                 conn.execute_batch(
                     "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
                 )?;
+                calibox_transport::protect_database(path);
                 conn
             }
             None => Connection::open_in_memory()?,

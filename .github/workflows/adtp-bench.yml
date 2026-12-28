@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -61,7 +61,7 @@ jobs:
           (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab)
           for b in adtp_bench adtp_lab; do cp "$RUNNER_TEMP/base-target/release/examples/$b" "bin/${b}_base"; done
           echo "base $(git rev-parse "$BASE_REF^{commit}")  new $GITHUB_SHA" | tee out/revisions.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lab-bin
           path: bin/adtp_lab*
@@ -74,7 +74,7 @@ jobs:
             timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1
           done
           { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 tools/adtp_lab/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: loopback
@@ -93,13 +93,13 @@ jobs:
           - { name: new, bin: adtp_lab, variant: default }
           - { name: legacy, bin: adtp_lab, variant: legacy }
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: lab-bin
       - run: |
           chmod +x adtp_lab*
           "./${{ matrix.bin }}" --seeds "$SEEDS" --variant "${{ matrix.variant }}" --json "${{ matrix.name }}.json" > "${{ matrix.name }}.md"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lab-${{ matrix.name }}
           path: ${{ matrix.name }}.*
@@ -109,10 +109,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: lab-{base,new,legacy}
           path: lab
@@ -122,7 +122,7 @@ jobs:
             python3 tools/adtp_lab/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
             { echo "## Lab: $b -> new"; cat "lab/new.vs-$b.md"; } >> "$GITHUB_STEP_SUMMARY"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: comparison
           path: lab/new.vs-*.md
@@ -142,13 +142,13 @@ jobs:
           - name: base
             ref: ${{ inputs.base || 'origin/main' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ matrix.ref || github.sha }}
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: bench-release-${{ matrix.name }}
           save-if: false
@@ -161,7 +161,7 @@ jobs:
           cp target/release/examples/adtp_path_probe "bin-${{ matrix.name }}/probe"
           cp target/release/examples/fec_codec_bench "bin-${{ matrix.name }}/fec_codec_bench"
           git rev-parse HEAD > "bin-${{ matrix.name }}/sha.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pathbench-bin-${{ matrix.name }}
           path: bin-${{ matrix.name }}
@@ -187,10 +187,10 @@ jobs:
           - { suite: udp200, path: loss20 }
           - { suite: udp200, path: burst5 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: pathbench-bin-*
           path: bin
@@ -217,7 +217,7 @@ jobs:
             --core new=bin/pathbench-bin-new/core --core base=bin/pathbench-bin-base/core \
             --probe new=bin/pathbench-bin-new/probe --probe base=bin/pathbench-bin-base/probe \
             --out out/${{ matrix.suite }}-${{ matrix.path }}.jsonl.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: pathbench-${{ matrix.suite }}-${{ matrix.path }}
@@ -229,10 +229,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: pathbench-*
           path: in
@@ -252,7 +252,7 @@ jobs:
           echo "base $(cat in/pathbench-bin-base/sha.txt)  new $(cat in/pathbench-bin-new/sha.txt)" > out/revisions.txt
           cat in/pathbench-*/*.jsonl.gz > out/pathbench.jsonl.gz
           { echo "## pathbench (base -> new)"; cat out/revisions.txt; echo; python3 tools/adtp_pathbench/report.py out/pathbench.jsonl.gz; } | tee out/report.md | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pathbench
           path: out

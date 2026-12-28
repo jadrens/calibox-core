@@ -71,6 +71,9 @@ pub(crate) struct RedirectSpec<'a> {
     pub android_masked_mark: bool,
     pub port_v4: Option<u16>,
     pub port_v6: Option<u16>,
+    pub tun_device: &'a str,
+    pub allow_lan: bool,
+    pub include_interfaces: &'a [String],
     pub exclude_interfaces: &'a [String],
     pub excluded_nets: &'a [IpNet],
     pub uid_ranges: &'a [(u32, u32)],
@@ -169,6 +172,18 @@ fn build_install_batch(spec: &RedirectSpec<'_>, include_del_first: bool) -> Vec<
             expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifname_padded("lo"));
             expr_return(e);
         });
+        if !is_output && !spec.allow_lan {
+            add_inet_rule(&mut batch, spec.table_name, chain, |e| {
+                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                if !spec.tun_device.is_empty() {
+                    expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifname_padded(spec.tun_device));
+                }
+                for iface in spec.include_interfaces {
+                    expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifname_padded(iface));
+                }
+                expr_return(e);
+            });
+        }
         for iface in spec.exclude_interfaces {
             add_inet_rule(&mut batch, spec.table_name, chain, |e| {
                 expr_meta_load(e, meta_iface_key, NFT_REG_1);
@@ -329,6 +344,9 @@ impl NftSession {
         android_masked_mark: bool,
         port_v4: Option<u16>,
         port_v6: Option<u16>,
+        tun_device: &str,
+        allow_lan: bool,
+        include_interfaces: &[String],
         exclude_interfaces: &[String],
         excluded_with_fib: &[IpNet],
         excluded_without_fib: &[IpNet],
@@ -380,6 +398,9 @@ impl NftSession {
                 android_masked_mark,
                 port_v4,
                 port_v6,
+                tun_device,
+                allow_lan,
+                include_interfaces,
                 exclude_interfaces,
                 excluded_nets,
                 uid_ranges,
@@ -423,6 +444,9 @@ impl NftSession {
         android_masked_mark: bool,
         port_v4: Option<u16>,
         port_v6: Option<u16>,
+        tun_device: &str,
+        allow_lan: bool,
+        include_interfaces: &[String],
         exclude_interfaces: &[String],
         excluded_nets: &[IpNet],
         uid_ranges: &[(u32, u32)],
@@ -433,6 +457,9 @@ impl NftSession {
             android_masked_mark,
             port_v4,
             port_v6,
+            tun_device,
+            allow_lan,
+            include_interfaces,
             exclude_interfaces,
             excluded_nets,
             uid_ranges,
@@ -448,5 +475,267 @@ impl Drop for NftSession {
     fn drop(&mut self) {
         let del = build_delete_batch(NFPROTO_INET, &self.table_name);
         let _ = send_batch(&self.fd, &del);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calibox_transport::nft::{
+        NFT_MSG_NEWRULE, NFT_REG_VERDICT, NFTA_CMP_DATA, NFTA_CMP_OP, NFTA_DATA_VERDICT,
+        NFTA_EXPR_DATA, NFTA_EXPR_NAME, NFTA_IMMEDIATE_DATA, NFTA_IMMEDIATE_DREG, NFTA_LIST_ELEM,
+        NFTA_META_KEY, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_VERDICT_CODE, NLA_F_NESTED,
+        align4,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ParsedIifRule {
+        chain: String,
+        ops: Vec<(u32, String)>,
+        verdict: Option<i32>,
+    }
+
+    fn iter_attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut out = Vec::new();
+        while buf.len() >= 4 {
+            let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
+            let kind = u16::from_ne_bytes([buf[2], buf[3]]) & !NLA_F_NESTED;
+            if len < 4 || len > buf.len() {
+                break;
+            }
+            out.push((kind, &buf[4..len]));
+            let step = align4(len);
+            if step > buf.len() {
+                break;
+            }
+            buf = &buf[step..];
+        }
+        out
+    }
+
+    fn parse_cstr(raw: &[u8]) -> String {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..end]).into_owned()
+    }
+
+    fn extract_iifname_rules(batch: &[u8]) -> Vec<ParsedIifRule> {
+        let mut rules = Vec::new();
+        let mut off = 0usize;
+        while off + 20 <= batch.len() {
+            let len = u32::from_ne_bytes(batch[off..off + 4].try_into().unwrap()) as usize;
+            if len < 20 || off + len > batch.len() {
+                break;
+            }
+            let nl_type = u16::from_ne_bytes(batch[off + 4..off + 6].try_into().unwrap());
+            if nl_type == NFT_MSG_NEWRULE {
+                let mut chain = String::new();
+                let mut has_iifname = false;
+                let mut ops = Vec::new();
+                let mut verdict = None;
+                for (kind, val) in iter_attrs(&batch[off + 20..off + len]) {
+                    if kind == NFTA_RULE_CHAIN {
+                        chain = parse_cstr(val);
+                    } else if kind == NFTA_RULE_EXPRESSIONS {
+                        for (ek, ev) in iter_attrs(val) {
+                            if ek != NFTA_LIST_ELEM {
+                                continue;
+                            }
+                            let mut ename = String::new();
+                            let mut edata: &[u8] = &[];
+                            for (ak, av) in iter_attrs(ev) {
+                                if ak == NFTA_EXPR_NAME {
+                                    ename = parse_cstr(av);
+                                } else if ak == NFTA_EXPR_DATA {
+                                    edata = av;
+                                }
+                            }
+                            match ename.as_str() {
+                                "meta" => {
+                                    for (mk, mv) in iter_attrs(edata) {
+                                        if mk == NFTA_META_KEY && mv.len() == 4 {
+                                            let key = u32::from_be_bytes(mv.try_into().unwrap());
+                                            if key == NFT_META_IIFNAME {
+                                                has_iifname = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                "cmp" if has_iifname => {
+                                    let mut op = 0u32;
+                                    let mut name = String::new();
+                                    for (ck, cv) in iter_attrs(edata) {
+                                        if ck == NFTA_CMP_OP && cv.len() == 4 {
+                                            op = u32::from_be_bytes(cv.try_into().unwrap());
+                                        } else if ck == NFTA_CMP_DATA {
+                                            for (dk, dv) in iter_attrs(cv) {
+                                                if dk == NFTA_DATA_VALUE {
+                                                    name = parse_cstr(dv);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ops.push((op, name));
+                                }
+                                "immediate" if has_iifname => {
+                                    let mut dreg = u32::MAX;
+                                    let mut code = None;
+                                    for (ik, iv) in iter_attrs(edata) {
+                                        if ik == NFTA_IMMEDIATE_DREG && iv.len() == 4 {
+                                            dreg = u32::from_be_bytes(iv.try_into().unwrap());
+                                        } else if ik == NFTA_IMMEDIATE_DATA {
+                                            for (dk, dv) in iter_attrs(iv) {
+                                                if dk == NFTA_DATA_VERDICT {
+                                                    for (vk, vv) in iter_attrs(dv) {
+                                                        if vk == NFTA_VERDICT_CODE && vv.len() == 4
+                                                        {
+                                                            code = Some(i32::from_be_bytes(
+                                                                vv.try_into().unwrap(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if dreg == NFT_REG_VERDICT {
+                                        verdict = code;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if has_iifname {
+                    rules.push(ParsedIifRule {
+                        chain,
+                        ops,
+                        verdict,
+                    });
+                }
+            }
+            off += align4(len);
+        }
+        rules
+    }
+
+    #[test]
+    fn prerouting_filters_interfaces_when_lan_disabled_and_allows_included_bridges() {
+        let excluded = vec!["ap0".to_owned()];
+
+        // 1. Default (allow_lan = false, no include_interfaces): prerouting rejects anything other than lo (return) and calibox0.
+        let batch_local = build_install_batch(
+            &RedirectSpec {
+                table_name: "calibox_auto_redirect",
+                routing_mark: 2026,
+                android_masked_mark: false,
+                port_v4: Some(12345),
+                port_v6: Some(12346),
+                tun_device: "calibox0",
+                allow_lan: false,
+                include_interfaces: &[],
+                exclude_interfaces: &excluded,
+                excluded_nets: &[],
+                uid_ranges: &[],
+                with_fib: true,
+                owner_bound: true,
+            },
+            false,
+        );
+        let rules_local = extract_iifname_rules(&batch_local);
+        assert!(
+            rules_local.iter().all(|r| r.chain == "prerouting"),
+            "output chain must not filter iifname: {rules_local:?}"
+        );
+        assert_eq!(
+            rules_local,
+            vec![
+                ParsedIifRule {
+                    chain: "prerouting".into(),
+                    ops: vec![(NFT_CMP_EQ, "lo".into())],
+                    verdict: Some(NFT_RETURN),
+                },
+                ParsedIifRule {
+                    chain: "prerouting".into(),
+                    ops: vec![(NFT_CMP_NEQ, "calibox0".into())],
+                    verdict: Some(NFT_RETURN),
+                },
+                ParsedIifRule {
+                    chain: "prerouting".into(),
+                    ops: vec![(NFT_CMP_EQ, "ap0".into())],
+                    verdict: Some(NFT_RETURN),
+                },
+            ]
+        );
+
+        // 2. Container/VM bridges configured in include_interfaces are permitted alongside calibox0.
+        let bridges = vec!["docker0".to_owned(), "virbr0".to_owned()];
+        let batch_bridges = build_install_batch(
+            &RedirectSpec {
+                table_name: "calibox_auto_redirect",
+                routing_mark: 2026,
+                android_masked_mark: false,
+                port_v4: Some(12345),
+                port_v6: None,
+                tun_device: "calibox0",
+                allow_lan: false,
+                include_interfaces: &bridges,
+                exclude_interfaces: &excluded,
+                excluded_nets: &[],
+                uid_ranges: &[],
+                with_fib: true,
+                owner_bound: true,
+            },
+            false,
+        );
+        let rules_bridges = extract_iifname_rules(&batch_bridges);
+        assert_eq!(
+            rules_bridges[1],
+            ParsedIifRule {
+                chain: "prerouting".into(),
+                ops: vec![
+                    (NFT_CMP_NEQ, "calibox0".into()),
+                    (NFT_CMP_NEQ, "docker0".into()),
+                    (NFT_CMP_NEQ, "virbr0".into()),
+                ],
+                verdict: Some(NFT_RETURN),
+            }
+        );
+
+        // 3. When allow_lan = true, prerouting removes the device/include-interface restriction.
+        let batch_lan = build_install_batch(
+            &RedirectSpec {
+                table_name: "calibox_auto_redirect",
+                routing_mark: 2026,
+                android_masked_mark: false,
+                port_v4: Some(12345),
+                port_v6: None,
+                tun_device: "calibox0",
+                allow_lan: true,
+                include_interfaces: &bridges,
+                exclude_interfaces: &excluded,
+                excluded_nets: &[],
+                uid_ranges: &[],
+                with_fib: true,
+                owner_bound: true,
+            },
+            false,
+        );
+        let rules_lan = extract_iifname_rules(&batch_lan);
+        assert_eq!(
+            rules_lan,
+            vec![
+                ParsedIifRule {
+                    chain: "prerouting".into(),
+                    ops: vec![(NFT_CMP_EQ, "lo".into())],
+                    verdict: Some(NFT_RETURN),
+                },
+                ParsedIifRule {
+                    chain: "prerouting".into(),
+                    ops: vec![(NFT_CMP_EQ, "ap0".into())],
+                    verdict: Some(NFT_RETURN),
+                },
+            ]
+        );
     }
 }
