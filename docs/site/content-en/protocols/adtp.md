@@ -277,6 +277,8 @@ On paths with loss throughout startup and a recent loss baseline of at least 15%
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
+Application-limited windows neither lower the bandwidth estimate nor end startup. After startup ends, if there is no queue and bandwidth samples keep rising, the sender probes upward by multiples. Policing is detected only when raising the sending rate drives loss up sharply while physical delivery stops growing. Any policing cap expires after a bounded number of round trips and releases early when there is no queue and loss does not vary with the sending rate.
+
 ### Optional Multi-Socket & Port Hopping
 
 Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic` and `adtp-ftcp` are supported:

@@ -97,6 +97,9 @@ impl UtilityOptimizer {
         self.bw_window[0] = seeded_bw;
         self.bw_window_idx = 1;
         self.w_max_ratio = profile.w_max_ratio;
+        self.wmax_cap_rtts = if profile.w_max_ratio.is_some() { 48 } else { 0 };
+        self.steady_grow_rtts = 0;
+        self.below_cap_loss_rtts = 0;
         self.overload_slope = profile.overload_slope.max(0.0);
         self.p_base = profile.p_base.clamp(0.0, 0.45);
         self.l_burst = profile.l_burst.clamp(1.0, 8.0);

@@ -912,12 +912,21 @@ impl ConnDriver {
     /// Mark the selected path as limited by the application if it could send but has nothing to.
     pub(super) fn note_app_limited(&mut self, budget: usize) {
         let floor = (budget * 4) as u64;
-        if self.path.arq.bytes_in_flight < self.path.ctrl.cwnd_bytes().max(floor)
-            && self.path.ctrl_queue.is_empty()
-            && self.path.pending_repairs.is_empty()
+        let data_starved = self.path.arq.bytes_in_flight < self.path.ctrl.cwnd_bytes().max(floor)
             && !self.retransmits_waiting()
             && !self.datagrams_waiting()
-            && !self.mux.has_sendable_data(self.path.hold)
+            && !self.mux.has_sendable_data(self.path.hold);
+        if data_starved
+            && let ModeController::Fec {
+                interval_saw_app_limited,
+                ..
+            } = &mut self.path.ctrl
+        {
+            *interval_saw_app_limited = true;
+        }
+        if data_starved
+            && self.path.ctrl_queue.is_empty()
+            && self.path.pending_repairs.is_empty()
             && self.path.pacer_deadline.is_none()
         {
             self.path.arq.mark_app_limited();
@@ -1796,5 +1805,128 @@ mod tests {
         assert!(cols[10].contains("pto1@15ms"));
         assert!(cols[10].contains("batch_partial"));
         assert_eq!(cols[11], "2");
+    }
+
+    #[tokio::test]
+    async fn small_64k_responses_with_delayed_acks_do_not_lower_bw_or_exit_startup() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut drv, _s_rx, _d_rx) = make_driver(
+            "198.51.100.42:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        let budget = drv.max_frame_budget();
+        let start = Instant::now();
+        let mut t = start;
+
+        // Baseline 120 ms control RTT before small responses begin.
+        let hs_pn = drv.path.arq.alloc_pn();
+        drv.record_sent_at(
+            SentPacket {
+                pn: hs_pn,
+                sent_at: t,
+                bytes: 120,
+                ack_eliciting: true,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                retx_gen: 0,
+                frames: Vec::new(),
+            },
+            false,
+            false,
+            u64::MAX,
+            t,
+        );
+        t += Duration::from_millis(120);
+        drv.on_ack(hs_pn, 0, &[(hs_pn, 1)], &[], 0, 0, 0, t);
+        t += Duration::from_millis(30);
+        drv.note_app_limited(budget);
+
+        let mut stream = drv.mux.open_stream();
+        let payload = vec![0x42; 65_536];
+        for _ in 0..10 {
+            stream.write_all(&payload).await.unwrap();
+            while drv.mux.has_sendable_data(0) {
+                let flight_start = t;
+                let cwnd = drv.path.ctrl.cwnd_bytes();
+                let pacing_bps = drv.path.ctrl.pacing_rate_bps().max(100_000);
+                let mut flight_pns = Vec::new();
+                while drv.path.arq.bytes_in_flight < cwnd {
+                    let Some(frame) = drv.mux.pop_next_stream_frame(budget - 16, 0) else {
+                        break;
+                    };
+                    let bytes = match &frame {
+                        Frame::Stream { data, .. } => data.len() + 24,
+                        _ => 64,
+                    };
+                    let pn = drv.path.arq.alloc_pn();
+                    drv.record_sent_at(
+                        SentPacket {
+                            pn,
+                            sent_at: t,
+                            bytes,
+                            ack_eliciting: true,
+                            is_pmtud_probe: false,
+                            is_fec_repair: false,
+                            retx_gen: 0,
+                            frames: Vec::new(),
+                        },
+                        true,
+                        true,
+                        pacing_bps,
+                        t,
+                    );
+                    flight_pns.push(pn);
+                    let step_us = ((bytes as u64 + 42) * 1_000_000 / pacing_bps).max(10);
+                    t += Duration::from_micros(step_us);
+                }
+                drv.note_app_limited(budget);
+
+                let mut recv_ranges = Vec::with_capacity(flight_pns.len());
+                let mut fec_ranges = Vec::new();
+                for (idx, &pn) in flight_pns.iter().enumerate() {
+                    if idx + 1 < flight_pns.len() && idx % 5 == 1 {
+                        fec_ranges.push((pn, 1));
+                    } else {
+                        recv_ranges.push((pn, 1));
+                    }
+                }
+                let ack_at =
+                    (flight_start + Duration::from_millis(135)).max(t + Duration::from_millis(1));
+                drv.on_ack(
+                    *flight_pns.last().unwrap(),
+                    15_000,
+                    &recv_ranges,
+                    &fec_ranges,
+                    0,
+                    0,
+                    0,
+                    ack_at,
+                );
+                t = ack_at;
+            }
+            t += Duration::from_millis(200);
+        }
+
+        let pacing = drv.path.ctrl.pacing_rate_bps();
+        let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
+            unreachable!()
+        };
+        assert!(
+            optimizer.trace_state().starts_with("FEC:ColdStart"),
+            "10 x 64 KiB app-limited responses must not exit ColdStart, got {}",
+            optimizer.trace_state()
+        );
+        assert!(
+            optimizer.bw_est_bps() >= 15_000_000.0,
+            "app-limited responses must not drag bw_est_bps down, got {}",
+            optimizer.bw_est_bps()
+        );
+        assert!(
+            pacing >= 15_000_000,
+            "app-limited responses must not collapse startup pacer, got {pacing}"
+        );
+        assert!(!optimizer.has_policer_cap() && !optimizer.has_wmax_cap());
     }
 }

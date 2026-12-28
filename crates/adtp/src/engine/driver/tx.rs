@@ -155,6 +155,9 @@ impl ConnDriver {
                 last_source_at,
                 last_delivery_at,
                 rtt_window_start,
+                interval_delivery_bytes,
+                interval_phys_recv,
+                interval_saw_app_limited,
                 optimizer,
                 tx_src_pkts,
                 tx_src_bytes,
@@ -169,6 +172,13 @@ impl ConnDriver {
                     if last_delivery_at.is_none() {
                         *last_delivery_at = Some(sent_at);
                         *rtt_window_start = sent_at;
+                        *interval_saw_app_limited = false;
+                    } else if self.path.arq.bytes_in_flight == 0
+                        && *interval_delivery_bytes == 0
+                        && *interval_phys_recv == 0
+                    {
+                        *rtt_window_start = sent_at;
+                        *interval_saw_app_limited = false;
                     }
                     *tx_src_pkts = tx_src_pkts.saturating_add(1);
                     *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);

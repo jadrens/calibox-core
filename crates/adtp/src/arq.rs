@@ -29,6 +29,7 @@ pub struct RttEstimator {
     pub srtt_us: u64,
     pub rttvar_us: u64,
     pub latest_rtt_us: u64,
+    pub adjusted_rtt_us: u64,
     has_sample: bool,
     min_rtt_stamp: Option<Instant>,
     window: [u64; 64],
@@ -45,6 +46,7 @@ impl Clone for RttEstimator {
             srtt_us: self.srtt_us,
             rttvar_us: self.rttvar_us,
             latest_rtt_us: self.latest_rtt_us,
+            adjusted_rtt_us: self.adjusted_rtt_us,
             has_sample: self.has_sample,
             min_rtt_stamp: self.min_rtt_stamp,
             window: self.window,
@@ -62,6 +64,7 @@ impl Default for RttEstimator {
             srtt_us: INITIAL_RTT_US,
             rttvar_us: INITIAL_RTT_US / 2,
             latest_rtt_us: INITIAL_RTT_US,
+            adjusted_rtt_us: INITIAL_RTT_US,
             has_sample: false,
             min_rtt_stamp: None,
             window: [0u64; 64],
@@ -94,11 +97,6 @@ impl RttEstimator {
     pub fn update_at(&mut self, latest_rtt_us: u64, ack_delay_us: u64, now: Instant) {
         let rtt = latest_rtt_us.max(100);
         self.latest_rtt_us = rtt;
-        self.window[usize::from(self.window_idx)] = rtt;
-        self.window_idx = (self.window_idx + 1) & 63;
-        if self.window_len < 64 {
-            self.window_len += 1;
-        }
         self.cached_avg_p95.store(u64::MAX, Ordering::Relaxed);
 
         if !self.has_sample {
@@ -107,6 +105,12 @@ impl RttEstimator {
             self.min_rtt_stamp = Some(now);
             self.srtt_us = rtt;
             self.rttvar_us = rtt / 2;
+            self.adjusted_rtt_us = rtt;
+            self.window[usize::from(self.window_idx)] = rtt;
+            self.window_idx = (self.window_idx + 1) & 63;
+            if self.window_len < 64 {
+                self.window_len += 1;
+            }
             return;
         }
         if rtt <= self.min_rtt_us
@@ -117,11 +121,18 @@ impl RttEstimator {
             self.min_rtt_us = rtt;
             self.min_rtt_stamp = Some(now);
         }
-        let adjusted = if rtt >= self.min_rtt_us.saturating_add(ack_delay_us) {
-            rtt - ack_delay_us
+        let adjusted = if rtt > self.min_rtt_us {
+            rtt.saturating_sub(ack_delay_us.min(100_000))
+                .max(self.min_rtt_us)
         } else {
             rtt
         };
+        self.adjusted_rtt_us = adjusted;
+        self.window[usize::from(self.window_idx)] = adjusted;
+        self.window_idx = (self.window_idx + 1) & 63;
+        if self.window_len < 64 {
+            self.window_len += 1;
+        }
         let diff = self.srtt_us.abs_diff(adjusted);
         self.rttvar_us = (3 * self.rttvar_us + diff) / 4;
         self.srtt_us = (7 * self.srtt_us + adjusted) / 8;

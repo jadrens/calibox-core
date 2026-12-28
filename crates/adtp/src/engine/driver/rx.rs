@@ -440,11 +440,14 @@ impl ConnDriver {
             self.recover_lost(lost.frames, lost.retx_gen.saturating_add(1));
         }
 
-        let rtt_us = self.path.arq.rtt.latest_rtt_us;
+        let obs_rtt_us = self.path.arq.rtt.adjusted_rtt_us;
         let min_rtt_us = self.path.arq.rtt.min_rtt_us;
         let srtt_us = self.path.arq.rtt.srtt_us;
         let q_delay_us = self.path.arq.rtt.queueing_delay_us();
         let frame_budget = self.max_frame_budget().max(512);
+        let has_tx_backlog = self.mux.has_sendable_data(self.path.hold)
+            || self.datagrams_waiting()
+            || self.retransmits_waiting();
         // A new path starts with probes. Timed from their ACK, the first flight looks slow.
         let before_data = self.multi()
             && self
@@ -501,6 +504,7 @@ impl ConnDriver {
                 interval_delivery_bytes,
                 interval_max_sampler_bps,
                 interval_has_non_app_limited,
+                interval_saw_app_limited,
                 interval_phys_recv,
                 interval_phys_lost,
                 interval_burst_sum,
@@ -531,6 +535,7 @@ impl ConnDriver {
                     *interval_delivery_bytes = 0;
                     *interval_max_sampler_bps = 0;
                     *interval_has_non_app_limited = false;
+                    *interval_saw_app_limited = false;
                     *interval_phys_recv = 0;
                     *interval_phys_lost = 0;
                     *interval_burst_sum = 0.0;
@@ -548,9 +553,17 @@ impl ConnDriver {
                     if outcome.rate_sample.delivery_rate_bps > *interval_max_sampler_bps {
                         *interval_max_sampler_bps = outcome.rate_sample.delivery_rate_bps;
                     }
-                    if !outcome.rate_sample.is_app_limited {
+                    if outcome.rate_sample.is_app_limited {
+                        *interval_saw_app_limited = true;
+                    } else {
                         *interval_has_non_app_limited = true;
                     }
+                }
+                if self.path.arq.is_app_limited()
+                    || (!has_tx_backlog
+                        && self.path.arq.bytes_in_flight < optimizer.decision().cwnd_bytes as u64)
+                {
+                    *interval_saw_app_limited = true;
                 }
 
                 let plan_changed = if optimizer.is_legacy() {
@@ -578,7 +591,7 @@ impl ConnDriver {
                 optimizer.on_startup_ack(
                     outcome.physical_acked_bytes,
                     lost_pkts > 0 || outcome.fec_recovered_packets > 0,
-                    rtt_us,
+                    obs_rtt_us,
                     now,
                 );
                 optimizer.on_ack_progress(acked_useful);
@@ -616,8 +629,20 @@ impl ConnDriver {
                     let dt = elapsed.as_secs_f64().max(0.001);
                     let goodput_bps = *interval_goodput_bytes as f64 / dt;
                     let window_delivery_bps = *interval_delivery_bytes as f64 / dt;
-                    let app_limited = !*interval_has_non_app_limited
-                        && !optimizer.queued_startup_window(*interval_delivery_bytes);
+                    let q_bar_us = (min_rtt_us / 16).clamp(4_000, 10_000);
+                    let real_startup_queue = has_tx_backlog
+                        && !*interval_saw_app_limited
+                        && obs_rtt_us > min_rtt_us.saturating_add(q_bar_us);
+                    let cwnd_starved_startup = !optimizer.has_bw_sample()
+                        && !real_startup_queue
+                        && obs_rtt_us <= min_rtt_us.saturating_add(q_bar_us)
+                        && *interval_delivery_bytes
+                            <= optimizer.initial_startup_window().saturating_mul(5) / 4;
+                    let app_limited = *interval_saw_app_limited
+                        || cwnd_starved_startup
+                        || (!*interval_has_non_app_limited
+                            && !(real_startup_queue
+                                && optimizer.queued_startup_window(*interval_delivery_bytes)));
                     let delivery_bps = if app_limited && *interval_max_sampler_bps > 0 {
                         (*interval_max_sampler_bps as f64).max(window_delivery_bps)
                     } else {
@@ -642,7 +667,7 @@ impl ConnDriver {
 
                     optimizer.set_interval_app_limited(app_limited);
                     let decision = optimizer.on_observation(UtilityObservation {
-                        rtt_us: rtt_us as f64,
+                        rtt_us: obs_rtt_us as f64,
                         d_avg_us: d_avg,
                         d_p95_us: d_p95,
                         goodput_bps,
@@ -658,6 +683,9 @@ impl ConnDriver {
                     *interval_delivery_bytes = 0;
                     *interval_max_sampler_bps = 0;
                     *interval_has_non_app_limited = false;
+                    *interval_saw_app_limited = self.path.arq.is_app_limited()
+                        || (!has_tx_backlog
+                            && self.path.arq.bytes_in_flight < decision.cwnd_bytes as u64);
                     *interval_phys_recv = 0;
                     *interval_phys_lost = 0;
                     *interval_burst_sum = 0.0;

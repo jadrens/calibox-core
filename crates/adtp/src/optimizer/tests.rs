@@ -2025,3 +2025,219 @@ fn repairs_for_datagrams_give_way_to_a_queue() {
     }
     assert!(budget.rate() < 200_000.0, "{}", budget.rate());
 }
+
+#[test]
+fn app_limited_windows_never_shrink_bw_or_exit_startup_even_with_echo_delay() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+
+    for _ in 0..24 {
+        opt.set_interval_app_limited(true);
+        opt.on_observation(UtilityObservation {
+            rtt_us: 136_000.0,
+            d_avg_us: 136_000.0,
+            d_p95_us: 140_000.0,
+            goodput_bps: 650_000.0,
+            delivery_rate_bps: 520_000.0,
+            phys_lost: 10,
+            phys_received: 40,
+            burst_len: 1.25,
+            rank_deficit: 0,
+        });
+    }
+    assert_eq!(opt.phase, OptPhase::ColdStart);
+    assert!(!opt.has_bw_sample);
+    assert!(
+        opt.bw_est_bps() >= 16_000_000.0,
+        "app-limited startup windows must not lower initial bw_est_bps, got {}",
+        opt.bw_est_bps()
+    );
+
+    opt.on_observation(UtilityObservation {
+        rtt_us: 120_500.0,
+        d_avg_us: 120_500.0,
+        d_p95_us: 121_000.0,
+        goodput_bps: 9_600_000.0,
+        delivery_rate_bps: 9_600_000.0,
+        phys_lost: 20,
+        phys_received: 80,
+        burst_len: 1.25,
+        rank_deficit: 0,
+    });
+    let measured = opt.bw_est_bps();
+    assert!(measured >= 11_000_000.0, "got {measured}");
+
+    for _ in 0..10 {
+        opt.set_interval_app_limited(true);
+        opt.on_observation(window(138.0, 500_000.0, 10, 40));
+    }
+    assert_eq!(opt.phase, OptPhase::ColdStart);
+    assert!(
+        opt.bw_est_bps() >= measured,
+        "subsequent app-limited windows must not shrink measured bw_est_bps: {} < {measured}",
+        opt.bw_est_bps()
+    );
+}
+
+#[test]
+fn post_startup_rising_unqueued_samples_ramp_multiplicatively_under_20pct_loss() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    opt.phase = OptPhase::Steady;
+    opt.has_bw_sample = true;
+    opt.rtt_count = 10;
+    opt.bw_window = [0.0; 12];
+    opt.push_bw_sample(1_500_000.0);
+    opt.g_max_bps = 1_500_000.0;
+    opt.smoothed_raw_rate_bps = 1_200_000.0;
+    opt.p_base = 0.20;
+    opt.p_slow = 0.20;
+    opt.p_fast = 0.20;
+    opt.y = 0.50;
+    opt.startup_min_loss = Some(0.0);
+
+    let wire_capacity = 15_000_000.0;
+    let mut sent = VecDeque::from(vec![opt.decision().pacing_rate_bps / 1.035; 2]);
+    let mut max_x = 1.0_f64;
+    let mut reached_80pct_at = None;
+
+    for step in 0..16 {
+        let wire_rate = sent.pop_front().unwrap().min(wire_capacity);
+        let raw_delivery = wire_rate * 0.80;
+        let total_pkts = ((wire_rate * 0.12 / 1300.0).round() as u64).max(25);
+        let lost_pkts = (total_pkts / 5).max(1);
+        let recv_pkts = total_pkts - lost_pkts;
+        let dec = opt.on_observation(UtilityObservation {
+            rtt_us: 120_300.0,
+            d_avg_us: 120_400.0,
+            d_p95_us: 121_000.0,
+            goodput_bps: raw_delivery,
+            delivery_rate_bps: raw_delivery,
+            phys_lost: lost_pkts,
+            phys_received: recv_pkts,
+            burst_len: 1.25,
+            rank_deficit: 0,
+        });
+        assert!(
+            !opt.has_policer_cap() && !opt.has_wmax_cap(),
+            "step {step}: 20% random loss climb must not lock policer/wmax"
+        );
+        max_x = max_x.max(dec.x);
+        if reached_80pct_at.is_none() && opt.bw_est_bps() >= wire_capacity * 0.80 {
+            reached_80pct_at = Some(step);
+        }
+        sent.push_back(dec.pacing_rate_bps / 1.035);
+    }
+
+    assert!(
+        max_x >= 1.55,
+        "unqueued rising steady climb must probe multiplicatively, got max_x={max_x:.2}"
+    );
+    assert!(
+        reached_80pct_at.is_some_and(|s| s <= 14),
+        "must reach 80% of 15 MB/s within <=14 RTT windows, got {reached_80pct_at:?}, final bw={}",
+        opt.bw_est_bps()
+    );
+}
+
+#[test]
+fn constant_20pct_random_loss_does_not_lock_policer_wmax_and_releases_stale_caps() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+
+    // One early 20-packet clean window sets startup_min_loss = Some(0.0), followed by 20% random loss.
+    opt.on_observation(window(120.0, 1_500_000.0, 0, 20));
+    for (rtt_ms, wire_bps, pkts) in [
+        (120.5, 3_000_000.0, 50u64),
+        (120.5, 6_000_000.0, 100),
+        (120.5, 10_000_000.0, 160),
+        (185.0, 14_800_000.0, 220),
+        (185.0, 15_000_000.0, 220),
+    ] {
+        let lost = pkts / 5;
+        opt.on_observation(UtilityObservation {
+            burst_len: 1.25,
+            ..window(rtt_ms, wire_bps * 0.80, lost, pkts - lost)
+        });
+    }
+    assert_eq!(opt.phase, OptPhase::Steady);
+
+    for step in 0..30 {
+        let dec = opt.on_observation(UtilityObservation {
+            rtt_us: 121_000.0,
+            d_avg_us: 121_000.0,
+            d_p95_us: 122_000.0,
+            goodput_bps: 12_000_000.0,
+            delivery_rate_bps: 12_000_000.0,
+            phys_lost: 44,
+            phys_received: 176,
+            burst_len: 1.25,
+            rank_deficit: 0,
+        });
+        assert!(
+            !opt.has_policer_cap() && !opt.has_wmax_cap(),
+            "step {step}: constant 20% random loss must not trigger policer/wmax cap"
+        );
+        assert!(
+            dec.y >= 0.30,
+            "step {step}: FEC protection must stay active under 20% random loss, got y={}",
+            dec.y
+        );
+    }
+    assert!(
+        opt.bw_est_bps() >= 14_000_000.0,
+        "bw_est_bps must stay near 15 MB/s instead of eroding, got {}",
+        opt.bw_est_bps()
+    );
+
+    // A stale w_max_ratio + policer_bw_cap_bps with planned y > 0 must release under unqueued constant loss.
+    opt.w_max_ratio = Some(1.10);
+    opt.policer_bw_cap_bps = Some(12_500_000.0);
+    opt.policer_cap_rtts = 40;
+    opt.wmax_cap_rtts = 48;
+    opt.policer_cooldown = 4;
+    opt.p_base = 0.049;
+    opt.x = 1.00;
+    opt.y = 0.35;
+    opt.probing_bw = false;
+    opt.probe_pending = 0;
+    opt.prev_rtt_x = 1.00;
+    for _ in 0..4 {
+        opt.on_observation(UtilityObservation {
+            rtt_us: 121_000.0,
+            d_avg_us: 121_000.0,
+            d_p95_us: 122_000.0,
+            goodput_bps: 10_000_000.0,
+            delivery_rate_bps: 10_000_000.0,
+            phys_lost: 40,
+            phys_received: 160,
+            burst_len: 1.25,
+            rank_deficit: 0,
+        });
+    }
+    assert!(
+        !opt.has_wmax_cap() && !opt.has_policer_cap(),
+        "stale policer/wmax cap must release on unqueued rate-independent loss"
+    );
+
+    // Even on a quiet path without new cliffs, w_max_ratio expires after its bounded TTL.
+    let mut ttl_opt = UtilityOptimizer::new(0, 1300, 16);
+    ttl_opt.observe_min_rtt(120_000.0);
+    ttl_opt.phase = OptPhase::Steady;
+    ttl_opt.has_bw_sample = true;
+    ttl_opt.rtt_count = 8;
+    ttl_opt.push_bw_sample(10_000_000.0);
+    ttl_opt.g_max_bps = 10_000_000.0;
+    ttl_opt.w_max_ratio = Some(1.08);
+    ttl_opt.wmax_cap_rtts = 48;
+    for _ in 0..50 {
+        ttl_opt.x = 1.00;
+        ttl_opt.probing_bw = false;
+        ttl_opt.probe_pending = 0;
+        ttl_opt.on_observation(window(120.5, 9_900_000.0, 0, 180));
+    }
+    assert!(
+        !ttl_opt.has_wmax_cap(),
+        "w_max_ratio cap must expire once its TTL elapses without a new policer cliff"
+    );
+}

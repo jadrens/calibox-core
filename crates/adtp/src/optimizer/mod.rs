@@ -161,6 +161,9 @@ pub struct UtilityOptimizer {
     pub(super) policer_cooldown: u8,
     pub(super) policer_bw_cap_bps: Option<f64>,
     pub(super) policer_cap_rtts: u16,
+    pub(super) wmax_cap_rtts: u16,
+    pub(super) steady_grow_rtts: u8,
+    pub(super) below_cap_loss_rtts: u8,
 
     // Careful-Resume state (when warm-started from PathProfileCache)
     pub(super) resuming_from_cache: bool,
@@ -295,6 +298,9 @@ impl UtilityOptimizer {
             policer_cooldown: 0,
             policer_bw_cap_bps: None,
             policer_cap_rtts: 0,
+            wmax_cap_rtts: 0,
+            steady_grow_rtts: 0,
+            below_cap_loss_rtts: 0,
             resuming_from_cache: false,
             resume_train: None,
             resume_pacing_limit: None,
@@ -426,6 +432,26 @@ impl UtilityOptimizer {
     #[inline]
     pub(crate) fn has_train_cap(&self) -> bool {
         self.initial_train.limit.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_bw_sample(&self) -> bool {
+        self.has_bw_sample
+    }
+
+    #[inline]
+    pub(crate) fn initial_startup_window(&self) -> u64 {
+        self.overrides.initial_cwnd(self.startup)
+    }
+
+    fn clear_policer_caps(&mut self) {
+        self.w_max_ratio = None;
+        self.wmax_cap_rtts = 0;
+        self.overload_slope = 0.0;
+        self.policer_bw_cap_bps = None;
+        self.policer_cap_rtts = 0;
+        self.policer_cooldown = 0;
+        self.below_cap_loss_rtts = 0;
     }
 
     pub(crate) fn trace_state(&self) -> &'static str {
@@ -670,7 +696,6 @@ impl UtilityOptimizer {
         };
         let raw_rate_sample = obs.delivery_rate_bps.max(obs.goodput_bps);
         let instant_q_us = (obs.rtt_us - self.d0_us - exo_us).max(0.0);
-        let is_app_lim = raw_app_lim && eff_q_us < (8_000.0_f64).max(0.10 * self.d0_us);
         if self.probe_rtt_rtts > 0 {
             if obs.rtt_us <= self.d0_us * 1.04 + 1_500.0 {
                 self.d0_us = self.d0_us.min(obs.rtt_us.max(200.0));
@@ -688,7 +713,7 @@ impl UtilityOptimizer {
             }
         }
         let prev_smoothed_raw = self.smoothed_raw_rate_bps;
-        if !is_app_lim && raw_rate_sample > 1000.0 {
+        if !raw_app_lim && raw_rate_sample > 1000.0 {
             self.smoothed_raw_rate_bps = if self.smoothed_raw_rate_bps <= 1000.0
                 || self.phase == OptPhase::ColdStart
                 || self.probing_bw
@@ -702,7 +727,7 @@ impl UtilityOptimizer {
         if !v2
             || self.is_ultra_low_rtt()
             || self.phase != OptPhase::ColdStart
-            || !is_app_lim
+            || !raw_app_lim
             || self.rtt_count == 0
         {
             self.rtt_count = self.rtt_count.saturating_add(1);
@@ -740,23 +765,24 @@ impl UtilityOptimizer {
                 let comp = loss_pre.min(max_comp);
                 raw_rate_sample / (1.0 - comp)
             } else if unqueued && base_p >= 0.02 && (!is_high_jitter || base_p >= 0.03) {
-                let steady_raw = if base_p >= 0.08
-                    && !self.probing_bw
-                    && self.probe_pending == 0
-                    && self.smoothed_raw_rate_bps > 1000.0
-                {
-                    raw_rate_sample.min(self.smoothed_raw_rate_bps * 1.015)
+                if base_p >= 0.08 {
+                    let direct_sample = raw_rate_sample / (1.0 - loss_pre.min(p_comp));
+                    if !self.probing_bw
+                        && self.probe_pending == 0
+                        && self.smoothed_raw_rate_bps > 1000.0
+                    {
+                        let capped_cruise = raw_rate_sample.min(self.smoothed_raw_rate_bps * 1.015)
+                            / (1.0 - p_comp);
+                        capped_cruise.max(direct_sample)
+                    } else {
+                        (raw_rate_sample / (1.0 - p_comp)).max(direct_sample)
+                    }
                 } else {
-                    raw_rate_sample
-                };
-                let comp = if base_p >= 0.08 {
-                    p_comp
-                } else {
-                    loss_pre
+                    let comp = loss_pre
                         .clamp(p_comp * 0.80, (p_comp * 1.05 + 0.01).min(0.50))
-                        .min(loss_pre.max(p_comp))
-                };
-                steady_raw / (1.0 - comp)
+                        .min(loss_pre.max(p_comp));
+                    raw_rate_sample / (1.0 - comp)
+                }
             } else if base_p >= 0.03 && raw_excess_us <= (15_000.0_f64).max(0.15 * self.d0_us) {
                 let comp = loss_pre.min(p_comp * 0.95);
                 raw_rate_sample / (1.0 - comp)
@@ -807,7 +833,7 @@ impl UtilityOptimizer {
         }
         let rate_growing = !self.has_bw_sample || rate_sample > prev_bw * 1.05;
         if rate_sample > 1000.0 {
-            if is_app_lim && !is_ultra_low_rtt {
+            if raw_app_lim && !is_ultra_low_rtt {
                 // App-limited WAN burst: never shrink or lock `bw_est_bps` below true capacity.
                 if self.has_bw_sample {
                     if rate_sample > self.bw_est_bps {
@@ -902,60 +928,87 @@ impl UtilityOptimizer {
         let sent_y = self.output_y();
         let pushed_x = if raw_app_lim { cur_x.min(1.0) } else { cur_x };
         let wire_load = pushed_x * (1.0 + self.y);
+        let cold_sent_load = pushed_x * (1.0 + sent_y);
         let prev_overpushed = self.prev_rtt_x > 1.12;
-        let eff_wire_load = if prev_overpushed {
-            wire_load.max(self.prev_rtt_wire_load)
+        let eff_pushed_x = if prev_overpushed {
+            pushed_x.max(self.prev_rtt_x)
         } else {
-            wire_load
+            pushed_x
+        };
+        let eff_wire_load = if prev_overpushed {
+            cold_sent_load.max(self.prev_rtt_wire_load)
+        } else {
+            cold_sent_load
         };
         let was_cold_start_prev = self.prev_rtt_was_cold_start;
         self.prev_rtt_x = pushed_x;
-        self.prev_rtt_wire_load = wire_load;
+        self.prev_rtt_wire_load = cold_sent_load;
         self.prev_rtt_was_cold_start = self.phase == OptPhase::ColdStart;
 
         // Check if this RTT hit a shallow policer / overload cliff BEFORE polluting `p_base`:
         // clean baseline (`p_base < 0.03`) + unqueued (`eff_q < 8ms`) + sudden loss when
         // pushing above BDP or 1 RTT after ColdStart/ProbeBW burst overshoot (RACK 9/8*RTT lag).
         let bw_collapsed = rate_sample > 1000.0 && rate_sample < prev_bw * 0.65;
-        let clean_history = self.clean_rtts >= 2 && self.p_base < 0.010;
+        let avg_startup_loss = if self.startup_sampled_pkts >= 32 {
+            self.startup_lost_pkts as f64 / self.startup_sampled_pkts as f64
+        } else {
+            0.0
+        };
+        let base_loss_ref = self
+            .p_base
+            .max(self.p_slow * 0.85)
+            .max(avg_startup_loss * 0.75)
+            .max(self.startup_min_loss.unwrap_or(0.0));
+        let throughput_capped = !rate_growing
+            && (prev_smoothed_raw <= 1_000.0 || raw_rate_sample <= prev_smoothed_raw * 1.05);
+        let clean_history = self.clean_rtts >= 2 && base_loss_ref < 0.010;
         let shallow_q_cap_us = (8_000.0_f64).max(0.14 * self.d0_us).min(18_000.0);
         let cold_burst_clustered = self.phase == OptPhase::ColdStart
             && instant_q_us < 4_500.0
             && eff_q_us < 4_000.0
             && obs.burst_len > 1.32 / (1.0 - instant_loss.min(0.75));
         let policer_cliff = !is_ultra_low_rtt
+            && !raw_app_lim
+            && !is_high_jitter
             && !cold_burst_clustered
             && self.has_bw_sample
             && self.rtt_count >= 3
             && prev_bw >= 1_200_000.0
             && eff_q_us < shallow_q_cap_us
+            && raw_excess_us < shallow_q_cap_us + base_deadband_us
             && ((clean_history
-                && (((!rate_growing || prev_overpushed)
-                    && eff_wire_load > 1.10
+                && (((throughput_capped || prev_overpushed)
+                    && eff_pushed_x > 1.10
                     && instant_loss > 0.06)
                     || ((self.phase == OptPhase::ColdStart || was_cold_start_prev)
+                        && throughput_capped
                         && eff_wire_load > 1.30
                         && instant_loss > 0.045)))
                 || (self.phase == OptPhase::Steady
-                    && self.p_base < 0.012
-                    && (((!rate_growing || prev_overpushed)
-                        && eff_wire_load > 1.10
+                    && base_loss_ref < 0.012
+                    && (((throughput_capped || prev_overpushed)
+                        && eff_pushed_x > 1.10
                         && instant_loss > 0.06)
-                        || (bw_collapsed && !raw_app_lim && instant_loss > 0.10)
+                        || (bw_collapsed && eff_pushed_x > 1.03 && instant_loss > 0.10)
                         || (self.w_max_ratio.is_some()
-                            && eff_wire_load > 1.02
+                            && throughput_capped
+                            && eff_pushed_x > 1.02
                             && instant_loss > 0.04))));
         let raw_wall_cliff = !is_ultra_low_rtt
             && !raw_app_lim
+            && !is_high_jitter
             && self.phase == OptPhase::Steady
             && self.has_bw_sample
             && self.rtt_count >= 3
             && self.l_burst < 1.55
             && obs.burst_len < 1.45
             && eff_q_us < 4_500.0
-            && eff_wire_load > 1.14
+            && raw_excess_us < (8_000.0_f64).max(base_deadband_us * 1.5)
+            && eff_pushed_x > 1.12
             && self.startup_min_loss.is_some_and(|m| m < 0.045)
-            && instant_loss > (self.startup_min_loss.unwrap_or(0.0) * 3.0 + 0.08).max(0.14)
+            && base_loss_ref < 0.045
+            && instant_loss > (base_loss_ref * 3.0 + 0.08).max(0.14)
+            && !rate_growing
             && prev_smoothed_raw > 1_200_000.0
             && raw_rate_sample <= prev_smoothed_raw * 1.03;
         // Short responses can leave the first bulk flight marked app-limited.
@@ -984,6 +1037,7 @@ impl UtilityOptimizer {
                 || self.l_burst >= 1.8
                 || self.startup_min_loss.is_some_and(|m| m >= 0.02));
         let cold_start_ceiling_hit = !is_ultra_low_rtt
+            && !raw_app_lim
             && !startup_random_high
             && (self.phase == OptPhase::ColdStart || was_cold_start_prev)
             && self.rtt_count >= 3
@@ -993,6 +1047,7 @@ impl UtilityOptimizer {
             && instant_loss > (self.p_base * 2.5 + 0.08).max(0.12);
 
         if obs.phys_lost == 0 && obs.rank_deficit == 0 {
+            self.below_cap_loss_rtts = 0;
             self.clean_rtts = self.clean_rtts.saturating_add(1);
             if raw_app_lim {
                 // Sparse traffic: a few clean packets say little about the path, so forget
@@ -1066,9 +1121,13 @@ impl UtilityOptimizer {
                     let cruising = !self.probing_bw
                         && self.probe_pending == 0
                         && !prev_overpushed
-                        && eff_wire_load <= 1.01
-                        && self.policer_cooldown <= 4;
-                    if cruising {
+                        && pushed_x <= 1.03;
+                    if cruising && unqueued && !is_high_jitter && instant_loss >= 0.035 {
+                        self.below_cap_loss_rtts = self.below_cap_loss_rtts.saturating_add(1);
+                    } else if cruising && instant_loss < 0.02 {
+                        self.below_cap_loss_rtts = 0;
+                    }
+                    if cruising && self.policer_cooldown <= 4 {
                         self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
                         let b = obs.burst_len.clamp(1.0, 8.0);
                         self.l_burst = 0.75 * self.l_burst + 0.25 * b;
@@ -1078,12 +1137,11 @@ impl UtilityOptimizer {
                                 .policer_bw_cap_bps
                                 .is_none_or(|cap| raw_rate_sample < cap * 0.92);
                         if self.p_base >= 0.022 || below_cap_burst {
-                            self.w_max_ratio = None;
-                            self.overload_slope = 0.0;
-                            self.policer_bw_cap_bps = None;
-                            self.policer_cap_rtts = 0;
-                            self.policer_cooldown = 0;
+                            self.clear_policer_caps();
                         }
+                    }
+                    if self.below_cap_loss_rtts >= 2 {
+                        self.clear_policer_caps();
                     }
                 } else if (sent_load <= 1.08
                     || (self.phase == OptPhase::ColdStart
@@ -1133,10 +1191,7 @@ impl UtilityOptimizer {
                 self.resuming_from_cache = false;
                 self.resume_validate_rtts = 0;
                 self.resume_train = None;
-                self.w_max_ratio = None;
-                self.overload_slope = 0.0;
-                self.policer_bw_cap_bps = None;
-                self.policer_cap_rtts = 0;
+                self.clear_policer_caps();
                 let safe_bw = if rate_sample > 16_000.0 {
                     rate_sample.min(self.bw_est_bps * 0.70)
                 } else {
@@ -1214,6 +1269,9 @@ impl UtilityOptimizer {
                 self.w_max_ratio
                     .map_or(learned_wmax, |cur| 0.5 * cur + 0.5 * learned_wmax),
             );
+            self.wmax_cap_rtts = 48;
+            self.below_cap_loss_rtts = 0;
+            self.steady_grow_rtts = 0;
             self.overload_slope = self
                 .overload_slope
                 .max((instant_loss / 0.15).clamp(1.0, 4.0));
@@ -1261,6 +1319,24 @@ impl UtilityOptimizer {
                 self.policer_bw_cap_bps = None;
             }
         }
+        if self.w_max_ratio.is_some() {
+            if self.wmax_cap_rtts == 0 {
+                self.wmax_cap_rtts = 48;
+            }
+            self.wmax_cap_rtts -= 1;
+            let unqueued_clean_lift = self.policer_cooldown == 0
+                && self.clean_rtts >= 3
+                && unqueued
+                && !is_high_jitter
+                && !raw_app_lim
+                && rate_sample > prev_bw.max(self.g_max_bps) * 1.08;
+            if self.wmax_cap_rtts == 0 || unqueued_clean_lift {
+                self.clear_policer_caps();
+            }
+        } else {
+            self.wmax_cap_rtts = 0;
+            self.below_cap_loss_rtts = 0;
+        }
 
         // 1) COLD START + FAST LOOP (every RTT)
         if self.phase == OptPhase::ColdStart {
@@ -1279,12 +1355,14 @@ impl UtilityOptimizer {
                 self.initial_train.limit = None;
             }
             let rate_grew = rate_sample > self.last_goodput_bps * 1.08;
-            if !is_app_lim && !rate_grew && self.rtt_count >= 3 {
+            if !raw_app_lim && !rate_grew && self.rtt_count >= 3 {
                 self.cold_start_plateau = self.cold_start_plateau.saturating_add(1);
-            } else if rate_grew {
+            } else if !raw_app_lim && rate_grew {
                 self.cold_start_plateau = 0;
             }
-            self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
+            if !raw_app_lim || rate_sample > self.last_goodput_bps {
+                self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
+            }
             self.startup_sampled_pkts = self.startup_sampled_pkts.saturating_add(total_pkts);
             self.startup_lost_pkts = self.startup_lost_pkts.saturating_add(obs.phys_lost);
             if total_pkts >= 18 {
@@ -1385,20 +1463,23 @@ impl UtilityOptimizer {
                 default_rounds
             };
             let max_rounds = self.overrides.fec_max_rounds.unwrap_or(default_rounds);
-            if resume_plateau
-                || queue_exit
-                || loss_exit
-                || (!is_app_lim
-                    && (self.cold_start_plateau >= plateau_limit
-                        || self.rtt_count >= u64::from(max_rounds)))
+            if !raw_app_lim
+                && (resume_plateau
+                    || queue_exit
+                    || loss_exit
+                    || self.cold_start_plateau >= plateau_limit
+                    || self.rtt_count >= u64::from(max_rounds))
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
                 }
                 self.phase = OptPhase::Steady;
+                let still_rising_unqueued = !queue_exit && !loss_exit && unqueued && rate_grew;
                 let clean_link = p_eff < 0.001 && eff_q_us < 4_000.0;
                 self.x = if self.dial < 0 {
                     0.98
+                } else if still_rising_unqueued {
+                    1.60
                 } else if clean_link {
                     1.03 + 0.03 * (f64::from(self.dial) / 100.0)
                 } else if self.dial > 0 {
@@ -1407,7 +1488,9 @@ impl UtilityOptimizer {
                     1.00
                 };
                 self.probe_aggressiveness = self.probe_aggressiveness.min(1.15);
-                self.probe_bw_cooldown = 3;
+                self.steady_grow_rtts = if still_rising_unqueued { 2 } else { 0 };
+                self.probing_bw = still_rising_unqueued;
+                self.probe_bw_cooldown = if still_rising_unqueued { 0 } else { 3 };
                 self.spsa_cooldown = 4;
                 self.sustained_q_rtts = 0;
             } else if self.startup_loss_random {
@@ -1587,6 +1670,7 @@ impl UtilityOptimizer {
         }
 
         if guardrail_triggered {
+            self.steady_grow_rtts = 0;
             self.probing_bw = false;
             self.probe_pending = 0;
             self.probe_streak = 0;
@@ -1600,6 +1684,24 @@ impl UtilityOptimizer {
             return self.decision();
         }
 
+        let steady_loss_ok =
+            obs.phys_lost == 0 || (base_p >= 0.015 && instant_loss <= base_p * 1.85 + 0.05);
+        if !raw_app_lim
+            && unqueued
+            && !is_high_jitter
+            && self.w_max_ratio.is_none()
+            && steady_loss_ok
+            && prev_bw > 1_000.0
+        {
+            if rate_sample > prev_bw * 1.03 {
+                self.steady_grow_rtts = self.steady_grow_rtts.saturating_add(1).min(8);
+            } else if !self.probing_bw && self.probe_pending == 0 && self.prev_rtt_x <= 1.05 {
+                self.steady_grow_rtts = 0;
+            }
+        } else if !unqueued || !steady_loss_ok {
+            self.steady_grow_rtts = 0;
+        }
+
         // Steady-state self-learning exponential bandwidth probe on unqueued links
         let near_policer_cap = self.policer_bw_cap_bps.is_some()
             && self.policer_cap_rtts > 0
@@ -1611,12 +1713,15 @@ impl UtilityOptimizer {
             && self.dial >= 0
         {
             let depressed_bw = self.bw_est_bps < self.g_max_bps * 0.70;
-            if depressed_bw && !matches!(self.spsa_state, SpsaState::Idle) {
+            let rising_unqueued = self.steady_grow_rtts >= 2 && self.w_max_ratio.is_none();
+            if (depressed_bw || rising_unqueued) && !matches!(self.spsa_state, SpsaState::Idle) {
                 self.spsa_state = SpsaState::Idle;
                 self.spsa_cooldown = 4;
             }
+            if rising_unqueued {
+                self.probe_bw_cooldown = 0;
+            }
             if self.probing_bw || self.probe_pending > 0 {
-                let y_wire = self.output_y();
                 let growth_bar = if self.p_base >= 0.04 { 1.06 } else { 1.08 };
                 let probe_loss_ok = obs.phys_lost == 0
                     || (self.p_base >= 0.015 && instant_loss <= self.p_base * 1.8 + 0.05);
@@ -1630,17 +1735,18 @@ impl UtilityOptimizer {
                     self.probe_streak = self.probe_streak.saturating_add(1).min(5);
                     self.probe_fail_streak = 0;
                     self.probe_aggressiveness = (self.probe_aggressiveness * 1.35).min(2.50);
-                    self.bw_est_bps = self.bw_est_bps.max(rate_sample);
+                    self.push_bw_sample(rate_sample);
                     self.g_max_bps = self.g_max_bps.max(self.bw_est_bps);
                     let exp_step = 0.20
                         * self.probe_aggressiveness
                         * 2.0_f64.powi(i32::from(self.probe_streak.min(3)));
-                    let x_hi = if self.p_base >= 0.02 {
-                        (1.85 / (1.0 + y_wire)).clamp(1.22, 1.75)
+                    let x_hi = if self.p_base >= 0.02 { 1.95 } else { 2.10 };
+                    let mult_floor = if rising_unqueued {
+                        (1.40 + 0.18 * f64::from(self.steady_grow_rtts.min(3))).min(x_hi)
                     } else {
-                        2.10
+                        1.18
                     };
-                    self.x = (1.0 + exp_step).clamp(1.18, x_hi);
+                    self.x = (1.0 + exp_step).clamp(mult_floor, x_hi);
                     self.probing_bw = true;
                     self.probe_pending = 0;
                     return self.decision();
@@ -1653,8 +1759,11 @@ impl UtilityOptimizer {
                 // What was sent faster in this window is acknowledged a round trip later:
                 // judge the probe by those windows, back at the nominal rate meanwhile.
                 if v2 && (self.probing_bw || self.probe_pending > 1) {
+                    let fec_grace_us = if self.p_base >= 0.015 { 25_000.0 } else { 0.0 };
                     self.probe_pending = if self.probing_bw {
-                        (self.d0_us / OBS_WINDOW_MAX_US).ceil().clamp(1.0, 16.0) as u8
+                        ((self.d0_us + fec_grace_us) / OBS_WINDOW_MAX_US)
+                            .ceil()
+                            .clamp(1.0, 16.0) as u8
                     } else {
                         self.probe_pending - 1
                     };
@@ -1665,6 +1774,7 @@ impl UtilityOptimizer {
                 self.probe_pending = 0;
                 self.probing_bw = false;
                 self.probe_streak = 0;
+                self.steady_grow_rtts = 0;
                 self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
                 self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);
                 self.probe_bw_cooldown = if depressed_bw {
@@ -1684,27 +1794,29 @@ impl UtilityOptimizer {
                 } else {
                     self.probing_bw = true;
                     if depressed_bw {
-                        self.bw_est_bps = (self.bw_est_bps * 1.65).min(self.g_max_bps);
+                        let lifted = (self.bw_est_bps * 1.65).min(self.g_max_bps);
+                        self.push_bw_sample(lifted);
                         self.x = (1.0 + 0.35 * self.probe_aggressiveness).clamp(1.25, 2.40);
+                    } else if rising_unqueued {
+                        self.x = (1.35 + 0.18 * f64::from(self.steady_grow_rtts.min(4)))
+                            .clamp(1.55, 1.95);
                     } else if self.w_max_ratio.is_some() {
                         let base_step = 0.04;
                         self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.10))
                             .clamp(1.03, 1.07);
+                    } else if self.p_base >= 0.02 {
+                        self.x =
+                            (1.0 + 0.24 * self.probe_aggressiveness.min(1.25)).clamp(1.22, 1.35);
                     } else {
-                        let y_wire = self.output_y();
-                        if self.p_base >= 0.04 && y_wire == 0.0 {
-                            self.x = (1.0 + 0.13 * self.probe_aggressiveness.min(1.15))
-                                .clamp(1.12, 1.20);
-                        } else {
-                            let base_step = if self.dial > 0 { 0.18 } else { 0.15 };
-                            self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
-                                .clamp(1.15, 1.30);
-                        }
+                        let base_step = if self.dial > 0 { 0.18 } else { 0.15 };
+                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
+                            .clamp(1.15, 1.30);
                     }
                     return self.decision();
                 }
             }
         } else if self.probing_bw || self.probe_pending > 0 {
+            self.steady_grow_rtts = 0;
             self.probing_bw = false;
             self.probe_pending = 0;
             self.probe_streak = 0;
