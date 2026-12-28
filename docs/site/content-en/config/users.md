@@ -10,8 +10,8 @@ users:
   - name: alice                           # Required, unique
     # id: 7                               # Text or number for IN-USER-ID, unique. Default: none
     # traffic-limit: 10GiB                # Quota in bytes or with a unit, B-PB or KiB-PiB. Default: unlimited
-    # username: alice-basic               # For HTTP(S), SOCKS5 and Mixed. Default: same as name
-    # short-password: '<short-password>'  # For HTTP(S), SOCKS5 and Mixed. Default: same as password
+    # username: alice-basic               # For HTTP(S), SOCKS5, Mixed and NaiveProxy. Default: same as name
+    # short-password: '<short-password>'  # For HTTP(S), SOCKS5, Mixed and NaiveProxy. Default: same as password
     password: '<password>'                # For HY2, TUIC, AnyTLS, SS and SS2022. Default: none
     # uuid: '<vless-uuid>'                # For VLESS, LFP and TUIC. Default: none
     # short-id: 'a1b2'                    # For VLESS, 0-16 hex digits, even length. Needs uuid. Default: none
@@ -35,11 +35,11 @@ The traffic quota, as a number of bytes or a string with a unit, for example `10
 
 **`username`**: `string`
 
-The username for HTTP(S), SOCKS5 and Mixed. If not specified, the default is `name`.
+The username for HTTP(S), SOCKS5, Mixed and NaiveProxy. If not specified, the default is `name`.
 
 **`short-password`**: `string`
 
-The password for HTTP(S), SOCKS5 and Mixed. If not specified, `password` is used.
+The password for HTTP(S), SOCKS5, Mixed and NaiveProxy. If not specified, `password` is used.
 
 **`password`**: `string`
 
