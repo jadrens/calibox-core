@@ -353,7 +353,7 @@ outbounds:
     server: 192.0.2.22
     port: 443
     tls: &shared_tls
-      sni: native.example.com
+      server-name: native.example.com
       CA_FILE: /etc/ssl/ca.pem
       ca:
 {ca_block}
@@ -420,7 +420,7 @@ route:
         assert_eq!(cfg.groups[0].name, "Primary");
         assert_eq!(cfg.route, vec!["MATCH,Primary".to_owned()]);
 
-        let clean_native = "# preserve this user comment\nversion: 1\ninbounds:\n  - name: mixed-in\n    type: mixed\n    listen: 127.0.0.1:17890\nroute:\n  - MATCH,DIRECT\n";
+        let clean_native = "version: 1\n# preserve this user comment\ninbounds:\n  - name: mixed-in\n    type: mixed\n    listen: 127.0.0.1:17890\nroute:\n  - MATCH,DIRECT\n";
         let (clean_conv, clean_yaml, _) = convert_and_parse(clean_native);
         assert!(!clean_conv.sanitized);
         assert!(clean_yaml.contains("# preserve this user comment"));

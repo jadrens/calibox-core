@@ -3954,7 +3954,7 @@ outbounds:
     server: 192.0.2.12
     port: 443
     tls:
-      sni: proxy.example.com
+      server-name: proxy.example.com
       ca-file: local-ca.pem
 groups:
   - name: SipOnly
