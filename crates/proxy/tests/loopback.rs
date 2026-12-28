@@ -922,3 +922,192 @@ async fn https_outbound_via_dialer_proxy_preserves_coalesced_connect_payload() -
     })
     .await?
 }
+
+struct DirectTcpHandler;
+
+#[async_trait]
+impl Handler for DirectTcpHandler {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let addr = SocketAddr::new(
+            flow.target
+                .host
+                .ip()
+                .ok_or_else(|| anyhow::anyhow!("expected IP target"))?,
+            flow.target.port,
+        );
+        Ok(Box::new(TcpStream::connect(addr).await?))
+    }
+}
+
+#[tokio::test]
+async fn socks5_rfc_edge_cases_and_error_replies() -> Result<()> {
+    timeout(LIMIT, async {
+        let no_auth_addr = listen(json!({"type": "socks5"}), Arc::new(DirectTcpHandler)).await?;
+        let auth_addr = listen(
+            json!({
+                "type": "mixed",
+                "users": [{"username": "alice", "password": "secret"}]
+            }),
+            Arc::new(DirectTcpHandler),
+        )
+        .await?;
+
+        // 1. NMETHODS = 0 (05 00) returns 05 FF before closing on both no-auth and auth servers.
+        for addr in [no_auth_addr, auth_addr] {
+            let mut s = TcpStream::connect(addr).await?;
+            s.write_all(&[5, 0]).await?;
+            let mut rep = [0u8; 2];
+            s.read_exact(&mut rep).await?;
+            assert_eq!(rep, [5, 0xff]);
+            let mut eof = [0u8; 1];
+            assert_eq!(s.read(&mut eof).await?, 0);
+        }
+
+        // 2. RFC 1929 subnegotiation errors (empty username, empty password, both empty, bad version)
+        //    all return 01 01 instead of closing silently.
+        for subneg in [
+            &[1u8, 0, 6, b's', b'e', b'c', b'r', b'e', b't'][..],
+            &[1, 5, b'a', b'l', b'i', b'c', b'e', 0][..],
+            &[1, 0, 0][..],
+            &[
+                2, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'e', b'c', b'r', b'e', b't',
+            ][..],
+            &[2][..],
+        ] {
+            let mut s = TcpStream::connect(auth_addr).await?;
+            s.write_all(&[5, 1, 2]).await?;
+            let mut method = [0u8; 2];
+            s.read_exact(&mut method).await?;
+            assert_eq!(method, [5, 2]);
+
+            s.write_all(subneg).await?;
+            let mut auth_rep = [0u8; 2];
+            s.read_exact(&mut auth_rep).await?;
+            assert_eq!(auth_rep, [1, 1], "subneg={subneg:?}");
+            let mut eof = [0u8; 1];
+            assert_eq!(s.read(&mut eof).await?, 0);
+        }
+
+        // 3. Request header with RSV != 0 (05 01 01 ...) or VER != 5 returns a failure reply
+        //    instead of closing silently.
+        for (req, expected_rep) in [
+            (&[5u8, 1, 1, 1, 127, 0, 0, 1, 0, 80][..], 1u8),
+            (&[4, 1, 0, 1, 127, 0, 0, 1, 0, 80][..], 1),
+            (&[5, 1, 0, 3, 0, 0, 80][..], 1),
+            (&[5, 1, 0, 9, 127, 0, 0, 1, 0, 80][..], 8),
+            (&[5, 2, 0, 1, 127, 0, 0, 1, 0, 80][..], 7),
+        ] {
+            let mut s = TcpStream::connect(no_auth_addr).await?;
+            s.write_all(&[5, 1, 0]).await?;
+            let mut method = [0u8; 2];
+            s.read_exact(&mut method).await?;
+            assert_eq!(method, [5, 0]);
+
+            s.write_all(req).await?;
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).await?;
+            assert_eq!(
+                rep,
+                [5, expected_rep, 0, 1, 0, 0, 0, 0, 0, 0],
+                "req={req:?}"
+            );
+            let mut eof = [0u8; 1];
+            assert_eq!(s.read(&mut eof).await?, 0);
+        }
+
+        // 4. Connecting to a refused port returns REP = 5 (Connection refused).
+        let closed_probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let closed_port = closed_probe.local_addr()?.port();
+        drop(closed_probe);
+
+        let mut s = TcpStream::connect(no_auth_addr).await?;
+        s.write_all(&[5, 1, 0]).await?;
+        let mut method = [0u8; 2];
+        s.read_exact(&mut method).await?;
+        assert_eq!(method, [5, 0]);
+
+        let port_be = closed_port.to_be_bytes();
+        s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port_be[0], port_be[1]])
+            .await?;
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await?;
+        assert_eq!(rep, [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut eof = [0u8; 1];
+        assert_eq!(s.read(&mut eof).await?, 0);
+
+        Ok(())
+    })
+    .await?
+}
+
+struct AlternatePortUdpHandler {
+    alt_reply_peer: SocketAddr,
+}
+
+#[async_trait]
+impl Handler for AlternatePortUdpHandler {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        bail!("unused")
+    }
+
+    async fn associate(&self, _flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
+        struct AltDatagram {
+            reply: Option<Vec<u8>>,
+            peer: SocketAddr,
+        }
+        #[async_trait]
+        impl calibox_transport::udp::Datagram for AltDatagram {
+            async fn send(&mut self, mut packet: Vec<u8>) -> Result<()> {
+                packet.reverse();
+                self.reply = Some(packet);
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Vec<u8>> {
+                match self.reply.take() {
+                    Some(pkt) => Ok(pkt),
+                    None => std::future::pending().await,
+                }
+            }
+            fn reply_peer(&self) -> Option<SocketAddr> {
+                Some(self.peer)
+            }
+        }
+        Ok(Some(Box::new(AltDatagram {
+            reply: None,
+            peer: self.alt_reply_peer,
+        })))
+    }
+}
+
+#[tokio::test]
+async fn socks5_udp_preserves_alternate_reply_port_end_to_end() -> Result<()> {
+    timeout(LIMIT, async {
+        let alt_peer: SocketAddr = "127.0.0.1:19284".parse()?;
+        let addr = listen(
+            json!({"type": "socks5", "fullcone": true}),
+            Arc::new(AlternatePortUdpHandler {
+                alt_reply_peer: alt_peer,
+            }),
+        )
+        .await?;
+        let socks_out = Outbound::new(from_value(json!({
+            "type": "socks5",
+            "server": "127.0.0.1",
+            "port": addr.port()
+        }))?)?;
+
+        let mut assoc = socks_out
+            .associate(Flow::new(
+                Target::new("127.0.0.1", 19283),
+                Origin::new("test", "127.0.0.1:50000".parse()?),
+            ))
+            .await?
+            .expect("SOCKS5 UDP association");
+        assoc.send(vec![10, 20, 30]).await?;
+        let got = assoc.recv().await?;
+        assert_eq!(got, vec![30, 20, 10]);
+        assert_eq!(assoc.reply_peer(), Some(alt_peer));
+        Ok(())
+    })
+    .await?
+}

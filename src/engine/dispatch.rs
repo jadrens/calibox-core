@@ -992,7 +992,6 @@ impl Dispatcher {
         relookup: Option<&Relookup>,
         original_v4: Option<bool>,
         preserve_dest: bool,
-        has_account: bool,
         mappings: Option<&crate::fullcone::PacketHandler>,
     ) -> Result<calibox_transport::udp::Association> {
         ensure!(!self.reject_nodes.contains(leaf), "route rejected");
@@ -1004,7 +1003,6 @@ impl Dispatcher {
         if let Some(mappings) = mappings
             && self.direct_nodes.contains(leaf)
             && !self.direct_udp_transform_nodes.contains(leaf)
-            && (!has_account || mappings.endpoint.is_some())
         {
             let direct_bind = self.direct_binds.get(leaf).cloned().unwrap_or_default();
             let targets = if let Some(ip) = flow.target.host.ip() {
@@ -1109,7 +1107,6 @@ impl Dispatcher {
             self.dialers.entry_id(&decision.chains[0]),
             close.clone(),
         );
-        let has_account = account.is_some();
         let mut session: calibox_transport::udp::Association = close
             .run_until_cancelled(self.open_raw_udp_outbound(
                 &decision.chains[0],
@@ -1117,7 +1114,6 @@ impl Dispatcher {
                 relookup.as_ref(),
                 original_v4,
                 preserve_dest,
-                has_account,
                 mappings.as_ref(),
             ))
             .await
@@ -1141,7 +1137,6 @@ impl Dispatcher {
                             relookup: relookup.clone(),
                             original_v4,
                             preserve_dest,
-                            has_account,
                             mappings: mappings.take(),
                         });
                         let mut switch_udp = crate::switch::SwitchUdp::new(

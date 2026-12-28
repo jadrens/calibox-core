@@ -251,6 +251,7 @@ inbounds:                                       # Inbound listener list (at leas
     type: socks5                                # Inbound type: socks5 (TCP CONNECT and UDP ASSOCIATE)
     listen: '127.0.0.1:17891'                   # Listen IP and port (derived UDP sockets reuse the same IP) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [optional] Bind listen and derived UDP sockets to a NIC [requires root / CAP_NET_RAW]
+    # fullcone: false                           # [optional] Enable Fullcone endpoint-independent NAT for direct UDP sessions (default false)
     # users:                                    # [optional] SOCKS5 auth user list (inline username/password or user reference)
     #   - { username: '<user>', password: '<pass>' } # Inline username and password (each at most 255 bytes)
 
@@ -258,6 +259,7 @@ inbounds:                                       # Inbound listener list (at leas
     type: mixed                                 # Inbound type: mixed (single port auto-detects HTTP, HTTP CONNECT and SOCKS5 TCP/UDP)
     listen: '127.0.0.1:17897'                   # Listen IP and port [port < 1024 needs root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [optional] Bind listen and derived UDP sockets to a NIC [requires root / CAP_NET_RAW]
+    # fullcone: false                           # [optional] Enable Fullcone endpoint-independent NAT for SOCKS5 direct UDP sessions (default false)
     # users:                                    # [optional] Auth user list
     #   - { user: alice }                       # Reference a global users entry (inline username/password also allowed)
 

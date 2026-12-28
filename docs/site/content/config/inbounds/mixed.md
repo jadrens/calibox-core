@@ -14,6 +14,7 @@ inbounds:
     type: mixed                         # 必填
     listen: '127.0.0.1:17897'           # IP:port 或列表．必填
     # interface-name: eth0              # 绑定网卡．默认：不绑定
+    # fullcone: false                   # 直连 UDP 使用 Fullcone NAT．默认：false
     <!-- quote: yaml-users -->
 ```
 
@@ -34,6 +35,10 @@ inbounds:
 **`interface-name`**: `string`
 
 监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
+
+**`fullcone`**: `boolean`
+
+是否为 SOCKS5 直连 UDP 会话启用 Fullcone NAT．默认为 `false`．行为与 [SOCKS5 入站的 `fullcone`](/docs/config/inbounds/socks5/) 相同．
 
 **`users`**: [`对象列表`](#users)
 

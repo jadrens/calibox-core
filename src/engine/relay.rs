@@ -406,8 +406,9 @@ impl Handler for Engine {
         let account = match self.account(&flow) {
             Ok(acc) => acc.cloned(),
             Err(error) => {
-                if !reply.err.is_empty() {
-                    let _ = client.write_all(reply.err).await;
+                let bytes = reply.err_for(&error);
+                if !bytes.is_empty() {
+                    let _ = client.write_all(bytes).await;
                 }
                 return Err(error);
             }
@@ -423,8 +424,9 @@ impl Handler for Engine {
             let (mut upstream, close) = match opened {
                 Ok(session) => session,
                 Err(error) => {
-                    if !reply.err.is_empty() {
-                        let _ = client.write_all(reply.err).await;
+                    let bytes = reply.err_for(&error);
+                    if !bytes.is_empty() {
+                        let _ = client.write_all(bytes).await;
                     }
                     return Err(error);
                 }
@@ -463,8 +465,9 @@ impl Handler for Engine {
         let pre = match dispatcher.prepare(&flow).await {
             Ok(pre) => pre,
             Err(error) => {
-                if !reply.err.is_empty() {
-                    let _ = client.write_all(reply.err).await;
+                let bytes = reply.err_for(&error);
+                if !bytes.is_empty() {
+                    let _ = client.write_all(bytes).await;
                 }
                 return Err(error);
             }
@@ -530,8 +533,11 @@ impl Handler for Engine {
         let (decision, account) = match charged {
             Ok(charged) => charged,
             Err(error) => {
-                if !reply_sent && !reply.err.is_empty() {
-                    let _ = client.write_all(reply.err).await;
+                if !reply_sent {
+                    let bytes = reply.err_for(&error);
+                    if !bytes.is_empty() {
+                        let _ = client.write_all(bytes).await;
+                    }
                 }
                 return Err(error);
             }
@@ -668,17 +674,20 @@ impl Handler for Engine {
                     }
                     Ok(Err(error)) => {
                         dispatcher.record_tcp_dial_result(&chains[0], false, &close);
-                        if !pending_reply.err.is_empty() {
-                            let _ = c.write_all(pending_reply.err).await;
+                        let bytes = pending_reply.err_for(&error);
+                        if !bytes.is_empty() {
+                            let _ = c.write_all(bytes).await;
                         }
                         return Err(error);
                     }
                     Err(error) => {
                         dispatcher.record_tcp_dial_result(&chains[0], false, &close);
-                        if !pending_reply.err.is_empty() {
-                            let _ = c.write_all(pending_reply.err).await;
+                        let error = anyhow::Error::from(error);
+                        let bytes = pending_reply.err_for(&error);
+                        if !bytes.is_empty() {
+                            let _ = c.write_all(bytes).await;
                         }
-                        return Err(error.into());
+                        return Err(error);
                     }
                 };
                 if !pending_reply.ok.is_empty() {

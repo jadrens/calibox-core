@@ -319,6 +319,7 @@ route: [ 'MATCH,v' ]
     let reply = calibox_transport::TcpReply {
         ok: b"OK",
         err: b"NO",
+        ..Default::default()
     };
 
     // No dialer-proxy: the node takes the socket, dials and answers first.

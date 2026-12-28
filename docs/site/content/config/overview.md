@@ -253,6 +253,7 @@ inbounds:                                       # 入站监听器列表（至少
     type: socks5                                # 入站协议类型：socks5（支持 TCP CONNECT 与 UDP ASSOCIATE）
     listen: '127.0.0.1:17891'                   # 监听 IP 与端口（派生 UDP 套接字沿用同一监听 IP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [可选] 绑定监听与派生 UDP 套接字到指定网卡 [需 root / CAP_NET_RAW]
+    # fullcone: false                           # [可选] 是否为直连 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
     # users:                                    # [可选] SOCKS5 认证用户列表（支持内联 username/password 或引用 user）
     #   - { username: '<用户名>', password: '<口令>' } # 内联用户名与口令（各不超过 255 字节）
 
@@ -260,6 +261,7 @@ inbounds:                                       # 入站监听器列表（至少
     type: mixed                                 # 入站协议类型：mixed（单端口自动识别 HTTP、HTTP CONNECT 与 SOCKS5 TCP/UDP）
     listen: '127.0.0.1:17897'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [可选] 绑定监听与派生 UDP 套接字到指定网卡 [需 root / CAP_NET_RAW]
+    # fullcone: false                           # [可选] 是否为 SOCKS5 直连 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
     # users:                                    # [可选] 认证用户列表
     #   - { user: alice }                       # 引用全局 users 用户（也可填内联 username/password）
 

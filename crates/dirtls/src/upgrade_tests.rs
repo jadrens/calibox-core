@@ -971,7 +971,11 @@ mod client_splice_tests {
                     client_sock,
                     flow,
                     &hello_prefix,
-                    TcpReply { ok: &OK, err: &[] },
+                    TcpReply {
+                        ok: &OK,
+                        err: &[],
+                        ..Default::default()
+                    },
                     Some(&*meter_c),
                 )
                 .await?;
