@@ -16,12 +16,17 @@ use hyper::{
     upgrade,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::{io::copy_bidirectional_with_sizes, net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional_with_sizes},
+    net::TcpStream,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
 
 use crate::{Auth, HANDSHAKE, Session};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 
 type Reply = Response<Either<Empty<Bytes>, Incoming>>;
 
@@ -31,7 +36,7 @@ fn status(code: StatusCode) -> Reply {
     reply
 }
 
-fn credentials(auth: &Auth) -> String {
+pub(crate) fn credentials(auth: &Auth) -> String {
     STANDARD.encode(format!("{}:{}", auth.username, auth.password))
 }
 
@@ -253,39 +258,122 @@ pub async fn serve(
     Ok(())
 }
 
-pub async fn connect(stream: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
+fn parse_connect_header(buf: &[u8]) -> Result<Option<(u16, usize)>> {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers);
+    let header_end = match resp.parse(buf) {
+        Ok(httparse::Status::Partial) => return Ok(None),
+        Ok(httparse::Status::Complete(n)) => n,
+        Err(err) => anyhow::bail!("malformed HTTP CONNECT response: {err}"),
+    };
+    ensure!(
+        matches!(resp.version, Some(0 | 1)),
+        "invalid HTTP CONNECT version"
+    );
+    let code = resp
+        .code
+        .filter(|&c| (100..=999).contains(&c))
+        .context("invalid HTTP CONNECT status code")?;
+    let mut has_te = false;
+    let mut content_length: Option<u64> = None;
+    for h in resp.headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            let trimmed = h.value.trim_ascii();
+            let parsed = std::str::from_utf8(trimmed)
+                .ok()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .context("invalid HTTP CONNECT Content-Length")?;
+            ensure!(
+                content_length.is_none_or(|prev| prev == parsed),
+                "conflicting HTTP CONNECT Content-Length"
+            );
+            content_length = Some(parsed);
+        }
+    }
+    if (100..300).contains(&code) {
+        ensure!(
+            !has_te,
+            "HTTP CONNECT {code} response must not carry Transfer-Encoding"
+        );
+        ensure!(
+            content_length.is_none_or(|len| len == 0),
+            "HTTP CONNECT {code} response must not carry non-zero Content-Length"
+        );
+    }
+    Ok(Some((code, header_end)))
+}
+
+pub(crate) async fn connect_io<S>(
+    mut stream: S,
+    initial: &[u8],
+    basic_auth: Option<&str>,
+    flow: &Flow,
+) -> Result<(S, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let authority = flow.target.to_string();
-    let parsed: Authority = authority.parse()?;
+    let _: Authority = authority.parse()?;
     ensure!(
         !authority.contains('@') && !flow.target.host.is_empty(),
         "invalid tunnel address"
     );
-    let mut req = Request::builder()
-        .method(Method::CONNECT)
-        .uri(Uri::builder().authority(parsed).build()?)
-        .header(header::HOST, authority);
-    if let Some(auth) = auth {
-        req = req.header(
-            header::PROXY_AUTHORIZATION,
-            format!("Basic {}", credentials(auth)),
-        );
+    let mut req = Vec::with_capacity(96 + authority.len() * 2 + basic_auth.map_or(0, str::len));
+    req.extend_from_slice(b"CONNECT ");
+    req.extend_from_slice(authority.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(authority.as_bytes());
+    if let Some(token) = basic_auth {
+        req.extend_from_slice(b"\r\nProxy-Authorization: Basic ");
+        req.extend_from_slice(token.as_bytes());
     }
-    let (mut sender, conn) =
-        timeout(UPSTREAM_TIMEOUT, client::handshake(TokioIo::new(stream))).await??;
-    tokio::spawn(conn.with_upgrades());
-    let reply = timeout(
-        UPSTREAM_TIMEOUT,
-        sender.send_request(req.body(Empty::<Bytes>::new())?),
-    )
-    .await??;
-    ensure!(
-        reply.status().is_success(),
-        "HTTP CONNECT returned {}",
-        reply.status()
-    );
-    Ok(Box::new(TokioIo::new(
-        timeout(UPSTREAM_TIMEOUT, upgrade::on(reply)).await??,
-    )))
+    req.extend_from_slice(b"\r\n\r\n");
+
+    let res = timeout(UPSTREAM_TIMEOUT, async {
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+
+        let mut total_header_bytes = 0usize;
+        let mut buf = Vec::with_capacity(initial.len().max(512));
+        buf.extend_from_slice(initial);
+        let mut scratch = [0u8; 4096];
+        loop {
+            while let Some((code, header_end)) = parse_connect_header(&buf)? {
+                total_header_bytes = total_header_bytes.saturating_add(header_end);
+                ensure!(
+                    total_header_bytes <= MAX_CONNECT_HEADER_BYTES,
+                    "HTTP CONNECT response headers too large"
+                );
+                buf.drain(..header_end);
+                if (100..200).contains(&code) {
+                    ensure!(
+                        code != 101,
+                        "HTTP CONNECT unexpected 101 Switching Protocols"
+                    );
+                    continue;
+                }
+                ensure!((200..300).contains(&code), "HTTP CONNECT returned {code}");
+                return Ok::<_, anyhow::Error>((stream, buf));
+            }
+            let used = total_header_bytes.saturating_add(buf.len());
+            ensure!(
+                used < MAX_CONNECT_HEADER_BYTES,
+                "HTTP CONNECT response headers too large"
+            );
+            let max_read = (MAX_CONNECT_HEADER_BYTES - used).min(scratch.len());
+            let n = stream.read(&mut scratch[..max_read]).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+    })
+    .await;
+    req.fill(0);
+    res.context("HTTP CONNECT timeout")?
 }
 
 #[cfg(test)]
@@ -334,5 +422,109 @@ mod tests {
         );
         let target = destination(uri.authority().unwrap(), Some(80)).unwrap();
         assert_eq!(target, Target::new("example.com", 8080));
+    }
+
+    #[tokio::test]
+    async fn connect_io_httparse_validates_1xx_framing_headers_and_early_payload() {
+        use calibox_transport::Origin;
+        use tokio::io::duplex;
+
+        let flow = Flow::new(
+            Target::new("example.com", 443),
+            Origin::new("in", "127.0.0.1:12345".parse().unwrap()),
+        );
+
+        // 1. 100 Continue + 200 OK with Content-Length: 0 + Basic auth + coalesced early bytes.
+        {
+            let (c, mut s) = duplex(8192);
+            let f = flow.clone();
+            let srv = tokio::spawn(async move {
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).await.unwrap();
+                let text = std::str::from_utf8(&req[..n]).unwrap();
+                assert!(
+                    text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+                    "missing Basic prefix in Proxy-Authorization: {text:?}"
+                );
+                s.write_all(
+                    b"HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\nContent-Length: 0\n\nEARLY",
+                )
+                .await
+                .unwrap();
+            });
+            let (_c, rem) = connect_io(c, &[], Some("dXNlcjpwYXNz"), &f).await.unwrap();
+            assert_eq!(rem, b"EARLY");
+            srv.await.unwrap();
+        }
+
+        // 2. Pre-read initial bytes from upstream are parsed as response, never written back.
+        {
+            let (c, mut s) = duplex(8192);
+            let f = flow.clone();
+            let srv = tokio::spawn(async move {
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).await.unwrap();
+                let text = std::str::from_utf8(&req[..n]).unwrap();
+                assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+                assert!(!text.contains("COALESCED"));
+            });
+            let (_c, rem) = connect_io(c, b"HTTP/1.1 200 OK\r\n\r\nCOALESCED", None, &f)
+                .await
+                .unwrap();
+            assert_eq!(rem, b"COALESCED");
+            srv.await.unwrap();
+        }
+
+        // 3. Reject 101, framed 200 bodies, invalid/conflicting Content-Length, malformed headers, bare CR.
+        let invalid_cases: &[&[u8]] = &[
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n folded-first: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nNotAHeaderLine\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBad-Space : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Bare: a\rb\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\r\nSMUGGLED",
+        ];
+        for &payload in invalid_cases {
+            let (c, mut s) = duplex(8192);
+            let f = flow.clone();
+            let srv = tokio::spawn(async move {
+                let mut req = [0u8; 256];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(payload).await;
+            });
+            assert!(
+                connect_io(c, &[], None, &f).await.is_err(),
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(payload)
+            );
+            let _ = srv.await;
+        }
+
+        // 4. Repeated 100 Continue exceeding 64 KiB cumulative header budget must be rejected.
+        {
+            let (c, mut s) = duplex(16 * 1024);
+            let f = flow.clone();
+            let srv = tokio::spawn(async move {
+                let mut req = [0u8; 256];
+                let _ = s.read(&mut req).await;
+                let chunk =
+                    b"HTTP/1.1 100 Continue\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n";
+                for _ in 0..1200 {
+                    if s.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let err = connect_io(c, &[], None, &f).await.unwrap_err();
+            assert!(
+                err.to_string().contains("too large"),
+                "unexpected error for 1xx flood: {err:#}"
+            );
+            let _ = srv.await;
+        }
     }
 }

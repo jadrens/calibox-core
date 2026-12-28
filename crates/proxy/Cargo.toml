@@ -13,6 +13,7 @@ bytes = "1"
 calibox-link = { path = "../link" }
 calibox-transport = { path = "../core" }
 http-body-util = "0.1"
+httparse = "1.10"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls-pki-types = "1.12"

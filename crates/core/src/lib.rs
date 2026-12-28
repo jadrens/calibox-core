@@ -18,6 +18,7 @@ pub mod privilege;
 pub use private_file::{
     create_private_dir_if_new, open_private_log, protect_database, protect_file, rotate_private_log,
 };
+pub mod relay;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 mod target;
@@ -86,8 +87,19 @@ pub trait Handler: Send + Sync {
     /// user-space pipes (such as Linux `splice(2)` in `dirtls` or `DIRECT`).
     async fn relay_tcp(
         &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        reply: TcpReply<'_>,
+    ) -> Result<()> {
+        self.relay_tcp_with_prefix(client, flow, &[], reply).await
+    }
+    /// Same as [`Self::relay_tcp`], forwarding any initial client bytes already read
+    /// alongside the inbound protocol handshake (e.g. pipelined SOCKS5 `CONNECT` payload).
+    async fn relay_tcp_with_prefix(
+        &self,
         mut client: tokio::net::TcpStream,
         flow: Flow,
+        prefix: &[u8],
         reply: TcpReply<'_>,
     ) -> Result<()> {
         let (mut upstream, close) = match self.open_tcp(flow).await {
@@ -102,8 +114,12 @@ pub trait Handler: Send + Sync {
         if !reply.ok.is_empty() {
             tokio::io::AsyncWriteExt::write_all(&mut client, reply.ok).await?;
         }
+        if !prefix.is_empty() {
+            tokio::io::AsyncWriteExt::write_all(&mut upstream, prefix).await?;
+            tokio::io::AsyncWriteExt::flush(&mut upstream).await?;
+        }
         close
-            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+            .run_until_cancelled(relay::copy_bidirectional_with_sizes(
                 &mut client,
                 &mut upstream,
                 65536,

@@ -608,7 +608,7 @@ async fn log_levels_can_change_at_runtime() -> Result<()> {
         tokio::spawn(async move {
             let mut lines = BufReader::new(input).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("client DIRECT TCP splice") {
+                if line.contains("client raw TCP splice") {
                     counter.fetch_add(1, Relaxed);
                 }
             }
