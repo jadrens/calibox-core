@@ -101,8 +101,30 @@ pub const NFTA_FIB_FLAGS: u16 = 3;
 pub const NFT_FIB_RESULT_ADDRTYPE: u32 = 3;
 pub const NFT_FIB_F_DADDR: u32 = 1 << 1;
 
+pub const NFTA_NAT_TYPE: u16 = 1;
+pub const NFTA_NAT_FAMILY: u16 = 2;
+pub const NFTA_NAT_REG_ADDR_MIN: u16 = 3;
+pub const NFTA_NAT_REG_ADDR_MAX: u16 = 4;
+pub const NFTA_NAT_REG_PROTO_MIN: u16 = 5;
+pub const NFTA_NAT_REG_PROTO_MAX: u16 = 6;
+pub const NFTA_NAT_FLAGS: u16 = 7;
+pub const NFT_NAT_SNAT: u32 = 0;
+pub const NFT_NAT_DNAT: u32 = 1;
+
+pub const NFTA_CT_DREG: u16 = 1;
+pub const NFTA_CT_KEY: u16 = 2;
+pub const NFTA_CT_DIRECTION: u16 = 3;
+pub const NFTA_CT_SREG: u16 = 4;
+pub const NFT_CT_STATE: u32 = 0;
+pub const NFT_CT_DIRECTION: u32 = 1;
+pub const NFT_CT_STATUS: u32 = 2;
+pub const NFT_CT_MARK: u32 = 3;
+pub const IP_CT_DIR_ORIGINAL: u8 = 0;
+pub const IP_CT_DIR_REPLY: u8 = 1;
+
 pub const NFT_REG_VERDICT: u32 = 0;
 pub const NFT_REG_1: u32 = 1;
+pub const NFT_REG_2: u32 = 2;
 
 static NFT_SEQ: AtomicU32 = AtomicU32::new(100);
 
@@ -234,6 +256,21 @@ pub fn expr_fib_daddr_type(exprs: &mut Vec<u8>, dreg: u32) {
         attr_u32_be(d, NFTA_FIB_DREG, dreg);
         attr_u32_be(d, NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE);
         attr_u32_be(d, NFTA_FIB_FLAGS, NFT_FIB_F_DADDR);
+    });
+}
+
+pub fn expr_dnat_addr(exprs: &mut Vec<u8>, family: u8, addr_reg: u32) {
+    expr(exprs, "nat", |d| {
+        attr_u32_be(d, NFTA_NAT_TYPE, NFT_NAT_DNAT);
+        attr_u32_be(d, NFTA_NAT_FAMILY, u32::from(family));
+        attr_u32_be(d, NFTA_NAT_REG_ADDR_MIN, addr_reg);
+    });
+}
+
+pub fn expr_ct_load(exprs: &mut Vec<u8>, key: u32, dreg: u32) {
+    expr(exprs, "ct", |d| {
+        attr_u32_be(d, NFTA_CT_KEY, key);
+        attr_u32_be(d, NFTA_CT_DREG, dreg);
     });
 }
 

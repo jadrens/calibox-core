@@ -758,3 +758,198 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_route() -> Result<()>
+{
+    use calibox_tun::ForwardIcmp;
+    use tokio::net::UdpSocket;
+
+    let _ = calibox_transport::net::set_routing_mark(7001);
+
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+    cmd_out("ip", &["tuntap", "add", "dev", "wan_mark0", "mode", "tun"]);
+    cmd_out("ip", &["link", "set", "wan_mark0", "up"]);
+    cmd_out("ip", &["addr", "add", "172.31.1.2/16", "dev", "wan_mark0"]);
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "addr",
+            "add",
+            "fd25:a07c:6a30::2/64",
+            "dev",
+            "wan_mark0",
+            "nodad",
+        ],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "route",
+            "add",
+            "default",
+            "via",
+            "172.31.0.1",
+            "dev",
+            "wan_mark0",
+        ],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd25:a07c:6a30::1",
+            "dev",
+            "wan_mark0",
+        ],
+    );
+
+    let rules_v4_before = cmd_out("ip", &["-4", "rule", "show"]);
+    let rules_v6_before = cmd_out("ip", &["-6", "rule", "show"]);
+    let nft_before = cmd_out("nft", &["list", "tables"]);
+
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        device: "calibox0".into(),
+        stack: Stack::Smoltcp,
+        mtu: 1420,
+        addresses: vec!["172.19.0.1/32".into(), "fd00:19::1/128".into()],
+        auto_route: false,
+        auto_redirect: true,
+        routing_mark: 7001,
+        auto_redirect_input_mark: 0x2023,
+        forward_icmp: ForwardIcmp::Local,
+        dns_hijack: true,
+        allow_lan: true,
+        ..Config::default()
+    };
+
+    let service = prepare(config.clone(), "redir-only".into(), handler.clone()).await?;
+    let task = tokio::spawn(service);
+
+    // 1. Verify all 5 chains in `table inet calibox_auto_redirect` are installed in the kernel.
+    let nft_rules = cmd_out("nft", &["list", "table", "inet", "calibox_auto_redirect"]);
+    for expected in [
+        "chain output {",
+        "chain prerouting {",
+        "chain output_udp_icmp {",
+        "chain prerouting_udp_icmp {",
+        "chain forward {",
+        "dnat ip to 172.19.0.2",
+        "dnat ip6 to fd00:19::2",
+        "meta mark set 0x00002023",
+    ] {
+        assert!(
+            nft_rules.contains(expected),
+            "missing {expected:?} in kernel nft ruleset:\n{nft_rules}"
+        );
+    }
+
+    // 2. TCP REDIRECT works without auto-route.
+    let mut tcp4 = timeout(
+        Duration::from_secs(3),
+        TcpStream::connect("198.51.100.42:443"),
+    )
+    .await??;
+    tcp4.write_all(b"tcp4-redir").await?;
+    let mut buf = [0u8; 10];
+    timeout(Duration::from_secs(3), tcp4.read_exact(&mut buf)).await??;
+    assert_eq!(&buf, b"tcp4-redir");
+    drop(tcp4);
+
+    // 3. MarkMode UDP steering works without auto-route, including sockets bound to physical NIC IP!
+    let udp4_bound = UdpSocket::bind("172.31.1.2:0").await?;
+    udp4_bound
+        .send_to(b"udp4-mark-bound", "198.51.100.42:8443")
+        .await?;
+    let mut ubuf = [0u8; 64];
+    let (n, from) = timeout(Duration::from_secs(3), udp4_bound.recv_from(&mut ubuf)).await??;
+    assert_eq!(from, "198.51.100.42:8443".parse()?);
+    assert_eq!(&ubuf[..n], b"udp4-mark-bound");
+
+    let udp6 = UdpSocket::bind("[::]:0").await?;
+    udp6.send_to(b"udp6-mark", "[2001:db8::42]:8443").await?;
+    let (n6, from6) = timeout(Duration::from_secs(3), udp6.recv_from(&mut ubuf)).await??;
+    assert_eq!(from6, "[2001:db8::42]:8443".parse()?);
+    assert_eq!(&ubuf[..n6], b"udp6-mark");
+
+    // 4. MarkMode ICMPv4 & ICMPv6 Echo Request (`ping`) steering works without auto-route!
+    // Run `ping` on a blocking pool thread so the current-thread Tokio runtime continues polling `calibox0`.
+    for target_ip in ["198.51.100.42", "2001:db8::42"] {
+        let ip_owned = target_ip.to_owned();
+        let ping_res = tokio::task::spawn_blocking(move || {
+            Command::new("ping")
+                .args(["-c", "1", "-W", "2", &ip_owned])
+                .output()
+        })
+        .await??;
+        let ping_out = String::from_utf8_lossy(&ping_res.stdout);
+        assert!(
+            ping_res.status.success()
+                && (ping_out.contains("1 received") || ping_out.contains("1 packets received")),
+            "expected ICMP Echo Reply for {target_ip} via MarkMode TUN, status={:?}, stdout={ping_out}, stderr={}",
+            ping_res.status,
+            String::from_utf8_lossy(&ping_res.stderr)
+        );
+    }
+
+    // 5. DNS TCP & UDP port-53 DNAT hijacks LAN gateway `172.31.0.1:53` & `[fd25:a07c:6a30::1]:53`
+    // into TUN peer `172.19.0.2:53` / `[fd00:19::2]:53` and conntrack transparently un-DNATs replies!
+    let dns_udp4 = UdpSocket::bind("0.0.0.0:0").await?;
+    dns_udp4.send_to(b"dns-udp4", "172.31.0.1:53").await?;
+    let (dn4, dfrom4) = timeout(Duration::from_secs(3), dns_udp4.recv_from(&mut ubuf)).await??;
+    assert_eq!(dfrom4, "172.31.0.1:53".parse()?);
+    assert_eq!(&ubuf[..dn4], b"dns-udp4");
+
+    let dns_udp6 = UdpSocket::bind("[::]:0").await?;
+    dns_udp6
+        .send_to(b"dns-udp6", "[fd25:a07c:6a30::1]:53")
+        .await?;
+    let (dn6, dfrom6) = timeout(Duration::from_secs(3), dns_udp6.recv_from(&mut ubuf)).await??;
+    assert_eq!(dfrom6, "[fd25:a07c:6a30::1]:53".parse()?);
+    assert_eq!(&ubuf[..dn6], b"dns-udp6");
+
+    let mut dns_tcp4 =
+        timeout(Duration::from_secs(3), TcpStream::connect("172.31.0.1:53")).await??;
+    dns_tcp4.write_all(b"dns-tcp4").await?;
+    let mut dtbuf = [0u8; 8];
+    timeout(Duration::from_secs(3), dns_tcp4.read_exact(&mut dtbuf)).await??;
+    assert_eq!(&dtbuf, b"dns-tcp4");
+    drop(dns_tcp4);
+
+    let intercept_ips = config.dns_intercept_ips();
+    assert!(intercept_ips.contains(&"172.19.0.2".parse()?));
+    assert!(intercept_ips.contains(&"fd00:19::2".parse()?));
+    {
+        let flows = handler.flows.lock().unwrap();
+        assert!(
+            flows
+                .iter()
+                .any(|f| f.target.host == "172.19.0.2" && f.target.port == 53),
+            "expected DNAT'd IPv4 DNS flow to 172.19.0.2:53, got: {flows:?}"
+        );
+        assert!(
+            flows
+                .iter()
+                .any(|f| f.target.host == "fd00:19::2" && f.target.port == 53),
+            "expected DNAT'd IPv6 DNS flow to fd00:19::2:53, got: {flows:?}"
+        );
+    }
+
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(cmd_out("ip", &["-4", "rule", "show"]), rules_v4_before);
+    assert_eq!(cmd_out("ip", &["-6", "rule", "show"]), rules_v6_before);
+    assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
+    cmd_out("ip", &["link", "del", "wan_mark0"]);
+
+    Ok(())
+}

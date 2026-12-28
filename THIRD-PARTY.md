@@ -27,6 +27,7 @@
 | [uTLS](https://github.com/refraction-networking/utls) | Refraction Networking | Chrome ClientHello 的扩展和参数 | `crates/reality/src/fingerprint.rs` |
 | [Hysteria](https://github.com/apernet/hysteria) | apernet | Hysteria 2 协议，实现时对照了 Xray-core | `crates/hy2/` |
 | [NaiveProxy](https://github.com/klzgrad/naiveproxy) | klzgrad | NaiveProxy 头部填充协商、前 8 帧流填充和防主动探测协议行为 | `crates/naive/` |
+| [mihomo](https://github.com/MetaCubeX/mihomo)、[sing-tun](https://github.com/SagerNet/sing-tun) | MetaCubeX、nekohasekai | `auto-redirect` 的 UDP/ICMP 防火墙打标导流链与 DNS 53 端口 DNAT 规则层次 | `crates/tun/src/nft.rs` |
 
 **直接使用**：[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体，作者 Patrick Wagesreiter，只截取了用到的字符，仍按 [OFL](tools/code-lines/OFL.txt) 使用，位于 `tools/code-lines/`。
 

@@ -12,6 +12,8 @@ use ipnet::IpNet;
 use std::{fs, io, net::IpAddr};
 
 const TABLE_ID: u32 = 2026;
+const AUTO_REDIRECT_GUARD_PRIORITY: u32 = 8793;
+const AUTO_REDIRECT_PRIORITY: u32 = 8794;
 const EXCLUDE_ADDR_PRIORITY: u32 = 8795;
 const EXCLUDE_IFACE_PRIORITY: u32 = 8796;
 const EXCLUDE_UID_PRIORITY: u32 = 8797;
@@ -21,6 +23,8 @@ const PRIORITY: u32 = 8800;
 const BYPASS_PRIORITY: u32 = 8801;
 
 const RESERVED_PRIORITIES: &[u32] = &[
+    AUTO_REDIRECT_GUARD_PRIORITY,
+    AUTO_REDIRECT_PRIORITY,
     EXCLUDE_ADDR_PRIORITY,
     EXCLUDE_IFACE_PRIORITY,
     EXCLUDE_UID_PRIORITY,
@@ -103,6 +107,16 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         (1..=i32::MAX as u32).contains(&config.routing_mark),
         "invalid TUN routing-mark"
     );
+    if config.auto_redirect {
+        ensure!(
+            (1..=i32::MAX as u32).contains(&config.auto_redirect_input_mark),
+            "invalid TUN auto-redirect-input-mark"
+        );
+        ensure!(
+            config.auto_redirect_input_mark != config.routing_mark,
+            "TUN auto-redirect-input-mark cannot equal routing-mark"
+        );
+    }
     let mut unique = std::collections::HashSet::new();
     for entry in &config.route_exclude_address {
         let net: IpNet = entry
@@ -284,6 +298,49 @@ fn plan_family_ops_for(
             RuleAction::Nop,
         )));
     }
+    if config.auto_redirect && has_family {
+        let (fwmark_out, fwmark_in) = crate::effective_auto_redirect_marks(
+            config.routing_mark,
+            config.auto_redirect_input_mark,
+            android,
+        );
+        if !android && !config.device.is_empty() {
+            let mut reinjected = base_rule(
+                family,
+                AUTO_REDIRECT_GUARD_PRIORITY,
+                RuleAction::Goto(BYPASS_PRIORITY),
+            );
+            reinjected.iifname = Some(config.device.clone());
+            ops.push(PlannedOp::Rule(reinjected));
+        }
+        let mut marked_out = base_rule(
+            family,
+            AUTO_REDIRECT_GUARD_PRIORITY,
+            RuleAction::Goto(BYPASS_PRIORITY),
+        );
+        marked_out.fwmark = Some(fwmark_out);
+        ops.push(PlannedOp::Rule(marked_out));
+
+        let mut marked_in = base_rule(family, AUTO_REDIRECT_PRIORITY, RuleAction::Lookup(TABLE_ID));
+        marked_in.fwmark = Some(fwmark_in);
+        ops.push(PlannedOp::Rule(marked_in));
+
+        if config.dns_hijack {
+            for peer in crate::tun_dns_peers(addresses, excluded)
+                .into_iter()
+                .filter(|ip| ip.is_ipv4() == v4)
+            {
+                let mut dns_dst =
+                    base_rule(family, AUTO_REDIRECT_PRIORITY, RuleAction::Lookup(TABLE_ID));
+                dns_dst.dst = Some(IpNet::from(peer));
+                ops.push(PlannedOp::Rule(dns_dst));
+            }
+        }
+
+        if !config.auto_route {
+            return ops;
+        }
+    }
     if android && has_family {
         for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
             let mut r = base_rule(family, EXCLUDE_ADDR_PRIORITY, exclude_action);
@@ -455,7 +512,37 @@ use crate::tun_dns_peers;
 pub(crate) struct Routes {
     #[cfg(target_os = "linux")]
     resolved: Option<crate::resolved::ResolvedGuard>,
+    rp_filter_restore: Option<(String, String)>,
     undo: Vec<UndoOp>,
+}
+
+fn relax_tun_rp_filter(device: &str) -> Option<(String, String)> {
+    if !valid_interface_name(device) {
+        return None;
+    }
+    let all_val = fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
+        .ok()
+        .map(|s| s.trim().to_owned())?;
+    let dev_path = format!("/proc/sys/net/ipv4/conf/{device}/rp_filter");
+    let dev_val = fs::read_to_string(&dev_path)
+        .ok()
+        .map(|s| s.trim().to_owned())?;
+    // Linux computes effective rp_filter as max(conf.all.rp_filter, conf.<dev>.rp_filter).
+    // When conf.all.rp_filter == 1 (strict), setting conf.<dev>.rp_filter = 2 upgrades to
+    // RFC 3704 loose mode without modifying global host sysctls; when conf.all.rp_filter == 0,
+    // setting conf.<dev>.rp_filter = 0 disables reverse-path filtering on the TUN device.
+    let target = if all_val == "1" {
+        "2"
+    } else if all_val == "0" {
+        "0"
+    } else {
+        return None;
+    };
+    if dev_val == target {
+        return None;
+    }
+    fs::write(&dev_path, target).ok()?;
+    Some((dev_path, dev_val))
 }
 
 impl Routes {
@@ -528,10 +615,13 @@ impl Routes {
 
     pub(crate) fn install(config: &Config) -> Result<Self> {
         let mut routes = Self::default();
-        if !config.auto_route {
+        if !config.auto_route && !config.auto_redirect {
             return Ok(routes);
         }
         let address_nets = config.validated_nets()?;
+        if !config.auto_route && address_nets.is_empty() {
+            return Ok(routes);
+        }
         let excluded = config
             .route_exclude_address
             .iter()
@@ -542,9 +632,13 @@ impl Routes {
             .with_context(|| format!("resolve TUN interface index for {}", config.device))?;
         let nl = NetlinkRoute::open().context("open NETLINK_ROUTE socket for auto-route")?;
 
+        if config.auto_redirect && address_nets.iter().any(|net| net.addr().is_ipv4()) {
+            routes.rp_filter_restore = relax_tun_rp_filter(&config.device);
+        }
+
         for v4 in [true, false] {
             let has_family = address_nets.iter().any(|net| net.addr().is_ipv4() == v4);
-            if !has_family && !config.strict_route {
+            if !has_family && (!config.auto_route || !config.strict_route) {
                 continue;
             }
             if !has_family && !v4 && ipv6_disabled_on_host() {
@@ -585,7 +679,7 @@ impl Routes {
         {
             routes.resolved = crate::resolved::ResolvedGuard::install(
                 &config.device,
-                config.auto_route,
+                config.auto_route || config.auto_redirect,
                 should_take_over_resolved(config),
                 &address_nets,
                 &excluded,
@@ -602,6 +696,9 @@ impl Drop for Routes {
         #[cfg(target_os = "linux")]
         {
             let _ = self.resolved.take();
+        }
+        if let Some((path, prev)) = self.rp_filter_restore.take() {
+            let _ = fs::write(path, prev);
         }
         if self.undo.is_empty() {
             return;
@@ -1035,5 +1132,85 @@ mod tests {
             ..Config::default()
         };
         assert!(validate(&with_auto_redirect, &addrs).is_ok());
+    }
+
+    #[test]
+    fn auto_redirect_only_installs_input_mark_and_dns_peer_lookup_rules() {
+        let addrs: Vec<IpNet> = vec![
+            "172.19.0.1/32".parse().unwrap(),
+            "fd00:19::1/128".parse().unwrap(),
+        ];
+        let excluded: Vec<IpNet> = vec!["198.51.100.1/32".parse().unwrap()];
+        let cfg = Config {
+            device: "calibox0".into(),
+            auto_route: false,
+            auto_redirect: true,
+            dns_hijack: true,
+            routing_mark: 2026,
+            auto_redirect_input_mark: 0x2023,
+            route_exclude_address: vec!["198.51.100.1/32".into()],
+            ..Config::default()
+        };
+        assert!(validate(&cfg, &addrs).is_ok());
+
+        for (v4, expected_dns_peer) in [(true, "172.19.0.2/32"), (false, "fd00:19::2/128")] {
+            let ops = plan_family_ops_for(&cfg, v4, &addrs, Some(7), &excluded, &[], false, None);
+            assert!(ops.iter().any(|op| matches!(
+                op,
+                PlannedOp::Route(RouteSpec {
+                    table: TABLE_ID,
+                    dst: None,
+                    kind: RouteKind::UnicastDev(7),
+                    ..
+                })
+            )));
+            let rules: Vec<&RuleSpec> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    PlannedOp::Rule(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            // auto-route catch-all rules at 8798..8800 must NOT be installed when auto_route == false.
+            assert!(
+                rules.iter().all(|r| r.priority != PRIORITY
+                    && r.priority != SUPPRESS_PREFIXLEN_PRIORITY
+                    && r.priority != TUN_GUARD_PRIORITY),
+                "unexpected auto-route rules in auto-redirect-only mode: {rules:?}"
+            );
+            assert!(rules.iter().any(|r| {
+                r.priority == AUTO_REDIRECT_GUARD_PRIORITY
+                    && r.iifname.as_deref() == Some("calibox0")
+                    && r.action == RuleAction::Goto(BYPASS_PRIORITY)
+            }));
+            assert!(rules.iter().any(|r| {
+                r.priority == AUTO_REDIRECT_GUARD_PRIORITY
+                    && r.fwmark == Some((2026, None))
+                    && r.action == RuleAction::Goto(BYPASS_PRIORITY)
+            }));
+            assert!(rules.iter().any(|r| {
+                r.priority == AUTO_REDIRECT_PRIORITY
+                    && r.fwmark == Some((0x2023, None))
+                    && r.action == RuleAction::Lookup(TABLE_ID)
+            }));
+            let expected_net: IpNet = expected_dns_peer.parse().unwrap();
+            assert!(rules.iter().any(|r| {
+                r.priority == AUTO_REDIRECT_PRIORITY
+                    && r.dst == Some(expected_net)
+                    && r.action == RuleAction::Lookup(TABLE_ID)
+            }));
+        }
+
+        let colliding = Config {
+            auto_redirect_input_mark: 2026,
+            ..cfg.clone()
+        };
+        assert!(validate(&colliding, &addrs).is_err());
+
+        let zero_mark = Config {
+            auto_redirect_input_mark: 0,
+            ..cfg
+        };
+        assert!(validate(&zero_mark, &addrs).is_err());
     }
 }
