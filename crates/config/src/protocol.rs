@@ -190,6 +190,13 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("anytls", "AnyTLS")
     },
     Protocol {
+        network: Network::Both,
+        login: Some(Login::Basic),
+        encrypts: |options| !options.contains_key("users"),
+        resolve_paths: paths::naive,
+        ..proxy("naive", "Naive")
+    },
+    Protocol {
         login: Some(Login::Sudoku),
         encrypts: |_| true,
         resolve_paths: paths::tls_node,

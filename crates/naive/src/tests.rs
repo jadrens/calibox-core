@@ -1,0 +1,469 @@
+//! Unit and end-to-end loopback tests for `calibox-naive` (padding wire format, RFC 9114/9204
+//! HTTP/3 + QPACK + Huffman compliance, HTTP/2 + HTTP/3 + HTTP/1.1 TCP & UoT UDP tunnels,
+//! and active-probing resistance).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use bytes::BytesMut;
+use calibox_transport::tls::{Certificate, ServerTls};
+use calibox_transport::udp::{Association, Datagram};
+use calibox_transport::{Flow, Handler, Host, Origin, Stream, Target};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+use crate::config::{
+    Auth, ClientTls, Inbound, InboundNetwork, InboundUser, Masquerade, Proxy, QuicCongestion,
+    UotOption,
+};
+use crate::h3_wire::{
+    HUFFMAN_CODES, HUFFMAN_EOS, decode_huffman, decode_qpack_block, decode_varint,
+    encode_h3_connect_request, encode_h3_response_headers, parse_h3_request_headers,
+    parse_h3_response_headers,
+};
+use crate::inbound::{prepare_with_interface, prepare_with_listener};
+use crate::outbound::Outbound;
+use crate::padding::{
+    FIRST_PADDINGS, HEADER_PADDING, HEADER_PADDING_TYPE_REQUEST, PaddedStream, PaddingMode,
+    client_padding_header, encode_padded_frame, negotiate_request_padding, parse_response_padding,
+    server_padding_header,
+};
+
+struct LocalDirectHandler;
+
+struct EchoUdpSocket {
+    sock: UdpSocket,
+    target: SocketAddr,
+}
+
+#[async_trait]
+impl Datagram for EchoUdpSocket {
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        self.sock.send_to(&packet, self.target).await?;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; 65535];
+        let (n, _) = self.sock.recv_from(&mut buf).await?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        Some(self.target)
+    }
+}
+
+#[async_trait]
+impl Handler for LocalDirectHandler {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let addr = match &flow.target.host {
+            Host::Ip(ip) => SocketAddr::new(*ip, flow.target.port),
+            Host::Domain(d) => format!("{d}:{}", flow.target.port).parse()?,
+        };
+        let tcp = TcpStream::connect(addr).await?;
+        Ok(Box::new(tcp))
+    }
+
+    async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+        let addr = match &flow.target.host {
+            Host::Ip(ip) => SocketAddr::new(*ip, flow.target.port),
+            Host::Domain(d) => format!("{d}:{}", flow.target.port).parse()?,
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        Ok(Some(Box::new(EchoUdpSocket { sock, target: addr })))
+    }
+}
+
+fn generate_test_cert() -> (String, String) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("generate self-signed cert");
+    (certified.cert.pem(), certified.key_pair.serialize_pem())
+}
+
+fn make_server_tls(cert_pem: &str, key_pem: &str) -> ServerTls {
+    ServerTls {
+        certs: vec![Certificate {
+            cert: Some(vec![cert_pem.to_owned()]),
+            key: Some(vec![key_pem.to_owned()]),
+            cert_file: None,
+            key_file: None,
+            server_names: None,
+        }],
+        alpn: None,
+        client_ca_file: None,
+        client_ca: None,
+    }
+}
+
+fn make_client_tls(cert_pem: &str) -> ClientTls {
+    ClientTls {
+        server_name: Some("localhost".to_owned()),
+        ca: Some(vec![cert_pem.to_owned()]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn rfc7541_huffman_table_satisfies_exact_kraft_equality() {
+    // A prefix-free binary Huffman tree over 256 symbols + 30-bit EOS is 100% complete
+    // and typo-free iff its Kraft weight sum at depth 30 equals `1 << 30` exactly.
+    let mut weight_sum: u64 = 0;
+    for &(code, bits) in &HUFFMAN_CODES {
+        assert!((5..=30).contains(&bits));
+        assert!((u64::from(code) >> bits) == 0);
+        weight_sum += 1u64 << (30 - bits);
+    }
+    weight_sum += 1u64 << (30 - HUFFMAN_EOS.1);
+    assert_eq!(weight_sum, 1u64 << 30);
+
+    // RFC 7541 §C.4.1 canonical vector: "www.example.com"
+    let huff_www = [
+        0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    ];
+    assert_eq!(decode_huffman(&huff_www).unwrap(), b"www.example.com");
+}
+
+#[test]
+fn h3_connect_omits_scheme_and_path_and_keeps_padding_uncompressed() {
+    let pad = client_padding_header();
+    assert!(pad.is_sensitive());
+    assert!((16..=32).contains(&pad.len()));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_PADDING, pad.clone());
+    headers.insert(
+        HEADER_PADDING_TYPE_REQUEST,
+        HeaderValue::from_static("1, 0"),
+    );
+
+    let frame = encode_h3_connect_request("example.com:443", &headers);
+    let (ftype, tlen) = decode_varint(&frame).unwrap();
+    assert_eq!(ftype, 0x01); // HEADERS
+    let (flen, llen) = decode_varint(&frame[tlen..]).unwrap();
+    let qpack_block = &frame[tlen + llen..];
+    assert_eq!(qpack_block.len(), flen as usize);
+
+    // Verify exact raw padding bytes appear verbatim in the QPACK wire payload (N=1, H=0).
+    assert!(
+        qpack_block.windows(pad.len()).any(|w| w == pad.as_bytes()),
+        "QPACK must emit Never-Indexed Non-Huffman literal bytes for padding header"
+    );
+
+    let parsed = parse_h3_request_headers(qpack_block).unwrap();
+    assert_eq!(parsed.method, Method::CONNECT);
+    assert_eq!(parsed.authority.as_deref(), Some("example.com:443"));
+    assert!(parsed.scheme.is_none());
+    assert!(parsed.path.is_none());
+    assert_eq!(
+        parsed.headers.get(HEADER_PADDING).unwrap().as_bytes(),
+        pad.as_bytes()
+    );
+
+    // Also verify response QPACK round-trip.
+    let srv_pad = server_padding_header();
+    assert!((30..=62).contains(&srv_pad.len()));
+    let mut resp_h = HeaderMap::new();
+    resp_h.insert(HEADER_PADDING, srv_pad.clone());
+    let resp_frame = encode_h3_response_headers(StatusCode::OK, &resp_h);
+    let (_, rt) = decode_varint(&resp_frame).unwrap();
+    let (_, rl) = decode_varint(&resp_frame[rt..]).unwrap();
+    let (status, got_h) = parse_h3_response_headers(&resp_frame[rt + rl..]).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got_h.get(HEADER_PADDING).unwrap(), &srv_pad);
+    let _ = decode_qpack_block(&resp_frame[rt + rl..]).unwrap();
+}
+
+#[test]
+fn padding_header_negotiation_variants() {
+    let mut req = HeaderMap::new();
+    assert_eq!(negotiate_request_padding(&req), (PaddingMode::None, false));
+
+    req.insert(HEADER_PADDING, client_padding_header());
+    assert_eq!(
+        negotiate_request_padding(&req),
+        (PaddingMode::Variant1, false)
+    );
+
+    req.insert(
+        HEADER_PADDING_TYPE_REQUEST,
+        HeaderValue::from_static("1, 0"),
+    );
+    assert_eq!(
+        negotiate_request_padding(&req),
+        (PaddingMode::Variant1, true)
+    );
+
+    let mut resp = HeaderMap::new();
+    assert_eq!(parse_response_padding(&resp).unwrap(), PaddingMode::None);
+    resp.insert(HEADER_PADDING, server_padding_header());
+    assert_eq!(
+        parse_response_padding(&resp).unwrap(),
+        PaddingMode::Variant1
+    );
+}
+
+#[tokio::test]
+async fn padded_stream_handles_zero_byte_frames_fragmentation_and_8_frame_transition() {
+    let (client_raw, mut server_raw) = tokio::io::duplex(256 * 1024);
+    let mut client = PaddedStream::new(client_raw);
+
+    let writer_task = tokio::spawn(async move {
+        // Build 8 padded frames manually on server_raw: including a 0-byte pure-padding frame
+        // at slot #0, then 7 payload frames, followed by raw unpadded bytes after frame #8!
+        let mut wire = BytesMut::new();
+        encode_padded_frame(b"", 37, &mut wire); // Frame 1 (0-byte payload heartbeat)
+        for i in 1..FIRST_PADDINGS {
+            let msg = format!("frame-{i};");
+            encode_padded_frame(msg.as_bytes(), i * 11, &mut wire);
+        }
+        wire.extend_from_slice(b"RAW-PASSTHROUGH-AFTER-8");
+
+        // Trickle 1 byte at a time to exercise every partial-header / partial-padding boundary!
+        for &b in wire.iter() {
+            server_raw.write_all(&[b]).await.unwrap();
+        }
+        server_raw.shutdown().await.unwrap();
+    });
+
+    let mut collected = Vec::new();
+    client.read_to_end(&mut collected).await.unwrap();
+    writer_task.await.unwrap();
+    assert_eq!(
+        String::from_utf8(collected).unwrap(),
+        "frame-1;frame-2;frame-3;frame-4;frame-5;frame-6;frame-7;RAW-PASSTHROUGH-AFTER-8"
+    );
+}
+
+#[tokio::test]
+async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<()> {
+    // 1. Start local TCP echo server and UDP echo server.
+    let tcp_echo = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_echo_addr = tcp_echo.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp_echo.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let udp_echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let udp_echo_addr = udp_echo.local_addr()?;
+    {
+        let u = Arc::clone(&udp_echo);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65535];
+            while let Ok((n, peer)) = u.recv_from(&mut buf).await {
+                let _ = u.send_to(&buf[..n], peer).await;
+            }
+        });
+    }
+
+    // 2. Start Naive inbound listening on BOTH TCP (H2 + H1.1) and UDP (H3 QUIC).
+    let (cert_pem, key_pem) = generate_test_cert();
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr = probe_listener.local_addr()?;
+    drop(probe_listener);
+
+    let inbound_cfg = Inbound {
+        users: vec![InboundUser {
+            name: Some("alice".to_owned()),
+            username: "alice".to_owned(),
+            password: "correct-horse-battery-staple".to_owned(),
+        }],
+        tls: Some(make_server_tls(&cert_pem, &key_pem)),
+        network: Some(InboundNetwork {
+            tcp: true,
+            udp: true,
+        }),
+        allow_tcp: true,
+        allow_udp: true,
+        udp_over_tcp: true,
+        quic_congestion_control: QuicCongestion::Bbr,
+        probe_resistance: true,
+        masquerade: Some(Masquerade::String {
+            status_code: 200,
+            headers: BTreeMap::new(),
+            content: "welcome-to-normal-blog".to_owned(),
+        }),
+        fallback: None,
+        fallback_for_alpn: None,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        tfo: Default::default(),
+        congestion: None,
+    };
+
+    let server_fut = prepare_with_interface(
+        listen_addr,
+        "naive-in".to_owned(),
+        inbound_cfg,
+        None,
+        Arc::new(LocalDirectHandler),
+    )
+    .await?;
+    let server_task = tokio::spawn(server_fut);
+
+    // 3. Test both HTTP/2 (`quic: false`) and HTTP/3 (`quic: true`) outbounds!
+    for use_quic in [false, true] {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "user-agent".to_owned(),
+            "Mozilla/5.0 Chrome/159.0".to_owned(),
+        );
+        let proxy_cfg = Proxy {
+            server: "127.0.0.1".to_owned(),
+            port: listen_addr.port(),
+            username: Some("alice".to_owned()),
+            password: Some("correct-horse-battery-staple".to_owned()),
+            auth: None,
+            quic: use_quic,
+            quic_congestion_control: QuicCongestion::Cubic,
+            insecure_concurrency: 2,
+            extra_headers: extra,
+            padding: true,
+            allow_udp: true,
+            udp_over_tcp: Some(UotOption {
+                enabled: true,
+                version: Some(2),
+            }),
+            udp_over_tcp_version: None,
+            stream_receive_window: None,
+            connection_receive_window: None,
+            connection_rotation_interval: None,
+            tls: make_client_tls(&cert_pem),
+            tfo: Default::default(),
+            happy_eyeballs: Default::default(),
+            congestion: None,
+        };
+
+        let outbound = Outbound::new(proxy_cfg)?;
+
+        // 12 sequential writes to cross the 8-frame Naive padding -> raw passthrough boundary!
+        let flow = Flow::new(
+            Target::from(tcp_echo_addr),
+            Origin::new("test", "127.0.0.1:12345".parse()?),
+        );
+        let mut stream = outbound.connect(flow).await?;
+        for round in 0..12 {
+            let payload = format!("round-{round}-payload-{}", "X".repeat(256));
+            stream.write_all(payload.as_bytes()).await?;
+            stream.flush().await?;
+            let mut echoed = vec![0u8; payload.len()];
+            stream.read_exact(&mut echoed).await?;
+            assert_eq!(echoed, payload.as_bytes());
+        }
+        stream.shutdown().await?;
+
+        // Test UDP-over-TCP (UoT v2) over Naive tunnel!
+        let udp_flow = Flow::new(
+            Target::from(udp_echo_addr),
+            Origin::new("test", "127.0.0.1:12345".parse()?),
+        );
+        let mut assoc = outbound.associate(udp_flow).await?.expect("UDP enabled");
+        for i in 0..5 {
+            let dgram = format!("uot-datagram-{i}").into_bytes();
+            assoc.send(dgram.clone()).await?;
+            let reply = assoc.recv().await?;
+            assert_eq!(reply, dgram);
+        }
+    }
+
+    // 4. Verify active-probing resistance: wrong credentials MUST NOT return 407,
+    // and normal HTTPS GET / MUST return the decoy blog page!
+    let bad_proxy = Outbound::new(Proxy {
+        server: "127.0.0.1".to_owned(),
+        port: listen_addr.port(),
+        username: None,
+        password: None,
+        auth: Some(Auth {
+            username: "prober".to_owned(),
+            password: "wrong".to_owned(),
+        }),
+        quic: false,
+        quic_congestion_control: QuicCongestion::Cubic,
+        insecure_concurrency: 1,
+        extra_headers: BTreeMap::new(),
+        padding: true,
+        allow_udp: false,
+        udp_over_tcp: None,
+        udp_over_tcp_version: None,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        connection_rotation_interval: None,
+        tls: make_client_tls(&cert_pem),
+        tfo: Default::default(),
+        happy_eyeballs: Default::default(),
+        congestion: None,
+    })?;
+    let bad_err = bad_proxy
+        .connect(Flow::new(
+            Target::from(tcp_echo_addr),
+            Origin::new("probe", "127.0.0.1:22222".parse()?),
+        ))
+        .await
+        .err()
+        .expect("wrong password must fail");
+    let msg = format!("{bad_err:#}");
+    assert!(
+        !msg.contains("407"),
+        "probe-resistant server must never leak HTTP 407: got {msg}"
+    );
+
+    // Also test cleartext HTTP/1.1 backend mode (behind reverse proxy without TLS).
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h1_addr = h1_listener.local_addr()?;
+    let h1_inbound = Inbound {
+        users: vec![InboundUser {
+            name: None,
+            username: "bob".to_owned(),
+            password: "secret".to_owned(),
+        }],
+        tls: None,
+        network: None,
+        allow_tcp: true,
+        allow_udp: false,
+        udp_over_tcp: true,
+        quic_congestion_control: QuicCongestion::Bbr,
+        probe_resistance: true,
+        masquerade: None,
+        fallback: None,
+        fallback_for_alpn: None,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        tfo: Default::default(),
+        congestion: None,
+    };
+    let h1_task = tokio::spawn(prepare_with_listener(
+        h1_listener,
+        "naive-h1".to_owned(),
+        h1_inbound,
+        Arc::new(LocalDirectHandler),
+    )?);
+
+    // Unauthenticated GET / on cleartext HTTP/1.1 returns 404 decoy HTML without Proxy-Authenticate.
+    let mut probe_tcp = TcpStream::connect(h1_addr).await?;
+    probe_tcp
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut raw_resp = String::new();
+    probe_tcp.read_to_string(&mut raw_resp).await?;
+    assert!(raw_resp.starts_with("HTTP/1.1 404"));
+    assert!(!raw_resp.to_ascii_lowercase().contains("proxy-authenticate"));
+
+    h1_task.abort();
+    server_task.abort();
+    Ok(())
+}

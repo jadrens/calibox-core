@@ -23,6 +23,7 @@ calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
 calibox-tuic = { path = "../tuic" }
 calibox-anytls = { path = "../anytls" }
+calibox-naive = { path = "../naive" }
 calibox-sudoku = { path = "../sudoku" }
 calibox-tsubasa = { path = "../tsubasa", optional = true }
 calibox-tailscale = { path = "../tailscale" }

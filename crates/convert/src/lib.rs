@@ -589,12 +589,189 @@ fn try_parse_sudoku_links(text: &str, warnings: &Warnings) -> Option<Result<Map<
     Some(Ok(root))
 }
 
+fn try_parse_naive_links(text: &str, warnings: &Warnings) -> Option<Result<Map<String, Value>>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty()
+        || !lines
+            .iter()
+            .all(|l| l.starts_with("naive+https://") || l.starts_with("naive+quic://"))
+    {
+        return None;
+    }
+
+    let mut proxies = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let label = format!("naive-{}", idx + 1);
+        let Ok(u) = url::Url::parse(line) else {
+            warnings.push(format!("link #{}: skipped invalid NaiveProxy URL", idx + 1));
+            continue;
+        };
+        let is_quic = u.scheme() == "naive+quic";
+        let Some(host) = u
+            .host_str()
+            .map(|h| h.trim_matches(['[', ']']))
+            .filter(|h| !h.is_empty())
+        else {
+            warnings.push(format!(
+                "link #{}: skipped NaiveProxy link missing host",
+                idx + 1
+            ));
+            continue;
+        };
+        let port = u.port().unwrap_or(443);
+        if port == 0 {
+            warnings.push(format!(
+                "link #{}: skipped NaiveProxy link with invalid port 0",
+                idx + 1
+            ));
+            continue;
+        }
+        let name = u
+            .fragment()
+            .map(rfc3986_percent_decode)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(label);
+
+        let username = rfc3986_percent_decode(u.username());
+        let password = u.password().map(rfc3986_percent_decode).unwrap_or_default();
+        if username.is_empty() && !password.is_empty() {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive password requires username"
+            ));
+            continue;
+        }
+        if username.contains(':') {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive username cannot contain ':'"
+            ));
+            continue;
+        }
+
+        let mut proxy = Map::new();
+        proxy.insert("name".to_owned(), Value::String(name.clone()));
+        proxy.insert("type".to_owned(), Value::String("naive".to_owned()));
+        proxy.insert("server".to_owned(), Value::String(host.to_owned()));
+        proxy.insert("port".to_owned(), Value::from(port));
+        if is_quic {
+            proxy.insert("quic".to_owned(), Value::Bool(true));
+        }
+        if !username.is_empty() {
+            proxy.insert("username".to_owned(), Value::String(username));
+            if !password.is_empty() {
+                proxy.insert("password".to_owned(), Value::String(password));
+            }
+        }
+
+        let mut skip = false;
+        for (k, v) in u.query_pairs() {
+            let trimmed = v.trim();
+            match k.as_ref() {
+                "padding" => {
+                    let b = match trimmed.to_ascii_lowercase().as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            warnings.push(format!(
+                                "proxy {name:?} skipped: invalid naive padding {trimmed:?}"
+                            ));
+                            skip = true;
+                            break;
+                        }
+                    };
+                    proxy.insert("padding".to_owned(), Value::Bool(b));
+                }
+                "sni" | "peer" | "server-name" => {
+                    if !trimmed.is_empty() {
+                        proxy.insert("sni".to_owned(), Value::String(trimmed.to_owned()));
+                    }
+                }
+                "insecure" | "allowInsecure" | "skip-cert-verify" => {
+                    let b = matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true");
+                    proxy.insert("skip-cert-verify".to_owned(), Value::Bool(b));
+                }
+                "insecure-concurrency" | "concurrency" => match trimmed.parse::<u64>() {
+                    Ok(c) if c <= 64 => {
+                        if c > 0 {
+                            proxy.insert("insecure-concurrency".to_owned(), Value::from(c));
+                        }
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "proxy {name:?} skipped: invalid naive insecure-concurrency {trimmed:?}"
+                        ));
+                        skip = true;
+                        break;
+                    }
+                },
+                "congestion-control" | "quic-congestion-control" => {
+                    if !trimmed.is_empty() {
+                        proxy.insert(
+                            "quic-congestion-control".to_owned(),
+                            Value::String(trimmed.to_owned()),
+                        );
+                    }
+                }
+                "uot" | "udp-over-tcp" => {
+                    let b = !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false");
+                    proxy.insert("udp-over-tcp".to_owned(), Value::Bool(b));
+                }
+                "extra-headers" => {
+                    if trimmed.starts_with('{') {
+                        if let Ok(Value::Object(hdrs)) = serde_json::from_str::<Value>(trimmed) {
+                            proxy.insert("extra-headers".to_owned(), Value::Object(hdrs));
+                        }
+                    } else {
+                        let mut hdrs = Map::new();
+                        for hdr_line in trimmed.lines() {
+                            if let Some((hk, hv)) = hdr_line.split_once(':') {
+                                let hk = hk.trim();
+                                if !hk.is_empty() && !hk.starts_with(':') {
+                                    hdrs.insert(hk.to_owned(), Value::String(hv.trim().to_owned()));
+                                }
+                            }
+                        }
+                        if !hdrs.is_empty() {
+                            proxy.insert("extra-headers".to_owned(), Value::Object(hdrs));
+                        }
+                    }
+                }
+                "pin-sha256" => {
+                    if !trimmed.is_empty() {
+                        proxy.insert("pin-sha256".to_owned(), Value::String(trimmed.to_owned()));
+                    }
+                }
+                "ech-config" => {
+                    if !trimmed.is_empty() {
+                        proxy.insert("ech-config".to_owned(), Value::String(trimmed.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !skip {
+            proxies.push(Value::Object(proxy));
+        }
+    }
+
+    if proxies.is_empty() {
+        return Some(Err(anyhow::anyhow!("no valid NaiveProxy links found")));
+    }
+    let mut root = Map::new();
+    root.insert("proxies".to_owned(), Value::Array(proxies));
+    Some(Ok(root))
+}
+
 /// Converts a configuration. `format` is detected when `None`.
 pub fn convert(text: &str, format: Option<Format>, opts: &Options) -> Result<Conversion> {
     ensure!(!text.trim().is_empty(), "empty configuration");
     let warnings = Warnings::default();
     if matches!(format, None | Some(Format::Clash))
         && let Some(res) = try_parse_sudoku_links(text, &warnings)
+            .or_else(|| try_parse_naive_links(text, &warnings))
     {
         let root = res?;
         let config = convert_clash(&root, opts, &warnings)?;

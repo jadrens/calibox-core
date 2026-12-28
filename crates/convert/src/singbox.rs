@@ -149,6 +149,7 @@ fn convert_outbound(
         "hysteria2" => "hysteria2",
         "tuic" => "tuic",
         "anytls" => "anytls",
+        "naive" => "naive",
         "socks" => "socks5",
         "http" => "http",
         other => return Err(format!("unsupported type {other}")),
@@ -177,12 +178,12 @@ fn convert_outbound(
     }
     if matches!(
         kind,
-        "vless" | "shadowsocks" | "hysteria2" | "anytls" | "tuic"
+        "vless" | "shadowsocks" | "hysteria2" | "anytls" | "tuic" | "naive"
     ) && networks == ["tcp"]
     {
         p.insert("udp".to_owned(), json!(false));
     }
-    if matches!(kind, "vless" | "shadowsocks" | "anytls") {
+    if matches!(kind, "vless" | "shadowsocks" | "anytls" | "naive") {
         copy(src, "tcp_fast_open", &mut p, "tfo");
     }
     if object(src, "multiplex").is_some_and(|m| {
@@ -273,6 +274,43 @@ fn convert_outbound(
                 } else {
                     copy(src, from, &mut p, to);
                 }
+            }
+            let tls_src = tls.ok_or("TLS is not enabled")?;
+            tls_options(tls_src, &mut p, tag, b);
+            copy(tls_src, "disable_sni", &mut p, "disable-sni");
+        }
+        "naive" => {
+            copy(src, "username", &mut p, "username");
+            copy(src, "password", &mut p, "password");
+            copy(src, "insecure_concurrency", &mut p, "insecure-concurrency");
+            copy(src, "quic", &mut p, "quic");
+            copy(
+                src,
+                "quic_congestion_control",
+                &mut p,
+                "quic-congestion-control",
+            );
+            if let Some(extra) = object(src, "extra_headers") {
+                let headers: Object = extra
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), json!(list(Some(v)).first()?))))
+                    .collect();
+                if !headers.is_empty() {
+                    p.insert("extra-headers".to_owned(), Value::Object(headers));
+                }
+            }
+            match src.get("udp_over_tcp") {
+                Some(Value::Object(uot)) => {
+                    let enabled = yaml_bool(uot.get("enabled")).unwrap_or(true);
+                    p.insert("udp-over-tcp".to_owned(), json!(enabled));
+                    if enabled {
+                        copy(uot, "version", &mut p, "udp-over-tcp-version");
+                    }
+                }
+                Some(Value::Bool(enabled)) => {
+                    p.insert("udp-over-tcp".to_owned(), json!(enabled));
+                }
+                _ => {}
             }
             let tls_src = tls.ok_or("TLS is not enabled")?;
             tls_options(tls_src, &mut p, tag, b);
@@ -397,7 +435,7 @@ fn tls_options(tls: &Object, p: &mut Object, tag: &str, b: &Builder<'_>) {
         "client_key_path",
         "disable_sni",
     ] {
-        if key == "disable_sni" && matches!(text(p, "type"), Some("tuic" | "anytls")) {
+        if key == "disable_sni" && matches!(text(p, "type"), Some("tuic" | "anytls" | "naive")) {
             continue;
         }
         if tls.get(key).is_some_and(is_set) {

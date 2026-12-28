@@ -149,6 +149,13 @@ impl Node {
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("force"));
         }
+        if self.kind == "naive" {
+            return self
+                .options
+                .get("quic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
         self.protocol().is_some_and(|p| p.network == Network::Udp)
     }
 
@@ -179,6 +186,36 @@ impl Node {
                 Some(m) if m.eq_ignore_ascii_case("off") => (true, false),
                 Some(m) if m.eq_ignore_ascii_case("force") => (false, true),
                 _ => (true, true),
+            };
+        }
+        if self.kind == "naive" {
+            let allow_tcp = self.enabled("allow-tcp");
+            let allow_udp = self.enabled("allow-udp");
+            return match self.options.get("network") {
+                Some(Value::String(s)) => {
+                    let norm = s.trim();
+                    (
+                        norm.eq_ignore_ascii_case("tcp") && allow_tcp,
+                        norm.eq_ignore_ascii_case("udp") && allow_udp,
+                    )
+                }
+                Some(Value::Array(items)) => {
+                    let mut tcp = false;
+                    let mut udp = false;
+                    for item in items.iter().filter_map(Value::as_str) {
+                        let norm = item.trim();
+                        if norm.eq_ignore_ascii_case("tcp") {
+                            tcp = true;
+                        } else if norm.eq_ignore_ascii_case("udp") {
+                            udp = true;
+                        }
+                    }
+                    (tcp && allow_tcp, udp && allow_udp)
+                }
+                _ if self.options.get("tls").is_some_and(|v| !v.is_null()) => {
+                    (allow_tcp, allow_udp)
+                }
+                _ => (allow_tcp, false),
             };
         }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {
@@ -219,6 +256,21 @@ impl Node {
 
     /// The traffic that this node can carry as an outbound.
     pub fn level(&self) -> Level {
+        if self.kind == "naive" {
+            let uot_off = match self.options.get("udp-over-tcp") {
+                Some(Value::Bool(false)) => true,
+                Some(Value::Object(map)) => {
+                    map.get("enabled")
+                        .or_else(|| map.get("enable"))
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                }
+                _ => false,
+            };
+            if uot_off {
+                return Level::L4T;
+            }
+        }
         match self.protocol() {
             Some(p) if !p.optional_udp || self.enabled("allow-udp") => p.level,
             _ => Level::L4T,
