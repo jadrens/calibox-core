@@ -388,7 +388,7 @@ mod win {
         sddl
     }
 
-    fn build_new_dir_sddl() -> String {
+    pub(super) fn build_new_dir_sddl() -> String {
         let mut sddl = String::from("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
         if let Some(sid) = current_user_sid_string()
             && !sid.eq_ignore_ascii_case("S-1-5-18")
