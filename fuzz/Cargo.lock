@@ -616,6 +616,7 @@ dependencies = [
  "calibox-link",
  "calibox-transport",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "rustls-pki-types",
