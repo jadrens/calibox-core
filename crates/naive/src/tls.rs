@@ -209,7 +209,12 @@ mod tcp_server_impl {
         }
     }
 
-    pub fn build_server(tls: &ServerTls) -> Result<Arc<ServerConfig>> {
+    pub fn build_server(
+        tls: &ServerTls,
+        fallback_for_alpn: Option<
+            &std::collections::BTreeMap<String, crate::config::FallbackTarget>,
+        >,
+    ) -> Result<Arc<ServerConfig>> {
         ensure!(
             !tls.certs.is_empty(),
             "naive server tls requires at least one certificate"
@@ -284,10 +289,21 @@ mod tcp_server_impl {
             builder.with_no_client_auth().with_cert_resolver(resolver)
         };
 
-        cfg.alpn_protocols = match &tls.alpn {
+        let mut alpns: Vec<Vec<u8>> = match &tls.alpn {
             Some(list) if !list.is_empty() => list.iter().map(|s| s.as_bytes().to_vec()).collect(),
             _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         };
+        if let Some(map) = fallback_for_alpn {
+            for alpn in map.keys() {
+                if !matches!(alpn.as_str(), "h2" | "http/1.1") {
+                    let bytes = alpn.as_bytes();
+                    if !alpns.iter().any(|existing| existing.as_slice() == bytes) {
+                        alpns.push(bytes.to_vec());
+                    }
+                }
+            }
+        }
+        cfg.alpn_protocols = alpns;
         Ok(Arc::new(cfg))
     }
 }
@@ -1413,9 +1429,8 @@ mod shaped_impl {
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
             let this = self.as_mut().get_mut();
             while this.conn.wants_write() {
-                match ready!(this.write_tls_once(cx))? {
-                    0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    _ => {}
+                if ready!(this.write_tls_once(cx))? == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
             }
             ready!(Pin::new(&mut this.io).poll_flush(cx))?;

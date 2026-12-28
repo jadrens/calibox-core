@@ -32,7 +32,7 @@ inbounds:
 
 **`users`**: `object[]`
 
-允许连接的用户，至少一项．每项填写 `username`、`password` 和可选的 `name`，或用 `user` 引用顶层 [`users`](/docs/config/users/)．`username` 不能包含 `:`．
+允许连接的用户，至少一项．每项填写 `username`、`password`（不能为空）和可选的 `name`，或用 `user` 引用顶层 [`users`](/docs/config/users/)．用户名不能重复，也不能包含 `:`．
 
 **`tls`**: `object`
 
@@ -44,14 +44,14 @@ inbounds:
 
 **`probe-resistance`**: `boolean`
 
-密码错误时返回伪装网站的内容．默认为 `true`．设为 `false` 时返回 `407`，会暴露这是代理．
+密码错误或未认证时按普通网站应答（普通请求返回 `masquerade` 内容，`CONNECT` 返回 `405`），不发送 `Proxy-Authenticate`．默认为 `true`．设为 `false` 时对未认证的 `CONNECT` 返回 `407`，会暴露这是代理．
 
 **`masquerade`**: `object`
 
 伪装网站．省略时返回 `404` 页面．`type` 可选：
 
 - `not-found`：返回 `404` 页面．
-- `string`：返回固定内容，使用 `status-code`（默认 `200`）、`headers` 和 `content`．
+- `string`：返回固定内容，使用 `status-code`（`200–599`，不含 `407`，默认 `200`）、`headers` 和 `content`．
 - `file`：提供 `dir` 目录里的静态文件，单个文件最大 16 MiB．
 - `proxy`：转发到 `url`（`http://`、`https://` 或 `unix:`）．`rewrite-host` 把 `Host` 改成目标地址；`insecure` 不校验目标证书．单个响应最大 16 MiB．
 
@@ -77,6 +77,10 @@ HTTP/3 的拥塞控制算法．默认为 `'bbr'`．
 
 单个请求和整条连接的接收窗口，如 `8MiB`．默认为 6 MiB 和 15 MiB．
 
-**`tfo`**: `'off'` | `'on'` | `'auto'` / **`tcp-congestion`**: `string`
+**`tfo`**: `boolean | 'auto'`
 
-监听套接字的 TCP Fast Open 与拥塞控制算法．可选．
+监听套接字是否启用 TCP Fast Open．默认为 `false`．`auto` 在支持的平台上启用，是否使用由客户端决定．
+
+**`tcp-congestion`**: [`object`](/docs/config/outbounds/vless/#transport-config-tcp-congestion)
+
+TCP 拥塞控制．可选，省略时保持系统默认．
