@@ -1,0 +1,67 @@
+name: Auto Merge
+
+# Merges the pull requests of the owner into main once CI and Fuzz Parsers have passed.
+# Drafts wait until they are marked as ready. Pull requests that change workflows are merged by hand,
+# because the token of a workflow must not change workflows.
+# The auto-merge of GitHub is no replacement: it counts skipped checks as passed, and the checks of
+# pull requests from this repository are skipped, because the branches already run on push.
+on:
+  workflow_run:
+    workflows: [CI, Fuzz Parsers]
+    types: [completed]
+  # Only runs the code below, never that of the pull request.
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  actions: write # starts the workflows on main
+  checks: read
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-merge
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # The result of the last run for the push of this commit.
+          result() {
+            gh api --method GET "repos/$GH_REPO/actions/workflows/$1/runs" -f event=push -f branch="$2" -f head_sha="$3" \
+              --jq '.workflow_runs[0] | .conclusion // .status // "missing"'
+          }
+          merged=false
+          prs=$(gh pr list --author "$OWNER" --base main --limit 100 --json number,headRefName,headRefOid,isDraft,isCrossRepository \
+            --jq '.[] | select((.isDraft or .isCrossRepository) | not) | [.number, .headRefOid, .headRefName] | @tsv')
+          while IFS=$'\t' read -r number sha branch; do
+            [ -n "$number" ] || continue
+            ci=$(result ci.yml "$branch" "$sha")
+            fuzz=$(result fuzz.yml "$branch" "$sha")
+            # Other apps, such as the search for leaked secrets.
+            others=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.app.slug != "github-actions" and (.conclusion | IN("success", "neutral", "skipped") | not)) | .name')
+            workflows=$(gh api --paginate "repos/$GH_REPO/pulls/$number/files?per_page=100" \
+              --jq '.[] | .filename, .previous_filename // empty | select(startswith(".github/workflows/"))')
+            echo "#$number $sha: CI $ci, Fuzz $fuzz, others not passed: ${others:-none}, workflows: ${workflows:-none}"
+            if [ "$ci" != success ] || [ "$fuzz" != success ] || [ -n "$others" ]; then continue; fi
+            if [ -n "$workflows" ]; then
+              echo "::notice::#$number changes workflows, merge it by hand"
+            elif gh pr merge "$number" --merge --match-head-commit "$sha"; then
+              merged=true
+            else
+              echo "::warning::#$number could not be merged"
+            fi
+          done <<< "$prs"
+          # A push with the token of a workflow starts no other workflows.
+          if [ "$merged" = true ]; then
+            for workflow in ci.yml fuzz.yml deploy-docs.yml; do gh workflow run "$workflow" --ref main; done
+          fi
