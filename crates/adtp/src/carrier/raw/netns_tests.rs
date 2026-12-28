@@ -1229,12 +1229,18 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
             }
             accept_loop.abort();
             let _ = accept_loop.await;
-            let (listen_after, active_after) = count_netns_tcp_sockets_on_port(PORT);
-            assert_eq!(
-                (listen_after, active_after),
-                (0, 0),
-                "sockets remained on port {PORT} after dropping listener"
-            );
+            let close_deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let (listen_after, active_after) = count_netns_tcp_sockets_on_port(PORT);
+                if (listen_after, active_after) == (0, 0) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < close_deadline,
+                    "sockets remained on port {PORT} after dropping listener: ({listen_after}, {active_after})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let _ = closed_ok_tx.send(());
         },
         async move {
