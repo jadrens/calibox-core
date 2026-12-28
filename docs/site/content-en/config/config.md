@@ -36,7 +36,7 @@ config:
   #   tcp-cc: error                              # error | kernel-default. Default: same as default
   # updates:
   #   core:                                      # The core itself. Default for each source: not updated
-  #     url: 'https://example.org/calibox-core'  # HTTPS, or HTTP on a loopback address. Required
+  #     url: 'https://example.org/calibox-core'  # HTTPS. Required
   #     interval: 24h                            # 1s-365d, or a number of seconds. 0 = never. Default: 24h
   #   geoip:                                     # geoip.dat. Same fields as core
   #     url: 'https://example.org/GeoIP.dat'
@@ -270,7 +270,7 @@ The update sources. All are optional and independent of each other. Each is upda
 
 If `data-dir` lacks one of these databases, the file of the same name next to the core program is used. Updates are always written to `data-dir`.
 
-- `url`: Required. Must use HTTPS, or HTTP on a loopback address, and must not contain a user name or password. At most 10 redirects are followed.
+- `url`: Required. Must use HTTPS (including every redirect target), and must not contain a user name or password. At most 10 redirects are followed.
 - `interval`: The time between updates of this source. Default value is `24h`. `0` means never; an update through the API still works. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
 A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
