@@ -19,6 +19,8 @@ inbounds:
 
 SOCKS5 代理，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．握手超时为 `30s`．每个控制连接最多有 `64` 个 UDP 目标会话，会话空闲 `60s` 后回收．协议介绍见 [SOCKS5](/docs/protocols/socks5/)．
 
+UDP 使用随机端口．服务端位于 NAT 之后（例如云服务器只有内网地址），而客户端来自公网时，会让客户端使用它连接服务端的地址．此时防火墙或安全组需要放行系统临时端口范围内的 UDP，Linux 上通常为 `32768–60999`．
+
 **`name`**: `string`
 
 入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．

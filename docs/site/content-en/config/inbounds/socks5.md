@@ -19,6 +19,8 @@ inbounds:
 
 A SOCKS5 proxy that supports TCP `CONNECT` and `UDP ASSOCIATE`. The handshake timeout is `30s`. Each control connection can have at most `64` UDP target sessions, and the idle timeout is `60s`. For the protocol, see [SOCKS5](/docs/protocols/socks5/).
 
+UDP uses a random port. If the server is behind a NAT, such as a cloud server that only has a private address, clients from the internet are told to use the address that they connected to. The firewall or security group must then allow UDP on the ephemeral ports of the system, usually `32768–60999` on Linux.
+
 **`name`**: `string`
 
 The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
