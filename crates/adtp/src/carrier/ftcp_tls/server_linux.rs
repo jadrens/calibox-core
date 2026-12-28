@@ -182,6 +182,7 @@ struct ServerShared {
     replay: Mutex<TlsReplayCache>,
     prober: Arc<TargetRecordProber>,
     peers: Mutex<HashMap<SocketAddr, PeerEntry>>,
+    reap_notify: tokio::sync::Notify,
     ready_tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
     bad_checksums: AtomicU64,
     aux_batch_errors: AtomicU64,
@@ -254,6 +255,7 @@ impl ServerShared {
                 Some((fin_seq.wrapping_add(1), Instant::now() + CLOSING_DRAIN_WAIT));
             (flow.local_ip, h1, w1, alert, h2, w2)
         };
+        self.reap_notify.notify_one();
         let (local_ip, h1, w1, alert, h2, w2) = to_send;
         let segs = [
             (encode_raw(&h1, w1, &alert), &alert[..]),
@@ -272,6 +274,7 @@ impl ServerShared {
         let mut delivered = Vec::new();
         let mut replies: Vec<(IpAddr, Header, u16, Vec<u8>)> = Vec::new();
         let mut drop_peer = false;
+        let mut notify_reap = false;
 
         {
             let mut peers = self.peers.lock().unwrap();
@@ -297,15 +300,6 @@ impl ServerShared {
                             drop_peer = true;
                         }
                     } else {
-                        if let Some((fin_end, _)) = flow.closing_fin_seq
-                            && seg.tcp.flags & ACK != 0
-                            && seq_ge(seg.tcp.ack, fin_end)
-                            && seg.tcp.flags & FIN == 0
-                            && payload.is_empty()
-                        {
-                            drop_peer = true;
-                        }
-
                         let seg_end = seg.tcp.seq.wrapping_add(payload.len() as u32);
                         let mut saw_close = false;
                         if !payload.is_empty() && seq_gt(seg_end, flow.rcv_nxt) {
@@ -349,13 +343,13 @@ impl ServerShared {
                                     fin_seq.wrapping_add(1),
                                     Instant::now() + CLOSING_DRAIN_WAIT,
                                 ));
+                                notify_reap = true;
                             } else if peer_fin {
                                 let snd = flow.snd_nxt;
                                 let ack = flow.rcv_nxt;
                                 let h = flow.next_header(snd, ack, ACK);
                                 let w = flow.window;
                                 replies.push((flow.local_ip, h, w, Vec::new()));
-                                drop_peer = true;
                             }
                         }
                     }
@@ -364,6 +358,9 @@ impl ServerShared {
                     }
                 }
             }
+        }
+        if notify_reap {
+            self.reap_notify.notify_one();
         }
 
         let produced = !delivered.is_empty();
@@ -454,6 +451,7 @@ impl FtcpTlsServerCarrier {
             )),
             prober,
             peers: Mutex::new(HashMap::new()),
+            reap_notify: tokio::sync::Notify::new(),
             ready_tx,
             bad_checksums: AtomicU64::new(0),
             aux_batch_errors: AtomicU64::new(0),
@@ -517,6 +515,7 @@ impl FtcpTlsServerCarrier {
             tokio::select! {
                 r = readable(&self.shared.v4) => r?,
                 r = readable(&self.shared.v6) => r?,
+                () = self.shared.reap_notify.notified() => {}
                 () = async {
                     match next_reap {
                         Some(wait) => tokio::time::sleep(wait).await,
@@ -1259,11 +1258,6 @@ const fn seq_lt(a: u32, b: u32) -> bool {
 #[inline]
 const fn seq_gt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
-}
-
-#[inline]
-const fn seq_ge(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) >= 0
 }
 
 #[inline]

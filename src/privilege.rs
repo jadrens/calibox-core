@@ -2839,7 +2839,7 @@ inbounds:
   - name: ftcp-tls-in
     type: vless
     listen: 0.0.0.0:18443
-    users: [{{ name: u1, uuid: 11111111-1111-1111-1111-111111111111 }}]
+    users: [{{ uuid: 11111111-1111-1111-1111-111111111111 }}]
     transport:
       type: adtp-ftcp-tls
       config:

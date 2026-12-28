@@ -17,8 +17,8 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -40,6 +40,7 @@ const INITIAL_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_millis(1_600);
 const MAX_SYN_RETRIES: u32 = 8;
 const MAX_EARLY_STREAM_BYTES: u32 = 48 * 1024;
+const CLOSING_DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 /// One verified incoming raw TCP segment (without 2-byte Fake-TCP length framing).
 #[derive(Clone, Debug)]
@@ -112,6 +113,7 @@ enum FlowPhase {
     Closed,
 }
 
+#[derive(Clone, Copy)]
 struct HeaderGen {
     local_port: u16,
     ip_id: u16,
@@ -188,7 +190,7 @@ impl ClientFlow {
 
 /// Client-side `adtp-ftcp-tls` `PacketCarrier`.
 pub(crate) struct FtcpTlsClientCarrier<T: RawTcpTransport> {
-    inner: T,
+    inner: Arc<T>,
     server: SocketAddr,
     psk: [u8; 32],
     sni: String,
@@ -196,6 +198,7 @@ pub(crate) struct FtcpTlsClientCarrier<T: RawTcpTransport> {
     veil: Veil,
     peer_mss_cap: AtomicUsize,
     mtu_gen: AtomicU64,
+    close_drain_started: AtomicBool,
     hybrid_secret: Mutex<Option<[u8; 64]>>,
     flow: Mutex<ClientFlow>,
     rx_gate: tokio::sync::Mutex<()>,
@@ -220,7 +223,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             .ok_or_else(|| AdtpError::InvalidConfig("adtp-ftcp-tls client requires sni".into()))?;
         let local_port = inner.tcp_local_port();
         Ok(Self {
-            inner,
+            inner: Arc::new(inner),
             server,
             psk,
             sni,
@@ -228,6 +231,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             veil: Veil::new(&psk, false),
             peer_mss_cap: AtomicUsize::new(usize::MAX),
             mtu_gen: AtomicU64::new(0),
+            close_drain_started: AtomicBool::new(false),
             hybrid_secret: Mutex::new(None),
             flow: Mutex::new(ClientFlow::new(local_port)),
             rx_gate: tokio::sync::Mutex::new(()),
@@ -819,43 +823,97 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
         Ok(())
     }
 
-    fn build_close_segments(&self) -> Vec<(Header, u16, Vec<u8>)> {
-        let mut flow_guard = self.flow.lock().unwrap();
-        let flow = &mut *flow_guard;
-        let Some(local_ip) = flow.local_ip else {
-            return Vec::new();
+    fn initiate_close(&self) {
+        let (segs, drain_ctx) = {
+            let mut flow_guard = self.flow.lock().unwrap();
+            let flow = &mut *flow_guard;
+            let Some(local_ip) = flow.local_ip else {
+                return;
+            };
+            let dst = self.server;
+            let mut segs = Vec::new();
+            if let FlowPhase::Established { local_closed, .. } = &mut flow.phase
+                && !*local_closed
+            {
+                *local_closed = true;
+                let alert = self.veil.encode_close_notify();
+                let alert_seq = flow.snd_nxt;
+                let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
+                flow.snd_nxt = fin_seq.wrapping_add(1);
+                let ack = flow.rcv_nxt;
+                let h1 = flow.hdr.next(local_ip, dst, alert_seq, ack, ACK | PSH, 0);
+                let h2 = flow.hdr.next(local_ip, dst, fin_seq, ack, FIN | ACK, 0);
+                segs = vec![
+                    (h1, flow.hdr.window, alert.to_vec()),
+                    (h2, flow.hdr.window, Vec::new()),
+                ];
+            }
+            let ctx = (local_ip, dst, flow.snd_nxt, flow.rcv_nxt, flow.hdr);
+            (segs, ctx)
         };
-        let dst = self.server;
-        if let FlowPhase::Established { local_closed, .. } = &mut flow.phase
-            && !*local_closed
-        {
-            *local_closed = true;
-            let alert = self.veil.encode_close_notify();
-            let alert_seq = flow.snd_nxt;
-            let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
-            flow.snd_nxt = fin_seq.wrapping_add(1);
-            let ack = flow.rcv_nxt;
-            let h1 = flow.hdr.next(local_ip, dst, alert_seq, ack, ACK | PSH, 0);
-            let h2 = flow.hdr.next(local_ip, dst, fin_seq, ack, FIN | ACK, 0);
-            return vec![
-                (h1, flow.hdr.window, alert.to_vec()),
-                (h2, flow.hdr.window, Vec::new()),
-            ];
-        }
-        Vec::new()
-    }
-}
 
-impl<T: RawTcpTransport> Drop for FtcpTlsClientCarrier<T> {
-    fn drop(&mut self) {
-        let segs = self.build_close_segments();
+        let mut sent = 0usize;
         if !segs.is_empty() {
             let refs: Vec<(Header, u16, &[u8])> = segs
                 .iter()
                 .map(|(h, w, p)| (*h, *w, p.as_slice()))
                 .collect();
-            let _ = self.inner.try_send_raw_segments(&refs);
+            if let Ok(n) = self.inner.try_send_raw_segments(&refs) {
+                sent = n;
+            }
         }
+        let remaining: Vec<(Header, u16, Vec<u8>)> = segs.into_iter().skip(sent).collect();
+
+        if !self.close_drain_started.swap(true, Ordering::AcqRel)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let inner = Arc::clone(&self.inner);
+            let (local_ip, server, snd_nxt, mut rcv_nxt, mut hdr) = drain_ctx;
+            handle.spawn(async move {
+                for (h, w, p) in remaining {
+                    let _ = inner.send_raw_segment(&h, w, &p).await;
+                }
+                let deadline = tokio::time::Instant::now() + CLOSING_DRAIN_WAIT;
+                while tokio::time::Instant::now() < deadline {
+                    let Ok(res) = tokio::time::timeout_at(deadline, inner.recv_raw_segment()).await
+                    else {
+                        break;
+                    };
+                    let Ok(seg) = res else {
+                        break;
+                    };
+                    if canonical(seg.src) != server {
+                        continue;
+                    }
+                    if seg.tcp.flags & RST != 0 {
+                        break;
+                    }
+                    let seg_end = seg.tcp.seq.wrapping_add(seg.payload.len() as u32);
+                    let mut need_ack = false;
+                    if !seg.payload.is_empty() && seq_gt(seg_end, rcv_nxt) {
+                        rcv_nxt = seg_end;
+                        need_ack = true;
+                    }
+                    if seg.tcp.flags & FIN != 0 {
+                        let fin_end = seg_end.wrapping_add(1);
+                        if seq_gt(fin_end, rcv_nxt) {
+                            rcv_nxt = fin_end;
+                        }
+                        need_ack = true;
+                    }
+                    if need_ack {
+                        let ack_hdr = hdr.next(local_ip, server, snd_nxt, rcv_nxt, ACK, 0);
+                        let _ = inner.send_raw_segment(&ack_hdr, hdr.window, &[]).await;
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl<T: RawTcpTransport> Drop for FtcpTlsClientCarrier<T> {
+    fn drop(&mut self) {
+        self.initiate_close();
     }
 }
 
@@ -883,14 +941,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
     }
 
     fn notify_close(&self, _peer: SocketAddr) {
-        let segs = self.build_close_segments();
-        if !segs.is_empty() {
-            let refs: Vec<(Header, u16, &[u8])> = segs
-                .iter()
-                .map(|(h, w, p)| (*h, *w, p.as_slice()))
-                .collect();
-            let _ = self.inner.try_send_raw_segments(&refs);
-        }
+        self.initiate_close();
     }
 
     fn supports_segments(&self) -> bool {

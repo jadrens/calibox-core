@@ -1137,7 +1137,11 @@ fn count_netns_tcp_sockets_on_port(local_port: u16) -> (usize, usize) {
             if local.ends_with(&suffix) {
                 if state.eq_ignore_ascii_case("0A") {
                     listen += 1;
-                } else {
+                } else if !state.eq_ignore_ascii_case("06") {
+                    // Ignore `06` (`TCP_TIME_WAIT` `inet_timewait_sock`, inode 0, no open fd)
+                    // left for 60s by normal closed stranger-relay `TcpStream` connections;
+                    // every live or leaked socket (`ESTABLISHED`, `CLOSE_WAIT`, `FIN_WAIT*`,
+                    // `LAST_ACK`, `_repair_fd`) has a non-`06` state and is counted here.
                     other += 1;
                 }
             }
