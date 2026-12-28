@@ -124,14 +124,18 @@ def throughput(rows):
         "标有 *(非内核瓶颈: ...)* 的项瓶颈不在被测内核，不能当成被测内核的成绩。\n"
     )
 
-    for protocol in dict.fromkeys(r["protocol"] for r in rows):
+    for protocol in dict.fromkeys(r["protocol"] for r in rows if "protocol" in r):
         by = {}
         for r in rows:
             if r["protocol"] == protocol and "error" not in r:
                 by.setdefault(r["core"], []).append(r)
         if not by:
             continue
-        others = [c for c in by if c != "calibox"]
+        core_order = [c for c in ("calibox", "calibox-base") if c in by] + [
+            c for c in by if c not in ("calibox", "calibox-base")
+        ]
+        by = {c: by[c] for c in core_order}
+        others = [c for c in core_order if c != "calibox"]
         print(f"### {protocol}\n")
 
         out = []

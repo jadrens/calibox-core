@@ -181,7 +181,7 @@ def start_pair(name, protocol, args, origin, layout, folder):
     if protocol != "direct":
         (home / "server.json").write_text(json.dumps(server_config(protocol, port, folder)))
         server = Proc([args.bins / "sing-box", "run", "-c", home / "server.json"], layout["server"], port, home, "server")
-    cmd = core_command(name, protocol, listen, port, folder, home, args.calibox, args.bins)
+    cmd = core_command(name, protocol, listen, port, folder, home, args.calibox, None, args.bins)
     core = Proc(cmd, layout["core"], listen, home, name)
     wait_proxy_ready(args.loadgen, layout["client"], listen, origin.ports["crr"])
     return home, listen, core, server
