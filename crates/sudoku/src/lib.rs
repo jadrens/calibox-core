@@ -222,7 +222,8 @@ pub mod fuzz {
                 seq: u32::from_be_bytes([data[17], data[18], data[19], data[20]]),
             };
             let encoded = tok.encode(&fix.token_key);
-            assert_eq!(Token::parse(&fix.token_key, &encoded), Some(tok));
+            let known = tok.kind <= crate::httpht::KIND_PULL;
+            assert_eq!(Token::parse(&fix.token_key, &encoded), known.then_some(tok));
         }
     }
 }
