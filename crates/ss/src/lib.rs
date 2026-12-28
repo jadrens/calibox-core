@@ -8,8 +8,10 @@ mod udp;
 mod uot;
 
 use std::{
+    collections::HashSet,
+    hash::{BuildHasherDefault, Hasher},
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,6 +22,7 @@ use calibox_transport::net::{Congestion, WithTfo, deserialize_congestion};
 use calibox_transport::{
     ConnectOptions, Flow, Handler, Host, Origin, Stream, Target, Upstream, udp::Association,
 };
+use rand::Rng;
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -299,8 +302,104 @@ fn inbound_flow(name: &str, source: SocketAddr, target: Target) -> Result<Flow> 
     Ok(Flow::new(target, Origin::new(name, source).user(0)))
 }
 
+const SALT_FILTER_SHARDS: usize = 16;
+// 16 shards * 2 ping-pong generations * 448 tags = 14,336 salts (>= upstream client 10,000 window).
+const SALT_SHARD_GEN_CAP: usize = 448;
+
+#[derive(Default)]
+struct TagIdentityHasher(u64);
+
+impl Hasher for TagIdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(first8) = bytes.first_chunk::<8>() {
+            self.0 = u64::from_ne_bytes(*first8);
+        } else {
+            for &b in bytes {
+                self.0 = self.0.rotate_left(8) ^ u64::from(b);
+            }
+        }
+    }
+}
+
+type TagSet = HashSet<[u8; 16], BuildHasherDefault<TagIdentityHasher>>;
+
+#[derive(Default)]
+struct SaltShard {
+    gens: [TagSet; 2],
+    current: usize,
+}
+
+pub(crate) struct SaltFilter {
+    key: [u8; 32],
+    shards: [Mutex<SaltShard>; SALT_FILTER_SHARDS],
+}
+
+impl SaltFilter {
+    pub(crate) fn new() -> Self {
+        let mut key = [0u8; 32];
+        rand::rng().fill(&mut key);
+        Self {
+            key,
+            shards: std::array::from_fn(|_| Mutex::new(SaltShard::default())),
+        }
+    }
+
+    #[inline]
+    fn digest(&self, salt: &[u8]) -> (usize, [u8; 16]) {
+        let hash = blake3::keyed_hash(&self.key, salt);
+        let bytes = hash.as_bytes();
+        let idx = usize::from(bytes[0]) & (SALT_FILTER_SHARDS - 1);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&bytes[16..32]);
+        (idx, tag)
+    }
+
+    pub(crate) fn generate_unique(&self, out: &mut [u8]) {
+        if out.is_empty() {
+            return;
+        }
+        let mut rng = rand::rng();
+        loop {
+            rng.fill(out);
+            if self.check_and_insert(out).is_ok() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn check_and_insert(&self, salt: &[u8]) -> std::io::Result<()> {
+        if salt.is_empty() {
+            return Ok(());
+        }
+        let (idx, tag) = self.digest(salt);
+        let mut shard = self.shards[idx].lock().unwrap();
+        if shard.gens[0].contains(&tag) || shard.gens[1].contains(&tag) {
+            return Err(std::io::Error::other("detected repeated nonce (iv/salt)"));
+        }
+        let cur = shard.current;
+        if shard.gens[cur].len() >= SALT_SHARD_GEN_CAP {
+            let next = cur ^ 1;
+            shard.gens[next].clear();
+            shard.current = next;
+        }
+        let active = shard.current;
+        if shard.gens[active].capacity() == 0 {
+            shard.gens[active].reserve(SALT_SHARD_GEN_CAP);
+        }
+        shard.gens[active].insert(tag);
+        Ok(())
+    }
+}
+
 struct Endpoint {
     context: SharedContext,
+    client_replay: Option<Arc<SaltFilter>>,
     config: ServerConfig,
     custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
     options: ConnectOptions,
@@ -316,18 +415,31 @@ impl Endpoint {
         custom_cipher: Option<(custom_cipher::CustomCipherKind, [u8; 32])>,
     ) -> Self {
         let mut context = Context::new(role);
-        context.set_replay_attack_policy(match role {
-            ServerType::Server => ReplayAttackPolicy::Reject,
-            ServerType::Local => ReplayAttackPolicy::Ignore,
-        });
+        context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        let uses_v1_salt = match custom_cipher {
+            Some((kind, _)) => !kind.is_aead_2022() && !kind.is_ss_plain(),
+            None => config.method().is_aead() && !config.method().is_aead_2022(),
+        };
+        let client_replay = (matches!(role, ServerType::Local) && uses_v1_salt)
+            .then(|| Arc::new(SaltFilter::new()));
         Self {
             context: Arc::new(context),
+            client_replay,
             config,
             custom_cipher,
             options: ConnectOptions::default(),
             client_plugin: plugin::ClientPlugin::None,
             adtp: None,
             upstream: Upstream::default(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check_salt_replay(&self, method: CipherKind, salt: &[u8]) -> std::io::Result<()> {
+        if let Some(filter) = &self.client_replay {
+            filter.check_and_insert(salt)
+        } else {
+            self.context.check_nonce_replay(method, salt)
         }
     }
 }

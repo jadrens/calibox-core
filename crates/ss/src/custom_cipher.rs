@@ -20,6 +20,7 @@
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, ready},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -48,7 +49,7 @@ use shadowsocks::{
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::to_address;
+use crate::{SaltFilter, to_address};
 
 const SALT_LEN: usize = 32;
 const KEY_LEN: usize = 32;
@@ -573,7 +574,10 @@ enum ReadPhase {
 
 pub(crate) struct CustomTcpStream {
     inner: Stream,
+    write_buf: Vec<u8>,
+    write_pos: usize,
     context: SharedContext,
+    salt_filter: Option<Arc<SaltFilter>>,
     kind: CustomCipherKind,
     master_key: [u8; KEY_LEN],
     is_client: bool,
@@ -584,12 +588,11 @@ pub(crate) struct CustomTcpStream {
     tx_salt: [u8; SALT_LEN],
     tx_header_sent: bool,
     peer_request_salt: Option<[u8; SALT_LEN]>,
-    write_buf: Vec<u8>,
-    write_pos: usize,
     // Read state (reusable rx_buf eliminates per-chunk heap allocations)
     rx_subkey: [u8; KEY_LEN],
     rx_nonce: [u8; NONCE_LEN],
     rx_lite: Option<LiteDirState>,
+    pending_replay_salt: Option<[u8; SALT_LEN]>,
     rx_buf: Vec<u8>,
     read_phase: ReadPhase,
 }
@@ -613,9 +616,48 @@ impl CustomTcpStream {
         }
     }
 
+    #[inline]
+    fn check_salt_replay(&self, salt: &[u8; SALT_LEN]) -> io::Result<()> {
+        if let Some(filter) = &self.salt_filter {
+            filter.check_and_insert(salt)
+        } else {
+            self.context
+                .check_nonce_replay(self.kind.replay_cipher_kind(), salt)
+        }
+    }
+
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(err)) => {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(0)) => {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into Shadowsocks transport",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
     pub(crate) async fn connect_client(
         mut inner: Stream,
         context: SharedContext,
+        salt_filter: Option<Arc<SaltFilter>>,
         kind: CustomCipherKind,
         master_key: [u8; KEY_LEN],
         target: Address,
@@ -627,7 +669,10 @@ impl CustomTcpStream {
             inner.flush().await?;
             return Ok(Self {
                 inner,
+                write_buf: Vec::new(),
+                write_pos: 0,
                 context,
+                salt_filter,
                 kind,
                 master_key,
                 is_client: true,
@@ -637,18 +682,25 @@ impl CustomTcpStream {
                 tx_salt: [0u8; SALT_LEN],
                 tx_header_sent: true,
                 peer_request_salt: None,
-                write_buf: Vec::new(),
-                write_pos: 0,
                 rx_subkey: [0u8; KEY_LEN],
                 rx_nonce: [0u8; NONCE_LEN],
                 rx_lite: None,
+                pending_replay_salt: None,
                 rx_buf: Vec::new(),
                 read_phase: ReadPhase::PassThrough,
             });
         }
 
         let mut tx_salt = [0u8; SALT_LEN];
-        rand::rng().fill_bytes(&mut tx_salt);
+        if !kind.is_aead_2022() {
+            if let Some(filter) = &salt_filter {
+                filter.generate_unique(&mut tx_salt);
+            } else {
+                context.generate_nonce(kind.replay_cipher_kind(), &mut tx_salt, true);
+            }
+        } else {
+            rand::rng().fill_bytes(&mut tx_salt);
+        }
         let tx_subkey = derive_subkey(kind, &master_key, &tx_salt);
         let mut tx_nonce = [0u8; NONCE_LEN];
         let mut tx_lite = matches!(kind.chunk_mode(), ChunkMode::LiteStream)
@@ -703,7 +755,10 @@ impl CustomTcpStream {
 
         Ok(Self {
             inner,
+            write_buf: Vec::with_capacity(16 * 1024 + 64),
+            write_pos: 0,
             context,
+            salt_filter,
             kind,
             master_key,
             is_client: true,
@@ -713,11 +768,10 @@ impl CustomTcpStream {
             tx_salt,
             tx_header_sent: true,
             peer_request_salt: Some(tx_salt),
-            write_buf: Vec::with_capacity(16 * 1024 + 64),
-            write_pos: 0,
             rx_subkey: [0u8; KEY_LEN],
             rx_nonce: [0u8; NONCE_LEN],
             rx_lite: None,
+            pending_replay_salt: None,
             rx_buf: Vec::with_capacity(16 * 1024 + 32),
             read_phase: ReadPhase::NeedSalt {
                 buf: [0u8; SALT_LEN],
@@ -736,7 +790,10 @@ impl CustomTcpStream {
             let target = read_exact_address(&mut inner).await?;
             let stream = Self {
                 inner,
+                write_buf: Vec::new(),
+                write_pos: 0,
                 context,
+                salt_filter: None,
                 kind,
                 master_key,
                 is_client: false,
@@ -746,11 +803,10 @@ impl CustomTcpStream {
                 tx_salt: [0u8; SALT_LEN],
                 tx_header_sent: true,
                 peer_request_salt: None,
-                write_buf: Vec::new(),
-                write_pos: 0,
                 rx_subkey: [0u8; KEY_LEN],
                 rx_nonce: [0u8; NONCE_LEN],
                 rx_lite: None,
+                pending_replay_salt: None,
                 rx_buf: Vec::new(),
                 read_phase: ReadPhase::PassThrough,
             };
@@ -759,9 +815,6 @@ impl CustomTcpStream {
 
         let mut req_salt = [0u8; SALT_LEN];
         inner.read_exact(&mut req_salt).await?;
-        context
-            .check_nonce_replay(kind.replay_cipher_kind(), &req_salt)
-            .map_err(|_| anyhow!("Shadowsocks duplicate salt detected (replay)"))?;
         let rx_subkey = derive_subkey(kind, &master_key, &req_salt);
         let mut rx_nonce = [0u8; NONCE_LEN];
         let mut rx_lite = matches!(kind.chunk_mode(), ChunkMode::LiteStream)
@@ -862,6 +915,10 @@ impl CustomTcpStream {
             }
         };
 
+        context
+            .check_nonce_replay(kind.replay_cipher_kind(), &req_salt)
+            .map_err(|_| anyhow!("Shadowsocks duplicate salt detected (replay)"))?;
+
         let mut tx_salt = [0u8; SALT_LEN];
         rand::rng().fill_bytes(&mut tx_salt);
         let tx_subkey = derive_subkey(kind, &master_key, &tx_salt);
@@ -879,7 +936,10 @@ impl CustomTcpStream {
 
         let stream = Self {
             inner,
+            write_buf: Vec::with_capacity(16 * 1024 + 64),
+            write_pos: 0,
             context,
+            salt_filter: None,
             kind,
             master_key,
             is_client: false,
@@ -889,11 +949,10 @@ impl CustomTcpStream {
             tx_salt,
             tx_header_sent: false,
             peer_request_salt: Some(req_salt),
-            write_buf: Vec::with_capacity(16 * 1024 + 64),
-            write_pos: 0,
             rx_subkey,
             rx_nonce,
             rx_lite,
+            pending_replay_salt: None,
             rx_buf,
             read_phase,
         };
@@ -902,24 +961,6 @@ impl CustomTcpStream {
 
     pub(crate) fn max_chunk(&self) -> usize {
         self.kind.max_chunk()
-    }
-
-    fn poll_flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_pos < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write zero byte into Shadowsocks transport",
-                )));
-            }
-            self.write_pos += n;
-        }
-        self.write_buf.clear();
-        self.write_pos = 0;
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -956,7 +997,10 @@ impl AsyncWrite for CustomTcpStream {
         if this.kind.is_ss_plain() {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
-        ready!(this.poll_flush_write_buf(cx))?;
+
+        if this.write_pos < this.write_buf.len() {
+            ready!(this.poll_drain_write(cx))?;
+        }
 
         let chunk_len = buf.len().min(this.kind.max_chunk());
         let chunk = &buf[..chunk_len];
@@ -1056,25 +1100,53 @@ impl AsyncWrite for CustomTcpStream {
             }
         }
 
-        // Best-effort immediate flush; remaining bytes are drained on next write/flush.
-        let _ = this.poll_flush_write_buf(cx)?;
-        Poll::Ready(Ok(chunk_len))
+        match this.poll_drain_write(cx) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(chunk_len)),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.kind.is_ss_plain() {
-            ready!(this.poll_flush_write_buf(cx))?;
+        if this.kind.is_ss_plain() {
+            return Pin::new(&mut this.inner).poll_flush(cx);
         }
+        ready!(this.poll_drain_write(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.kind.is_ss_plain() {
-            ready!(this.poll_flush_write_buf(cx))?;
+        if this.kind.is_ss_plain() {
+            return Pin::new(&mut this.inner).poll_shutdown(cx);
         }
+        ready!(this.poll_drain_write(cx))?;
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl CustomTcpStream {
+    #[inline]
+    fn poll_inner_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        rb: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, rb)
+    }
+
+    #[inline]
+    fn verify_pending_replay_salt(&mut self) -> io::Result<()> {
+        if let Some(salt) = self.pending_replay_salt.take()
+            && self.check_salt_replay(&salt).is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Shadowsocks duplicate response salt",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1091,7 +1163,7 @@ impl AsyncRead for CustomTcpStream {
         loop {
             match &mut this.read_phase {
                 ReadPhase::PassThrough => {
-                    return Pin::new(&mut this.inner).poll_read(cx, out);
+                    return this.poll_inner_read(cx, out);
                 }
                 ReadPhase::Eof => return Poll::Ready(Ok(())),
                 ReadPhase::PlainReady { len, pos } => {
@@ -1105,33 +1177,37 @@ impl AsyncRead for CustomTcpStream {
                     return Poll::Ready(Ok(()));
                 }
                 ReadPhase::NeedSalt { buf, filled } => {
-                    while *filled < SALT_LEN {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            if *filled == 0 {
-                                this.read_phase = ReadPhase::Eof;
-                                return Poll::Ready(Ok(()));
+                    let mut local_buf = *buf;
+                    let mut local_filled = *filled;
+                    while local_filled < SALT_LEN {
+                        let mut rb = ReadBuf::new(&mut local_buf[local_filled..]);
+                        match this.poll_inner_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedSalt { buf, filled } = &mut this.read_phase {
+                                    *buf = local_buf;
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
                             }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated Shadowsocks salt",
-                            )));
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if local_filled == 0 {
+                                        this.read_phase = ReadPhase::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated Shadowsocks salt",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let salt = *buf;
-                    if this
-                        .context
-                        .check_nonce_replay(this.kind.replay_cipher_kind(), &salt)
-                        .is_err()
-                    {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Shadowsocks duplicate response salt",
-                        )));
-                    }
+                    let salt = local_buf;
+                    this.pending_replay_salt = Some(salt);
                     this.rx_subkey = derive_subkey(this.kind, &this.master_key, &salt);
                     this.rx_nonce = [0u8; NONCE_LEN];
                     this.rx_lite = matches!(this.kind.chunk_mode(), ChunkMode::LiteStream)
@@ -1147,19 +1223,34 @@ impl AsyncRead for CustomTcpStream {
                 }
                 ReadPhase::Need2022RespHeader { buf, filled } => {
                     let target_len = 43 + TAG_LEN;
-                    while *filled < target_len {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated SS2022 response header",
-                            )));
+                    let mut local_buf = *buf;
+                    let mut local_filled = *filled;
+                    while local_filled < target_len {
+                        let mut rb = ReadBuf::new(&mut local_buf[local_filled..]);
+                        match this.poll_inner_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::Need2022RespHeader { buf, filled } =
+                                    &mut this.read_phase
+                                {
+                                    *buf = local_buf;
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated SS2022 response header",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let mut raw = *buf;
+                    let mut raw = local_buf;
                     let (ct, tag_slice) = raw.split_at_mut(43);
                     let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
                     if !aead_open_in_place(
@@ -1196,6 +1287,7 @@ impl AsyncRead for CustomTcpStream {
                             "SS2022 response request_salt mismatch",
                         )));
                     }
+                    this.verify_pending_replay_salt()?;
                     let first_len = usize::from(u16::from_be_bytes([ct[41], ct[42]]));
                     if first_len == 0 {
                         this.read_phase = Self::next_len_phase(this.kind);
@@ -1243,25 +1335,43 @@ impl AsyncRead for CustomTcpStream {
                     }
                 }
                 ReadPhase::NeedPlainLen { buf, filled } => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            if *filled == 0 {
-                                this.read_phase = ReadPhase::Eof;
-                                return Poll::Ready(Ok(()));
+                    let mut local_buf = *buf;
+                    let mut local_filled = *filled;
+                    while local_filled < 2 {
+                        let mut rb = ReadBuf::new(&mut local_buf[local_filled..]);
+                        match this.poll_inner_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedPlainLen { buf, filled } =
+                                    &mut this.read_phase
+                                {
+                                    *buf = local_buf;
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
                             }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated 2022-blake3-none chunk length",
-                            )));
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if local_filled == 0 {
+                                        this.read_phase = ReadPhase::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated 2022-blake3-none chunk length",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let chunk_len = usize::from(u16::from_be_bytes(*buf));
+                    let chunk_len = usize::from(u16::from_be_bytes(local_buf));
                     if chunk_len == 0 {
-                        *filled = 0;
+                        if let ReadPhase::NeedPlainLen { buf, filled } = &mut this.read_phase {
+                            *buf = local_buf;
+                            *filled = 0;
+                        }
                     } else {
                         if this.rx_buf.len() < chunk_len {
                             this.rx_buf.resize(chunk_len, 0);
@@ -1274,17 +1384,30 @@ impl AsyncRead for CustomTcpStream {
                 }
                 ReadPhase::NeedPlainPayload { len, filled } => {
                     let target_len = *len;
-                    while *filled < target_len {
-                        let mut rb = ReadBuf::new(&mut this.rx_buf[*filled..target_len]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated 2022-blake3-none chunk payload",
-                            )));
+                    let mut local_filled = *filled;
+                    while local_filled < target_len {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[local_filled..target_len]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedPlainPayload { filled, .. } =
+                                    &mut this.read_phase
+                                {
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated 2022-blake3-none chunk payload",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
                     this.read_phase = ReadPhase::PlainReady {
                         len: target_len,
@@ -1292,23 +1415,37 @@ impl AsyncRead for CustomTcpStream {
                     };
                 }
                 ReadPhase::NeedLiteLen { buf, filled } => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            if *filled == 0 {
-                                this.read_phase = ReadPhase::Eof;
-                                return Poll::Ready(Ok(()));
+                    let mut local_buf = *buf;
+                    let mut local_filled = *filled;
+                    while local_filled < 2 {
+                        let mut rb = ReadBuf::new(&mut local_buf[local_filled..]);
+                        match this.poll_inner_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedLiteLen { buf, filled } = &mut this.read_phase
+                                {
+                                    *buf = local_buf;
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
                             }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated chacha8-lite chunk length",
-                            )));
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if local_filled == 0 {
+                                        this.read_phase = ReadPhase::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated chacha8-lite chunk length",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let raw_len_ct = *buf;
+                    let raw_len_ct = local_buf;
                     let mut dec_len = raw_len_ct;
                     this.rx_lite
                         .as_mut()
@@ -1322,29 +1459,16 @@ impl AsyncRead for CustomTcpStream {
                             "chacha8-lite chunk length tampered or oversized",
                         )));
                     }
-                    if chunk_len == 0 {
-                        let needed = LITE_TAG_LEN;
-                        if this.rx_buf.len() < needed {
-                            this.rx_buf.resize(needed, 0);
-                        }
-                        this.read_phase = ReadPhase::NeedLitePayload {
-                            len: 0,
-                            has_len_ct: true,
-                            len_ct: raw_len_ct,
-                            filled: 0,
-                        };
-                    } else {
-                        let needed = chunk_len + LITE_TAG_LEN;
-                        if this.rx_buf.len() < needed {
-                            this.rx_buf.resize(needed, 0);
-                        }
-                        this.read_phase = ReadPhase::NeedLitePayload {
-                            len: chunk_len,
-                            has_len_ct: true,
-                            len_ct: raw_len_ct,
-                            filled: 0,
-                        };
+                    let needed = chunk_len + LITE_TAG_LEN;
+                    if this.rx_buf.len() < needed {
+                        this.rx_buf.resize(needed, 0);
                     }
+                    this.read_phase = ReadPhase::NeedLitePayload {
+                        len: chunk_len,
+                        has_len_ct: true,
+                        len_ct: raw_len_ct,
+                        filled: 0,
+                    };
                 }
                 ReadPhase::NeedLitePayload {
                     len,
@@ -1353,20 +1477,39 @@ impl AsyncRead for CustomTcpStream {
                     filled,
                 } => {
                     let plain_len = *len;
+                    let local_has_len_ct = *has_len_ct;
+                    let local_len_ct = *len_ct;
+                    let mut local_filled = *filled;
                     let target_len = plain_len + LITE_TAG_LEN;
-                    while *filled < target_len {
-                        let mut rb = ReadBuf::new(&mut this.rx_buf[*filled..target_len]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated chacha8-lite chunk payload",
-                            )));
+                    while local_filled < target_len {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[local_filled..target_len]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedLitePayload { filled, .. } =
+                                    &mut this.read_phase
+                                {
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated chacha8-lite chunk payload",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let prefix: &[u8] = if *has_len_ct { len_ct.as_slice() } else { &[] };
+                    let prefix: &[u8] = if local_has_len_ct {
+                        local_len_ct.as_slice()
+                    } else {
+                        &[]
+                    };
                     let (ct, tag_slice) = this.rx_buf[..target_len].split_at_mut(plain_len);
                     let lite = this.rx_lite.as_mut().expect("rx_lite initialized");
                     let expected = siphash13_chunk(lite.k0, lite.k1, lite.seq, prefix, ct);
@@ -1378,6 +1521,7 @@ impl AsyncRead for CustomTcpStream {
                     }
                     lite.cipher.apply_keystream(ct);
                     lite.seq = lite.seq.wrapping_add(1);
+                    this.verify_pending_replay_salt()?;
                     if plain_len == 0 {
                         this.read_phase = Self::next_len_phase(this.kind);
                     } else {
@@ -1389,23 +1533,37 @@ impl AsyncRead for CustomTcpStream {
                 }
                 ReadPhase::NeedAeadLen { buf, filled } => {
                     let target_len = 2 + TAG_LEN;
-                    while *filled < target_len {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            if *filled == 0 {
-                                this.read_phase = ReadPhase::Eof;
-                                return Poll::Ready(Ok(()));
+                    let mut local_buf = *buf;
+                    let mut local_filled = *filled;
+                    while local_filled < target_len {
+                        let mut rb = ReadBuf::new(&mut local_buf[local_filled..]);
+                        match this.poll_inner_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedAeadLen { buf, filled } = &mut this.read_phase
+                                {
+                                    *buf = local_buf;
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
                             }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated Shadowsocks chunk length",
-                            )));
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if local_filled == 0 {
+                                        this.read_phase = ReadPhase::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated Shadowsocks chunk length",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
-                    let mut raw = *buf;
+                    let mut raw = local_buf;
                     let (ct, tag_slice) = raw.split_at_mut(2);
                     let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
                     let ChunkMode::Aead(rounds) = this.kind.chunk_mode() else {
@@ -1423,7 +1581,11 @@ impl AsyncRead for CustomTcpStream {
                         chunk_len &= SS_MAX_CHUNK;
                     }
                     if chunk_len == 0 {
-                        *filled = 0;
+                        this.verify_pending_replay_salt()?;
+                        if let ReadPhase::NeedAeadLen { buf, filled } = &mut this.read_phase {
+                            *buf = local_buf;
+                            *filled = 0;
+                        }
                     } else {
                         let needed = chunk_len + TAG_LEN;
                         if this.rx_buf.len() < needed {
@@ -1437,18 +1599,31 @@ impl AsyncRead for CustomTcpStream {
                 }
                 ReadPhase::NeedAeadPayload { len, filled } => {
                     let plain_len = *len;
+                    let mut local_filled = *filled;
                     let target_len = plain_len + TAG_LEN;
-                    while *filled < target_len {
-                        let mut rb = ReadBuf::new(&mut this.rx_buf[*filled..target_len]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated Shadowsocks chunk payload",
-                            )));
+                    while local_filled < target_len {
+                        let mut rb = ReadBuf::new(&mut this.rx_buf[local_filled..target_len]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => {
+                                if let ReadPhase::NeedAeadPayload { filled, .. } =
+                                    &mut this.read_phase
+                                {
+                                    *filled = local_filled;
+                                }
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated Shadowsocks chunk payload",
+                                    )));
+                                }
+                                local_filled += n;
+                            }
                         }
-                        *filled += n;
                     }
                     let (ct, tag_slice) = this.rx_buf[..target_len].split_at_mut(plain_len);
                     let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
@@ -1462,6 +1637,7 @@ impl AsyncRead for CustomTcpStream {
                         )));
                     }
                     increment_nonce(&mut this.rx_nonce);
+                    this.verify_pending_replay_salt()?;
                     this.read_phase = ReadPhase::PlainReady {
                         len: plain_len,
                         pos: 0,
@@ -1586,6 +1762,7 @@ pub(crate) fn encrypt_udp_packet(
 
 pub(crate) fn decrypt_udp_packet(
     context: &SharedContext,
+    salt_filter: Option<&SaltFilter>,
     kind: CustomCipherKind,
     master_key: &[u8; KEY_LEN],
     expect_client: bool,
@@ -1701,9 +1878,6 @@ pub(crate) fn decrypt_udp_packet(
             "truncated Shadowsocks UDP packet"
         );
         let salt: [u8; SALT_LEN] = packet[..SALT_LEN].try_into().unwrap();
-        context
-            .check_nonce_replay(kind.replay_cipher_kind(), &salt)
-            .map_err(|_| anyhow!("Shadowsocks UDP duplicate salt detected"))?;
         let subkey = derive_subkey(kind, master_key, &salt);
         let nonce = [0u8; NONCE_LEN];
         let ct_end = packet.len() - TAG_LEN;
@@ -1730,6 +1904,12 @@ pub(crate) fn decrypt_udp_packet(
             }
             ChunkMode::PassThrough | ChunkMode::PlainFramed => unreachable!(),
         }
+        let replay_res = if let Some(filter) = salt_filter {
+            filter.check_and_insert(&salt)
+        } else {
+            context.check_nonce_replay(kind.replay_cipher_kind(), &salt)
+        };
+        replay_res.map_err(|_| anyhow!("Shadowsocks UDP duplicate salt detected"))?;
         let (addr, addr_len) = parse_address(plain)?;
         let payload = plain[addr_len..].to_vec();
         Ok((addr, payload, None))

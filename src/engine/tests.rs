@@ -5019,4 +5019,54 @@ route:
         https_srv.await?;
         Ok(())
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn splice_side_batch_defers_flushes_until_threshold_or_drop() -> Result<()> {
+        let tuning = crate::stats::StatsTuning {
+            tcp_flush_bytes: 64 * 1024,
+            tcp_flush_ops: 4,
+            ..Default::default()
+        };
+        let stats = Arc::new(crate::stats::Stats::with_config_and_tuning(
+            calibox_config::ResolvedStatsConfig::default(),
+            tuning,
+        ));
+        let meter = stats.open(
+            Flow::new(
+                Target::new("127.0.0.1", 80),
+                Origin::new("local", "127.0.0.1:12345".parse()?),
+            ),
+            crate::stats::Decision {
+                chains: vec!["DIRECT".into()],
+                rule: None,
+                process: None,
+                path: None,
+                uid: None,
+                sniff_host: None,
+                user_name: None,
+                relookup: None,
+                seen: Default::default(),
+            },
+            "tcp",
+        );
+        stats.clear_dirty_flag();
+        let seq0 = stats.dirty_seq();
+        {
+            let mut batch = super::relay::SpliceSideBatch::new(&meter, tuning, true);
+            batch.record(100);
+            batch.record(100);
+            batch.record(100);
+            assert_eq!(stats.dirty_seq(), seq0);
+            batch.record(100);
+            assert!(stats.dirty_seq() > seq0);
+            stats.clear_dirty_flag();
+            let seq1 = stats.dirty_seq();
+            batch.record(50);
+            assert_eq!(stats.dirty_seq(), seq1);
+        }
+        let snap = stats.connections();
+        assert_eq!(snap["uploadTotal"].as_u64(), Some(450));
+        Ok(())
+    }
 }

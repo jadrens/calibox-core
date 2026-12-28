@@ -138,8 +138,7 @@ impl Endpoint {
             );
             ensure!(wire.len() <= MAX_WIRE, "oversized Shadowsocks UDP datagram");
             if custom_kind.has_udp_salt() {
-                self.context
-                    .check_nonce_replay(self.config.method(), &wire[..32])?;
+                self.check_salt_replay(self.config.method(), &wire[..32])?;
             }
             return Ok(wire);
         }
@@ -176,8 +175,7 @@ impl Endpoint {
         }
         ensure!(wire.len() <= MAX_WIRE, "oversized Shadowsocks UDP datagram");
         if method.is_aead() {
-            self.context
-                .check_nonce_replay(method, &wire[..method.salt_len()])?;
+            self.check_salt_replay(method, &wire[..method.salt_len()])?;
         }
         Ok(wire)
     }
@@ -190,6 +188,7 @@ impl Endpoint {
         if let Some((custom_kind, master_key)) = self.custom_cipher {
             let (addr, payload, ctrl) = crate::custom_cipher::decrypt_udp_packet(
                 &self.context,
+                self.client_replay.as_deref(),
                 custom_kind,
                 &master_key,
                 matches!(direction, Direction::Request),
@@ -223,9 +222,7 @@ impl Endpoint {
         }
         .ok()?;
         if let Some(len) = salt_len {
-            self.context
-                .check_nonce_replay(method, &salt_buf[..len])
-                .ok()?;
+            self.check_salt_replay(method, &salt_buf[..len]).ok()?;
         }
         Some(result)
     }
@@ -1444,5 +1441,54 @@ mod tests {
         assert_eq!(got.data, b"dns-ok");
 
         pump.await.unwrap();
+    }
+
+    #[test]
+    fn v1_client_udp_rejects_self_reflection_and_replayed_server_replies() {
+        for (kind, cipher) in [("ss", "aes-128-gcm"), ("ss", "chacha8-ietf-poly1305")] {
+            let addr: shadowsocks::ServerAddr = SocketAddr::from(([127, 0, 0, 1], 8388)).into();
+            let (c_cfg, c_custom) =
+                crate::server_config(kind, addr.clone(), cipher, "secret-pw", true).unwrap();
+            let (s_cfg, s_custom) =
+                crate::server_config(kind, addr, cipher, "secret-pw", false).unwrap();
+            let client_ep = Endpoint::new(shadowsocks::config::ServerType::Local, c_cfg, c_custom);
+            let server_ep = Endpoint::new(shadowsocks::config::ServerType::Server, s_cfg, s_custom);
+
+            let target = Address::SocketAddress(SocketAddr::from(([8, 8, 8, 8], 53)));
+            let mut ctrl = Control::default();
+            let req_wire = client_ep
+                .encode(Direction::Request, &target, &mut ctrl, b"dns-query")
+                .unwrap();
+
+            // 1. MITM reflects client's own UDP request back to client: must be rejected.
+            let mut reflected = req_wire.to_vec();
+            assert!(
+                client_ep.decode(Direction::Reply, &mut reflected).is_none(),
+                "{cipher}: reflected client UDP datagram must be rejected"
+            );
+
+            // 2. Garbage unauthenticated datagram with server's upcoming salt must not poison filter.
+            let reply_wire = server_ep
+                .encode(Direction::Reply, &target, &mut ctrl, b"dns-answer")
+                .unwrap();
+            let mut forged = reply_wire.to_vec();
+            let last = forged.len() - 1;
+            forged[last] ^= 0xff;
+            assert!(client_ep.decode(Direction::Reply, &mut forged).is_none());
+
+            // 3. First legitimate server reply succeeds; replayed copy of it is rejected.
+            let mut first = reply_wire.to_vec();
+            let (len, got_addr, _) = client_ep
+                .decode(Direction::Reply, &mut first)
+                .expect("first valid server reply must succeed");
+            assert_eq!(got_addr, target);
+            assert_eq!(&first[..len], b"dns-answer");
+
+            let mut replay = reply_wire.to_vec();
+            assert!(
+                client_ep.decode(Direction::Reply, &mut replay).is_none(),
+                "{cipher}: replayed server UDP reply must be rejected"
+            );
+        }
     }
 }
