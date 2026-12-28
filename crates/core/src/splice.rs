@@ -23,7 +23,10 @@ static PIPE_POOL: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
 static POOLED_PIPE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
-static FAIL_NEXT_PIPE_ACQUIRE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Other tests run at the same time, but in threads of their own.
+    static FAIL_NEXT_PIPE_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 struct LocalPipeSlot(Option<Pipe>);
 
@@ -143,10 +146,7 @@ impl PooledPipe {
     /// `need_large` refuses a pipe that is slower than copying, while the caller still can copy.
     fn acquire(capacity_bytes: usize, need_large: bool) -> io::Result<Self> {
         #[cfg(test)]
-        if FAIL_NEXT_PIPE_ACQUIRE
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if FAIL_NEXT_PIPE_ACQUIRE.take() {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
 
@@ -706,7 +706,7 @@ mod tests {
         // Inject EMFILE on the next pipe re-acquisition after `transferred > 0` and client half-close.
         app.shutdown().await.unwrap();
         tokio::task::yield_now().await;
-        FAIL_NEXT_PIPE_ACQUIRE.store(1, Ordering::SeqCst);
+        FAIL_NEXT_PIPE_ACQUIRE.set(true);
 
         let resp2 = vec![0x63u8; 48 * 1024];
         origin.write_all(&resp2).await.unwrap();
