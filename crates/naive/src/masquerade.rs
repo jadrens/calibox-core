@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls as tcp_rustls;
@@ -37,6 +37,32 @@ pub struct DecoyResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    _held: Held,
+}
+
+/// Limits the memory that requests without a login can occupy at the same time.
+#[derive(Clone)]
+pub struct DecoyBudget(Arc<Semaphore>);
+
+/// Share of a [`DecoyBudget`], returned when dropped.
+#[derive(Default)]
+pub struct Held(Option<OwnedSemaphorePermit>);
+
+impl DecoyBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(Semaphore::new(bytes)))
+    }
+
+    pub fn reserve(&self, held: &mut Held, bytes: usize) -> Result<()> {
+        let permit = Arc::clone(&self.0)
+            .try_acquire_many_owned(u32::try_from(bytes)?)
+            .map_err(|_| anyhow!("decoy memory budget exhausted"))?;
+        match &mut held.0 {
+            Some(own) => own.merge(permit),
+            None => held.0 = Some(permit),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -208,6 +234,7 @@ impl DecoySite {
         uri: &Uri,
         req_headers: &HeaderMap,
         req_body: Bytes,
+        budget: &DecoyBudget,
     ) -> DecoyResponse {
         // An unauthenticated or malformed `CONNECT` presented to a real web server yields
         // 405 Method Not Allowed or 400 Bad Request — never 407 Proxy Authentication Required!
@@ -224,6 +251,7 @@ impl DecoySite {
                     status: *status,
                     headers: headers.clone(),
                     body: body.clone(),
+                    _held: Held::default(),
                 },
             };
         }
@@ -243,12 +271,16 @@ impl DecoySite {
                 } else {
                     body.clone()
                 },
+                _held: Held::default(),
             },
             Self::StaticDir { root } => {
-                serve_static_file(root, method, uri.path(), head_only).await
+                serve_static_file(root, method, uri.path(), head_only, budget).await
             }
             Self::ReverseProxy(origin) => {
-                match origin.forward(method, uri, req_headers, req_body).await {
+                match origin
+                    .forward(method, uri, req_headers, req_body, budget)
+                    .await
+                {
                     Ok(mut resp) => {
                         if head_only {
                             resp.body = Bytes::new();
@@ -282,6 +314,7 @@ fn default_not_found(head_only: bool) -> DecoyResponse {
         } else {
             Bytes::from_static(DEFAULT_404_HTML)
         },
+        _held: Held::default(),
     }
 }
 
@@ -296,6 +329,7 @@ fn fixed_405_or_404(status: StatusCode) -> DecoyResponse {
         status,
         headers,
         body: Bytes::new(),
+        _held: Held::default(),
     }
 }
 
@@ -317,6 +351,7 @@ fn fixed_status(status: StatusCode, text: &'static [u8], head_only: bool) -> Dec
         } else {
             Bytes::from_static(text)
         },
+        _held: Held::default(),
     }
 }
 
@@ -325,6 +360,7 @@ async fn serve_static_file(
     method: &Method,
     raw_path: &str,
     head_only: bool,
+    budget: &DecoyBudget,
 ) -> DecoyResponse {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return fixed_405_or_404(StatusCode::METHOD_NOT_ALLOWED);
@@ -361,6 +397,14 @@ async fn serve_static_file(
     if !meta.is_file() || meta.len() > MAX_STATIC_FILE_BYTES {
         return default_not_found(head_only);
     }
+    let mut held = Held::default();
+    if !head_only && budget.reserve(&mut held, meta.len() as usize).is_err() {
+        return fixed_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"503 Service Unavailable\n",
+            head_only,
+        );
+    }
     let data = if head_only {
         Bytes::new()
     } else {
@@ -382,6 +426,7 @@ async fn serve_static_file(
         status: StatusCode::OK,
         headers,
         body: data,
+        _held: held,
     }
 }
 
@@ -493,6 +538,7 @@ impl ReverseOrigin {
         uri: &Uri,
         req_headers: &HeaderMap,
         req_body: Bytes,
+        budget: &DecoyBudget,
     ) -> Result<DecoyResponse> {
         let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         let target_pq = if self.path_prefix.is_empty() {
@@ -567,12 +613,24 @@ impl ReverseOrigin {
             }
             resp_headers.append(name.clone(), val.clone());
         }
-        let collected = timeout(ORIGIN_TIMEOUT, resp.into_body().collect()).await??;
-        let body = collected.to_bytes();
-        ensure!(
-            body.len() <= MAX_ORIGIN_BODY_BYTES,
-            "decoy origin body too large"
-        );
+        let mut held = Held::default();
+        let mut incoming = resp.into_body();
+        let body = timeout(ORIGIN_TIMEOUT, async {
+            let mut body = BytesMut::new();
+            while let Some(frame) = incoming.frame().await {
+                let Ok(data) = frame?.into_data() else {
+                    continue;
+                };
+                ensure!(
+                    body.len() + data.len() <= MAX_ORIGIN_BODY_BYTES,
+                    "decoy origin body too large"
+                );
+                budget.reserve(&mut held, data.len())?;
+                body.extend_from_slice(&data);
+            }
+            Ok(body.freeze())
+        })
+        .await??;
         resp_headers.insert(
             header::CONTENT_LENGTH,
             HeaderValue::from_str(&body.len().to_string())?,
@@ -582,6 +640,7 @@ impl ReverseOrigin {
             status,
             headers: resp_headers,
             body,
+            _held: held,
         })
     }
 }

@@ -32,6 +32,7 @@ inbounds:                        # 必填，至少一个入站
 | `lfp` | [LFP](/docs/config/inbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/inbounds/anytls/) |
 | `sudoku` | [Sudoku](/docs/config/inbounds/sudoku/) |
+| `naive` | [NaiveProxy](/docs/config/inbounds/naive/) |
 | `tsubasa` | [Tsubasa](/docs/config/inbounds/tsubasa/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
 

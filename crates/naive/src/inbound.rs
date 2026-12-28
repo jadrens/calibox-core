@@ -37,9 +37,9 @@ use crate::config::{FallbackTarget, Inbound, Masquerade};
 use crate::h2_stream::H2Stream;
 use crate::h3_wire::{
     H3_FRAME_DATA, H3BidiStream, encode_h3_response_headers, init_h3_connection,
-    parse_h3_request_headers, read_initial_headers_frame, wrap_h3_frame,
+    parse_h3_request_headers, put_varint, read_initial_headers_frame,
 };
-use crate::masquerade::{DecoyResponse, DecoySite};
+use crate::masquerade::{DecoyBudget, DecoyResponse, DecoySite, Held};
 use crate::padding::{
     HEADER_PADDING, HEADER_PADDING_TYPE_REPLY, PaddedStream, PaddingMode,
     negotiate_request_padding, server_padding_header,
@@ -54,6 +54,9 @@ const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_EOF_DRAIN_IDLE: Duration = Duration::from_millis(150);
 const MAX_H1_HEADER_BYTES: usize = 32 * 1024;
 const MAX_H1_DECOY_BODY_BYTES: usize = 4 * 1024 * 1024;
+const DECOY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const DECOY_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const DECOY_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const RELAY_BUF_SIZE: usize = 128 * 1024;
 const UDP_SOCKET_BUF: usize = 7 * 1024 * 1024;
 const TCP_HANDSHAKE_CONCURRENCY: usize = 512;
@@ -105,6 +108,7 @@ struct SharedState {
     inbound_name: String,
     auth: AuthTable,
     decoy: DecoySite,
+    decoy_budget: DecoyBudget,
     probe_resistance: bool,
     allow_tcp: bool,
     udp_over_tcp: bool,
@@ -215,6 +219,7 @@ fn prepare_with_bound(
         inbound_name: name,
         auth: AuthTable::from_inbound(&config),
         decoy,
+        decoy_budget: DecoyBudget::new(DECOY_BUDGET_BYTES),
         probe_resistance: config.probe_resistance,
         allow_tcp: config.allow_tcp,
         udp_over_tcp: config.allow_udp && config.udp_over_tcp,
@@ -457,24 +462,41 @@ async fn handle_h2_request(
     }
 
     // Active-probing resistant decoy website path for unauthenticated CONNECT or GET/POST/HEAD.
+    // A CONNECT stream stays open, so its answer must not wait for the end of a body.
+    let mut held = Held::default();
     let mut body_buf = BytesMut::new();
-    while let Some(chunk) = recv_body.data().await {
-        let chunk = chunk?;
-        recv_body.flow_control().release_capacity(chunk.len())?;
-        if body_buf.len() + chunk.len() > MAX_H1_DECOY_BODY_BYTES {
-            break;
-        }
-        body_buf.extend_from_slice(&chunk);
+    if parts.method != Method::CONNECT {
+        timeout(DECOY_BODY_TIMEOUT, async {
+            while let Some(chunk) = recv_body.data().await {
+                let chunk = chunk?;
+                recv_body.flow_control().release_capacity(chunk.len())?;
+                if body_buf.len() + chunk.len() > MAX_H1_DECOY_BODY_BYTES {
+                    break;
+                }
+                shared.decoy_budget.reserve(&mut held, chunk.len())?;
+                body_buf.extend_from_slice(&chunk);
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
     }
     let decoy_resp = shared
         .decoy
-        .handle(&parts.method, &parts.uri, &parts.headers, body_buf.freeze())
+        .handle(
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            body_buf.freeze(),
+            &shared.decoy_budget,
+        )
         .await;
-    send_h2_decoy_response(&mut respond, decoy_resp)
+    drop(held);
+    send_h2_decoy_response(&mut respond, recv_body, decoy_resp).await
 }
 
-fn send_h2_decoy_response(
+async fn send_h2_decoy_response(
     respond: &mut h2::server::SendResponse<Bytes>,
+    recv: h2::RecvStream,
     decoy: DecoyResponse,
 ) -> Result<()> {
     let mut builder = Response::builder().status(decoy.status);
@@ -485,10 +507,14 @@ fn send_h2_decoy_response(
     }
     let has_body = !decoy.body.is_empty();
     let resp = builder.body(())?;
-    let mut send = respond.send_response(resp, !has_body)?;
+    let send = respond.send_response(resp, !has_body)?;
     if has_body {
-        send.reserve_capacity(decoy.body.len());
-        send.send_data(decoy.body, true)?;
+        let mut stream = H2Stream::new(send, recv);
+        timeout(DECOY_SEND_TIMEOUT, async {
+            stream.write_all(&decoy.body).await?;
+            stream.shutdown().await
+        })
+        .await??;
     }
     Ok(())
 }
@@ -580,18 +606,29 @@ async fn serve_h1_connection(
             content_len <= MAX_H1_DECOY_BODY_BYTES,
             "oversized HTTP/1.1 decoy request body"
         );
-        while buf.len() < content_len {
-            let mut tmp = [0u8; 4096];
-            let n = timeout(H1_HEADER_TIMEOUT, stream.read(&mut tmp)).await??;
-            if n == 0 {
-                return Ok(());
+        let mut held = Held::default();
+        shared.decoy_budget.reserve(&mut held, content_len)?;
+        timeout(DECOY_BODY_TIMEOUT, async {
+            while buf.len() < content_len {
+                if stream.read_buf(&mut buf).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
             }
-            buf.extend_from_slice(&tmp[..n]);
-        }
+            Ok::<(), io::Error>(())
+        })
+        .await??;
         let req_body = buf.split_to(content_len).freeze();
         let uri: Uri = raw_target.parse().unwrap_or_else(|_| Uri::from_static("/"));
-        let decoy = shared.decoy.handle(&method, &uri, &headers, req_body).await;
-        write_h1_decoy_response(&mut stream, &decoy).await?;
+        let decoy = shared
+            .decoy
+            .handle(&method, &uri, &headers, req_body, &shared.decoy_budget)
+            .await;
+        drop(held);
+        timeout(
+            DECOY_SEND_TIMEOUT,
+            write_h1_decoy_response(&mut stream, &decoy),
+        )
+        .await??;
 
         let want_close = headers
             .get(header::CONNECTION)
@@ -747,28 +784,50 @@ async fn handle_h3_stream(
     // so `quinn::RecvStream` consumes client FIN cleanly without emitting `STOP_SENDING`).
     let uri = req.to_uri().unwrap_or_else(|_| Uri::from_static("/"));
     let mut h3_stream = H3BidiStream::new(send, recv);
+    let mut held = Held::default();
     let mut req_body = BytesMut::new();
     if req.method != Method::CONNECT {
-        let mut tmp = [0u8; 8192];
-        while req_body.len() < MAX_H1_DECOY_BODY_BYTES {
-            match timeout(Duration::from_secs(5), h3_stream.read(&mut tmp)).await {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => req_body.extend_from_slice(&tmp[..n]),
-                Ok(Err(_)) => break,
+        let _ = timeout(DECOY_BODY_TIMEOUT, async {
+            let mut tmp = [0u8; 8192];
+            while req_body.len() < MAX_H1_DECOY_BODY_BYTES {
+                match timeout(Duration::from_secs(5), h3_stream.read(&mut tmp)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        if shared.decoy_budget.reserve(&mut held, n).is_err() {
+                            break;
+                        }
+                        req_body.extend_from_slice(&tmp[..n]);
+                    }
+                    _ => break,
+                }
             }
-        }
+        })
+        .await;
     }
     let decoy = shared
         .decoy
-        .handle(&req.method, &uri, &req.headers, req_body.freeze())
+        .handle(
+            &req.method,
+            &uri,
+            &req.headers,
+            req_body.freeze(),
+            &shared.decoy_budget,
+        )
         .await;
+    drop(held);
     let H3BidiStreamParts(mut send) = H3BidiStreamParts::into_send(h3_stream);
-    let hdr_frame = encode_h3_response_headers(decoy.status, &decoy.headers);
-    send.write_all(&hdr_frame).await?;
-    if !decoy.body.is_empty() {
-        let data_frame = wrap_h3_frame(H3_FRAME_DATA, &decoy.body);
-        send.write_all(&data_frame).await?;
-    }
+    timeout(DECOY_SEND_TIMEOUT, async {
+        let hdr_frame = encode_h3_response_headers(decoy.status, &decoy.headers);
+        send.write_all(&hdr_frame).await?;
+        if !decoy.body.is_empty() {
+            let mut head = BytesMut::with_capacity(16);
+            put_varint(&mut head, H3_FRAME_DATA);
+            put_varint(&mut head, decoy.body.len() as u64);
+            send.write_all(&head).await?;
+            send.write_all(&decoy.body).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
     let _ = send.finish();
     Ok(())
 }

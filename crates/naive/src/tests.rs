@@ -588,3 +588,97 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn h2_stream_delivers_queued_data_when_dropped_after_shutdown() -> Result<()> {
+    const LEN: usize = 200 * 1024;
+    let (client_io, server_io) = tokio::io::duplex(1024);
+    tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .handshake::<_, bytes::Bytes>(server_io)
+            .await
+            .unwrap();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            tokio::spawn(async move {
+                let send = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                let mut stream = crate::h2_stream::H2Stream::new(send, req.into_body());
+                stream.write_all(&vec![7u8; LEN]).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let (mut requests, conn) = h2::client::Builder::new()
+        .initial_window_size(1024 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .handshake::<_, bytes::Bytes>(client_io)
+        .await?;
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(Method::CONNECT)
+        .uri("example.com:443")
+        .body(())?;
+    let (resp, _open) = requests.send_request(req, false)?;
+    let mut body = resp.await?.into_body();
+    let mut got = 0;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk?;
+        body.flow_control().release_capacity(chunk.len())?;
+        got += chunk.len();
+    }
+    assert_eq!(got, LEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_connect_with_a_wrong_password_is_answered_while_the_stream_is_open() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "username": "bob", "password": "secret" }],
+    }))?;
+    let server = tokio::spawn(prepare_with_listener(
+        listener,
+        "naive-h2c".to_owned(),
+        inbound,
+        Arc::new(LocalDirectHandler),
+    )?);
+
+    let (mut requests, conn) = h2::client::handshake(TcpStream::connect(addr).await?).await?;
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(Method::CONNECT)
+        .uri("127.0.0.1:80")
+        .header("proxy-authorization", "Basic YmFkOmNyZWQ=")
+        .body(())?;
+    let (resp, _open): (_, h2::SendStream<bytes::Bytes>) = requests.send_request(req, false)?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp).await??;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!resp.headers().contains_key("proxy-authenticate"));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn decoy_responses_share_a_memory_budget() -> Result<()> {
+    use crate::masquerade::{DecoyBudget, DecoySite};
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), vec![b'a'; 600])?;
+    let site = DecoySite::from_config(&Masquerade::File {
+        dir: dir.path().to_owned(),
+    })?;
+    let budget = DecoyBudget::new(1000);
+    let uri = http::Uri::from_static("/a.txt");
+    let headers = HeaderMap::new();
+    let get = || site.handle(&Method::GET, &uri, &headers, bytes::Bytes::new(), &budget);
+
+    let first = get().await;
+    assert_eq!((first.status, first.body.len()), (StatusCode::OK, 600));
+    assert_eq!(get().await.status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(first);
+    assert_eq!(get().await.status, StatusCode::OK);
+    Ok(())
+}

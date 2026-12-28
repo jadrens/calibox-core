@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Wraps an `h2` `(SendStream<Bytes>, RecvStream)` pair as a byte stream with automatic
 /// HTTP/2 flow-control window replenishment and clean `END_STREAM` half-close semantics.
+///
+/// Dropping it leaves the reset to `h2`, which sends queued data first. An explicit
+/// `send_reset` would discard that data.
 pub struct H2Stream {
     send: SendStream<Bytes>,
     recv: RecvStream,
@@ -129,17 +132,5 @@ impl AsyncWrite for H2Stream {
             self.sent_eos = true;
         }
         Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for H2Stream {
-    fn drop(&mut self) {
-        if self.sent_eos && !self.eof && !self.recv.is_end_stream() {
-            // Per RFC 9113 §8.1, when the server finishes sending the response (`END_STREAM`)
-            // before the client closes its request stream (e.g. Chromium Cronet
-            // `BidirectionalStream` waiting on origin-initiated EOF), close with `NO_ERROR`
-            // (`0x0`) instead of `h2`'s default `CANCEL` (`0x8`).
-            self.send.send_reset(h2::Reason::NO_ERROR);
-        }
     }
 }
