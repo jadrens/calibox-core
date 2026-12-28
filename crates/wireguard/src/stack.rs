@@ -49,6 +49,10 @@ struct Device {
     /// `true` marks a packet whose confirmation has already gone ahead of it.
     incoming: VecDeque<(Vec<u8>, bool)>,
     outgoing: VecDeque<Vec<u8>>,
+    /// How many packets the sockets may put there.
+    limit: usize,
+    /// Pings and packets of connections that pass through.
+    others: VecDeque<Vec<u8>>,
     segments: Segments<u16>,
 }
 
@@ -76,7 +80,7 @@ impl phy::Device for Device {
     type TxToken<'a> = TxToken<'a>;
 
     fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
-        if self.outgoing.len() >= MAX_QUEUE {
+        if self.outgoing.len() >= self.limit {
             return None;
         }
         let (mut packet, checked) = self.incoming.pop_front()?;
@@ -93,7 +97,8 @@ impl phy::Device for Device {
     }
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
-        (self.outgoing.len() < MAX_QUEUE).then_some(TxToken(&mut self.outgoing, &mut self.segments))
+        (self.outgoing.len() < self.limit)
+            .then_some(TxToken(&mut self.outgoing, &mut self.segments))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -146,6 +151,8 @@ impl Stack {
             mtu: mtu.into(),
             incoming: VecDeque::new(),
             outgoing: VecDeque::new(),
+            limit: MAX_QUEUE,
+            others: VecDeque::new(),
             segments: Segments::default(),
         };
         let mut config = smoltcp::iface::Config::new(HardwareAddress::Ip);
@@ -212,6 +219,19 @@ impl Stack {
 
     /// Runs the sockets. Returns the packets to send and when to call this again.
     pub fn poll(&self) -> (VecDeque<Vec<u8>>, Option<std::time::Duration>) {
+        let mut packets = self.take_others();
+        let (mut own, delay) = self.poll_sockets(MAX_QUEUE);
+        packets.append(&mut own);
+        (packets, delay)
+    }
+
+    /// Pings and packets of connections that pass through. They do not wait for the sockets.
+    pub fn take_others(&self) -> VecDeque<Vec<u8>> {
+        std::mem::take(&mut self.state.lock().device.others)
+    }
+
+    /// Like [`Self::poll`], but only for the sockets, which send about `limit` packets at most.
+    pub fn poll_sockets(&self, limit: usize) -> (VecDeque<Vec<u8>>, Option<std::time::Duration>) {
         let mut state = self.state.lock();
         let State {
             iface,
@@ -221,9 +241,10 @@ impl Stack {
             closing,
             ..
         } = &mut *state;
+        device.limit = limit;
         let now = Instant::now();
         while iface.poll(now, device, sockets) == PollResult::SocketStateChanged
-            && device.outgoing.len() < MAX_QUEUE
+            && device.outgoing.len() < limit
             && !device.incoming.is_empty()
         {}
         closing.retain(|old| {
@@ -339,7 +360,7 @@ impl Stack {
             let state = &mut *self.state.lock();
             ensure!(!state.closed, "the tunnel is closed");
             ensure!(
-                state.pings.len() < MAX_PINGS && state.device.outgoing.len() < MAX_QUEUE,
+                state.pings.len() < MAX_PINGS && state.device.others.len() < MAX_QUEUE,
                 "too many pings in the tunnel"
             );
             // The number that the client chose can be in use by another one.
@@ -355,7 +376,7 @@ impl Stack {
                 packet.len() <= state.device.mtu,
                 "the ping is too large for the tunnel"
             );
-            state.device.outgoing.push_back(packet);
+            state.device.others.push_back(packet);
             state.pings.insert(key, sender);
             Waiting { stack: self, key }
         };
@@ -438,11 +459,11 @@ impl PacketFlow for PassingFlow {
         let device = &mut state.device;
         // TCP sends again what is lost here.
         if packet.len() <= device.mtu
-            && device.outgoing.len() < MAX_QUEUE
+            && device.others.len() < MAX_QUEUE
             && nat::rewrite_tcp(&mut packet, Side::Source, self.client, self.source)
         {
             nat::limit_mss(&mut packet, device.mtu as u16);
-            device.outgoing.push_back(packet);
+            device.others.push_back(packet);
             drop(state);
             self.stack.work.notify_one();
         }

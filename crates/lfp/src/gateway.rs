@@ -3,7 +3,7 @@ use crate::{
     CLIENT_V4, CLIENT_V6, MTU, RESUME,
     flows::{Counts, Flows, Ingress, Way},
     frame::Id,
-    link::{Out, Queue},
+    link::Queue,
     nft::Rules,
     sysctl::Forwarding,
 };
@@ -191,7 +191,7 @@ impl Shared {
             IpAddr::V6(_) => CLIENT_V6.into(),
         };
         nat::rewrite(&mut packet, Side::Destination, ip, client);
-        let _ = queue.try_send(Out::packet(packet));
+        queue.push(packet);
     }
 }
 

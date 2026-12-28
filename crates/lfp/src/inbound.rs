@@ -4,7 +4,7 @@ use crate::{
     flows::{Buffers, Ingress},
     frame::{self, Addons, Id, Kind, Reader},
     gateway::{Attached, Gateway},
-    link::{self, Out, Queue},
+    link::{self, Queue},
 };
 use anyhow::{Context, Result, bail};
 use bytes::BytesMut;
@@ -143,7 +143,7 @@ async fn serve(shared: &Shared, accepted: Accepted) -> Result<()> {
         ipv6: shared.gateway.has_ipv6(),
         ..Default::default()
     };
-    let _ = queue.try_send(Out::Frame(Kind::Control, welcome));
+    queue.frame(Kind::Control, welcome);
     let (stream, buf) = reader.into_parts();
     let (read, write) = tokio::io::split(stream);
     let mut reader = Reader::with_data(read, buf);
@@ -176,7 +176,7 @@ async fn receive(
                         pong: head.addons.ping,
                         ..Default::default()
                     };
-                    let _ = queue.try_send(Out::Frame(Kind::Control, pong));
+                    queue.frame(Kind::Control, pong);
                 }
             }
             Kind::Close => return Ok(()),

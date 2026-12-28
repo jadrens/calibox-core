@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::broadcast,
     task::JoinHandle,
     time::timeout,
@@ -44,6 +44,8 @@ const BUFFERS: Buffers = Buffers {
     tcp: 1 << 20,
     relay: 1 << 16,
 };
+/// Bytes per second on a line that is limited.
+const RATE: f64 = 2.5e6;
 /// Between the client and the server, in each direction.
 const DELAY: Duration = Duration::from_millis(20);
 
@@ -144,6 +146,8 @@ fn serve(mut stream: std::net::TcpStream) -> std::io::Result<()> {
             stream.read_exact(&mut data)?;
             stream.write_all(&[u8::from(data == pattern(UPLOAD))])
         }
+        // Whatever comes.
+        b's' => std::io::copy(&mut stream, &mut std::io::sink()).map(|_| ()),
         b'p' => write!(stream, "{}", stream.peer_addr()?.ip().to_canonical()),
         _ => {
             while stream.read(&mut order)? > 0 {
@@ -166,7 +170,23 @@ struct Line {
 
 impl Line {
     async fn new(server: SocketAddr) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Self::with_rate(server, f64::INFINITY).await
+    }
+
+    async fn with_rate(server: SocketAddr, rate: f64) -> Result<Self> {
+        let limited = rate.is_finite();
+        // Large buffers would hide how long packets wait in the queues of LFP.
+        let socket = move || -> std::io::Result<TcpSocket> {
+            let socket = TcpSocket::new_v4()?;
+            if limited {
+                socket.set_recv_buffer_size(32 * 1024)?;
+                socket.set_send_buffer_size(32 * 1024)?;
+            }
+            Ok(socket)
+        };
+        let listener = socket()?;
+        listener.bind("127.0.0.1:0".parse()?)?;
+        let listener = listener.listen(16)?;
         let address = listener.local_addr()?;
         let cut = broadcast::channel(4).0;
         let cuts = cut.clone();
@@ -174,14 +194,14 @@ impl Line {
             while let Ok((client, _)) = listener.accept().await {
                 let mut cut = cuts.subscribe();
                 tokio::spawn(async move {
-                    let server = TcpStream::connect(server).await?;
+                    let server = socket()?.connect(server).await?;
                     client.set_nodelay(true)?;
                     server.set_nodelay(true)?;
                     let (client_read, client_write) = client.into_split();
                     let (server_read, server_write) = server.into_split();
                     tokio::select! {
-                        result = delayed(client_read, server_write) => result,
-                        result = delayed(server_read, client_write) => result,
+                        result = delayed(client_read, server_write, rate) => result,
+                        result = delayed(server_read, client_write, rate) => result,
                         _ = cut.recv() => Ok(()),
                     }
                 });
@@ -194,6 +214,7 @@ impl Line {
 async fn delayed(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
+    rate: f64,
 ) -> std::io::Result<()> {
     let (send, mut receive) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(4096);
     let read = async move {
@@ -201,6 +222,7 @@ async fn delayed(
             let mut data = vec![0; 16384];
             let len = from.read(&mut data).await?;
             data.truncate(len);
+            tokio::time::sleep(Duration::from_secs_f64(len as f64 / rate)).await;
             if len == 0 || send.send((Instant::now() + DELAY, data)).await.is_err() {
                 return Ok(());
             }
@@ -374,6 +396,83 @@ async fn website_measures_the_same_round_trip_with_tcp_and_tls() -> Result<()> {
     println!("LFP: TCP {tcp:.1} ms, application {application:.1} ms");
     assert!(tcp >= distance && application >= distance);
     assert!((tcp - application).abs() < distance / 4.);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root in a network namespace of its own"]
+async fn large_transfers_do_not_hold_up_new_connections() -> Result<()> {
+    internet();
+    let tcp = json!({ "type": "tcp" });
+    let (address, _server) = server(tcp.clone(), json!({})).await?;
+    let line = Line::with_rate(address, RATE).await?;
+    let lfp = Arc::new(client(line.address, tcp, USER)?);
+    let distance = DELAY.as_secs_f64() * 2000.;
+    for order in [b'd', b's'] {
+        let moved = Arc::new(AtomicUsize::new(0));
+        let (busy, count) = (lfp.clone(), moved.clone());
+        let transfer = tokio::spawn(async move {
+            let data = pattern(16 * 1024);
+            let mut buf = vec![0; 16 * 1024];
+            loop {
+                let mut stream = open(&*busy, SITE, order).await?;
+                loop {
+                    let len = if order == b'd' {
+                        stream.read(&mut buf).await?
+                    } else {
+                        stream.write(&data).await?
+                    };
+                    if len == 0 {
+                        break;
+                    }
+                    count.fetch_add(len, Relaxed);
+                }
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (start, before) = (Instant::now(), moved.load(Relaxed));
+        // One connection says little, because the load goes up and down.
+        let mut sites = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let lfp = lfp.clone();
+            sites.spawn(async move {
+                let mut measured = Vec::new();
+                while start.elapsed() < Duration::from_secs(8) {
+                    measured.push(round_trips(&*lfp).await?);
+                }
+                anyhow::Ok(measured)
+            });
+        }
+        let (mut tcp, mut application) = (Vec::new(), Vec::new());
+        while let Some(measured) = sites.join_next().await {
+            for (first, second) in measured?? {
+                tcp.push(first);
+                application.push(second);
+            }
+        }
+        let speed = (moved.load(Relaxed) - before) as f64 / start.elapsed().as_secs_f64();
+        assert!(!transfer.is_finished());
+        transfer.abort();
+        let at = |values: &mut Vec<f64>, part: f64| {
+            values.sort_by(f64::total_cmp);
+            values[(values.len() as f64 * part) as usize]
+        };
+        let [(tcp, slow_tcp), (application, slow_application)] =
+            [&mut tcp, &mut application].map(|all| (at(all, 0.5), at(all, 0.9)));
+        println!(
+            "{}: {:.1} MB/s, TCP {tcp:.0} ms (90%: {slow_tcp:.0}), \
+             application {application:.0} ms (90%: {slow_application:.0})",
+            order as char,
+            speed / 1e6
+        );
+        assert!(speed > RATE / 2.);
+        // Packets wait for 200 ms at most, and then in the buffers of the line.
+        assert!(tcp < distance + 260. && application < distance + 260.);
+        assert!((tcp - application).abs() < distance);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     Ok(())
 }
 
