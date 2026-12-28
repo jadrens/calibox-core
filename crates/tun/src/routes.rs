@@ -16,16 +16,19 @@ const EXCLUDE_ADDR_PRIORITY: u32 = 8795;
 const EXCLUDE_IFACE_PRIORITY: u32 = 8796;
 const EXCLUDE_UID_PRIORITY: u32 = 8797;
 const SUPPRESS_PREFIXLEN_PRIORITY: u32 = 8798;
+const LOCAL_SOURCE_PRIORITY: u32 = 8799;
 const PRIORITY: u32 = 8800;
-const ANDROID_BYPASS_PRIORITY: u32 = 8801;
+const BYPASS_PRIORITY: u32 = 8801;
 
-const RESERVED_PRIORITIES: [u32; 6] = [
+const RESERVED_PRIORITIES: &[u32] = &[
     EXCLUDE_ADDR_PRIORITY,
     EXCLUDE_IFACE_PRIORITY,
     EXCLUDE_UID_PRIORITY,
     SUPPRESS_PREFIXLEN_PRIORITY,
+    #[cfg(target_os = "linux")]
+    LOCAL_SOURCE_PRIORITY,
     PRIORITY,
-    ANDROID_BYPASS_PRIORITY,
+    BYPASS_PRIORITY,
 ];
 
 pub(crate) fn valid_interface_name(name: &str) -> bool {
@@ -183,6 +186,7 @@ fn base_rule(family: u8, priority: u32, action: RuleAction) -> RuleSpec {
         family,
         priority,
         invert: false,
+        src: None,
         dst: None,
         iifname: None,
         oifname: None,
@@ -198,7 +202,7 @@ fn base_rule(family: u8, priority: u32, action: RuleAction) -> RuleSpec {
 fn plan_family_ops(
     config: &Config,
     v4: bool,
-    has_family: bool,
+    addresses: &[IpAddr],
     dev_ifindex: Option<u32>,
     excluded: &[IpNet],
     uid_ranges: &[(u32, u32)],
@@ -211,7 +215,7 @@ fn plan_family_ops(
     Ok(plan_family_ops_for(
         config,
         v4,
-        has_family,
+        addresses,
         dev_ifindex,
         excluded,
         uid_ranges,
@@ -224,7 +228,7 @@ fn plan_family_ops(
 fn plan_family_ops_for(
     config: &Config,
     v4: bool,
-    has_family: bool,
+    addresses: &[IpAddr],
     dev_ifindex: Option<u32>,
     excluded: &[IpNet],
     uid_ranges: &[(u32, u32)],
@@ -236,16 +240,15 @@ fn plan_family_ops_for(
     } else {
         libc::AF_INET6 as u8
     };
+    let has_family = dev_ifindex.is_some();
     let mut ops = Vec::new();
-    if has_family {
-        if let Some(ifindex) = dev_ifindex {
-            ops.push(PlannedOp::Route(RouteSpec {
-                family,
-                table: TABLE_ID,
-                dst: None,
-                kind: RouteKind::UnicastDev(ifindex),
-            }));
-        }
+    if let Some(ifindex) = dev_ifindex {
+        ops.push(PlannedOp::Route(RouteSpec {
+            family,
+            table: TABLE_ID,
+            dst: None,
+            kind: RouteKind::UnicastDev(ifindex),
+        }));
         if !android {
             for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
                 ops.push(PlannedOp::Route(RouteSpec {
@@ -267,25 +270,25 @@ fn plan_family_ops_for(
     }
 
     let exclude_action = if android {
-        RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+        RuleAction::Goto(BYPASS_PRIORITY)
     } else {
         RuleAction::Lookup(RT_TABLE_MAIN)
     };
 
-    if android {
+    if android || has_family {
         // Install the priority 8801 nop anchor before any `goto 8801` rules so the
         // kernel validates the jump target, and drop unwinds `goto` rules first.
         ops.push(PlannedOp::Rule(base_rule(
             family,
-            ANDROID_BYPASS_PRIORITY,
+            BYPASS_PRIORITY,
             RuleAction::Nop,
         )));
-        if has_family {
-            for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
-                let mut r = base_rule(family, EXCLUDE_ADDR_PRIORITY, exclude_action);
-                r.dst = Some(net);
-                ops.push(PlannedOp::Rule(r));
-            }
+    }
+    if android && has_family {
+        for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
+            let mut r = base_rule(family, EXCLUDE_ADDR_PRIORITY, exclude_action);
+            r.dst = Some(net);
+            ops.push(PlannedOp::Rule(r));
         }
     }
 
@@ -351,6 +354,39 @@ fn plan_family_ops_for(
     catch_all.fwmark = Some(fwmark);
     ops.push(PlannedOp::Rule(catch_all));
 
+    if !android && has_family {
+        // Equal-priority rules run in insertion order. Install both jump targets
+        // first. Forwarded packets never match iif lo. Locally selected TUN
+        // sources must still pass through the mark check on subsequent lookups.
+        let mut local = |src, target| {
+            let mut rule = base_rule(family, LOCAL_SOURCE_PRIORITY, RuleAction::Goto(target));
+            rule.iifname = Some("lo".into());
+            rule.src = Some(src);
+            ops.push(PlannedOp::Rule(rule));
+        };
+        for &ip in addresses.iter().filter(|ip| ip.is_ipv4() == v4) {
+            local(IpNet::from(ip), PRIORITY);
+        }
+        if v4 {
+            // IPv4 uses 0.0.0.0 before source selection. Keep replies bound
+            // to a physical address on the original host routing policy.
+            local(IpNet::from(IpAddr::from([0; 4])), PRIORITY);
+        }
+        // fib6 skips nonzero source prefixes until HAS_SADDR is set, so
+        // initial IPv6 lookups fall through to 8800. A wildcard would also
+        // collide with earlier iif lo rules under NLM_F_EXCL on IPv4.
+        for first in [0, 128] {
+            let network = if v4 {
+                IpAddr::from([first, 0, 0, 0])
+            } else {
+                let mut bytes = [0; 16];
+                bytes[0] = first;
+                IpAddr::from(bytes)
+            };
+            local(IpNet::new_assert(network, 1), BYPASS_PRIORITY);
+        }
+    }
+
     ops
 }
 
@@ -384,7 +420,7 @@ pub(crate) struct Routes {
 
 impl Routes {
     fn check_free(nl: &NetlinkRoute, family: u8) -> io::Result<()> {
-        let removed_rules = nl.purge_rules_by_priorities(family, &RESERVED_PRIORITIES)?;
+        let removed_rules = nl.purge_rules_by_priorities(family, RESERVED_PRIORITIES)?;
         if removed_rules > 0 {
             tracing::warn!(
                 family,
@@ -410,7 +446,7 @@ impl Routes {
         nl: &NetlinkRoute,
         config: &Config,
         v4: bool,
-        has_family: bool,
+        addresses: &[IpAddr],
         dev_ifindex: Option<u32>,
         excluded: &[IpNet],
         uid_ranges: &[(u32, u32)],
@@ -421,7 +457,7 @@ impl Routes {
             libc::AF_INET6 as u8
         };
         Self::check_free(nl, family)?;
-        let ops = plan_family_ops(config, v4, has_family, dev_ifindex, excluded, uid_ranges)
+        let ops = plan_family_ops(config, v4, addresses, dev_ifindex, excluded, uid_ranges)
             .map_err(io::Error::other)?;
         for op in ops {
             match op {
@@ -481,7 +517,7 @@ impl Routes {
                 &nl,
                 config,
                 v4,
-                has_family,
+                &addresses,
                 has_family.then_some(dev_ifindex),
                 &excluded,
                 &uid_ranges,
@@ -567,7 +603,7 @@ mod tests {
             ..Config::default()
         };
         for v4 in [true, false] {
-            let ops = plan_family_ops_for(&cfg, v4, true, Some(7), &[], &[], false, None);
+            let ops = plan_family_ops_for(&cfg, v4, &[], Some(7), &[], &[], false, None);
             let rules: Vec<&RuleSpec> = ops
                 .iter()
                 .filter_map(|op| match op {
@@ -604,7 +640,7 @@ mod tests {
             ..cfg.clone()
         };
         assert!(should_take_over_resolved(&hijack_only_cfg));
-        let ops = plan_family_ops_for(&hijack_only_cfg, true, true, Some(7), &[], &[], false, None);
+        let ops = plan_family_ops_for(&hijack_only_cfg, true, &[], Some(7), &[], &[], false, None);
         assert!(ops.iter().any(|op| matches!(
             op,
             PlannedOp::RuleWithFallback(primary, fallback)
@@ -621,13 +657,71 @@ mod tests {
     }
 
     #[test]
+    fn local_source_rules_preserve_tun_hosts_and_skip_android_and_blocked_families() {
+        let addresses = [
+            "172.19.0.1".parse().unwrap(),
+            "172.19.0.2".parse().unwrap(),
+            "fd00:19::1".parse().unwrap(),
+        ];
+        for v4 in [true, false] {
+            for (android, index) in [(true, Some(7)), (false, None), (false, Some(7))] {
+                let ops = plan_family_ops_for(
+                    &Config::default(),
+                    v4,
+                    &addresses,
+                    index,
+                    &[],
+                    &[],
+                    android,
+                    None,
+                );
+                let mut local = ops.iter().filter_map(|op| match op {
+                    PlannedOp::Rule(r) if r.priority == LOCAL_SOURCE_PRIORITY => {
+                        assert_eq!(r.iifname.as_deref(), Some("lo"));
+                        Some((r.src.unwrap(), r.action))
+                    }
+                    _ => None,
+                });
+                if android || index.is_none() {
+                    assert!(local.next().is_none());
+                    continue;
+                }
+                for ip in addresses.iter().filter(|ip| ip.is_ipv4() == v4) {
+                    assert_eq!(
+                        local.next(),
+                        Some((IpNet::from(*ip), RuleAction::Goto(PRIORITY)))
+                    );
+                }
+                if v4 {
+                    assert_eq!(
+                        local.next(),
+                        Some(("0.0.0.0/32".parse().unwrap(), RuleAction::Goto(PRIORITY)))
+                    );
+                }
+                let halves = if v4 {
+                    ["0.0.0.0/1", "128.0.0.0/1"]
+                } else {
+                    ["::/1", "8000::/1"]
+                };
+                for net in halves {
+                    assert_eq!(
+                        local.next(),
+                        Some((net.parse().unwrap(), RuleAction::Goto(BYPASS_PRIORITY)))
+                    );
+                }
+                assert!(local.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn strict_route_unconfigured_family_blocks_default_and_preserves_local_routes() {
         let cfg = Config {
             auto_route: true,
             strict_route: true,
             ..Config::default()
         };
-        let ops = plan_family_ops_for(&cfg, false, false, None, &[], &[], false, None);
+        let ops = plan_family_ops_for(&cfg, false, &[], None, &[], &[], false, None);
         assert!(ops.iter().any(|op| matches!(
             op,
             PlannedOp::Route(RouteSpec {
@@ -679,7 +773,7 @@ mod tests {
         let ops = plan_family_ops_for(
             &cfg,
             true,
-            true,
+            &[],
             Some(9),
             &excluded,
             &[(1000, 1000)],
@@ -697,22 +791,22 @@ mod tests {
         assert!(
             rules
                 .iter()
-                .any(|r| { r.priority == ANDROID_BYPASS_PRIORITY && r.action == RuleAction::Nop })
+                .any(|r| { r.priority == BYPASS_PRIORITY && r.action == RuleAction::Nop })
         );
         assert!(rules.iter().any(|r| {
             r.priority == EXCLUDE_ADDR_PRIORITY
                 && r.dst == Some("10.0.0.0/8".parse().unwrap())
-                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+                && r.action == RuleAction::Goto(BYPASS_PRIORITY)
         }));
         assert!(rules.iter().any(|r| {
             r.priority == EXCLUDE_IFACE_PRIORITY
                 && r.iifname.as_deref() == Some("wlan0")
-                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+                && r.action == RuleAction::Goto(BYPASS_PRIORITY)
         }));
         assert!(rules.iter().any(|r| {
             r.priority == EXCLUDE_UID_PRIORITY
                 && r.uid_range == Some((1000, 1000))
-                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+                && r.action == RuleAction::Goto(BYPASS_PRIORITY)
         }));
         assert!(rules.iter().any(|r| {
             r.priority == SUPPRESS_PREFIXLEN_PRIORITY
@@ -801,7 +895,7 @@ mod tests {
                 let ops = plan_family_ops_for(
                     &cfg,
                     v4,
-                    true,
+                    &[],
                     Some(7),
                     &excluded,
                     &[(1000, 1000)],
@@ -843,7 +937,7 @@ mod tests {
                     assert!(rules.iter().any(|r| {
                         r.priority == EXCLUDE_ADDR_PRIORITY
                             && r.dst == Some(gw)
-                            && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+                            && r.action == RuleAction::Goto(BYPASS_PRIORITY)
                     }));
                 } else {
                     assert!(ops.iter().any(|op| matches!(

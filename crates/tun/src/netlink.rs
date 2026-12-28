@@ -66,6 +66,7 @@ const FR_ACT_NOP: u8 = 3;
 const FIB_RULE_INVERT: u32 = 0x0000_0002;
 
 const FRA_DST: u16 = 1;
+const FRA_SRC: u16 = 2;
 const FRA_IIFNAME: u16 = 3;
 const FRA_GOTO: u16 = 4;
 const FRA_PRIORITY: u16 = 6;
@@ -167,6 +168,7 @@ pub(crate) struct RuleSpec {
     pub family: u8,
     pub priority: u32,
     pub invert: bool,
+    pub src: Option<IpNet>,
     pub dst: Option<IpNet>,
     pub iifname: Option<String>,
     pub oifname: Option<String>,
@@ -267,7 +269,7 @@ impl NetlinkRoute {
         // struct fib_rule_hdr (12 bytes at offset 16..28)
         msg[16] = spec.family;
         msg[17] = spec.dst.map_or(0, |d| d.prefix_len());
-        msg[18] = 0; // src_len
+        msg[18] = spec.src.map_or(0, |s| s.prefix_len());
         msg[19] = 0; // tos
         let (table_hdr, action, table_attr, goto_attr) = match spec.action {
             RuleAction::Lookup(tbl) => (
@@ -285,10 +287,11 @@ impl NetlinkRoute {
         msg[24..28].copy_from_slice(&rule_flags.to_ne_bytes());
 
         put_attr_u32(&mut msg, FRA_PRIORITY, spec.priority);
-        if let Some(dst) = spec.dst {
-            match dst.addr() {
-                IpAddr::V4(v4) => put_attr(&mut msg, FRA_DST, &v4.octets()),
-                IpAddr::V6(v6) => put_attr(&mut msg, FRA_DST, &v6.octets()),
+        for (attr, prefix) in [(FRA_SRC, spec.src), (FRA_DST, spec.dst)] {
+            let Some(net) = prefix else { continue };
+            match net.addr() {
+                IpAddr::V4(v4) => put_attr(&mut msg, attr, &v4.octets()),
+                IpAddr::V6(v6) => put_attr(&mut msg, attr, &v6.octets()),
             }
         }
         if let Some(iif) = &spec.iifname {

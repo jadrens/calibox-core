@@ -460,6 +460,25 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         "expected IPv6 not dport 53 rule, got:\n{rules_v6}"
     );
 
+    // The same remote peer can be an outbound target or an inbound client.
+    // Source selection must survive a second lookup, including marked sockets.
+    for (peer, physical, tun) in [
+        ("198.51.100.7", "172.31.1.2", "172.19.0.1"),
+        ("2001:db8::7", "fd25:a07c:6a30::2", "fd00:19::1"),
+    ] {
+        for (args, dev) in [
+            (&[][..], "calibox0"),
+            (&["from", tun], "calibox0"),
+            (&["from", physical], "lan_dns0"),
+            (&["from", tun, "mark", "7001"], "lan_dns0"),
+        ] {
+            let mut query = vec!["route", "get", peer];
+            query.extend_from_slice(args);
+            let route = cmd_out("ip", &query);
+            assert!(route.contains(&format!("dev {dev}")), "{query:?}: {route}");
+        }
+    }
+
     let v4_udp53 = cmd_out(
         "ip",
         &[

@@ -170,8 +170,11 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | Same → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
 | `8798` | `lookup main suppress_prefixlength 0`, with `not dport 53` if `hijack-dns` is on | `lookup main` and `lookup local_network`, both with `suppress_prefixlength 0` |
+| `8799` | Local traffic with a selected non-TUN source skips to 8801 | — |
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
-| `8801` | Reserved | `nop` |
+| `8801` | `nop` | `nop` |
+
+- Linux installs 8799 only for families with a TUN address. Replies from local services and sockets explicitly bound to a non-TUN source follow host routing. Forwarded packets, initial lookups without a source and packets sourced from a TUN address still reach the mark check at 8800. The separate nftables redirect policy is unchanged.
 
 - `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. When `allow-lan` is off, `output` redirects local host traffic while `prerouting` only redirects traffic from `device` and `include-interface` (the listener stays on the unspecified address so connections rewritten to the TUN or bridge interface address can reach it, and direct un-redirected connections are dropped); enabling `allow-lan` opens `prerouting` to other non-excluded interfaces. The `dns.fake-ip` ranges are never excluded.
 - With `auto-route-lan: true`, the rule with priority `8798` is left out.

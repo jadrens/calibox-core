@@ -172,8 +172,11 @@ proxy:
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | 同左 → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
 | `8798` | `lookup main suppress_prefixlength 0`，启用 `hijack-dns` 时附加 `not dport 53` | `lookup main` 和 `lookup local_network`，均为 `suppress_prefixlength 0` |
+| `8799` | 本机已选定非 TUN 源地址时跳转到 8801 | — |
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
-| `8801` | 保留 | `nop` |
+| `8801` | `nop` | `nop` |
+
+- Linux 仅在已配置 TUN 地址的地址族上安装 8799．本机入站服务的回包沿用主机路由，主动绑定其他本机源地址的连接也会跳过表 2026．未选源、以 TUN 地址为源以及转发的流量仍受 8800 的标记检查．此规则不改变独立的 nftables 透明重定向．
 
 - `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．未开启 `allow-lan` 时，`output` 链重定向本机发出的流量，`prerouting` 链只重定向来自 `device` 和 `include-interface` 所列网卡的流量（监听器绑定通配地址以接收改写到 TUN 或网桥接口地址的连接，未经过重定向的直连会被丢弃）；开启 `allow-lan` 后，`prerouting` 链才会接管其余非豁免网卡的转发流量．`dns.fake-ip` 网段始终不会被排除．
 - `auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
