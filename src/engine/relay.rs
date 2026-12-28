@@ -271,7 +271,7 @@ impl Handler for Engine {
         if !self.perf.linux.tcp_splice {
             return None;
         }
-        crate::stats::direct_tcp_if(stream, |name| self.direct_nodes.contains(name))
+        crate::stats::direct_tcp_if(stream, |_| true)
     }
 
     fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
@@ -383,8 +383,18 @@ impl Handler for Engine {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn relay_tcp(
         &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        reply: calibox_transport::TcpReply<'_>,
+    ) -> Result<()> {
+        self.relay_tcp_with_prefix(client, flow, &[], reply).await
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn relay_tcp_with_prefix(
+        &self,
         mut client: tokio::net::TcpStream,
         mut flow: Flow,
+        initial: &[u8],
         reply: calibox_transport::TcpReply<'_>,
     ) -> Result<()> {
         use crate::pipeline::{StageOutcome, TcpInterceptStage, TcpPreStage, TcpTransportStage};
@@ -400,8 +410,9 @@ impl Handler for Engine {
             }
         };
         if account.as_ref().is_some_and(|a| !a.is_unlimited()) || self.intercepts_dns(&flow) {
+            let before_reply = !reply.ok.is_empty() && initial.is_empty();
             let opened = tokio::select! {
-                () = calibox_transport::splice::wait_client_abort(&client, !reply.ok.is_empty()) => {
+                () = calibox_transport::splice::wait_client_abort(&client, before_reply) => {
                     return Ok(());
                 }
                 res = self.open_tcp(flow) => res,
@@ -418,8 +429,19 @@ impl Handler for Engine {
             if !reply.ok.is_empty() {
                 client.write_all(reply.ok).await?;
             }
+            if !initial.is_empty() {
+                if let Err(err) = async {
+                    upstream.write_all(initial).await?;
+                    upstream.flush().await
+                }
+                .await
+                {
+                    let _ = client.set_zero_linger();
+                    return Err(err.into());
+                }
+            }
             let buf = self.relay_buffer_size;
-            close
+            if let Some(Err(err)) = close
                 .run_until_cancelled(calibox_transport::relay::copy_bidirectional_with_sizes(
                     &mut client,
                     &mut upstream,
@@ -427,7 +449,10 @@ impl Handler for Engine {
                     buf,
                 ))
                 .await
-                .transpose()?;
+            {
+                let _ = client.set_zero_linger();
+                return Err(err.into());
+            }
             return Ok(());
         }
         let pipe = self.pipeline.load();
@@ -443,22 +468,32 @@ impl Handler for Engine {
         };
         let close = self.flow_close_token();
         let mut reply_sent = false;
-        let mut prefix = Vec::new();
+        let mut prefix = initial.to_vec();
         let mut sniffed = None;
         let mut on_demand = None;
         for stage in pipe.tcp_pre_dispatch {
             match stage {
                 TcpPreStage::Sniff => {
                     if let Some(plan) = dispatcher.tcp_plan(&flow, &pre) {
-                        if !reply.ok.is_empty() {
-                            client.write_all(reply.ok).await?;
-                            reply_sent = true;
-                        }
-                        let (buf, res) =
-                            crate::sniff::sniff_tcp_prefix(&mut client, &self.sniffer, &plan)
+                        let pre_status =
+                            (!prefix.is_empty()).then(|| self.sniffer.sniff_tcp(plan, &prefix));
+                        match pre_status {
+                            Some(calibox_sniffer::SniffStatus::Matched(res)) => sniffed = Some(res),
+                            Some(calibox_sniffer::SniffStatus::NotMatched) => sniffed = None,
+                            None | Some(calibox_sniffer::SniffStatus::NeedMore) => {
+                                if !reply.ok.is_empty() {
+                                    client.write_all(reply.ok).await?;
+                                    reply_sent = true;
+                                }
+                                sniffed = crate::sniff::sniff_tcp_prefix_into(
+                                    &mut client,
+                                    &self.sniffer,
+                                    &plan,
+                                    &mut prefix,
+                                )
                                 .await?;
-                        prefix = buf;
-                        sniffed = res;
+                            }
+                        }
                     } else {
                         on_demand = dispatcher.tcp_detection(&flow, &pre);
                     }
@@ -468,14 +503,18 @@ impl Handler for Engine {
         let detection = on_demand.map(|plan| -> Detection<'_> {
             let (client, prefix, reply_sent) = (&mut client, &mut prefix, &mut reply_sent);
             Detection::new(plan.domain(), async move {
+                if !prefix.is_empty() {
+                    match self.sniffer.sniff_tcp(plan, prefix) {
+                        calibox_sniffer::SniffStatus::Matched(res) => return Ok(Some(res)),
+                        calibox_sniffer::SniffStatus::NotMatched => return Ok(None),
+                        calibox_sniffer::SniffStatus::NeedMore => {}
+                    }
+                }
                 if !reply.ok.is_empty() {
                     client.write_all(reply.ok).await?;
                     *reply_sent = true;
                 }
-                let found;
-                (*prefix, found) =
-                    crate::sniff::sniff_tcp_prefix(client, &self.sniffer, &plan).await?;
-                Ok(found)
+                crate::sniff::sniff_tcp_prefix_into(client, &self.sniffer, &plan, prefix).await
             })
         });
         let charged = dispatcher
@@ -611,7 +650,7 @@ impl Handler for Engine {
                 let c = client.as_mut().expect("client available");
                 let f = flow.take().expect("flow available");
                 let n = node.take().expect("node available");
-                let before_reply = !pending_reply.ok.is_empty();
+                let before_reply = !pending_reply.ok.is_empty() && prefix.is_empty();
                 let connect_res = tokio::select! {
                     () = close.cancelled() => return Ok(()),
                     () = calibox_transport::splice::wait_client_abort(&*c, before_reply) => {
@@ -644,8 +683,15 @@ impl Handler for Engine {
                     pending_reply = calibox_transport::TcpReply::default();
                 }
                 if !prefix.is_empty() {
-                    connected.write_all(&prefix).await?;
-                    connected.flush().await?;
+                    if let Err(err) = async {
+                        connected.write_all(&prefix).await?;
+                        connected.flush().await
+                    }
+                    .await
+                    {
+                        let _ = c.set_zero_linger();
+                        return Err(err.into());
+                    }
                     if let Some(m) = meter.as_ref() {
                         m.upload(prefix.len());
                     }
@@ -691,16 +737,46 @@ impl Handler for Engine {
                     }
                 }
                 TcpTransportStage::DirectSplice => {
-                    // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
                     let c = client.as_mut().expect("client available");
                     let up = upstream.as_mut().expect("upstream connected");
-                    if is_direct
-                        && let Some(raw_up) = ((*up).as_mut() as &mut dyn std::any::Any)
-                            .downcast_mut::<tokio::net::TcpStream>()
+                    let raw_up: Option<&tokio::net::TcpStream> = if let Some(prefixed) =
+                        ((*up).as_mut() as &mut dyn std::any::Any)
+                            .downcast_mut::<calibox_transport::relay::PrefixedTcpStream>()
                     {
-                        tracing::debug!("client DIRECT TCP splice");
+                        while !prefixed.pending().is_empty() {
+                            let Some(res) =
+                                close.run_until_cancelled(c.write(prefixed.pending())).await
+                            else {
+                                let _ = c.set_zero_linger();
+                                return Ok(());
+                            };
+                            let n = match res {
+                                Ok(0) => {
+                                    let _ = c.set_zero_linger();
+                                    return Err(std::io::Error::from(
+                                        std::io::ErrorKind::WriteZero,
+                                    )
+                                    .into());
+                                }
+                                Ok(n) => n,
+                                Err(err) => {
+                                    let _ = c.set_zero_linger();
+                                    return Err(err.into());
+                                }
+                            };
+                            prefixed.consume(n);
+                            if let Some(m) = meter.as_ref() {
+                                m.download(n);
+                            }
+                        }
+                        Some(prefixed.inner())
+                    } else {
+                        ((*up).as_ref() as &dyn std::any::Any)
+                            .downcast_ref::<tokio::net::TcpStream>()
+                    };
+                    if let Some(up_ref) = raw_up {
+                        tracing::debug!("client raw TCP splice");
                         let c_ref: &tokio::net::TcpStream = &*c;
-                        let up_ref: &tokio::net::TcpStream = &*raw_up;
                         let cap = self.splice_pipe_size;
                         let spliced = match meter.as_ref() {
                             Some(m) => {
@@ -733,10 +809,13 @@ impl Handler for Engine {
                         let Some(res) = spliced else {
                             return Ok(());
                         };
-                        if res?.is_some() {
-                            StageOutcome::Handled
-                        } else {
-                            StageOutcome::Continue
+                        match res {
+                            Ok(Some(_)) => StageOutcome::Handled,
+                            Ok(None) => StageOutcome::Continue,
+                            Err(err) => {
+                                let _ = c.set_zero_linger();
+                                return Err(err.into());
+                            }
                         }
                     } else {
                         StageOutcome::Continue
@@ -751,7 +830,7 @@ impl Handler for Engine {
                         None => up,
                     };
                     let buf = self.relay_buffer_size;
-                    close
+                    if let Some(Err(err)) = close
                         .run_until_cancelled(
                             calibox_transport::relay::copy_bidirectional_with_sizes(
                                 &mut c,
@@ -761,7 +840,10 @@ impl Handler for Engine {
                             ),
                         )
                         .await
-                        .transpose()?;
+                    {
+                        let _ = c.set_zero_linger();
+                        return Err(err.into());
+                    }
                     StageOutcome::Handled
                 }
             };

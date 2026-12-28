@@ -925,7 +925,6 @@ impl Dispatcher {
             close.clone(),
             crate::stats::ConnChainsHandle::default(),
         );
-        let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
         let leaf = decision.chains[0].clone();
         let user_name = decision.user_name.clone();
         let node = self.tcp_outbound(&decision);
@@ -933,13 +932,14 @@ impl Dispatcher {
             .dial_tcp_node(&*node, flow.clone(), &leaf, &close)
             .await?
             .context("TCP connection cancelled")?;
+        let is_raw_tcp = (stream.as_ref() as &dyn std::any::Any).is::<tokio::net::TcpStream>();
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
                 let guard = a.enter_unlimited_opt();
-                (stream, guard, is_direct_node)
+                (stream, guard, is_raw_tcp)
             }
             Some(a) => (a.stream(stream), None, false),
-            None => (stream, None, is_direct_node),
+            None => (stream, None, is_raw_tcp),
         };
         let wrapped = self.stats.wrap_tcp_for_flow(
             stream,

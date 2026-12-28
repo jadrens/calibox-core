@@ -110,14 +110,15 @@ impl Session {
         timeout(HANDSHAKE, self.handler.open_tcp(self.flow(target))).await?
     }
 
-    async fn relay_tcp(
+    async fn relay_tcp_with_prefix(
         &self,
         socket: TcpStream,
         target: Target,
+        prefix: &[u8],
         reply: calibox_transport::TcpReply<'_>,
     ) -> Result<()> {
         self.handler
-            .relay_tcp(socket, self.flow(target), reply)
+            .relay_tcp_with_prefix(socket, self.flow(target), prefix, reply)
             .await
     }
 }
@@ -211,6 +212,7 @@ async fn serve_mixed(socket: TcpStream, session: Session) -> Result<()> {
 
 pub struct Outbound {
     config: Proxy,
+    auth_basic: Option<Arc<str>>,
     tls: Option<tls::Client>,
     upstream: Upstream,
 }
@@ -226,6 +228,13 @@ impl Outbound {
             "missing proxy address"
         );
         validate(config.protocol, config.auth.as_ref(), config.tls.is_some())?;
+        let auth_basic = match config.protocol {
+            Protocol::Http | Protocol::Https => config
+                .auth
+                .as_ref()
+                .map(|a| Arc::from(http::credentials(a))),
+            _ => None,
+        };
         let tls = if config.protocol == Protocol::Https {
             Some(tls::Client::new(&config.server, config.tls.as_ref())?)
         } else {
@@ -233,6 +242,7 @@ impl Outbound {
         };
         Ok(Self {
             config,
+            auth_basic,
             tls,
             upstream: Upstream::default(),
         })
@@ -253,14 +263,28 @@ impl Handler for Outbound {
             let options = ConnectOptions::default();
             let socket = self.upstream.tcp(server, port, &options).await?;
             let auth = self.config.auth.as_ref();
+            let basic = self.auth_basic.as_deref();
             match self.config.protocol {
                 Protocol::Socks5 => socks::connect(socket, auth, flow).await,
-                Protocol::Http | Protocol::Https => {
-                    let stream: Stream = match &self.tls {
-                        Some(client) => client.connect(socket).await?,
-                        None => socket,
-                    };
-                    http::connect(stream, auth, flow).await
+                Protocol::Http => match calibox_transport::relay::take_raw_tcp(socket) {
+                    Ok((tcp, initial)) => {
+                        let (tcp, rem) = http::connect_io(tcp, &initial, basic, &flow).await?;
+                        Ok(calibox_transport::relay::PrefixedStream::boxed(tcp, &rem))
+                    }
+                    Err(stream) => {
+                        let (stream, rem) = http::connect_io(stream, &[], basic, &flow).await?;
+                        Ok(calibox_transport::relay::PrefixedStream::wrap_stream(
+                            stream, &rem,
+                        ))
+                    }
+                },
+                Protocol::Https => {
+                    let client = self.tls.as_ref().context("missing HTTPS TLS client")?;
+                    let tls_stream = client.connect(socket).await?;
+                    let (tls_stream, rem) = http::connect_io(tls_stream, &[], basic, &flow).await?;
+                    Ok(calibox_transport::relay::PrefixedStream::boxed(
+                        tls_stream, &rem,
+                    ))
                 }
                 Protocol::Mixed => anyhow::bail!("mixed protocol is inbound-only"),
             }

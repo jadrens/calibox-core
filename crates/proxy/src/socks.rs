@@ -18,38 +18,38 @@ const CONNECT: u8 = 1;
 const UDP_ASSOCIATE: u8 = 3;
 
 struct HandshakeBuf {
-    buf: [u8; 544],
+    buf: Vec<u8>,
     head: usize,
-    tail: usize,
 }
 
 impl HandshakeBuf {
     fn new() -> Self {
         Self {
-            buf: [0u8; 544],
+            buf: Vec::with_capacity(1024),
             head: 0,
-            tail: 0,
         }
     }
 
+    fn with_initial(buf: Vec<u8>) -> Self {
+        Self { buf, head: 0 }
+    }
+
     async fn ensure<R: AsyncRead + Unpin>(&mut self, reader: &mut R, need: usize) -> Result<&[u8]> {
-        if self.tail - self.head < need {
-            if self.head > 0 && self.head + need > self.buf.len() {
-                self.buf.copy_within(self.head..self.tail, 0);
-                self.tail -= self.head;
+        ensure!(need <= 544, "SOCKS5 header too large");
+        while self.buf.len() - self.head < need {
+            if self.head > 0 {
+                self.buf.copy_within(self.head.., 0);
+                let new_len = self.buf.len() - self.head;
+                self.buf.truncate(new_len);
                 self.head = 0;
             }
-            ensure!(
-                self.head + need <= self.buf.len(),
-                "SOCKS5 header too large"
-            );
-            while self.tail - self.head < need {
-                let n = reader.read(&mut self.buf[self.tail..]).await?;
-                if n == 0 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-                }
-                self.tail += n;
+            let old_len = self.buf.len();
+            self.buf.resize((old_len + 512).max(1024), 0);
+            let n = reader.read(&mut self.buf[old_len..]).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
+            self.buf.truncate(old_len + n);
         }
         Ok(&self.buf[self.head..self.head + need])
     }
@@ -61,7 +61,7 @@ impl HandshakeBuf {
 
     #[inline]
     fn remainder(&self) -> &[u8] {
-        &self.buf[self.head..self.tail]
+        &self.buf[self.head..]
     }
 }
 
@@ -176,36 +176,14 @@ pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
         CONNECT if target.port != 0 => {
             const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             const ERR: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
-            if hb.remainder().is_empty() {
-                session
-                    .relay_tcp(
-                        socket,
-                        target,
-                        calibox_transport::TcpReply { ok: &OK, err: &ERR },
-                    )
-                    .await
-            } else {
-                let (mut upstream, close) = match session.connect(target).await {
-                    Ok(s) => s,
-                    Err(error) => {
-                        let _ = socket.write_all(&ERR).await;
-                        return Err(error);
-                    }
-                };
-                socket.write_all(&OK).await?;
-                upstream.write_all(hb.remainder()).await?;
-                upstream.flush().await?;
-                close
-                    .run_until_cancelled(calibox_transport::relay::copy_bidirectional_with_sizes(
-                        &mut socket,
-                        &mut upstream,
-                        65536,
-                        65536,
-                    ))
-                    .await
-                    .transpose()?;
-                Ok(())
-            }
+            session
+                .relay_tcp_with_prefix(
+                    socket,
+                    target,
+                    hb.remainder(),
+                    calibox_transport::TcpReply { ok: &OK, err: &ERR },
+                )
+                .await
         }
         UDP_ASSOCIATE => udp::serve(socket, session, target.port).await,
         CONNECT => reply(&mut socket, 1, None).await,
@@ -213,39 +191,100 @@ pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
     }
 }
 
-async fn command(
-    socket: &mut Stream,
+async fn command_buffered<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut S,
+    hb: &mut HandshakeBuf,
     auth: Option<&Auth>,
     cmd: u8,
     target: &Target,
 ) -> Result<Target> {
     let method = if auth.is_some() { 2 } else { 0 };
     socket.write_all(&[5, 1, method]).await?;
-    let mut response = [0; 2];
-    socket.read_exact(&mut response).await?;
+    socket.flush().await?;
+    let response = hb.ensure(socket, 2).await?;
     ensure!(response == [5, method], "SOCKS5 method rejected");
+    hb.consume(2);
     if let Some(auth) = auth {
-        let mut bytes = vec![1, auth.username.len() as u8];
-        bytes.extend(auth.username.as_bytes());
-        bytes.push(auth.password.len() as u8);
-        bytes.extend(auth.password.as_bytes());
-        socket.write_all(&bytes).await?;
-        socket.read_exact(&mut response).await?;
-        ensure!(response == [1, 0], "SOCKS5 authentication rejected");
+        let ulen = auth.username.len();
+        let plen = auth.password.len();
+        ensure!(
+            (1..=255).contains(&ulen) && (1..=255).contains(&plen),
+            "invalid SOCKS5 credentials length"
+        );
+        let mut frame = [0u8; 515];
+        frame[0] = 1;
+        frame[1] = ulen as u8;
+        frame[2..2 + ulen].copy_from_slice(auth.username.as_bytes());
+        frame[2 + ulen] = plen as u8;
+        frame[3 + ulen..3 + ulen + plen].copy_from_slice(auth.password.as_bytes());
+        let write_res = async {
+            socket.write_all(&frame[..3 + ulen + plen]).await?;
+            socket.flush().await
+        }
+        .await;
+        frame[..3 + ulen + plen].fill(0);
+        write_res?;
+        let auth_resp = hb.ensure(socket, 2).await?;
+        ensure!(auth_resp == [1, 0], "SOCKS5 authentication rejected");
+        hb.consume(2);
     }
-    let mut bytes = vec![5, cmd, 0];
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(&[5, cmd, 0]);
     AddressFormat::SOCKS.put(&mut bytes, target)?;
     socket.write_all(&bytes).await?;
-    let mut header = [0; 3];
-    socket.read_exact(&mut header).await?;
+    socket.flush().await?;
+    let header = hb.ensure(socket, 3).await?;
     ensure!(header[0] == 5 && header[2] == 0, "invalid SOCKS5 reply");
     ensure!(header[1] == 0, "SOCKS5 command failed (REP={})", header[1]);
-    read_target(socket).await
+    let head4 = hb.ensure(socket, 4).await?;
+    let total = match head4[3] {
+        1 => 4 + 4 + 2,
+        4 => 4 + 16 + 2,
+        3 => {
+            let h5 = hb.ensure(socket, 5).await?;
+            4 + 1 + usize::from(h5[4]) + 2
+        }
+        other => bail!("invalid address type {other}"),
+    };
+    let raw = hb.ensure(socket, total).await?;
+    let (bound, rest) = AddressFormat::SOCKS
+        .split(&raw[3..total])?
+        .ok_or_else(|| anyhow::anyhow!("truncated SOCKS5 target"))?;
+    debug_assert!(rest.is_empty());
+    ensure!(!bound.host.is_empty(), "empty SOCKS5 host name");
+    hb.consume(total);
+    Ok(bound)
 }
 
-pub async fn connect(mut socket: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
-    command(&mut socket, auth, CONNECT, &flow.target).await?;
-    Ok(socket)
+pub(super) async fn command(
+    socket: &mut Stream,
+    auth: Option<&Auth>,
+    cmd: u8,
+    target: &Target,
+) -> Result<Target> {
+    let mut hb = HandshakeBuf::new();
+    command_buffered(socket, &mut hb, auth, cmd, target).await
+}
+
+pub async fn connect(socket: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
+    match calibox_transport::relay::take_raw_tcp(socket) {
+        Ok((mut tcp, initial)) => {
+            let mut hb = HandshakeBuf::with_initial(initial);
+            command_buffered(&mut tcp, &mut hb, auth, CONNECT, &flow.target).await?;
+            Ok(calibox_transport::relay::PrefixedStream::boxed(
+                tcp,
+                hb.remainder(),
+            ))
+        }
+        Err(mut stream) => {
+            let mut hb = HandshakeBuf::new();
+            command_buffered(&mut stream, &mut hb, auth, CONNECT, &flow.target).await?;
+            Ok(calibox_transport::relay::PrefixedStream::wrap_stream(
+                stream,
+                hb.remainder(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

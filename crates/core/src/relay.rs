@@ -261,6 +261,136 @@ where
     .await
 }
 
+pub struct PrefixedStream<S> {
+    inner: S,
+    prefix: Box<[u8]>,
+    pos: usize,
+}
+
+pub type PrefixedTcpStream = PrefixedStream<tokio::net::TcpStream>;
+
+impl<S> PrefixedStream<S> {
+    pub fn new(inner: S, prefix: impl Into<Box<[u8]>>) -> Self {
+        Self {
+            inner,
+            prefix: prefix.into(),
+            pos: 0,
+        }
+    }
+
+    pub fn boxed(inner: S, prefix: &[u8]) -> crate::Stream
+    where
+        S: crate::Io,
+    {
+        if prefix.is_empty() {
+            Box::new(inner)
+        } else {
+            Box::new(Self::new(inner, prefix.to_vec().into_boxed_slice()))
+        }
+    }
+
+    #[inline]
+    pub fn pending(&self) -> &[u8] {
+        &self.prefix[self.pos..]
+    }
+
+    #[inline]
+    pub fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.prefix.len());
+        if self.pos >= self.prefix.len() {
+            self.prefix = Box::default();
+            self.pos = 0;
+        }
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn into_parts(self) -> (S, Vec<u8>) {
+        (self.inner, self.prefix[self.pos..].to_vec())
+    }
+}
+
+impl PrefixedStream<crate::Stream> {
+    pub fn wrap_stream(stream: crate::Stream, prefix: &[u8]) -> crate::Stream {
+        if prefix.is_empty() {
+            stream
+        } else {
+            Box::new(Self::new(stream, prefix.to_vec().into_boxed_slice()))
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let rem = &this.prefix[this.pos..];
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            this.consume(take);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+fn take_as<T: crate::Io>(stream: crate::Stream) -> Result<T, crate::Stream> {
+    if (stream.as_ref() as &dyn std::any::Any).is::<T>() {
+        Ok(*(stream as Box<dyn std::any::Any>)
+            .downcast::<T>()
+            .expect("checked type"))
+    } else {
+        Err(stream)
+    }
+}
+
+pub fn take_raw_tcp(
+    stream: crate::Stream,
+) -> Result<(tokio::net::TcpStream, Vec<u8>), crate::Stream> {
+    let stream = match take_as::<tokio::net::TcpStream>(stream) {
+        Ok(tcp) => return Ok((tcp, Vec::new())),
+        Err(stream) => stream,
+    };
+    take_as::<PrefixedTcpStream>(stream).map(PrefixedTcpStream::into_parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

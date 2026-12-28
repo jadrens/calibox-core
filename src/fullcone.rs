@@ -33,6 +33,17 @@ impl Handler for PacketHandler {
     ) -> Result<()> {
         self.engine.relay_tcp(client, flow, reply).await
     }
+    async fn relay_tcp_with_prefix(
+        &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: calibox_transport::TcpReply<'_>,
+    ) -> Result<()> {
+        self.engine
+            .relay_tcp_with_prefix(client, flow, prefix, reply)
+            .await
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn direct_tcp<'a>(
         &self,

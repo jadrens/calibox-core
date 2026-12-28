@@ -928,6 +928,7 @@ dependencies = [
  "calibox-link",
  "calibox-transport",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "rcgen 0.13.2",

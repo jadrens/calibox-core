@@ -215,6 +215,17 @@ impl Handler for Tagged {
     async fn relay_tcp(&self, client: TcpStream, flow: Flow, reply: TcpReply<'_>) -> Result<()> {
         self.handler.relay_tcp(client, self.tag(flow), reply).await
     }
+    async fn relay_tcp_with_prefix(
+        &self,
+        client: TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: TcpReply<'_>,
+    ) -> Result<()> {
+        self.handler
+            .relay_tcp_with_prefix(client, self.tag(flow), prefix, reply)
+            .await
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn direct_tcp<'a>(&self, stream: &'a mut Stream) -> Option<splice::Direct<'a>> {
         self.handler.direct_tcp(stream)
