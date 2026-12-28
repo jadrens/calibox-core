@@ -2877,11 +2877,17 @@ route: ['MATCH,ftcp-tls-out']
         assert!(!ob.is_adtp_ftcp_tls());
         for key in ["sni", "target", "ftcp-mode"] {
             assert!(
-                ib.option_in(&["transport", "config", key]).is_none(),
+                ib.option("transport")
+                    .and_then(|t| t.get("config"))
+                    .and_then(|c| c.get(key))
+                    .is_none(),
                 "{key}"
             );
             assert!(
-                ob.option_in(&["transport", "config", key]).is_none(),
+                ob.option("transport")
+                    .and_then(|t| t.get("config"))
+                    .and_then(|c| c.get(key))
+                    .is_none(),
                 "{key}"
             );
         }

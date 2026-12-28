@@ -1184,7 +1184,7 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
     let (closed_ok_tx, closed_ok_rx) = tokio::sync::oneshot::channel::<()>();
 
     joined(
-        &wire,
+        &wire.clone(),
         move |ready| async move {
             let target_addr = spawn_tls13_target_in_current_netns(target_cert, target_key);
             let listener = AdtpListener::bind(tls_server_cfg("[::]:4433", target_addr))
@@ -1393,7 +1393,7 @@ fn ftcp_tls_survives_five_percent_packet_loss_without_rst_or_socket_leak() {
     let (closed_ok_tx, closed_ok_rx) = tokio::sync::oneshot::channel::<()>();
 
     joined(
-        &wire,
+        &wire.clone(),
         move |ready| async move {
             let target_addr = spawn_tls13_target_in_current_netns(target_cert, target_key);
             let listener = AdtpListener::bind(tls_server_cfg("0.0.0.0:4433", target_addr))

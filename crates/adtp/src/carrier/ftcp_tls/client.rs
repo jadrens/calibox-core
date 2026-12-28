@@ -945,9 +945,22 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
             .iter()
             .map(|(h, w, p)| (*h, *w, p.as_slice()))
             .collect();
-        self.inner
-            .try_send_raw_segments(&refs)
-            .map_err(|_| one_by_one())
+        match self.inner.try_send_raw_segments(&refs) {
+            Ok(sent) => {
+                if sent < count {
+                    let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
+                    let mut flow = self.flow.lock().unwrap();
+                    flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                }
+                Ok(sent)
+            }
+            Err(_) => {
+                let unsent: u32 = built.iter().map(|(_, _, r)| r.len() as u32).sum();
+                let mut flow = self.flow.lock().unwrap();
+                flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                Err(one_by_one())
+            }
+        }
     }
 
     fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {

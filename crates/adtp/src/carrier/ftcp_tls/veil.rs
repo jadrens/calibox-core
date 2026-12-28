@@ -547,14 +547,14 @@ mod tests {
         if let Some(DecodedApp::Packet(unmasked_wrong)) =
             wrong_veil.decode_app_body(&mut wrong_body, None)
         {
-            assert!(open_short_packet(unmasked_wrong, &keys, 41).is_err());
+            assert!(open_short_packet(&keys, 41, unmasked_wrong).is_err());
         }
 
         // Right PSK recovers the exact ADTP packet byte-for-byte.
         let mut body = rec[5..].to_vec();
         let decoded = server_veil.decode_app_body(&mut body, None).unwrap();
         assert_eq!(decoded, DecodedApp::Packet(adtp_short.as_slice()));
-        let (_, plain) = open_short_packet(&body, &keys, 41).unwrap();
+        let (_, _, plain) = open_short_packet(&keys, 41, &body).unwrap();
         assert_eq!(&plain, b"hello adtp-ftcp-tls");
 
         // 2. 0-RTT EarlyData packet (`ext == 0`) also takes the zero-overhead fast path.
@@ -711,7 +711,7 @@ mod tests {
         tampered[last] ^= 0x80;
         if let Some(DecodedApp::Packet(unmasked)) = server_veil.decode_app_body(&mut tampered, None)
         {
-            assert!(open_short_packet(unmasked, &keys, 0).is_err());
+            assert!(open_short_packet(&keys, 0, unmasked).is_err());
         }
 
         // Tampered sealed control packet fails AEAD and returns None.

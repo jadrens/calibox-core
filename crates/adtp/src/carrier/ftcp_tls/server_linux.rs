@@ -62,8 +62,9 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RELAY_MAX_LIFETIME: Duration = Duration::from_secs(300);
 const ADOPTED_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const CLOSING_DRAIN_WAIT: Duration = Duration::from_millis(250);
-const MAX_PENDING_RAW_SEGS: usize = 64;
-const MAX_QUEUED_TX_PKTS: usize = 64;
+const MAX_PENDING_RAW_SEGS: usize = 512;
+const MAX_QUEUED_TX_PKTS: usize = 512;
+const MAX_PRE_TAKEOVER_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const PEEK_BUF_CAP: usize = TLS_RECORD_HDR_LEN + TLS_MAX_CIPHERTEXT_LEN;
 
 // Stable Linux UAPI `<linux/tcp.h>` constants for `TCP_REPAIR`.
@@ -274,9 +275,10 @@ impl ServerShared {
             match peers.get_mut(&src) {
                 None => return,
                 Some(PeerEntry::Pending(pending)) => {
-                    if pending.early_raw_segs.len() < MAX_PENDING_RAW_SEGS
-                        && (!payload.is_empty() || seg.tcp.flags & (FIN | RST) != 0)
-                    {
+                    if !payload.is_empty() || seg.tcp.flags & (FIN | RST) != 0 {
+                        if pending.early_raw_segs.len() >= MAX_PENDING_RAW_SEGS {
+                            pending.early_raw_segs.pop_front();
+                        }
                         pending.early_raw_segs.push_back((
                             seg.tcp.seq,
                             seg.tcp.flags,
@@ -558,9 +560,28 @@ impl FtcpTlsServerCarrier {
             .iter()
             .map(|(h, w, rec)| (encode_raw(h, *w, rec), rec.as_slice()))
             .collect();
-        self.shared
-            .send_raw_now(local_ip, dst, &encoded)
-            .map_err(|_| one_by_one())
+        match self.shared.send_raw_now(local_ip, dst, &encoded) {
+            Ok(sent) => {
+                if sent < count {
+                    let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
+                    if let Some(PeerEntry::Adopted(flow)) =
+                        self.shared.peers.lock().unwrap().get_mut(&dst)
+                    {
+                        flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                    }
+                }
+                Ok(sent)
+            }
+            Err(_) => {
+                let unsent: u32 = built.iter().map(|(_, _, r)| r.len() as u32).sum();
+                if let Some(PeerEntry::Adopted(flow)) =
+                    self.shared.peers.lock().unwrap().get_mut(&dst)
+                {
+                    flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                }
+                Err(one_by_one())
+            }
+        }
     }
 }
 
@@ -895,7 +916,7 @@ async fn handle_accepted_connection(
                 if Instant::now() >= takeover_deadline || poll_hup_or_err(fd) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::sleep(Duration::from_micros(250)).await;
             }
             Err(_) => return,
         }
@@ -1142,10 +1163,10 @@ fn drain_kernel_recv_before_repair(fd: RawFd) -> io::Result<Vec<u8>> {
             )
         };
         if n > 0 {
-            if out.len().saturating_add(n as usize) > 256 * 1024 {
+            if out.len().saturating_add(n as usize) > MAX_PRE_TAKEOVER_DRAIN_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "pre-takeover kernel recv queue exceeded 256 KiB cap",
+                    "pre-takeover kernel recv queue exceeded 16 MiB cap",
                 ));
             }
             out.extend_from_slice(&scratch[..n as usize]);

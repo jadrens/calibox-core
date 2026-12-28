@@ -2149,7 +2149,7 @@ route: ['MATCH,ftcp-tls-out']
     assert_eq!(cfg.inbounds[2].node.listen_networks(), (true, false));
     assert_eq!(
         cfg.outbounds[0].options["transport"]["config"]["ebpf-object"],
-        json!("/etc/calibox/./bpf/custom_mimic.o")
+        beside("/etc/calibox", "./bpf/custom_mimic.o")
     );
     cfg.settle_ftcp_modes(&Capabilities::all()).unwrap();
     assert_eq!(ftcp_modes(&cfg.inbounds[2].node), ["raw"]);
