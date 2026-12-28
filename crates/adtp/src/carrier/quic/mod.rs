@@ -609,7 +609,7 @@ pub(crate) fn fuzz_entry(data: &[u8]) {
     static CLIENT: OnceLock<client::Client> = OnceLock::new();
 
     const PSK: [u8; 32] = [0x5A; 32];
-    const DCID: Cid = *b"fuzzdcid";
+    const DCID: [u8; CID] = *b"fuzzdcid";
 
     let _ = packet::is_long(data);
     if let Some((dcid, scid)) = packet::connection_ids_of(data) {
@@ -685,9 +685,13 @@ pub(crate) fn fuzz_entry(data: &[u8]) {
     assert_eq!(&hidden[unhidden], sample);
 
     let mut short_sealed = Vec::new();
-    veil_c.put_sealed(&mut short_sealed, &DCID, &[], sample, 0);
+    veil_c.put_sealed(&mut short_sealed, &DCID, &DCID, &[], sample, 0);
     match veil_s.open_short(&mut short_sealed, CID) {
-        Some(veil::Short::Sealed(r)) => assert_eq!(&short_sealed[r], sample),
+        Some(veil::Short::Sealed(body)) => {
+            let body = &mut short_sealed[body];
+            let opened = veil_s.open(&DCID, body).expect("sealed short must open");
+            assert_eq!(&body[opened], sample);
+        }
         other => panic!("expected Short::Sealed roundtrip, got {other:?}"),
     }
     if sample.len() >= veil::MIN_DATA {
