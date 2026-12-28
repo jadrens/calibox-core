@@ -698,7 +698,7 @@ impl ConnDriver {
                         && !pacer_limited
                         && !*interval_hit_fc
                         && total_interval_pkts > 0
-                        && *interval_phys_lost.saturating_mul(3) < total_interval_pkts;
+                        && interval_phys_lost.saturating_mul(3) < total_interval_pkts;
                     let delivery_bps = if (app_limited || cwnd_limited_cold_start)
                         && *interval_max_sampler_bps > 0
                     {
