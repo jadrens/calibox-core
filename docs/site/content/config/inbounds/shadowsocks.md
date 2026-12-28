@@ -148,6 +148,19 @@ tag: inbounds
       <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server -->
+```
+
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022．两者字段相同，只有 `cipher` 的取值和 `password` 的格式不同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
 
 **`name`**: `string`
@@ -164,7 +177,7 @@ tag: inbounds
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp` 时只有 `raw` 支持该字段．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp` 或 `adtp-ftcp-tls` 时只有 `raw` 支持该字段．
 
 **`cipher`**: `string`
 

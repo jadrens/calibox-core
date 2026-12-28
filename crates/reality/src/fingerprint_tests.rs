@@ -304,3 +304,41 @@ fn only_implemented_names_are_accepted() {
         assert!(Fingerprint::parse(name).is_err(), "{name}");
     }
 }
+
+#[test]
+fn ech_slot_matches_chrome_layout_and_record_sizes() {
+    use crate::fingerprint::{CHROME_ECH_PAYLOAD_LENS, chrome_client_hello_ech_slot};
+
+    let random = [0x11; 32];
+    let sid = [0x22; 32];
+    let x25519 = [0x33; 32];
+    let mlkem = vec![0x44; 1184];
+
+    for len in CHROME_ECH_PAYLOAD_LENS {
+        let (mut hello, slot) =
+            chrome_client_hello_ech_slot(&random, &sid, &x25519, "www.example.com", &mlkem, len)
+                .unwrap();
+        assert_eq!(slot.len(), len);
+        assert!(hello[slot.clone()].iter().all(|&b| b == 0));
+        let fill: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+        hello[slot].copy_from_slice(&fill);
+
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        assert_eq!(record.len(), 1955 - 176 + len);
+        assert_chrome_layout(&record, b"\x00\x12\x00\x00\x0fwww.example.com");
+        let ech = parse(&record).body(0xfe0d).to_vec();
+        assert_eq!(&ech[42..], fill.as_slice());
+    }
+
+    assert!(
+        chrome_client_hello_ech_slot(&random, &sid, &x25519, "www.example.com", &mlkem, 160)
+            .is_err()
+    );
+    assert!(chrome_client_hello_ech_slot(&random, &sid, &x25519, "", &mlkem, 176).is_err());
+    assert!(
+        chrome_client_hello_ech_slot(&random, &sid, &x25519, "www.example.com", &[0; 32], 176)
+            .is_err()
+    );
+}

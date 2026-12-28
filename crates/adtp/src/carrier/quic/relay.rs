@@ -75,10 +75,18 @@ impl Target {
             port,
         })
     }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) const fn port(&self) -> u16 {
+        self.port
+    }
 }
 
 /// `address` leads back to the socket that listens on `listen`.
-fn is_listener(address: SocketAddr, listen: SocketAddr) -> bool {
+pub(crate) fn is_listener(address: SocketAddr, listen: SocketAddr) -> bool {
     let (ip, own) = (address.ip().to_canonical(), listen.ip().to_canonical());
     address.port() == listen.port()
         && (ip.is_unspecified()
@@ -87,7 +95,7 @@ fn is_listener(address: SocketAddr, listen: SocketAddr) -> bool {
 }
 
 /// How to reach the site at `ip`. The interface of the listener does not lead to this machine.
-fn bind_for(ip: IpAddr, bind: &BindOptions) -> BindOptions {
+pub(crate) fn bind_for(ip: IpAddr, bind: &BindOptions) -> BindOptions {
     let mut bind = bind.clone();
     if ip.to_canonical().is_loopback() || is_local_ip(ip) {
         bind.interface = None;

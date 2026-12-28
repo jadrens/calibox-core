@@ -58,6 +58,7 @@ impl Attempt {
         &self,
         pkt: &[u8],
         psk: Option<[u8; 32]>,
+        hybrid_secret: Option<&[u8; 64]>,
     ) -> Option<(ServerHello, DirectionKeys, DirectionKeys)> {
         let (hdr, hello) = open_server_hello(
             pkt,
@@ -77,12 +78,13 @@ impl Attempt {
             &pkt[..BASE_HDR_LEN],
             &pkt[BASE_HDR_LEN..],
         );
-        let keys = SessionKeys::derive(
+        let keys = SessionKeys::derive_with_hybrid(
             &psk?,
             &self.c_sk,
             &hello.server_ephemeral_pk,
             &transcript,
             hello.selected_cipher,
+            hybrid_secret,
         );
         Some((hello, keys.c2s_app, keys.s2c_app))
     }
@@ -210,10 +212,10 @@ impl PoolInner {
                         clock_offset_ms = retry.server_timestamp_ms as i64 - now_ms() as i64;
                     }
                     PacketType::Init if hdr.is_server_hello() => {
-                        let opened = attempts
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, a)| Some((i, a.open(pkt, config.psk)?)));
+                        let hybrid = carrier.handshake_secret(inbound.src);
+                        let opened = attempts.iter().enumerate().find_map(|(i, a)| {
+                            Some((i, a.open(pkt, config.psk, hybrid.as_ref())?))
+                        });
                         let Some((index, (server_hello, tx_keys, rx_keys))) = opened else {
                             continue;
                         };

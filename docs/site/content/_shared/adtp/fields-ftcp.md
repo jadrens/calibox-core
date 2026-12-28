@@ -1,6 +1,6 @@
 **`ftcp-mode`**: `string` | `string[]`
 
-用哪种方式收发 Fake-TCP 报文．默认为 `auto`．
+用哪种方式收发 Fake-TCP 报文．默认为 `auto`．`adtp-ftcp-tls` 的服务端仅支持 Linux 的 `raw`（`auto` 会自动选 `raw`，其他模式报错），客户端与 `adtp-ftcp` 相同．
 
 - `auto`：依次尝试 `raw`、`driver`、`tun`，使用第一种可用的．
 - `raw`、`driver` 或 `tun`：只用这一种，不可用时报错．

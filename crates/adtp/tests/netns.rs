@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use calibox_adtp::carrier::mimic::MimicCarrier;
 use calibox_adtp::{
-    AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig,
+    AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CarrierOptions, CipherSuite, ClientConfig,
+    ServerConfig,
 };
 use calibox_transport::ftcp::FtcpMode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -799,4 +800,66 @@ fn mimic_ebpf_tcx_and_xdp_over_real_kernel_veth_pair() {
         .await
         .expect("veth transfer timed out");
     });
+}
+
+#[test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and CAP_BPF"]
+fn mimic_ebpf_client_interoperates_with_raw_ftcp_tls_server() {
+    let wire = Arc::new(Wire::default());
+    joined(
+        &wire,
+        |ready| async move {
+            let dummy_target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let target_addr = dummy_target.local_addr().unwrap();
+            std::thread::spawn(move || {
+                while let Ok((s, _)) = dummy_target.accept() {
+                    drop(s);
+                }
+            });
+            let srv = ServerConfig {
+                listen_addr: "[::]:4433".parse().unwrap(),
+                psks: vec![[0x3c; 32]],
+                carrier: CarrierKind::FtcpTls,
+                target: Some(target_addr.to_string()),
+                ftcp_mode: FtcpMode::Raw.into(),
+                cipher: CipherSuite::ChaCha20Poly1305,
+                ..Default::default()
+            };
+            echo_server(srv, ready).await;
+        },
+        async {
+            let mut conns = Vec::new();
+            let mut pools = Vec::new();
+            for server in ["10.88.0.2:4433", "[fd88::2]:4433"] {
+                for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+                    let cli = ClientConfig {
+                        server_addr: server.parse().unwrap(),
+                        psk: Some([0x3c; 32]),
+                        carrier: CarrierKind::FtcpTls,
+                        sni: Some("www.example.com".to_owned()),
+                        ftcp_mode: FtcpMode::Driver.into(),
+                        driver_iface: Some("eth0".to_owned()),
+                        cipher: CipherSuite::ChaCha20Poly1305,
+                        mode,
+                        handshake_timeout_ms: 8_000,
+                        ..Default::default()
+                    };
+                    let pool = AdtpClientPool::new(cli).unwrap();
+                    let conn = pool.get_connection().await.unwrap();
+                    echo(&pool, 1 << 20, 88).await;
+                    conns.push(conn);
+                    pools.push(pool);
+                }
+            }
+            assert_eq!(wire.udp_on_port.load(Ordering::Relaxed), 0);
+            assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+            assert_eq!(wire.bad_ip_csum.load(Ordering::Relaxed), 0);
+            assert_eq!(wire.bad_tcp_csum.load(Ordering::Relaxed), 0);
+            for conn in conns {
+                conn.close(0, "done");
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(pools);
+        },
+    );
 }

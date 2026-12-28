@@ -26,7 +26,9 @@ use super::super::ftcp::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
 use super::RawCarrier;
 use super::nft::{RstGuard, RstScope};
-use crate::config::{AdtpMode, CarrierKind, CarrierOptions, ClientConfig, ServerConfig};
+use crate::config::{
+    AdtpMode, CarrierKind, CarrierOptions, CipherSuite, ClientConfig, ServerConfig,
+};
 use crate::engine::{AdtpClientPool, AdtpListener};
 use crate::error::AdtpError;
 
@@ -158,29 +160,59 @@ struct Wire {
     opened: Mutex<Option<Instant>>,
     syn_data: AtomicUsize,
     drop_syn_data: AtomicBool,
+    /// When `> 0`, drops every `loss_mod`-th non-SYN TCP segment on `PORT` (e.g. `20` => 5% loss).
+    loss_mod: AtomicUsize,
+    loss_seq: AtomicUsize,
+    tls_ch_seen: AtomicUsize,
+    tls_app_seen: AtomicUsize,
+    check_single_segment_app_records: AtomicBool,
+    bad_app_record_framing: AtomicUsize,
 }
 
 impl Wire {
     fn passes(&self, pkt: &[u8]) -> bool {
-        let at = match pkt.first().map(|b| b >> 4) {
-            Some(6) if pkt.get(6) == Some(&6) => 40,
+        let (at, pkt_end) = match pkt.first().map(|b| b >> 4) {
+            Some(6) if pkt.get(6) == Some(&6) && pkt.len() >= 40 => {
+                let plen = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+                (40, (40 + plen).min(pkt.len()))
+            }
             Some(4) => match parse_ipv4(pkt) {
-                Some((_, _, at)) => at,
+                Some((_, _, at)) => {
+                    let tot = usize::from(u16::from_be_bytes([pkt[2], pkt[3]])).min(pkt.len());
+                    (at, tot.max(at))
+                }
                 None => return true,
             },
             _ => return true,
         };
-        let Some(tcp) = parse_tcp(&pkt[at..]) else {
+        let Some(tcp) = parse_tcp(&pkt[at..pkt_end]) else {
             return true;
         };
         if tcp.flags & RST != 0 {
             self.rst.fetch_add(1, Ordering::Relaxed);
         }
+        let payload = &pkt[(at + tcp.header_len).min(pkt_end)..pkt_end];
+        if (tcp.src_port == PORT || tcp.dst_port == PORT) && payload.len() >= 5 {
+            if payload[0..3] == [0x16, 0x03, 0x01] {
+                self.tls_ch_seen.fetch_add(1, Ordering::Relaxed);
+            } else if payload[0..3] == [0x17, 0x03, 0x03] {
+                self.tls_app_seen.fetch_add(1, Ordering::Relaxed);
+                if self
+                    .check_single_segment_app_records
+                    .load(Ordering::Relaxed)
+                {
+                    let rlen = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+                    if 5 + rlen != payload.len() {
+                        self.bad_app_record_framing.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         let drops = match tcp.flags & (SYN | ACK) {
             SYN => {
                 self.syn.fetch_add(1, Ordering::Relaxed);
                 self.opened.lock().unwrap().get_or_insert_with(Instant::now);
-                let data = pkt.len() - at - tcp.header_len;
+                let data = payload.len();
                 self.syn_data.fetch_add(data, Ordering::Relaxed);
                 if data > 0 && self.drop_syn_data.load(Ordering::Relaxed) {
                     return false;
@@ -188,7 +220,16 @@ impl Wire {
                 &self.drop_syn
             }
             f if f == SYN | ACK => &self.drop_syn_ack,
-            _ => return true,
+            _ => {
+                let m = self.loss_mod.load(Ordering::Relaxed);
+                if m > 0 && (tcp.src_port == PORT || tcp.dst_port == PORT) {
+                    let seq = self.loss_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    if seq % m == 0 {
+                        return false;
+                    }
+                }
+                return true;
+            }
         };
         drops
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -995,4 +1036,425 @@ fn ci_env_forbids_silent_skip() {
     assert!(is_ci_env(Some(OsStr::new("true"))));
     assert!(is_ci_env(Some(OsStr::new("TRUE"))));
     assert!(is_ci_env(Some(OsStr::new("1"))));
+}
+
+fn make_target_cert() -> (rustls::pki_types::CertificateDer<'static>, Vec<u8>) {
+    let mut names = vec!["www.example.com".to_owned(), "alt.example.com".to_owned()];
+    names.extend((0..64).map(|n| format!("san-{n}.example.com")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    (
+        certified.cert.der().clone(),
+        certified.signing_key.serialize_der(),
+    )
+}
+
+/// Starts a real TLS 1.3 (+ non-TLS byte-0 echo) `target` server on `127.0.0.1:0` in the calling
+/// thread's network namespace.
+fn spawn_tls13_target_in_current_netns(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key_der: Vec<u8>,
+) -> SocketAddr {
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_der);
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key.into())
+    .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+    let tls_cfg = Arc::new(tls_cfg);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let tls_cfg = Arc::clone(&tls_cfg);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut first = [0u8; 1];
+                if stream.peek(&mut first).is_err() {
+                    return;
+                }
+                if first == [0x16] {
+                    let Ok(conn) = rustls::ServerConnection::new(tls_cfg) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\ntarget-origin-ok";
+                    let _ = tls.write_all(resp);
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                } else {
+                    let mut s = stream;
+                    let mut raw = [0u8; 512];
+                    if let Ok(n) = s.read(&mut raw)
+                        && n > 0
+                    {
+                        let mut out = b"PLAIN-TARGET:".to_vec();
+                        out.extend_from_slice(&raw[..n]);
+                        let _ = s.write_all(&out);
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Counts kernel TCP sockets in the calling thread's network namespace bound to `local_port`.
+/// Returns `(listen_sockets, non_listen_sockets)`.
+fn count_netns_tcp_sockets_on_port(local_port: u16) -> (usize, usize) {
+    let suffix = format!(":{local_port:04X}");
+    let mut listen = 0usize;
+    let mut other = 0usize;
+    for path in ["/proc/thread-self/net/tcp", "/proc/thread-self/net/tcp6"] {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in contents.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let _slot = cols.next();
+            let Some(local) = cols.next() else { continue };
+            let _rem = cols.next();
+            let Some(state) = cols.next() else { continue };
+            if local.ends_with(&suffix) {
+                if state.eq_ignore_ascii_case("0A") {
+                    listen += 1;
+                } else {
+                    other += 1;
+                }
+            }
+        }
+    }
+    (listen, other)
+}
+
+fn tls_server_cfg(listen: &str, target: SocketAddr) -> ServerConfig {
+    ServerConfig {
+        listen_addr: listen.parse().unwrap(),
+        psks: vec![[0x5a; 32]],
+        carrier: CarrierKind::FtcpTls,
+        target: Some(target.to_string()),
+        ftcp_mode: FtcpMode::Raw.into(),
+        cipher: CipherSuite::ChaCha20Poly1305,
+        ..Default::default()
+    }
+}
+
+fn tls_client_cfg(ftcp: FtcpMode, server: &str, mode: AdtpMode) -> ClientConfig {
+    ClientConfig {
+        server_addr: server.parse().unwrap(),
+        psk: Some([0x5a; 32]),
+        carrier: CarrierKind::FtcpTls,
+        sni: Some("www.example.com".to_owned()),
+        ftcp_mode: ftcp.into(),
+        cipher: CipherSuite::ChaCha20Poly1305,
+        mode,
+        handshake_timeout_ms: 8_000,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
+    if !namespaced("ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets") {
+        return;
+    }
+    let (target_cert, target_key) = make_target_cert();
+    let client_trust_cert = target_cert.clone();
+    let wire = Arc::new(Wire::default());
+    let (check_close_tx, check_close_rx) = tokio::sync::oneshot::channel::<()>();
+    let (closed_ok_tx, closed_ok_rx) = tokio::sync::oneshot::channel::<()>();
+
+    joined(
+        &wire,
+        move |ready| async move {
+            let target_addr = spawn_tls13_target_in_current_netns(target_cert, target_key);
+            let listener = AdtpListener::bind(tls_server_cfg("[::]:4433", target_addr))
+                .await
+                .unwrap();
+            let (listen_before, non_listen_before) = count_netns_tcp_sockets_on_port(PORT);
+            assert!(listen_before >= 1, "expected kernel listener on {PORT}");
+            assert_eq!(non_listen_before, 0);
+            let _ = ready.send(());
+
+            let accept_loop = tokio::spawn(async move {
+                while let Ok(conn) = listener.accept().await {
+                    tokio::spawn(async move {
+                        while let Ok(stream) = conn.accept_stream().await {
+                            tokio::spawn(async move {
+                                let (mut r, mut w) = tokio::io::split(stream);
+                                let _ = tokio::io::copy(&mut r, &mut w).await;
+                                let _ = w.shutdown().await;
+                            });
+                        }
+                    });
+                }
+            });
+
+            check_close_rx.await.unwrap();
+            // Wait for `CLOSING_DRAIN_WAIT` (250ms) and stranger relays to finish releasing sockets.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let (_, active) = count_netns_tcp_sockets_on_port(PORT);
+                if active == 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "server still has {active} non-listen sockets on port {PORT} after close"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            accept_loop.abort();
+            let _ = accept_loop.await;
+            let (listen_after, active_after) = count_netns_tcp_sockets_on_port(PORT);
+            assert_eq!(
+                (listen_after, active_after),
+                (0, 0),
+                "sockets remained on port {PORT} after dropping listener"
+            );
+            let _ = closed_ok_tx.send(());
+        },
+        async move {
+            // Allow background TargetRecordProber to measure `target`'s multi-record TLS 1.3 flight.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // 1. Stranger TLS 1.3 client connects to the ADTP listener port (`10.77.0.2:4433`),
+            //    verifies `target`'s real X.509 certificate, and receives `target`'s HTTP response.
+            let cert_for_stranger = client_trust_cert.clone();
+            let (stranger_tx, stranger_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(cert_for_stranger).unwrap();
+                let tls_cli = Arc::new(
+                    rustls::ClientConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+                );
+                let sni = rustls::pki_types::ServerName::try_from("www.example.com")
+                    .unwrap()
+                    .to_owned();
+                let tcp = TcpStream::connect_timeout(
+                    &"10.77.0.2:4433".parse().unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let conn = rustls::ClientConnection::new(tls_cli, sni).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                tls.write_all(b"GET /probe HTTP/1.1\r\nHost: www.example.com\r\n\r\n")
+                    .unwrap();
+                tls.flush().unwrap();
+                let mut body = Vec::new();
+                let _ = tls.read_to_end(&mut body);
+                let _ = stranger_tx.send(String::from_utf8(body).unwrap());
+            });
+            let stranger_resp = stranger_rx.await.unwrap();
+            assert!(
+                stranger_resp.starts_with("HTTP/1.1 200 OK")
+                    && stranger_resp.ends_with("target-origin-ok"),
+                "unexpected stranger TLS response: {stranger_resp:?}"
+            );
+
+            // 2. Non-TLS stranger is forwarded verbatim from byte 0 to `target` without consuming
+            //    or prepending a single byte.
+            let (plain_tx, plain_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut tcp = TcpStream::connect_timeout(
+                    &"10.77.0.2:4433".parse().unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.write_all(b"SSH-2.0-Prober\r\n").unwrap();
+                let mut got = Vec::new();
+                let _ = tcp.read_to_end(&mut got);
+                let _ = plain_tx.send(got);
+            });
+            assert_eq!(plain_rx.await.unwrap(), b"PLAIN-TARGET:SSH-2.0-Prober\r\n");
+
+            // 2b. Wrong-PSK Chrome 155 ClientHello is forwarded from byte 0 to `target` (which
+            //     replies with its own TLS 1.3 ServerHello instead of an ADTP ServerFlight).
+            let (bad_psk_tx, bad_psk_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut wrong_hs = crate::carrier::ftcp_tls::handshake::ClientHandshake::new(
+                    &[0xaa; 32],
+                    "www.example.com",
+                    &[0x42; 64],
+                    crate::engine_now_ms_fallback(),
+                )
+                .unwrap();
+                let mut tcp = TcpStream::connect_timeout(
+                    &"10.77.0.2:4433".parse().unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.write_all(wrong_hs.client_hello_record()).unwrap();
+                let mut reply = vec![0u8; 4096];
+                let n = tcp.read(&mut reply).unwrap();
+                assert!(n >= 90 && reply[0..3] == [0x16, 0x03, 0x03]);
+                // `target` does not know PSK, so `ClientHandshake` rejects `target`'s flight.
+                assert!(wrong_hs.on_rx_bytes(&reply[..n]).is_err());
+                let _ = bad_psk_tx.send(());
+            });
+            bad_psk_rx.await.unwrap();
+
+            // 3. Normal `adtp-ftcp-tls` transfers over IPv4 & IPv6 (`FtcpMode::Raw`) and IPv4
+            //    (`FtcpMode::Tun`) in both `Fec` and `Retransmit` modes, verifying on-the-wire
+            //    single-segment `0x17` record framing and zero spurious kernel `RST`s.
+            let mut conns = Vec::new();
+            let mut pools = Vec::new();
+            for (ftcp, server, mode, seed) in [
+                (FtcpMode::Raw, "10.77.0.2:4433", AdtpMode::Fec, 1usize),
+                (FtcpMode::Raw, "10.77.0.2:4433", AdtpMode::Retransmit, 2),
+                (FtcpMode::Raw, "[fd77::2]:4433", AdtpMode::Fec, 3),
+                (FtcpMode::Raw, "[fd77::2]:4433", AdtpMode::Retransmit, 4),
+                (FtcpMode::Tun, "10.77.0.2:4433", AdtpMode::Fec, 5),
+            ] {
+                let pool = AdtpClientPool::new(tls_client_cfg(ftcp, server, mode)).unwrap();
+                let conn = pool.get_connection().await.unwrap();
+                wire.check_single_segment_app_records
+                    .store(true, Ordering::Relaxed);
+                echo(&pool, 1 << 20, seed).await;
+                wire.check_single_segment_app_records
+                    .store(false, Ordering::Relaxed);
+                conns.push(conn);
+                pools.push(pool);
+            }
+
+            assert!(wire.tls_ch_seen.load(Ordering::Relaxed) >= 6);
+            assert!(wire.tls_app_seen.load(Ordering::Relaxed) > 500);
+            assert_eq!(
+                wire.bad_app_record_framing.load(Ordering::Relaxed),
+                0,
+                "a steady-state TLS 0x17 record spanned more than one TCP segment"
+            );
+            assert_eq!(
+                wire.rst.load(Ordering::Relaxed),
+                0,
+                "kernel emitted unexpected RSTs during adtp-ftcp-tls sessions"
+            );
+
+            // 4. Graceful close (`24B close_notify + FIN|ACK`) and verify zero leftover sockets
+            //    and zero RSTs on teardown.
+            for conn in conns {
+                conn.close(0, "done");
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(pools);
+            let _ = check_close_tx.send(());
+            closed_ok_rx.await.unwrap();
+            assert_eq!(
+                wire.rst.load(Ordering::Relaxed),
+                0,
+                "kernel emitted RST during adtp-ftcp-tls close"
+            );
+        },
+    );
+}
+
+#[test]
+fn ftcp_tls_survives_five_percent_packet_loss_without_rst_or_socket_leak() {
+    if !namespaced("ftcp_tls_survives_five_percent_packet_loss_without_rst_or_socket_leak") {
+        return;
+    }
+    let (target_cert, target_key) = make_target_cert();
+    let wire = Arc::new(Wire {
+        delay: Duration::from_millis(4),
+        ..Default::default()
+    });
+    // Drop 1 in every 20 TCP segments (5% packet loss) across both handshake and data phases.
+    wire.loss_mod.store(20, Ordering::Relaxed);
+    let (check_close_tx, check_close_rx) = tokio::sync::oneshot::channel::<()>();
+    let (closed_ok_tx, closed_ok_rx) = tokio::sync::oneshot::channel::<()>();
+
+    joined(
+        &wire,
+        move |ready| async move {
+            let target_addr = spawn_tls13_target_in_current_netns(target_cert, target_key);
+            let listener = AdtpListener::bind(tls_server_cfg("0.0.0.0:4433", target_addr))
+                .await
+                .unwrap();
+            let _ = ready.send(());
+            let accept_loop = tokio::spawn(async move {
+                while let Ok(conn) = listener.accept().await {
+                    tokio::spawn(async move {
+                        while let Ok(stream) = conn.accept_stream().await {
+                            tokio::spawn(async move {
+                                let (mut r, mut w) = tokio::io::split(stream);
+                                let _ = tokio::io::copy(&mut r, &mut w).await;
+                                let _ = w.shutdown().await;
+                            });
+                        }
+                    });
+                }
+            });
+            check_close_rx.await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let (_, active) = count_netns_tcp_sockets_on_port(PORT);
+                if active == 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "server leaked {active} sockets after 5% packet loss transfer"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            accept_loop.abort();
+            let _ = accept_loop.await;
+            let _ = closed_ok_tx.send(());
+        },
+        async move {
+            let mut conns = Vec::new();
+            let mut pools = Vec::new();
+            for (mode, seed) in [(AdtpMode::Fec, 41usize), (AdtpMode::Retransmit, 42)] {
+                let pool =
+                    AdtpClientPool::new(tls_client_cfg(FtcpMode::Raw, "10.77.0.2:4433", mode))
+                        .unwrap();
+                let conn = pool.get_connection().await.unwrap();
+                echo(&pool, 1 << 20, seed).await;
+                conns.push(conn);
+                pools.push(pool);
+            }
+            assert_eq!(
+                wire.rst.load(Ordering::Relaxed),
+                0,
+                "kernel emitted RST under 5% packet loss"
+            );
+            for conn in conns {
+                conn.close(0, "done");
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(pools);
+            let _ = check_close_tx.send(());
+            closed_ok_rx.await.unwrap();
+            assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+        },
+    );
 }

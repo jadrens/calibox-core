@@ -50,7 +50,7 @@ A packet payload carries one or more back-to-back frames using QUIC-style 1/2/4/
 | `0x0E` | `FEC_FEEDBACK` | `fec` only | Requests `needed` fresh repair combinations over `first_sn .. first_sn + len` when burst or tail loss exceeds proactive repairs. Non-ACK-eliciting |
 | `0x11` | `FEC_SOURCE` | `fec` only | Marks an FEC-protected source packet and carries its per-direction source symbol number `sn` (counting from `0`) |
 
-Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP Timestamp option. Each packet is prefixed with `[u16 be_len]` to withstand NAPI GRO coalescing.
+Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP Timestamp option. `adtp-ftcp` prefixes each packet with `[u16 be_len]` to withstand NAPI GRO coalescing; [`adtp-ftcp-tls`](#the-disguise-of-adtp-ftcp-tls) uses a 5B TLS 1.3 application-data record header `0x17 0x03 0x03 || u16 be_len` (3 extra bytes deducted from MTU).
 
 | Carrier | Outer Proto | Overhead (v4 / v6) | Privileges & Platform | RST Prevention |
 | --- | --- | :---: | --- | --- |
@@ -59,7 +59,8 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+; or a Windows administrator | `XDP`/`TCX` rewrites packets back to UDP before the stack. For Windows see [Windows driver](#windows-driver) |
 | `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
-| `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
+| `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | One `nf_tables` rule drops kernel RSTs from the port |
+| `adtp-ftcp-tls` | Fake-TCP (`6`) | `45B / 65B` (`45B` IPv4 on `tun`) | Servers: Linux `raw` only; clients: same modes as `adtp-ftcp` | Servers complete the 3-way handshake in the kernel and take over with `SO_ATTACH_FILTER` + `TCP_REPAIR`; clients match their chosen `ftcp-mode` |
 
 ## Handshake & Lifecycle
 
@@ -90,7 +91,7 @@ When a new connection is needed, a flow joins it before the handshake is complet
 | --- | :---: | :---: |
 | `adtp-udp`, `adtp-udp-obfs` | 2 RTT | 1 RTT |
 | `adtp-udp-quic` (early data is off by default, and the first connection never sends it) | 2 RTT | 1 RTT |
-| `adtp-ftcp` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
+| `adtp-ftcp`, `adtp-ftcp-tls` (with the Fake-TCP handshake; early data is off by default on `adtp-ftcp-tls`) | 3 RTT | 2 RTT |
 
 [TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp`.
 
@@ -229,6 +230,27 @@ Replay protection has these requirements:
 - Retransmission timing, acknowledgement and keepalive sizes (carrying ADTP's inner header), the absence of an automatic HTTP/3 `SETTINGS` short packet right after `Finished`, and idle/keepalive intervals (following ADTP's `keepalive-interval-sec` and `idle-timeout-sec` instead of closing silently after 30 idle seconds) still differ from a browser.
 - A network that throttles or blocks QUIC does the same to this carrier.
 
+### The disguise of `adtp-ftcp-tls`
+
+`adtp-ftcp-tls` makes a Fake-TCP connection look like a normal Chrome TLS 1.3 connection to first-packet inspection and active probing. Servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode fails at startup); clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows. `cipher` must not be `none`, clients require [`sni`](#client-configuration) and `psk`, servers require [`target`](#server-configuration) and `psks`, and neither `tfo` nor `allow-udp-fallback` is allowed.
+
+#### Handshake, probing and kernel takeover
+
+1. **Chrome TLS 1.3 handshake**: after the TCP 3-way handshake, the client builds a TLS 1.3 `ClientHello` record using the same Chrome fingerprint generator as DirTLS. The ADTP `CLIENT_HELLO` is encrypted with ChaCha20-Poly1305 under a PSK-derived key and placed inside the GREASE ECH (`0xfe0d`) extension payload, using total record lengths and ECH payload lengths (`144 / 176 / 208 / 240` bytes) that genuine Chrome emits; the outer `ClientHello` header and key-share extensions are bound as AEAD associated data. At the same time, `X25519MLKEM768` (`0x11ec`) in `key_share` performs a real hybrid post-quantum key exchange whose 64-byte shared secret is mixed into the ADTP session keys. Handshake bytes are split once according to the peer's advertised MSS, and any retransmission after segment loss or reordering reuses the original TCP sequence numbers and exact bytes.
+2. **Zero-byte-loss relaying for strangers**: the server's kernel TCP listener completes the 3-way handshake and inspects the first record with `MSG_PEEK` without consuming bytes from the receive queue. Any connection that is not TLS, does not complete the first record in time, fails AEAD verification, falls outside `replay-window-ms`, or hits the replay cache is relayed verbatim from byte 0 to the server's configured `target` (never chosen from the client's `sni`, and checked against self-loops back to the listener). An active prober sees the real certificate and HTTP responses of `target`. Relaying is bounded to 512 concurrent connections, a 60-second idle timeout and a 300-second maximum lifetime; when full, new stranger connections close immediately without hanging or triggering expensive cryptography.
+3. **Target record-size probing and caching**: the server periodically performs a real Chrome TLS 1.3 handshake against `target`, measures the count and lengths of the `0x17` handshake records sent after `ServerHello` while waiting for `ClientFinished`, and caches the result for 15 minutes (with a 30-second backoff after a probe failure). Before the first probe succeeds or when probing fails, the server does not block handshakes and falls back to emitting a single `2048`-byte encrypted handshake record.
+4. **Kernel-to-userspace `raw` takeover**: once authenticated, the server consumes the `ClientHello` and writes `ServerHello`, `ChangeCipherSpec`, and the `0x17` encrypted handshake records (carrying the ADTP `SERVER_HELLO`) sized to the measured `target` profile. After the kernel send queue is fully acknowledged (`TIOCOUTQ == 0`), the server attaches `SO_ATTACH_FILTER` to freeze further kernel ingress processing, drains any bytes already queued behind the `ClientHello` (such as 0-RTT records), enables `TCP_REPAIR` to read exact `snd_nxt`/`rcv_nxt`, and retains the repair-mode file descriptor for the lifetime of the flow so the kernel emits no `RST` or retransmissions. The client answers with `ChangeCipherSpec` and `Finished`.
+
+#### Data plane, closing and unprivileged fallback
+
+- **Single-layer record framing**: steady-state packets satisfy `1 ADTP packet == 1 TLS 1.3 0x17 record <= 1 TCP segment`. A 5-byte record header `0x17 0x03 0x03 || u16 len` replaces `adtp-ftcp`'s 2-byte length prefix; the extra 3 bytes are deducted from MTU so a record never spans two TCP segments. Payloads are encrypted once by ADTP, and the first 6 plaintext bytes of the ADTP base header are masked with an `AES-128-ECB` digest of the trailing 16-byte authentication tag. First-flight data (0-RTT) is off by default; setting `send-earlydata: true` preserves the standard `EarlyGate` and anti-replay rules.
+- **Close appearance**: on close, the sender emits a 24-byte encrypted `close_notify` alert record (5-byte header plus 19-byte ciphertext) followed by `FIN|ACK`.
+- **Unprivileged fallback to UDP**: when required privileges are missing and [`config.on-unprivileged.adtp-ftcp`](/docs/config/config/#config-on-unprivileged) is set to `fallback-udp` (or `fallback-tcp`), an `adtp-ftcp-tls` node is rewritten to `adtp-udp` (or `tcp`), `sni`, `target` and Fake-TCP options are stripped automatically so startup succeeds, a warning is logged, and the **TLS 1.3 wire disguise is lost** (servers also lose `target` relaying).
+
+#### Limits and when to use DirTLS instead
+
+To avoid head-of-line blocking, Fake-TCP does not retransmit lost steady-state TCP sequence numbers at the outer TCP layer; loss is recovered inside ADTP by FEC or stream ARQ, leaving **unfilled TCP sequence-number holes** on the wire. First-packet inspection, stateless packet filters, and active probers see a normal Chrome TLS 1.3 session, **but stateful middleboxes that reassemble the entire TCP byte stream or audit sequence-hole and SACK consistency across a connection can detect it**. On paths with such middleboxes, use [DirTLS](/docs/protocols/dirtls/) instead.
+
 ### Windows Driver
 
 Windows does not let programs send TCP packets of their own. Only `ftcp-mode: driver` is supported there, and it needs administrator rights. calibox looks for a driver in the directory of `calibox-core.exe` and nowhere else:
@@ -347,6 +369,18 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
       <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server -->
+```
+
 **`transport.type`**: `string`
 
 <!-- quote: adtp/types -->
@@ -415,6 +449,18 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
 <!-- quote: adtp/yaml-example-client -->
     transport:
       <!-- quote: adtp/yaml-ftcp-client -->
+```
+
+```yaml typical adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client -->
 ```
 
 ADTP outbounds support neither `dialer-proxy` nor `allowed-dialer-group`.

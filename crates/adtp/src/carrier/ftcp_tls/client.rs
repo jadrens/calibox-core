@@ -1,0 +1,1317 @@
+//! Client-side `adtp-ftcp-tls` Fake-TCP carrier wrapping any raw TCP segment backend
+//! (`raw`, `driver` eBPF, `tun`, and Windows `driver`).
+//!
+//! - Completes a real 3-way TCP handshake (`SYN` -> `SYN-ACK` -> `ACK`) with the server's
+//!   kernel `TcpListener`, clamping outgoing record sizes to `min(local_mtu, peer_mss) - 5`
+//!   so `1 ADTP packet == 1 TLS record <= 1 TCP segment` (`Req 9`).
+//! - Transmits the Chrome 155 `ClientHello` (with GREASE ECH auth + real `X25519MLKEM768` share)
+//!   and optional 0-RTT `EarlyData` TLS records over [`TxHandshakeStream`]: every retransmission
+//!   reuses the exact original TCP sequence number and identical ciphertext bytes, never encrypting
+//!   two different plaintexts under the same nonce (`Req 3`).
+//! - Reassembles out-of-order/segmented server handshake flights via [`RxByteAssembler`], sends
+//!   `ChangeCipherSpec + ClientFinished`, publishes the 64-byte hybrid PQ secret for
+//!   `SessionKeys::derive_with_hybrid`, and switches to single-layer [`Veil`] header-masked
+//!   `0x17` records without backfilling steady-state TCP sequence holes.
+//! - Emits an authenticated 24-byte `close_notify` alert record + `FIN|ACK` on close.
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rand::RngCore;
+
+use super::handshake::{ClientHandshake, RxByteAssembler, TxHandshakeStream};
+use super::veil::{DecodedApp, PoppedRecord, RecordDeframer, TLS_RECORD_HDR_LEN, Veil};
+use crate::carrier::ftcp::canonical;
+use crate::carrier::ftcp::segment::{ACK, FIN, Header, PSH, RST, SYN, Tcp};
+use crate::carrier::{CarrierFuture, PacketCarrier};
+use crate::config::CarrierOptions;
+use crate::engine_now_ms_fallback;
+use crate::error::{AdtpError, Result};
+use crate::wire::{PacketHeader, PacketType};
+
+const DEFAULT_TCP_WINDOW: u16 = u16::MAX;
+const MIN_TCP_MSS: usize = 536;
+const INITIAL_RTO: Duration = Duration::from_millis(200);
+const MAX_RTO: Duration = Duration::from_millis(1_600);
+const MAX_SYN_RETRIES: u32 = 8;
+const MAX_EARLY_STREAM_BYTES: u32 = 48 * 1024;
+
+/// One verified incoming raw TCP segment (without 2-byte Fake-TCP length framing).
+#[derive(Clone, Debug)]
+pub(crate) struct RawTcpSegment {
+    pub(crate) src: SocketAddr,
+    #[allow(dead_code)]
+    pub(crate) dst_ip: IpAddr,
+    pub(crate) tcp: Tcp,
+    pub(crate) payload: Bytes,
+}
+
+/// Low-level raw TCP segment transport implemented by `RawCarrier`, `MimicCarrier`,
+/// `TunCarrier`, and `WindowsCarrier` so `adtp-ftcp-tls` works across all 4 client backends
+/// while leaving `adtp-ftcp` untouched.
+pub(crate) trait RawTcpTransport: Send + Sync + 'static {
+    fn reported_local_addr(&self) -> io::Result<SocketAddr>;
+    fn tcp_local_port(&self) -> u16;
+    fn route_source_ip(&self, dst: SocketAddr) -> io::Result<IpAddr>;
+    /// Maximum TCP payload bytes (`MTU - IP(20/40) - TCP(20)`).
+    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize;
+
+    fn supports_batch(&self) -> bool {
+        false
+    }
+
+    fn try_send_raw_segments(&self, _segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
+
+    fn send_raw_segment<'a>(
+        &'a self,
+        header: &'a Header,
+        window: u16,
+        payload: &'a [u8],
+    ) -> CarrierFuture<'a, ()>;
+
+    /// Cancel-safe receive of the next incoming TCP segment addressed to `tcp_local_port()`.
+    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, RawTcpSegment>;
+}
+
+enum FlowPhase {
+    Idle,
+    SynSent {
+        first_adtp_pkt: Vec<u8>,
+        hs: Box<ClientHandshake>,
+        tx_stream: TxHandshakeStream,
+        syn_mss: u16,
+        last_tx_at: Instant,
+        rto: Duration,
+        retries: u32,
+    },
+    Handshaking {
+        first_adtp_pkt: Vec<u8>,
+        hs: Box<ClientHandshake>,
+        tx_stream: TxHandshakeStream,
+        rx_asm: RxByteAssembler,
+        last_tx_at: Instant,
+        rto: Duration,
+        dup_acks: u8,
+    },
+    Established {
+        handshake_end_rcv_nxt: u32,
+        flight3_seq: u32,
+        flight3_bytes: Bytes,
+        last_rx_end: u32,
+        deframer: RecordDeframer,
+        local_closed: bool,
+        peer_closed: bool,
+    },
+    Closed,
+}
+
+struct ClientFlow {
+    local_ip: Option<IpAddr>,
+    local_port: u16,
+    ip_id: u16,
+    flow_label: u32,
+    window: u16,
+    isn: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    irs: u32,
+    rcv_nxt: u32,
+    phase: FlowPhase,
+    ready_rx: VecDeque<(Bytes, SocketAddr)>,
+}
+
+impl ClientFlow {
+    fn new(local_port: u16) -> Self {
+        let mut rnd = [0u8; 10];
+        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        let isn = u32::from_ne_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]);
+        let ip_id = u16::from_ne_bytes([rnd[4], rnd[5]]);
+        let flow_label = u32::from_ne_bytes([rnd[6], rnd[7], rnd[8], rnd[9]]) & 0xf_ffff;
+        Self {
+            local_ip: None,
+            local_port,
+            ip_id,
+            flow_label,
+            window: DEFAULT_TCP_WINDOW,
+            isn,
+            snd_una: isn,
+            snd_nxt: isn,
+            irs: 0,
+            rcv_nxt: 0,
+            phase: FlowPhase::Idle,
+            ready_rx: VecDeque::with_capacity(32),
+        }
+    }
+
+    fn next_header(
+        &mut self,
+        local_ip: IpAddr,
+        dst: SocketAddr,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        mss: u16,
+    ) -> Header {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        // Subtle window jitter across steady-state ACKs/records (`64512..=65535`).
+        if flags & SYN == 0 {
+            self.window = 64_512 + (self.ip_id & 0x03ff);
+        }
+        Header {
+            src: SocketAddr::new(local_ip, self.local_port),
+            dst,
+            seq,
+            ack,
+            flags,
+            ip_id: self.ip_id,
+            flow_label: self.flow_label,
+            mss,
+            tfo: Default::default(),
+        }
+    }
+}
+
+/// Client-side `adtp-ftcp-tls` `PacketCarrier`.
+pub(crate) struct FtcpTlsClientCarrier<T: RawTcpTransport> {
+    inner: T,
+    server: SocketAddr,
+    psk: [u8; 32],
+    sni: String,
+    zero_rtt: bool,
+    veil: Veil,
+    peer_mss_cap: AtomicUsize,
+    mtu_gen: AtomicU64,
+    hybrid_secret: Mutex<Option<[u8; 64]>>,
+    flow: Mutex<ClientFlow>,
+    rx_gate: tokio::sync::Mutex<()>,
+}
+
+impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
+    pub(crate) fn new(
+        inner: T,
+        peer_hint: Option<SocketAddr>,
+        opts: &CarrierOptions,
+    ) -> Result<Self> {
+        let server = canonical(peer_hint.ok_or_else(|| {
+            AdtpError::InvalidConfig("adtp-ftcp-tls client requires server address".into())
+        })?);
+        let psk = *opts
+            .psks
+            .first()
+            .ok_or_else(|| AdtpError::InvalidConfig("adtp-ftcp-tls requires a psk".into()))?;
+        let sni = opts
+            .sni
+            .clone()
+            .ok_or_else(|| AdtpError::InvalidConfig("adtp-ftcp-tls client requires sni".into()))?;
+        let local_port = inner.tcp_local_port();
+        Ok(Self {
+            inner,
+            server,
+            psk,
+            sni,
+            zero_rtt: opts.zero_rtt,
+            veil: Veil::new(&psk, false),
+            peer_mss_cap: AtomicUsize::new(usize::MAX),
+            mtu_gen: AtomicU64::new(0),
+            hybrid_secret: Mutex::new(None),
+            flow: Mutex::new(ClientFlow::new(local_port)),
+            rx_gate: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn effective_tcp_mss(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.inner
+            .max_tcp_payload(link_mtu, is_ipv6)
+            .min(self.peer_mss_cap.load(Ordering::Relaxed))
+            .max(MIN_TCP_MSS)
+    }
+
+    fn ensure_local_ip(&self, flow: &mut ClientFlow) -> io::Result<IpAddr> {
+        if let Some(ip) = flow.local_ip {
+            return Ok(ip);
+        }
+        let ip = self.inner.route_source_ip(self.server)?;
+        flow.local_ip = Some(ip);
+        Ok(ip)
+    }
+
+    fn prepare_send_batch(
+        &self,
+        dst: SocketAddr,
+        packets: &[&[u8]],
+    ) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
+        let dst = canonical(dst);
+        if dst != self.server {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Fake-TCP TLS client carrier serves one configured server only",
+            ));
+        }
+        if packets.iter().any(|p| p.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty ADTP inner packet",
+            ));
+        }
+
+        let mut flow = self.flow.lock().unwrap();
+        let local_ip = self.ensure_local_ip(&mut flow)?;
+        let now = Instant::now();
+        let mut out = Vec::new();
+
+        match &mut flow.phase {
+            FlowPhase::Idle => {
+                let first = packets[0];
+                let hs =
+                    ClientHandshake::new(&self.psk, &self.sni, first, engine_now_ms_fallback())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let advertised_mss =
+                    self.inner
+                        .max_tcp_payload(1500, dst.is_ipv6())
+                        .clamp(MIN_TCP_MSS, usize::from(u16::MAX)) as u16;
+                let mut tx_stream =
+                    TxHandshakeStream::new(hs.client_hello_record(), advertised_mss);
+                for extra in &packets[1..] {
+                    if self.zero_rtt
+                        && tx_stream.total_len() < MAX_EARLY_STREAM_BYTES
+                        && let Ok(rec) = self.veil.encode_record(extra)
+                    {
+                        tx_stream.append(&rec);
+                    }
+                }
+                let isn = flow.isn;
+                flow.snd_una = isn;
+                flow.snd_nxt = isn.wrapping_add(1);
+                let syn_hdr = flow.next_header(local_ip, dst, isn, 0, SYN, advertised_mss);
+                out.push((syn_hdr, DEFAULT_TCP_WINDOW, Vec::new()));
+                flow.phase = FlowPhase::SynSent {
+                    first_adtp_pkt: first.to_vec(),
+                    hs: Box::new(hs),
+                    tx_stream,
+                    syn_mss: advertised_mss,
+                    last_tx_at: now,
+                    rto: INITIAL_RTO,
+                    retries: 0,
+                };
+            }
+            FlowPhase::SynSent {
+                first_adtp_pkt,
+                tx_stream,
+                syn_mss,
+                last_tx_at,
+                ..
+            } => {
+                let mut resend_syn = false;
+                for pkt in packets {
+                    if *pkt == first_adtp_pkt.as_slice() {
+                        if now.saturating_duration_since(*last_tx_at) >= Duration::from_millis(80) {
+                            resend_syn = true;
+                        }
+                    } else if self.zero_rtt
+                        && is_early_data_pkt(pkt)
+                        && tx_stream.total_len() < MAX_EARLY_STREAM_BYTES
+                        && let Ok(rec) = self.veil.encode_record(pkt)
+                    {
+                        tx_stream.append(&rec);
+                    }
+                }
+                if resend_syn {
+                    *last_tx_at = now;
+                    let mss = *syn_mss;
+                    let isn = flow.isn;
+                    let syn_hdr = flow.next_header(local_ip, dst, isn, 0, SYN, mss);
+                    out.push((syn_hdr, DEFAULT_TCP_WINDOW, Vec::new()));
+                }
+            }
+            FlowPhase::Handshaking {
+                first_adtp_pkt,
+                tx_stream,
+                last_tx_at,
+                ..
+            } => {
+                let base_seq = flow.isn.wrapping_add(1);
+                let ack = flow.rcv_nxt;
+                let mut retry_unacked = false;
+                let prev_len = tx_stream.total_len();
+                for pkt in packets {
+                    if *pkt == first_adtp_pkt.as_slice() {
+                        retry_unacked = true;
+                    } else if self.zero_rtt
+                        && is_early_data_pkt(pkt)
+                        && tx_stream.total_len() < MAX_EARLY_STREAM_BYTES
+                        && let Ok(rec) = self.veil.encode_record(pkt)
+                    {
+                        tx_stream.append(&rec);
+                    }
+                }
+                let new_total = tx_stream.total_len();
+                flow.snd_nxt = base_seq.wrapping_add(new_total);
+                let segs = if retry_unacked {
+                    *last_tx_at = now;
+                    let acked_off = flow.snd_una.wrapping_sub(base_seq);
+                    tx_stream.unacked_segments(acked_off)
+                } else if new_total > prev_len {
+                    tx_stream.unacked_segments(prev_len)
+                } else {
+                    Vec::new()
+                };
+                let count = segs.len();
+                for (i, (off, bytes)) in segs.into_iter().enumerate() {
+                    let flags = if i + 1 == count { ACK | PSH } else { ACK };
+                    let h =
+                        flow.next_header(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.window, bytes.to_vec()));
+                }
+            }
+            FlowPhase::Established { local_closed, .. } => {
+                if *local_closed {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                let count = packets.len();
+                let mut pending_vecs = Vec::with_capacity(count);
+                for pkt in packets {
+                    let rec = self
+                        .veil
+                        .encode_record(pkt)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                    pending_vecs.push(rec);
+                }
+                let ack = flow.rcv_nxt;
+                for (i, rec) in pending_vecs.into_iter().enumerate() {
+                    let seq = flow.snd_nxt;
+                    flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
+                    let flags = if i + 1 == count { ACK | PSH } else { ACK };
+                    let h = flow.next_header(local_ip, dst, seq, ack, flags, 0);
+                    out.push((h, flow.window, rec));
+                }
+            }
+            FlowPhase::Closed => {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+        }
+        Ok(out)
+    }
+
+    fn next_timer_deadline(&self) -> Option<Instant> {
+        let flow = self.flow.lock().unwrap();
+        match &flow.phase {
+            FlowPhase::SynSent {
+                last_tx_at, rto, ..
+            }
+            | FlowPhase::Handshaking {
+                last_tx_at, rto, ..
+            } => Some(*last_tx_at + *rto),
+            _ => None,
+        }
+    }
+
+    fn on_timer_expired(&self) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
+        let mut flow = self.flow.lock().unwrap();
+        let Some(local_ip) = flow.local_ip else {
+            return Ok(Vec::new());
+        };
+        let now = Instant::now();
+        let dst = self.server;
+        let mut out = Vec::new();
+        match &mut flow.phase {
+            FlowPhase::SynSent {
+                syn_mss,
+                last_tx_at,
+                rto,
+                retries,
+                ..
+            } => {
+                if now < *last_tx_at + *rto {
+                    return Ok(out);
+                }
+                if *retries >= MAX_SYN_RETRIES {
+                    flow.phase = FlowPhase::Closed;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Fake-TCP TLS SYN handshake timed out",
+                    ));
+                }
+                *retries += 1;
+                *rto = (*rto * 2).min(MAX_RTO);
+                *last_tx_at = now;
+                let mss = *syn_mss;
+                let isn = flow.isn;
+                let h = flow.next_header(local_ip, dst, isn, 0, SYN, mss);
+                out.push((h, DEFAULT_TCP_WINDOW, Vec::new()));
+            }
+            FlowPhase::Handshaking {
+                tx_stream,
+                last_tx_at,
+                rto,
+                ..
+            } => {
+                if now < *last_tx_at + *rto {
+                    return Ok(out);
+                }
+                *rto = (*rto * 2).min(MAX_RTO);
+                *last_tx_at = now;
+                let base_seq = flow.isn.wrapping_add(1);
+                let acked_off = flow.snd_una.wrapping_sub(base_seq);
+                let segs = tx_stream.unacked_segments(acked_off);
+                let ack = flow.rcv_nxt;
+                let count = segs.len();
+                for (i, (off, bytes)) in segs.into_iter().enumerate() {
+                    let flags = if i + 1 == count { ACK | PSH } else { ACK };
+                    let h =
+                        flow.next_header(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.window, bytes.to_vec()));
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn on_incoming_segment(&self, seg: RawTcpSegment) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
+        let src = canonical(seg.src);
+        if src != self.server {
+            return Ok(Vec::new());
+        }
+        let mut flow = self.flow.lock().unwrap();
+        let local_ip = self.ensure_local_ip(&mut flow)?;
+        let now = Instant::now();
+        let mut out = Vec::new();
+
+        match &mut flow.phase {
+            FlowPhase::Idle | FlowPhase::Closed => {}
+            FlowPhase::SynSent { .. } => {
+                if seg.tcp.flags & RST != 0 {
+                    if seg.tcp.ack == flow.isn.wrapping_add(1) {
+                        flow.phase = FlowPhase::Closed;
+                        return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+                    }
+                    return Ok(out);
+                }
+                if seg.tcp.flags & (SYN | ACK) != (SYN | ACK)
+                    || seg.tcp.ack != flow.isn.wrapping_add(1)
+                {
+                    return Ok(out);
+                }
+
+                let FlowPhase::SynSent {
+                    first_adtp_pkt,
+                    hs,
+                    mut tx_stream,
+                    syn_mss,
+                    ..
+                } = std::mem::replace(&mut flow.phase, FlowPhase::Idle)
+                else {
+                    unreachable!()
+                };
+
+                flow.irs = seg.tcp.seq;
+                flow.rcv_nxt = seg.tcp.seq.wrapping_add(1);
+                flow.snd_una = flow.isn.wrapping_add(1);
+
+                if let Some(peer_mss) = seg.tcp.mss.filter(|&m| m > 0) {
+                    let clamped = usize::from(peer_mss).max(MIN_TCP_MSS);
+                    let prev = self.peer_mss_cap.fetch_min(clamped, Ordering::Relaxed);
+                    if clamped < prev {
+                        self.mtu_gen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if peer_mss < syn_mss {
+                        // Re-slice existing ciphertext bytes to smaller peer MSS without re-encrypting!
+                        let existing_bytes = tx_stream.unacked_segments(0);
+                        let mut combined = Vec::with_capacity(tx_stream.total_len() as usize);
+                        for (_, chunk) in existing_bytes {
+                            combined.extend_from_slice(&chunk);
+                        }
+                        tx_stream = TxHandshakeStream::new(&combined, peer_mss);
+                    }
+                }
+
+                let base_seq = flow.isn.wrapping_add(1);
+                let ack = flow.rcv_nxt;
+                // 3WHS completion bare ACK followed immediately by segmented ClientHello (+ 0-RTT).
+                let ack_hdr = flow.next_header(local_ip, src, base_seq, ack, ACK, 0);
+                out.push((ack_hdr, flow.window, Vec::new()));
+
+                let segs = tx_stream.unacked_segments(0);
+                flow.snd_nxt = base_seq.wrapping_add(tx_stream.total_len());
+                let count = segs.len();
+                for (i, (off, bytes)) in segs.into_iter().enumerate() {
+                    let flags = if i + 1 == count { ACK | PSH } else { ACK };
+                    let h =
+                        flow.next_header(local_ip, src, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.window, bytes.to_vec()));
+                }
+
+                flow.phase = FlowPhase::Handshaking {
+                    first_adtp_pkt,
+                    hs,
+                    tx_stream,
+                    rx_asm: RxByteAssembler::new(),
+                    last_tx_at: now,
+                    rto: INITIAL_RTO,
+                    dup_acks: 0,
+                };
+            }
+            FlowPhase::Handshaking {
+                hs,
+                tx_stream,
+                rx_asm,
+                last_tx_at,
+                dup_acks,
+                ..
+            } => {
+                if seg.tcp.flags & RST != 0 {
+                    if seq_in_window(seg.tcp.seq, flow.rcv_nxt, 65_536) {
+                        flow.phase = FlowPhase::Closed;
+                        return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                    }
+                    return Ok(out);
+                }
+
+                let base_seq = flow.isn.wrapping_add(1);
+                if seg.tcp.flags & ACK != 0 {
+                    if seq_gt(seg.tcp.ack, flow.snd_una) && seq_le(seg.tcp.ack, flow.snd_nxt) {
+                        flow.snd_una = seg.tcp.ack;
+                        *dup_acks = 0;
+                    } else if seg.tcp.ack == flow.snd_una
+                        && seg.payload.is_empty()
+                        && seq_lt(flow.snd_una, flow.snd_nxt)
+                    {
+                        *dup_acks = dup_acks.saturating_add(1);
+                        if *dup_acks == 3 {
+                            let acked_off = flow.snd_una.wrapping_sub(base_seq);
+                            if let Some((off, bytes)) =
+                                tx_stream.unacked_segments(acked_off).into_iter().next()
+                            {
+                                *last_tx_at = now;
+                                let ack = flow.rcv_nxt;
+                                let h = flow.next_header(
+                                    local_ip,
+                                    src,
+                                    base_seq.wrapping_add(off),
+                                    ack,
+                                    ACK | PSH,
+                                    0,
+                                );
+                                out.push((h, flow.window, bytes.to_vec()));
+                            }
+                        }
+                    }
+                }
+
+                if !seg.payload.is_empty() {
+                    let irs_plus_1 = flow.irs.wrapping_add(1);
+                    let seq_off = seg.tcp.seq.wrapping_sub(irs_plus_1);
+                    let contiguous = rx_asm
+                        .push(seq_off, &seg.payload)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    flow.rcv_nxt = irs_plus_1.wrapping_add(rx_asm.contiguous_offset());
+
+                    let done_opt = if !contiguous.is_empty() {
+                        hs.on_rx_bytes(&contiguous).map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                        })?
+                    } else {
+                        None
+                    };
+
+                    if let Some(done) = done_opt {
+                        *self.hybrid_secret.lock().unwrap() = Some(done.hybrid_secret);
+                        let flight3 = Veil::encode_client_finished_flight(
+                            &self.psk,
+                            hs.client_random(),
+                            &done.server_random,
+                        );
+                        let flight3_bytes = Bytes::from(flight3);
+                        let flight3_seq = base_seq.wrapping_add(tx_stream.total_len());
+                        flow.snd_nxt = flight3_seq.wrapping_add(flight3_bytes.len() as u32);
+                        let ack = flow.rcv_nxt;
+                        let fin_hdr =
+                            flow.next_header(local_ip, src, flight3_seq, ack, ACK | PSH, 0);
+                        out.push((fin_hdr, flow.window, flight3_bytes.to_vec()));
+
+                        if !done.reply_adtp_pkt.is_empty() {
+                            flow.ready_rx
+                                .push_back((Bytes::from(done.reply_adtp_pkt), src));
+                        }
+                        let mut trailing = hs.take_trailing_app_bodies();
+                        let mut peer_closed = false;
+                        for body in &mut trailing {
+                            match self.veil.decode_app_body(body, None) {
+                                Some(DecodedApp::Packet(pkt)) => {
+                                    flow.ready_rx.push_back((Bytes::copy_from_slice(pkt), src));
+                                }
+                                Some(DecodedApp::CloseNotify) => peer_closed = true,
+                                _ => {}
+                            }
+                        }
+                        let hs_end = flow.rcv_nxt;
+                        flow.phase = FlowPhase::Established {
+                            handshake_end_rcv_nxt: hs_end,
+                            flight3_seq,
+                            flight3_bytes,
+                            last_rx_end: hs_end,
+                            deframer: RecordDeframer::new(),
+                            local_closed: false,
+                            peer_closed,
+                        };
+                    } else {
+                        // Promptly ACK contiguous handshake progress (or duplicate-ACK a hole so
+                        // the server's kernel TCP fast-retransmits lost ServerFlight segments).
+                        let snd_nxt = flow.snd_nxt;
+                        let ack = flow.rcv_nxt;
+                        let ack_hdr = flow.next_header(local_ip, src, snd_nxt, ack, ACK, 0);
+                        out.push((ack_hdr, flow.window, Vec::new()));
+                    }
+                }
+            }
+            FlowPhase::Established {
+                handshake_end_rcv_nxt,
+                flight3_seq,
+                flight3_bytes,
+                last_rx_end,
+                deframer,
+                local_closed,
+                peer_closed,
+            } => {
+                if seg.tcp.flags & RST != 0 {
+                    if seq_in_window(seg.tcp.seq, flow.rcv_nxt, 1 << 20) {
+                        flow.phase = FlowPhase::Closed;
+                        return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                    }
+                    return Ok(out);
+                }
+                if seg.tcp.flags & ACK != 0 && seq_gt(seg.tcp.ack, flow.snd_una) {
+                    flow.snd_una = seg.tcp.ack;
+                }
+
+                let seg_end = seg.tcp.seq.wrapping_add(seg.payload.len() as u32);
+                // If the server kernel retransmitted part of `ServerFlight` before takeover
+                // because our ACK + Flight 3 was lost, re-emit the exact Flight 3 at `flight3_seq`.
+                if !seg.payload.is_empty() && seq_le(seg_end, *handshake_end_rcv_nxt) {
+                    let f3_seq = *flight3_seq;
+                    let f3_payload = flight3_bytes.to_vec();
+                    let ack = flow.rcv_nxt;
+                    let h = flow.next_header(local_ip, src, f3_seq, ack, ACK | PSH, 0);
+                    out.push((h, flow.window, f3_payload));
+                    return Ok(out);
+                }
+
+                let mut need_bare_ack = false;
+                if !seg.payload.is_empty() {
+                    let mut slice = &seg.payload[..];
+                    if seq_lt(seg.tcp.seq, *handshake_end_rcv_nxt) {
+                        let trim = handshake_end_rcv_nxt.wrapping_sub(seg.tcp.seq) as usize;
+                        slice = &slice[trim.min(slice.len())..];
+                    }
+                    let eff_seq = seg_end.wrapping_sub(slice.len() as u32);
+                    // No steady-state TCP hole backfill: if a prior segment was lost, clear any
+                    // partial leftover bytes so the new segment's TLS record header resyncs cleanly.
+                    if eff_seq != *last_rx_end {
+                        deframer.clear();
+                    }
+                    *last_rx_end = seg_end;
+                    if seq_gt(seg_end, flow.rcv_nxt) {
+                        flow.rcv_nxt = seg_end;
+                    }
+
+                    if deframer.push(slice).is_err() {
+                        deframer.clear();
+                    } else {
+                        loop {
+                            match deframer.pop_record() {
+                                PoppedRecord::NeedMore => break,
+                                PoppedRecord::Invalid => {
+                                    deframer.clear();
+                                    break;
+                                }
+                                PoppedRecord::Record { mut body, .. } => {
+                                    match self.veil.decode_app_body(&mut body, None) {
+                                        Some(DecodedApp::Packet(pkt)) => {
+                                            let pkt_bytes = Bytes::copy_from_slice(pkt);
+                                            flow.ready_rx.push_back((pkt_bytes, src));
+                                        }
+                                        Some(DecodedApp::CloseNotify) => {
+                                            *peer_closed = true;
+                                            need_bare_ack = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if seg.tcp.flags & FIN != 0 {
+                    let fin_end = seg_end.wrapping_add(1);
+                    if seq_gt(fin_end, flow.rcv_nxt) {
+                        flow.rcv_nxt = fin_end;
+                    }
+                    *peer_closed = true;
+                    need_bare_ack = true;
+                }
+
+                let peer_done = *peer_closed;
+                let already_closed = *local_closed;
+                if peer_done && !already_closed {
+                    *local_closed = true;
+                    let alert = self.veil.encode_close_notify();
+                    let alert_seq = flow.snd_nxt;
+                    let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
+                    flow.snd_nxt = fin_seq.wrapping_add(1);
+                    let ack = flow.rcv_nxt;
+                    let h1 = flow.next_header(local_ip, src, alert_seq, ack, ACK | PSH, 0);
+                    let h2 = flow.next_header(local_ip, src, fin_seq, ack, FIN | ACK, 0);
+                    out.push((h1, flow.window, alert.to_vec()));
+                    out.push((h2, flow.window, Vec::new()));
+                } else if need_bare_ack {
+                    let snd = flow.snd_nxt;
+                    let ack = flow.rcv_nxt;
+                    let h = flow.next_header(local_ip, src, snd, ack, ACK, 0);
+                    out.push((h, flow.window, Vec::new()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn transmit_list(&self, list: Vec<(Header, u16, Vec<u8>)>) -> io::Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        if self.inner.supports_batch() && list.len() > 1 {
+            let refs: Vec<(Header, u16, &[u8])> = list
+                .iter()
+                .map(|(h, w, p)| (*h, *w, p.as_slice()))
+                .collect();
+            if let Ok(sent) = self.inner.try_send_raw_segments(&refs) {
+                for (h, w, p) in list.into_iter().skip(sent) {
+                    self.inner.send_raw_segment(&h, w, &p).await?;
+                }
+                return Ok(());
+            }
+        }
+        for (h, w, p) in list {
+            self.inner.send_raw_segment(&h, w, &p).await?;
+        }
+        Ok(())
+    }
+
+    fn build_close_segments(&self) -> Vec<(Header, u16, Vec<u8>)> {
+        let mut flow = self.flow.lock().unwrap();
+        let Some(local_ip) = flow.local_ip else {
+            return Vec::new();
+        };
+        let dst = self.server;
+        if let FlowPhase::Established { local_closed, .. } = &mut flow.phase
+            && !*local_closed
+        {
+            *local_closed = true;
+            let alert = self.veil.encode_close_notify();
+            let alert_seq = flow.snd_nxt;
+            let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
+            flow.snd_nxt = fin_seq.wrapping_add(1);
+            let ack = flow.rcv_nxt;
+            let h1 = flow.next_header(local_ip, dst, alert_seq, ack, ACK | PSH, 0);
+            let h2 = flow.next_header(local_ip, dst, fin_seq, ack, FIN | ACK, 0);
+            return vec![
+                (h1, flow.window, alert.to_vec()),
+                (h2, flow.window, Vec::new()),
+            ];
+        }
+        Vec::new()
+    }
+}
+
+impl<T: RawTcpTransport> Drop for FtcpTlsClientCarrier<T> {
+    fn drop(&mut self) {
+        let segs = self.build_close_segments();
+        if !segs.is_empty() {
+            let refs: Vec<(Header, u16, &[u8])> = segs
+                .iter()
+                .map(|(h, w, p)| (*h, *w, p.as_slice()))
+                .collect();
+            let _ = self.inner.try_send_raw_segments(&refs);
+        }
+    }
+}
+
+impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
+    fn mtu_generation(&self) -> u64 {
+        self.mtu_gen.load(Ordering::Relaxed)
+    }
+
+    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.effective_tcp_mss(link_mtu, is_ipv6)
+            .saturating_sub(TLS_RECORD_HDR_LEN)
+    }
+
+    fn max_early_payload(&self, link_mtu: usize, dst: SocketAddr) -> Option<usize> {
+        self.zero_rtt
+            .then(|| self.max_inner_payload(link_mtu, dst.is_ipv6()))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.reported_local_addr()
+    }
+
+    fn handshake_secret(&self, _peer: SocketAddr) -> Option<[u8; 64]> {
+        *self.hybrid_secret.lock().unwrap()
+    }
+
+    fn notify_close(&self, _peer: SocketAddr) {
+        let segs = self.build_close_segments();
+        if !segs.is_empty() {
+            let refs: Vec<(Header, u16, &[u8])> = segs
+                .iter()
+                .map(|(h, w, p)| (*h, *w, p.as_slice()))
+                .collect();
+            let _ = self.inner.try_send_raw_segments(&refs);
+        }
+    }
+
+    fn supports_segments(&self) -> bool {
+        self.inner.supports_batch()
+    }
+
+    fn try_send_segments_count(
+        &self,
+        dst: SocketAddr,
+        data: &[u8],
+        segment: u16,
+    ) -> io::Result<usize> {
+        let one_by_one = || io::Error::from(io::ErrorKind::WouldBlock);
+        let seg_len = usize::from(segment);
+        if seg_len == 0 || data.is_empty() {
+            return Ok(0);
+        }
+        let dst = canonical(dst);
+        if dst != self.server {
+            return Err(one_by_one());
+        }
+        let chunks: Vec<&[u8]> = data.chunks(seg_len).collect();
+        let count = chunks.len();
+        let built: Vec<(Header, u16, Vec<u8>)> = {
+            let mut flow = self.flow.lock().unwrap();
+            if !matches!(
+                flow.phase,
+                FlowPhase::Established {
+                    local_closed: false,
+                    ..
+                }
+            ) {
+                return Err(one_by_one());
+            }
+            let Ok(local_ip) = self.ensure_local_ip(&mut flow) else {
+                return Err(one_by_one());
+            };
+            let ack = flow.rcv_nxt;
+            let mut records = Vec::with_capacity(count);
+            for (i, pkt) in chunks.into_iter().enumerate() {
+                let Ok(rec) = self.veil.encode_record(pkt) else {
+                    return Err(one_by_one());
+                };
+                let seq = flow.snd_nxt;
+                flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
+                let flags = if i + 1 == count { ACK | PSH } else { ACK };
+                let h = flow.next_header(local_ip, dst, seq, ack, flags, 0);
+                records.push((h, flow.window, rec));
+            }
+            records
+        };
+        let refs: Vec<(Header, u16, &[u8])> = built
+            .iter()
+            .map(|(h, w, p)| (*h, *w, p.as_slice()))
+            .collect();
+        self.inner
+            .try_send_raw_segments(&refs)
+            .map_err(|_| one_by_one())
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            let segs = self.prepare_send_batch(dst, packets)?;
+            self.transmit_list(segs).await
+        })
+    }
+
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            let segs = self.prepare_send_batch(dst, &[packet])?;
+            self.transmit_list(segs).await
+        })
+    }
+
+    fn try_recv_packet_bytes(&self) -> Option<(Bytes, SocketAddr)> {
+        self.flow.lock().unwrap().ready_rx.pop_front()
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            let (pkt, src) = self.recv_packet_bytes(buf).await?;
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, src))
+        })
+    }
+
+    fn recv_packet_bytes<'a>(
+        &'a self,
+        _buf: &'a mut [u8],
+    ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
+        Box::pin(async move {
+            let _guard = self.rx_gate.lock().await;
+            loop {
+                {
+                    let mut flow = self.flow.lock().unwrap();
+                    if let Some(item) = flow.ready_rx.pop_front() {
+                        return Ok(item);
+                    }
+                    if matches!(
+                        flow.phase,
+                        FlowPhase::Closed
+                            | FlowPhase::Established {
+                                peer_closed: true,
+                                ..
+                            }
+                    ) {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                }
+
+                let timer = self.next_timer_deadline();
+                tokio::select! {
+                    biased;
+                    seg_res = self.inner.recv_raw_segment() => {
+                        let seg = seg_res?;
+                        let out = self.on_incoming_segment(seg)?;
+                        self.transmit_list(out).await?;
+                    }
+                    () = async {
+                        match timer {
+                            Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let out = self.on_timer_expired()?;
+                        self.transmit_list(out).await?;
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[inline]
+fn is_early_data_pkt(pkt: &[u8]) -> bool {
+    PacketHeader::decode(pkt).is_ok_and(|h| h.pkt_type == PacketType::EarlyData)
+}
+
+#[inline]
+const fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+const fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
+#[inline]
+const fn seq_gt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+#[inline]
+const fn seq_in_window(seq: u32, base: u32, window: u32) -> bool {
+    seq.wrapping_sub(base) <= window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carrier::ftcp::fastopen::Tfo;
+    use crate::carrier::ftcp_tls::handshake::{
+        EchKeyRing, PeekVerdict, TlsReplayCache, build_server_flight,
+    };
+    use crate::carrier::ftcp_tls::veil::TLS_CLOSE_NOTIFY_RECORD_LEN;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct MockRawTransport {
+        client_addr: SocketAddr,
+        max_payload: usize,
+        tx: mpsc::UnboundedSender<(Header, u16, Vec<u8>)>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RawTcpSegment>>,
+    }
+
+    impl RawTcpTransport for Arc<MockRawTransport> {
+        fn reported_local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.client_addr)
+        }
+        fn tcp_local_port(&self) -> u16 {
+            self.client_addr.port()
+        }
+        fn route_source_ip(&self, _dst: SocketAddr) -> io::Result<IpAddr> {
+            Ok(self.client_addr.ip())
+        }
+        fn max_tcp_payload(&self, _link_mtu: usize, _is_ipv6: bool) -> usize {
+            self.max_payload
+        }
+        fn supports_batch(&self) -> bool {
+            true
+        }
+        fn try_send_raw_segments(&self, segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
+            for (h, w, p) in segments {
+                let _ = self.tx.send((*h, *w, p.to_vec()));
+            }
+            Ok(segments.len())
+        }
+        fn send_raw_segment<'a>(
+            &'a self,
+            header: &'a Header,
+            window: u16,
+            payload: &'a [u8],
+        ) -> CarrierFuture<'a, ()> {
+            let _ = self.tx.send((*header, window, payload.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, RawTcpSegment> {
+            Box::pin(async move {
+                self.rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn client_carrier_completes_handshake_and_data_under_segment_loss_and_reordering() {
+        let psk = [0x6d; 32];
+        let client_addr: SocketAddr = "10.0.0.2:49152".parse().unwrap();
+        let server_addr: SocketAddr = "10.0.0.1:443".parse().unwrap();
+
+        let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(MockRawTransport {
+            client_addr,
+            max_payload: 1460,
+            tx: c2s_tx,
+            rx: tokio::sync::Mutex::new(s2c_rx),
+        });
+
+        let mut opts = CarrierOptions::default();
+        opts.sni = Some("www.example.com".into());
+        opts.psks = vec![psk];
+        let carrier = Arc::new(
+            FtcpTlsClientCarrier::new(Arc::clone(&transport), Some(server_addr), &opts).unwrap(),
+        );
+        // 1460 TCP payload - 5B TLS record header = 1455B inner ADTP budget (+3B deduction over 1458B).
+        assert_eq!(carrier.max_inner_payload(1500, false), 1455);
+
+        let adtp_ch = vec![0x42; 154];
+        let adtp_sh = vec![0x99; 108];
+        let adtp_sh_expected = adtp_sh.clone();
+
+        let server_task = tokio::spawn(async move {
+            // 1) Drop the first SYN; accept the retransmitted SYN with identical ISN!
+            let (syn1, _, _) = c2s_rx.recv().await.unwrap();
+            assert_eq!(syn1.flags, SYN);
+            let (syn2, _, _) = c2s_rx.recv().await.unwrap();
+            assert_eq!(syn2.flags, SYN);
+            assert_eq!(syn1.seq, syn2.seq);
+
+            let srv_isn = 0x5000_0000u32;
+            // Advertise tighter peer MSS = 900 to verify client MSS clamping & segmentation.
+            s2c_tx
+                .send(RawTcpSegment {
+                    src: server_addr,
+                    dst_ip: client_addr.ip(),
+                    tcp: Tcp {
+                        src_port: server_addr.port(),
+                        dst_port: client_addr.port(),
+                        seq: srv_isn,
+                        ack: syn2.seq.wrapping_add(1),
+                        flags: SYN | ACK,
+                        header_len: 32,
+                        mss: Some(900),
+                        tfo: Tfo::None,
+                    },
+                    payload: Bytes::new(),
+                })
+                .unwrap();
+
+            // 2) Receive bare ACK + segmented ClientHello; drop the first ClientHello data segment
+            // and verify the retransmitted segment reuses the exact seq and identical ciphertext!
+            let mut ch_asm = RxByteAssembler::new();
+            let base_c_seq = syn2.seq.wrapping_add(1);
+            let mut dropped_first: Option<(u32, Vec<u8>)> = None;
+            let ring = EchKeyRing::new(&[psk]);
+            let mut replay = TlsReplayCache::new(30_000, 128, engine_now_ms_fallback());
+            let mut ch_buf = Vec::new();
+            let verified = loop {
+                let (hdr, _, payload) = c2s_rx.recv().await.unwrap();
+                if payload.is_empty() {
+                    continue;
+                }
+                if dropped_first.is_none() && hdr.seq == base_c_seq {
+                    dropped_first = Some((hdr.seq, payload));
+                    continue;
+                }
+                if let Some((orig_seq, ref orig_bytes)) = dropped_first
+                    && hdr.seq == orig_seq
+                {
+                    assert_eq!(
+                        &payload, orig_bytes,
+                        "retransmission must reuse identical bytes"
+                    );
+                }
+                let ready = ch_asm
+                    .push(hdr.seq.wrapping_sub(base_c_seq), &payload)
+                    .unwrap();
+                ch_buf.extend_from_slice(&ready);
+                match ring.authenticate_client_hello(&ch_buf, &mut replay, engine_now_ms_fallback())
+                {
+                    PeekVerdict::NeedMore => continue,
+                    PeekVerdict::Authenticated(v) => break v,
+                    PeekVerdict::Stranger => panic!("authenticated ClientHello rejected"),
+                }
+            };
+
+            // 3) Build ServerFlight with multi-record target profile [27, 1380, 92] and deliver
+            // out of order in 600-byte TCP chunks!
+            let flight = build_server_flight(&verified, &adtp_sh, &[27, 1380, 92]).unwrap();
+            let chunks: Vec<(u32, Vec<u8>)> = flight
+                .wire_bytes
+                .chunks(600)
+                .scan(srv_isn.wrapping_add(1), |seq, c| {
+                    let cur = *seq;
+                    *seq = seq.wrapping_add(c.len() as u32);
+                    Some((cur, c.to_vec()))
+                })
+                .collect();
+            for (seq, bytes) in chunks.into_iter().rev() {
+                s2c_tx
+                    .send(RawTcpSegment {
+                        src: server_addr,
+                        dst_ip: client_addr.ip(),
+                        tcp: Tcp {
+                            src_port: server_addr.port(),
+                            dst_port: client_addr.port(),
+                            seq,
+                            ack: base_c_seq.wrapping_add(verified.record_len as u32),
+                            flags: ACK | PSH,
+                            header_len: 20,
+                            mss: None,
+                            tfo: Tfo::None,
+                        },
+                        payload: Bytes::from(bytes),
+                    })
+                    .unwrap();
+            }
+
+            // 4) Wait for client's CCS + ClientFinished (64B) followed by steady-state Veil record.
+            let srv_veil = Veil::new(&psk, true);
+            let exp_fin =
+                Veil::client_finished_body(&psk, &verified.client_random, &flight.server_random);
+            let mut saw_fin = false;
+            let mut decoded_steady = None;
+            while decoded_steady.is_none() {
+                let (_, _, payload) = c2s_rx.recv().await.unwrap();
+                if payload.is_empty() {
+                    continue;
+                }
+                let mut def = RecordDeframer::new();
+                def.push(&payload).unwrap();
+                while let PoppedRecord::Record {
+                    content_type,
+                    mut body,
+                    ..
+                } = def.pop_record()
+                {
+                    if content_type == 0x17 {
+                        match srv_veil.decode_app_body(&mut body, Some(&exp_fin)) {
+                            Some(DecodedApp::ClientFinished) => saw_fin = true,
+                            Some(DecodedApp::Packet(p)) => decoded_steady = Some(p.to_vec()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(saw_fin, "client must emit CCS + ClientFinished");
+
+            // 5) Send two steady-state server records across a simulated lost TCP segment hole!
+            let mut srv_seq = srv_isn
+                .wrapping_add(1)
+                .wrapping_add(flight.wire_bytes.len() as u32)
+                .wrapping_add(1200); // 1200B simulated lost TCP segment hole
+            let srv_steady_pkt = vec![0x77; 64];
+            let rec = srv_veil.encode_record(&srv_steady_pkt).unwrap();
+            s2c_tx
+                .send(RawTcpSegment {
+                    src: server_addr,
+                    dst_ip: client_addr.ip(),
+                    tcp: Tcp {
+                        src_port: server_addr.port(),
+                        dst_port: client_addr.port(),
+                        seq: srv_seq,
+                        ack: base_c_seq,
+                        flags: ACK | PSH,
+                        header_len: 20,
+                        mss: None,
+                        tfo: Tfo::None,
+                    },
+                    payload: Bytes::from(rec.clone()),
+                })
+                .unwrap();
+            srv_seq = srv_seq.wrapping_add(rec.len() as u32);
+            let _ = srv_seq;
+
+            // 6) Verify close emits 24B close_notify + FIN|ACK.
+            let mut saw_close_alert = false;
+            let mut saw_fin_flag = false;
+            while !(saw_close_alert && saw_fin_flag) {
+                let (hdr, _, payload) = c2s_rx.recv().await.unwrap();
+                if payload.len() == TLS_CLOSE_NOTIFY_RECORD_LEN
+                    && payload[..3] == [0x17, 0x03, 0x03]
+                {
+                    assert!(srv_veil.is_close_notify(&payload[5..]));
+                    saw_close_alert = true;
+                }
+                if hdr.flags & FIN != 0 {
+                    saw_fin_flag = true;
+                }
+            }
+
+            (flight.hybrid_secret, decoded_steady.unwrap())
+        });
+
+        carrier.send_inner(server_addr, &adtp_ch).await.unwrap();
+        let mut rbuf = vec![0u8; 2048];
+        let (n, src) = carrier.recv_inner(&mut rbuf).await.unwrap();
+        assert_eq!(src, server_addr);
+        assert_eq!(&rbuf[..n], adtp_sh_expected.as_slice());
+        // Peer MSS 900 clamped max_inner_payload to 900 - 5 = 895.
+        assert_eq!(carrier.max_inner_payload(1500, false), 895);
+
+        let cli_data = vec![0x31; 80];
+        carrier.send_inner(server_addr, &cli_data).await.unwrap();
+        let (n2, _) = carrier.recv_inner(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf[..n2], &[0x77; 64]);
+
+        carrier.notify_close(server_addr);
+        let (srv_secret, got_cli_data) = server_task.await.unwrap();
+        assert_eq!(got_cli_data, cli_data);
+        assert_eq!(carrier.handshake_secret(server_addr), Some(srv_secret));
+    }
+}

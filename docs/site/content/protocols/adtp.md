@@ -60,7 +60,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 数据阶段的 Fake-TCP 外层头固定为 `Data Offset = 5`，即 20B 的标准 TCP 头．外层头不得携带 TCP Timestamp 选项（Kind=8），否则中间设备可能依据 PAWS 丢弃乱序或延迟到达的数据包．
 
-内核的 NAPI GRO 可能把多个报文合并，因此 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文．
+内核的 NAPI GRO 可能把多个报文合并，因此 `adtp-ftcp` 在 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文；[`adtp-ftcp-tls`](#adtp-ftcp-tls-de-wei-zhuang) 改为 5B 的 TLS 1.3 应用数据记录头 `0x17 0x03 0x03 || u16 be_len`（多占 3B，计入 MTU）．
 
 ### 传输载体
 
@@ -71,7 +71,8 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-ftcp`，`driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+；或 Windows 管理员 | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP．Windows 见 [Windows 驱动](#windows-qu-dong) |
 | `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
-| `adtp-ftcp`，`raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
+| `adtp-ftcp`，`raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | 单条 `nf_tables` 规则，只丢弃从本端口发出的 `RST` |
+| `adtp-ftcp-tls` | Fake-TCP（`6`） | `45B / 65B`（`tun` 仅 IPv4 `45B`） | 服务端仅 Linux `raw`；客户端同 `adtp-ftcp` 各模式 | 服务端由内核完成三次握手并在认证后以 `SO_ATTACH_FILTER` + `TCP_REPAIR` 接管；客户端同所选 `ftcp-mode` |
 
 ## 握手与连接生命周期
 
@@ -102,7 +103,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | --- | :---: | :---: |
 | `adtp-udp`、`adtp-udp-obfs` | 2 RTT | 1 RTT |
 | `adtp-udp-quic`（首包数据默认关闭，且第一条连接不发送） | 2 RTT | 1 RTT |
-| `adtp-ftcp`（含 Fake-TCP 握手） | 3 RTT | 2 RTT |
+| `adtp-ftcp`、`adtp-ftcp-tls`（含 Fake-TCP 握手，`adtp-ftcp-tls` 首包数据默认关闭） | 3 RTT | 2 RTT |
 
 `adtp-ftcp` 可以用 [TCP Fast Open](#tcp-fast-open) 再省一个 RTT．
 
@@ -227,6 +228,27 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 - Initial 包号固定编码为 1 字节且不携带地址验证 token；恢复会话时 0-RTT 数据报紧跟 Initial 发出，没有浏览器内部的数毫秒间隔；`0xca34`（trust anchors）内容为固定快照，随 Chrome 版本演进时需更新代码．
 - 重传时机、确认包与保活包长度（含 ADTP 内层头）、握手后没有固定的 HTTP/3 `SETTINGS` 短头小包，以及空闲与保活周期（按 ADTP 配置发保活、超时关闭，而非无请求时静默 30 秒关闭）仍与浏览器不同．
 - 限速或封锁 QUIC 的网络会同样对待该载体．
+
+### `adtp-ftcp-tls` 的伪装
+
+`adtp-ftcp-tls` 让 Fake-TCP 连接在首包审查和主动探测看来是正常的 Chrome TLS 1.3 连接．服务端只支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，显式配置其他模式会报错）；客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．`cipher` 不能为 `none`，客户端必填 [`sni`](#ke-hu-duan-pei-zhi) 和 `psk`，服务端必填 [`target`](#fu-wu-duan-pei-zhi) 和 `psks`，且不支持 `tfo` 和 `allow-udp-fallback`．
+
+#### 握手、探测与内核接管
+
+1. **Chrome TLS 1.3 握手**：三次握手完成后，客户端用与 DirTLS 同一份 Chrome 指纹代码构造一条 TLS 1.3 `ClientHello` 记录．ADTP 的 `CLIENT_HELLO` 经 PSK 派生的密钥和 ChaCha20-Poly1305 加密后放入 GREASE ECH（`0xfe0d`）扩展负载，总长度和 ECH 负载长度（`144 / 176 / 208 / 240` 字节）都取自真实 Chrome 会出现的值；完整的 `ClientHello` 头与公钥扩展作为 AEAD 关联数据绑定．同时 `key_share` 中的 `X25519MLKEM768`（`0x11ec`）执行真正的混合后量子密钥交换，生成的 64 字节共享密钥与内层 ADTP 密钥一起混入会话密钥派生．握手段在客户端按对端通告的 MSS 固定切分，一旦丢段或乱序，重传严格复用原 TCP 序号与原字节．
+2. **零字节损失的陌生连接转发**：服务端的内核 TCP 监听器完成三次握手后，先以 `MSG_PEEK` 检查首条记录而不消费接收缓冲区字节．凡非 TLS、迟迟收不齐握手、AEAD 标签不匹配、时钟偏差超出 `replay-window-ms` 或命中防重放缓存的连接，都从第 0 字节起原样转发给服务端配置的 `target`（绝不由客户端的 `sni` 决定，且拒绝指向监听端口自身的循环）．主动探测者看到的是 `target` 网站的真实证书和回应．并发转发上限为 512 条，空闲超时 60 秒，最长存活 300 秒；满额时新陌生连接立即关闭，不会挂起或做昂贵密码学运算．
+3. **目标站记录长度探测与缓存**：服务端定期向 `target` 发起一次真实的 Chrome TLS 1.3 握手，实测 `ServerHello` 之后、等待客户端 `Finished` 之前服务端发出的 `0x17` 握手记录个数与各条长度，并缓存 15 分钟（探测失败时退避 30 秒）．在首次探测尚未完成或探测失败时，服务端不阻塞握手，回退为发送单条 `2048` 字节的 `0x17` 加密握手记录．
+4. **内核到用户态 `raw` 接管**：认证通过后，服务端消费 `ClientHello`，按实测记录长度写回 `ServerHello`、`ChangeCipherSpec` 和包含 ADTP `SERVER_HELLO` 的 `0x17` 加密握手记录序列．待内核发送队列全部被对端确认（`TIOCOUTQ == 0`）后，服务端先挂载 `SO_ATTACH_FILTER` 冻结内核入站处理，排空在此期间已到达内核缓冲区的后续记录（如 0-RTT 数据），再开启 `TCP_REPAIR` 读取精确的 `snd_nxt`/`rcv_nxt` 转入用户态收发，并在连接存续期间保留该修复态文件描述符，使内核不再发出 `RST` 或重传．客户端收到服务端航次后回送 `ChangeCipherSpec` 与 `Finished` 记录．
+
+#### 数据面、关闭与无权限回落
+
+- **单层记录封装**：稳态数据阶段满足“一个 ADTP 包 = 一条 TLS 1.3 `0x17` 记录 ≤ 一个 TCP 段”．5 字节记录头 `0x17 0x03 0x03 || u16 len` 取代 `adtp-ftcp` 的 2 字节长度头，多出的 3 字节计入 MTU，一条记录不会跨两个 TCP 段．载荷只由 ADTP 加密一次，前 6 字节明文 ADTP 基础头用包尾 16 字节认证标签经 `AES-128-ECB` 派生的掩码遮盖．首包数据（0-RTT）默认关闭；显式设 `send-earlydata: true` 时沿用相同的 `EarlyGate` 与防重放规则．
+- **关闭外观**：连接关闭时，发送方先发一条 24 字节的加密 `close_notify` 告警记录（5 字节头加 19 字节密文），紧跟 `FIN|ACK`．
+- **无权限退回 UDP**：缺少所需权限且 [`config.on-unprivileged.adtp-ftcp`](/docs/config/config/#config-on-unprivileged) 设为 `fallback-udp`（或 `fallback-tcp`）时，`adtp-ftcp-tls` 节点会自动改写为 `adtp-udp`（或 `tcp`）并移除 `sni`、`target` 等专有字段以保证正常启动，打印警告，并**失去 TLS 1.3 线上伪装**（服务端同时失去向 `target` 的转发）．
+
+#### 限制与适用场景
+
+数据阶段的 Fake-TCP 为消除队头阻塞，丢包后不在外层 TCP 重传旧序号，而是在 ADTP 层通过前向纠错或流帧重传恢复，因此外层 TCP 字节流会留下**不回填的序号空洞**．只做首包审查、无状态包检查或主动探测的设备看到的是正常的 Chrome TLS 1.3 连接；但**会按序号重组整条 TCP 流、检查长连接序号空洞或 SACK 一致性的状态化设备能够看出异常**．在这类线路上请改用 [DirTLS](/docs/protocols/dirtls/)．
 
 ### `adtp-ftcp` 的 `driver`：原地改写
 
@@ -372,6 +394,18 @@ ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` �
       <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-server -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server -->
+```
+
 **`transport.type`**: `string`
 
 <!-- quote: adtp/types -->
@@ -440,6 +474,18 @@ ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` �
 <!-- quote: adtp/yaml-example-client -->
     transport:
       <!-- quote: adtp/yaml-ftcp-client -->
+```
+
+```yaml typical adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: adtp/yaml-example-client -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client -->
 ```
 
 ADTP 出站不支持 `dialer-proxy` 和 `allowed-dialer-group`．

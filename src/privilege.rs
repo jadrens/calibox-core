@@ -41,15 +41,36 @@ struct NoFakeTcp {
     reason: String,
 }
 
-fn no_fake_tcp(node: &Node, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
+fn no_fake_tcp(node: &Node, inbound: bool, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
     let (Some(transport), Some(modes)) = (node.adtp_transport(), node.ftcp_modes()?) else {
         return Ok(None);
     };
+    let transport = transport.name;
+    if inbound && node.is_adtp_ftcp_tls() {
+        if !caps.linux_ftcp_tun {
+            return Ok(Some(NoFakeTcp {
+                transport,
+                needs: vec!["linux"],
+                reason: "on inbound is only supported on Linux (ftcp-mode: raw)".to_owned(),
+            }));
+        }
+        if FtcpMode::Raw.available(caps) {
+            return Ok(None);
+        }
+        let raw_needs = FtcpMode::Raw.needs(caps);
+        return Ok(Some(NoFakeTcp {
+            transport,
+            needs: raw_needs.to_vec(),
+            reason: format!(
+                "on inbound cannot run here (raw needs {})",
+                raw_needs.join(" and ")
+            ),
+        }));
+    }
     let modes = modes.candidates();
     if modes.iter().any(|mode| mode.available(caps)) {
         return Ok(None);
     }
-    let transport = transport.name;
     if !caps.linux_ftcp_tun && !caps.windows_ftcp {
         return Ok(Some(NoFakeTcp {
             transport,
@@ -265,7 +286,7 @@ pub(crate) fn apply_unprivileged_policy(
             .is_some_and(|t| t != "udp" && !caps.can_tsubasa_faketcp_server());
         #[cfg(not(feature = "tsubasa"))]
         let tsubasa_degrading = false;
-        if no_fake_tcp(&ib.node, caps)?.is_none()
+        if no_fake_tcp(&ib.node, true, caps)?.is_none()
             && !tsubasa_degrading
             && (caps.net_bind_service || ib.listen.port() >= 1024)
         {
@@ -275,7 +296,7 @@ pub(crate) fn apply_unprivileged_policy(
 
     // 2. Fake-TCP (`adtp-ftcp`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
-        let Some(missing) = no_fake_tcp(node, caps)? else {
+        let Some(missing) = no_fake_tcp(node, false, caps)? else {
             continue;
         };
         let (transport, req_caps) = (missing.transport, &missing.needs);
@@ -315,17 +336,27 @@ pub(crate) fn apply_unprivileged_policy(
                         }
                     }
                 }
+                let lost_tls_disguise = node.is_adtp_ftcp_tls();
                 node.set_transport_adtp_udp();
+                let look_note = if lost_tls_disguise {
+                    tracing::warn!(
+                        outbound = %node.name,
+                        "adtp-ftcp-tls fallback-udp stripped 'sni': TLS 1.3 wire disguise is lost on plain adtp-udp"
+                    );
+                    "; TLS 1.3 wire disguise stripped — traffic no longer looks like TLS 1.3"
+                } else {
+                    ""
+                };
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.fallback_udp",
-                    transport,
+                    "adtp-ftcp",
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "fallback-udp",
                     Some(from_desc),
                     Some(to_desc),
                     format!(
-                        "outbound '{}' degraded from '{transport}' to 'adtp-udp'{port_note} (wire fingerprint changed; server must accept adtp-udp)",
+                        "outbound '{}' degraded from '{transport}' to 'adtp-udp'{port_note} (wire fingerprint changed; server must accept adtp-udp{look_note})",
                         node.name
                     ),
                 ));
@@ -339,7 +370,7 @@ pub(crate) fn apply_unprivileged_policy(
                     node.mark_disabled(reason.clone());
                     warnings.push(RuntimeWarning::privilege(
                         "priv.adtp_ftcp.fallback_tcp_blocked",
-                        transport,
+                        "adtp-ftcp",
                         format!("outbound:{}", node.name),
                         req_caps.iter().copied(),
                         "disable",
@@ -374,17 +405,27 @@ pub(crate) fn apply_unprivileged_policy(
                     from_desc = format!("{transport} ({addr})");
                     to_desc = format!("tcp (port {})", addr.port());
                 }
+                let lost_tls_disguise = node.is_adtp_ftcp_tls();
                 node.set_transport_tcp();
+                let look_note = if lost_tls_disguise {
+                    tracing::warn!(
+                        outbound = %node.name,
+                        "adtp-ftcp-tls fallback-tcp stripped 'sni': ADTP TLS 1.3 wire disguise is lost on plain tcp"
+                    );
+                    "; TLS 1.3 wire disguise stripped"
+                } else {
+                    ""
+                };
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.fallback_tcp",
-                    transport,
+                    "adtp-ftcp",
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "fallback-tcp",
                     Some(from_desc),
                     Some(to_desc),
                     format!(
-                        "outbound '{}' degraded from '{transport}' to plain 'tcp'{port_note} (ADTP disabled; server must accept TCP)",
+                        "outbound '{}' degraded from '{transport}' to plain 'tcp'{port_note} (ADTP disabled; server must accept TCP{look_note})",
                         node.name
                     ),
                 ));
@@ -395,7 +436,7 @@ pub(crate) fn apply_unprivileged_policy(
                 node.mark_disabled(reason.clone());
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.disable",
-                    transport,
+                    "adtp-ftcp",
                     format!("outbound:{}", node.name),
                     req_caps.iter().copied(),
                     "disable",
@@ -409,7 +450,7 @@ pub(crate) fn apply_unprivileged_policy(
 
     let mut kept_inbounds = Vec::with_capacity(cfg.inbounds.len());
     for mut inbound in cfg.inbounds.drain(..) {
-        let Some(missing) = no_fake_tcp(&inbound.node, caps)? else {
+        let Some(missing) = no_fake_tcp(&inbound.node, true, caps)? else {
             kept_inbounds.push(inbound);
             continue;
         };
@@ -429,7 +470,7 @@ pub(crate) fn apply_unprivileged_policy(
                     let name = inbound.node.name.clone();
                     warnings.push(RuntimeWarning::privilege(
                         "priv.adtp_ftcp.fallback_tcp_blocked",
-                        transport,
+                        "adtp-ftcp",
                         format!("inbound:{name}"),
                         req_caps.iter().copied(),
                         "skip",
@@ -479,6 +520,7 @@ pub(crate) fn apply_unprivileged_policy(
                     }
                 }
                 inbound.listen.set_port(target_port);
+                let lost_tls_disguise = inbound.node.is_adtp_ftcp_tls();
                 if is_tcp {
                     inbound.node.set_transport_tcp();
                 } else {
@@ -516,16 +558,26 @@ pub(crate) fn apply_unprivileged_policy(
                 } else {
                     ("priv.adtp_ftcp.fallback_udp", "fallback-udp", "adtp-udp")
                 };
+                let look_note = if lost_tls_disguise {
+                    tracing::warn!(
+                        inbound = %inbound.node.name,
+                        action,
+                        "adtp-ftcp-tls fallback stripped 'target': TLS 1.3 wire disguise and target fallback are lost"
+                    );
+                    " (TLS 1.3 wire disguise and 'target' fallback stripped)"
+                } else {
+                    ""
+                };
                 warnings.push(RuntimeWarning::privilege(
                     code,
-                    transport,
+                    "adtp-ftcp",
                     format!("inbound:{}", inbound.node.name),
                     req_caps.iter().copied(),
                     action,
                     Some(format!("{transport} ({old_addr})")),
                     Some(format!("{proto_label} ({})", inbound.listen)),
                     format!(
-                        "inbound '{}' degraded from '{transport}' on {old_addr} to '{proto_label}' on {}",
+                        "inbound '{}' degraded from '{transport}' on {old_addr} to '{proto_label}' on {}{look_note}",
                         inbound.node.name, inbound.listen
                     ),
                 ));
@@ -536,7 +588,7 @@ pub(crate) fn apply_unprivileged_policy(
                 let name = inbound.node.name.clone();
                 warnings.push(RuntimeWarning::privilege(
                     "priv.adtp_ftcp.disable",
-                    transport,
+                    "adtp-ftcp",
                     format!("inbound:{name}"),
                     req_caps.iter().copied(),
                     "disable",
@@ -2770,5 +2822,98 @@ route: ['MATCH,tsu']
         assert!(!wants_tsubasa_windivert_probe(&make("udp")));
         assert!(wants_tsubasa_windivert_probe(&make("faketcp")));
         assert!(wants_tsubasa_windivert_probe(&make("auto")));
+    }
+
+    #[test]
+    fn adtp_ftcp_tls_fallback_udp_strips_fields_and_warns_about_disguise_loss() {
+        let psk = "11".repeat(32);
+        let yaml = format!(
+            r#"
+config:
+  on-unprivileged:
+    adtp-ftcp: fallback-udp
+inbounds:
+  - name: socks
+    type: socks5
+    listen: 127.0.0.1:11080
+  - name: ftcp-tls-in
+    type: vless
+    listen: 0.0.0.0:18443
+    users: [{{ id: 11111111-1111-1111-1111-111111111111 }}]
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        target: www.example.com:443
+        cipher: auto
+        psks: ['{psk}']
+outbounds:
+  - name: ftcp-tls-out
+    type: vless
+    server: 198.51.100.20
+    port: 18443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        sni: www.example.com
+        cipher: auto
+        psk: '{psk}'
+route: ['MATCH,ftcp-tls-out']
+"#
+        );
+
+        // 1. Completely unprivileged: both inbound and outbound degrade cleanly to `adtp-udp`,
+        //    strip `sni` and `target` so ADTP deserialization does not fail at startup,
+        //    and warn explicitly that the TLS 1.3 wire disguise is lost.
+        let mut cfg_unpriv = parse_cfg(&yaml);
+        let warns =
+            apply_unprivileged_policy(&mut cfg_unpriv, &Capabilities::unprivileged(false)).unwrap();
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        let ib = &cfg_unpriv.inbounds[1].node;
+        let ob = &cfg_unpriv.outbounds[0];
+        assert_eq!(ib.transport_type(), Some("adtp-udp"));
+        assert_eq!(ob.transport_type(), Some("adtp-udp"));
+        assert!(!ib.is_adtp_ftcp_tls());
+        assert!(!ob.is_adtp_ftcp_tls());
+        for key in ["sni", "target", "ftcp-mode"] {
+            assert!(
+                ib.option_in(&["transport", "config", key]).is_none(),
+                "{key}"
+            );
+            assert!(
+                ob.option_in(&["transport", "config", key]).is_none(),
+                "{key}"
+            );
+        }
+        calibox_inbound::Listener::new(&cfg_unpriv.inbounds[1]).unwrap();
+        calibox_outbound::build(&cfg_unpriv.outbounds[0]).unwrap();
+        assert!(
+            warns.iter().any(|w| w.target == "outbound:ftcp-tls-out"
+                && w.feature == "adtp-ftcp"
+                && w.message.contains("TLS 1.3 wire disguise stripped")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.target == "inbound:ftcp-tls-in"
+                && w.feature == "adtp-ftcp"
+                && w.message
+                    .contains("TLS 1.3 wire disguise and 'target' fallback stripped")),
+            "{warns:?}"
+        );
+
+        // 2. Host with `CAP_NET_ADMIN` + `/dev/net/tun` (`tun` available) but missing `CAP_NET_RAW`:
+        //    outbound `adtp-ftcp-tls` stays `adtp-ftcp-tls` (`tun`), while inbound `adtp-ftcp-tls`
+        //    (which supports ONLY Linux `raw`) degrades to `adtp-udp` instead of settling to `tun`.
+        let mut tun_only = Capabilities::unprivileged(false);
+        tun_only.linux_ftcp_tun = true;
+        tun_only.tun_device = true;
+        tun_only.net_admin = true;
+        let mut cfg_tun = parse_cfg(&yaml);
+        let warns_tun = apply_unprivileged_policy(&mut cfg_tun, &tun_only).unwrap();
+        assert_eq!(cfg_tun.inbounds[1].node.transport_type(), Some("adtp-udp"));
+        assert_eq!(cfg_tun.outbounds[0].transport_type(), Some("adtp-ftcp-tls"));
+        assert!(cfg_tun.outbounds[0].is_adtp_ftcp_tls());
+        assert_eq!(warns_tun.len(), 1, "{warns_tun:?}");
+        assert_eq!(warns_tun[0].target, "inbound:ftcp-tls-in");
     }
 }

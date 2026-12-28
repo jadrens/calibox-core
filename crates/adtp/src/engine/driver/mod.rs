@@ -728,6 +728,7 @@ impl ConnDriver {
             self.maybe_trace(Instant::now(), true);
         }
         self.mux.close_all(self.close_reason);
+        self.carrier.notify_close(self.peer_addr);
         if let Some(cb) = self.on_close.take() {
             cb(self.cid);
         }

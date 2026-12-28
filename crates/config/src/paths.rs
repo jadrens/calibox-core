@@ -85,7 +85,7 @@ pub(crate) fn vless(base: &Path, options: &mut Options) -> Result<()> {
             Some(tls) => resolve_tls_paths(base, tls),
             None => Ok(()),
         },
-        "adtp-ftcp" => driver(base, config),
+        "adtp-ftcp" | "adtp-ftcp-tls" => driver(base, config),
         _ => Ok(()),
     }
 }
@@ -95,7 +95,7 @@ pub(crate) fn shadowsocks(base: &Path, options: &mut Options) -> Result<()> {
         return Ok(());
     };
     match (kind.as_str(), config) {
-        ("adtp-ftcp", Value::Object(config)) => driver(base, config)?,
+        ("adtp-ftcp" | "adtp-ftcp-tls", Value::Object(config)) => driver(base, config)?,
         ("ws-plug-v2ray", Value::Object(config)) => {
             for key in ["certificate", "cert", "private-key", "key"] {
                 let value = config.get(key).and_then(Value::as_str);

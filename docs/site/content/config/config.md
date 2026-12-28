@@ -201,13 +201,13 @@ config:
 
 **`adtp-ftcp`**: `string` | `object`
 
-[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．在 Windows 上，没有管理员权限、缺少驱动文件或系统拒绝加载驱动时，该设置生效．macOS 不支持任何一种，因此该设置总是生效．
+[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp` 和 `adtp-ftcp-tls`．只要有一种可用，就使用它，不采用该设置．在 Windows 上，没有管理员权限、缺少驱动文件或系统拒绝加载驱动时，该设置生效（Windows 下的 `adtp-ftcp-tls` 入站也不支持，同样按该设置处理）．macOS 不支持任何一种，因此该设置总是生效．
 
 可选值：
 
 - `error`：报错．
-- `fallback-udp`：改用基于 UDP 的 ADTP．
-- `fallback-tcp`：改用普通 TCP 连接．自身没有加密的节点会被停用，以免发送明文．
+- `fallback-udp`：改用基于 UDP 的 ADTP（`adtp-udp`）．如果原节点为 `adtp-ftcp-tls`，会自动移除 `sni`、`target` 等专有字段以避免残留字段导致启动失败，打印警告，并**失去 TLS 1.3 线上伪装**（入站同时失去向 `target` 的转发，流量变成普通的 `adtp-udp`，对端也必须接受 `adtp-udp`）．
+- `fallback-tcp`：改用普通 TCP 连接．自身没有加密的节点会被停用，以免发送明文；若原节点为 `adtp-ftcp-tls`，同样移除 `sni`、`target` 等专有字段并打印失去 ADTP TLS 伪装的警告．
 - `disable`：跳过入站或停用出站．
 
 也可以写成对象 `{ action, port }`，其中 `port` 是 `fallback-udp` 或 `fallback-tcp` 的端口公式，可选，结果必须在 `1–65535` 内．

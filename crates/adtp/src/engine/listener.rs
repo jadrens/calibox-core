@@ -405,12 +405,14 @@ async fn run_server_demux(
                 &sh_pkt[..BASE_HDR_LEN],
                 &sh_pkt[BASE_HDR_LEN..],
             );
-            let sess = SessionKeys::derive(
+            let hybrid = carrier.handshake_secret(src);
+            let sess = SessionKeys::derive_with_hybrid(
                 &psk,
                 &s_sk,
                 &ch.client_ephemeral_pk,
                 &transcript,
                 selected_cipher,
+                hybrid.as_ref(),
             );
             (sess.s2c_app, sess.c2s_app)
         };

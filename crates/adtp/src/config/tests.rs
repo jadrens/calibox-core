@@ -662,6 +662,8 @@ fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
         (CarrierKind::Udp, true),
         (CarrierKind::UdpObfs, true),
         (CarrierKind::UdpQuic, false),
+        (CarrierKind::Ftcp, true),
+        (CarrierKind::FtcpTls, false),
     ] {
         for (chosen, expected) in [(None, default), (Some(true), true), (Some(false), false)] {
             let client = ClientConfig {
@@ -670,6 +672,154 @@ fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
                 ..Default::default()
             };
             assert_eq!(client.zero_rtt(), expected);
+        }
+    }
+}
+
+#[test]
+fn ftcp_tls_config_validation() {
+    // Removed `look` field must be rejected as an unknown field on both client and server configs.
+    assert!(serde_json::from_value::<ClientConfig>(serde_json::json!({ "look": "tls" })).is_err());
+    assert!(serde_json::from_value::<ServerConfig>(serde_json::json!({ "look": "tls" })).is_err());
+    assert!(
+        serde_json::from_value::<CarrierOptions>(serde_json::json!({ "look": "none" })).is_err()
+    );
+
+    let client = ClientConfig {
+        carrier: CarrierKind::FtcpTls,
+        psk: Some([5; 32]),
+        cipher: CipherSuite::Auto,
+        sni: Some("www.example.com".into()),
+        ..Default::default()
+    };
+    client.validate().unwrap();
+    assert!(client.supports_interface_name());
+    assert!(
+        !ClientConfig {
+            ftcp_mode: FtcpModes::List(vec![FtcpMode::Driver, FtcpMode::Tun]),
+            ..client.clone()
+        }
+        .supports_interface_name()
+    );
+
+    // All client ftcp-mode values remain valid under adtp-ftcp-tls.
+    for mode in [
+        FtcpModes::Auto,
+        FtcpMode::Raw.into(),
+        FtcpMode::Driver.into(),
+        FtcpMode::Tun.into(),
+    ] {
+        ClientConfig {
+            ftcp_mode: mode,
+            ..client.clone()
+        }
+        .validate()
+        .unwrap();
+    }
+
+    for broken_client in [
+        ClientConfig {
+            sni: None,
+            ..client.clone()
+        },
+        ClientConfig {
+            sni: Some("192.0.2.1".into()),
+            ..client.clone()
+        },
+        ClientConfig {
+            cipher: CipherSuite::None,
+            ..client.clone()
+        },
+        ClientConfig {
+            psk: None,
+            ..client.clone()
+        },
+        ClientConfig {
+            tfo: true,
+            ..client.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::Udp,
+            ..client.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::Ftcp,
+            ..client.clone()
+        },
+    ] {
+        assert!(broken_client.validate().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let server = ServerConfig {
+            listen_addr: "0.0.0.0:443".parse().unwrap(),
+            carrier: CarrierKind::FtcpTls,
+            ftcp_mode: FtcpMode::Raw.into(),
+            psks: vec![[5; 32]],
+            cipher: CipherSuite::Auto,
+            target: Some("127.0.0.1:8443".into()),
+            ..Default::default()
+        };
+        server.validate().unwrap();
+        ServerConfig {
+            ftcp_mode: FtcpModes::Auto,
+            ..server.clone()
+        }
+        .validate()
+        .unwrap();
+
+        for broken_server in [
+            ServerConfig {
+                target: None,
+                ..server.clone()
+            },
+            ServerConfig {
+                cipher: CipherSuite::None,
+                ..server.clone()
+            },
+            ServerConfig {
+                psks: Vec::new(),
+                ..server.clone()
+            },
+            ServerConfig {
+                ftcp_mode: FtcpMode::Driver.into(),
+                ..server.clone()
+            },
+            ServerConfig {
+                ftcp_mode: FtcpMode::Tun.into(),
+                ..server.clone()
+            },
+            ServerConfig {
+                ftcp_mode: FtcpModes::List(vec![FtcpMode::Raw, FtcpMode::Driver]),
+                ..server.clone()
+            },
+            ServerConfig {
+                tfo: true,
+                ..server.clone()
+            },
+            ServerConfig {
+                allow_udp_fallback: true,
+                ..server.clone()
+            },
+            ServerConfig {
+                target: Some("443".into()),
+                ..server.clone()
+            },
+            ServerConfig {
+                target: Some("127.0.0.1:443".into()),
+                ..server.clone()
+            },
+            ServerConfig {
+                target: Some("localhost:443".into()),
+                ..server.clone()
+            },
+            ServerConfig {
+                carrier: CarrierKind::Ftcp,
+                ..server.clone()
+            },
+        ] {
+            assert!(broken_server.validate().is_err());
         }
     }
 }

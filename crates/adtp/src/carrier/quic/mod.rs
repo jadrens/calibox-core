@@ -51,7 +51,7 @@ use calibox_chrome_quic::INITIAL_PACKET_SIZE;
 use calibox_transport::net::BindOptions;
 use tokio::sync::watch;
 
-pub(crate) use self::relay::Target;
+pub(crate) use self::relay::{Target, bind_for, is_listener};
 use self::server::Arrival;
 use super::udp::UdpCarrier;
 use super::{CarrierFuture, PacketCarrier};

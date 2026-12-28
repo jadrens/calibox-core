@@ -80,4 +80,20 @@ Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. A field that b
 
 <!-- quote: adtp/fields-tun -->
 
+### `type: adtp-ftcp-tls`
+
+Fake-TCP that looks like a browser visiting a TLS 1.3 site. See [The disguise of `adtp-ftcp-tls`](/docs/protocols/adtp/#the-disguise-of-adtp-ftcp-tls) for how it works and its limits.
+
+```yaml typical
+transport:
+  <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full
+transport:
+  <!-- quote: adtp/yaml-ftcp-tls-client -->
+```
+
+Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`sni`](#sni), and the `ftcp-mode` / `driver-*` / `tun-*` fields of [`adtp-ftcp`](#type-adtp-ftcp) (`tfo` is not supported). `sni` and `psk` are required, `cipher` must not be `none`, and `send-earlydata` is `false` by default. Clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows.
+
 <!-- quote: adtp/unprivileged -->

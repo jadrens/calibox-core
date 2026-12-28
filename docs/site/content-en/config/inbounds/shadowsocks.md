@@ -148,6 +148,19 @@ tag: inbounds
       <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: yaml-ss-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: yaml-ss-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server -->
+```
+
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. They differ only in the values of `cipher` and the format of `password`. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
 
 **`name`**: `string`
@@ -164,7 +177,7 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 **`interface-name`**: `string`
 
-The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp`, only the `raw` mode supports it.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp` or `adtp-ftcp-tls`, only the `raw` mode supports it.
 
 **`cipher`**: `string`
 

@@ -8,6 +8,7 @@ const IPPROTO_TCP: u8 = 6;
 /// Window scale of SYN and SYN-ACK: 65535 << 9, about 32 MiB.
 pub(crate) const WINDOW_SCALE: u8 = 9;
 
+pub(crate) const FIN: u8 = 0x01;
 pub(crate) const SYN: u8 = 0x02;
 pub(crate) const RST: u8 = 0x04;
 pub(crate) const PSH: u8 = 0x08;
@@ -104,7 +105,19 @@ pub(crate) fn handshake_options(h: &Header) -> ([u8; 12 + COOKIE_OPTION_LEN], us
 /// Encode the headers for `inner` (empty for SYN-ACK and bare ACK), including the length prefix
 /// (the payload of a SYN brings its own) and the full TCP checksum. The IPv4 header checksum is left to the kernel, which
 /// always writes it for header-included raw sockets.
+#[inline]
 pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
+    encode_inner(h, u16::MAX, inner, true)
+}
+
+/// Like [`encode`], without prepending a 2-byte length prefix (`inner` already carries raw TCP
+/// stream / TLS record bytes) and using an explicit TCP window advertisement.
+#[inline]
+pub(crate) fn encode_raw(h: &Header, window: u16, raw_payload: &[u8]) -> Encoded {
+    encode_inner(h, window, raw_payload, false)
+}
+
+fn encode_inner(h: &Header, window: u16, inner: &[u8], with_len_prefix: bool) -> Encoded {
     let mut buf = [0u8; MAX_HEADER];
     let ip = ip_header_len(h.dst.is_ipv6());
     let syn = h.flags & SYN != 0;
@@ -114,7 +127,11 @@ pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
         ([0; 24], 0)
     };
     let tcp_header = 20 + options_len;
-    let prefix = if inner.is_empty() || syn { 0 } else { 2 };
+    let prefix = if !with_len_prefix || inner.is_empty() || syn {
+        0
+    } else {
+        2
+    };
     let tcp_len = tcp_header + prefix + inner.len();
 
     match (h.src.ip(), h.dst.ip()) {
@@ -146,7 +163,7 @@ pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     tcp[8..12].copy_from_slice(&h.ack.to_be_bytes());
     tcp[12] = ((tcp_header / 4) as u8) << 4;
     tcp[13] = h.flags;
-    tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+    tcp[14..16].copy_from_slice(&window.to_be_bytes());
     tcp[20..tcp_header].copy_from_slice(&options[..options_len]);
     if prefix != 0 {
         tcp[tcp_header..].copy_from_slice(&(inner.len() as u16).to_be_bytes());
@@ -158,7 +175,15 @@ pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
 
 /// A complete IP packet, for a device that does not fill in the IPv4 header checksum.
 pub(crate) fn packet(h: &Header, inner: &[u8]) -> Vec<u8> {
-    let head = encode(h, inner);
+    packet_from_encoded(h, encode(h, inner), inner)
+}
+
+/// Like [`packet`], without prepending a 2-byte length prefix and using an explicit TCP window.
+pub(crate) fn packet_raw(h: &Header, window: u16, raw_payload: &[u8]) -> Vec<u8> {
+    packet_from_encoded(h, encode_raw(h, window, raw_payload), raw_payload)
+}
+
+fn packet_from_encoded(h: &Header, head: Encoded, inner: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(head.len + inner.len());
     out.extend_from_slice(head.as_slice());
     out.extend_from_slice(inner);

@@ -1,6 +1,6 @@
 **`ftcp-mode`**: `string` | `string[]`
 
-How to send and receive the Fake-TCP packets. Default value is `auto`.
+How to send and receive the Fake-TCP packets. Default value is `auto`. `adtp-ftcp-tls` servers support only `raw` on Linux (`auto` selects `raw`, and any other mode is rejected); clients accept the same modes as `adtp-ftcp`.
 
 - `auto`: tries `raw`, `driver` and `tun` in this order and uses the first that works.
 - `raw`, `driver` or `tun`: uses only this mode and fails if it is not available.

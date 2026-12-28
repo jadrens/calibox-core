@@ -150,6 +150,19 @@ tag: outbounds
       <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: yaml-ss-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: yaml-ss-outbound -->
+
+    transport:                              # 不能与 dialer-proxy 同用
+      <!-- quote: adtp/yaml-ftcp-tls-client -->
+```
+
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022，两者字段相同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
 
 **`name`**: `string`

@@ -1157,6 +1157,125 @@ impl PacketCarrier for MimicCarrier {
     }
 }
 
+impl super::ftcp_tls::client::RawTcpTransport for MimicCarrier {
+    fn reported_local_addr(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+
+    fn tcp_local_port(&self) -> u16 {
+        #[cfg(target_os = "linux")]
+        {
+            self.local_addr.port()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    fn route_source_ip(&self, _dst: SocketAddr) -> io::Result<std::net::IpAddr> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self.local_addr.ip())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mimic unsupported",
+            ))
+        }
+    }
+
+    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.max_inner_payload(link_mtu, is_ipv6) + 2
+    }
+
+    fn supports_batch(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn try_send_raw_segments(
+        &self,
+        segments: &[(super::ftcp::segment::Header, u16, &[u8])],
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut sent = 0usize;
+            for (h, _w, payload) in segments {
+                let wire = super::ftcp::envelope::datagram_raw(h, payload);
+                match self.socket.try_send_to(&wire, h.dst) {
+                    Ok(_) => sent += 1,
+                    Err(e) if sent == 0 => return Err(e),
+                    Err(_) => break,
+                }
+            }
+            Ok(sent)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = segments;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mimic unsupported",
+            ))
+        }
+    }
+
+    fn send_raw_segment<'a>(
+        &'a self,
+        header: &'a super::ftcp::segment::Header,
+        _window: u16,
+        payload: &'a [u8],
+    ) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                let wire = super::ftcp::envelope::datagram_raw(header, payload);
+                self.socket.send_to(&wire, header.dst).await.map(drop)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (header, payload);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "mimic unsupported",
+                ))
+            }
+        })
+    }
+
+    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, super::ftcp_tls::client::RawTcpSegment> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                let mut rx = self.rx.lock().await;
+                loop {
+                    let (n, src) = self.socket.recv_from(&mut rx.buf).await?;
+                    let Some((tcp, payload)) =
+                        parse_datagram(&rx.buf[..n], src.port(), self.local_addr.port())
+                    else {
+                        continue;
+                    };
+                    return Ok(super::ftcp_tls::client::RawTcpSegment {
+                        src,
+                        dst_ip: self.local_addr.ip(),
+                        tcp,
+                        payload: Bytes::copy_from_slice(payload),
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "mimic unsupported",
+                ))
+            }
+        })
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::time::Duration;

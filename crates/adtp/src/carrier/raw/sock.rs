@@ -14,7 +14,7 @@ use super::super::ftcp::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_i
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Messages per `sendmmsg` / `recvmmsg`.
-pub(super) const BATCH: usize = 16;
+pub(crate) const BATCH: usize = 16;
 /// GRO and local TSO deliver merged segments of up to 64 KiB.
 const SLOT: usize = 65_536;
 /// Room for one `in_pktinfo` or `in6_pktinfo` control message.
@@ -85,7 +85,7 @@ pub(super) fn reserve_port(
 }
 
 /// Ask the routing table which source address and MTU lead to `dst`. Sends nothing.
-pub(super) fn probe_route(
+pub(crate) fn probe_route(
     dst: SocketAddr,
     source: Option<IpAddr>,
     bind: &BindOptions,
@@ -197,14 +197,14 @@ fn sockaddr_ip(addr: SocketAddr) -> SockAddr {
 }
 
 /// The two raw sockets of one IP family.
-pub(super) struct RawPair {
+pub(crate) struct RawPair {
     v6: bool,
     rx: AsyncFd<Socket>,
     tx: AsyncFd<Socket>,
 }
 
 impl RawPair {
-    pub(super) fn open(
+    pub(crate) fn open(
         v6: bool,
         local_ip: Option<IpAddr>,
         port: u16,
@@ -271,7 +271,7 @@ impl RawPair {
         })
     }
 
-    pub(super) async fn send(
+    pub(crate) async fn send(
         &self,
         src: IpAddr,
         dst: SocketAddr,
@@ -288,7 +288,7 @@ impl RawPair {
 
     /// Send up to [`BATCH`] segments without waiting. Returns how many the kernel took; an
     /// error means none.
-    pub(super) fn try_send(
+    pub(crate) fn try_send(
         &self,
         src: IpAddr,
         dst: SocketAddr,
@@ -297,12 +297,12 @@ impl RawPair {
         send_batch(self.tx.get_ref().as_raw_fd(), src, dst, segs)
     }
 
-    pub(super) async fn readable(&self) -> io::Result<()> {
+    pub(crate) async fn readable(&self) -> io::Result<()> {
         self.rx.readable().await.map(drop)
     }
 
     /// Fill `batch` with what has arrived; `WouldBlock` if nothing has.
-    pub(super) fn try_recv(&self, batch: &mut RxBatch) -> io::Result<()> {
+    pub(crate) fn try_recv(&self, batch: &mut RxBatch) -> io::Result<()> {
         self.rx.try_io(Interest::READABLE, |sock| {
             batch.recv(sock.as_raw_fd(), self.v6)
         })
@@ -395,20 +395,21 @@ fn send_batch(
 }
 
 /// One received segment, located inside its slot.
-pub(super) struct Received {
-    pub(super) src: SocketAddr,
-    pub(super) dst_ip: IpAddr,
-    pub(super) tcp: Tcp,
+pub(crate) struct Received {
+    pub(crate) src: SocketAddr,
+    pub(crate) dst_ip: IpAddr,
+    pub(crate) tcp: Tcp,
     slot: usize,
     payload: std::ops::Range<usize>,
 }
 
 /// Received messages, handed out one inner packet at a time.
-pub(super) struct RxBatch {
+pub(crate) struct RxBatch {
     /// Zero pages until touched: a slot costs memory only as far as a segment filled it.
     data: Vec<u8>,
     names: [libc::sockaddr_storage; BATCH],
     control: [Control; BATCH],
+    controllens: [usize; BATCH],
     lens: [usize; BATCH],
     v6: bool,
     next: usize,
@@ -418,12 +419,13 @@ pub(super) struct RxBatch {
 }
 
 impl RxBatch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             data: vec![0; SLOT * BATCH],
             // SAFETY: an all-zero sockaddr_storage is valid.
             names: unsafe { zeroed() },
             control: [Control([0; CONTROL]); BATCH],
+            controllens: [0; BATCH],
             lens: [0; BATCH],
             v6: false,
             next: 0,
@@ -460,15 +462,25 @@ impl RxBatch {
         self.count = cvt(rc as isize)?;
         self.next = 0;
         self.v6 = v6;
-        for (len, msg) in self.lens.iter_mut().zip(&msgs[..self.count]) {
-            let truncated = msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0;
+        for ((len, clen), msg) in self
+            .lens
+            .iter_mut()
+            .zip(&mut self.controllens)
+            .zip(&msgs[..self.count])
+        {
+            let truncated = msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
             *len = if truncated { 0 } else { msg.msg_len as usize };
+            *clen = if truncated {
+                0
+            } else {
+                msg.msg_hdr.msg_controllen as usize
+            };
         }
         Ok(())
     }
 
     /// Family of the last batch.
-    pub(super) fn is_v6(&self) -> bool {
+    pub(crate) fn is_v6(&self) -> bool {
         self.v6
     }
 
@@ -486,7 +498,7 @@ impl RxBatch {
     }
 
     /// Next valid segment of the batch, `None` when the batch is used up.
-    pub(super) fn next_segment(&mut self, bad_checksum: &mut u64) -> Option<Received> {
+    pub(crate) fn next_segment(&mut self, bad_checksum: &mut u64) -> Option<Received> {
         while self.next < self.count {
             let slot = self.next;
             self.next += 1;
@@ -515,21 +527,34 @@ impl RxBatch {
     }
 
     fn addresses(&self, slot: usize, pkt: &[u8]) -> Option<(SocketAddr, IpAddr, usize)> {
+        if pkt.is_empty() {
+            return None;
+        }
         if !self.v6 {
             let (src, dst, at) = parse_ipv4(pkt)?;
             return Some((SocketAddr::new(src, 0), dst, at));
         }
-        // SAFETY: the kernel wrote a sockaddr_in6, which is smaller than the storage. The
-        // control buffer is aligned, was zeroed initially and holds at most one IPV6_PKTINFO.
+        let min_cmsg = unsafe { libc::CMSG_LEN(size_of::<libc::in6_pktinfo>() as _) as usize };
+        if self.controllens[slot] < min_cmsg
+            || self.names[slot].ss_family != libc::AF_INET6 as libc::sa_family_t
+        {
+            return None;
+        }
+        // SAFETY: `controllens[slot] >= CMSG_LEN(in6_pktinfo)` and `ss_family == AF_INET6`
+        // confirm the kernel wrote a complete `sockaddr_in6` and `cmsghdr + in6_pktinfo`.
         let (name, head, info) = unsafe {
             let name = std::ptr::from_ref(&self.names[slot])
                 .cast::<libc::sockaddr_in6>()
                 .read();
             let head = self.control[slot].0.as_ptr().cast::<libc::cmsghdr>();
+            let head_val = head.read();
+            if (head_val.cmsg_len as usize) < min_cmsg {
+                return None;
+            }
             let info = libc::CMSG_DATA(head)
                 .cast::<libc::in6_pktinfo>()
                 .read_unaligned();
-            (name, head.read(), info)
+            (name, head_val, info)
         };
         if (head.cmsg_level, head.cmsg_type) != (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) {
             return None;
@@ -543,7 +568,7 @@ impl RxBatch {
         Some((src.into(), Ipv6Addr::from(info.ipi6_addr.s6_addr).into(), 0))
     }
 
-    pub(super) fn payload(&self, seg: &Received) -> &[u8] {
+    pub(crate) fn payload(&self, seg: &Received) -> &[u8] {
         &self.data[seg.slot * SLOT..][seg.payload.clone()]
     }
 
@@ -555,7 +580,7 @@ impl RxBatch {
 }
 
 /// Destination used to find the default route's MTU for a server, which has no peer yet.
-pub(super) fn default_route_probe(v6: bool) -> SocketAddr {
+pub(crate) fn default_route_probe(v6: bool) -> SocketAddr {
     let ip: IpAddr = if v6 {
         Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).into()
     } else {

@@ -1,1 +1,1 @@
-> 提示：客户端没有特权时，可以通过 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 选择报错、回落到 `adtp-udp`、回落到 TCP 或禁用该节点．
+> 提示：没有特权时，可以通过 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 选择报错、回落到 `adtp-udp`、回落到 TCP 或禁用该节点．如果节点为 `adtp-ftcp-tls`，回落到 `adtp-udp` 或 TCP 会自动移除 `sni`、`target` 等专有字段以保证正常启动，打印警告，并**失去 TLS 1.3 线上伪装**（服务端同时失去向 `target` 的转发）．

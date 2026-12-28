@@ -229,6 +229,7 @@ pub fn server_config(mut config: ServerConfig, perf: Option<AdtpPerf>) -> Result
         config.perf.inherit_defaults_from(perf);
         config.perf.validate()?;
     }
+    config.listen_addr = (Ipv4Addr::UNSPECIFIED, 0).into();
     config.validate()?;
     Ok(config)
 }
@@ -464,5 +465,20 @@ route:
         assert_eq!(partial.conn_window, 8192 * 1024);
         assert_eq!(partial.stream_window, 524288);
         assert_eq!(partial.fec_max_window, 48);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ftcp_tls_target_port_443_is_checked_against_actual_listener() -> Result<()> {
+        let mut config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "target": "127.0.0.1:443",
+            "cipher": "auto",
+            "psks": ["33".repeat(32)],
+        }))?;
+        config.carrier = CarrierKind::FtcpTls;
+        let checked = server_config(config, None)?;
+        assert!(for_listener(checked.clone(), "0.0.0.0:8443".parse()?, None, 0).is_ok());
+        assert!(for_listener(checked, "0.0.0.0:443".parse()?, None, 0).is_err());
+        Ok(())
     }
 }

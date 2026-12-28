@@ -14,11 +14,12 @@ pub enum OrAdtp<T, A> {
 pub type ClientTransport = OrAdtp<StreamTransport<ClientTls>, ClientConfig>;
 pub type ServerTransport = OrAdtp<StreamTransport<ServerTls>, ServerConfig>;
 
-const CARRIERS: [(&str, CarrierKind); 4] = [
+const CARRIERS: [(&str, CarrierKind); 5] = [
     ("adtp-udp", CarrierKind::Udp),
     ("adtp-udp-obfs", CarrierKind::UdpObfs),
     ("adtp-udp-quic", CarrierKind::UdpQuic),
     ("adtp-ftcp", CarrierKind::Ftcp),
+    ("adtp-ftcp-tls", CarrierKind::FtcpTls),
 ];
 
 pub trait AdtpSettings: DeserializeOwned + Default {
@@ -175,6 +176,8 @@ mod tests {
             json!({ "type": "adtp-tcp" }),
             json!({ "type": "adtp-udp", "extra": 1 }),
             json!({ "type": "adtp-udp", "config": { "extra": 1 } }),
+            json!({ "type": "adtp-ftcp", "config": { "look": "tls" } }),
+            json!({ "type": "adtp-ftcp-tls", "config": { "look": "tls" } }),
             json!({ "type": "tcp", "config": { "extra": 1 } }),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");

@@ -2103,3 +2103,96 @@ fn stats_record_options() {
     }
     assert!(parse("{retention: {1h: 30m}}").unwrap().1.is_err());
 }
+
+#[test]
+fn adtp_ftcp_tls_validates_fields_resolves_ebpf_and_rejects_removed_look_key() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+    let psk = "22".repeat(32);
+
+    let ok_yaml = format!(
+        r#"
+inbounds:
+  - name: local
+    type: socks5
+    listen: 127.0.0.1:17890
+  - name: hy2-udp
+    type: hy2
+    listen: 0.0.0.0:8443
+  - name: ftcp-tls-in
+    type: vless
+    listen: 0.0.0.0:8443
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        target: www.example.com:443
+        cipher: auto
+        psks: ['{psk}']
+outbounds:
+  - name: ftcp-tls-out
+    type: ss2022
+    server: 198.51.100.10
+    port: 8443
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        sni: www.example.com
+        cipher: auto
+        psk: '{psk}'
+        ftcp-mode: [driver, raw]
+        ebpf-object: ./bpf/custom_mimic.o
+route: ['MATCH,ftcp-tls-out']
+"#
+    );
+    let mut cfg = parse(&ok_yaml).expect("valid adtp-ftcp-tls config");
+    assert!(cfg.inbounds[2].node.is_adtp_ftcp_tls());
+    assert!(cfg.outbounds[0].is_adtp_ftcp_tls());
+    assert_eq!(cfg.inbounds[2].node.listen_networks(), (true, false));
+    assert_eq!(
+        cfg.outbounds[0].options["transport"]["config"]["ebpf-object"],
+        json!("/etc/calibox/./bpf/custom_mimic.o")
+    );
+    cfg.settle_ftcp_modes(&Capabilities::all()).unwrap();
+    assert_eq!(ftcp_modes(&cfg.inbounds[2].node), ["raw"]);
+    assert_eq!(ftcp_modes(&cfg.outbounds[0]), ["driver", "raw"]);
+
+    // Removed `look` field must be rejected on both `adtp-ftcp` and `adtp-ftcp-tls`,
+    // and invalid `adtp-ftcp-tls` combinations must fail `Config::validate()`.
+    for bad_inbound in [
+        "type: adtp-ftcp, config: { look: tls, target: www.example.com:443, cipher: auto }",
+        "type: adtp-ftcp-tls, config: { look: tls, target: www.example.com:443, cipher: auto }",
+        "type: adtp-ftcp-tls",
+        "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: none }",
+        "type: adtp-ftcp-tls, config: { cipher: auto }",
+        "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, ftcp-mode: driver }",
+        "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, tfo: true }",
+        "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, sni: www.example.com }",
+        "type: adtp-ftcp, config: { target: www.example.com:443 }",
+    ] {
+        let yaml = format!(
+            "inbounds: [{{ name: a, type: vless, listen: '0.0.0.0:8443', transport: {{ {bad_inbound} }} }}]\nroute: ['MATCH,DIRECT']"
+        );
+        assert!(
+            parse(&yaml).is_err(),
+            "expected inbound error: {bad_inbound}"
+        );
+    }
+
+    for bad_outbound in [
+        "type: adtp-ftcp, config: { look: tls, sni: www.example.com, cipher: auto }",
+        "type: adtp-ftcp-tls, config: { look: none, sni: www.example.com, cipher: auto }",
+        "type: adtp-ftcp-tls",
+        "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: none }",
+        "type: adtp-ftcp-tls, config: { cipher: auto }",
+        "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: auto, tfo: true }",
+        "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: auto, target: www.example.com:443 }",
+        "type: adtp-ftcp, config: { sni: www.example.com }",
+    ] {
+        let yaml = format!(
+            "inbounds: [{{ name: s, type: socks5, listen: '127.0.0.1:1080' }}]\noutbounds: [{{ name: o, type: vless, server: 198.51.100.1, port: 443, transport: {{ {bad_outbound} }} }}]\nroute: ['MATCH,o']"
+        );
+        assert!(
+            parse(&yaml).is_err(),
+            "expected outbound error: {bad_outbound}"
+        );
+    }
+}

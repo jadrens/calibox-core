@@ -11,6 +11,16 @@ pub(crate) const TO_CONVERT: u8 = 0x80;
 /// The datagram that the driver turns into this segment. The payload of a SYN brings its
 /// own length prefixes.
 pub(crate) fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
+    datagram_inner(h, inner, true)
+}
+
+/// Like [`datagram`], without prepending a 2-byte length prefix (`raw_payload` already carries
+/// raw TCP stream / TLS record bytes).
+pub(crate) fn datagram_raw(h: &Header, raw_payload: &[u8]) -> Vec<u8> {
+    datagram_inner(h, raw_payload, false)
+}
+
+fn datagram_inner(h: &Header, inner: &[u8], with_len_prefix: bool) -> Vec<u8> {
     let syn = h.flags & SYN != 0;
     let (options, options_len) = if syn {
         handshake_options(h)
@@ -22,7 +32,7 @@ pub(crate) fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&h.seq.to_be_bytes());
     out.extend_from_slice(&h.ack.to_be_bytes());
     out.extend_from_slice(&options[..options_len]);
-    if !inner.is_empty() && !syn {
+    if with_len_prefix && !inner.is_empty() && !syn {
         out.extend_from_slice(&(inner.len() as u16).to_be_bytes());
     }
     out.extend_from_slice(inner);

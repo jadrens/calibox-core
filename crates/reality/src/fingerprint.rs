@@ -48,9 +48,12 @@ fn random(rng: &mut impl Rng, n: usize) -> Vec<u8> {
     out
 }
 
+/// GREASE ECH payload sizes emitted by Chrome 155.
+pub const CHROME_ECH_PAYLOAD_LENS: [usize; 4] = [144, 176, 208, 240];
+
 /// GREASE encrypted_client_hello: an outer hello with a fresh X25519
-/// encapsulated key and random payload.
-fn ech(rng: &mut impl Rng, payload: usize) -> io::Result<Vec<u8>> {
+/// encapsulated key and either random bytes or a zeroed caller-owned slot.
+fn ech(rng: &mut impl Rng, payload: usize, zeroed: bool) -> io::Result<Vec<u8>> {
     let enc = agreement::PrivateKey::generate(&agreement::X25519)
         .and_then(|key| key.compute_public_key())
         .map_err(|_| io::Error::other("Failed to create ECH key"))?;
@@ -59,7 +62,11 @@ fn ech(rng: &mut impl Rng, payload: usize) -> io::Result<Vec<u8>> {
     body.extend_from_slice(&(enc.as_ref().len() as u16).to_be_bytes());
     body.extend_from_slice(enc.as_ref());
     body.extend_from_slice(&(payload as u16).to_be_bytes());
-    body.extend(random(rng, payload));
+    if zeroed {
+        body.resize(body.len() + payload, 0);
+    } else {
+        body.extend(random(rng, payload));
+    }
     Ok(body)
 }
 
@@ -117,6 +124,51 @@ fn trust_anchors(ids: &[&[u8]]) -> Vec<u8> {
     body
 }
 
+/// Builds a Chrome 155 ClientHello handshake message (`[0x01, u24_len, ...]`,
+/// without the 5-byte TLS record header) offering `X25519MLKEM768` (`mlkem || x25519`)
+/// and `X25519`, with a zero-initialized GREASE ECH (`0xfe0d`) payload slot of
+/// `ech_payload_len` bytes (`144 | 176 | 208 | 240`).
+///
+/// Returns `(hello, slot_range)` so the caller can use the zeroed ClientHello as
+/// AEAD AAD and then write the encrypted ECH payload into `hello[slot_range]`.
+pub fn chrome_client_hello_ech_slot(
+    client_random: &[u8; 32],
+    session_id: &[u8; 32],
+    x25519: &[u8; 32],
+    name: &str,
+    mlkem: &[u8],
+    ech_payload_len: usize,
+) -> io::Result<(Vec<u8>, std::ops::Range<usize>)> {
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Chrome ClientHello requires a non-empty server name",
+        ));
+    }
+    if mlkem.len() != crate::reality_util::MLKEM768_ENCAPSULATION_KEY_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid ML-KEM-768 encapsulation key length",
+        ));
+    }
+    if !CHROME_ECH_PAYLOAD_LENS.contains(&ech_payload_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Chrome GREASE ECH payload length",
+        ));
+    }
+    client_hello_inner(
+        Fingerprint::Chrome,
+        client_random,
+        session_id,
+        x25519,
+        name,
+        Some(mlkem),
+        Some(ech_payload_len),
+        true,
+    )
+}
+
 /// The ClientHello handshake message of `fingerprint`. `mlkem` adds the
 /// X25519MLKEM768 group and share the preset carries; without it they are
 /// left out. Without `ech_payload`, the GREASE ECH has one of Chrome's sizes.
@@ -129,6 +181,30 @@ pub(crate) fn client_hello(
     mlkem: Option<&[u8]>,
     ech_payload: Option<usize>,
 ) -> io::Result<Vec<u8>> {
+    Ok(client_hello_inner(
+        fingerprint,
+        client_random,
+        session_id,
+        x25519,
+        name,
+        mlkem,
+        ech_payload,
+        false,
+    )?
+    .0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn client_hello_inner(
+    fingerprint: Fingerprint,
+    client_random: &[u8; 32],
+    session_id: &[u8; 32],
+    x25519: &[u8],
+    name: &str,
+    mlkem: Option<&[u8]>,
+    ech_payload: Option<usize>,
+    zero_ech_payload: bool,
+) -> io::Result<(Vec<u8>, std::ops::Range<usize>)> {
     match fingerprint {
         Fingerprint::Chrome => {}
     }
@@ -167,7 +243,8 @@ pub(crate) fn client_hello(
     share(&mut keys, group, &[0]);
     keys.extend_from_slice(&shares);
 
-    let payload = ech_payload.unwrap_or_else(|| [144, 176, 208, 240][rng.next_u32() as usize % 4]);
+    let payload =
+        ech_payload.unwrap_or_else(|| CHROME_ECH_PAYLOAD_LENS[rng.next_u32() as usize % 4]);
     let mut middle: Vec<(u16, Vec<u8>)> = Vec::with_capacity(17);
     if !name.is_empty() {
         middle.push((0, server_name(name)));
@@ -194,13 +271,17 @@ pub(crate) fn client_hello(
         (27, vec![2, 0, 2]),
         (17613, b"\x00\x03\x02h2".to_vec()),
         (0xca34, trust_anchors(CHROME_155_TRUST_ANCHOR_IDS)),
-        (0xfe0d, ech(&mut rng, payload)?),
+        (0xfe0d, ech(&mut rng, payload, zero_ech_payload)?),
     ]);
     // Chrome permutes everything except the GREASE extensions.
     middle.shuffle(&mut rng);
     let mut extensions = Vec::new();
+    let mut ech_ext_offset = 0usize;
     extension(&mut extensions, first, &[]);
     for (kind, body) in &middle {
+        if *kind == 0xfe0d {
+            ech_ext_offset = extensions.len() + 4 + 42;
+        }
         extension(&mut extensions, *kind, body);
     }
     extension(&mut extensions, last, &[0]);
@@ -212,8 +293,10 @@ pub(crate) fn client_hello(
     hello.extend(list(&suites));
     hello.extend_from_slice(&[1, 0]);
     hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    let ext_base = hello.len();
     hello.extend_from_slice(&extensions);
     let len = (hello.len() - 4) as u32;
     hello[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
-    Ok(hello)
+    let slot_start = ext_base + ech_ext_offset;
+    Ok((hello, slot_start..slot_start + payload))
 }
