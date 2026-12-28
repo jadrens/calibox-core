@@ -11,6 +11,8 @@ Tests BOTH directions (`calibox -> external` and `external -> calibox`) across:
   - HyNetworks/hysteria  (Hysteria2 BBR, Brutal bandwidth negotiation, Salamander obfs, SHA-256 cert pinning,
                           HTTP/3 masquerade unauthenticated probe, >1200B fragmented QUIC Datagrams)
   - shadowsocks-rust     (ssserver / sslocal: Classic AEAD & all three SIP022 SS2022 ciphers, TCP + UDP)
+  - klzgrad/naiveproxy   (Official Chromium NaiveProxy client over HTTPS HTTP/2 and QUIC HTTP/3 + Variant-1
+                          padding + Preamble GET / + active-probing decoy & non-HTTP fallback)
 
 Wire-boundary assertions per case:
   - Domain (`localhost`) & IPv4 (`127.0.0.1`) ATYP TCP round-trip + fragmented writes
@@ -943,6 +945,31 @@ def tsudoku_client(tsudoku_bin: Path, work: Path, cp: int, sp: int, cfg_body: di
     cpath = cdir / "client.json"
     cpath.write_text(json.dumps(cfg))
     return ProcSpec([str(tsudoku_bin), "-c", str(cpath)], cdir, cp, "tcp", "tsudoku-cli", settle=0.25)
+
+
+def naive_client(
+    naive_bin: Path,
+    work: Path,
+    cp: int,
+    sp: int,
+    proto: str,
+    user: str,
+    pw: str,
+    ca_pem: str,
+    concurrency: int = 2,
+) -> ProcSpec:
+    cdir = work / f"naive_{proto}_cli"
+    cdir.mkdir(exist_ok=True)
+    env = dict(os.environ, SSL_CERT_FILE=ca_pem)
+    cmd = [
+        str(naive_bin),
+        f"--listen=socks://{HOST}:{cp}",
+        f"--proxy={proto}://{user}:{pw}@localhost:{sp}",
+        f"--host-resolver-rules=MAP localhost {HOST}",
+        f"--insecure-concurrency={concurrency}",
+        "--extra-headers=X-Interop: official-naiveproxy",
+    ]
+    return ProcSpec(cmd, cdir, cp, "tcp", f"naive-{proto}-cli", settle=0.15, env=env)
 
 
 def calibox_sudoku_server_with_domain_map(
@@ -2259,6 +2286,79 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
             label = f"{kind}-{cipher}-uot-v2" if uot else f"{kind}-{cipher}"
             cases.append(Case("sing-box", label, direction, _sb_ss()))
 
+    # `calibox -> sing-box` NaiveProxy outbound (HTTP/2, HTTP/3 Chrome QUIC, sing-uot v1/v2, pin-sha256, dialer-proxy)
+    for nlabel, nquic, nuot_ver, nchain in [
+        ("naive-h2-uot-v2", False, 2, False),
+        ("naive-h2-uot-v1", False, 1, False),
+        ("naive-h3-quic-uot-v2", True, 2, False),
+        ("naive-h3-dialer-chain", True, 2, True),
+    ]:
+        def _sb_naive(quic_on: bool = nquic, uot_v: int = nuot_ver, chained: bool = nchain):
+            def _run(work: Path, _b: dict[str, Path], pki: dict[str, str], origins: Origins) -> None:
+                sp, cp = alloc_port(), alloc_port()
+                user = "u_" + secrets.token_hex(4)
+                pw = "p_" + secrets.token_hex(8)
+                sb_in = {
+                    "type": "naive",
+                    "users": [{"username": user, "password": pw}],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": "localhost",
+                        "certificate_path": pki["fullchain"],
+                        "key_path": pki["key"],
+                    },
+                }
+                srv = singbox_server(sb, work, sp, sb_in, "udp" if quic_on else "tcp")
+                cb_out: dict = {
+                    "type": "naive",
+                    "server": HOST,
+                    "port": sp,
+                    "username": user,
+                    "password": pw,
+                    "quic": quic_on,
+                    "quic-congestion-control": "bbr" if quic_on else "cubic",
+                    "insecure-concurrency": 2,
+                    "extra-headers": {"X-Test-Client": "calibox-naive"},
+                    "allow-udp": True,
+                    "udp-over-tcp": {"enabled": True, "version": uot_v},
+                    "tls": {
+                        "server-name": "localhost",
+                        "ca-file": pki["ca"],
+                        "pin-sha256": pki["leaf_sha256"],
+                    },
+                }
+                if not chained:
+                    cli = calibox_client(cb, work, cp, cb_out)
+                    execute_pair(srv, cli, cp, origins, udp=True, xudp_cone=True)
+                else:
+                    tp = alloc_port()
+                    tdir = work / "transit"
+                    tdir.mkdir(exist_ok=True)
+                    transit_srv = calibox_server(cb, tdir, tp, {"type": "socks5"}, "tcp")
+                    cdir = work / "cb_chain_cli"
+                    cdir.mkdir(exist_ok=True)
+                    cb_out_chain = dict(cb_out, name="out", **{"dialer-proxy": "hop"})
+                    cfg = {
+                        "config": {"data-dir": str(cdir), "log-level": "warning"},
+                        "dns": {"enable": False},
+                        "api": {"enable": False},
+                        "inbounds": [{"name": "socks", "type": "socks5", "listen": f"{HOST}:{cp}"}],
+                        "outbounds": [
+                            {"name": "hop", "type": "socks5", "server": HOST, "port": tp},
+                            cb_out_chain,
+                        ],
+                        "route": ["MATCH,out"],
+                    }
+                    cpath = cdir / "client.yaml"
+                    cpath.write_text(json.dumps(cfg))
+                    cli = ProcSpec([str(cb), "-c", str(cpath)], cdir, cp, "tcp", "calibox-chain-cli")
+                    with run_daemon(transit_srv):
+                        execute_pair(srv, cli, cp, origins, udp=True, xudp_cone=True)
+
+            return _run
+
+        cases.append(Case("sing-box", nlabel, "calibox->peer", _sb_naive()))
+
     # =========================================================================
     # 4. Official HyNetworks/hysteria (app/v2.14.1)
     # =========================================================================
@@ -2492,6 +2592,61 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
 
                 cases.append(Case("tsudoku", f"sudoku-{smode}", direction, _ts_case()))
 
+    # =========================================================================
+    # 7. Official klzgrad/naiveproxy (v154.0.8037.49-5: HTTPS H2 & QUIC H3)
+    # =========================================================================
+    if "naive" in bins:
+        nv = bins["naive"]
+
+        for proto, cname in [("https", "naive-https-h2"), ("quic", "naive-quic-h3")]:
+            def _nv_case(pr: str = proto):
+                def _run(work: Path, _b: dict[str, Path], pki: dict[str, str], origins: Origins) -> None:
+                    sp, cp = alloc_port(), alloc_port()
+                    user = "u_" + secrets.token_hex(4)
+                    pw = "p_" + secrets.token_hex(8)
+                    ready_proto = "udp" if pr == "quic" else "tcp"
+                    cb_in = {
+                        "type": "naive",
+                        "network": ["tcp", "udp"],
+                        "users": [{"name": "alice", "username": user, "password": pw}],
+                        "fallback": f"{HOST}:{origins.server_first_port}",
+                        "tls": {"certs": [{"cert-file": pki["fullchain"], "key-file": pki["key"]}]},
+                        "masquerade": {
+                            "type": "string",
+                            "status-code": 200,
+                            "headers": {"X-Masq": "ok"},
+                            "content": "hello browser",
+                        },
+                    }
+                    srv = calibox_server(cb, work, sp, cb_in, ready_proto)
+                    cli = naive_client(nv, work, cp, sp, pr, user, pw, pki["ca"], concurrency=2)
+
+                    def _check_probe_resistance() -> None:
+                        if pr != "https":
+                            return
+                        ctx = ssl.create_default_context(cafile=pki["ca"])
+                        ctx.set_alpn_protocols(["http/1.1"])
+                        with socket.create_connection((HOST, sp), timeout=5) as raw:
+                            with ctx.wrap_socket(raw, server_hostname="localhost") as tls_s:
+                                tls_s.sendall(
+                                    b"CONNECT 127.0.0.1:80 HTTP/1.1\r\n"
+                                    b"Host: 127.0.0.1:80\r\n"
+                                    b"Proxy-Authorization: Basic YmFkOmNyZWQ=\r\n\r\n"
+                                )
+                                resp = tls_s.recv(4096)
+                                assert b"200 OK" in resp and b"hello browser" in resp, f"bad decoy: {resp!r}"
+                                assert b"407" not in resp and b"proxy-authenticate" not in resp.lower()
+                        with socket.create_connection((HOST, sp), timeout=5) as raw:
+                            with ctx.wrap_socket(raw, server_hostname="localhost") as tls_s:
+                                tls_s.sendall(b"\x16\x03\x01binary-non-http")
+                                assert recv_exact(tls_s, 28) == b"220-calibox-interop-banner\r\n"
+
+                    execute_pair(srv, cli, cp, origins, udp=False, extra_check=_check_probe_resistance)
+
+                return _run
+
+            cases.append(Case("naiveproxy", cname, "peer->calibox", _nv_case()))
+
     return cases
 
 
@@ -2511,7 +2666,8 @@ def resolve_bins(calibox_arg: Path | None, bin_dir_arg: Path | None, peer: str =
         bdir = Path(os.environ.get("HOME", "/tmp")) / ".cache" / "calibox-interop" / "v1" / "bin"
 
     bins = {"calibox": calibox}
-    for name in ("xray", "mihomo", "sing-box", "hysteria", "ssserver", "sslocal", "tsudoku"):
+    optional_unless = {"tsudoku": ("all", "tsudoku"), "naive": ("all", "naiveproxy")}
+    for name in ("xray", "mihomo", "sing-box", "hysteria", "ssserver", "sslocal", "tsudoku", "naive"):
         candidate = bdir / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             bins[name] = candidate.resolve()
@@ -2519,7 +2675,7 @@ def resolve_bins(calibox_arg: Path | None, bin_dir_arg: Path | None, peer: str =
             found = shutil.which(name)
             if found:
                 bins[name] = Path(found).resolve()
-            elif name != "tsudoku" or peer in ("all", "tsudoku"):
+            elif name not in optional_unless or peer in optional_unless[name]:
                 raise FileNotFoundError(
                     f"missing external binary '{name}' in {bdir} (run tests/interop/fetch_external_bins.sh first)"
                 )
@@ -2532,7 +2688,7 @@ def main() -> int:
     ap.add_argument("--bin-dir", type=Path, help="Directory holding external official binaries")
     ap.add_argument(
         "--peer",
-        choices=("all", "xray", "mihomo", "sing-box", "hysteria", "shadowsocks-rust", "tsudoku"),
+        choices=("all", "xray", "mihomo", "sing-box", "hysteria", "shadowsocks-rust", "tsudoku", "naiveproxy"),
         default="all",
         help="Filter by external implementation",
     )

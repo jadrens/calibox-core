@@ -51,6 +51,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const H1_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_EOF_DRAIN_IDLE: Duration = Duration::from_millis(150);
 const MAX_H1_HEADER_BYTES: usize = 32 * 1024;
 const MAX_H1_DECOY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const RELAY_BUF_SIZE: usize = 128 * 1024;
@@ -105,6 +106,7 @@ struct SharedState {
     auth: AuthTable,
     decoy: DecoySite,
     probe_resistance: bool,
+    allow_tcp: bool,
     udp_over_tcp: bool,
     stream_window: u32,
     conn_window: u32,
@@ -214,7 +216,8 @@ fn prepare_with_bound(
         auth: AuthTable::from_inbound(&config),
         decoy,
         probe_resistance: config.probe_resistance,
-        udp_over_tcp: config.udp_over_tcp,
+        allow_tcp: config.allow_tcp,
+        udp_over_tcp: config.allow_udp && config.udp_over_tcp,
         stream_window: config.effective_stream_window(),
         conn_window: config.effective_connection_window(),
         fallback: config.fallback.clone(),
@@ -564,11 +567,6 @@ async fn serve_h1_connection(
                     .await?;
                 stream.flush().await?;
                 return Ok(());
-            } else if let Some(fb) = &shared.fallback {
-                // Reconstruct raw request line + headers if raw TCP fallback is configured.
-                let mut replay = reconstruct_h1_request(&method, &raw_target, &headers);
-                replay.extend_from_slice(&buf);
-                return relay_raw_fallback(stream, replay, peer, fb, &shared).await;
             }
         }
 
@@ -625,25 +623,10 @@ fn try_parse_h1_head(buf: &[u8]) -> Result<Option<(usize, Method, String, Header
     }
 }
 
-fn reconstruct_h1_request(method: &Method, target: &str, headers: &HeaderMap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(method.as_str().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(target.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (k, v) in headers {
-        out.extend_from_slice(k.as_str().as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-    out
-}
-
 async fn write_h1_decoy_response(stream: &mut Stream, decoy: &DecoyResponse) -> Result<()> {
     let reason = decoy.status.canonical_reason().unwrap_or("OK");
-    let mut head = Vec::with_capacity(256);
+    let inline_body = decoy.body.len() <= 32 * 1024;
+    let mut head = Vec::with_capacity(256 + if inline_body { decoy.body.len() } else { 0 });
     head.extend_from_slice(format!("HTTP/1.1 {} {reason}\r\n", decoy.status.as_u16()).as_bytes());
     for (k, v) in &decoy.headers {
         head.extend_from_slice(k.as_str().as_bytes());
@@ -652,8 +635,11 @@ async fn write_h1_decoy_response(stream: &mut Stream, decoy: &DecoyResponse) -> 
         head.extend_from_slice(b"\r\n");
     }
     head.extend_from_slice(b"\r\n");
-    stream.write_all(&head).await?;
-    if !decoy.body.is_empty() {
+    if inline_body {
+        head.extend_from_slice(&decoy.body);
+        stream.write_all(&head).await?;
+    } else {
+        stream.write_all(&head).await?;
         stream.write_all(&decoy.body).await?;
     }
     stream.flush().await?;
@@ -757,11 +743,12 @@ async fn handle_h3_stream(
         }
     }
 
-    // Decoy HTTP/3 website path (reads bounded request DATA if any, then sends HEADERS + DATA).
+    // Decoy HTTP/3 website path (reads bounded request DATA + FIN except on open CONNECT streams,
+    // so `quinn::RecvStream` consumes client FIN cleanly without emitting `STOP_SENDING`).
     let uri = req.to_uri().unwrap_or_else(|_| Uri::from_static("/"));
     let mut h3_stream = H3BidiStream::new(send, recv);
     let mut req_body = BytesMut::new();
-    if !matches!(req.method, Method::GET | Method::HEAD | Method::CONNECT) {
+    if req.method != Method::CONNECT {
         let mut tmp = [0u8; 8192];
         while req_body.len() < MAX_H1_DECOY_BODY_BYTES {
             match timeout(Duration::from_secs(5), h3_stream.read(&mut tmp)).await {
@@ -856,7 +843,7 @@ pub(crate) fn parse_authority_target(raw: &str) -> Result<Target> {
 }
 
 async fn dispatch_authenticated_tunnel(
-    mut tunnel: Stream,
+    tunnel: Stream,
     target: Target,
     peer: SocketAddr,
     user_idx: usize,
@@ -865,24 +852,76 @@ async fn dispatch_authenticated_tunnel(
     let origin = Origin::new(shared.inbound_name.clone(), peer).user(Some(user_idx));
     if let Some(uot_ver) = detect_uot_version(&target) {
         if !shared.udp_over_tcp {
-            bail!("naive inbound has udp-over-tcp disabled");
+            bail!("naive inbound has UDP relay disabled");
         }
         return serve_uot_stream(tunnel, origin, uot_ver, Arc::clone(&shared.handler)).await;
     }
 
+    ensure!(shared.allow_tcp, "naive inbound has TCP relay disabled");
     ensure!(target.port != 0, "CONNECT target port must be non-zero");
     let flow = Flow::new(target, origin);
-    let (mut upstream, close) =
-        timeout(UPSTREAM_DIAL_TIMEOUT, shared.handler.open_tcp(flow)).await??;
+    let (upstream, close) = timeout(UPSTREAM_DIAL_TIMEOUT, shared.handler.open_tcp(flow)).await??;
     close
-        .run_until_cancelled(copy_bidirectional_with_sizes(
-            &mut tunnel,
-            &mut upstream,
-            RELAY_BUF_SIZE,
-            RELAY_BUF_SIZE,
-        ))
+        .run_until_cancelled(relay_tunnel_with_eof_drain(tunnel, upstream))
         .await
         .transpose()?;
+    Ok(())
+}
+
+/// Relays bytes bidirectionally between `tunnel` (HTTP/2, HTTP/3, or HTTP/1.1 `CONNECT`) and
+/// `upstream`, propagating client-first half-close (`END_STREAM` -> TCP `SHUT_WR`) cleanly while
+/// bounding idle wait after origin-initiated EOF so Chromium Cronet `BidirectionalStream` clients
+/// receive `END_STREAM` + `RST_STREAM(NO_ERROR)` without hanging.
+async fn relay_tunnel_with_eof_drain(tunnel: Stream, upstream: Stream) -> io::Result<()> {
+    let (mut t_rd, mut t_wr) = tokio::io::split(tunnel);
+    let (mut u_rd, mut u_wr) = tokio::io::split(upstream);
+    let (u_eof_tx, mut u_eof_rx) = tokio::sync::watch::channel(false);
+
+    let down = async move {
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        loop {
+            let n = u_rd.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            t_wr.write_all(&buf[..n]).await?;
+        }
+        t_wr.flush().await?;
+        t_wr.shutdown().await?;
+        let _ = u_eof_tx.send(true);
+        Ok::<(), io::Error>(())
+    };
+
+    let up = async move {
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        loop {
+            let n = if *u_eof_rx.borrow() {
+                match timeout(UPSTREAM_EOF_DRAIN_IDLE, t_rd.read(&mut buf)).await {
+                    Ok(res) => res?,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    res = t_rd.read(&mut buf) => res?,
+                    changed = u_eof_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            if n == 0 {
+                let _ = u_wr.flush().await;
+                let _ = u_wr.shutdown().await;
+                break;
+            }
+            u_wr.write_all(&buf[..n]).await?;
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    tokio::try_join!(down, up)?;
     Ok(())
 }
 

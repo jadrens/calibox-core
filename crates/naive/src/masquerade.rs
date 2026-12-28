@@ -111,10 +111,16 @@ impl DecoySite {
                         HeaderValue::from_static("text/plain; charset=utf-8"),
                     );
                 }
+                let body = Bytes::from(content.clone().into_bytes());
+                map.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&body.len().to_string())
+                        .expect("usize decimal is valid ASCII HeaderValue"),
+                );
                 Ok(Self::Fixed {
                     status,
                     headers: map,
-                    body: Bytes::from(content.clone().into_bytes()),
+                    body,
                 })
             }
             Masquerade::File { dir } => {
@@ -217,11 +223,7 @@ impl DecoySite {
                 } => DecoyResponse {
                     status: *status,
                     headers: headers.clone(),
-                    body: if *method == Method::HEAD {
-                        Bytes::new()
-                    } else {
-                        body.clone()
-                    },
+                    body: body.clone(),
                 },
             };
         }
@@ -233,22 +235,15 @@ impl DecoySite {
                 status,
                 headers,
                 body,
-            } => {
-                let mut h = headers.clone();
-                h.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&body.len().to_string()).unwrap(),
-                );
-                DecoyResponse {
-                    status: *status,
-                    headers: h,
-                    body: if head_only {
-                        Bytes::new()
-                    } else {
-                        body.clone()
-                    },
-                }
-            }
+            } => DecoyResponse {
+                status: *status,
+                headers: headers.clone(),
+                body: if head_only {
+                    Bytes::new()
+                } else {
+                    body.clone()
+                },
+            },
             Self::StaticDir { root } => {
                 serve_static_file(root, method, uri.path(), head_only).await
             }

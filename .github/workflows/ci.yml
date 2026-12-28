@@ -188,6 +188,7 @@ jobs:
           -p calibox-group
           -p calibox-dns
           -p calibox-proxy
+          -p calibox-naive
           -p calibox-sudoku
           -p calibox-webapi
       - name: DirTLS config tests
@@ -377,6 +378,9 @@ jobs:
       - name: Interop with tsudoku
         if: ${{ !cancelled() }}
         run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer tsudoku --jobs 4 --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Interop with NaiveProxy
+        if: ${{ !cancelled() }}
+        run: python3 tests/interop/external_interop.py --calibox target/debug/calibox-core --peer naiveproxy --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY"
 
   repeat:
     if: inputs.repeat != ''

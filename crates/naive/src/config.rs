@@ -445,14 +445,19 @@ fn parse_host_port(s: &str) -> std::result::Result<FallbackTarget, String> {
 
 /// Decoy HTTP site configuration served to active probers and ordinary web browsers.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
 pub enum Masquerade {
     #[default]
     #[serde(alias = "404")]
     NotFound,
     #[serde(alias = "text")]
     String {
-        #[serde(default = "default_status_ok")]
+        #[serde(default = "default_status_ok", alias = "status_code")]
         status_code: u16,
         #[serde(default)]
         headers: BTreeMap<String, String>,
@@ -464,7 +469,7 @@ pub enum Masquerade {
     },
     Proxy {
         url: String,
-        #[serde(default)]
+        #[serde(default, alias = "rewrite_host")]
         rewrite_host: bool,
         #[serde(default)]
         insecure: bool,
@@ -519,13 +524,9 @@ impl Inbound {
     /// Resolves `(listen_tcp, listen_udp)` matching `calibox_config::Node::listen_networks()`.
     pub fn listen_networks(&self) -> (bool, bool) {
         if let Some(net) = &self.network {
-            return (net.tcp && self.allow_tcp, net.udp && self.allow_udp);
+            return (net.tcp, net.udp);
         }
-        if self.tls.is_some() {
-            (self.allow_tcp, self.allow_udp)
-        } else {
-            (self.allow_tcp, false)
-        }
+        (true, self.tls.is_some())
     }
 
     pub fn effective_stream_window(&self) -> u32 {
@@ -562,6 +563,10 @@ impl Inbound {
         ensure!(
             use_tcp || use_udp,
             "naive inbound must enable at least one of TCP or UDP"
+        );
+        ensure!(
+            self.allow_tcp || (self.allow_udp && self.udp_over_tcp),
+            "naive inbound must allow at least one of TCP or UDP relay"
         );
         if use_udp && self.tls.is_none() {
             bail!("naive inbound over UDP (HTTP/3 QUIC) requires tls");

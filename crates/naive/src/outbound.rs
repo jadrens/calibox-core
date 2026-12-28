@@ -337,12 +337,18 @@ impl Outbound {
                 sni,
                 use_chrome_cid,
             } => {
-                let remote_addr = self.resolve_quic_remote().await?;
                 let mut ep_cfg = quinn::EndpointConfig::default();
                 if *use_chrome_cid {
                     ep_cfg.cid_generator(|| Box::new(EmptyCidGenerator));
                 }
-                let endpoint = if let Some(dialer) = &self.upstream.dialer {
+                let (endpoint, remote_addr) = if let Some(dialer) = &self.upstream.dialer {
+                    let remote_addr = self
+                        .config
+                        .server
+                        .trim_matches(['[', ']'])
+                        .parse::<IpAddr>()
+                        .map(|ip| SocketAddr::new(ip, self.config.port))
+                        .unwrap_or_else(|_| SocketAddr::from(([198, 18, 0, 1], self.config.port)));
                     let assoc = timeout(
                         DIAL_TIMEOUT,
                         dialer.udp(&self.config.server, self.config.port),
@@ -351,21 +357,25 @@ impl Outbound {
                     .context("naive dialer-proxy UDP timed out")?
                     .context("naive dialer-proxy UDP failed")?;
                     let sock = Arc::new(TunnelUdpSocket::new(assoc, remote_addr));
-                    quinn::Endpoint::new_with_abstract_socket(
+                    let ep = quinn::Endpoint::new_with_abstract_socket(
                         ep_cfg,
                         None,
                         sock,
                         Arc::new(quinn::TokioRuntime),
                     )
-                    .context("create naive QUIC endpoint over dialer-proxy")?
+                    .context("create naive QUIC endpoint over dialer-proxy")?;
+                    (ep, remote_addr)
                 } else {
+                    let remote_addr = self.resolve_quic_remote().await?;
                     let std_sock = self
                         .upstream
                         .open_udp(remote_addr.is_ipv4(), QUIC_UDP_BUF_SIZE)
                         .context("open naive QUIC UDP socket")?;
                     tune_udp_socket(&std_sock, QUIC_UDP_BUF_SIZE);
-                    quinn::Endpoint::new(ep_cfg, None, std_sock, Arc::new(quinn::TokioRuntime))
-                        .context("create naive QUIC endpoint")?
+                    let ep =
+                        quinn::Endpoint::new(ep_cfg, None, std_sock, Arc::new(quinn::TokioRuntime))
+                            .context("create naive QUIC endpoint")?;
+                    (ep, remote_addr)
                 };
 
                 let connecting = endpoint

@@ -189,14 +189,12 @@ impl Node {
             };
         }
         if self.kind == "naive" {
-            let allow_tcp = self.enabled("allow-tcp");
-            let allow_udp = self.enabled("allow-udp");
             return match self.options.get("network") {
                 Some(Value::String(s)) => {
                     let norm = s.trim();
                     (
-                        norm.eq_ignore_ascii_case("tcp") && allow_tcp,
-                        norm.eq_ignore_ascii_case("udp") && allow_udp,
+                        norm.eq_ignore_ascii_case("tcp"),
+                        norm.eq_ignore_ascii_case("udp"),
                     )
                 }
                 Some(Value::Array(items)) => {
@@ -210,12 +208,10 @@ impl Node {
                             udp = true;
                         }
                     }
-                    (tcp && allow_tcp, udp && allow_udp)
+                    (tcp, udp)
                 }
-                _ if self.options.get("tls").is_some_and(|v| !v.is_null()) => {
-                    (allow_tcp, allow_udp)
-                }
-                _ => (allow_tcp, false),
+                _ if self.options.get("tls").is_some_and(|v| !v.is_null()) => (true, true),
+                _ => (true, false),
             };
         }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {

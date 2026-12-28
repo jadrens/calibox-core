@@ -17,8 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::config::{
-    Auth, ClientTls, Inbound, InboundNetwork, InboundUser, Masquerade, Proxy, QuicCongestion,
-    UotOption,
+    Auth, ClientTls, FallbackTarget, Inbound, InboundNetwork, InboundUser, Masquerade, Proxy,
+    QuicCongestion, UotOption,
 };
 use crate::h3_wire::{
     HUFFMAN_CODES, HUFFMAN_EOS, decode_huffman, decode_qpack_block, decode_varint,
@@ -206,6 +206,81 @@ fn padding_header_negotiation_variants() {
     assert_eq!(
         parse_response_padding(&resp).unwrap(),
         PaddingMode::Variant1
+    );
+}
+
+#[test]
+fn masquerade_kebab_case_and_quic_tcp_only_config_validation() {
+    let m_str: Masquerade = serde_json::from_str(
+        r#"{"type":"string","status-code":202,"headers":{"X-Decoy":"1"},"content":"hello"}"#,
+    )
+    .expect("kebab-case string masquerade");
+    match m_str {
+        Masquerade::String {
+            status_code,
+            headers,
+            content,
+        } => {
+            assert_eq!(status_code, 202);
+            assert_eq!(headers.get("X-Decoy").map(String::as_str), Some("1"));
+            assert_eq!(content, "hello");
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let m_proxy: Masquerade = serde_json::from_str(
+        r#"{"type":"proxy","url":"https://example.com","rewrite-host":true,"insecure":true}"#,
+    )
+    .expect("kebab-case proxy masquerade");
+    match m_proxy {
+        Masquerade::Proxy {
+            url,
+            rewrite_host,
+            insecure,
+        } => {
+            assert_eq!(url, "https://example.com");
+            assert!(rewrite_host);
+            assert!(insecure);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    // `network: "udp"` with `allow-udp: false` must still bind the HTTP/3 QUIC UDP listener
+    // while disabling inner UoT UDP relay.
+    let (cert_pem, key_pem) = generate_test_cert();
+    let mut quic_tcp_only = Inbound {
+        users: vec![InboundUser {
+            name: None,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+        }],
+        tls: Some(make_server_tls(&cert_pem, &key_pem)),
+        network: Some(InboundNetwork {
+            tcp: false,
+            udp: true,
+        }),
+        allow_tcp: true,
+        allow_udp: false,
+        udp_over_tcp: true,
+        quic_congestion_control: QuicCongestion::Bbr,
+        probe_resistance: true,
+        masquerade: None,
+        fallback: None,
+        fallback_for_alpn: None,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        tfo: Default::default(),
+        congestion: None,
+    };
+    assert_eq!(quic_tcp_only.listen_networks(), (false, true));
+    quic_tcp_only
+        .check()
+        .expect("HTTP/3 QUIC inbound with allow-udp=false must be valid");
+
+    quic_tcp_only.allow_tcp = false;
+    assert!(
+        quic_tcp_only.check().is_err(),
+        "disallowing both TCP and UDP relay must be rejected"
     );
 }
 
@@ -422,7 +497,23 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
         "probe-resistant server must never leak HTTP 407: got {msg}"
     );
 
-    // Also test cleartext HTTP/1.1 backend mode (behind reverse proxy without TLS).
+    // Also test cleartext HTTP/1.1 backend mode with BOTH `masquerade` and non-HTTP `fallback`:
+    // - HTTP/1.1 `GET /` and unauthenticated `CONNECT` must both serve `masquerade` (never 407, never raw fallback)
+    // - Arbitrary non-HTTP binary traffic must forward to `fallback`!
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = fb_listener.accept().await {
+            tokio::spawn(async move {
+                let mut pfx = [0u8; 10];
+                if sock.read_exact(&mut pfx).await.is_ok() {
+                    let _ = sock.write_all(b"RAW-FB:").await;
+                    let _ = sock.write_all(&pfx).await;
+                }
+            });
+        }
+    });
+
     let h1_listener = TcpListener::bind("127.0.0.1:0").await?;
     let h1_addr = h1_listener.local_addr()?;
     let h1_inbound = Inbound {
@@ -438,8 +529,15 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
         udp_over_tcp: true,
         quic_congestion_control: QuicCongestion::Bbr,
         probe_resistance: true,
-        masquerade: None,
-        fallback: None,
+        masquerade: Some(Masquerade::String {
+            status_code: 200,
+            headers: BTreeMap::new(),
+            content: "decoy-ok".to_owned(),
+        }),
+        fallback: Some(FallbackTarget {
+            server: fb_addr.ip().to_string(),
+            port: fb_addr.port(),
+        }),
         fallback_for_alpn: None,
         stream_receive_window: None,
         connection_receive_window: None,
@@ -453,15 +551,38 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
         Arc::new(LocalDirectHandler),
     )?);
 
-    // Unauthenticated GET / on cleartext HTTP/1.1 returns 404 decoy HTML without Proxy-Authenticate.
+    // 4a. Unauthenticated GET / returns decoy with Content-Length and no Proxy-Authenticate.
     let mut probe_tcp = TcpStream::connect(h1_addr).await?;
     probe_tcp
         .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
         .await?;
     let mut raw_resp = String::new();
     probe_tcp.read_to_string(&mut raw_resp).await?;
-    assert!(raw_resp.starts_with("HTTP/1.1 404"));
+    assert!(raw_resp.starts_with("HTTP/1.1 200"));
+    assert!(raw_resp.to_ascii_lowercase().contains("content-length: 8"));
+    assert!(raw_resp.ends_with("decoy-ok"));
     assert!(!raw_resp.to_ascii_lowercase().contains("proxy-authenticate"));
+
+    // 4b. Unauthenticated HTTP/1.1 CONNECT also returns decoy (NOT 407 and NOT raw fallback).
+    let mut probe_conn = TcpStream::connect(h1_addr).await?;
+    probe_conn
+        .write_all(
+            b"CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\nProxy-Authorization: Basic YmFkOmNyZWQ=\r\n\r\n",
+        )
+        .await?;
+    let mut conn_resp = String::new();
+    probe_conn.read_to_string(&mut conn_resp).await?;
+    assert!(conn_resp.starts_with("HTTP/1.1 200"));
+    assert!(conn_resp.to_ascii_lowercase().contains("content-length: 8"));
+    assert!(conn_resp.ends_with("decoy-ok"));
+    assert!(!conn_resp.contains("407"));
+
+    // 4c. Binary non-HTTP prefix forwards cleanly to raw TCP `fallback`.
+    let mut bin_probe = TcpStream::connect(h1_addr).await?;
+    bin_probe.write_all(b"\x16\x03\x01RAWDATA").await?;
+    let mut fb_echo = [0u8; 17];
+    bin_probe.read_exact(&mut fb_echo).await?;
+    assert_eq!(&fb_echo, b"RAW-FB:\x16\x03\x01RAWDATA");
 
     h1_task.abort();
     server_task.abort();
