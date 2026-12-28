@@ -3,12 +3,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use calibox_chrome_quic::{INITIAL_PACKET_SIZE, initial_payloads};
-use rand::Rng;
 use rand::rngs::OsRng;
 
 use super::packet::{
@@ -18,21 +16,25 @@ use super::packet::{
 use super::proof::{Proof, Ticks};
 use super::shape::noise;
 use super::veil::{MAX_HIDDEN, Short, Veil};
-use super::{CID, Cid, MAX_INITIALS, SERVER_NOTE, is_data, tls};
+use super::{Cid, MAX_CID, MAX_INITIALS, Note, is_data, tls};
 use crate::clock::Instant;
 
 /// A packet sent this long after the last Initials repeats them, as a probe timeout would.
 const RETRANSMIT: Duration = Duration::from_millis(150);
-/// An opening without an answer gives way to a new one after this time. The server may have refused
-/// it for its age, or taken it for a copy because the address of the client has changed.
+/// An opening without an answer gives way to a new one on a fresh source port after this time.
 const START_OVER: Duration = Duration::from_secs(2);
 /// Size of every datagram with an Initial packet.
 const DATAGRAM: usize = INITIAL_PACKET_SIZE as usize;
 /// Packets that wait for the server to answer a full handshake.
 const MAX_WAITING: usize = 16;
+/// Default initial RTT (microseconds) when a session ticket has no measured RTT sample.
+#[cfg(test)]
+const DEFAULT_INITIAL_RTT_US: u64 = 100_000;
+/// Handshake packet body for an ACK-only packet: 1B PN + 5B ACK frame + 16B AEAD tag.
+const HANDSHAKE_ACK_BODY: usize = 1 + 5 + 16;
 
-/// Sites that a browser would hold a session ticket for, and how long it is good.
-static TICKETS: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Mutex::default);
+/// Sites that a browser would hold a session ticket for: `(saved_at, initial_rtt_us)`.
+static TICKETS: LazyLock<Mutex<HashMap<[u8; 32], (Instant, u64)>>> = LazyLock::new(Mutex::default);
 const TICKET_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 const MAX_TICKETS: usize = 256;
 
@@ -48,8 +50,8 @@ pub(super) struct Initials {
 impl Initials {
     pub(super) fn new(dcid: Cid, hello: Vec<u8>) -> Self {
         Self {
-            dcid,
             keys: InitialKeys::client(&dcid),
+            dcid,
             hello,
             sent: 0,
         }
@@ -57,12 +59,12 @@ impl Initials {
 
     /// The datagrams with the ClientHello, laid out anew each time.
     pub(super) fn flight(&mut self) -> Vec<Vec<u8>> {
-        let room = DATAGRAM - initial_overhead(CID, 0);
+        let room = DATAGRAM - initial_overhead(self.dcid.len(), 0);
+        let dcid = self.dcid;
         initial_payloads(&self.hello, room, &mut OsRng)
             .iter()
             .map(|frames| {
                 let mut datagram = Vec::with_capacity(DATAGRAM);
-                let dcid = self.dcid;
                 self.seal(&mut datagram, &dcid, frames);
                 datagram
             })
@@ -75,13 +77,10 @@ impl Initials {
             .seal(out, dcid, &[], u32::from(self.sent), 1, frames);
     }
 
-    /// An Initial with `frames` for the connection ID of the server, and `tail` behind it.
-    pub(super) fn reply(&mut self, server: &[u8], mut frames: Vec<u8>, tail: &[u8]) -> Vec<u8> {
-        let overhead = initial_overhead(server.len(), 0) + tail.len();
-        frames.resize(DATAGRAM - overhead, 0);
+    pub(super) fn reply(&mut self, server: &[u8], mut frames: Vec<u8>) -> Vec<u8> {
+        frames.resize(DATAGRAM - initial_overhead(server.len(), 0), 0);
         let mut datagram = Vec::with_capacity(DATAGRAM);
         self.seal(&mut datagram, server, &frames);
-        datagram.extend_from_slice(tail);
         datagram
     }
 }
@@ -103,10 +102,10 @@ pub(super) struct Client {
     sni: String,
     ticket_key: blake3::Hasher,
     zero_rtt: bool,
-    /// Whether this path opens with a session ticket and 0-RTT packets.
-    resumes: OnceLock<bool>,
-    /// The connection ID the server chose, `0` while unknown.
-    server: AtomicU64,
+    /// Initial RTT (microseconds) if this path opens with a session ticket and 0-RTT packets.
+    resumed_rtt: OnceLock<Option<u64>>,
+    /// Server CID and original Initial DCID.
+    server: OnceLock<(Cid, Cid)>,
     opening: Mutex<Option<Opening>>,
 }
 
@@ -120,8 +119,8 @@ impl Client {
             sni: sni.to_owned(),
             ticket_key,
             zero_rtt,
-            resumes: OnceLock::new(),
-            server: AtomicU64::new(0),
+            resumed_rtt: OnceLock::new(),
+            server: OnceLock::new(),
             opening: Mutex::default(),
         }
     }
@@ -132,33 +131,46 @@ impl Client {
         *key.finalize().as_bytes()
     }
 
+    fn resumed_rtt_us(&self, server: IpAddr) -> Option<u64> {
+        if !self.zero_rtt {
+            return None;
+        }
+        *self.resumed_rtt.get_or_init(|| {
+            let tickets = TICKETS.lock().unwrap();
+            tickets
+                .get(&self.ticket(server))
+                .filter(|(at, _)| at.elapsed() < TICKET_LIFETIME)
+                .map(|(_, rtt_us)| *rtt_us)
+        })
+    }
+
     /// Like a browser, the first connection to a server is a full handshake, and later ones resume
     /// it if 0-RTT is on.
     pub(super) fn resumes(&self, server: IpAddr) -> bool {
-        self.zero_rtt
-            && *self.resumes.get_or_init(|| {
-                let tickets = TICKETS.lock().unwrap();
-                let ticket = tickets.get(&self.ticket(server));
-                ticket.is_some_and(|at| at.elapsed() < TICKET_LIFETIME)
-            })
+        self.resumed_rtt_us(server).is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn keep_ticket(&self, server: IpAddr) {
+        self.keep_ticket_with_rtt(server, DEFAULT_INITIAL_RTT_US);
+    }
+
+    pub(super) fn keep_ticket_with_rtt(&self, server: IpAddr, rtt_us: u64) {
         let mut tickets = TICKETS.lock().unwrap();
         if tickets.len() >= MAX_TICKETS {
-            tickets.retain(|_, at| at.elapsed() < TICKET_LIFETIME);
+            tickets.retain(|_, (at, _)| at.elapsed() < TICKET_LIFETIME);
             if tickets.len() >= MAX_TICKETS {
                 tickets.clear();
             }
         }
-        tickets.insert(self.ticket(server), Instant::now());
+        tickets.insert(self.ticket(server), (Instant::now(), rtt_us));
     }
 
     fn start(&self, server: IpAddr, packet: &[u8], now: Instant) -> Opening {
         let dcid = self.proof.mint(Ticks::now(), &mut OsRng);
         let mut hidden = Vec::new();
-        let hello = if self.resumes(server) {
-            tls::client_hello(&mut OsRng, &self.sni, tls::Form::Resumed)
+        let hello = if let Some(rtt_us) = self.resumed_rtt_us(server) {
+            tls::client_hello(&mut OsRng, &self.sni, tls::Form::Resumed(rtt_us))
         } else {
             if packet.len() <= MAX_HIDDEN {
                 hidden = packet.to_vec();
@@ -178,10 +190,13 @@ impl Client {
     /// The connection ID for short headers, once the server has answered.
     #[inline]
     pub(super) fn dcid(&self) -> Option<Cid> {
-        match self.server.load(Ordering::Acquire) {
-            0 => None,
-            cid => Some(cid.to_ne_bytes()),
-        }
+        self.server.get().map(|ids| ids.0)
+    }
+
+    /// Conservative SCID length for MTU sizing before the server answers (`MAX_CID`), then exact.
+    #[inline]
+    pub(super) fn scid_len_for_mtu(&self) -> usize {
+        self.dcid().as_ref().map_or(MAX_CID, Cid::len)
     }
 
     #[inline]
@@ -197,21 +212,33 @@ impl Client {
         if is_data(packet) {
             self.veil.put_data(out, &dcid, packet);
         } else {
-            self.veil.put_sealed(out, &dcid, &[], packet, 0);
+            self.veil.put_sealed(out, &dcid, &dcid, &[], packet, 0);
         }
         true
     }
 
-    /// The datagrams that carry `packet` before the server has answered. The Initials come first
-    /// when they are due. A full handshake hides the first packet in them and keeps others for
-    /// later, a resumed one has a 0-RTT packet for each.
+    #[cfg(test)]
     pub(super) fn open_with(&self, server: IpAddr, packet: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        self.open_with_rebind(server, packet, now, || Ok(()))
+            .unwrap()
+    }
+
+    pub(super) fn open_with_rebind(
+        &self,
+        server: IpAddr,
+        packet: &[u8],
+        now: Instant,
+        rebind: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<Vec<Vec<u8>>> {
         let mut guard = self.opening.lock().unwrap();
         let mut framed = Vec::new();
         if self.frame(packet, &mut framed) {
-            return vec![framed];
+            return Ok(vec![framed]);
         }
         if guard.as_ref().is_none_or(|o| now >= o.started + START_OVER) {
+            if guard.is_some() {
+                rebind()?;
+            }
             let old = guard.take();
             let mut new = self.start(server, packet, now);
             new.waiting = old.map(|o| o.waiting).unwrap_or_default();
@@ -226,14 +253,14 @@ impl Client {
             out = opening.initials.flight();
         }
         if self.resumes(server) {
-            let dcid = &opening.initials.dcid;
+            let dcid = opening.initials.dcid;
             let mut early = Vec::new();
             opaque(
                 &mut early,
                 ZERO_RTT,
-                dcid,
+                &dcid,
                 &[],
-                &self.veil.seal(dcid, packet),
+                &self.veil.seal(&dcid, packet),
             );
             out.push(early);
         } else if packet != opening.hidden && !opening.waiting.iter().any(|w| w == packet) {
@@ -242,11 +269,11 @@ impl Client {
             }
             opening.waiting.push_back(packet.to_vec());
         }
-        out
+        Ok(out)
     }
 
     /// Find the ADTP packet in a datagram from the server. The first answer also yields the
-    /// datagrams to send now: one that completes a QUIC handshake, on which nothing depends, and
+    /// datagrams to send now: separate Initial ACK(s), Handshake ACK, Handshake Finished, and
     /// those with the packets that had to wait.
     pub(super) fn accept(
         &self,
@@ -255,18 +282,33 @@ impl Client {
     ) -> Option<(Option<Range<usize>>, Vec<Vec<u8>>)> {
         let mut at = 0;
         while buf.get(at).is_some_and(|b| b & 0x80 != 0) {
-            at += parse_long(&buf[at..])?.body.end;
+            let long = parse_long(&buf[at..])?;
+            at += long.body.end;
         }
         let (packet, replies) = match self.veil.open_short(&mut buf[at..], 0)? {
             Short::Data(packet) => (packet, Vec::new()),
-            Short::Sealed(plain) => {
-                let (note, rest) = buf[at..][plain.clone()].split_first_chunk::<SERVER_NOTE>()?;
-                let scid = note[..CID].try_into().ok()?;
-                let packets = note[CID]..note[CID + 1].checked_add(1)?;
-                let padding = usize::from(u16::from_be_bytes([note[CID + 2], note[CID + 3]]));
-                let len = rest.len().checked_sub(padding)?;
-                let packet = plain.start + SERVER_NOTE..plain.start + SERVER_NOTE + len;
-                let replies = self.answered(server, scid, packets, packet.is_empty());
+            Short::Sealed(body) => {
+                let mut guard = self.opening.lock().unwrap();
+                let id = self
+                    .server
+                    .get()
+                    .map(|ids| ids.1)
+                    .or_else(|| guard.as_ref().map(|o| o.initials.dcid))?;
+                let range = self.veil.open(&id, &mut buf[at..][body.clone()])?;
+                let plain = body.start + range.start..body.start + range.end;
+                let slice = &buf[at..][plain.clone()];
+                let (note, rest) = Note::decode(slice)?;
+                let note_len = slice.len() - rest.len();
+                let len = rest.len().checked_sub(note.padding)?;
+                let packet = plain.start + note_len..plain.start + note_len + len;
+                let replies = if let Some(opening) = guard.take() {
+                    self.answered(server, opening, note, packet.is_empty())
+                } else {
+                    if self.dcid()? != note.scid {
+                        return None;
+                    }
+                    Vec::new()
+                };
                 (packet, replies)
             }
         };
@@ -274,24 +316,53 @@ impl Client {
         Some(((!packet.is_empty()).then_some(packet), replies))
     }
 
-    /// `packets` are the numbers of the server's Initials. `empty` tells that ADTP has not answered.
-    fn answered(&self, server: IpAddr, scid: Cid, packets: Range<u8>, empty: bool) -> Vec<Vec<u8>> {
-        let new = u64::from_ne_bytes(scid);
-        if self.server.swap(new, Ordering::AcqRel) != 0 {
+    /// `note` describes the server's connection ID, Initial packet numbers, and chosen cipher suite.
+    fn answered(
+        &self,
+        server: IpAddr,
+        mut opening: Opening,
+        note: Note,
+        empty: bool,
+    ) -> Vec<Vec<u8>> {
+        if self.server.set((note.scid, opening.initials.dcid)).is_err() {
             return Vec::new();
         }
-        let Some(mut opening) = self.opening.lock().unwrap().take() else {
-            return Vec::new();
-        };
         if self.zero_rtt {
-            self.keep_ticket(server);
+            let rtt_us = Instant::now()
+                .saturating_duration_since(opening.started)
+                .as_micros()
+                .clamp(1_000, 1_000_000) as u64;
+            self.keep_ticket_with_rtt(server, rtt_us);
         }
-        let mut frames = Vec::new();
-        ack_frame(&mut frames, packets);
-        let finished = noise(&mut OsRng, OsRng.gen_range(64..80));
-        let mut tail = Vec::with_capacity(opaque_overhead(CID, 0) + finished.len());
-        opaque(&mut tail, HANDSHAKE, &scid, &[], &finished);
-        let mut out = vec![opening.initials.reply(&scid, frames, &tail)];
+        let mut out = Vec::new();
+        if !note.packets.is_empty() {
+            for last in note.packets.start..note.packets.end {
+                let mut frames = Vec::new();
+                ack_frame(&mut frames, note.packets.start..last + 1);
+                out.push(opening.initials.reply(&note.scid, frames));
+            }
+            let mut hs_ack =
+                Vec::with_capacity(opaque_overhead(note.scid.len(), 0) + HANDSHAKE_ACK_BODY);
+            opaque(
+                &mut hs_ack,
+                HANDSHAKE,
+                &note.scid,
+                &[],
+                &noise(&mut OsRng, HANDSHAKE_ACK_BODY),
+            );
+            out.push(hs_ack);
+
+            let fin_body = handshake_finished_body_len(note.cipher_suite);
+            let mut hs_fin = Vec::with_capacity(opaque_overhead(note.scid.len(), 0) + fin_body);
+            opaque(
+                &mut hs_fin,
+                HANDSHAKE,
+                &note.scid,
+                &[],
+                &noise(&mut OsRng, fin_body),
+            );
+            out.push(hs_fin);
+        }
         for packet in opening.waiting {
             // A CLIENT_HELLO that ADTP repeated has its answer already.
             if empty || is_data(&packet) {
@@ -302,4 +373,17 @@ impl Client {
         }
         out
     }
+}
+
+/// QUIC Handshake body length (1B PN + CRYPTO frame carrying TLS 1.3 `Finished` + 16B AEAD tag)
+/// derived from the TLS 1.3 cipher suite (`0x1302` uses SHA-384, others SHA-256).
+pub(super) const fn handshake_finished_body_len(cipher_suite: u16) -> usize {
+    let hash_len = match cipher_suite {
+        0x1302 => 48,
+        _ => 32,
+    };
+    let finished_msg_len = 4 + hash_len;
+    let crypto_len_varint = if finished_msg_len < 64 { 1 } else { 2 };
+    let crypto_frame_len = 1 + 1 + crypto_len_varint + finished_msg_len;
+    1 + crypto_frame_len + 16
 }

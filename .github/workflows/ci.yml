@@ -259,7 +259,13 @@ jobs:
         run: cargo test ${{ matrix.packages }} --lib --locked --no-fail-fast
       - name: Tests in `tests/`
         if: ${{ !cancelled() && matrix.serial }}
-        run: cargo test ${{ matrix.packages }} --test '*' --locked --no-fail-fast -- --test-threads=1
+        run: cargo test ${{ matrix.packages }} --test '*' --locked --no-fail-fast -- --test-threads=1 --skip record_and_verify_quic_disguise
+      - name: Compare offline QUIC sessions
+        if: ${{ !cancelled() && matrix.name == 'adtp' }}
+        run: |
+          python3 -c 'import cryptography' || python3 -m pip install cryptography
+          python3 tools/test_quic_compare.py
+          python3 tools/quic_compare.py --record --offline --strict
 
   # Ignored tests that need root and their own network: TUN routes, nftables, TPROXY, TCP congestion control and eBPF.
   netns:

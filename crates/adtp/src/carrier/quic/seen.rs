@@ -173,9 +173,15 @@ mod tests {
         let mut seen = Seen::default();
         let now = 100 * HOUR;
         assert!(seen.covers(Ticks(now), at(now, HOUR)));
-        assert!(seen.arrived(Ticks(now), [1; 8], src(1)).is_some());
-        assert!(seen.arrived(Ticks(now), [1; 8], src(2)).is_none());
-        seen.opened(Ticks(now), [1; 8], [7; 8], src(1));
+        assert!(
+            seen.arrived(Ticks(now), Cid::from([1; 8]), src(1))
+                .is_some()
+        );
+        assert!(
+            seen.arrived(Ticks(now), Cid::from([1; 8]), src(2))
+                .is_none()
+        );
+        seen.opened(Ticks(now), Cid::from([1; 8]), [7; 8], src(1));
         assert!(seen.has(&[7; 8]));
         for later in 0..2 * WINDOW.0 {
             let time = at(now + later, HOUR);
@@ -200,7 +206,7 @@ mod tests {
     fn a_full_memory_refuses_what_it_had_to_forget() {
         let mut seen = Seen::default();
         let now = 100 * HOUR;
-        let cid = |n: usize| (n as u64).to_be_bytes();
+        let cid = |n: usize| Cid::from((n as u64).to_be_bytes());
         for n in 0..2 * CAPACITY {
             let minted = Ticks(now + n as i64);
             assert!(seen.covers(minted, at(now + n as i64, HOUR)));
