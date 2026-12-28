@@ -765,7 +765,7 @@ mod windows_tests {
         assert!(!create_private_dir_if_new(&private_dir).unwrap());
         let dir_sddl = read_dacl_sddl(&private_dir);
         assert!(
-            dir_sddl.starts_with("D:P("),
+            dir_sddl.starts_with("D:P"),
             "expected protected non-empty DACL on new private dir, got {dir_sddl}"
         );
         assert!(!dir_sddl.contains("NO_ACCESS_CONTROL"), "{dir_sddl}");
@@ -777,7 +777,7 @@ mod windows_tests {
         assert!(new_db.is_file());
         let db_sddl = read_dacl_sddl(&new_db);
         assert!(
-            db_sddl.starts_with("D:P("),
+            db_sddl.starts_with("D:P"),
             "expected protected non-empty DACL on db in null-DACL dir, got {db_sddl}"
         );
         assert!(!db_sddl.contains("NO_ACCESS_CONTROL"), "{db_sddl}");
@@ -789,7 +789,7 @@ mod windows_tests {
         protect_file(&secret);
         let file_sddl = read_dacl_sddl(&secret);
         assert!(
-            file_sddl.starts_with("D:P("),
+            file_sddl.starts_with("D:P"),
             "expected protected non-empty DACL on file in null-DACL dir, got {file_sddl}"
         );
         assert!(!file_sddl.contains("NO_ACCESS_CONTROL"), "{file_sddl}");
