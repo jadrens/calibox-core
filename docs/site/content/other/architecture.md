@@ -24,7 +24,7 @@ sidebar_position: 5
 - 代理拨号失败时不会回退到 `DIRECT`．
 - `dialer-proxy` 链路最多 `16` 个节点．转发时读取快照，不加锁．重载时只复用链路未变的节点．
 - 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`（Windows 上为 `WSAEMFILE`/`WSAENOBUFS`）时，暂停接受和建立新连接 250 ms．已有连接不受影响．
-- 在 Linux 上，普通的 `DIRECT` TCP 和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
+- 在 Linux 上，普通的 `DIRECT` TCP、SOCKS5 出站、不带 TLS 的 HTTP 出站和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
 - 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，Linux/Android 上核心的所有套接字都带有标记 `2026`（`routing-mark`），Windows 上绑定物理默认出口网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`），使自身流量不会再次进入 TUN．
 
 ## 添加协议
