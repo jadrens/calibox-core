@@ -40,9 +40,11 @@ inbounds:
     # zero-rtt-handshake: false                 # Use 0-RTT. Default: false
     # heartbeat: 10s                            # Keep-alive interval. Default: 10s
     # idle-timeout: 30s                         # Closes an idle connection. Default: 30s
+    # keep-alive-period: 0s                     # QUIC transport keep-alive interval (0 disables). Default: disabled
     # stream-receive-window: 8MiB               # Window of one stream. Default: 8MiB
     # connection-receive-window: 20MiB          # Window of the connection. Default: 20MiB
     # max-concurrent-streams: 1024              # Streams the peer may open. Default: 1024
+    # initial-packet-size: 1200                 # Initial QUIC packet size in bytes (min 1200). Default: 1200
     # disable-path-mtu-discovery: false         # Do not probe for larger packets. Default: false
 
     tls:                                          # Required
@@ -104,6 +106,10 @@ The keep-alive interval. Default value is `10s`. A number means seconds. `500ms`
 
 How long a connection may stay idle before it is closed. Default value is `30s`.
 
+**`keep-alive-period`**: `integer` | `string`
+
+QUIC transport keep-alive interval. Optional; disabled when omitted or `0`. A number means seconds. `500ms`, `30s` and `1m` are accepted too.
+
 **`stream-receive-window` / `connection-receive-window`**: `integer` | `string`
 
 The receive windows of one stream and of the whole connection. Default values are `8MiB` and `20MiB`. Accepts bytes or a value such as `8MiB`.
@@ -111,6 +117,10 @@ The receive windows of one stream and of the whole connection. Default values ar
 **`max-concurrent-streams`**: `integer`
 
 The number of streams the peer may open at the same time. Default value is `1024`.
+
+**`initial-packet-size`**: `integer`
+
+Initial QUIC packet size in bytes. Values below `1200` are clamped to `1200`. Optional. Default value is `1200`.
 
 **`disable-path-mtu-discovery`**: `boolean`
 
