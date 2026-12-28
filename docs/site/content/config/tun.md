@@ -26,7 +26,8 @@ proxy:
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
-    # exclude-interface: ['docker0']                  # 不经过 TUN 的网卡．默认：[]
+    # exclude-interface: ['ap0']                      # 不经过 TUN 的网卡．默认：[]
+    # include-interface: ['docker0']                  # 未开启 allow-lan 时允许透明转发的网桥．默认：[]
     # exclude-uid: [1001]                             # 不经过 TUN 的用户．默认：[]
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
@@ -92,7 +93,11 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 **`exclude-interface`**: `字符串列表`
 
-流量不经过 TUN 的网卡，如 `docker0` 和 `ap0`．默认为 `[]`．
+流量不经过 TUN 的网卡，如 `ap0`．默认为 `[]`．不能与 `include-interface` 包含同一张网卡．
+
+**`include-interface`**: `字符串列表`
+
+未开启局域网访问（`allow-lan`）时，允许由 `auto-redirect` 在 `prerouting` 链中透明转发的额外入站网卡（如容器网桥 `docker0`、`cni0` 或虚拟机网桥 `virbr0`）．默认为 `[]`．依赖 `auto-redirect`，仅支持 Linux 和 Android．需要转发整张局域网的流量时，也可以把本地代理入站监听在非回环地址或通过控制接口开启 `allow-lan`．
 
 **`exclude-uid`**: `整数列表`
 
@@ -170,7 +175,7 @@ proxy:
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | 保留 | `nop` |
 
-- `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．`dns.fake-ip` 网段始终不会被排除．
+- `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．未开启 `allow-lan` 时，`output` 链重定向本机发出的流量，`prerouting` 链只重定向来自 `device` 和 `include-interface` 所列网卡的流量（监听器绑定通配地址以接收改写到 TUN 或网桥接口地址的连接，未经过重定向的直连会被丢弃）；开启 `allow-lan` 后，`prerouting` 链才会接管其余非豁免网卡的转发流量．`dns.fake-ip` 网段始终不会被排除．
 - `auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
 - 正常退出时会删除规则和路由．进程被强制终止时会残留，直到下次以 `auto-route` 启动．可以用 `ip rule` 和 `ip route show table 2026` 查看．
 - 重载时，如果 `device`、`mtu` 和 `addresses` 没有变化，会保留网卡．

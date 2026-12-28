@@ -54,9 +54,10 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     );
     ensure!(
         config.exclude_interface.is_empty()
+            && config.include_interface.is_empty()
             && config.exclude_uid.is_empty()
             && config.exclude_uid_range.is_empty(),
-        "exclude-interface and exclude-uid are supported only on Linux"
+        "exclude-interface, include-interface and exclude-uid are supported only on Linux"
     );
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");

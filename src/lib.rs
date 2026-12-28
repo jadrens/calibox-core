@@ -546,6 +546,7 @@ impl Runtime {
                     && !tun.options.auto_route_lan
                     && tun.options.route_exclude_address.is_empty()
                     && tun.options.exclude_interface.is_empty()
+                    && tun.options.include_interface.is_empty()
                     && tun.options.exclude_uid.is_empty()
                     && tun.options.exclude_uid_range.is_empty(),
                 "VpnService requires host-managed routing"
@@ -1300,6 +1301,10 @@ fn build_tun_settings(
         .with_dns_enabled(cfg.dns.enable)
         .with_dns_hijack(hijack)
         .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges())
+        .with_allow_lan(cfg.allow_lan().unwrap_or_else(|| {
+            cfg.inbound(&tun.inbound)
+                .is_ok_and(|inbound| !inbound.listen.ip().is_loopback())
+        }))
 }
 
 #[async_trait::async_trait]
@@ -1894,5 +1899,95 @@ route:
             let settings = build_tun_settings(tun, &cfg, cfg.perf.resolve(), true);
             assert_eq!(settings.dns_hijack, enable && hijack);
         }
+    }
+
+    #[tokio::test]
+    async fn engine_startup_path_check_and_tun_lan_settings() -> Result<()> {
+        use calibox_webapi::Control as _;
+
+        let dir = tempfile::tempdir()?;
+        let startup_cfg = dir.path().join("startup.yaml");
+        let other_cfg = dir.path().join("other.yaml");
+        let data_dir_json = serde_json::to_string(dir.path())?;
+        let tun_extra = if cfg!(target_os = "linux") {
+            "auto-redirect: true\n    include-interface: ['docker0']"
+        } else {
+            "auto-route: true"
+        };
+        let yaml_local = format!(
+            r#"
+config:
+  data-dir: {data_dir_json}
+  on-unprivileged:
+    default: degrade
+dns:
+  enable: false
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+proxy:
+  tun:
+    inbound: local
+    {tun_extra}
+route:
+  - MATCH,DIRECT
+"#
+        );
+        std::fs::write(&startup_cfg, &yaml_local)?;
+        std::fs::write(&other_cfg, &yaml_local)?;
+
+        let mut cfg = Config::parse(&startup_cfg, &yaml_local)?;
+        let tun = cfg.proxy.tun.as_ref().unwrap();
+        let local_settings = build_tun_settings(tun, &cfg, cfg.perf.resolve(), false);
+        assert!(!local_settings.allow_lan);
+        #[cfg(target_os = "linux")]
+        assert_eq!(local_settings.include_interface, vec!["docker0"]);
+
+        cfg.set_allow_lan(true);
+        let lan_settings = build_tun_settings(
+            cfg.proxy.tun.as_ref().unwrap(),
+            &cfg,
+            cfg.perf.resolve(),
+            false,
+        );
+        assert!(lan_settings.allow_lan);
+
+        let (handle, _supervisor) = reload::channel();
+        let paths = resolve_runtime_paths(&cfg)?;
+        let (updates_schedule, _updates_rx) = tokio::sync::watch::channel(None);
+        let runtime = Arc::new(Runtime {
+            path: startup_cfg.clone(),
+            os: Arc::new(platform::Native),
+            vpn: None,
+            exec_ctx: None,
+            restart_requested: std::sync::atomic::AtomicBool::new(false),
+            restart_signal: tokio::sync::Notify::new(),
+            handle,
+            updates: parking_lot::RwLock::new(cfg.config.updates.clone()),
+            updates_schedule,
+            cli_data_dir: None,
+            cli_ext_ctl: None,
+            paths: parking_lot::RwLock::new(paths),
+            tun_override: parking_lot::RwLock::new(None),
+            tun_template: parking_lot::RwLock::new(None),
+            dns_patch: parking_lot::RwLock::new(Default::default()),
+            tun_patch: parking_lot::RwLock::new(Default::default()),
+            allow_lan: parking_lot::RwLock::new(None),
+            tun_cache: Default::default(),
+            operation: Default::default(),
+            current: Default::default(),
+        });
+        let services = runtime.prepare(cfg, false)?;
+        assert!(
+            services
+                .engine
+                .is_startup_config_path(startup_cfg.to_str().unwrap())
+        );
+        assert!(
+            !services
+                .engine
+                .is_startup_config_path(other_cfg.to_str().unwrap())
+        );
+        assert!(!services.engine.is_startup_config_path("/nonexistent.yaml"));
+        Ok(())
     }
 }

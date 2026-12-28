@@ -727,7 +727,7 @@ impl UpstreamPool {
                 let wait = any || node.is_some_and(|node| *node.name == **name);
                 let answer = find(name)?.query_dns(request.to_vec()?, any, wait).await?;
                 let answer = answer
-                    .map(|answer| Message::from_vec(&answer))
+                    .map(|answer| crate::decode_dns_message(&answer))
                     .transpose()?;
                 if let Some(answer) = &answer {
                     self.policy.filter.check_message(request, answer)?;
@@ -1851,7 +1851,7 @@ async fn exchange_udp(addr: &Peer, wire: &[u8], expected_id: u16, dial: &Dial) -
         Err(error) => return Err(error),
     };
     socket.send(wire.to_vec()).await?;
-    let resp = match Message::from_vec(&socket.recv().await?) {
+    let resp = match crate::decode_dns_message(&socket.recv().await?) {
         Ok(resp) => resp,
         Err(udp_err) => {
             tracing::debug!(
@@ -1861,7 +1861,7 @@ async fn exchange_udp(addr: &Peer, wire: &[u8], expected_id: u16, dial: &Dial) -
             );
             return exchange_tcp(addr, wire, expected_id, None, dial)
                 .await
-                .map_err(|_| udp_err.into());
+                .map_err(|_| udp_err);
         }
     };
     ensure!(
@@ -1883,7 +1883,7 @@ async fn exchange_framed<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Message> {
     write_framed(stream, wire).await?;
     let resp_bytes = read_framed(stream).await?;
-    let resp = Message::from_vec(&resp_bytes)?;
+    let resp = crate::decode_dns_message(&resp_bytes)?;
     ensure!(
         resp.message_type() == MessageType::Response,
         "{label} reply is not a response"
@@ -1958,7 +1958,7 @@ async fn exchange_doh(
             send_doh_on_sender(&mut pooled.sender, authority, path_and_query, zero_id_wire).await
     {
         pool.put(key, pooled);
-        let mut resp = Message::from_vec(&body)?;
+        let mut resp = crate::decode_dns_message(&body)?;
         ensure!(
             resp.message_type() == MessageType::Response,
             "DoH reply is not a response"
@@ -1970,7 +1970,7 @@ async fn exchange_doh(
     let body =
         send_doh_on_sender(&mut conn.sender, authority, path_and_query, zero_id_wire).await?;
     pool.put(key, conn);
-    let mut resp = Message::from_vec(&body)?;
+    let mut resp = crate::decode_dns_message(&body)?;
     ensure!(
         resp.message_type() == MessageType::Response,
         "DoH reply is not a response"
@@ -2092,7 +2092,7 @@ async fn doq_query(conn: &quinn::Connection, zero_id_wire: &[u8], orig_id: u16) 
     ensure!(resp_len > 0, "empty DoQ response");
     let mut resp_bytes = vec![0u8; resp_len];
     recv.read_exact(&mut resp_bytes).await?;
-    let mut resp = Message::from_vec(&resp_bytes)?;
+    let mut resp = crate::decode_dns_message(&resp_bytes)?;
     ensure!(
         resp.message_type() == MessageType::Response,
         "DoQ reply is not a response"

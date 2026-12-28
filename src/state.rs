@@ -75,6 +75,7 @@ fn try_open_and_init_db(
         ));
     }
     conn.execute_batch(schema_sql)?;
+    calibox_transport::protect_database(path);
     Ok(conn)
 }
 

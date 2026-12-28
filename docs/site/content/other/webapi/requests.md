@@ -47,6 +47,14 @@ ws://127.0.0.1:19090/traffic?token=<api-secret>
 
 这些检查防止网站通过浏览器调用接口．设置了 `secret` 时不做这些检查．
 
+此外，没有设置 `secret` 时只允许以下操作，其余接口返回 `403` 并说明原因：
+
+- 查看状态与监控流（`GET /`、`/version`、`/warnings`、`/configs`、`/configs/overrides`、`/proxies*`、`/group*`、`/dialers*`、`/rules`、`/route/slots`、`/route/rules`、`/users`、`/stats`、`/stats/history`、`/connections`、`/traffic`、`/logs`、`/memory`、`/dns/query`、`/mitm/ca`、`/mitm/hosts`、`/mitm/rules`、`/capture/status`）
+- 选节点、延迟测速、断开连接与刷新缓存（`PUT`/`DELETE /proxies/{name}`、`PUT`/`DELETE /dialers/{name}`、`GET /proxies/{name}/delay`、`GET /group/{name}/delay`、`DELETE /connections*`、`POST /cache/dns/flush`、`POST /cache/fakeip/flush`、`POST /network/changed`）
+- 重新加载启动时的配置文件（`PUT /configs`，请求体为空或 `path` 指向启动文件且不含 `payload`）
+
+以下接口必须设置 `secret`：`PUT /configs`（带 `payload` 或其他 `path`）、`PATCH /configs`、`DELETE /configs/overrides*`、`POST /restart`、`POST /upgrade*`、`DELETE /stats*`、`POST`/`PATCH`/`DELETE /route/rules*`、`GET /mitm/ca.crt`、`POST /mitm/ca/regenerate`、`PUT /mitm/hosts`、`POST`/`PATCH`/`DELETE /mitm/rules*`、`PATCH /capture/status`、`GET`/`DELETE /capture/requests*` 和 `GET /capture/ws`．
+
 ## 浏览器访问
 
 响应允许所有来源（`Access-Control-Allow-Origin: *`），允许 `GET`、`POST`、`PUT`、`PATCH`、`DELETE` 方法，以及 `Authorization`、`Content-Type` 请求头．公网网站访问内网地址的请求也允许．因此其他主机上的面板只需要 `secret`，不需要其他设置．

@@ -757,3 +757,65 @@ async fn slow_udp_associate_neither_blocks_other_flows_nor_duplicates_session_an
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn unknown_user_and_wrong_password_close_with_identical_code_and_reason() -> Result<()> {
+    use crate::config::{QuicTuning, build_client_tls, build_transport_config};
+    use crate::protocol::{ERROR_AUTH_FAILED, derive_auth_token};
+
+    let valid_uuid = Uuid::new_v4();
+    let unknown_uuid = Uuid::new_v4();
+    let handler = Arc::new(EchoHandler::default());
+    let (addr, ca, server_task) = start_test_server(
+        vec![User {
+            name: Some("alice".into()),
+            uuid: valid_uuid.to_string(),
+            password: "correct-password".into(),
+        }],
+        CongestionControl::Bbr,
+        false,
+        handler,
+    )
+    .await;
+
+    let probe_close = |uuid: Uuid, password: &'static str, ca: Vec<String>| async move {
+        let proxy_cfg = make_proxy(
+            addr,
+            ca,
+            uuid,
+            password,
+            Some(UdpRelayMode::Native),
+            false,
+            CongestionControl::Bbr,
+            false,
+        );
+        let client_crypto = Arc::new(build_client_tls(&proxy_cfg.tls, false)?);
+        let transport_cfg = Arc::new(build_transport_config(&QuicTuning::from_proxy(&proxy_cfg))?);
+        let mut client_cfg = quinn::ClientConfig::new(client_crypto);
+        client_cfg.transport_config(transport_cfg);
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(client_cfg);
+        let conn = endpoint.connect(addr, "localhost")?.await?;
+
+        let token = derive_auth_token(&conn, &uuid, password)?;
+        let mut uni = conn.open_uni().await?;
+        uni.write_all(&encode_authenticate(&uuid, &token)).await?;
+        uni.finish()?;
+
+        let err = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await?;
+        match err {
+            quinn::ConnectionError::ApplicationClosed(close) => Ok(close),
+            other => bail!("expected ApplicationClosed, got {other:?}"),
+        }
+    };
+
+    let close_unknown = probe_close(unknown_uuid, "wrong-password", ca.clone()).await?;
+    let close_wrong_pw = probe_close(valid_uuid, "wrong-password", ca).await?;
+
+    assert_eq!(close_unknown.error_code, ERROR_AUTH_FAILED.into());
+    assert_eq!(close_unknown.error_code, close_wrong_pw.error_code);
+    assert_eq!(close_unknown.reason, close_wrong_pw.reason);
+
+    server_task.abort();
+    Ok(())
+}

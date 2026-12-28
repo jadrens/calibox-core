@@ -25,7 +25,7 @@ async fn reserve() -> Result<TcpListener> {
 async fn api(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<String> {
     let mut conn = TcpStream::connect(address).await?;
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test-secret\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     conn.write_all(request.as_bytes()).await?;
@@ -299,6 +299,7 @@ async fn exercise() -> Result<()> {
 api:
   enable: true
   listen: {controller}
+  secret: test-secret
 dns:
   enable: false
 sniffer:

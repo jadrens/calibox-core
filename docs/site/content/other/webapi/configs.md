@@ -41,6 +41,7 @@ tag: API
     "auto-route-lan": false,
     "route-exclude-address": [],
     "exclude-interface": [],
+    "include-interface": [],
     "exclude-uid": [],
     "exclude-uid-range": [],
     "routing-mark": 2026,
@@ -238,6 +239,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 | --- | --- |
 | `204` | 新配置已运行 |
 | `400` | 字段未知、路径不是启动文件，或配置无效．继续运行之前的配置 |
+| `403` | 未设置 `api.secret` 时传入了 `payload` 或非启动配置文件路径 |
 
 **副作用**
 

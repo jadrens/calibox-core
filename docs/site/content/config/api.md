@@ -26,7 +26,7 @@ api:
 
 **`secret`**: `string`
 
-Bearer 认证密钥．WebSocket 接口也可以用 `?token=` 传递密钥．监听非回环地址时必填．未设置时，只接受 `Host` 和 `Origin` 为回环地址的请求，防止其他网站调用 API．
+Bearer 认证密钥．WebSocket 接口也可以用 `?token=` 传递密钥．监听非回环地址时必填．未设置时，只接受 `Host` 和 `Origin` 为回环地址的请求，且只开放查看状态、选节点和重新加载启动配置文件的操作；修改运行配置、加载内联 `payload` 或其他路径、重启、升级、动态路由写操作、MITM 证书与规则管理以及抓包内容读写均需设置 `secret`，详见[没有密钥时](/docs/other/webapi/requests/#mei-you-mi-yao-shi)．
 
 **`ui`**: `string`
 

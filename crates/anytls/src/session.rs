@@ -100,8 +100,7 @@ impl SessionWriter {
                         if pad_len > 0 {
                             let mut combined = Vec::with_capacity(remain + HEADER_LEN + pad_len);
                             combined.extend_from_slice(slice);
-                            let zeros = vec![0u8; pad_len];
-                            encode_frame(&mut combined, CMD_WASTE, 0, &zeros);
+                            Self::append_waste_frame(&mut combined, pad_len);
                             self.writer.write_all(&combined).await?;
                         } else {
                             self.writer.write_all(slice).await?;
@@ -109,8 +108,7 @@ impl SessionWriter {
                         slice = &[];
                     } else {
                         let mut waste = Vec::with_capacity(HEADER_LEN + target);
-                        let zeros = vec![0u8; target];
-                        encode_frame(&mut waste, CMD_WASTE, 0, &zeros);
+                        Self::append_waste_frame(&mut waste, target);
                         self.writer.write_all(&waste).await?;
                     }
                 }
@@ -124,6 +122,15 @@ impl SessionWriter {
         }
 
         self.write_raw(slice).await
+    }
+
+    fn append_waste_frame(buf: &mut Vec<u8>, pad_len: usize) {
+        let capped = pad_len.min(u16::MAX as usize);
+        let start = buf.len();
+        buf.resize(start + HEADER_LEN + capped, 0);
+        buf[start] = CMD_WASTE;
+        buf[start + 1..start + 5].copy_from_slice(&0u32.to_be_bytes());
+        buf[start + 5..start + 7].copy_from_slice(&(capped as u16).to_be_bytes());
     }
 
     async fn send_frame(&mut self, cmd: u8, stream_id: u32, data: &[u8]) -> io::Result<()> {
@@ -362,6 +369,7 @@ impl Session {
                         && let Err(e) = self.shared_padding.update_raw(&frame.data)
                     {
                         warn!("anytls server sent invalid padding scheme: {e}");
+                        break;
                     }
                 }
                 CMD_ALERT => {

@@ -79,13 +79,23 @@ pub(super) mod pressure {
 pub async fn accept(
     listener: &tokio::net::TcpListener,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
+    accept_with(|| listener.accept()).await
+}
+
+pub async fn accept_with<F, Fut>(
+    mut poll_accept: F,
+) -> io::Result<(TcpStream, std::net::SocketAddr)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
     loop {
         #[cfg(any(unix, windows))]
         if let Some(delay) = pressure::remaining() {
             tokio::time::sleep(delay).await;
             continue;
         }
-        match listener.accept().await {
+        match poll_accept().await {
             #[cfg(any(unix, windows))]
             Err(ref e) if pressure::record(e) => continue,
             Ok((stream, addr)) => {
