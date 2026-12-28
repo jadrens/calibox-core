@@ -558,27 +558,45 @@ impl Server {
         {
             return Arrival::QUIET;
         }
-        let mut proofs = self.proofs.iter().enumerate();
-        let Some((psk, minted)) =
-            proofs.find_map(|(psk, proof)| Some((psk, proof.read(&dcid, time.now)?)))
-        else {
+        let mut matched = Vec::new();
+        for (psk, proof) in self.proofs.iter().enumerate() {
+            if let Some(minted) = proof.read(&dcid, time.now) {
+                matched.push((psk, minted));
+            }
+        }
+        if matched.is_empty() {
             return match self.psk_of(&dcid) {
                 Some(_) => Arrival::QUIET,
                 None => Arrival::Foreign,
             };
-        };
+        }
         let mut seen = self.seen.lock().unwrap();
-        if !seen.covers(minted, time) {
-            self.warn_of_age(time.now.seconds() - minted.seconds());
+        let mut aged = None;
+        matched.retain(|&(_, minted)| {
+            if seen.covers(minted, time) {
+                true
+            } else {
+                let age = time.now.seconds() - minted.seconds();
+                if aged.is_none_or(|best: i64| age.abs() < best.abs()) {
+                    aged = Some(age);
+                }
+                false
+            }
+        });
+        if matched.is_empty() {
+            drop(seen);
+            if let Some(age) = aged {
+                self.warn_of_age(age);
+            }
             return Arrival::Foreign;
         }
 
         let Some(body) = early_data(buf, &dcid) else {
-            let Some(received) = seen.arrived(minted, dcid, src) else {
+            let Some(received) = seen.arrived(matched[0].1, dcid, src) else {
                 return Arrival::Foreign;
             };
             received.bytes += buf.len();
-            return self.accept_initial(buf, src, psk, dcid, received);
+            return self.accept_initial(buf, src, &matched, dcid, received);
         };
         // The network may deliver a datagram twice.
         let refused = if seen.is_from(&dcid, src) {
@@ -593,7 +611,20 @@ impl Server {
         else {
             return refused;
         };
-        let Some(plain) = self.veils[psk].open(&dcid, &mut buf[body.clone()]) else {
+        let opened = if matched.len() == 1 {
+            let (psk, minted) = matched[0];
+            self.veils[psk]
+                .open(&dcid, &mut buf[body.clone()])
+                .map(|plain| (psk, minted, plain))
+        } else {
+            matched.iter().find_map(|&(psk, minted)| {
+                let mut copy = buf[body.clone()].to_vec();
+                let plain = self.veils[psk].open(&dcid, &mut copy)?;
+                buf[body.clone()].copy_from_slice(&copy);
+                Some((psk, minted, plain))
+            })
+        };
+        let Some((psk, minted, plain)) = opened else {
             return refused;
         };
         let mut received = seen.opened(minted, dcid, seed, src);
@@ -613,7 +644,7 @@ impl Server {
         &self,
         buf: &mut [u8],
         src: SocketAddr,
-        psk: usize,
+        matched: &[(usize, Ticks)],
         dcid: Cid,
         received: &mut Received,
     ) -> Arrival {
@@ -622,16 +653,26 @@ impl Server {
         let mut hidden = None;
         if let Some((name, mut bytes)) = read {
             received.name = Some(name);
-            hidden = self.veils[psk]
-                .unhide(&dcid, &mut bytes)
-                .map(|at| bytes[at].to_vec());
+            hidden = if matched.len() == 1 {
+                let psk = matched[0].0;
+                self.veils[psk]
+                    .unhide(&dcid, &mut bytes)
+                    .map(|at| (psk, bytes[at].to_vec()))
+            } else {
+                matched.iter().find_map(|&(psk, _)| {
+                    let mut copy = bytes.clone();
+                    let at = self.veils[psk].unhide(&dcid, &mut copy)?;
+                    Some((psk, copy[at].to_vec()))
+                })
+            };
         }
         let measure = received.name.clone().filter(|_| hidden.is_some());
         let known = self.is_opening(src, &dcid);
         if known || hidden.is_some() {
+            let psk = hidden.as_ref().map_or(matched[0].0, |(psk, _)| *psk);
             self.meet(src, psk, dcid, false, std::mem::take(received));
         }
-        let Some(packet) = hidden.filter(|packet| packet.len() <= buf.len()) else {
+        let Some((_, packet)) = hidden.filter(|(_, packet)| packet.len() <= buf.len()) else {
             return Arrival::QUIET;
         };
         buf[..packet.len()].copy_from_slice(&packet);
