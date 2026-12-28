@@ -38,6 +38,7 @@ fn public_contract() {
         exclude_uid,
         exclude_uid_range,
         routing_mark,
+        auto_redirect_input_mark,
         endpoint_independent_nat,
         forward_icmp,
         max_tcp_sessions,
@@ -74,6 +75,7 @@ fn public_contract() {
     assert!(exclude_uid.is_empty());
     assert!(exclude_uid_range.is_empty());
     assert_eq!(routing_mark, 2026);
+    assert_eq!(auto_redirect_input_mark, 0x2023);
     assert!(!endpoint_independent_nat);
     assert_eq!(forward_icmp, ForwardIcmp::Blackhole);
     assert_eq!(max_tcp_sessions, 8192);
@@ -192,6 +194,27 @@ fn supported_stacks_and_validation() {
     }))
     .unwrap();
     assert!(bad_incl_overlap.addresses().is_err());
+
+    let custom_mark_ok: Config = serde_json::from_value(json!({
+        "auto-redirect": true,
+        "routing-mark": 2026,
+        "auto-redirect-input-mark": 8228
+    }))
+    .unwrap();
+    assert_eq!(custom_mark_ok.auto_redirect_input_mark, 8228);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(custom_mark_ok.addresses().is_ok());
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let same_mark_bad: Config = serde_json::from_value(json!({
+            "auto-redirect": true,
+            "routing-mark": 2026,
+            "auto-redirect-input-mark": 2026
+        }))
+        .unwrap();
+        assert!(same_mark_bad.addresses().is_err());
+    }
 
     for (raw, expected) in [
         ("blackhole", ForwardIcmp::Blackhole),

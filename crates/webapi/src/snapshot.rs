@@ -144,7 +144,11 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 "exclude-uid" => value
                     .as_array()
                     .is_some_and(|ids| ids.iter().all(Value::is_u64)),
-                "mtu" | "routing-mark" | "max-tcp-sessions" | "max-udp-sessions" => value.is_u64(),
+                "mtu"
+                | "routing-mark"
+                | "auto-redirect-input-mark"
+                | "max-tcp-sessions"
+                | "max-udp-sessions" => value.is_u64(),
                 _ => false,
             });
             true

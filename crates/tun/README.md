@@ -23,6 +23,7 @@ proxy:
     exclude-uid: []
     exclude-uid-range: []
     routing-mark: 2026
+    auto-redirect-input-mark: 0x2023
     fullcone: false
     forward-icmp: blackhole
     max-tcp-sessions: 8192
@@ -36,7 +37,10 @@ proxy:
 - `addresses` 是本机接口的 CIDR 地址列表，默认值为 `["172.19.0.1/32"]`。仅手动路由下的 `smoltcp` 可用空列表让外部管理接口地址。
 - `auto-route` 默认 `false`。Linux/Android 使用纯内核 `NETLINK_ROUTE` 策略路由（表 `2026`，优先级 `8795..8801`），无需依赖 `iproute2` 或 `resolvectl` 外部命令：Linux 上启用 `dns.enable` 且检测到 `systemd-resolved` stub（`127.0.0.53`/`127.0.0.54`）时，通过原生 D-Bus 套接字自动在 TUN 上配置非排除对端 DNS、`~.` 与默认路由（含 `systemd-resolved` 重启自愈监听，热重载通过 `TunCache` 复用同一 TUN fd 与 link index，退出时自动 `RevertLink` 回滚）；同时当 `dns.enable && dns.hijack-dns` 开启时，优先级 `8798` 使用 `not dport 53 lookup main suppress_prefixlength 0` 将未打标局域网 `:53` 查询导流进 TUN。macOS 使用 `route` 分裂默认路由；Windows 加载同目录经 SHA-256 校验的官方 Wintun 0.14.1 `wintun.dll`（专用读线程 + 收发各 4 MiB 环形缓冲），并通过 `iphlpapi` 配置分裂默认路由、`SetInterfaceDnsSettings` 与动态 WFP 53 端口防泄漏。所有平台均通过 `Drop` 守卫在服务停止时自动回滚。
 - Linux 对已配置地址族先跳过 TUN 回注流量。IPv4 跳过带 `routing-mark` 的包，仅接管转发、未选源、TUN 网段源地址流量。IPv6 先匹配 TUN 源网段，再用两个 `/1` 跳过其他已选源的本机流量。源网段从 `addresses` 去重生成（`/0` 只取接口 IP），应避免与物理网络重叠。主动绑定其他本机地址的流量和入站回包一样沿用系统路由。独立的 nftables 重定向策略不变。
-- `auto-redirect`（仅 Linux/Android，默认 `false`）：使用纯内核 `NETLINK_NETFILTER`（`nf_tables` 独立表 `inet calibox_auto_redirect`，支持 `NFT_TABLE_F_OWNER` 进程异常退出自动销毁及缺失 `nft_fib_inet` 时显式本机地址排除回退，并实时监听 `NETLINK_ROUTE` 路由变更刷新排除集且保留自定义 `dns.fake-ip` 网段）将 TCP 透明重定向到本地监听器，通过 `SO_ORIGINAL_DST`/`IP6T_SO_ORIGINAL_DST` 还原原始目标并经由 `Handler::open_tcp` 转发（保留取消与源地址 UID）。自动跳过 `routing-mark`、回环/本机/组播、`route-exclude-address`、`exclude-interface`、`exclude-uid`/`exclude-uid-range`，退出时自动删除规则。
+- `auto-redirect`（仅 Linux/Android，默认 `false`）：使用纯内核 `NETLINK_NETFILTER`（`nf_tables` 独立表 `inet calibox_auto_redirect`，支持 `NFT_TABLE_F_OWNER` 进程异常退出自动销毁，自动探针回退 `nft_ct` / `nft_fib_inet`，并实时监听 `NETLINK_ROUTE` 路由变更刷新排除集且保留自定义 `dns.fake-ip` 网段）实现全协议防火墙接管：
+  - `output` 与 `prerouting`（`type nat` `-100`）：将 TCP 透明重定向到本地监听器（`SO_ORIGINAL_DST` 还原目标并经 `Handler::open_tcp` 转发）；启用 `dns.hijack-dns` 且 TUN 配置了接口地址时，在局域网直连网段排除前对端口 53 的 TCP/UDP 执行 `dnat` 至 TUN DNS 对端地址（如 `172.19.0.2:53` / `fd00:19::2:53`），配合策略路由表 `2026` 接管发往局域网网关或容器网桥的 DNS 请求。
+  - `output_udp_icmp`（`type route` `-150`）与 `prerouting_udp_icmp`（`type filter` `-150`）：MarkMode 防火墙打标导流，对非豁免 UDP 与 ICMP/ICMPv6 Echo 请求打上 `auto-redirect-input-mark`（默认 `0x2023`，自动豁免 DHCPv4/v6、非 Echo ICMP/ICMPv6 控制报文如 NDP/MLD/PMTUD 及 `ct direction reply` 入站服务回包）并经策略路由优先级 `8794` 导入 TUN（即使 `auto-route: false` 或套接字显式绑定物理网卡源 IP 也能工作）。
+  - `forward`（`type filter` `-10`）：当开启 `allow-lan` 或配置了 `include-interface` 时显式放行进出 TUN 网卡的转发流量，兼容 Docker 等 `FORWARD policy drop` 宿主环境。
 - `strict-route`（默认 `false`，需配合 `auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
 - `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
 - `exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。

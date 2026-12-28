@@ -74,6 +74,32 @@ pub enum Stack {
     Mixed,
 }
 
+/// Default `fwmark` stamped by `auto-redirect` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
+/// to steer qualifying UDP and ICMP packets into the TUN policy routing table.
+pub const DEFAULT_AUTO_REDIRECT_INPUT_MARK: u32 = 0x2023;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn effective_auto_redirect_marks(
+    routing_mark: u32,
+    input_mark: u32,
+    android: bool,
+) -> ((u32, Option<u32>), (u32, Option<u32>)) {
+    if android {
+        let (out_val, mask) = calibox_transport::net::android_fwmark(routing_mark);
+        let (mut in_val, _) = calibox_transport::net::android_fwmark(input_mark);
+        if in_val == out_val {
+            in_val = if out_val == 0x0100_0000 {
+                0x0200_0000
+            } else {
+                0x0100_0000
+            };
+        }
+        ((out_val, Some(mask)), (in_val, Some(mask)))
+    } else {
+        ((routing_mark, None), (input_mark, None))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -105,6 +131,9 @@ pub struct Config {
     /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
     pub exclude_uid_range: Vec<String>,
     pub routing_mark: u32,
+    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
+    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
+    pub auto_redirect_input_mark: u32,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_descriptor: Option<i32>,
@@ -380,6 +409,7 @@ impl Default for Config {
             exclude_uid: Vec::new(),
             exclude_uid_range: Vec::new(),
             routing_mark: 2026,
+            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
             file_descriptor: None,
             endpoint_independent_nat: false,
             forward_icmp: ForwardIcmp::default(),
