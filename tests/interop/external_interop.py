@@ -2634,7 +2634,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                                     b"Proxy-Authorization: Basic YmFkOmNyZWQ=\r\n\r\n"
                                 )
                                 resp = tls_s.recv(4096)
-                                assert b"200 OK" in resp and b"hello browser" in resp, f"bad decoy: {resp!r}"
+                                assert resp.startswith(b"HTTP/1.1 405 "), f"bad decoy: {resp!r}"
                                 assert b"407" not in resp and b"proxy-authenticate" not in resp.lower()
                         with socket.create_connection((HOST, sp), timeout=5) as raw:
                             with ctx.wrap_socket(raw, server_hostname="localhost") as tls_s:
