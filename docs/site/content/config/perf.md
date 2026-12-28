@@ -412,7 +412,7 @@ perf:
 
 **`tcp-splice`**: `boolean`
 
-转发普通 `DIRECT` TCP 和符合条件的 DirTLS 连接时，是否用 `splice(2)` 由内核直接转发，不把数据拷贝到用户态．默认为 `profile`．
+转发普通 `DIRECT` TCP、SOCKS5 出站、不带 TLS 的 HTTP 出站和符合条件的 DirTLS 连接时，是否用 `splice(2)` 由内核直接转发，不把数据拷贝到用户态．默认为 `profile`．
 
 **`splice-pipe-kb`**: `integer`
 
