@@ -90,6 +90,8 @@ jobs:
           - dns_packet
           - convert_sub
           - proxy_wire
+          - anytls_wire
+          - sudoku_wire
     steps:
       - name: Skip non-matching target on filtered dispatch
         id: filter

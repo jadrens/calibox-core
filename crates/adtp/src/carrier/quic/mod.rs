@@ -336,9 +336,25 @@ impl PacketCarrier for QuicCarrier {
 
 #[doc(hidden)]
 pub(crate) fn fuzz_entry(data: &[u8]) {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::OnceLock;
+
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    static SERVER: OnceLock<server::Server> = OnceLock::new();
+    static CLIENT: OnceLock<client::Client> = OnceLock::new();
+
+    const PSK: [u8; 32] = [0x5A; 32];
+    const DCID: Cid = *b"fuzzdcid";
+
     let _ = packet::is_long(data);
-    let _ = packet::connection_ids_of(data);
+    if let Some((dcid, scid)) = packet::connection_ids_of(data) {
+        assert!(dcid.len() <= 20 && scid.len() <= 20);
+    }
     if let Some(long) = packet::parse_long(data) {
+        assert!(long.dcid.end <= data.len() && long.body.end <= data.len());
+        assert!(long.dcid.len() <= 20);
         let dcid = &data[long.dcid.clone()];
         let keys_c = packet::InitialKeys::client(dcid);
         let _ = keys_c.open(data, long.body.clone());
@@ -346,8 +362,10 @@ pub(crate) fn fuzz_entry(data: &[u8]) {
         let _ = keys_s.open(data, long.body);
     }
     for f in packet::frames(data).take(64) {
-        if f.is_none() {
-            break;
+        match f {
+            Some(packet::Frame::Crypto(_, slice)) => assert!(slice.len() <= data.len()),
+            Some(_) => {}
+            None => break,
         }
     }
     let mut cs = crypto_stream::CryptoStream::default();
@@ -359,13 +377,96 @@ pub(crate) fn fuzz_entry(data: &[u8]) {
         let _ = tls::ServerHello::parse(data.to_vec());
     }
 
-    let veil = veil::Veil::new(&[0x5A; 32], true);
+    let proof = proof::Proof::new(&PSK);
+    let now = proof::Ticks(1 << 30);
+    if let Ok(cid) = Cid::try_from(&data[..data.len().min(CID)]) {
+        let _ = proof.read(&cid, now);
+    }
+    let mut rng = StdRng::seed_from_u64(u64::from_le_bytes(
+        data.get(..8)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 8]),
+    ));
+    let minted = proof.mint(now, &mut rng);
+    assert_eq!(proof.read(&minted, now), Some(now));
+
+    let veil_s = veil::Veil::new(&PSK, true);
+    let veil_c = veil::Veil::new(&PSK, false);
     let mut scratch = data.to_vec();
-    let _ = veil.open(b"fuzzdcid", &mut scratch);
+    if let Some(r) = veil_s.open(&DCID, &mut scratch) {
+        assert!(r.end <= scratch.len());
+    }
     let mut scratch2 = data.to_vec();
-    let _ = veil.unhide(b"fuzzdcid", &mut scratch2);
+    if let Some(r) = veil_s.unhide(&DCID, &mut scratch2) {
+        assert!(r.end <= scratch2.len());
+    }
     let mut scratch3 = data.to_vec();
-    let _ = veil.open_short(&mut scratch3, CID);
+    if let Some(short) = veil_s.open_short(&mut scratch3, CID) {
+        let r = match short {
+            veil::Short::Data(r) | veil::Short::Sealed(r) => r,
+        };
+        assert!(r.end <= scratch3.len());
+    }
+
+    let sample = &data[..data.len().min(256)];
+    let mut sealed = veil_c.seal(&DCID, sample);
+    let opened = veil_s
+        .open(&DCID, &mut sealed)
+        .expect("sealed veil packet must open");
+    assert_eq!(&sealed[opened], sample);
+
+    let mut hidden = veil_c.hide(&DCID, sample);
+    let unhidden = veil_s
+        .unhide(&DCID, &mut hidden)
+        .expect("hidden veil packet must unhide");
+    assert_eq!(&hidden[unhidden], sample);
+
+    let mut short_sealed = Vec::new();
+    veil_c.put_sealed(&mut short_sealed, &DCID, &[], sample, 0);
+    match veil_s.open_short(&mut short_sealed, CID) {
+        Some(veil::Short::Sealed(r)) => assert_eq!(&short_sealed[r], sample),
+        other => panic!("expected Short::Sealed roundtrip, got {other:?}"),
+    }
+    if sample.len() >= veil::MIN_DATA {
+        let mut short_data = Vec::new();
+        veil_c.put_data(&mut short_data, &DCID, sample);
+        match veil_s.open_short(&mut short_data, CID) {
+            Some(veil::Short::Data(r)) => assert_eq!(&short_data[r], sample),
+            other => panic!("expected Short::Data roundtrip, got {other:?}"),
+        }
+    }
+
+    let mut frame_buf = Vec::new();
+    packet::crypto_frame(&mut frame_buf, 0, sample);
+    let keys = packet::InitialKeys::client(&DCID);
+    let mut initial = Vec::new();
+    keys.seal(&mut initial, &DCID, &[], 1, 1, &frame_buf);
+    let long = packet::parse_long(&initial).expect("sealed initial must parse");
+    let (pn, opened_frames) = keys
+        .open(&initial, long.body)
+        .expect("sealed initial must open");
+    assert_eq!(pn, 1);
+    assert_eq!(opened_frames, frame_buf);
+    assert_eq!(
+        packet::frames(&opened_frames).next(),
+        Some(Some(packet::Frame::Crypto(0, sample)))
+    );
+
+    let server = SERVER.get_or_init(|| server::Server::new(&[PSK]));
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+    let mut srv_buf = data[..data.len().min(4096)].to_vec();
+    if let server::Arrival::Ours {
+        packet: Some(r), ..
+    } = server.accept(&mut srv_buf, peer)
+    {
+        assert!(r.end <= srv_buf.len());
+    }
+
+    let client = CLIENT.get_or_init(|| client::Client::new(&PSK, "example.com", false));
+    let mut cli_buf = data[..data.len().min(4096)].to_vec();
+    if let Some((Some(r), _)) = client.accept(&mut cli_buf, peer.ip()) {
+        assert!(r.end <= cli_buf.len());
+    }
 
     if data.len() <= 4096 {
         let _ = shape::Shape::read(&[data.to_vec()], &[0x42; CID]);

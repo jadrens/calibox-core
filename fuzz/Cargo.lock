@@ -366,6 +366,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-anytls"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "bytes",
+ "calibox-transport",
+ "md-5",
+ "parking_lot 0.12.5",
+ "rand 0.8.8",
+ "rustls",
+ "serde",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "webpki-roots",
+ "x509-parser",
+]
+
+[[package]]
 name = "calibox-chrome-quic"
 version = "0.1.0"
 dependencies = [
@@ -380,6 +404,7 @@ name = "calibox-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "calibox-dns",
  "calibox-group",
  "calibox-mitm",
@@ -390,7 +415,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -468,6 +495,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "calibox-adtp",
+ "calibox-anytls",
  "calibox-convert",
  "calibox-dirtls",
  "calibox-dns",
@@ -478,6 +506,7 @@ dependencies = [
  "calibox-route",
  "calibox-sniffer",
  "calibox-ss",
+ "calibox-sudoku",
  "calibox-tun",
  "libfuzzer-sys",
 ]
@@ -686,6 +715,46 @@ dependencies = [
  "subtle",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "calibox-sudoku"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "calibox-chrome-quic",
+ "calibox-transport",
+ "futures-util",
+ "hkdf",
+ "hmac",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.12.5",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shake",
+ "shaped-rustls",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
+ "x25519-dalek",
+ "x509-parser",
+ "xray-h3",
+ "xray-h3-quinn",
+ "xray-quinn",
+ "xray-quinn-proto",
 ]
 
 [[package]]

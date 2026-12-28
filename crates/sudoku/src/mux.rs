@@ -1335,3 +1335,59 @@ impl ServerMuxDatagrams {
         self.sess.queue_datagram(self.id, &msg)
     }
 }
+
+#[doc(hidden)]
+pub(crate) fn fuzz_frames(data: &[u8]) {
+    let origin = Instant::now();
+    let now_ns = MuxSession::INITIAL_OFFSET_NS;
+    let (accept_tx, _accept_rx) = mpsc::channel(ACCEPT_BACKLOG);
+    let sess = Arc::new(MuxSession {
+        origin,
+        client: false,
+        state: Mutex::new(SessionState {
+            streams: HashMap::new(),
+            ready_queue: VecDeque::new(),
+            urgent: Vec::with_capacity(256),
+            next_id: 2,
+            err: None,
+            retired: false,
+            empty_since_ns: now_ns,
+        }),
+        writer_wake: Notify::new(),
+        done_notify: Notify::new(),
+        closed_flag: AtomicBool::new(false),
+        rtt_ns: AtomicI64::new(0),
+        last_recv_ns: AtomicI64::new(now_ns),
+        pinged_ns: AtomicI64::new(0),
+        busy: AtomicBool::new(false),
+        closing_ping_ns: AtomicI64::new(0),
+        opened_total: AtomicU64::new(0),
+    });
+
+    let accept_tx = Some(accept_tx);
+    let mut rest = data;
+    for _ in 0..64 {
+        if rest.len() < HEADER_SIZE {
+            break;
+        }
+        let typ = rest[0];
+        let id = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]);
+        let len = u16::from_be_bytes([rest[5], rest[6]]) as usize;
+        if len > MAX_PAYLOAD || rest.len() < HEADER_SIZE + len {
+            break;
+        }
+        let payload = &rest[HEADER_SIZE..HEADER_SIZE + len];
+
+        let mut re = Vec::with_capacity(HEADER_SIZE + len);
+        append_frame(&mut re, typ, id, payload, &[]);
+        assert_eq!(re.as_slice(), &rest[..HEADER_SIZE + len]);
+
+        if sess
+            .handle_frame(typ, id, payload, now_ns, &accept_tx)
+            .is_err()
+        {
+            break;
+        }
+        rest = &rest[HEADER_SIZE + len..];
+    }
+}
