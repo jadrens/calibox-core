@@ -36,7 +36,7 @@ config:
   #   tcp-cc: error                              # error | kernel-default．默认：同 default
   # updates:
   #   core:                                      # 内核本身．各更新源默认：不更新
-  #     url: 'https://example.org/calibox-core'  # HTTPS，或回环地址上的 HTTP．必填
+  #     url: 'https://example.org/calibox-core'  # HTTPS．必填
   #     interval: 24h                            # 1s-365d 或秒数，0 为从不自动更新．默认：24h
   #   geoip:                                     # geoip.dat．字段同 core
   #     url: 'https://example.org/GeoIP.dat'
@@ -274,7 +274,7 @@ config:
 
 `data-dir` 中没有某个规则数据库时，使用内核程序所在目录中的同名文件．更新总是写入 `data-dir`．
 
-- `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，不能包含用户名或密码．最多跟随 10 次重定向．
+- `url`：必填．只允许 HTTPS（包括所有重定向目标），不能包含用户名或密码．最多跟随 10 次重定向．
 - `interval`：该更新源的更新间隔．默认为 `24h`，`0` 表示从不自动更新，此时仍可通过 API 手动更新．取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
 
 数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．

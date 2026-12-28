@@ -207,7 +207,7 @@ config:                                         # 内核全局运行参数
   #   tcp-cc: kernel-default                    # error | kernel-default
   # updates:                                    # [可选] 在线更新源，按 interval 在后台自动更新
   #   core:                                     # [可选] 内核二进制更新源 [替换 /usr/local/bin 等系统目录二进制需对应写权限或 root]
-  #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS 或回环 HTTP）
+  #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS）
   #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，0 为从不自动更新，默认 24h）
   #   geoip:                                    # [可选] GeoIP 数据库更新源（写入 data-dir，更新后自动重新载入规则）
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat 下载 URL

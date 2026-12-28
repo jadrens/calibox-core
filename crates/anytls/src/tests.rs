@@ -764,3 +764,400 @@ async fn b3_slow_target_and_concurrent_syns_preserve_session_while_dead_link_swi
         "dead session must be closed and replaced by a new underlying dial"
     );
 }
+
+struct DuplexEchoHandler;
+
+#[async_trait]
+impl Handler for DuplexEchoHandler {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = server.read(&mut buf).await {
+                if n == 0 || server.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Box::new(client))
+    }
+
+    async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn authenticated_sessions_exceed_handshake_cap_and_accept_new_connections() {
+    let (server_tls, ca_pem) = generate_self_signed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let inbound = Inbound {
+        users: vec![User {
+            name: None,
+            password: "secret".into(),
+        }],
+        tls: Some(server_tls),
+        padding_scheme: None,
+        fallback: None,
+        fallback_for_alpn: None,
+        allow_udp: false,
+        tfo: Default::default(),
+        congestion: None,
+    };
+    tokio::spawn(
+        prepare_with_listener(
+            listener,
+            "anytls-many".into(),
+            inbound,
+            Arc::new(DuplexEchoHandler),
+        )
+        .unwrap(),
+    );
+
+    let make_outbound = || {
+        Outbound::new(Proxy {
+            server: "127.0.0.1".into(),
+            port: listen_addr.port(),
+            password: "secret".into(),
+            tls: ClientTls {
+                server_name: Some("localhost".into()),
+                alpn: Some(vec!["h2".into()]),
+                ca: Some(ca_pem.lines().map(String::from).collect()),
+                ..Default::default()
+            },
+            idle_session_check_interval: None,
+            idle_session_timeout: None,
+            min_idle_session: 0,
+            client_metadata: None,
+            disable_reuse: true,
+            allow_udp: false,
+            tfo: Default::default(),
+            happy_eyeballs: Default::default(),
+            congestion: None,
+        })
+        .unwrap()
+    };
+
+    let out = Arc::new(make_outbound());
+    let mut active_streams: Vec<Stream> = Vec::with_capacity(600);
+    for batch in 0..10 {
+        let mut set = tokio::task::JoinSet::new();
+        for idx in 0..60 {
+            let out = Arc::clone(&out);
+            let n = batch * 60 + idx;
+            set.spawn(async move {
+                let mut stream = out
+                    .connect(Flow::new(
+                        Target::new("127.0.0.1", 8080),
+                        Origin::new("test", "127.0.0.1:10000".parse().unwrap()),
+                    ))
+                    .await
+                    .unwrap();
+                let msg = format!("ok-{n:03}");
+                stream.write_all(msg.as_bytes()).await.unwrap();
+                let mut reply = vec![0u8; msg.len()];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, msg.as_bytes());
+                stream
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            active_streams.push(res.unwrap());
+        }
+    }
+    assert_eq!(active_streams.len(), 600);
+
+    // With 600 authenticated connections still open, connection #601 must succeed.
+    let mut extra = out
+        .connect(Flow::new(
+            Target::new("127.0.0.1", 8080),
+            Origin::new("test", "127.0.0.1:10001".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    extra.write_all(b"conn-601").await.unwrap();
+    let mut buf = [0u8; 8];
+    extra.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"conn-601");
+    drop(extra);
+    drop(active_streams);
+}
+
+#[tokio::test]
+async fn stalled_handshakes_cap_at_512_reject_excess_and_recover_when_released() {
+    use crate::inbound::HANDSHAKE_CONCURRENCY_LIMIT;
+
+    let (server_tls, ca_pem) = generate_self_signed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let inbound = Inbound {
+        users: vec![User {
+            name: None,
+            password: "secret".into(),
+        }],
+        tls: Some(server_tls),
+        padding_scheme: None,
+        fallback: None,
+        fallback_for_alpn: None,
+        allow_udp: false,
+        tfo: Default::default(),
+        congestion: None,
+    };
+    tokio::spawn(
+        prepare_with_listener(
+            listener,
+            "anytls-cap".into(),
+            inbound,
+            Arc::new(DuplexEchoHandler),
+        )
+        .unwrap(),
+    );
+
+    let mut stalled = Vec::with_capacity(HANDSHAKE_CONCURRENCY_LIMIT);
+    for _ in 0..HANDSHAKE_CONCURRENCY_LIMIT {
+        stalled.push(TcpStream::connect(listen_addr).await.unwrap());
+    }
+
+    // Wait briefly for the accept loop to dequeue all 512 sockets into `handle_connection`,
+    // then confirm the 513th TCP socket is immediately closed by the server.
+    let mut rejected = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut excess = TcpStream::connect(listen_addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(100), excess.read(&mut byte)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                rejected = true;
+                break;
+            }
+            Err(_) => drop(excess),
+            Ok(Ok(_)) => panic!("unexpected data from unauthenticated server"),
+        }
+    }
+    assert!(
+        rejected,
+        "connection beyond 512 stalled handshakes must be closed"
+    );
+
+    let out = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port: listen_addr.port(),
+        password: "secret".into(),
+        tls: ClientTls {
+            server_name: Some("localhost".into()),
+            alpn: Some(vec!["h2".into()]),
+            ca: Some(ca_pem.lines().map(String::from).collect()),
+            ..Default::default()
+        },
+        idle_session_check_interval: None,
+        idle_session_timeout: None,
+        min_idle_session: 0,
+        client_metadata: None,
+        disable_reuse: true,
+        allow_udp: false,
+        tfo: Default::default(),
+        happy_eyeballs: Default::default(),
+        congestion: None,
+    })
+    .unwrap();
+
+    assert!(
+        out.connect(Flow::new(
+            Target::new("127.0.0.1", 8080),
+            Origin::new("test", "127.0.0.1:10002".parse().unwrap()),
+        ))
+        .await
+        .is_err()
+    );
+
+    // Release the 512 stalled handshakes and verify new connections recover.
+    drop(stalled);
+    let mut recovered = None;
+    for _ in 0..40 {
+        if let Ok(s) = out
+            .connect(Flow::new(
+                Target::new("127.0.0.1", 8080),
+                Origin::new("test", "127.0.0.1:10003".parse().unwrap()),
+            ))
+            .await
+        {
+            recovered = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let mut stream = recovered.expect("inbound must recover after stalled handshakes close");
+    stream.write_all(b"recovered-ok").await.unwrap();
+    let mut reply = [0u8; 12];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"recovered-ok");
+}
+
+#[tokio::test]
+async fn inbound_accept_loop_survives_transient_listener_errors() {
+    use crate::inbound::prepare_with_accept;
+
+    let (server_tls, ca_pem) = generate_self_signed();
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let listen_addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = Arc::clone(&calls);
+    let listener_cl = Arc::clone(&listener);
+
+    let inbound = Inbound {
+        users: vec![User {
+            name: None,
+            password: "secret".into(),
+        }],
+        tls: Some(server_tls),
+        padding_scheme: None,
+        fallback: None,
+        fallback_for_alpn: None,
+        allow_udp: false,
+        tfo: Default::default(),
+        congestion: None,
+    };
+
+    let server_fut = prepare_with_accept(
+        move || {
+            let step = calls_cl.fetch_add(1, Ordering::SeqCst);
+            let listener = Arc::clone(&listener_cl);
+            async move {
+                match step {
+                    0 => Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "simulated peer abort",
+                    )),
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "simulated accept timeout",
+                    )),
+                    _ => listener.accept().await,
+                }
+            }
+        },
+        "anytls-err".into(),
+        inbound,
+        Arc::new(DuplexEchoHandler),
+    )
+    .unwrap();
+    let server_task = tokio::spawn(server_fut);
+
+    let out = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port: listen_addr.port(),
+        password: "secret".into(),
+        tls: ClientTls {
+            server_name: Some("localhost".into()),
+            alpn: Some(vec!["h2".into()]),
+            ca: Some(ca_pem.lines().map(String::from).collect()),
+            ..Default::default()
+        },
+        idle_session_check_interval: None,
+        idle_session_timeout: None,
+        min_idle_session: 0,
+        client_metadata: None,
+        disable_reuse: true,
+        allow_udp: false,
+        tfo: Default::default(),
+        happy_eyeballs: Default::default(),
+        congestion: None,
+    })
+    .unwrap();
+
+    let mut stream = out
+        .connect(Flow::new(
+            Target::new("127.0.0.1", 8080),
+            Origin::new("test", "127.0.0.1:10004".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    stream.write_all(b"still-running").await.unwrap();
+    let mut reply = [0u8; 13];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"still-running");
+    assert!(calls.load(Ordering::SeqCst) >= 3);
+    assert!(!server_task.is_finished());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn oversized_padding_scheme_from_server_closes_session_without_applying() {
+    use crate::frame::{
+        CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME,
+        format_settings,
+    };
+    use crate::padding::SharedPadding;
+    use crate::session::Session;
+
+    for bad_scheme in [
+        "stop=4\n1=2147483647-2147483647\n".to_owned(),
+        format!(
+            "stop=4\n1={}\n",
+            std::iter::repeat_n("65535", 5)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        let (c_raw, mut s_raw) = tokio::io::duplex(65536);
+        let shared_padding = SharedPadding::default();
+        let initial_md5 = shared_padding.current().md5_hex().to_owned();
+        let sess = Session::new_client(1, Box::new(c_raw), "pw", "test/1", shared_padding.clone())
+            .await
+            .unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut hdr = [0u8; 34];
+            s_raw.read_exact(&mut hdr).await.unwrap();
+            let pad0 = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+            if pad0 > 0 {
+                let mut skip = vec![0u8; pad0];
+                s_raw.read_exact(&mut skip).await.unwrap();
+            }
+            while let Ok(Some(f)) = read_frame(&mut s_raw).await {
+                match f.cmd {
+                    CMD_SETTINGS => {
+                        let mut rep = Vec::new();
+                        let ss = format_settings(&[("v", "2")]);
+                        encode_frame(&mut rep, CMD_SERVER_SETTINGS, 0, &ss);
+                        s_raw.write_all(&rep).await.unwrap();
+                    }
+                    CMD_SYN => {
+                        let mut rep = Vec::new();
+                        encode_frame(&mut rep, CMD_SYNACK, f.stream_id, &[]);
+                        encode_frame(
+                            &mut rep,
+                            CMD_UPDATE_PADDING_SCHEME,
+                            0,
+                            bad_scheme.as_bytes(),
+                        );
+                        s_raw.write_all(&rep).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // Keep server end open briefly so only client-initiated close can end the session.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut stream = sess
+            .open_stream(&Target::new("127.0.0.1", 80), None)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("session must close promptly after invalid padding update");
+        assert!(matches!(read_res, Ok(0) | Err(_)));
+        assert!(sess.is_closed());
+        assert_eq!(shared_padding.current().md5_hex(), initial_md5);
+        assert!(
+            sess.open_stream(&Target::new("127.0.0.1", 80), None)
+                .await
+                .is_err()
+        );
+        srv.abort();
+    }
+}

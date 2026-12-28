@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
-use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -556,6 +555,10 @@ fn build_client(resolver: Option<&calibox_dns::Resolver>) -> Result<Client> {
     if let Some(resolver) = resolver {
         builder = builder.dns_resolver(Arc::new(UpdateDnsResolver(resolver.clone())));
     }
+    #[cfg(test)]
+    {
+        builder = builder.add_root_certificate(tests::test_ca_cert());
+    }
     builder.build().context("build http client")
 }
 
@@ -564,28 +567,15 @@ fn validate_url(raw: &str) -> Result<Url> {
     if !url.username().is_empty() || url.password().is_some() {
         bail!("credentials in update url are not allowed");
     }
-    let host = url
-        .host_str()
+    url.host_str()
         .filter(|h| !h.is_empty())
         .context("update url missing host")?;
 
     match url.scheme() {
         "https" => Ok(url),
-        "http" if is_loopback_host(host) => Ok(url),
-        "http" => bail!("plain http is only allowed for loopback hosts"),
+        "http" => bail!("plain http is not allowed for updates"),
         scheme => bail!("unsupported url scheme: {scheme}"),
     }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    stripped
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 async fn download(
@@ -602,6 +592,7 @@ async fn download(
         .send()
         .await
         .context("send download request")?;
+    validate_url(resp.url().as_str())?;
     let status = resp.status();
     if !status.is_success() {
         bail!("download failed with status {status}");
@@ -1091,11 +1082,52 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::Cursor;
-    use std::sync::Arc;
+    use std::net::IpAddr;
+    use std::sync::{Arc, OnceLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
+
+    fn test_tls() -> &'static (Vec<u8>, Arc<rustls::ServerConfig>) {
+        static TLS: OnceLock<(Vec<u8>, Arc<rustls::ServerConfig>)> = OnceLock::new();
+        TLS.get_or_init(|| {
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+            ];
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let leaf_params = rcgen::CertificateParams::new(vec![
+                "127.0.0.1".into(),
+                "localhost".into(),
+                "update.invalid".into(),
+            ])
+            .unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+            );
+            let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_cert.der().clone()], key_der)
+                .unwrap();
+            (ca_cert.der().to_vec(), Arc::new(server_cfg))
+        })
+    }
+
+    pub(super) fn test_ca_cert() -> reqwest::Certificate {
+        reqwest::Certificate::from_der(&test_tls().0).unwrap()
+    }
 
     #[derive(Clone)]
     struct MockResp {
@@ -1107,11 +1139,16 @@ mod tests {
     async fn spawn_server(routes: HashMap<String, MockResp>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::clone(&test_tls().1));
         let routes = Arc::new(routes);
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            while let Ok((tcp, _)) = listener.accept().await {
                 let routes = Arc::clone(&routes);
+                let acceptor = acceptor.clone();
                 tokio::spawn(async move {
+                    let Ok(mut sock) = acceptor.accept(tcp).await else {
+                        return;
+                    };
                     let mut buf = [0u8; 2048];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
@@ -1136,10 +1173,11 @@ mod tests {
                     head.push_str("\r\n");
                     let _ = sock.write_all(head.as_bytes()).await;
                     let _ = sock.write_all(&resp.body).await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
-        format!("http://{addr}")
+        format!("https://{addr}")
     }
 
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1171,9 +1209,9 @@ mod tests {
     #[test]
     fn url_validation() {
         assert!(validate_url("https://example.com/core.bin").is_ok());
-        assert!(validate_url("http://127.0.0.1:8080/a").is_ok());
-        assert!(validate_url("http://[::1]:8080/a").is_ok());
-        assert!(validate_url("http://localhost:8080/a").is_ok());
+        assert!(validate_url("http://127.0.0.1:8080/a").is_err());
+        assert!(validate_url("http://[::1]:8080/a").is_err());
+        assert!(validate_url("http://localhost:8080/a").is_err());
 
         assert!(validate_url("http://example.com/a").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
@@ -1195,7 +1233,15 @@ mod tests {
             "/bad-redirect".into(),
             MockResp {
                 status: "302 Found",
-                headers: vec![("Location", "http://example.com/evil".into())],
+                headers: vec![("Location", "http://example.com/file".into())],
+                body: vec![],
+            },
+        );
+        routes.insert(
+            "/loopback-http-redirect".into(),
+            MockResp {
+                status: "302 Found",
+                headers: vec![("Location", "http://127.0.0.1:8080/real".into())],
                 body: vec![],
             },
         );
@@ -1208,6 +1254,7 @@ mod tests {
             },
         );
         let base = spawn_server(routes).await;
+        let port = Url::parse(&base).unwrap().port().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let client = build_client(None).unwrap();
 
@@ -1220,15 +1267,23 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(downloaded.path()).unwrap(), b"hello");
 
-        let bad_redir = Artifact {
-            url: format!("{base}/bad-redirect"),
-            ..Default::default()
-        };
-        assert!(
-            download(&client, &bad_redir, 1024, dir.path(), None)
-                .await
-                .is_err()
-        );
+        for rejected_url in [
+            format!("http://127.0.0.1:{port}/real"),
+            format!("http://localhost:{port}/real"),
+            format!("{base}/bad-redirect"),
+            format!("{base}/loopback-http-redirect"),
+        ] {
+            let item = Artifact {
+                url: rejected_url.clone(),
+                ..Default::default()
+            };
+            assert!(
+                download(&client, &item, 1024, dir.path(), None)
+                    .await
+                    .is_err(),
+                "expected failure for {rejected_url}"
+            );
+        }
 
         let too_big = Artifact {
             url: format!("{base}/real"),
@@ -1920,9 +1975,6 @@ mod tests {
         );
         let base = spawn_server(routes).await;
         let port = Url::parse(&base).unwrap().port().unwrap();
-        // `localhost` is exempt from HTTPS requirement as loopback, or use resolved IP;
-        // use an explicit non-loopback domain mapped to 127.0.0.1 won't pass http check,
-        // so test UpdateDnsResolver directly through reqwest::dns::Resolve on `update.invalid`.
         let client = build_client(Some(&resolver)).unwrap();
         let resolve = UpdateDnsResolver(resolver.clone());
         let resolved: Vec<std::net::SocketAddr> =
@@ -1933,7 +1985,7 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         let body = client
-            .get(format!("http://127.0.0.1:{port}/payload"))
+            .get(format!("https://update.invalid:{port}/payload"))
             .send()
             .await
             .unwrap()

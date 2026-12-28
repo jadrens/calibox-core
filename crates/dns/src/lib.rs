@@ -31,6 +31,28 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) fn validate_dns_wire_counts(raw: &[u8]) -> Result<()> {
+    ensure!(raw.len() >= 12, "truncated DNS header");
+    let qd = usize::from(u16::from_be_bytes([raw[4], raw[5]]));
+    let an = usize::from(u16::from_be_bytes([raw[6], raw[7]]));
+    let ns = usize::from(u16::from_be_bytes([raw[8], raw[9]]));
+    let ar = usize::from(u16::from_be_bytes([raw[10], raw[11]]));
+    let rr_total = an.saturating_add(ns).saturating_add(ar);
+    let min_bytes = 12usize
+        .saturating_add(qd.saturating_mul(5))
+        .saturating_add(rr_total.saturating_mul(11));
+    ensure!(
+        min_bytes <= raw.len(),
+        "DNS header record counts exceed packet length"
+    );
+    Ok(())
+}
+
+pub(crate) fn decode_dns_message(raw: &[u8]) -> Result<hickory_proto::op::Message> {
+    validate_dns_wire_counts(raw)?;
+    hickory_proto::op::Message::from_vec(raw).context("decode DNS message")
+}
+
 /// How the servers of one list (`ns`, `base-ns`, `proxy-ns` or `update-ns`) are queried.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1504,12 +1526,11 @@ mod tests {
 #[doc(hidden)]
 pub mod fuzz {
     use super::*;
-    use hickory_proto::op::Message;
     use std::time::Duration;
 
     pub fn fuzz_wire(data: &[u8]) {
         let _ = server::failure_response(data);
-        if let Ok(msg) = Message::from_vec(data) {
+        if let Ok(msg) = decode_dns_message(data) {
             for strategy in [
                 DnsLabStrategy::DeepPointerChain,
                 DnsLabStrategy::ForwardPointer,
@@ -1529,7 +1550,7 @@ pub mod fuzz {
                     ..DnsLabConfig::default()
                 };
                 if let Ok(wire) = build_lab_dns_query(&msg, &cfg) {
-                    let _ = Message::from_vec(&wire);
+                    let _ = decode_dns_message(&wire);
                 }
             }
         }

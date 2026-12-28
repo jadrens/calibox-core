@@ -205,7 +205,7 @@ config:                                         # Global core runtime parameters
   #   tcp-cc: kernel-default                    # error | kernel-default
   # updates:                                    # [optional] Online update sources, updated in the background every interval
   #   core:                                     # [optional] Core binary update source [replacing a binary in system dirs such as /usr/local/bin needs write permission or root]
-  #     url: 'https://updates.example.org/calibox-core' # Core binary download URL (HTTPS or loopback HTTP only)
+  #     url: 'https://updates.example.org/calibox-core' # Core binary download URL (HTTPS only)
   #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
   #   geoip:                                    # [optional] GeoIP database update source (written to data-dir; rules reload after an update)
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat download URL

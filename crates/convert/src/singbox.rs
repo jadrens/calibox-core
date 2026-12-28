@@ -201,7 +201,7 @@ fn convert_outbound(
             vless_transport(src, &mut p)?;
             if let Some(tls) = tls {
                 p.insert("tls".to_owned(), json!(true));
-                tls_options(tls, "ca-file", &mut p, tag, b);
+                tls_options(tls, &mut p, tag, b);
                 let reality =
                     object(tls, "reality").filter(|r| yaml_bool(r.get("enabled")) == Some(true));
                 if let Some(reality) = reality {
@@ -215,8 +215,18 @@ fn convert_outbound(
         "shadowsocks" => {
             copy(src, "method", &mut p, "cipher");
             copy(src, "password", &mut p, "password");
-            copy(src, "plugin", &mut p, "plugin");
-            copy(src, "plugin_opts", &mut p, "plugin-opts");
+            if let Some(plugin) = text(src, "plugin").map(str::trim).filter(|s| !s.is_empty()) {
+                let builtin = matches!(
+                    plugin.to_ascii_lowercase().as_str(),
+                    "obfs" | "simple-obfs" | "obfs-local" | "v2ray-plugin"
+                );
+                if builtin {
+                    p.insert("plugin".to_owned(), json!(plugin));
+                    copy(src, "plugin_opts", &mut p, "plugin-opts");
+                } else {
+                    return Err(format!("unsupported external plugin {plugin}"));
+                }
+            }
             match src.get("udp_over_tcp") {
                 Some(Value::Object(uot)) if yaml_bool(uot.get("enabled")) == Some(true) => {
                     p.insert("udp-over-tcp".to_owned(), json!(true));
@@ -244,7 +254,7 @@ fn convert_outbound(
                 p.insert("obfs".to_owned(), json!(kind));
                 copy(obfs, "password", &mut p, "obfs-password");
             }
-            tls_options(tls.ok_or("TLS is not enabled")?, "ca", &mut p, tag, b);
+            tls_options(tls.ok_or("TLS is not enabled")?, &mut p, tag, b);
         }
         "anytls" => {
             copy(src, "password", &mut p, "password");
@@ -265,7 +275,7 @@ fn convert_outbound(
                 }
             }
             let tls_src = tls.ok_or("TLS is not enabled")?;
-            tls_options(tls_src, "ca", &mut p, tag, b);
+            tls_options(tls_src, &mut p, tag, b);
             copy(tls_src, "disable_sni", &mut p, "disable-sni");
         }
         "tuic" => {
@@ -309,7 +319,7 @@ fn convert_outbound(
                 "disable-mtu-discovery",
             );
             let tls_src = tls.ok_or("TLS is not enabled")?;
-            tls_options(tls_src, "ca", &mut p, tag, b);
+            tls_options(tls_src, &mut p, tag, b);
             if !p.contains_key("alpn") {
                 p.insert("alpn".to_owned(), json!([]));
             }
@@ -327,7 +337,7 @@ fn convert_outbound(
                 }
                 if let Some(tls) = tls {
                     p.insert("tls".to_owned(), json!(true));
-                    tls_options(tls, "ca-file", &mut p, tag, b);
+                    tls_options(tls, &mut p, tag, b);
                 }
             }
         }
@@ -344,11 +354,15 @@ fn convert_outbound(
     Ok(p)
 }
 
-fn tls_options(tls: &Object, ca_key: &str, p: &mut Object, tag: &str, b: &Builder<'_>) {
+fn tls_options(tls: &Object, p: &mut Object, tag: &str, b: &Builder<'_>) {
     copy(tls, "server_name", p, "servername");
     copy(tls, "server_name", p, "sni");
     copy(tls, "insecure", p, "skip-cert-verify");
-    copy(tls, "certificate_path", p, ca_key);
+    if tls.get("certificate_path").is_some_and(is_set) {
+        b.warn(format!(
+            "proxy {tag:?}: ignored certificate_path in subscription"
+        ));
+    }
     let alpn = list(tls.get("alpn"));
     if !alpn.is_empty() {
         p.insert("alpn".to_owned(), json!(alpn));
@@ -369,24 +383,39 @@ fn tls_options(tls: &Object, ca_key: &str, p: &mut Object, tag: &str, b: &Builde
             p.insert("ech-config".to_owned(), json!(config));
         }
     }
+    if let Some(inline_ca) = inline_pem_from_value(tls.get("certificate")) {
+        p.insert("ca".to_owned(), json!(inline_ca));
+    } else if tls.get("certificate").is_some_and(is_set) {
+        b.warn(format!("proxy {tag:?}: ignored TLS option certificate"));
+    }
     for key in [
-        "certificate",
         "certificate_sha256",
         "certificate_public_key_sha256",
         "client_certificate",
         "client_certificate_path",
+        "client_key",
+        "client_key_path",
         "disable_sni",
     ] {
-        if key == "disable_sni" && text(p, "type") == Some("tuic") {
-            continue;
-        }
-        if key == "disable_sni" && text(p, "type") == Some("anytls") {
+        if key == "disable_sni" && matches!(text(p, "type"), Some("tuic" | "anytls")) {
             continue;
         }
         if tls.get(key).is_some_and(is_set) {
             b.warn(format!("proxy {tag:?}: ignored TLS option {key}"));
         }
     }
+}
+
+fn inline_pem_from_value(val: Option<&Value>) -> Option<String> {
+    let lines = list(val);
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    joined
+        .trim_start()
+        .starts_with("-----BEGIN ")
+        .then_some(joined)
 }
 
 fn vless_transport(src: &Object, p: &mut Object) -> Result<(), String> {
