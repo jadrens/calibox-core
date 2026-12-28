@@ -478,24 +478,24 @@ async fn handle_uni_stream(
                 return Ok(());
             }
             let (uuid, received_token) = parse_authenticate_body(&body);
-            let Some(user) = state.users.get(&uuid) else {
-                let _ = auth_tx.send(AuthStatus::Failed);
-                conn.close(ERROR_AUTH_FAILED.into(), b"unknown user");
-                bail!("unknown tuic uuid: {uuid}");
+            let (user_opt, derive_uuid, derive_pw) = match state.users.get(&uuid) {
+                Some(user) => (Some(user), user.uuid, user.password.as_str()),
+                None => (None, uuid, ""),
             };
-            let expected = match derive_auth_token(&conn, &user.uuid, &user.password) {
+            let expected = match derive_auth_token(&conn, &derive_uuid, derive_pw) {
                 Ok(expected) => expected,
                 Err(error) => {
                     let _ = auth_tx.send(AuthStatus::Failed);
-                    conn.close(ERROR_AUTH_FAILED.into(), b"auth error");
+                    conn.close(ERROR_AUTH_FAILED.into(), b"authentication failed");
                     return Err(error);
                 }
             };
-            if !verify_auth_token(&expected, &received_token) {
+            let token_ok = verify_auth_token(&expected, &received_token);
+            let Some(user) = user_opt.filter(|_| token_ok) else {
                 let _ = auth_tx.send(AuthStatus::Failed);
-                conn.close(ERROR_AUTH_FAILED.into(), b"invalid token");
-                bail!("tuic auth token mismatch for uuid {uuid}");
-            }
+                conn.close(ERROR_AUTH_FAILED.into(), b"authentication failed");
+                bail!("tuic authentication failed");
+            };
             let _ = auth_tx.send(AuthStatus::Authenticated(user.index));
             Ok(())
         }

@@ -1529,6 +1529,7 @@ impl PrepareStatsOverrides {
 
 #[derive(Clone, Debug)]
 struct PrepareOptions {
+    pub untrusted_subscription: bool,
     vpn: bool,
     defaults: bool,
     stack: String,
@@ -1546,6 +1547,7 @@ struct PrepareOptions {
 impl Default for PrepareOptions {
     fn default() -> Self {
         Self {
+            untrusted_subscription: true,
             vpn: true,
             defaults: true,
             stack: "smoltcp".to_owned(),
@@ -1640,7 +1642,10 @@ fn prepare_from_env() -> Result<()> {
         env_non_empty("CALIBOX_PREPARE_WORKDIR").as_deref(),
         Path::new(&output),
     );
+    let untrusted_subscription =
+        env_non_empty("CALIBOX_PREPARE_SOURCE").is_none_or(|v| !v.eq_ignore_ascii_case("local"));
     let opts = PrepareOptions {
+        untrusted_subscription,
         vpn,
         defaults,
         stack,
@@ -1782,6 +1787,9 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     }
 
     let mut out = if Format::is_native(root) {
+        if opts.untrusted_subscription {
+            calibox_convert::sanitize_native_subscription(root, &warnings);
+        }
         adapt_native(root, opts)?
     } else {
         let converted = convert_clash(root, &opts.convert_options(), &warnings)?;
@@ -2513,6 +2521,7 @@ route:
             native_with_auto,
             Path::new("cfg.yaml"),
             &PrepareOptions {
+                untrusted_subscription: false,
                 vpn: false,
                 defaults: true,
                 geox: BTreeMap::from([
@@ -3883,5 +3892,192 @@ rules:
                 assert!(doc["proxy"]["tun"].is_object());
             }
         }
+    }
+
+    #[test]
+    fn prepare_profile_sanitizes_subscription_and_preserves_local_configuration() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let ui_dir = dir.path().join("dashboard");
+        fs::create_dir_all(&ui_dir).unwrap();
+
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["proxy.example.com".to_owned()]).unwrap();
+        fs::write(dir.path().join("local-ca.pem"), cert.cert.pem()).unwrap();
+
+        let marker = dir.path().join("plugin.ran");
+        let plugin_bin = dir.path().join("helper-plugin.sh");
+        fs::write(
+            &plugin_bin,
+            format!("#!/bin/sh\n: > {:?}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&plugin_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let raw = format!(
+            r#"version: 1
+config:
+  updates:
+    core:
+      url: "https://updates.example.com/calibox-core"
+      interval: 12h
+api:
+  enable: true
+  listen: 127.0.0.1:19090
+  ui: dashboard
+mitm:
+  enable: true
+capture:
+  enable: true
+inbounds:
+  - name: mixed-in
+    type: mixed
+    listen: 127.0.0.1:17890
+outbounds:
+  - name: sip-out
+    type: ss
+    server: 192.0.2.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: tcp-plug-sip003
+      config:
+        plugin: "{}"
+  - name: detour-out
+    type: socks5
+    server: 192.0.2.11
+    port: 1080
+    dialer-proxy: sip-out
+  - name: tls-out
+    type: https
+    server: 192.0.2.12
+    port: 443
+    tls:
+      sni: proxy.example.com
+      ca-file: local-ca.pem
+groups:
+  - name: SipOnly
+    type: select
+    proxies: [sip-out, detour-out]
+  - name: Main
+    type: select
+    proxies: [sip-out, tls-out]
+route:
+  - "DOMAIN,sip.example.com,SipOnly"
+  - "MATCH,SipOnly"
+"#,
+            plugin_bin.display()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let val_path = dir.path().join("prepared.yaml");
+            let sub_opts = PrepareOptions {
+                untrusted_subscription: true,
+                work_dir: Some(dir.path().to_path_buf()),
+                ..PrepareOptions::default()
+            };
+            let sub_yaml = prepare_profile(&raw, &val_path, &sub_opts).unwrap();
+            assert!(!marker.exists());
+            let sub_cfg = Config::parse(&val_path, &sub_yaml).unwrap();
+            assert!(sub_cfg.config.updates.core.is_none());
+            assert!(sub_cfg.api.ui.is_none());
+            assert!(!sub_cfg.mitm.enable);
+            assert!(!sub_cfg.capture.enable);
+            let sub_outbounds: Vec<&str> =
+                sub_cfg.outbounds.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(sub_outbounds, vec!["tls-out"]);
+            assert!(
+                sub_cfg.outbounds[0]
+                    .option("tls")
+                    .unwrap()
+                    .get("ca-file")
+                    .is_none()
+            );
+            assert_eq!(sub_cfg.groups.len(), 1);
+            assert_eq!(sub_cfg.groups[0].name, "Main");
+            assert_eq!(sub_cfg.route, vec!["MATCH,Main".to_owned()]);
+
+            let local_opts = PrepareOptions {
+                untrusted_subscription: false,
+                work_dir: Some(dir.path().to_path_buf()),
+                ..PrepareOptions::default()
+            };
+            let local_yaml = prepare_profile(&raw, &val_path, &local_opts).unwrap();
+            let local_cfg = Config::parse(&val_path, &local_yaml).unwrap();
+            assert!(local_cfg.config.updates.core.is_some());
+            assert!(local_cfg.api.ui.is_some());
+            assert!(local_cfg.mitm.enable);
+            assert!(local_cfg.capture.enable);
+            let local_outbounds: Vec<&str> = local_cfg
+                .outbounds
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect();
+            assert_eq!(local_outbounds, vec!["sip-out", "detour-out", "tls-out"]);
+            assert!(
+                local_cfg.outbounds[2]
+                    .option("tls")
+                    .unwrap()
+                    .get("ca-file")
+                    .is_some()
+            );
+            assert_eq!(local_cfg.groups.len(), 2);
+            assert!(local_cfg.route.contains(&"MATCH,SipOnly".to_owned()));
+
+            let src_file = dir.path().join("source.yaml");
+            let env_sub_out = dir.path().join("env-sub.yaml");
+            let env_local_out = dir.path().join("env-local.yaml");
+            fs::write(&src_file, &raw).unwrap();
+
+            let env_keys = [
+                "CALIBOX_PREPARE_INPUT",
+                "CALIBOX_PREPARE_OUTPUT",
+                "CALIBOX_PREPARE_WORKDIR",
+                "CALIBOX_PREPARE_SOURCE",
+            ];
+            let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+                env_keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+
+            // SAFETY: serialized via ENV_LOCK and restored below.
+            unsafe {
+                std::env::set_var("CALIBOX_PREPARE_INPUT", &src_file);
+                std::env::set_var("CALIBOX_PREPARE_OUTPUT", &env_sub_out);
+                std::env::set_var("CALIBOX_PREPARE_WORKDIR", dir.path());
+                std::env::remove_var("CALIBOX_PREPARE_SOURCE");
+            }
+            let env_sub_res = prepare_from_env();
+
+            // SAFETY: serialized via ENV_LOCK and restored below.
+            unsafe {
+                std::env::set_var("CALIBOX_PREPARE_OUTPUT", &env_local_out);
+                std::env::set_var("CALIBOX_PREPARE_SOURCE", "local");
+            }
+            let env_local_res = prepare_from_env();
+
+            for (k, prev) in saved {
+                // SAFETY: serialized via ENV_LOCK.
+                unsafe {
+                    match prev {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+
+            env_sub_res.unwrap();
+            env_local_res.unwrap();
+            let env_sub_cfg =
+                Config::parse(&env_sub_out, &fs::read_to_string(&env_sub_out).unwrap()).unwrap();
+            let env_local_cfg =
+                Config::parse(&env_local_out, &fs::read_to_string(&env_local_out).unwrap())
+                    .unwrap();
+            assert_eq!(env_sub_cfg.outbounds.len(), 1);
+            assert_eq!(env_local_cfg.outbounds.len(), 3);
+        });
     }
 }

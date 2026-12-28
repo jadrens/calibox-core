@@ -99,11 +99,15 @@ Some parts of the input change:
 | Input | Result |
 | --- | --- |
 | VMess and Trojan nodes, gRPC transports, and other things the core does not support | Left out |
+| External plugin nodes (`tcp-plug-sip003` and any `plugin` other than built-in `obfs` or `v2ray-plugin`) | Left out, along with emptied groups and rules targeting removed nodes |
 | REALITY without Vision, in Xray and sing-box files | Left out |
 | A node whose upstream hop is left out | Left out too, not dialed directly |
+| Local file and directory fields (`ca-file`, `cert-file`, `key-file`, `client-ca-file`, `client-cert-file`, `client-key-file`, `certificate_path`, DNS `?ca-file=`, non-`built-in` `ebpf-object`, `config.data-dir`, native `config.updates`, non-HTTPS Clash `geox-url`, `api.ui`, `mitm`, `capture`, `dns.cache.database`, `dns.hosts.use-system`, Tailscale `state-dir`, HY2 `masque`, REALITY Unix-socket targets and fallbacks, and native `RULE-SET` / `LUA` / `SUB-RULE` rules) | Stripped |
 | TUN settings | Not converted |
 
-What is left out is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
+Inline PEM certificates and keys (`ca`, `client-cert`, `client-key`, `certs[].cert` / `key`, and inline PEM values in `ws-plug-v2ray`), inline WireGuard and REALITY `private-key` / `public-key` fields, inline `dns.hosts.entries`, and `ebpf-object: built-in` are preserved. Running or validating a local configuration directly with `-c` or `--check` is unaffected, and a native YAML file without stripped entries keeps its comments unchanged when passed through `convert`.
+
+What is left out or stripped is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
 
 ## Signals
 

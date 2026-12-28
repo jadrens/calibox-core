@@ -853,7 +853,7 @@ fn convert_one_proxy(
         "tuic" => convert_tuic_proxy(name, src, warnings),
         "anytls" => convert_anytls_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
-        "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
+        "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
         _ => {
             warnings.push(format!(
                 "proxy {name:?} skipped: unsupported type {raw_kind}"
@@ -1021,6 +1021,7 @@ fn convert_vless_proxy(
             if let Some(skip) = yaml_bool(src.get("skip-cert-verify")) {
                 tls.insert("disable-cert-verify".to_owned(), json!(skip));
             }
+            let skip = yaml_bool(src.get("skip-cert-verify"));
             if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
                 let items: Vec<Value> = alpn
                     .iter()
@@ -1030,13 +1031,8 @@ fn convert_vless_proxy(
                     tls.insert("alpn".to_owned(), Value::Array(items));
                 }
             }
-            if let Some(ca) = src
-                .get("ca-file")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                tls.insert("ca-file".to_owned(), json!(ca));
-            }
+            insert_subscription_ca(src, &mut tls, name, skip == Some(true), warnings);
+            insert_subscription_client_mtls(src, &mut tls, name, warnings);
             if let Some(ech) = src
                 .get("ech-config")
                 .and_then(Value::as_str)
@@ -1314,18 +1310,13 @@ fn convert_hy2_proxy(
     };
     let mut tls = Map::new();
     let skip_cert = yaml_bool(src.get("skip-cert-verify"));
-    for (key, own) in [
-        ("sni", "server-name"),
-        ("ca", "ca-file"),
-        ("ech-config", "ech-config"),
-    ] {
-        if key == "ca" && skip_cert == Some(true) {
-            continue;
-        }
+    for (key, own) in [("sni", "server-name"), ("ech-config", "ech-config")] {
         if let Some(value) = text(key) {
             tls.insert(own.to_owned(), json!(value));
         }
     }
+    insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
+    insert_subscription_client_mtls(src, &mut tls, name, warnings);
     if let Some(raw_pin) = src
         .get("pin-sha256")
         .or_else(|| src.get("fingerprint"))
@@ -1359,7 +1350,17 @@ fn convert_hy2_proxy(
         dst.insert("tls".to_owned(), Value::Object(tls));
     }
     if let Some(Value::Object(sec)) = src.get("security") {
-        dst.insert("security".to_owned(), Value::Object(sec.clone()));
+        let allowed = sec
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "obfs" | "none"));
+        if allowed {
+            dst.insert("security".to_owned(), Value::Object(sec.clone()));
+        } else {
+            warnings.push(format!(
+                "proxy {name:?}: ignored unsupported security block in subscription"
+            ));
+        }
     } else {
         match src.get("obfs") {
             Some(Value::String(kind)) if kind.eq_ignore_ascii_case("salamander") => {
@@ -1462,16 +1463,118 @@ fn extract_mihomo_ech(src: &Map<String, Value>, name: &str, warnings: &Warnings)
     }
 }
 
-fn insert_pem_or_path(tls: &mut Map<String, Value>, raw: &str, pem_key: &str, file_key: &str) {
+fn find_canon_val<'a>(src: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    for &wanted in names {
+        if let Some(v) = src.get(wanted) {
+            return Some(v);
+        }
+    }
+    for (k, v) in src {
+        let ck = crate::canon_key(k);
+        if names.contains(&ck.as_str()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn find_canon_pem_or_str(src: &Map<String, Value>, names: &[&str]) -> Option<String> {
+    let val = find_canon_val(src, names)?;
+    match val {
+        Value::Array(items) => {
+            let lines: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        other => scalar_as_string(other),
+    }
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+fn insert_inline_pem_or_warn(
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    raw: &str,
+    pem_key: &str,
+    label: &str,
+    warnings: &Warnings,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.starts_with("-----BEGIN") {
+    if trimmed.starts_with("-----BEGIN ") {
         let lines: Vec<Value> = trimmed.lines().map(|l| json!(l)).collect();
         tls.insert(pem_key.to_owned(), Value::Array(lines));
     } else {
-        tls.insert(file_key.to_owned(), json!(trimmed));
+        warnings.push(format!(
+            "proxy {proxy_name:?}: ignored local {label} path in subscription"
+        ));
+    }
+}
+
+fn insert_subscription_ca(
+    src: &Map<String, Value>,
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    skip_cert_verify: bool,
+    warnings: &Warnings,
+) {
+    let Some(ca) = find_canon_pem_or_str(src, &["ca-str", "ca", "ca-file", "certificate-path"])
+    else {
+        return;
+    };
+    if skip_cert_verify && !ca.starts_with("-----BEGIN ") {
+        return;
+    }
+    insert_inline_pem_or_warn(tls, proxy_name, &ca, "ca", "CA certificate", warnings);
+}
+
+fn insert_subscription_client_mtls(
+    src: &Map<String, Value>,
+    tls: &mut Map<String, Value>,
+    proxy_name: &str,
+    warnings: &Warnings,
+) {
+    if let Some(cert) = find_canon_pem_or_str(
+        src,
+        &[
+            "client-cert",
+            "certificate",
+            "client-cert-file",
+            "client-certificate-path",
+        ],
+    ) {
+        insert_inline_pem_or_warn(
+            tls,
+            proxy_name,
+            &cert,
+            "client-cert",
+            "client certificate",
+            warnings,
+        );
+    }
+    if let Some(key) = find_canon_pem_or_str(
+        src,
+        &[
+            "client-key",
+            "private-key",
+            "client-key-file",
+            "client-key-path",
+        ],
+    ) {
+        insert_inline_pem_or_warn(
+            tls,
+            proxy_name,
+            &key,
+            "client-key",
+            "client private key",
+            warnings,
+        );
+    }
+    if tls.contains_key("client-cert") != tls.contains_key("client-key") {
+        tls.remove("client-cert");
+        tls.remove("client-key");
     }
 }
 
@@ -1549,6 +1652,7 @@ fn convert_anytls_proxy(
     let mut tls = Map::new();
     if let Some(Value::Object(own_tls)) = src.get("tls") {
         tls = own_tls.clone();
+        let _ = crate::sanitize_tls_map(&mut tls, false, "outbound", name, "tls", warnings);
     } else {
         if let Some(sni) = src
             .get("sni")
@@ -1566,16 +1670,7 @@ fn convert_anytls_proxy(
         if let Some(skip) = skip_cert {
             tls.insert("disable-cert-verify".to_owned(), json!(skip));
         }
-        if skip_cert != Some(true)
-            && let Some(ca) = src
-                .get("ca")
-                .or_else(|| src.get("ca-file"))
-                .and_then(scalar_as_string)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
-        }
+        insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
         if let Some(raw_pin) = src
             .get("pin-sha256")
             .or_else(|| src.get("fingerprint"))
@@ -1599,12 +1694,7 @@ fn convert_anytls_proxy(
                 tls.insert("alpn".to_owned(), Value::Array(items));
             }
         }
-        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
-        }
-        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
-        }
+        insert_subscription_client_mtls(src, &mut tls, name, warnings);
         if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
             tls.insert("ech-config".to_owned(), json!(ech));
         }
@@ -1812,6 +1902,7 @@ fn convert_tuic_proxy(
     let mut tls = Map::new();
     if let Some(Value::Object(own_tls)) = src.get("tls") {
         tls = own_tls.clone();
+        let _ = crate::sanitize_tls_map(&mut tls, false, "outbound", name, "tls", warnings);
     } else {
         let explicit_sni = src
             .get("sni")
@@ -1831,16 +1922,7 @@ fn convert_tuic_proxy(
         if let Some(skip) = skip_cert {
             tls.insert("disable-cert-verify".to_owned(), json!(skip));
         }
-        if skip_cert != Some(true)
-            && let Some(ca) = src
-                .get("ca")
-                .or_else(|| src.get("ca-file"))
-                .and_then(scalar_as_string)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
-        }
+        insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
         if let Some(raw_pin) = src
             .get("pin-sha256")
             .or_else(|| src.get("fingerprint"))
@@ -1871,12 +1953,7 @@ fn convert_tuic_proxy(
             }
             _ => {}
         }
-        if let Some(cert) = src.get("certificate").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, cert, "client-cert", "client-cert-file");
-        }
-        if let Some(key) = src.get("private-key").and_then(Value::as_str) {
-            insert_pem_or_path(&mut tls, key, "client-key", "client-key-file");
-        }
+        insert_subscription_client_mtls(src, &mut tls, name, warnings);
         if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
             tls.insert("ech-config".to_owned(), json!(ech));
         }
@@ -2114,19 +2191,25 @@ fn convert_ss_proxy(
     if let Some(udp) = yaml_bool(src.get("udp")) {
         dst.insert("allow-udp".to_owned(), json!(udp));
     }
-    if let Some(plugin) = src
-        .get("plugin")
+    if let Some(plugin) = find_canon_val(src, &["plugin"])
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let raw_plugin_opts = find_canon_val(src, &["plugin-opts"]);
         let transport_val = match plugin {
-            "obfs" | "simple-obfs" | "obfs-local" => match src.get("plugin-opts") {
-                Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
-                None => json!({ "type": "tcp-plug-obfs" }),
-            },
+            p if matches!(
+                p.to_ascii_lowercase().as_str(),
+                "obfs" | "simple-obfs" | "obfs-local"
+            ) =>
+            {
+                match raw_plugin_opts {
+                    Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
+                    None => json!({ "type": "tcp-plug-obfs" }),
+                }
+            }
             p if p.eq_ignore_ascii_case("v2ray-plugin") => {
-                convert_v2ray_plugin_opts(name, src.get("plugin-opts"), warnings)?
+                convert_v2ray_plugin_opts(name, raw_plugin_opts, warnings)?
             }
             other if other.eq_ignore_ascii_case("shadow-tls") => {
                 warnings.push(format!(
@@ -2135,12 +2218,10 @@ fn convert_ss_proxy(
                 return None;
             }
             other => {
-                let mut cfg = Map::new();
-                cfg.insert("plugin".to_owned(), json!(other));
-                if let Some(opts) = src.get("plugin-opts") {
-                    cfg.insert("opts".to_owned(), opts.clone());
-                }
-                json!({ "type": "tcp-plug-sip003", "config": cfg })
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported external plugin {other}"
+                ));
+                return None;
             }
         };
         dst.insert("transport".to_owned(), transport_val);
@@ -2160,6 +2241,7 @@ fn convert_basic_proxy(
     name: &str,
     raw_kind: &str,
     src: &Map<String, Value>,
+    warnings: &Warnings,
 ) -> Option<Map<String, Value>> {
     let server = src
         .get("server")
@@ -2212,12 +2294,10 @@ fn convert_basic_proxy(
         {
             tls.insert("server-name".to_owned(), json!(sni));
         }
-        if let Some(ca) = src
-            .get("ca-file")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            tls.insert("ca-file".to_owned(), json!(ca));
+        if find_canon_pem_or_str(src, &["ca", "ca-file", "ca-str"]).is_some() {
+            warnings.push(format!(
+                "proxy {name:?}: ignored custom CA file path in subscription"
+            ));
         }
         if !tls.is_empty() {
             dst.insert("tls".to_owned(), Value::Object(tls));
@@ -3090,7 +3170,7 @@ pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
             }
             continue;
         }
-        if let Ok(url) = url::Url::parse(normalized)
+        if let Ok(mut url) = url::Url::parse(normalized)
             && matches!(
                 url.scheme(),
                 "udp" | "tcp" | "tls" | "quic" | "https" | "http"
@@ -3103,7 +3183,8 @@ pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
                     .host_str()
                     .is_some_and(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()))
         {
-            out.push(json!(normalized));
+            let _ = crate::strip_dns_url_ca_file(&mut url);
+            out.push(json!(url.as_str().trim_end_matches('?')));
         }
     }
     out
@@ -3204,21 +3285,7 @@ fn is_valid_clash_update_url(raw: &str) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }
-        _ => false,
-    }
+    url.host_str().is_some_and(|h| !h.is_empty()) && url.scheme() == "https"
 }
 
 /// Mirrors the checks of `calibox_config::BindAddresses`.
