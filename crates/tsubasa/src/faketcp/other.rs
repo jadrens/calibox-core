@@ -93,6 +93,8 @@ impl ServerListener {
 
     pub fn end_alert(&self, _peer: SocketAddr, _alert: &[u8]) {}
 
+    pub fn close_peer(&self, _peer: SocketAddr) {}
+
     pub fn say(&self, _slices: &[Vec<u8>], _to: SocketAddr) -> io::Result<()> {
         unreachable!()
     }

@@ -8,9 +8,10 @@ sidebar_position: 1
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
+calibox-core keygen [sudoku|reality|wireguard] [options]
 ```
 
-Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration).
+Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration), and `keygen` under [Generating Keys](#generating-keys).
 
 ## Options
 
@@ -108,6 +109,21 @@ Some parts of the input change:
 Inline PEM certificates and keys (`ca`, `client-cert`, `client-key`, `certs[].cert` / `key`, and inline PEM values in `ws-plug-v2ray`), inline WireGuard and REALITY `private-key` / `public-key` fields, inline `dns.hosts.entries`, and `ebpf-object: built-in` are preserved. Running or validating a local configuration directly with `-c` or `--check` is unaffected, and a native YAML file without stripped entries keeps its comments unchanged when passed through `convert`.
 
 What is left out or stripped is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
+
+## Generating Keys
+
+```sh
+calibox-core keygen sudoku
+calibox-core keygen sudoku --private-key - < user.key
+```
+
+Generates a [Sudoku](/docs/protocols/sudoku/) key pair and user credential (`private-key`, `public-key`, `credential`, and `uid`), or an X25519 key pair for `reality` or `wireguard`. Defaults to `sudoku` when the protocol name is omitted.
+
+| Option | Description |
+| --- | --- |
+| `--private-key <key>` | Derive the public key and credential from an existing private key (`-` reads standard input). |
+| `--json` | Print JSON output. |
+| `-h`, `--help` | Print the usage and exit. |
 
 ## Signals
 

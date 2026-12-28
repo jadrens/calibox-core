@@ -5,6 +5,7 @@ use crate::clock::Instant;
 
 use crate::arq::SentPacket;
 use crate::config::FecPolicy;
+use crate::optimizer::MAX_DATAGRAM_REPAIRS;
 use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
@@ -248,9 +249,28 @@ impl ConnDriver {
                 .carrier
                 .try_send_segments_count(link.peer, &self.batch_wire, segment as u16)
             {
-                Ok(n) => pre_sent = n.min(count),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => self.path.batch_enabled = false,
+                Ok(n) => {
+                    pre_sent = n.min(count);
+                    if pre_sent < count {
+                        self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                        if let Some(ref mut tr) = self.trace {
+                            tr.interval_batch_partial = true;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                    if let Some(ref mut tr) = self.trace {
+                        tr.interval_batch_block = true;
+                    }
+                }
+                Err(_) => {
+                    self.send_batch_errors = self.send_batch_errors.saturating_add(1);
+                    if let Some(ref mut tr) = self.trace {
+                        tr.interval_send_err = true;
+                    }
+                    self.path.batch_enabled = false;
+                }
             }
         }
         let mut sent = 0;
@@ -578,7 +598,8 @@ impl ConnDriver {
                     optimizer.refresh_plan();
                     let bps = (optimizer.repair_share() * 10_000.0)
                         .round()
-                        .clamp(0.0, 6500.0) as u16;
+                        .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
+                        as u16;
                     if bps > 0 {
                         *last_redundancy_bps = bps;
                         fec_enc.set_redundancy(bps);

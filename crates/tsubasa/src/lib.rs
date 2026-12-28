@@ -520,13 +520,7 @@ pub fn from_link_config(cfg: &subscribe::LinkConfig) -> Result<Proxy> {
     let obfs_prefix = match cfg.obfs_prefix.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => ObfsPrefix::Auto,
         "none" => ObfsPrefix::None,
-        "tls" => {
-            if cfg.obfs {
-                ObfsPrefix::Auto
-            } else {
-                ObfsPrefix::Tls
-            }
-        }
+        "tls" => ObfsPrefix::Tls,
         other => bail!("tsubasa: unsupported obfs prefix {other:?}"),
     };
     let look = match cfg.look.trim().to_ascii_lowercase().as_str() {
@@ -785,5 +779,24 @@ mod tests {
             proxy(Transport::Faketcp, LookMode::Tls).check().unwrap();
             proxy(Transport::Auto, LookMode::Quic).check().unwrap();
         }
+    }
+
+    #[test]
+    fn share_link_preserves_explicit_obfs_tls_prefix_on_udp() {
+        let link = subscribe::parse_link("tsubasa://secret@198.51.100.10:443?obfs=tls#Node")
+            .expect("valid tsubasa share link");
+        let proxy = from_link_config(&link).expect("valid proxy from link");
+        assert!(proxy.obfs);
+        assert_eq!(proxy.transport, Transport::Udp);
+        assert_eq!(proxy.obfs_prefix, ObfsPrefix::Tls);
+        assert_eq!(proxy.obfs_prefix.to_mode_for(false), obfs::Mode::Tls);
+
+        let auto_link = subscribe::parse_link("tsubasa://secret@198.51.100.10:443?obfs=1#Auto")
+            .expect("valid auto obfs link");
+        let auto_proxy = from_link_config(&auto_link).expect("valid auto obfs proxy");
+        assert!(auto_proxy.obfs);
+        assert_eq!(auto_proxy.obfs_prefix, ObfsPrefix::Auto);
+        assert_eq!(auto_proxy.obfs_prefix.to_mode_for(false), obfs::Mode::Plain);
+        assert_eq!(auto_proxy.obfs_prefix.to_mode_for(true), obfs::Mode::Tls);
     }
 }

@@ -8,9 +8,10 @@ sidebar_position: 1
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
+calibox-core keygen [sudoku|reality|wireguard] [options]
 ```
 
-不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．`convert` 见[转换配置](#zhuan-huan-pei-zhi)．
+不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．`convert` 见[转换配置](#zhuan-huan-pei-zhi)，`keygen` 见[生成密钥](#sheng-cheng-mi-yao)．
 
 ## 选项
 
@@ -108,6 +109,21 @@ calibox-core convert -o config.yaml profile.json
 内联 PEM 证书与私钥（`ca`、`client-cert`、`client-key`、`certs[].cert` / `key`、`ws-plug-v2ray` 中的内联 PEM）、WireGuard 与 REALITY 的内联 `private-key` / `public-key`、`dns.hosts.entries` 内联映射以及 `ebpf-object: built-in` 均保留不变．直接使用 `-c` 运行或 `--check` 校验本地配置文件不会执行上述转换清理；不含上述条目的原生 YAML 通过 `convert` 更新版本时仍原样保留注释．
 
 略过或去除的内容在 stderr 中以 `warning:` 行列出．没有剩下任何支持的节点时，不会写出结果，退出码为 `1`．
+
+## 生成密钥
+
+```sh
+calibox-core keygen sudoku
+calibox-core keygen sudoku --private-key - < user.key
+```
+
+生成 [Sudoku](/docs/protocols/sudoku/) 服务端密钥对与用户凭据（`private-key`、`public-key`、`credential` 和 `uid`），或为 `reality`、`wireguard` 生成 X25519 密钥对．省略协议名时默认为 `sudoku`．
+
+| 选项 | 说明 |
+| --- | --- |
+| `--private-key <key>` | 从已有私钥导出公钥和用户凭据；写 `-` 时从标准输入读取． |
+| `--json` | 以 JSON 格式输出． |
+| `-h`、`--help` | 输出用法后退出． |
 
 ## 信号
 

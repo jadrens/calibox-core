@@ -259,7 +259,7 @@ fn is_newer_ver(ver: u16, prev: Option<u16>) -> bool {
     }
 }
 
-fn default_sizing(max_udp_payload: usize, shaper_ov: usize) -> sizing::Params {
+pub(crate) fn default_sizing(max_udp_payload: usize, shaper_ov: usize) -> sizing::Params {
     sizing::Params {
         overhead: DATA_OVERHEAD + shaper_ov,
         data_hdr: STREAM_HDR,
@@ -766,11 +766,23 @@ impl Link {
         self.seal_plain(0, &plain, true, now)
     }
 
-    /// Seals one `FRAME_PROBEREQ` frame requesting padded probe replies.
+    /// Seals one `FRAME_PROBEREQ` frame requesting padded probe replies on the active path.
     pub fn seal_probe_req(&self, round: u32, specs: &[ProbeSpec], now: Instant) -> Result<Vec<u8>> {
+        self.seal_probe_req_on(self.active_path(), round, specs, now)
+    }
+
+    /// Seals one `FRAME_PROBEREQ` frame on an explicit `path`.
+    pub fn seal_probe_req_on(
+        &self,
+        path: u8,
+        round: u32,
+        specs: &[ProbeSpec],
+        now: Instant,
+    ) -> Result<Vec<u8>> {
         if !self.is_ready() {
             bail!("link: session awaiting PQ upgrade");
         }
+        let path_idx = (path as usize).min(MAX_PATHS - 1);
         let count = specs.len().min(u8::MAX as usize);
         let mut plain = Vec::with_capacity(PROBEREQ_HDR + count * 3);
         plain.push(FRAME_PROBEREQ);
@@ -780,15 +792,27 @@ impl Link {
             plain.extend_from_slice(&spec.size.to_be_bytes());
             plain.push(spec.count);
         }
-        self.seal_plain(0, &plain, true, now)
+        self.seal_plain(path_idx as u8, &plain, true, now)
     }
 
-    /// Seals one `FRAME_PROBE` datagram padded to `target_wire_size` wire bytes.
+    /// Seals one `FRAME_PROBE` datagram padded to `target_wire_size` wire bytes on the active path.
     pub fn seal_probe(&self, round: u32, target_wire_size: usize, now: Instant) -> Result<Vec<u8>> {
+        self.seal_probe_on(self.active_path(), round, target_wire_size, now)
+    }
+
+    /// Seals one `FRAME_PROBE` datagram on an explicit `path` using that path's shaper overhead.
+    pub fn seal_probe_on(
+        &self,
+        path: u8,
+        round: u32,
+        target_wire_size: usize,
+        now: Instant,
+    ) -> Result<Vec<u8>> {
         if !self.is_ready() {
             bail!("link: session awaiting PQ upgrade");
         }
-        let overhead = DATA_OVERHEAD + self.shaper.overhead();
+        let path_idx = (path as usize).min(MAX_PATHS - 1);
+        let overhead = self.path_overhead(path_idx);
         let target_plain = target_wire_size
             .min(sizing::MAX_UDP_PAYLOAD)
             .saturating_sub(overhead)
@@ -798,13 +822,38 @@ impl Link {
         plain[1..5].copy_from_slice(&round.to_be_bytes());
         plain[5..7]
             .copy_from_slice(&(target_wire_size.min(u16::MAX as usize) as u16).to_be_bytes());
-        self.seal_plain(0, &plain, true, now)
+        self.seal_plain(path_idx as u8, &plain, true, now)
     }
 
     /// Builds and seals a standalone `FRAME_NONE` report packet if any path owes
     /// a report or any declaration/seen reply is pending.
     pub fn seal_report(&self, now: Instant) -> Result<Option<Vec<u8>>> {
         self.seal_report_on(self.active_path(), now)
+    }
+
+    /// Seals standalone `FRAME_NONE` packets on every path that currently owes a report,
+    /// falling back to `active_path()` when only declarations or `FIELD_SEEN` replies are pending.
+    pub fn seal_owed_reports(&self, now: Instant) -> Result<Vec<(u8, Vec<u8>)>> {
+        if !self.is_ready() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for idx in 0..MAX_PATHS {
+            let owes = {
+                let rx = self.paths[idx].rx.lock();
+                rx.report_owed && rx.packets > 0
+            };
+            if owes && let Some(pkt) = self.seal_report_on(idx as u8, now)? {
+                out.push((idx as u8, pkt));
+            }
+        }
+        if out.is_empty() && self.report_owed() {
+            let p = self.active_path();
+            if let Some(pkt) = self.seal_report_on(p, now)? {
+                out.push((p, pkt));
+            }
+        }
+        Ok(out)
     }
 
     /// Like [`Link::seal_report`] on an explicit `path`, applying first-packet greeting padding
@@ -1388,12 +1437,8 @@ impl Link {
 
             if let Some(pref) = preferred_path {
                 chosen = check_path(pref);
-            }
-            if chosen.is_none() {
+            } else {
                 for idx in 0..MAX_PATHS {
-                    if preferred_path == Some(idx) {
-                        continue;
-                    }
                     if let Some(rep) = check_path(idx) {
                         chosen = Some(rep);
                         break;
@@ -1886,5 +1931,119 @@ mod tests {
         );
         assert!(parse_host_port("badaddr").is_err());
         assert!(parse_host_port("example.com:0").is_err());
+    }
+
+    #[test]
+    fn reports_stay_on_requesting_path_under_apart_and_alone() {
+        let (client, server) = make_pair(false);
+        let t0 = Instant::now();
+
+        // Acknowledge initial declarations on path 0 first so only path-specific reports remain.
+        let init0 = client.seal_keepalive_on(0, true, t0).unwrap();
+        let _ = server.open_packet_on_path(0, &init0, t0).unwrap();
+        let rep0 = server.seal_report_on(0, t0).unwrap().unwrap();
+        let _ = client.open_packet_on_path(0, &rep0, t0).unwrap();
+
+        // Scenario A: server has FakeTCP path 0 apart + alone (`active_path() == 0`), client probes path 1.
+        server.set_apart(Some(0), true);
+        assert_eq!(server.active_path(), 0);
+        let ka1 = client
+            .seal_keepalive_on(1, true, t0 + Duration::from_millis(20))
+            .unwrap();
+        let out1 = server
+            .open_packet_on_path(1, &ka1, t0 + Duration::from_millis(25))
+            .unwrap();
+        assert_eq!(out1.path, 1);
+        assert!(out1.report_due);
+
+        // Concurrent stream traffic on path 0 must NOT steal path 1's owed report.
+        let _stream0 = server
+            .seal_stream_on(
+                0,
+                77,
+                b"traffic-on-0",
+                false,
+                t0 + Duration::from_millis(26),
+            )
+            .unwrap();
+
+        let owed = server
+            .seal_owed_reports(t0 + Duration::from_millis(27))
+            .unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].0, 1);
+        let cli_out = client
+            .open_packet_on_path(1, &owed[0].1, t0 + Duration::from_millis(30))
+            .unwrap();
+        assert_eq!(cli_out.path, 1);
+        assert_eq!(client.path_rx_packets(1), 1);
+
+        // Scenario B: server has UDP path 0 active and FakeTCP path 1 apart (`alone = false`, `active_path() == 0`).
+        server.set_apart(Some(1), false);
+        assert_eq!(server.active_path(), 0);
+        let ka_tcp = client
+            .seal_keepalive_on(1, true, t0 + Duration::from_millis(50))
+            .unwrap();
+        let out_tcp = server
+            .open_packet_on_path(1, &ka_tcp, t0 + Duration::from_millis(55))
+            .unwrap();
+        assert_eq!(out_tcp.path, 1);
+        assert!(out_tcp.report_due);
+        let rep_tcp = server
+            .seal_report_on(out_tcp.path, t0 + Duration::from_millis(56))
+            .unwrap()
+            .expect("path 1 report must be sealed on path 1");
+        let cli_tcp = client
+            .open_packet_on_path(1, &rep_tcp, t0 + Duration::from_millis(60))
+            .unwrap();
+        assert_eq!(cli_tcp.path, 1);
+        assert_eq!(client.path_rx_packets(1), 2);
+    }
+
+    #[test]
+    fn probereq_and_probe_use_explicit_path_and_heterogeneous_shaper_overhead() {
+        let psk = Psk::from_raw([0x66; 32]);
+        let caps = CAP_STREAM | CAP_DATAGRAM;
+        let init = client_hello(&psk, caps).unwrap();
+        let cache = ReplayCache::new();
+        let (resp, srv_sess) = cache.accept_init(&psk, &init.bytes, caps).unwrap();
+        let cli_sess = init.state.finish(&resp).unwrap();
+
+        let cli_quic = WireShaper::QuicShort(Arc::new(ShortHeader::new(&psk, true)));
+        let srv_quic = WireShaper::QuicShort(Arc::new(ShortHeader::new(&psk, false)));
+        let tls_shaper = WireShaper::TlsRecord(Arc::new(RecordShaper::new(&psk)));
+        let params = default_sizing(1400, 0);
+
+        let client = Link::new_with_shaper(Arc::new(cli_sess), cli_quic, 1400, params);
+        let server = Link::new_with_shaper(Arc::new(srv_sess), srv_quic, 1400, params);
+        client.set_path_shaper(1, tls_shaper.clone());
+        server.set_path_shaper(1, tls_shaper);
+
+        let t0 = Instant::now();
+        let specs = [ProbeSpec {
+            size: 900,
+            count: 1,
+        }];
+        let req = client.seal_probe_req_on(1, 12, &specs, t0).unwrap();
+        assert_eq!(&req[..3], &[0x17, 0x03, 0x03]);
+        let req_out = server.open_packet_on_path(1, &req, t0).unwrap();
+        assert_eq!(req_out.path, 1);
+        assert!(matches!(
+            req_out.event,
+            LinkEvent::ProbeReq { round: 12, .. }
+        ));
+
+        let probe = server.seal_probe_on(req_out.path, 12, 900, t0).unwrap();
+        assert_eq!(probe.len(), 900);
+        assert_eq!(&probe[..3], &[0x17, 0x03, 0x03]);
+        let probe_out = client.open_packet_on_path(1, &probe, t0).unwrap();
+        assert_eq!(probe_out.path, 1);
+        assert!(matches!(
+            probe_out.event,
+            LinkEvent::Probe {
+                round: 12,
+                wire_size: 900
+            }
+        ));
     }
 }

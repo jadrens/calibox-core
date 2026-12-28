@@ -852,6 +852,7 @@ fn convert_one_proxy(
         "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
         "tuic" => convert_tuic_proxy(name, src, warnings),
         "anytls" => convert_anytls_proxy(name, src, warnings),
+        "sudoku" => convert_sudoku_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
         _ => {
@@ -1705,6 +1706,345 @@ fn convert_anytls_proxy(
 
     copy_common_dialer(src, &mut dst);
     Some(dst)
+}
+
+fn convert_sudoku_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let raw_server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let override_ip = src
+        .get("ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(private_key) = src
+        .get("key")
+        .or_else(|| src.get("private-key"))
+        .and_then(scalar_as_string)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return None;
+    };
+
+    let Some(server_key) = src
+        .get("server-key")
+        .and_then(scalar_as_string)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        warnings.push(format!(
+            "proxy {name:?} skipped: Sudoku v1 is not supported; Sudoku v2 requires server-key"
+        ));
+        return None;
+    };
+
+    for v1_key in [
+        "aead-method",
+        "enable-pure-downlink",
+        "http-mask",
+        "http-mask-mode",
+        "http-mask-tls",
+        "http-mask-host",
+        "path-root",
+        "multiplex",
+        "http-mask-multiplex",
+        "custom-table",
+        "custom-tables",
+    ] {
+        let present = match src.get(v1_key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(_) => true,
+        };
+        if present {
+            warnings.push(format!(
+                "proxy {name:?} skipped: Sudoku v1 option {v1_key:?} is not supported in Sudoku v2"
+            ));
+            return None;
+        }
+    }
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("sudoku"));
+    dst.insert(
+        "server".to_owned(),
+        json!(override_ip.unwrap_or(raw_server)),
+    );
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("private-key".to_owned(), json!(private_key));
+    dst.insert("server-key".to_owned(), json!(server_key));
+
+    if let Some(val) = src.get("padding-rate") {
+        let rate = val
+            .as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+        match rate {
+            Some(r) if r.is_finite() && (0.0..=1.0).contains(&r) => {
+                dst.insert("padding-rate".to_owned(), json!(r));
+            }
+            _ => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku padding-rate must be within [0, 1]"
+                ));
+                return None;
+            }
+        }
+    }
+
+    let mut udp_mode_str = "on";
+    if let Some(raw_mode) = src
+        .get("udp-mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw_mode.to_ascii_lowercase().as_str() {
+            "on" => {
+                udp_mode_str = "on";
+                dst.insert("udp-mode".to_owned(), json!("on"));
+            }
+            "off" => {
+                udp_mode_str = "off";
+                dst.insert("udp-mode".to_owned(), json!("off"));
+            }
+            "force" => {
+                udp_mode_str = "force";
+                dst.insert("udp-mode".to_owned(), json!("force"));
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported Sudoku udp-mode {other:?}"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(conns_val) = src.get("conns") {
+        if let Some(c) = conns_val.as_u64() {
+            if (1..=64).contains(&c) {
+                dst.insert("conns".to_owned(), json!(c));
+            } else if c > 64 {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku conns {c} exceeds maximum 64"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(tt) = src
+        .get("table-type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match tt.to_ascii_lowercase().as_str() {
+            "prefer_ascii" | "prefer-ascii" | "ascii" => {
+                dst.insert("table-type".to_owned(), json!("prefer-ascii"));
+            }
+            "prefer_entropy" | "prefer-entropy" | "entropy" => {
+                dst.insert("table-type".to_owned(), json!("prefer-entropy"));
+            }
+            "up_ascii_down_entropy" | "up_entropy_down_ascii" => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: directional Sudoku v1 table-type {tt:?} is not supported in Sudoku v2"
+                ));
+                return None;
+            }
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported Sudoku table-type {other:?}"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("allow-udp".to_owned(), json!(udp));
+    }
+    if let Some(tfo) = parse_tfo_value(src.get("tfo")) {
+        dst.insert("tfo".to_owned(), tfo);
+    }
+
+    if let Some(hm) = src.get("httpmask").and_then(Value::as_object) {
+        for v1_hm in ["mode", "path-root", "multiplex"] {
+            if hm
+                .get(v1_hm)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku v1 httpmask option {v1_hm:?} is not supported in Sudoku v2"
+                ));
+                return None;
+            }
+        }
+        let disabled = yaml_bool(hm.get("disable")).unwrap_or(false);
+        if !disabled {
+            let tls_on = yaml_bool(hm.get("tls")).unwrap_or(false);
+            if udp_mode_str == "force" && !tls_on {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: Sudoku httpmask with udp-mode 'force' requires httpmask.tls"
+                ));
+                return None;
+            }
+            let mut mask = Map::new();
+            mask.insert("enable".to_owned(), json!(true));
+            if tls_on {
+                mask.insert("tls".to_owned(), json!(true));
+            }
+            if let Some(host) = hm
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if host.contains('/') {
+                    warnings.push(format!(
+                        "proxy {name:?} skipped: Sudoku httpmask.host must be host or host:port"
+                    ));
+                    return None;
+                }
+                mask.insert("host".to_owned(), json!(host));
+            }
+            dst.insert("httpmask".to_owned(), Value::Object(mask));
+        }
+    }
+
+    let mut tls = Map::new();
+    if let Some(Value::Object(own_tls)) = src.get("tls") {
+        tls = own_tls.clone();
+    } else {
+        if let Some(sni) = src
+            .get("sni")
+            .or_else(|| src.get("servername"))
+            .and_then(scalar_as_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("server-name".to_owned(), json!(sni));
+        }
+        let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+        if let Some(skip) = skip_cert {
+            tls.insert("disable-cert-verify".to_owned(), json!(skip));
+        }
+        if skip_cert != Some(true)
+            && let Some(ca) = src
+                .get("ca")
+                .or_else(|| src.get("ca-file"))
+                .and_then(scalar_as_string)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        {
+            tls.insert("ca-file".to_owned(), json!(ca));
+        }
+        if let Some(raw_pin) = src
+            .get("pin-sha256")
+            .or_else(|| src.get("fingerprint"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && let Some(pin) = normalize_hy2_pin(raw_pin)
+        {
+            tls.insert("pin-sha256".to_owned(), json!(pin));
+        }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+#[cfg(test)]
+mod sudoku_convert_tests {
+    use crate::{Options, convert};
+    use serde_json::json;
+
+    #[test]
+    fn converts_clash_sudoku_v2_and_warns_on_v1() {
+        let clash = r#"
+proxies:
+  - name: s-v2
+    type: sudoku
+    server: sudoku.example.com
+    port: 443
+    key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
+    server-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+    padding-rate: 0.15
+    udp-mode: force
+    conns: 4
+    table-type: prefer_entropy
+    httpmask:
+      disable: false
+      tls: true
+      host: cdn.example.com
+  - name: s-v1-missing-srvkey
+    type: sudoku
+    server: old.example.com
+    port: 8443
+    key: secret-v1-password
+  - name: s-v1-directional
+    type: sudoku
+    server: old2.example.com
+    port: 8443
+    key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
+    server-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+    table-type: up_ascii_down_entropy
+"#;
+        let out = convert(clash, None, &Options::default()).unwrap();
+        let nodes = out.config["outbounds"].as_array().unwrap();
+        let v2 = nodes.iter().find(|n| n["name"] == "s-v2").unwrap();
+        assert_eq!(v2["type"], json!("sudoku"));
+        assert_eq!(v2["udp-mode"], json!("force"));
+        assert_eq!(v2["conns"], json!(4));
+        assert_eq!(v2["table-type"], json!("prefer-entropy"));
+        assert_eq!(v2["httpmask"]["enable"], json!(true));
+        assert_eq!(v2["httpmask"]["tls"], json!(true));
+        assert_eq!(v2["httpmask"]["host"], json!("cdn.example.com"));
+        assert!(nodes.iter().all(|n| n["name"] != "s-v1-missing-srvkey"));
+        assert!(nodes.iter().all(|n| n["name"] != "s-v1-directional"));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("s-v1-missing-srvkey") && w.contains("Sudoku v1"))
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .all(|w| !w.contains("secret-v1-password"))
+        );
+    }
+
+    #[test]
+    fn converts_sudoku_share_links() {
+        let link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?padding-rate=0.1&udp=off&low-entropy=true#hk+sudoku%2601";
+        let bad_path_link = "sudoku://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE@203.0.113.7:443?httpht=%7B%22enable%22%3Atrue%2C%22host%22%3A%22https%3A%2F%2Fcdn.example.com%2Fsub%22%7D#bad-path";
+        let input = format!("{link}\n{bad_path_link}");
+        let out = convert(&input, None, &Options::default()).unwrap();
+        let nodes = out.config["outbounds"].as_array().unwrap();
+        let node = nodes.iter().find(|n| n["name"] == "hk+sudoku&01").unwrap();
+        assert_eq!(node["type"], json!("sudoku"));
+        assert_eq!(node["server"], json!("203.0.113.7"));
+        assert_eq!(node["port"], json!(443));
+        assert_eq!(node["udp-mode"], json!("off"));
+        assert_eq!(node["table-type"], json!("prefer-entropy"));
+        assert!(nodes.iter().all(|n| n["name"] != "bad-path"));
+        assert!(out.warnings.iter().any(|w| w.contains("bad-path")));
+    }
 }
 
 fn convert_tuic_proxy(

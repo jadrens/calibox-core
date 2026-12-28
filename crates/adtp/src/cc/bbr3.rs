@@ -405,6 +405,40 @@ impl CongestionController for Bbr3 {
         CcAlgo::Bbr3
     }
 
+    fn state_name(&self) -> &'static str {
+        if self.resume.is_some() {
+            "BBR3:Resume"
+        } else if self.in_startup {
+            "BBR3:Startup"
+        } else if self.in_probe_rtt {
+            "BBR3:ProbeRTT"
+        } else {
+            match self.probe_phase {
+                0 => "BBR3:ProbeBW_Up",
+                1 => "BBR3:ProbeBW_Down",
+                _ => "BBR3:ProbeBW_Cruise",
+            }
+        }
+    }
+
+    fn est_bw_bps(&self) -> u64 {
+        self.btl_bw
+    }
+
+    fn est_loss_rate(&self) -> Option<f64> {
+        let win_total = self.delivered_in_window.saturating_add(self.lost_in_window);
+        if win_total >= 8 * 1024 {
+            Some(
+                (self.lost_in_window as f64 / win_total as f64)
+                    .max(self.path_loss.bps as f64 / 10_000.0),
+            )
+        } else if self.path_loss.bps > 0 {
+            Some(self.path_loss.bps as f64 / 10_000.0)
+        } else {
+            None
+        }
+    }
+
     fn cwnd_bytes(&self) -> u64 {
         self.resume
             .as_ref()

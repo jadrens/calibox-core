@@ -50,6 +50,7 @@ pub struct RawCarrier {
     bind: BindOptions,
     rx: tokio::sync::Mutex<RxBatch>,
     bad_checksums: AtomicU64,
+    aux_batch_errors: AtomicU64,
 }
 
 impl RawCarrier {
@@ -139,6 +140,7 @@ impl RawCarrier {
             bind,
             rx: tokio::sync::Mutex::new(RxBatch::new()),
             bad_checksums: AtomicU64::new(0),
+            aux_batch_errors: AtomicU64::new(0),
         })
     }
 
@@ -187,35 +189,15 @@ impl RawCarrier {
         Ok(())
     }
 
-    /// Send segments without waiting, returning the error if the kernel took none.
+    /// Send segments without waiting, returning how many the kernel took, or the error if none.
     fn send_now(
         &self,
         src: IpAddr,
         dst: SocketAddr,
         segs: &[(Encoded, &[u8])],
-    ) -> Option<io::Error> {
-        let pair = match self.pair(dst) {
-            Ok(pair) => pair,
-            Err(e) => return Some(e),
-        };
-        for (i, chunk) in segs.chunks(BATCH).enumerate() {
-            let mut refs: [(&[u8], &[u8]); BATCH] = [(&[], &[]); BATCH];
-            for (r, (head, inner)) in refs.iter_mut().zip(chunk) {
-                *r = (head.as_slice(), inner);
-            }
-            let mut sent = 0;
-            while sent < chunk.len() {
-                match pair.try_send(src, dst, &refs[sent..chunk.len()]) {
-                    Ok(n) => sent += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) if i == 0 && sent == 0 => return Some(e),
-                    // Part of the batch is out. With megabytes queued locally the rest is a
-                    // tail drop, and ADTP's loss recovery treats it as one.
-                    Err(_) => return None,
-                }
-            }
-        }
-        None
+    ) -> io::Result<usize> {
+        let pair = self.pair(dst)?;
+        send_batches(segs, |batch| pair.try_send(src, dst, batch))
     }
 
     /// Send a packet, or several that shall share the SYN of a new connection.
@@ -257,12 +239,15 @@ impl RawCarrier {
         Ok(())
     }
 
-    fn send_segments(&self, dst: SocketAddr, data: &[u8], segment: usize) -> io::Result<()> {
+    fn send_segments(&self, dst: SocketAddr, data: &[u8], segment: usize) -> io::Result<usize> {
         // The engine turns batching off for good on any other error, and sends these packets
         // one by one on this one, which reports the real problem.
         let one_by_one = || io::Error::from(io::ErrorKind::WouldBlock);
+        if segment == 0 || data.is_empty() {
+            return Ok(0);
+        }
         let dst = canonical(dst);
-        if segment == 0 || self.check_len(dst, segment.min(data.len())).is_err() {
+        if self.check_len(dst, segment.min(data.len())).is_err() {
             return Err(one_by_one());
         }
         let now = Instant::now();
@@ -288,10 +273,8 @@ impl RawCarrier {
             .map(|(h, inner)| (encode(h, inner), inner))
             .collect();
         // On failure the skipped sequence numbers look like loss, which costs nothing.
-        match self.send_now(headers[0].src.ip(), dst, &segs) {
-            Some(_) => Err(one_by_one()),
-            None => Ok(()),
-        }
+        self.send_now(headers[0].src.ip(), dst, &segs)
+            .map_err(|_| one_by_one())
     }
 
     /// Run one segment through the state machine and send whatever it calls for. Returns
@@ -312,7 +295,10 @@ impl RawCarrier {
                 .iter()
                 .map(|(h, inner)| (encode(h, inner), &inner[..]))
                 .collect();
-            self.send_now(first.src.ip(), first.dst, &segs);
+            if !matches!(self.send_now(first.src.ip(), first.dst, &segs), Ok(n) if n == segs.len())
+            {
+                self.aux_batch_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
         reaction.deliver
     }
@@ -341,7 +327,12 @@ impl RawCarrier {
                 r = readable(&self.v6) => r?,
                 due = self.stack.due_syns() => {
                     for (h, payload) in &due {
-                        self.send_now(h.src.ip(), h.dst, &[(encode(h, payload), payload)]);
+                        if !matches!(
+                            self.send_now(h.src.ip(), h.dst, &[(encode(h, payload), payload)]),
+                            Ok(1)
+                        ) {
+                            self.aux_batch_errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -382,6 +373,44 @@ async fn readable(pair: &Option<RawPair>) -> io::Result<()> {
     }
 }
 
+fn send_batches(
+    segs: &[(Encoded, &[u8])],
+    mut try_send: impl FnMut(&[(&[u8], &[u8])]) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut sent_total = 0usize;
+    for chunk in segs.chunks(BATCH) {
+        let mut refs: [(&[u8], &[u8]); BATCH] = [(&[], &[]); BATCH];
+        for (r, (head, inner)) in refs.iter_mut().zip(chunk) {
+            *r = (head.as_slice(), inner);
+        }
+        let mut sent = 0;
+        while sent < chunk.len() {
+            match try_send(&refs[sent..chunk.len()]) {
+                Ok(0) => {
+                    return if sent_total == 0 {
+                        Err(io::Error::from(io::ErrorKind::WriteZero))
+                    } else {
+                        Ok(sent_total)
+                    };
+                }
+                Ok(n) => {
+                    sent += n;
+                    sent_total += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return if sent_total == 0 {
+                        Err(e)
+                    } else {
+                        Ok(sent_total)
+                    };
+                }
+            }
+        }
+    }
+    Ok(sent_total)
+}
+
 impl PacketCarrier for RawCarrier {
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
         let mtu = if is_ipv6 {
@@ -403,7 +432,31 @@ impl PacketCarrier for RawCarrier {
     }
 
     fn try_send_segments(&self, dst: SocketAddr, data: &[u8], segment: u16) -> io::Result<()> {
+        let seg = usize::from(segment);
+        let count = if seg == 0 || data.is_empty() {
+            0
+        } else {
+            data.len().div_ceil(seg)
+        };
+        let sent = self.send_segments(dst, data, seg)?;
+        if sent < count {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn try_send_segments_count(
+        &self,
+        dst: SocketAddr,
+        data: &[u8],
+        segment: u16,
+    ) -> io::Result<usize> {
         self.send_segments(dst, data, usize::from(segment))
+    }
+
+    fn aux_batch_errors(&self) -> u64 {
+        self.aux_batch_errors.load(Ordering::Relaxed)
     }
 
     fn confirm_authenticated_peer(&self, peer: SocketAddr) {
@@ -424,5 +477,70 @@ impl PacketCarrier for RawCarrier {
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
         Box::pin(self.recv_packet(buf))
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::carrier::ftcp::segment::ACK;
+
+    fn dummy_segs(count: usize) -> Vec<(Encoded, &'static [u8])> {
+        let payload: &'static [u8] = &[0x42; 64];
+        let src: SocketAddr = "10.0.0.1:40000".parse().unwrap();
+        let dst: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        (0..count)
+            .map(|i| {
+                let h = Header {
+                    src,
+                    dst,
+                    seq: 1 + (i as u32) * 66,
+                    ack: 1,
+                    flags: ACK,
+                    ip_id: i as u16,
+                    flow_label: 0,
+                    mss: 0,
+                    tfo: Default::default(),
+                };
+                (encode(&h, payload), payload)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_batch_send_returns_accepted_prefix_instead_of_dropping_tail() {
+        let segs = dummy_segs(20);
+
+        // Partial progress inside the first BATCH (5 accepted, then WouldBlock):
+        // must report Ok(5) rather than pretending all 20 left or 0 left.
+        let mut step = 0usize;
+        let sent = send_batches(&segs, |batch| {
+            step += 1;
+            match step {
+                1 => Ok(5.min(batch.len())),
+                _ => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            }
+        })
+        .expect("partial batch must report accepted prefix");
+        assert_eq!(sent, 5);
+
+        // Full first BATCH (16), EINTR retry on second BATCH, then 3 accepted before WouldBlock.
+        let mut step = 0usize;
+        let sent = send_batches(&segs, |batch| {
+            step += 1;
+            match step {
+                1 => Ok(batch.len()),
+                2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                3 => Ok(3.min(batch.len())),
+                _ => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            }
+        })
+        .expect("multi-chunk partial batch must report total accepted count");
+        assert_eq!(sent, 19);
+
+        // Zero segments accepted returns the underlying error so caller falls back cleanly.
+        let err = send_batches(&segs, |_| Err(io::Error::from(io::ErrorKind::WouldBlock)))
+            .expect_err("zero accepted segments must return error");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
 }

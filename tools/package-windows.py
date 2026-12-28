@@ -2,7 +2,7 @@
 """Packs a Windows release: calibox-core.exe with the files it needs, in one directory. These are
 wintun.dll for TUN, and on x86-64 WinDivert, which `adtp-ftcp` and `direct-lab` `syn-bait` need.
 
-  tools/package-windows.py [--arch x86_64|arm64] <calibox-core.exe> <output.zip>
+  tools/package-windows.py [--arch x86_64|arm64] [--with tsubasa] <calibox-core.exe> <output.zip>
   tools/package-windows.py --windivert <directory>    puts only the files of WinDivert there
 """
 
@@ -53,6 +53,7 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--arch", choices=WINTUN_DIRECTORY, default="x86_64")
+    parser.add_argument("--with", dest="feature", choices=["tsubasa"], help="add its licence")
     parser.add_argument("--windivert", type=Path, metavar="DIRECTORY")
     parser.add_argument("exe", type=Path, nargs="?")
     parser.add_argument("output", type=Path, nargs="?")
@@ -73,8 +74,9 @@ def main() -> None:
     files["windows.yaml"] = (root / "examples/windows.yaml").read_bytes()
     for name in ("LICENSE", "NOTICE"):
         files[f"{name}.txt"] = (root / name).read_bytes()
-    tsubasa = [(root / "crates/tsubasa" / name).read_bytes() for name in ("NOTICE", "LICENSE")]
-    files["LICENSE-tsubasa.txt"] = b"\n".join(tsubasa)
+    if args.feature:
+        tsubasa = [(root / "crates/tsubasa" / name).read_bytes() for name in ("NOTICE", "LICENSE")]
+        files["LICENSE-tsubasa.txt"] = b"\n".join(tsubasa)
     with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             archive.writestr(f"calibox-core/{name}", data)
