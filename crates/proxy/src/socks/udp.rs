@@ -27,6 +27,24 @@ fn source_allowed(source: SocketAddr, client_ip: IpAddr, expected_port: u16) -> 
         && (expected_port == 0 || source.port() == expected_port)
 }
 
+/// Whether the internet cannot reach the address.
+fn is_internal(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            // The last one is for carriers (RFC 6598).
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || a == 100 && b & 0xc0 == 64
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// Whether there is a NAT between both sides, so that one end cannot use the address `inside`,
+/// which the other one has behind it.
+fn is_behind_nat(inside: IpAddr, outside: IpAddr) -> bool {
+    is_internal(inside) && !is_internal(outside)
+}
+
 pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u16) -> Result<()> {
     let bind = SocketAddr::new(control.local_addr()?.ip().to_canonical(), 0);
     let socket =
@@ -38,9 +56,16 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
             }
         };
     let bound = socket.local_addr()?;
-    let bound = SocketAddr::new(bound.ip().to_canonical(), bound.port());
-    reply(&mut control, 0, Some(bound)).await?;
+    let mut bound = SocketAddr::new(bound.ip().to_canonical(), bound.port());
     let client_ip = session.peer.ip().to_canonical();
+    if is_behind_nat(bound.ip(), client_ip) {
+        // The client then uses the address that it has for this server.
+        bound.set_ip(match bound {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        });
+    }
+    reply(&mut control, 0, Some(bound)).await?;
     let mut buffer = vec![0; MAX_DATAGRAM];
     let mut sessions = calibox_transport::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
     sessions.set_reply_peer(|(_, header), peer| {
@@ -130,6 +155,8 @@ pub async fn associate(
     ensure!(relay.port != 0, "invalid SOCKS5 relay port");
     let host = match relay.host {
         Host::Ip(ip) if ip.to_canonical().is_unspecified() => peer,
+        // Many servers do not know that they are behind a NAT.
+        Host::Ip(ip) if peer.ip().is_some_and(|peer| is_behind_nat(ip, peer)) => peer,
         Host::Ip(ip) => ip.to_canonical().into(),
         name => name,
     };
@@ -172,6 +199,26 @@ impl calibox_transport::udp::Datagram for Associate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_nat_between_both_sides() {
+        for (inside, outside, nat) in [
+            ("172.20.0.5", "203.0.113.9", true),
+            ("100.64.0.1", "203.0.113.9", true),
+            ("::ffff:10.0.0.1", "203.0.113.9", true),
+            ("fd00::1", "2001:db8::1", true),
+            // Both are in the same network, or there is a VPN.
+            ("172.20.0.5", "192.168.1.2", false),
+            ("127.0.0.1", "127.0.0.1", false),
+            ("100.64.0.1", "100.64.0.2", false),
+            ("198.51.100.1", "203.0.113.9", false),
+            ("198.51.100.1", "10.0.0.1", false),
+            ("100.128.0.1", "203.0.113.9", false),
+        ] {
+            let found = is_behind_nat(inside.parse().unwrap(), outside.parse().unwrap());
+            assert_eq!(found, nat, "{inside} {outside}");
+        }
+    }
 
     #[test]
     fn unspecified_port_allows_multiple_client_ports_from_same_ip() {
