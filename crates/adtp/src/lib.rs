@@ -11,7 +11,7 @@
 //!     zero `T_fec_grace`, driven by RACK-TLP + `BBRv3` / `Copa`
 //! - Default `cipher: none` (0B tag) with optional PSK BLAKE3 MAC handshake auth, plus explicit AEAD options
 //! - `AdtpClientPool`, `AdtpListener`, `AdtpStream` (`AsyncRead + AsyncWrite + Send + Unpin`),
-//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`)
+//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`, `adtp-ftcp-tls`)
 
 pub mod arq;
 pub mod carrier;
@@ -52,6 +52,13 @@ pub use optimizer::{
     evaluate_utility, target_failure_prob,
 };
 
+pub(crate) fn engine_now_ms_fallback() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[doc(hidden)]
 pub mod fuzz {
     use std::net::SocketAddr;
@@ -69,6 +76,7 @@ pub mod fuzz {
     }
 
     pub fn fuzz_faketcp(data: &[u8]) {
+        crate::carrier::ftcp_tls::fuzz_entry(data);
         let _ = parse_options(data);
         let _ = parse_ipv4(data);
         if let Some(tcp) = parse_tcp(data) {

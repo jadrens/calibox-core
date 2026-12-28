@@ -91,7 +91,7 @@ impl Config {
                 i.listen
             );
             i.node
-                .validate_ftcp_modes()
+                .validate_ftcp_modes(true)
                 .with_context(|| format!("inbound {}", i.node.name))?;
             i.node
                 .validate_tsubasa(true)
@@ -102,7 +102,7 @@ impl Config {
             if let Some(iface) = &o.interface_name {
                 validate_interface_name(iface)?;
             }
-            o.validate_ftcp_modes()
+            o.validate_ftcp_modes(false)
                 .with_context(|| format!("outbound {}", o.name))?;
             o.validate_tsubasa(false)
                 .with_context(|| format!("outbound {}", o.name))?;
@@ -199,6 +199,13 @@ impl Config {
                 continue;
             };
             let auto = modes == FtcpModes::Auto;
+            let inbound_tls = matches!(key, NodeKey::Inbound(_)) && node.is_adtp_ftcp_tls();
+            let transport_name = node.adtp_transport().map_or("adtp-ftcp", |t| t.name);
+            let candidates: &[FtcpMode] = if inbound_tls && auto {
+                &[FtcpMode::Raw]
+            } else {
+                modes.candidates()
+            };
             let udp_taken = match key {
                 NodeKey::Inbound(i) => {
                     let inbound = &self.inbounds[i];
@@ -209,9 +216,11 @@ impl Config {
                 NodeKey::Outbound(_) => false,
             };
             let mut skipped = Vec::new();
-            let kept: Vec<FtcpMode> = (modes.candidates().iter().copied())
+            let kept: Vec<FtcpMode> = (candidates.iter().copied())
                 .filter(|&mode| {
-                    let reason = if !mode.available(caps) {
+                    let reason = if inbound_tls && mode != FtcpMode::Raw {
+                        "adtp-ftcp-tls server only supports raw".to_owned()
+                    } else if !mode.available(caps) {
                         format!("needs {}", mode.needs(caps).join(" and "))
                     } else if auto && mode == FtcpMode::Driver && udp_taken && !caps.windows_ftcp {
                         "another listener has the UDP port".to_owned()
@@ -225,6 +234,9 @@ impl Config {
                 })
                 .collect();
             if skipped.is_empty() {
+                if inbound_tls && auto {
+                    settled.push((key, kept));
+                }
                 continue;
             }
             let (role, name, skipped) = (key.role(), &node.name, skipped.join("; "));
@@ -234,7 +246,9 @@ impl Config {
             );
             // Windows has one mode only, so there was no choice.
             if !(auto && caps.windows_ftcp) {
-                notes.push(format!("{role} {name}: adtp-ftcp goes without {skipped}"));
+                notes.push(format!(
+                    "{role} {name}: {transport_name} goes without {skipped}"
+                ));
             }
             settled.push((key, kept));
         }
@@ -248,7 +262,7 @@ impl Config {
         Ok(notes)
     }
 
-    /// Fails if the device or the subnet of an `adtp-ftcp` node belongs to somebody else.
+    /// Fails if the device or the subnet of an `adtp-ftcp` or `adtp-ftcp-tls` node belongs to somebody else.
     /// Returns the nodes with `ftcp-mode: auto` for which that is so, as they can do without.
     fn ftcp_tun_conflicts(&self) -> Result<Vec<NodeKey>> {
         let device = self.proxy.tun.as_ref().map(|t| t.options.device.as_str());
@@ -264,6 +278,9 @@ impl Config {
 
         let mut nodes = Vec::new();
         for (key, node) in self.nodes() {
+            if matches!(key, NodeKey::Inbound(_)) && node.is_adtp_ftcp_tls() {
+                continue;
+            }
             if let Some(modes) = node.ftcp_modes()?
                 && modes.contains(FtcpMode::Tun)
             {

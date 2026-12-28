@@ -33,9 +33,16 @@ use super::types::{
 
 pub struct AdtpListener {
     local_addr: SocketAddr,
+    carrier: Arc<dyn PacketCarrier>,
     accept_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpConnection>>,
     path_cache: Arc<PathProfileCache>,
     _task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AdtpListener {
+    fn drop(&mut self) {
+        self.carrier.close_listener();
+    }
 }
 
 impl AdtpListener {
@@ -49,6 +56,7 @@ impl AdtpListener {
     pub fn with_carrier(config: ServerConfig, carrier: Arc<dyn PacketCarrier>) -> Result<Self> {
         config.validate()?;
         let local_addr = carrier.local_addr()?;
+        let listener_carrier = Arc::clone(&carrier);
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let path_cache = Arc::new(PathProfileCache::new(
             config.path_cache_capacity,
@@ -62,6 +70,7 @@ impl AdtpListener {
 
         Ok(Self {
             local_addr,
+            carrier: listener_carrier,
             accept_rx: tokio::sync::Mutex::new(accept_rx),
             path_cache,
             _task: task,
@@ -162,7 +171,16 @@ async fn run_server_demux(
         let (pkt_bytes, src) = if let Some(item) = pending_batch.pop_front() {
             item
         } else {
-            match carrier.recv_packet_bytes(&mut buf).await {
+            let no_active_conns = conns.read().unwrap().is_empty();
+            let recv_res = if no_active_conns {
+                tokio::select! {
+                    () = accept_tx.closed() => break,
+                    r = carrier.recv_packet_bytes(&mut buf) => r,
+                }
+            } else {
+                carrier.recv_packet_bytes(&mut buf).await
+            };
+            match recv_res {
                 Ok(v) => {
                     recv_errors = 0;
                     while let Some(extra) = carrier.try_recv_packet_bytes() {
@@ -405,11 +423,13 @@ async fn run_server_demux(
                 &sh_pkt[..BASE_HDR_LEN],
                 &sh_pkt[BASE_HDR_LEN..],
             );
-            let sess = SessionKeys::derive(
+            let hybrid = carrier.handshake_secret(src);
+            let sess = SessionKeys::derive_with_hybrid(
                 &psk,
                 &s_sk,
                 &ch.client_ephemeral_pk,
                 &transcript,
+                hybrid.as_ref(),
                 selected_cipher,
             );
             (sess.s2c_app, sess.c2s_app)

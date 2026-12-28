@@ -8,7 +8,7 @@ use super::protocol::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, or `adtp-ftcp`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`, or `adtp-ftcp-tls`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
@@ -16,6 +16,13 @@ pub enum CarrierKind {
     UdpQuic,
     UdpObfs,
     Ftcp,
+    FtcpTls,
+}
+
+impl CarrierKind {
+    pub const fn is_fake_tcp(self) -> bool {
+        matches!(self, Self::Ftcp | Self::FtcpTls)
+    }
 }
 
 /// Kernel driver of `ftcp-mode: driver`. `Default` picks the best one available, eBPF today.
@@ -182,23 +189,32 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic` and `adtp-ftcp`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`, and `adtp-ftcp-tls`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
-    /// Server name in the ClientHello of `adtp-udp-quic`. Clients only.
+    /// Server name in the ClientHello of `adtp-udp-quic` or `adtp-ftcp-tls`. Clients only.
     pub sni: Option<String>,
-    /// HTTP/3 site that `adtp-udp-quic` shows to strangers. Servers only.
+    /// Site that `adtp-udp-quic` or `adtp-ftcp-tls` shows to strangers. Servers only.
     pub target: Option<String>,
-    /// Whether `adtp-udp-quic` clients resume sessions with 0-RTT packets.
+    /// Whether `adtp-udp-quic` or `adtp-ftcp-tls` clients send 0-RTT early data.
     #[serde(skip)]
     pub zero_rtt: bool,
-    /// Keys of `adtp-udp-quic`: one for a client, all of them for a server.
+    /// Keys of `adtp-udp-quic` or `adtp-ftcp-tls`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
+    /// Anti-replay clock-skew window in milliseconds for `adtp-ftcp-tls` server handshakes.
+    #[serde(skip)]
+    pub replay_window_ms: u64,
+    /// Anti-replay cache capacity per bucket for `adtp-ftcp-tls` server handshakes.
+    #[serde(skip)]
+    pub replay_cache_capacity: usize,
+    /// Handshake timeout in milliseconds for `adtp-ftcp-tls`.
+    #[serde(skip)]
+    pub handshake_timeout_ms: u64,
     /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
-    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    /// The ways to make Fake-TCP that `adtp-ftcp` or `adtp-ftcp-tls` may use, tried in this order.
     pub ftcp_mode: FtcpModes,
     /// Kernel driver of `ftcp-mode: driver`.
     pub driver_type: DriverType,
@@ -212,19 +228,43 @@ pub struct CarrierOptions {
     pub tun_ip: Option<TunIpCidr>,
     /// Allow a server-side `ftcp-mode: driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
-    /// TCP Fast Open for the Fake-TCP carriers: the first packets travel in the SYN.
+    /// TCP Fast Open for `adtp-ftcp`: the first packets travel in the SYN.
     pub tfo: bool,
     /// Optional socket/egress binding (interface, source IP, routing mark).
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
 }
 
+impl Default for CarrierOptions {
+    fn default() -> Self {
+        Self {
+            sni: None,
+            target: None,
+            zero_rtt: false,
+            psks: Vec::new(),
+            replay_window_ms: 30_000,
+            replay_cache_capacity: 65_536,
+            handshake_timeout_ms: 5_000,
+            obfs_password: None,
+            ftcp_mode: FtcpModes::Auto,
+            driver_type: DriverType::Default,
+            driver_iface: None,
+            ebpf_object: EbpfObject::BuiltIn,
+            tun_name: None,
+            tun_ip: None,
+            allow_udp_fallback: false,
+            tfo: false,
+            bind: calibox_transport::net::BindOptions::default(),
+        }
+    }
+}
+
 impl CarrierOptions {
     pub fn validate_for_carrier(&self, carrier: CarrierKind) -> Result<()> {
         if let Some(sni) = &self.sni {
-            if carrier != CarrierKind::UdpQuic {
+            if !matches!(carrier, CarrierKind::UdpQuic | CarrierKind::FtcpTls) {
                 return Err(AdtpError::InvalidConfig(
-                    "sni is only valid on adtp-udp-quic transport".into(),
+                    "sni is only valid on adtp-udp-quic or adtp-ftcp-tls transport".into(),
                 ));
             }
             if !is_host_name(sni) {
@@ -234,9 +274,9 @@ impl CarrierOptions {
             }
         }
         if let Some(target) = &self.target {
-            if carrier != CarrierKind::UdpQuic {
+            if !matches!(carrier, CarrierKind::UdpQuic | CarrierKind::FtcpTls) {
                 return Err(AdtpError::InvalidConfig(
-                    "target is only valid on adtp-udp-quic transport".into(),
+                    "target is only valid on adtp-udp-quic or adtp-ftcp-tls transport".into(),
                 ));
             }
             if crate::carrier::quic::Target::parse(target).is_none() {
@@ -248,6 +288,11 @@ impl CarrierOptions {
         if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "adtp-udp-quic transport requires a psk".into(),
+            ));
+        }
+        if carrier == CarrierKind::FtcpTls && self.psks.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-ftcp-tls transport requires a psk".into(),
             ));
         }
         match &self.obfs_password {
@@ -269,17 +314,15 @@ impl CarrierOptions {
             _ => {}
         }
 
-        if carrier != CarrierKind::Ftcp {
-            for (name, set) in [
-                ("ftcp-mode", self.ftcp_mode != FtcpModes::Auto),
-                ("tfo", self.tfo),
-            ] {
-                if set {
-                    return Err(AdtpError::InvalidConfig(format!(
-                        "{name} is only valid on adtp-ftcp transport"
-                    )));
-                }
-            }
+        if !carrier.is_fake_tcp() && self.ftcp_mode != FtcpModes::Auto {
+            return Err(AdtpError::InvalidConfig(
+                "ftcp-mode is only valid on adtp-ftcp or adtp-ftcp-tls transport".into(),
+            ));
+        }
+        if carrier != CarrierKind::Ftcp && self.tfo {
+            return Err(AdtpError::InvalidConfig(
+                "tfo is only valid on adtp-ftcp transport".into(),
+            ));
         }
         for (name, set, mode) in [
             (
@@ -300,9 +343,9 @@ impl CarrierOptions {
             ("tun-name", self.tun_name.is_some(), FtcpMode::Tun),
             ("tun-ip", self.tun_ip.is_some(), FtcpMode::Tun),
         ] {
-            if set && !(carrier == CarrierKind::Ftcp && self.ftcp_mode.contains(mode)) {
+            if set && !(carrier.is_fake_tcp() && self.ftcp_mode.contains(mode)) {
                 return Err(AdtpError::InvalidConfig(format!(
-                    "{name} is only valid on adtp-ftcp transport whose ftcp-mode can be {mode}"
+                    "{name} is only valid on adtp-ftcp or adtp-ftcp-tls transport whose ftcp-mode can be {mode}"
                 )));
             }
         }
@@ -326,11 +369,18 @@ impl CarrierOptions {
     }
 }
 
-/// `adtp-udp-quic` hides packets that ADTP has encrypted, it does not encrypt them itself.
-pub(super) fn validate_quic_cipher(carrier: CarrierKind, cipher: CipherSuite) -> Result<()> {
+/// `adtp-udp-quic` and `adtp-ftcp-tls` hide packets that ADTP has encrypted;
+/// they do not encrypt steady-state payloads a second time.
+pub(super) fn validate_disguise_cipher(carrier: CarrierKind, cipher: CipherSuite) -> Result<()> {
     if carrier == CarrierKind::UdpQuic && cipher.is_none() {
         return Err(AdtpError::InvalidConfig(
             "adtp-udp-quic transport requires an encrypted cipher (for example 'cipher: auto')"
+                .into(),
+        ));
+    }
+    if carrier == CarrierKind::FtcpTls && cipher.is_none() {
+        return Err(AdtpError::InvalidConfig(
+            "adtp-ftcp-tls transport requires an encrypted cipher (for example 'cipher: auto')"
                 .into(),
         ));
     }

@@ -204,6 +204,19 @@ tag: inbounds
       <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: yaml-vless-inbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: yaml-vless-inbound -->
+
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-server -->
+```
+
 ```yaml typical tcp
 <!-- quote: yaml-vless-inbound-typical -->
     transport:      # 默认的传输，可以省略整个 transport
@@ -237,7 +250,7 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp` 时只有 `raw` 支持该字段．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp` 或 `adtp-ftcp-tls` 时只有 `raw` 支持该字段．
 
 **`users`**: `对象列表`
 

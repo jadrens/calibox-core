@@ -80,4 +80,20 @@ transport:
 
 <!-- quote: adtp/fields-tun -->
 
+### `type: adtp-ftcp-tls`
+
+外形是浏览器访问 TLS 1.3 网站的 Fake-TCP 连接．原理与限制见 [`adtp-ftcp-tls` 的伪装](/docs/protocols/adtp/#adtp-ftcp-tls-de-wei-zhuang)．
+
+```yaml typical
+transport:
+  <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full
+transport:
+  <!-- quote: adtp/yaml-ftcp-tls-client -->
+```
+
+使用 [`adtp-udp`](#type-adtp-udp) 的通用字段、[`sni`](#sni) 以及 [`adtp-ftcp`](#type-adtp-ftcp) 的 `ftcp-mode` / `driver-*` / `tun-*` 字段（不支持 `tfo`）．`sni` 和 `psk` 必填，`cipher` 不能为 `none`，`send-earlydata` 默认为 `false`．客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．
+
 <!-- quote: adtp/unprivileged -->

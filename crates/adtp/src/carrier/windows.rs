@@ -662,6 +662,119 @@ impl PacketCarrier for WindowsCarrier {
     }
 }
 
+impl super::ftcp_tls::client::RawTcpTransport for WindowsCarrier {
+    fn reported_local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn tcp_local_port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    fn route_source_ip(&self, dst: SocketAddr) -> io::Result<IpAddr> {
+        self.source_to(canonical(dst))
+    }
+
+    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.max_inner_payload(link_mtu, is_ipv6) + 2
+    }
+
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    fn try_send_raw_segments(&self, segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
+        if segments.is_empty() {
+            return Ok(0);
+        }
+        match &self.link {
+            Link::Driver { socket, .. } => {
+                let mut sent = 0usize;
+                for (h, _w, payload) in segments {
+                    let wire = super::ftcp::envelope::datagram_raw(h, payload);
+                    match socket.try_send_to(&wire, h.dst) {
+                        Ok(_) => sent += 1,
+                        Err(e) if sent == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                Ok(sent)
+            }
+            Link::Divert { sender, .. } => {
+                let mut sent = 0usize;
+                for chunk in segments.chunks(MAX_BATCH) {
+                    let res = match chunk {
+                        [(h, w, inner)] => {
+                            sender.send(&super::ftcp::segment::packet_raw(h, *w, inner), 1)
+                        }
+                        _ => {
+                            let mut wire = Vec::with_capacity(
+                                chunk.iter().map(|(_, _, inner)| inner.len() + 84).sum(),
+                            );
+                            for (h, w, inner) in chunk {
+                                wire.extend_from_slice(&super::ftcp::segment::packet_raw(
+                                    h, *w, inner,
+                                ));
+                            }
+                            sender.send(&wire, chunk.len())
+                        }
+                    };
+                    match res {
+                        Ok(()) => sent += chunk.len(),
+                        Err(e) if sent == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                Ok(sent)
+            }
+        }
+    }
+
+    fn send_raw_segment<'a>(
+        &'a self,
+        header: &'a Header,
+        window: u16,
+        payload: &'a [u8],
+    ) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            loop {
+                match (
+                    self.try_send_raw_segments(&[(*header, window, payload)]),
+                    &self.link,
+                ) {
+                    (Err(e), Link::Driver { socket, .. })
+                        if e.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        socket.writable().await?;
+                    }
+                    (done, _) => return done.map(drop),
+                }
+            }
+        })
+    }
+
+    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, super::ftcp_tls::client::RawTcpSegment> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            let port = self.local_addr.port();
+            loop {
+                while let Some(seg) = rx.segments.pop_front() {
+                    if seg.tcp.dst_port != port || self.server.is_some_and(|s| s != seg.src) {
+                        continue;
+                    }
+                    return Ok(super::ftcp_tls::client::RawTcpSegment {
+                        src: seg.src,
+                        dst_ip: seg.dst,
+                        tcp: seg.tcp,
+                        payload: seg.payload,
+                    });
+                }
+                self.fill(&mut rx).await?;
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ftcp::fastopen::Tfo;

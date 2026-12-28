@@ -337,6 +337,95 @@ impl PacketCarrier for TunCarrier {
     }
 }
 
+impl super::ftcp_tls::client::RawTcpTransport for TunCarrier {
+    fn reported_local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.reported_addr)
+    }
+
+    fn tcp_local_port(&self) -> u16 {
+        self.stack_addr.port()
+    }
+
+    fn route_source_ip(&self, _dst: SocketAddr) -> io::Result<std::net::IpAddr> {
+        Ok(self.stack_addr.ip())
+    }
+
+    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.max_inner_payload(link_mtu, is_ipv6) + 2
+    }
+
+    fn supports_batch(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn try_send_raw_segments(
+        &self,
+        segments: &[(super::ftcp::segment::Header, u16, &[u8])],
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut sent = 0usize;
+            for (h, w, payload) in segments {
+                let pkt = super::ftcp::segment::packet_raw(h, *w, payload);
+                loop {
+                    match self.dev.try_send(&pkt) {
+                        Ok(_) => {
+                            sent += 1;
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if sent == 0 => return Err(e),
+                        Err(_) => return Ok(sent),
+                    }
+                }
+            }
+            Ok(sent)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = segments;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn send_raw_segment<'a>(
+        &'a self,
+        header: &'a super::ftcp::segment::Header,
+        window: u16,
+        payload: &'a [u8],
+    ) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            let pkt = super::ftcp::segment::packet_raw(header, window, payload);
+            self.device_send(&pkt).await
+        })
+    }
+
+    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, super::ftcp_tls::client::RawTcpSegment> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            loop {
+                let n = self.device_recv(&mut rx.buf).await?;
+                let Some((src, dst, tcp_segment)) = parse_ip(&rx.buf[..n]) else {
+                    continue;
+                };
+                let Some(tcp) = parse_tcp(tcp_segment) else {
+                    continue;
+                };
+                if SocketAddr::new(dst, tcp.dst_port) != self.stack_addr {
+                    continue;
+                }
+                let payload = Bytes::copy_from_slice(&tcp_segment[tcp.header_len..]);
+                return Ok(super::ftcp_tls::client::RawTcpSegment {
+                    src: SocketAddr::new(src, tcp.src_port),
+                    dst_ip: dst,
+                    tcp,
+                    payload,
+                });
+            }
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn stack(is_server: bool, port: u16, mtu: u16, fast_open: bool) -> Stack {
     Stack::new(

@@ -22,7 +22,7 @@ pub use protocol::{
 };
 pub use startup::{Startup, StartupOverrides};
 
-use carrier::validate_quic_cipher;
+use carrier::validate_disguise_cipher;
 use psk::{deserialize_opt_psk, deserialize_psks};
 
 /// ADTP client configuration.
@@ -37,11 +37,11 @@ pub struct ClientConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
-    /// Server name an observer sees in the ClientHello of `adtp-udp-quic`.
+    /// Server name an observer sees in the ClientHello of `adtp-udp-quic` or `adtp-ftcp-tls`.
     pub sni: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
-    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    /// The ways to make Fake-TCP that `adtp-ftcp` or `adtp-ftcp-tls` may use, tried in this order.
     pub ftcp_mode: FtcpModes,
     pub driver_type: DriverType,
     pub driver_iface: Option<String>,
@@ -144,11 +144,13 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// Whether early data is on. On `adtp-udp-quic` it changes what the connection looks like, so
-    /// it is off there unless asked for.
+    /// Whether early data is on. On `adtp-udp-quic` and `adtp-ftcp-tls` it changes what
+    /// the connection looks like, so it is off there unless asked for.
     pub fn zero_rtt(&self) -> bool {
-        self.send_earlydata
-            .unwrap_or(self.carrier != CarrierKind::UdpQuic)
+        self.send_earlydata.unwrap_or(!matches!(
+            self.carrier,
+            CarrierKind::UdpQuic | CarrierKind::FtcpTls
+        ))
     }
 
     /// Whether `interface-name` applies.
@@ -162,6 +164,9 @@ impl ClientConfig {
             target: None,
             zero_rtt: self.zero_rtt(),
             psks: self.psk.into_iter().collect(),
+            replay_window_ms: 30_000,
+            replay_cache_capacity: 65_536,
+            handshake_timeout_ms: self.handshake_timeout_ms,
             obfs_password: self.obfs_password.clone(),
             ftcp_mode: self.ftcp_mode.clone(),
             driver_type: self.driver_type,
@@ -189,10 +194,15 @@ impl ClientConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
-        validate_quic_cipher(self.carrier, self.cipher)?;
+        validate_disguise_cipher(self.carrier, self.cipher)?;
         if self.carrier == CarrierKind::UdpQuic && self.sni.is_none() {
             return Err(AdtpError::InvalidConfig(
                 "adtp-udp-quic transport requires sni".into(),
+            ));
+        }
+        if self.carrier == CarrierKind::FtcpTls && self.sni.is_none() {
+            return Err(AdtpError::InvalidConfig(
+                "adtp-ftcp-tls transport requires sni".into(),
             ));
         }
         if let Some(psk) = self.psk {
@@ -290,9 +300,9 @@ impl ClientConfig {
     }
 }
 
-/// The other modes of `adtp-ftcp` name their device in `driver-iface` and `tun-name`.
+/// The other Fake-TCP modes name their device in `driver-iface` and `tun-name`.
 fn supports_interface_name(carrier: CarrierKind, modes: &FtcpModes) -> bool {
-    carrier != CarrierKind::Ftcp || modes.contains(FtcpMode::Raw)
+    !carrier.is_fake_tcp() || modes.contains(FtcpMode::Raw)
 }
 
 /// Below the 500 MB/s from which the sender no longer paces, or the ceiling would not hold.
@@ -318,12 +328,12 @@ pub struct ServerConfig {
     pub carrier: CarrierKind,
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
-    /// HTTP/3 site that `adtp-udp-quic` shows to everyone who is not one of our clients, as
-    /// `host:port` or a local port. Without it they get no answer.
+    /// Site that `adtp-udp-quic` or `adtp-ftcp-tls` shows to everyone who is not one of
+    /// our clients, as `host:port` or a local port. Required on `adtp-ftcp-tls`.
     pub target: Option<String>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
-    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    /// The ways to make Fake-TCP that `adtp-ftcp` or `adtp-ftcp-tls` may use, tried in this order.
     pub ftcp_mode: FtcpModes,
     pub driver_type: DriverType,
     pub driver_iface: Option<String>,
@@ -422,6 +432,9 @@ impl ServerConfig {
             target: self.target.clone(),
             zero_rtt: false,
             psks: self.psks.clone(),
+            replay_window_ms: self.replay_window_ms,
+            replay_cache_capacity: self.replay_cache_capacity,
+            handshake_timeout_ms: 5_000,
             obfs_password: self.obfs_password.clone(),
             ftcp_mode: self.ftcp_mode.clone(),
             driver_type: self.driver_type,
@@ -445,7 +458,43 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
-        validate_quic_cipher(self.carrier, self.cipher)?;
+        validate_disguise_cipher(self.carrier, self.cipher)?;
+        if self.carrier == CarrierKind::FtcpTls {
+            if !cfg!(target_os = "linux") {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-ftcp-tls server is only supported on Linux".into(),
+                ));
+            }
+            let Some(raw_target) = &self.target else {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-ftcp-tls server requires target".into(),
+                ));
+            };
+            if let Some(parsed) = crate::carrier::quic::Target::parse(raw_target)
+                && target_loops_to_listener(&parsed, self.listen_addr)
+            {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-ftcp-tls target points back to listen_addr (self-loop)".into(),
+                ));
+            }
+            if !matches!(self.ftcp_mode, FtcpModes::Auto) && !self.ftcp_mode.is_only(FtcpMode::Raw)
+            {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-ftcp-tls server only supports ftcp-mode: raw".into(),
+                ));
+            }
+            if self.driver_type != DriverType::Default
+                || self.driver_iface.is_some()
+                || !self.ebpf_object.is_built_in()
+                || self.tun_name.is_some()
+                || self.tun_ip.is_some()
+            {
+                return Err(AdtpError::InvalidConfig(
+                    "driver and tun options are not supported on adtp-ftcp-tls server (only ftcp-mode: raw)"
+                        .into(),
+                ));
+            }
+        }
         if !self.cipher.is_none() && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(
                 "server requires at least one PSK for encrypted cipher".into(),
@@ -516,4 +565,23 @@ impl ServerConfig {
         }
         Ok(())
     }
+}
+
+pub(crate) fn target_loops_to_listener(
+    target: &crate::carrier::quic::Target,
+    listen_addr: SocketAddr,
+) -> bool {
+    if listen_addr.port() == 0 || target.port() != listen_addr.port() {
+        return false;
+    }
+    if let Ok(ip) = target.host().parse::<std::net::IpAddr>() {
+        return crate::carrier::quic::is_listener(SocketAddr::new(ip, target.port()), listen_addr);
+    }
+    if target.host().eq_ignore_ascii_case("localhost") {
+        let v4 = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), target.port());
+        let v6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), target.port());
+        return crate::carrier::quic::is_listener(v4, listen_addr)
+            || crate::carrier::quic::is_listener(v6, listen_addr);
+    }
+    false
 }

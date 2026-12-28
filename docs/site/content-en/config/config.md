@@ -199,11 +199,11 @@ Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`
 
 **`adtp-ftcp`**: `string` | `object`
 
-How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. On Windows it applies without administrator rights, without the driver files, or if the system refuses the driver. macOS supports none of the modes, so it always applies there. Available values:
+How to handle `adtp-ftcp` and `adtp-ftcp-tls` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. On Windows it applies without administrator rights, without the driver files, if the system refuses the driver, or on an `adtp-ftcp-tls` inbound (which supports only Linux). macOS supports none of the modes, so it always applies there. Available values:
 
 - `error`
-- `fallback-udp`: uses ADTP over UDP.
-- `fallback-tcp`: uses a normal TCP connection. A node without encryption of its own is disabled instead, so that nothing is sent in plaintext.
+- `fallback-udp`: uses ADTP over UDP (`adtp-udp`). When the node was `adtp-ftcp-tls`, `sni`, `target` and Fake-TCP options are stripped so no invalid field blocks startup, a warning is logged, and the **TLS 1.3 wire disguise is lost** (an inbound also loses `target` relaying; traffic becomes plain `adtp-udp`, which the peer must accept).
+- `fallback-tcp`: uses a normal TCP connection. A node without encryption of its own is disabled instead, so that nothing is sent in plaintext. When the node was `adtp-ftcp-tls`, `sni`, `target` and Fake-TCP options are stripped and a warning notes that the ADTP TLS disguise is lost.
 - `disable`: leaves out the inbound or disables the outbound.
 
 The object form is `{ action, port }`. `port` is an optional formula for the port of `fallback-udp` or `fallback-tcp`, and its result must be in `1–65535`.

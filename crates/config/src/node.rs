@@ -163,10 +163,11 @@ impl Node {
     pub fn listen_networks(&self) -> (bool, bool) {
         if let Some(adtp) = self.adtp_transport() {
             // The driver needs the UDP port too. `auto` goes without it if that port is taken.
-            let driver = matches!(
-                self.ftcp_modes(),
-                Ok(Some(FtcpModes::List(modes))) if modes.contains(&FtcpMode::Driver)
-            );
+            let driver = !adtp.tls
+                && matches!(
+                    self.ftcp_modes(),
+                    Ok(Some(FtcpModes::List(modes))) if modes.contains(&FtcpMode::Driver)
+                );
             return (adtp.fake_tcp, !adtp.fake_tcp || driver);
         }
         if self.kind == "tsubasa" {
@@ -389,7 +390,7 @@ impl Node {
         self.options.get("transport")?.get("config")?.as_object()
     }
 
-    /// How `adtp-ftcp` may make its Fake-TCP. `None` for all other transports.
+    /// How `adtp-ftcp` or `adtp-ftcp-tls` may make its Fake-TCP. `None` for all other transports.
     pub fn ftcp_modes(&self) -> Result<Option<FtcpModes>> {
         if self.adtp_transport().is_none_or(|t| !t.fake_tcp) {
             return Ok(None);
@@ -398,6 +399,10 @@ impl Node {
             None => Ok(Some(FtcpModes::Auto)),
             Some(modes) => Ok(Some(FtcpModes::deserialize(modes)?)),
         }
+    }
+
+    pub fn is_adtp_ftcp_tls(&self) -> bool {
+        self.adtp_transport().is_some_and(|t| t.tls)
     }
 
     /// Leaves only `modes`, and drops the settings of those that it takes away.
@@ -420,11 +425,29 @@ impl Node {
     }
 
     /// Settings of a mode that will never be used are mistakes.
-    pub(crate) fn validate_ftcp_modes(&self) -> Result<()> {
+    pub(crate) fn validate_ftcp_modes(&self, inbound: bool) -> Result<()> {
+        if self.uses_adtp_transport()
+            && self
+                .transport_config()
+                .is_some_and(|c| c.contains_key("look"))
+        {
+            anyhow::bail!(
+                "{} '{}' unknown field 'look' in transport.config; use transport.type 'adtp-ftcp-tls' instead",
+                self.transport_type().unwrap_or("adtp"),
+                self.name
+            );
+        }
         let Some(modes) = self.ftcp_modes()? else {
             return Ok(());
         };
+        let is_tls = self.is_adtp_ftcp_tls();
         let Some(config) = self.transport_config() else {
+            ensure!(
+                !is_tls,
+                "adtp-ftcp-tls '{}' requires encrypted cipher and {}",
+                self.name,
+                if inbound { "target" } else { "sni" }
+            );
             return Ok(());
         };
         let set = |key: &str| config.get(key).is_some_and(|v| !v.is_null());
@@ -434,11 +457,88 @@ impl Node {
                 "{key} needs an ftcp-mode that can be {mode}"
             );
         }
-        ensure!(
-            config.get("allow-udp-fallback") != Some(&Value::Bool(true))
-                || modes.is_only(FtcpMode::Driver),
-            "allow-udp-fallback needs ftcp-mode: driver"
-        );
+        if is_tls {
+            let cipher = config.get("cipher").and_then(Value::as_str);
+            ensure!(
+                cipher.is_some_and(|c| !c.trim().eq_ignore_ascii_case("none")),
+                "adtp-ftcp-tls '{}' requires an encrypted cipher (not 'none')",
+                self.name
+            );
+            let tfo_on = match config.get("tfo") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("auto"),
+                _ => false,
+            };
+            ensure!(
+                !tfo_on,
+                "adtp-ftcp-tls '{}' does not support tfo",
+                self.name
+            );
+            ensure!(
+                config.get("allow-udp-fallback") != Some(&Value::Bool(true)),
+                "adtp-ftcp-tls '{}' does not support allow-udp-fallback",
+                self.name
+            );
+            if inbound {
+                ensure!(
+                    modes == FtcpModes::Auto || modes.is_only(FtcpMode::Raw),
+                    "adtp-ftcp-tls inbound '{}' only supports ftcp-mode 'raw'",
+                    self.name
+                );
+                for &(key, _) in FTCP_MODE_KEYS {
+                    ensure!(
+                        !set(key),
+                        "adtp-ftcp-tls inbound '{}' does not support {key} (only ftcp-mode 'raw')",
+                        self.name
+                    );
+                }
+                ensure!(
+                    !set("sni"),
+                    "adtp-ftcp-tls inbound '{}' cannot set client-only field 'sni'",
+                    self.name
+                );
+                let target_ok = config
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                ensure!(
+                    target_ok,
+                    "adtp-ftcp-tls inbound '{}' requires 'target'",
+                    self.name
+                );
+            } else {
+                ensure!(
+                    !set("target"),
+                    "adtp-ftcp-tls outbound '{}' cannot set server-only field 'target'",
+                    self.name
+                );
+                let sni_ok = config
+                    .get("sni")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                ensure!(
+                    sni_ok,
+                    "adtp-ftcp-tls outbound '{}' requires 'sni'",
+                    self.name
+                );
+            }
+        } else {
+            ensure!(
+                config.get("allow-udp-fallback") != Some(&Value::Bool(true))
+                    || modes.is_only(FtcpMode::Driver),
+                "allow-udp-fallback needs ftcp-mode: driver"
+            );
+            ensure!(
+                !set("sni"),
+                "adtp-ftcp '{}' does not accept 'sni' (use 'adtp-ftcp-tls' or 'adtp-udp-quic')",
+                self.name
+            );
+            ensure!(
+                !set("target"),
+                "adtp-ftcp '{}' does not accept 'target' (use 'adtp-ftcp-tls' or 'adtp-udp-quic')",
+                self.name
+            );
+        }
         Ok(())
     }
 
@@ -455,7 +555,7 @@ impl Node {
             for (key, _) in FTCP_MODE_KEYS {
                 cfg.remove(*key);
             }
-            for key in ["ftcp-mode", "tfo", "allow-udp-fallback"] {
+            for key in ["ftcp-mode", "tfo", "allow-udp-fallback", "sni", "target"] {
                 cfg.remove(key);
             }
         }

@@ -234,17 +234,24 @@ pub struct AdtpTransport {
     /// Whether the packets look like TCP. Then `ftcp-mode` says how, and whether a listener
     /// also occupies the UDP port.
     pub fake_tcp: bool,
+    /// Whether the Fake-TCP connection is disguised as a Chrome TLS 1.3 session (`adtp-ftcp-tls`).
+    pub tls: bool,
 }
 
-const fn adtp(name: &'static str, fake_tcp: bool) -> AdtpTransport {
-    AdtpTransport { name, fake_tcp }
+const fn adtp(name: &'static str, fake_tcp: bool, tls: bool) -> AdtpTransport {
+    AdtpTransport {
+        name,
+        fake_tcp,
+        tls,
+    }
 }
 
 pub static ADTP: &[AdtpTransport] = &[
-    adtp("adtp-udp", false),
-    adtp("adtp-udp-obfs", false),
-    adtp("adtp-udp-quic", false),
-    adtp("adtp-ftcp", true),
+    adtp("adtp-udp", false, false),
+    adtp("adtp-udp-obfs", false, false),
+    adtp("adtp-udp-quic", false, false),
+    adtp("adtp-ftcp", true, false),
+    adtp("adtp-ftcp-tls", true, true),
 ];
 
 impl AdtpTransport {

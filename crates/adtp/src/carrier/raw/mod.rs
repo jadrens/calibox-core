@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod netns_tests;
 mod nft;
-mod sock;
+pub(crate) mod sock;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -373,7 +373,7 @@ async fn readable(pair: &Option<RawPair>) -> io::Result<()> {
     }
 }
 
-fn send_batches(
+pub(crate) fn send_batches(
     segs: &[(Encoded, &[u8])],
     mut try_send: impl FnMut(&[(&[u8], &[u8])]) -> io::Result<usize>,
 ) -> io::Result<usize> {
@@ -477,6 +477,115 @@ impl PacketCarrier for RawCarrier {
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
         Box::pin(self.recv_packet(buf))
+    }
+}
+
+impl super::ftcp_tls::client::RawTcpTransport for RawCarrier {
+    fn reported_local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn tcp_local_port(&self) -> u16 {
+        self.stack.endpoint.port
+    }
+
+    fn route_source_ip(&self, dst: SocketAddr) -> io::Result<IpAddr> {
+        let dst = canonical(dst);
+        if self.server.is_some_and(|s| s != dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "raw Fake-TCP client carrier serves one server only",
+            ));
+        }
+        sock::probe_route(dst, self.source, &self.bind).map(|(ip, _)| ip)
+    }
+
+    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.max_inner_payload(link_mtu, is_ipv6) + 2
+    }
+
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    fn try_send_raw_segments(&self, segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
+        let Some((first, _, _)) = segments.first() else {
+            return Ok(0);
+        };
+        let dst = canonical(first.dst);
+        let encoded: Vec<(Encoded, &[u8])> = segments
+            .iter()
+            .map(|(h, w, p)| (super::ftcp::segment::encode_raw(h, *w, p), *p))
+            .collect();
+        self.send_now(first.src.ip(), dst, &encoded)
+    }
+
+    fn send_raw_segment<'a>(
+        &'a self,
+        header: &'a Header,
+        window: u16,
+        payload: &'a [u8],
+    ) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            let dst = canonical(header.dst);
+            let head = super::ftcp::segment::encode_raw(header, window, payload);
+            self.pair(dst)?
+                .send(header.src.ip(), dst, &head, payload)
+                .await
+        })
+    }
+
+    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, super::ftcp_tls::client::RawTcpSegment> {
+        Box::pin(async move {
+            let mut batch = self.rx.lock().await;
+            let port = self.stack.endpoint.port;
+            loop {
+                let mut bad = 0;
+                let next = batch.next_segment(&mut bad);
+                if bad != 0 {
+                    self.bad_checksums.fetch_add(bad, Ordering::Relaxed);
+                }
+                if let Some(seg) = next {
+                    if seg.tcp.dst_port != port || self.server.is_some_and(|s| s != seg.src) {
+                        continue;
+                    }
+                    let payload = bytes::Bytes::copy_from_slice(batch.payload(&seg));
+                    return Ok(super::ftcp_tls::client::RawTcpSegment {
+                        src: seg.src,
+                        dst_ip: seg.dst_ip,
+                        tcp: seg.tcp,
+                        payload,
+                    });
+                }
+                let order = if batch.is_v6() {
+                    [&self.v4, &self.v6]
+                } else {
+                    [&self.v6, &self.v4]
+                };
+                let mut filled = false;
+                for pair in order.into_iter().flatten() {
+                    match pair.try_recv(&mut batch) {
+                        Ok(()) => {
+                            filled = true;
+                            break;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if filled {
+                    continue;
+                }
+                tokio::select! {
+                    r = readable(&self.v4) => r?,
+                    r = readable(&self.v6) => r?,
+                }
+            }
+        })
     }
 }
 

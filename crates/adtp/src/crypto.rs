@@ -525,6 +525,17 @@ impl SessionKeys {
         transcript_hash: &[u8; 32],
         suite: CipherSuite,
     ) -> Self {
+        Self::derive_with_hybrid(psk, local_sk, peer_pk, transcript_hash, None, suite)
+    }
+
+    pub fn derive_with_hybrid(
+        psk: &[u8; 32],
+        local_sk: &StaticSecret,
+        peer_pk: &[u8; 32],
+        transcript_hash: &[u8; 32],
+        hybrid_secret: Option<&[u8; 64]>,
+        suite: CipherSuite,
+    ) -> Self {
         if suite.resolve().is_none() {
             return Self::none();
         }
@@ -533,6 +544,10 @@ impl SessionKeys {
 
         let mut hasher = blake3::Hasher::new_keyed(psk);
         hasher.update(shared.as_bytes());
+        if let Some(hybrid) = hybrid_secret {
+            hasher.update(b"adtp-v1 tls13-x25519mlkem768");
+            hasher.update(hybrid);
+        }
         hasher.update(transcript_hash);
         let master_secret = *hasher.finalize().as_bytes();
 

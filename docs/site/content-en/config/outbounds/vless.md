@@ -197,6 +197,19 @@ tag: outbounds
       <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
+```yaml typical adtp-ftcp-tls
+<!-- quote: yaml-vless-outbound-typical -->
+    transport:
+      <!-- quote: adtp/yaml-ftcp-tls-client-typical -->
+```
+
+```yaml full adtp-ftcp-tls
+<!-- quote: yaml-vless-outbound -->
+
+    transport:                              # Not with dialer-proxy
+      <!-- quote: adtp/yaml-ftcp-tls-client -->
+```
+
 ```yaml typical tcp
 <!-- quote: yaml-vless-outbound-typical -->
     transport:      # The default, so transport can be left out

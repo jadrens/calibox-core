@@ -1,8 +1,10 @@
-//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`)
+//! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`, `adtp-ftcp-tls`)
 //! exposing a 100% uniform ADTP inner packet byte stream.
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) mod ftcp;
+#[allow(dead_code)]
+pub(crate) mod ftcp_tls;
 pub mod mimic;
 pub mod obfs;
 pub mod quic;
@@ -113,6 +115,19 @@ pub trait PacketCarrier: Send + Sync {
     /// A fresh 1-RTT packet passed authentication, replay and frame checks.
     fn confirm_data(&self, _peer: SocketAddr, _packet: &[u8]) {}
 
+    /// Optional outer-handshake post-quantum hybrid shared secret (`[mlkem768_ss || x25519_ss]`)
+    /// to mix into ADTP `SessionKeys` (`adtp-ftcp-tls`).
+    fn handshake_secret(&self, _peer: SocketAddr) -> Option<[u8; 64]> {
+        None
+    }
+
+    /// Notify an outer stateful carrier that the ADTP connection to `peer` is closing so it can
+    /// emit any wire-level close frame (e.g. TLS 1.3 `close_notify` + `FIN|ACK`).
+    fn notify_close(&self, _peer: SocketAddr) {}
+
+    /// Stop accepting new incoming outer connections when the owning `AdtpListener` is dropped.
+    fn close_listener(&self) {}
+
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
 
@@ -176,7 +191,19 @@ pub async fn bind_carrier_with_context(
         )?)),
         CarrierKind::Ftcp => {
             select::first_working(opts.ftcp_mode.candidates(), |mode| {
-                bind_ftcp(mode, bind_addr, is_server, peer_hint, opts)
+                bind_ftcp(mode, false, bind_addr, is_server, peer_hint, opts)
+            })
+            .await
+        }
+        CarrierKind::FtcpTls => {
+            let candidates: &[FtcpMode] =
+                if is_server && opts.ftcp_mode == calibox_transport::ftcp::FtcpModes::Auto {
+                    &[FtcpMode::Raw]
+                } else {
+                    opts.ftcp_mode.candidates()
+                };
+            select::first_working(candidates, |mode| {
+                bind_ftcp(mode, true, bind_addr, is_server, peer_hint, opts)
             })
             .await
         }
@@ -185,6 +212,7 @@ pub async fn bind_carrier_with_context(
 
 async fn bind_ftcp(
     mode: FtcpMode,
+    tls: bool,
     bind_addr: SocketAddr,
     is_server: bool,
     peer_hint: Option<SocketAddr>,
@@ -196,6 +224,56 @@ async fn bind_ftcp(
             "interface-name does not apply to ftcp-mode {mode}"
         )));
     }
+    if tls {
+        if is_server {
+            #[cfg(target_os = "linux")]
+            if mode == FtcpMode::Raw {
+                return Ok(Arc::new(
+                    ftcp_tls::server_linux::FtcpTlsServerCarrier::bind(bind_addr, opts)?,
+                ));
+            }
+            return Err(AdtpError::Unsupported(
+                "adtp-ftcp-tls server is only supported on Linux with ftcp-mode: raw".into(),
+            ));
+        }
+        return match mode {
+            FtcpMode::Tun => {
+                let inner =
+                    tun::TunCarrier::bind_with_role(bind_addr, false, peer_hint, opts).await?;
+                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
+                    inner, peer_hint, opts,
+                )?))
+            }
+            #[cfg(windows)]
+            FtcpMode::Driver => {
+                let inner =
+                    windows::WindowsCarrier::bind_with_role(bind_addr, false, peer_hint, opts)?;
+                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
+                    inner, peer_hint, opts,
+                )?))
+            }
+            #[cfg(not(windows))]
+            FtcpMode::Driver => {
+                let inner =
+                    mimic::MimicCarrier::bind_with_role(bind_addr, false, peer_hint, opts).await?;
+                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
+                    inner, peer_hint, opts,
+                )?))
+            }
+            #[cfg(target_os = "linux")]
+            FtcpMode::Raw => {
+                let inner = raw::RawCarrier::bind_with_role(bind_addr, false, peer_hint, opts)?;
+                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
+                    inner, peer_hint, opts,
+                )?))
+            }
+            #[cfg(not(target_os = "linux"))]
+            FtcpMode::Raw => Err(AdtpError::Unsupported(
+                "raw Fake-TCP is only supported on Linux".into(),
+            )),
+        };
+    }
+
     match mode {
         FtcpMode::Tun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,

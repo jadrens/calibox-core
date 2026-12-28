@@ -471,6 +471,7 @@ dependencies = [
  "bytes",
  "calibox-chrome-quic",
  "calibox-dirtls",
+ "calibox-reality",
  "calibox-ss",
  "calibox-transport",
  "calibox-windows",
