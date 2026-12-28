@@ -1046,14 +1046,14 @@ pub(super) fn parse_config_patch(
                             }
                             tun_patch.mtu = Some(mtu);
                         }
-                        "auto-route" | "auto-route" => {
+                        "auto-route" => {
                             tun_patch.auto_route = Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "auto-redirect" | "auto-redirect" => {
+                        "auto-redirect" => {
                             tun_patch.auto_redirect =
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "strict-route" | "strict-route" => {
+                        "strict-route" => {
                             tun_patch.strict_route =
                                 Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
@@ -1085,7 +1085,7 @@ pub(super) fn parse_config_patch(
                         "enable" => {
                             dns_patch.enable = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "ipv6" | "ipv6" => {
+                        "ipv6" => {
                             dns_patch.ipv6 = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "mode" => {

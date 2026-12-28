@@ -30,6 +30,7 @@ outbounds:
     # idle-session-check-interval: 30s          # How often idle connections are checked. Default: 30s
     # idle-session-timeout: 30s                 # Closes connections idle for this long. Default: 30s
     # min-idle-session: 0                       # Idle connections to keep. Default: 0
+    # client-metadata: 'calibox/0.1.0'          # Client identifier sent to the server. Default: calibox/<version>
     # disable-reuse: false                      # Use a new connection for every request. Default: false
     <!-- quote: yaml-happy-eyeballs -->
     <!-- quote: yaml-dial -->
@@ -114,6 +115,10 @@ How long a connection may stay idle before it is closed. Must be greater than `0
 **`min-idle-session`**: `integer`
 
 The number of idle connections that a check always keeps. Default value is `0`.
+
+**`client-metadata`**: `string`
+
+Client identifier sent to the server. Optional. Defaults to `calibox/<version>` when omitted or empty.
 
 **`disable-reuse`**: `boolean`
 
