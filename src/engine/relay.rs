@@ -11,77 +11,6 @@ const MITM_PEEK_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
 const MITM_PEEK_MORE_TIMEOUT: Duration = Duration::from_millis(1000);
 const MITM_MAX_PEEK_BYTES: usize = 16 * 1024;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) struct SpliceSideBatch<'a> {
-    meter: &'a crate::stats::Meter,
-    flush_bytes: u64,
-    flush_ops: u16,
-    pending: u64,
-    pending_ops: u16,
-    last_flush: std::time::Instant,
-    is_upload: bool,
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl<'a> SpliceSideBatch<'a> {
-    pub(crate) fn new(
-        meter: &'a crate::stats::Meter,
-        tuning: crate::stats::StatsTuning,
-        is_upload: bool,
-    ) -> Self {
-        Self {
-            meter,
-            flush_bytes: tuning.tcp_flush_bytes,
-            flush_ops: tuning.tcp_flush_ops,
-            pending: 0,
-            pending_ops: 0,
-            last_flush: std::time::Instant::now(),
-            is_upload,
-        }
-    }
-
-    #[inline]
-    fn flush(&mut self) {
-        if self.pending > 0 {
-            let mut rem = self.pending;
-            while rem > 0 {
-                let chunk = rem.min(usize::MAX as u64) as usize;
-                if self.is_upload {
-                    self.meter.upload(chunk);
-                } else {
-                    self.meter.download(chunk);
-                }
-                rem -= chunk as u64;
-            }
-            self.pending = 0;
-        }
-        self.pending_ops = 0;
-        self.last_flush = std::time::Instant::now();
-    }
-
-    #[inline]
-    pub(crate) fn record(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        self.pending = self.pending.saturating_add(bytes as u64);
-        self.pending_ops = self.pending_ops.saturating_add(1);
-        if self.pending >= self.flush_bytes
-            || self.pending_ops >= self.flush_ops
-            || self.last_flush.elapsed() >= Duration::from_millis(500)
-        {
-            self.flush();
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl Drop for SpliceSideBatch<'_> {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
 /// Peek initial client bytes for MITM / HTTP capture protocol detection.
 /// Uses a short first-byte timeout (200 ms) so server-speaks-first protocols
 /// (SSH, SMTP, IMAP, MySQL) fall through quickly, while continuing to read
@@ -851,17 +780,14 @@ impl Handler for Engine {
                         let cap = self.splice_pipe_size;
                         let spliced = match meter.as_ref() {
                             Some(m) => {
-                                let tuning = self.stats.tuning();
-                                let mut up_batch = SpliceSideBatch::new(m, tuning, true);
-                                let mut down_batch = SpliceSideBatch::new(m, tuning, false);
                                 close
                                     .run_until_cancelled(
                                         calibox_transport::splice::copy_bidirectional(
                                             c_ref,
                                             up_ref,
                                             cap,
-                                            |n| up_batch.record(n),
-                                            |n| down_batch.record(n),
+                                            |n| m.upload(n),
+                                            |n| m.download(n),
                                         ),
                                     )
                                     .await
