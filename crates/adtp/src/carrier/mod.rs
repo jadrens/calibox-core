@@ -125,6 +125,9 @@ pub trait PacketCarrier: Send + Sync {
     /// emit any wire-level close frame (e.g. TLS 1.3 `close_notify` + `FIN|ACK`).
     fn notify_close(&self, _peer: SocketAddr) {}
 
+    /// Stop accepting new incoming outer connections when the owning `AdtpListener` is dropped.
+    fn close_listener(&self) {}
+
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
 

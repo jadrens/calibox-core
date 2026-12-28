@@ -623,6 +623,10 @@ impl PacketCarrier for FtcpTlsServerCarrier {
         self.shared.initiate_close_for(peer);
     }
 
+    fn close_listener(&self) {
+        self.accept_task.abort();
+    }
+
     fn supports_segments(&self) -> bool {
         true
     }
