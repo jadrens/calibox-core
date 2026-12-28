@@ -13,6 +13,7 @@ cargo-fuzz = true
 bytes = "1"
 libfuzzer-sys = "0.4"
 calibox-adtp = { path = "../crates/adtp" }
+calibox-anytls = { path = "../crates/anytls" }
 calibox-convert = { path = "../crates/convert" }
 calibox-dirtls = { path = "../crates/dirtls" }
 calibox-dns = { path = "../crates/dns" }
@@ -23,6 +24,7 @@ calibox-reality = { path = "../crates/reality" }
 calibox-route = { path = "../crates/route" }
 calibox-sniffer = { path = "../crates/sniffer" }
 calibox-ss = { path = "../crates/ss" }
+calibox-sudoku = { path = "../crates/sudoku" }
 calibox-tun = { path = "../crates/tun" }
 
 [[bin]]
@@ -77,6 +79,20 @@ bench = false
 [[bin]]
 name = "proxy_wire"
 path = "fuzz_targets/proxy_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anytls_wire"
+path = "fuzz_targets/anytls_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sudoku_wire"
+path = "fuzz_targets/sudoku_wire.rs"
 test = false
 doc = false
 bench = false
