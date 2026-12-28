@@ -204,7 +204,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: [direct, ss-aes-128-gcm, ss-2022-aes-128]
+        protocol: [direct, http, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -254,7 +254,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: [ss-aes-128-gcm]
+        protocol: [http, socks5, https]
     steps:
       - uses: actions/checkout@v4
         with:
