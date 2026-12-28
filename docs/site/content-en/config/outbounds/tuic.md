@@ -32,13 +32,16 @@ outbounds:
     # allow-udp: true                           # Default: true
     # udp-relay-mode: native                    # native | quic. Default: native
     # udp-over-stream: false                    # Relay UDP over one stream. Default: false
+    # udp-over-stream-version: 2                # Protocol version for udp-over-stream: 1 | 2. Default: 2
     # congestion-control: cubic                 # cubic | bbr | new_reno. Default: cubic
     # zero-rtt-handshake: false                 # Use 0-RTT. Default: false
     # heartbeat: 10s                            # Keep-alive interval. Default: 10s
     # idle-timeout: 30s                         # Closes an idle connection. Default: 30s
+    # keep-alive-period: 0s                     # QUIC transport keep-alive interval (0 disables). Default: disabled
     # stream-receive-window: 8MiB               # Window of one stream. Default: 8MiB
     # connection-receive-window: 20MiB          # Window of the connection. Default: 20MiB
     # max-concurrent-streams: 1024              # Streams the peer may open. Default: 1024
+    # initial-packet-size: 1200                 # Initial QUIC packet size in bytes (min 1200). Default: 1200
     # disable-path-mtu-discovery: false         # Do not probe for larger packets. Default: false
     <!-- quote: yaml-dial -->
 
@@ -120,6 +123,10 @@ How UDP is relayed. Default value is `native`.
 
 Whether to relay UDP inside one bidirectional stream. Default value is `false`. The server must support UDP over TCP of sing-box. Cannot be used with `udp-relay-mode`.
 
+**`udp-over-stream-version`**: `integer`
+
+Protocol version for `udp-over-stream`: `1` or `2`. Default value is `2`.
+
 **`congestion-control`**: `string`
 
 The QUIC congestion control: `cubic`, `bbr` or `new_reno`. Default value is `cubic`. It only affects data sent by this side.
@@ -136,6 +143,10 @@ The keep-alive interval. Default value is `10s`. A number means seconds. `500ms`
 
 How long a connection may stay idle before it is closed. Default value is `30s`.
 
+**`keep-alive-period`**: `integer` | `string`
+
+QUIC transport keep-alive interval. Optional; disabled when omitted or `0`. A number means seconds. `500ms`, `30s` and `1m` are accepted too.
+
 **`stream-receive-window` / `connection-receive-window`**: `integer` | `string`
 
 The receive windows of one stream and of the whole connection. Default values are `8MiB` and `20MiB`. Accepts bytes or a value such as `8MiB`.
@@ -143,6 +154,10 @@ The receive windows of one stream and of the whole connection. Default values ar
 **`max-concurrent-streams`**: `integer`
 
 The number of streams the peer may open at the same time. Default value is `1024`.
+
+**`initial-packet-size`**: `integer`
+
+Initial QUIC packet size in bytes. Values below `1200` are clamped to `1200`. Optional. Default value is `1200`.
 
 **`disable-path-mtu-discovery`**: `boolean`
 
