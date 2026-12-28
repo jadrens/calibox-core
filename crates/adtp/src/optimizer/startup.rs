@@ -510,7 +510,7 @@ impl UtilityOptimizer {
                 // Pacer enforces the exact L2-compensated wire rate `x * bw_est_bps`; give `cwnd`
                 // a BBRv3-style 2.25x BDP cushion (2.5x on high-jitter Wi-Fi/cellular links).
                 let base_cwnd_gain = if self.draining_queue {
-                    1.50
+                    2.00
                 } else if self.last_high_jitter {
                     2.50
                 } else {

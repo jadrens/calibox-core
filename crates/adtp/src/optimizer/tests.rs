@@ -2308,3 +2308,121 @@ fn sustained_real_queue_exits_cold_start_even_when_app_limited_and_high_srtt_cap
         );
     }
 }
+
+#[test]
+fn low_loss_lagged_fifo_steady_drain_does_not_underflow_and_20pct_stays_uncapped() {
+    // Round 4 (f1ac78a) regressed ~3% at 0%/1% loss because:
+    // 1) ColdStart exit set x=0.78 with 1.50x cwnd_gain and Steady guardrail compounded
+    //    `x *= 0.80` down to 0.65 (`cwnd = 0.65 * 1.50 = 0.975 BDP < 1 BDP`) across 1-RTT
+    //    wire lag + 1-RTT med3 lag when `p_base < 0.02`.
+    // 2) Asymmetric SPSA (+c_x vs clamped x_min) and un-drained 1.01x post-ProbeBW cruise
+    //    repeatedly crept queue up into new 0.65x drain underflows.
+    const D0_US: f64 = 120_000.0;
+    const CAP_BPS: f64 = 12_500_000.0;
+    const RTT_S: f64 = 0.120;
+    const BDP_BYTES: f64 = CAP_BPS * RTT_S;
+
+    for loss_pct in [0u64, 1] {
+        let mut opt = UtilityOptimizer::new(0, 1350, 16);
+        opt.observe_min_rtt(D0_US);
+        for (rtt_ms, rate) in [
+            (120.0, 3_000_000.0),
+            (124.0, 8_000_000.0),
+            (174.0, CAP_BPS),
+            (174.0, CAP_BPS),
+        ] {
+            let lost = 200 * loss_pct / 100;
+            opt.on_observation(window(rtt_ms, rate, lost, 200 - lost));
+        }
+        assert_eq!(opt.phase, OptPhase::Steady);
+
+        let init_dec = opt.decision();
+        assert!(
+            init_dec.x >= 0.80,
+            "loss={loss_pct}%: ColdStart queue exit must not cut x below 0.80, got {}",
+            init_dec.x
+        );
+        let mut q_bytes = 0.45 * BDP_BYTES;
+        let mut lag_pipe =
+            VecDeque::from([(init_dec.pacing_rate_bps / 1.035, init_dec.cwnd_bytes as f64)]);
+        let mut min_x = init_dec.x;
+        let mut min_cwnd = init_dec.cwnd_bytes;
+        let mut steady_drained = 0.0_f64;
+        let mut steady_rtts = 0u64;
+
+        for step in 0..90 {
+            let (paced_bps, cwnd_lim) = lag_pipe.pop_front().unwrap();
+            let sent_bytes = (paced_bps * RTT_S).min((cwnd_lim - q_bytes).max(0.0));
+            let avail = q_bytes + sent_bytes;
+            let drained = avail.min(BDP_BYTES);
+            q_bytes = avail - drained;
+            if step >= 4 {
+                steady_drained += drained;
+                steady_rtts += 1;
+            }
+            let obs_rtt_us = D0_US + (q_bytes / CAP_BPS) * 1_000_000.0;
+            let total_pkts = (drained / 1350.0).max(20.0) as u64;
+            let lost_pkts = total_pkts * loss_pct / 100;
+            let recv_pkts = total_pkts - lost_pkts;
+            let phys_bps = (drained / RTT_S) * (recv_pkts as f64 / total_pkts as f64);
+            let dec = opt.on_observation(UtilityObservation {
+                rtt_us: obs_rtt_us,
+                d_avg_us: obs_rtt_us,
+                d_p95_us: obs_rtt_us + 1_000.0,
+                goodput_bps: phys_bps,
+                delivery_rate_bps: phys_bps,
+                phys_lost: lost_pkts,
+                phys_received: recv_pkts,
+                burst_len: 1.0,
+                rank_deficit: 0,
+            });
+            min_x = min_x.min(dec.x);
+            min_cwnd = min_cwnd.min(dec.cwnd_bytes);
+            lag_pipe.push_back((dec.pacing_rate_bps / 1.035, dec.cwnd_bytes as f64));
+        }
+
+        let util = steady_drained / (steady_rtts as f64 * BDP_BYTES);
+        assert!(
+            min_x >= 0.80,
+            "loss={loss_pct}%: pure delay drain must not compound x below 0.80, got {min_x:.3}"
+        );
+        assert!(
+            min_cwnd >= (BDP_BYTES * 1.60) as usize,
+            "loss={loss_pct}%: drain cwnd must keep >= 1.6x BDP cushion, got {min_cwnd}"
+        );
+        assert!(
+            util >= 0.99,
+            "loss={loss_pct}%: steady FIFO utilization must stay >= 99%, got {util:.4}"
+        );
+        assert!(!opt.has_policer_cap() && !opt.has_wmax_cap());
+    }
+
+    // High-loss (20% random loss) non-collapse check under the same lagged link + queue pulse.
+    let mut hi = UtilityOptimizer::new(0, 1350, 16);
+    hi.observe_min_rtt(D0_US);
+    for rate in [2_500_000.0, 6_000_000.0, 10_000_000.0, 10_000_000.0] {
+        hi.on_observation(window(120.5, rate, 40, 160));
+    }
+    for step in 0..60 {
+        let rtt_ms = if (20..=23).contains(&step) {
+            195.0
+        } else {
+            122.0
+        };
+        let dec = hi.on_observation(window(rtt_ms, 10_000_000.0, 40, 160));
+        assert!(
+            dec.x >= 0.80,
+            "20% baseline random loss must not collapse x below 0.80, got {}",
+            dec.x
+        );
+        assert!(
+            !hi.has_policer_cap() && !hi.has_wmax_cap(),
+            "20% random loss must never lock policer/wmax cap at step {step}"
+        );
+    }
+    assert!(
+        hi.bw_est_bps() >= 11_500_000.0,
+        "20% random loss bw_est_bps must compensate back near 12.5 MB/s, got {}",
+        hi.bw_est_bps()
+    );
+}

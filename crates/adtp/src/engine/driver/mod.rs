@@ -1957,10 +1957,20 @@ mod tests {
         max_cwnd_bytes: u64,
         reached_80pct_at: Option<Duration>,
         final_bw_est_bps: f64,
+        min_sampled_bw_est_bps: f64,
+        min_steady_in_flight_bytes: u64,
+        bottleneck_util: f64,
         saw_policer_or_wmax: bool,
     }
 
     async fn simulate_small_then_chunked_bulk(loss_pct: u64) -> BulkSimResult {
+        simulate_small_then_chunked_bulk_for(loss_pct, Duration::from_secs(4)).await
+    }
+
+    async fn simulate_small_then_chunked_bulk_for(
+        loss_pct: u64,
+        bulk_dur: Duration,
+    ) -> BulkSimResult {
         use std::collections::VecDeque;
         use tokio::io::AsyncWriteExt;
 
@@ -2108,7 +2118,8 @@ mod tests {
 
         // Phase 2: Continuous bulk transfer writing 256 KiB chunks with periodic empty tx_queue.
         let t_big0 = t;
-        let sim_end = t_big0 + Duration::from_secs(4);
+        let sim_end = t_big0 + bulk_dur;
+        q_free = q_free.max(t_big0);
         let chunk = vec![0x55; CHUNK_BYTES];
         let mut fc_credit = 64 * 1024 * 1024u64;
         drv.mux.on_window_update(0, fc_credit);
@@ -2123,6 +2134,9 @@ mod tests {
         let mut max_srtt_over_2x_dur = Duration::ZERO;
         let mut max_cwnd_bytes = cwnd_after_small;
         let mut reached_80pct_at = None;
+        let mut min_sampled_bw_est_bps = f64::MAX;
+        let mut min_steady_in_flight_bytes = u64::MAX;
+        let mut bottleneck_idle = Duration::ZERO;
         let mut saw_policer_or_wmax = false;
 
         while t < sim_end {
@@ -2184,6 +2198,9 @@ mod tests {
                     t,
                 );
                 sent_hist.push_back((t, bytes as u64));
+                if t < sim_end {
+                    bottleneck_idle += t.min(sim_end).saturating_duration_since(q_free);
+                }
                 let tx_us = (bytes as u64 * 1_000_000 / BOTTLENECK_BPS).max(1);
                 q_free = q_free.max(t) + Duration::from_micros(tx_us);
                 pkt_seq += 1;
@@ -2216,6 +2233,7 @@ mod tests {
                 }
             }
             let largest_pn = batch[last_idx].1;
+            let pre_ack_in_flight = drv.path.arq.bytes_in_flight;
             drv.on_ack(largest_pn, 0, &recv_ranges, &fec_ranges, 0, 0, 0, t);
 
             let srtt_us = drv.path.arq.rtt.srtt_us;
@@ -2247,6 +2265,12 @@ mod tests {
             let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
                 unreachable!()
             };
+            if optimizer.has_bw_sample() {
+                min_sampled_bw_est_bps = min_sampled_bw_est_bps.min(optimizer.bw_est_bps());
+            }
+            if elapsed_big >= Duration::from_secs(2) && !optimizer.in_cold_start() {
+                min_steady_in_flight_bytes = min_steady_in_flight_bytes.min(pre_ack_in_flight);
+            }
             if exited_cold_start_at.is_none()
                 && !optimizer.trace_state().starts_with("FEC:ColdStart")
             {
@@ -2257,6 +2281,12 @@ mod tests {
             }
         }
 
+        if q_free < sim_end {
+            bottleneck_idle += sim_end.saturating_duration_since(q_free);
+        }
+        let bottleneck_util = 1.0
+            - (bottleneck_idle.as_secs_f64() / bulk_dur.as_secs_f64().max(0.001)).clamp(0.0, 1.0);
+
         let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
             unreachable!()
         };
@@ -2266,6 +2296,9 @@ mod tests {
             max_cwnd_bytes,
             reached_80pct_at,
             final_bw_est_bps: optimizer.bw_est_bps(),
+            min_sampled_bw_est_bps,
+            min_steady_in_flight_bytes,
+            bottleneck_util,
             saw_policer_or_wmax,
         }
     }
@@ -2346,6 +2379,60 @@ mod tests {
             res.final_bw_est_bps
         );
         assert!(!res.saw_policer_or_wmax);
+    }
+
+    #[tokio::test]
+    async fn bulk_15s_after_small_responses_recovers_low_loss_rate_and_preserves_20pct() {
+        // Round 4 (f1ac78a) lost ~3% on 15s 0%/1% downloads after 10 x 64 KiB responses:
+        // 1) Sub-BDP cwnd-limited ColdStart bursts hit `real_queue = true` on serialization
+        //    delay, discarding `*interval_max_sampler_bps` (~12.5 MB/s) for `cwnd / RTT`
+        //    (`bw_est_bps` collapsed to ~1.3-3.6 MB/s and clamped ColdStart_Queued pacing).
+        // 2) Steady FEC:Drain compounded `x` to 0.65 with 1.5x cwnd_gain across wire + med3
+        //    lag, dropping `in_flight` below 0.75 BDP and underfeeding the bottleneck.
+        for loss_pct in [0u64, 1] {
+            let res = simulate_small_then_chunked_bulk_for(loss_pct, Duration::from_secs(15)).await;
+            assert!(
+                res.min_sampled_bw_est_bps >= 10_500_000.0,
+                "loss={loss_pct}%: ColdStart bw_est_bps must not collapse to cwnd/RTT, got {}",
+                res.min_sampled_bw_est_bps
+            );
+            assert!(
+                res.reached_80pct_at
+                    .is_some_and(|d| d <= Duration::from_millis(500)),
+                "loss={loss_pct}%: bulk after small responses must saturate within 500ms, got {:?}",
+                res.reached_80pct_at
+            );
+            assert!(
+                res.min_steady_in_flight_bytes >= 1_200_000,
+                "loss={loss_pct}%: steady drain must not underflow in_flight below 0.8 BDP, got {}",
+                res.min_steady_in_flight_bytes
+            );
+            assert!(
+                res.bottleneck_util >= 0.96,
+                "loss={loss_pct}%: 15s bottleneck utilization must stay >= 96%, got {:.4}",
+                res.bottleneck_util
+            );
+            assert!(!res.saw_policer_or_wmax);
+        }
+
+        let hi = simulate_small_then_chunked_bulk_for(20, Duration::from_secs(15)).await;
+        assert!(
+            hi.min_sampled_bw_est_bps >= 8_500_000.0,
+            "20% loss ColdStart bw_est_bps must not collapse to cwnd/RTT, got {}",
+            hi.min_sampled_bw_est_bps
+        );
+        assert!(
+            hi.reached_80pct_at
+                .is_some_and(|d| d <= Duration::from_millis(650)),
+            "20% loss must reach 80% bottleneck within 650ms, got {:?}",
+            hi.reached_80pct_at
+        );
+        assert!(
+            hi.final_bw_est_bps >= 10_500_000.0,
+            "20% loss steady bw_est_bps must stay compensated, got {}",
+            hi.final_bw_est_bps
+        );
+        assert!(!hi.saw_policer_or_wmax);
     }
 
     #[tokio::test]

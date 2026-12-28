@@ -217,7 +217,7 @@ impl UtilityOptimizer {
             // full BBR-grade line-rate throughput.
             1.00
         } else if arq_bulk_unqueued {
-            0.98
+            1.00
         } else {
             0.55
         };
@@ -262,7 +262,7 @@ impl UtilityOptimizer {
             self.last_feats = Some(feats);
             let (x_ml, y_ml) =
                 crate::ml_residual::apply_residual(self.x, y_for_ml, &feats, self.dial, p_eff);
-            let x_ml_eff = if turbo_unqueued || arq_bulk_unqueued {
+            let x_ml_eff = if turbo_unqueued || (arq_bulk_unqueued && self.p_base >= 0.02) {
                 x_ml.max(self.x)
             } else {
                 x_ml
@@ -290,9 +290,13 @@ impl UtilityOptimizer {
         } else {
             (y_analytic * 0.12 / k_f.powf(0.18)).clamp(0.002, 0.020)
         };
+        let probe_x_min = (x_min - c_x).max(0.55);
 
         match self.spsa_state {
             SpsaState::Idle => {
+                if arq_bulk_unqueued {
+                    return;
+                }
                 if self.spsa_cooldown > 0 {
                     self.spsa_cooldown -= 1;
                 } else {
@@ -307,7 +311,7 @@ impl UtilityOptimizer {
                         -1.0
                     };
                     self.x = (self.spsa_base_x + self.spsa_sign_first * c_x * self.spsa_delta_x)
-                        .clamp(x_min, x_max);
+                        .clamp(probe_x_min, x_max);
                     self.y = (self.spsa_base_y + self.spsa_sign_first * c_y * self.spsa_delta_y)
                         .clamp(0.0, y_max);
                     self.spsa_x_first = self.x;
@@ -324,7 +328,7 @@ impl UtilityOptimizer {
                     self.spsa_u_first = self.spsa_u_accum / f64::from(self.spsa_u_count.max(1));
                     let sign_second = -self.spsa_sign_first;
                     self.x = (self.spsa_base_x + sign_second * c_x * self.spsa_delta_x)
-                        .clamp(x_min, x_max);
+                        .clamp(probe_x_min, x_max);
                     self.y = (self.spsa_base_y + sign_second * c_y * self.spsa_delta_y)
                         .clamp(0.0, y_max);
                     self.spsa_x_second = self.x;

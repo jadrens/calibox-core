@@ -448,6 +448,11 @@ impl UtilityOptimizer {
     }
 
     #[inline]
+    pub(crate) fn in_cold_start(&self) -> bool {
+        self.phase == OptPhase::ColdStart
+    }
+
+    #[inline]
     pub(crate) fn initial_startup_window(&self) -> u64 {
         self.overrides.initial_cwnd(self.startup)
     }
@@ -1527,11 +1532,11 @@ impl UtilityOptimizer {
                 self.x = if self.dial < 0 {
                     0.98
                 } else if drain_on_exit {
-                    0.78
+                    0.86
                 } else if still_rising_unqueued {
                     1.60
                 } else if clean_link {
-                    1.03 + 0.03 * (f64::from(self.dial) / 100.0)
+                    1.00 + 0.03 * (f64::from(self.dial) / 100.0)
                 } else if self.dial > 0 {
                     1.02 + 0.06 * (f64::from(self.dial) / 100.0)
                 } else {
@@ -1590,8 +1595,13 @@ impl UtilityOptimizer {
         } else {
             q_thresh_us
         };
+        let instant_net_q_us = (obs.rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
+        let live_queue_drained =
+            self.draining_queue && !is_ultra_low_rtt && instant_net_q_us <= q_thresh_us * 0.45;
         let queue_inflated = if is_ultra_low_rtt {
             eff_q_us > 15_000.0 && !rate_growing
+        } else if live_queue_drained && instant_loss <= 0.15 {
+            false
         } else {
             standing_q_us > q_thresh_us && !rate_growing
         };
@@ -1604,6 +1614,7 @@ impl UtilityOptimizer {
 
         let sudden_severe_queue = !is_ultra_low_rtt
             && !is_high_jitter
+            && !live_queue_drained
             && standing_q_us > q_thresh_us * 2.0
             && !rate_growing;
         let congestive_loss_surge =
@@ -1661,7 +1672,7 @@ impl UtilityOptimizer {
                 && self.w_max_ratio.is_none()
                 && p_comp >= 0.15
                 && instant_loss <= p_comp + 0.05;
-            if v2 && self.p_base >= 0.02 && (!congestive_loss_surge || baseline_loss) {
+            if v2 && (!congestive_loss_surge || baseline_loss) {
                 let target_x = if standing_q_us > q_thresh_us * 1.8 {
                     0.85
                 } else {
@@ -1679,7 +1690,9 @@ impl UtilityOptimizer {
             self.draining_queue = true;
             self.spsa_state = SpsaState::Idle;
             self.spsa_cooldown = 4;
-        } else if self.draining_queue && (unqueued || standing_q_us <= q_thresh_us * 0.55) {
+        } else if self.draining_queue
+            && (unqueued || standing_q_us <= q_thresh_us * 0.55 || live_queue_drained)
+        {
             self.draining_queue = false;
             if self.dial >= 0 && self.policer_cooldown == 0 {
                 let cruise_x = if self.w_max_ratio.is_some() {
@@ -1819,7 +1832,7 @@ impl UtilityOptimizer {
                 let nominal = if self.w_max_ratio.is_some() {
                     1.00
                 } else {
-                    1.01 + 0.03 * (f64::from(self.dial.max(0)) / 100.0)
+                    1.00 + 0.03 * (f64::from(self.dial.max(0)) / 100.0)
                 };
                 // What was sent faster in this window is acknowledged a round trip later:
                 // judge the probe by those windows, back at the nominal rate meanwhile.
@@ -1849,6 +1862,14 @@ impl UtilityOptimizer {
                 } else {
                     (3u16 << self.probe_fail_streak.min(3)).min(20) as u8
                 };
+                if !depressed_bw
+                    && !rising_unqueued
+                    && self.w_max_ratio.is_none()
+                    && obs.rtt_us > self.d0_us + exo_us + base_deadband_us
+                {
+                    self.x = 0.88;
+                    return self.decision();
+                }
                 self.x = self.x.min(nominal);
             } else if matches!(self.spsa_state, SpsaState::Idle) {
                 if self.clean_rtts >= 6 {
@@ -1892,7 +1913,7 @@ impl UtilityOptimizer {
             } else {
                 (3u16 << self.probe_fail_streak.min(3)).min(20) as u8
             };
-            self.x = self.x.min(1.05);
+            self.x = self.x.min(1.00);
         }
 
         // 3) SLOW LOOP (Live Residual ML v3 Micro-Compensation + SPSA 2D tuning)

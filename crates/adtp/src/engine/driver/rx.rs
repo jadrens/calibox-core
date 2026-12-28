@@ -690,7 +690,16 @@ impl ConnDriver {
                                 || (!has_tx_backlog
                                     && in_flight_now.saturating_mul(4)
                                         < cwnd_now.saturating_mul(3))));
-                    let delivery_bps = if app_limited && *interval_max_sampler_bps > 0 {
+                    let total_interval_pkts = *interval_phys_recv + *interval_phys_lost;
+                    let cwnd_limited_cold_start = optimizer.in_cold_start()
+                        && *interval_hit_cwnd
+                        && !pacer_limited
+                        && !*interval_hit_fc
+                        && total_interval_pkts > 0
+                        && *interval_phys_lost.saturating_mul(3) < total_interval_pkts;
+                    let delivery_bps = if (app_limited || cwnd_limited_cold_start)
+                        && *interval_max_sampler_bps > 0
+                    {
                         (*interval_max_sampler_bps as f64).max(window_delivery_bps)
                     } else {
                         window_delivery_bps
