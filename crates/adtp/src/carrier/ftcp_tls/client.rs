@@ -734,9 +734,11 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                         flow.rcv_nxt = seg_end;
                     }
 
-                    if deframer.push(slice).is_err() {
-                        deframer.clear();
-                    } else {
+                    for chunk in slice.chunks(16 * 1024) {
+                        if deframer.push(chunk).is_err() {
+                            deframer.clear();
+                            break;
+                        }
                         loop {
                             match deframer.pop_record() {
                                 PoppedRecord::NeedMore => break,

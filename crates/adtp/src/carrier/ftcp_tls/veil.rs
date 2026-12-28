@@ -17,8 +17,9 @@ use chacha20poly1305::{ChaCha20Poly1305, aead::AeadInPlace};
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 
-use crate::crypto::{AEAD_TAG_LEN, BASE_HDR_LEN};
+use crate::crypto::{ADTP_SHORT_VER, AEAD_TAG_LEN, BASE_HDR_LEN};
 use crate::error::{AdtpError, Result};
+use crate::wire::{PacketType, compute_chk2};
 
 pub(crate) const CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
 pub(crate) const CONTENT_ALERT: u8 = 0x15;
@@ -163,6 +164,19 @@ pub(crate) enum DecodedApp<'a> {
     CloseNotify,
 }
 
+#[inline]
+fn is_fast_adtp_data_prefix(b0: u8, b1: u8) -> bool {
+    let ver = b0 >> 4;
+    let pkt_type = (b0 >> 1) & 0x07;
+    let ext = (b0 & 0x01) != 0;
+    !ext && ver == ADTP_SHORT_VER
+        && matches!(
+            PacketType::from_u8(pkt_type),
+            Some(PacketType::Short | PacketType::EarlyData)
+        )
+        && compute_chk2(b0, b1 >> 2) == (b1 & 0x03)
+}
+
 impl Veil {
     pub(crate) fn new(psk: &[u8; 32], is_server: bool) -> Self {
         let up = Lane::new(psk, "calibox adtp-ftcp-tls client to server");
@@ -180,7 +194,8 @@ impl Veil {
         if packet.is_empty() {
             return Err(AdtpError::Wire("empty ADTP packet cannot be framed".into()));
         }
-        let is_fast_data = packet.len() >= MIN_FAST_DATA_LEN && (packet[0] & 0x01) == 0;
+        let is_fast_data =
+            packet.len() >= MIN_FAST_DATA_LEN && is_fast_adtp_data_prefix(packet[0], packet[1]);
         let wire_body_len = if is_fast_data {
             packet.len()
         } else {
@@ -314,7 +329,8 @@ impl Veil {
         }
         let mask = self.rx.mask_block(body);
         let b0 = body[0] ^ mask[0];
-        if (b0 & 0x01) == 0 {
+        let b1 = body[1] ^ mask[1];
+        if is_fast_adtp_data_prefix(b0, b1) {
             for (b, m) in body[..COVERED_HDR_LEN]
                 .iter_mut()
                 .zip(&mask[..COVERED_HDR_LEN])
@@ -593,7 +609,20 @@ mod tests {
                 .any(|w| w == b"secret-retry-token")
         );
         let mut ctrl_wrong = ctrl_rec[5..].to_vec();
-        assert!(wrong_veil.decode_app_body(&mut ctrl_wrong, None).is_none());
+        if let Some(DecodedApp::Packet(unmasked_wrong)) =
+            wrong_veil.decode_app_body(&mut ctrl_wrong, None)
+        {
+            assert!(open_retry_packet(unmasked_wrong).is_err());
+            assert!(open_short_packet(&keys, 0, unmasked_wrong).is_err());
+        }
+        let mut ctrl_tampered = ctrl_rec[5..].to_vec();
+        let mid = ctrl_tampered.len() / 2;
+        ctrl_tampered[mid] ^= 0xff;
+        assert!(
+            client_veil
+                .decode_app_body(&mut ctrl_tampered, None)
+                .is_none()
+        );
 
         let mut ctrl_body = ctrl_rec[5..].to_vec();
         let DecodedApp::Packet(recovered_ctrl) =

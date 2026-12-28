@@ -67,9 +67,10 @@ const MAX_QUEUED_TX_PKTS: usize = 512;
 const MAX_PRE_TAKEOVER_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const PEEK_BUF_CAP: usize = TLS_RECORD_HDR_LEN + TLS_MAX_CIPHERTEXT_LEN;
 
-// Stable Linux UAPI `<linux/tcp.h>` constants for `TCP_REPAIR`.
-const TCP_SEND_QUEUE: libc::c_int = 1;
-const TCP_RECV_QUEUE: libc::c_int = 2;
+// Stable Linux UAPI `<linux/tcp.h>` constants for `TCP_REPAIR`
+// (`enum { TCP_NO_QUEUE = 0, TCP_RECV_QUEUE = 1, TCP_SEND_QUEUE = 2 }`).
+const TCP_RECV_QUEUE: libc::c_int = 1;
+const TCP_SEND_QUEUE: libc::c_int = 2;
 const TCP_QUEUE_SEQ: libc::c_int = 21;
 
 struct PendingPeer {
@@ -123,38 +124,40 @@ impl AdoptedFlow {
         if bytes.is_empty() {
             return false;
         }
-        if self.deframer.push(bytes).is_err() {
-            self.deframer.clear();
-            return false;
-        }
         let mut saw_close_notify = false;
-        loop {
-            match self.deframer.pop_record() {
-                PoppedRecord::NeedMore => break,
-                PoppedRecord::Invalid => {
-                    self.deframer.clear();
-                    break;
-                }
-                PoppedRecord::Record {
-                    content_type,
-                    mut body,
-                    ..
-                } => {
-                    if content_type != 0x17 {
-                        continue;
+        for chunk in bytes.chunks(16 * 1024) {
+            if self.deframer.push(chunk).is_err() {
+                self.deframer.clear();
+                return saw_close_notify;
+            }
+            loop {
+                match self.deframer.pop_record() {
+                    PoppedRecord::NeedMore => break,
+                    PoppedRecord::Invalid => {
+                        self.deframer.clear();
+                        break;
                     }
-                    let exp = self.expected_fin.as_ref();
-                    match self.veil.decode_app_body(&mut body, exp) {
-                        Some(DecodedApp::ClientFinished) => {
-                            self.expected_fin = None;
+                    PoppedRecord::Record {
+                        content_type,
+                        mut body,
+                        ..
+                    } => {
+                        if content_type != 0x17 {
+                            continue;
                         }
-                        Some(DecodedApp::Packet(pkt)) => {
-                            ready_out.push(Bytes::copy_from_slice(pkt));
+                        let exp = self.expected_fin.as_ref();
+                        match self.veil.decode_app_body(&mut body, exp) {
+                            Some(DecodedApp::ClientFinished) => {
+                                self.expected_fin = None;
+                            }
+                            Some(DecodedApp::Packet(pkt)) => {
+                                ready_out.push(Bytes::copy_from_slice(pkt));
+                            }
+                            Some(DecodedApp::CloseNotify) => {
+                                saw_close_notify = true;
+                            }
+                            None => {}
                         }
-                        Some(DecodedApp::CloseNotify) => {
-                            saw_close_notify = true;
-                        }
-                        None => {}
                     }
                 }
             }
@@ -259,9 +262,9 @@ impl ServerShared {
         let _ = self.send_raw_now(local_ip, peer, &segs);
     }
 
-    fn on_raw_segment(&self, batch: &RxBatch, seg: &Received) {
+    fn on_raw_segment(&self, batch: &RxBatch, seg: &Received) -> bool {
         if seg.tcp.dst_port != self.local_addr.port() {
-            return;
+            return false;
         }
         let src = canonical(seg.src);
         let payload = batch.payload(seg);
@@ -273,7 +276,7 @@ impl ServerShared {
         {
             let mut peers = self.peers.lock().unwrap();
             match peers.get_mut(&src) {
-                None => return,
+                None => return false,
                 Some(PeerEntry::Pending(pending)) => {
                     if !payload.is_empty() || seg.tcp.flags & (FIN | RST) != 0 {
                         if pending.early_raw_segs.len() >= MAX_PENDING_RAW_SEGS {
@@ -285,7 +288,7 @@ impl ServerShared {
                             Bytes::copy_from_slice(payload),
                         ));
                     }
-                    return;
+                    return false;
                 }
                 Some(PeerEntry::Adopted(flow)) => {
                     flow.last_seen = Instant::now();
@@ -363,6 +366,7 @@ impl ServerShared {
             }
         }
 
+        let produced = !delivered.is_empty();
         for pkt in delivered {
             let _ = self.ready_tx.send((pkt, src));
         }
@@ -376,6 +380,7 @@ impl ServerShared {
                 self.aux_batch_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
+        produced
     }
 }
 
@@ -469,6 +474,7 @@ impl FtcpTlsServerCarrier {
     }
 
     async fn poll_raw_once(&self, batch: &mut RxBatch) -> io::Result<()> {
+        let mut produced = false;
         loop {
             let mut bad = 0;
             let next = batch.next_segment(&mut bad);
@@ -476,8 +482,11 @@ impl FtcpTlsServerCarrier {
                 self.shared.bad_checksums.fetch_add(bad, Ordering::Relaxed);
             }
             if let Some(seg) = next {
-                self.shared.on_raw_segment(batch, &seg);
+                produced |= self.shared.on_raw_segment(batch, &seg);
                 continue;
+            }
+            if produced {
+                return Ok(());
             }
 
             let order = if batch.is_v6() {

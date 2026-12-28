@@ -51,7 +51,7 @@ use calibox_chrome_quic::INITIAL_PACKET_SIZE;
 use calibox_transport::net::BindOptions;
 use tokio::sync::watch;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) use self::relay::bind_for;
 pub(crate) use self::relay::{Target, is_listener};
 use self::server::Arrival;
