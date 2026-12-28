@@ -784,6 +784,7 @@ dependencies = [
  "calibox-hy2",
  "calibox-lfp",
  "calibox-link",
+ "calibox-naive",
  "calibox-proxy",
  "calibox-ss",
  "calibox-sudoku",
@@ -903,6 +904,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-naive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "calibox-chrome-quic",
+ "calibox-transport",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rand 0.8.8",
+ "rcgen 0.13.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shaped-rustls",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+ "x509-parser",
+ "xray-quinn",
+ "xray-quinn-proto",
+]
+
+[[package]]
 name = "calibox-outbound"
 version = "0.1.0"
 dependencies = [
@@ -916,6 +952,7 @@ dependencies = [
  "calibox-hy2",
  "calibox-lfp",
  "calibox-link",
+ "calibox-naive",
  "calibox-proxy",
  "calibox-ss",
  "calibox-sudoku",

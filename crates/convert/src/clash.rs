@@ -852,6 +852,7 @@ fn convert_one_proxy(
         "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
         "tuic" => convert_tuic_proxy(name, src, warnings),
         "anytls" => convert_anytls_proxy(name, src, warnings),
+        "naive" => convert_naive_proxy(name, src, warnings),
         "sudoku" => convert_sudoku_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
@@ -1663,6 +1664,280 @@ fn convert_anytls_proxy(
             .filter(|s| !s.is_empty())
         {
             tls.insert("server-name".to_owned(), json!(sni));
+        }
+        if let Some(disable_sni) = yaml_bool(src.get("disable-sni")) {
+            tls.insert("disable-sni".to_owned(), json!(disable_sni));
+        }
+        let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+        if let Some(skip) = skip_cert {
+            tls.insert("disable-cert-verify".to_owned(), json!(skip));
+        }
+        insert_subscription_ca(src, &mut tls, name, skip_cert == Some(true), warnings);
+        if let Some(raw_pin) = src
+            .get("pin-sha256")
+            .or_else(|| src.get("fingerprint"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(pin) = normalize_hy2_pin(raw_pin) {
+                tls.insert("pin-sha256".to_owned(), json!(pin));
+            } else {
+                warnings.push(format!(
+                    "proxy {name:?}: ignored a certificate pin that is not SHA-256"
+                ));
+            }
+        }
+        if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
+            let items: Vec<Value> = alpn
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| json!(s)))
+                .collect();
+            if !items.is_empty() {
+                tls.insert("alpn".to_owned(), Value::Array(items));
+            }
+        }
+        insert_subscription_client_mtls(src, &mut tls, name, warnings);
+        if let Some(ech) = extract_mihomo_ech(src, name, warnings) {
+            tls.insert("ech-config".to_owned(), json!(ech));
+        }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn convert_naive_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let raw_server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let override_ip = src
+        .get("ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("naive"));
+    dst.insert(
+        "server".to_owned(),
+        json!(override_ip.unwrap_or(raw_server)),
+    );
+    dst.insert("port".to_owned(), json!(port));
+
+    if let Some(Value::Object(auth_obj)) = src.get("auth") {
+        let user = auth_obj
+            .get("username")
+            .and_then(scalar_as_string)
+            .unwrap_or_default();
+        let pass = auth_obj
+            .get("password")
+            .and_then(scalar_as_string)
+            .unwrap_or_default();
+        if user.is_empty() && !pass.is_empty() {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive password requires username"
+            ));
+            return None;
+        }
+        if user.contains(':') {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive username cannot contain ':'"
+            ));
+            return None;
+        }
+        if !user.is_empty() {
+            dst.insert(
+                "auth".to_owned(),
+                json!({ "username": user, "password": pass }),
+            );
+        }
+    } else {
+        let user = src
+            .get("username")
+            .and_then(scalar_as_string)
+            .unwrap_or_default();
+        let pass = src
+            .get("password")
+            .and_then(scalar_as_string)
+            .unwrap_or_default();
+        if user.is_empty() && !pass.is_empty() {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive password requires username"
+            ));
+            return None;
+        }
+        if user.contains(':') {
+            warnings.push(format!(
+                "proxy {name:?} skipped: naive username cannot contain ':'"
+            ));
+            return None;
+        }
+        if !user.is_empty() {
+            dst.insert("username".to_owned(), json!(user));
+            if !pass.is_empty() {
+                dst.insert("password".to_owned(), json!(pass));
+            }
+        }
+    }
+
+    let mut quic = yaml_bool(src.get("quic")).unwrap_or(false);
+    if let Some(net) = src
+        .get("network")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match net.to_ascii_lowercase().as_str() {
+            "quic" | "h3" | "udp" => quic = true,
+            "h2" | "https" | "tcp" => {}
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: unsupported naive network {other:?}"
+                ));
+                return None;
+            }
+        }
+    }
+    if quic {
+        dst.insert("quic".to_owned(), json!(true));
+    }
+
+    if let Some(cc) = src
+        .get("quic-congestion-control")
+        .or_else(|| src.get("congestion-control"))
+        .or_else(|| src.get("congestion-controller"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mapped = match cc.to_ascii_lowercase().as_str() {
+            "cubic" => "cubic",
+            "bbr" | "bbr2" => "bbr",
+            "reno" | "new_reno" | "new-reno" => "reno",
+            other => {
+                warnings.push(format!(
+                    "proxy {name:?}: ignored unsupported naive QUIC congestion control {other:?}"
+                ));
+                ""
+            }
+        };
+        if !mapped.is_empty() {
+            dst.insert("quic-congestion-control".to_owned(), json!(mapped));
+        }
+    }
+
+    if let Some(conc_val) = src.get("insecure-concurrency") {
+        match conc_val.as_u64() {
+            Some(c) if c <= 64 => {
+                if c > 0 {
+                    dst.insert("insecure-concurrency".to_owned(), json!(c));
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: naive insecure-concurrency must be within 0..=64"
+                ));
+                return None;
+            }
+        }
+    }
+
+    if let Some(pad) = yaml_bool(src.get("padding")) {
+        dst.insert("padding".to_owned(), json!(pad));
+    }
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("allow-udp".to_owned(), json!(udp));
+    }
+    match src.get("udp-over-tcp") {
+        Some(Value::Bool(enabled)) => {
+            dst.insert("udp-over-tcp".to_owned(), json!(enabled));
+        }
+        Some(Value::Object(uot)) => {
+            let enabled =
+                yaml_bool(uot.get("enabled").or_else(|| uot.get("enable"))).unwrap_or(true);
+            let mut uot_out = Map::new();
+            uot_out.insert("enabled".to_owned(), json!(enabled));
+            if let Some(ver) = uot.get("version").and_then(Value::as_u64)
+                && matches!(ver, 1 | 2)
+            {
+                uot_out.insert("version".to_owned(), json!(ver));
+            }
+            dst.insert("udp-over-tcp".to_owned(), Value::Object(uot_out));
+        }
+        _ => {}
+    }
+    if let Some(ver) = src.get("udp-over-tcp-version").and_then(Value::as_u64)
+        && matches!(ver, 1 | 2)
+    {
+        dst.insert("udp-over-tcp-version".to_owned(), json!(ver));
+    }
+
+    if let Some(hdrs) = src
+        .get("extra-headers")
+        .or_else(|| src.get("headers"))
+        .and_then(Value::as_object)
+    {
+        let mut clean = Map::new();
+        for (k, v) in hdrs {
+            let trimmed_k = k.trim();
+            if trimmed_k.is_empty() || trimmed_k.starts_with(':') {
+                continue;
+            }
+            if let Some(vs) = scalar_as_string(v) {
+                clean.insert(trimmed_k.to_owned(), json!(vs));
+            }
+        }
+        if !clean.is_empty() {
+            dst.insert("extra-headers".to_owned(), Value::Object(clean));
+        }
+    }
+
+    for key in [
+        "stream-receive-window",
+        "connection-receive-window",
+        "connection-rotation-interval",
+    ] {
+        match src.get(key) {
+            Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => {
+                dst.insert(key.to_owned(), json!(n.as_u64().unwrap()));
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                dst.insert(key.to_owned(), json!(s.trim()));
+            }
+            _ => {}
+        }
+    }
+
+    if !quic && let Some(tfo) = parse_tfo_value(src.get("tfo")) {
+        dst.insert("tfo".to_owned(), tfo);
+    }
+
+    let mut tls = Map::new();
+    if let Some(Value::Object(own_tls)) = src.get("tls") {
+        tls = own_tls.clone();
+        let _ = crate::sanitize_tls_map(&mut tls, false, "outbound", name, "tls", warnings);
+    } else {
+        if let Some(sni) = src
+            .get("sni")
+            .or_else(|| src.get("servername"))
+            .and_then(scalar_as_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("server-name".to_owned(), json!(sni));
+        } else if override_ip.is_some() && raw_server.parse::<IpAddr>().is_err() {
+            tls.insert("server-name".to_owned(), json!(raw_server));
         }
         if let Some(disable_sni) = yaml_bool(src.get("disable-sni")) {
             tls.insert("disable-sni".to_owned(), json!(disable_sni));
@@ -3901,5 +4176,107 @@ proxies:
 
         let node2 = &clash_conv.config["outbounds"][1];
         assert!(node2["tls"].get("alpn").is_none());
+    }
+
+    #[test]
+    fn converts_singbox_clash_and_uri_naive_outbounds() {
+        let sb = r#"{
+            "outbounds": [
+                {
+                    "type": "naive",
+                    "tag": "naive-sb",
+                    "server": "naive.example.com",
+                    "server_port": 443,
+                    "username": "alice",
+                    "password": "secret-password",
+                    "insecure_concurrency": 2,
+                    "quic": true,
+                    "quic_congestion_control": "bbr2",
+                    "extra_headers": {
+                        "User-Agent": "Chrome/132.0",
+                        "X-Custom": ["v1", "v2"]
+                    },
+                    "udp_over_tcp": {
+                        "enabled": true,
+                        "version": 2
+                    },
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "cdn.example.com",
+                        "disable_sni": false
+                    }
+                }
+            ]
+        }"#;
+        let sb_conv = crate::convert(sb, None, &Options::default()).unwrap();
+        assert_eq!(sb_conv.format, crate::Format::SingBox);
+        let out = &sb_conv.config["outbounds"][0];
+        assert_eq!(out["type"], json!("naive"));
+        assert_eq!(out["server"], json!("naive.example.com"));
+        assert_eq!(out["port"], json!(443));
+        assert_eq!(out["username"], json!("alice"));
+        assert_eq!(out["password"], json!("secret-password"));
+        assert_eq!(out["insecure-concurrency"], json!(2));
+        assert_eq!(out["quic"], json!(true));
+        assert_eq!(out["quic-congestion-control"], json!("bbr"));
+        assert_eq!(out["udp-over-tcp"], json!(true));
+        assert_eq!(out["udp-over-tcp-version"], json!(2));
+        assert_eq!(out["extra-headers"]["User-Agent"], json!("Chrome/132.0"));
+        assert_eq!(out["extra-headers"]["X-Custom"], json!("v1"));
+        assert_eq!(out["tls"]["server-name"], json!("cdn.example.com"));
+
+        let clash_yaml = r#"
+proxies:
+  - name: naive-clash
+    type: naive
+    server: naive.example.com
+    ip: 198.51.100.42
+    port: 8443
+    username: bob
+    password: pw2
+    quic: false
+    padding: true
+    insecure-concurrency: 3
+    udp: true
+    tfo: true
+    extra-headers:
+      X-Tag: hello
+"#;
+        let clash_conv = crate::convert(clash_yaml, None, &Options::default()).unwrap();
+        assert_eq!(clash_conv.format, crate::Format::Clash);
+        let cnode = &clash_conv.config["outbounds"][0];
+        assert_eq!(cnode["type"], json!("naive"));
+        assert_eq!(cnode["server"], json!("198.51.100.42"));
+        assert_eq!(cnode["port"], json!(8443));
+        assert_eq!(cnode["username"], json!("bob"));
+        assert_eq!(cnode["password"], json!("pw2"));
+        assert_eq!(cnode["padding"], json!(true));
+        assert_eq!(cnode["insecure-concurrency"], json!(3));
+        assert_eq!(cnode["allow-udp"], json!(true));
+        assert_eq!(cnode["tfo"], json!(true));
+        assert_eq!(cnode["tls"]["server-name"], json!("naive.example.com"));
+
+        let links = "naive+https://user1:p%40ss@h2.example.com:443?padding=true&sni=front.example.com&insecure-concurrency=2#H2-Node\n\
+                     naive+quic://user2:pw2@[2001:db8::1]:8443?congestion-control=bbr&padding=false#H3-Node";
+        let link_conv = crate::convert(links, None, &Options::default()).unwrap();
+        assert_eq!(link_conv.format, crate::Format::Clash);
+        let l0 = &link_conv.config["outbounds"][0];
+        assert_eq!(l0["name"], json!("H2-Node"));
+        assert_eq!(l0["type"], json!("naive"));
+        assert_eq!(l0["server"], json!("h2.example.com"));
+        assert_eq!(l0["port"], json!(443));
+        assert_eq!(l0["username"], json!("user1"));
+        assert_eq!(l0["password"], json!("p@ss"));
+        assert_eq!(l0["padding"], json!(true));
+        assert_eq!(l0["insecure-concurrency"], json!(2));
+        assert_eq!(l0["tls"]["server-name"], json!("front.example.com"));
+
+        let l1 = &link_conv.config["outbounds"][1];
+        assert_eq!(l1["name"], json!("H3-Node"));
+        assert_eq!(l1["quic"], json!(true));
+        assert_eq!(l1["server"], json!("2001:db8::1"));
+        assert_eq!(l1["port"], json!(8443));
+        assert_eq!(l1["quic-congestion-control"], json!("bbr"));
+        assert_eq!(l1["padding"], json!(false));
     }
 }

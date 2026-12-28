@@ -134,6 +134,19 @@ pub(crate) fn tls_node(base: &Path, options: &mut Options) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn naive(base: &Path, options: &mut Options) -> Result<()> {
+    tls_node(base, options)?;
+    if let Some(masq) = options.get_mut("masquerade").and_then(Value::as_object_mut)
+        && masq
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("file"))
+    {
+        relative_paths(base, masq, &["dir"])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn dns(base: &Path, options: &mut Options) -> Result<()> {
     if let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut) {
         for server in servers {

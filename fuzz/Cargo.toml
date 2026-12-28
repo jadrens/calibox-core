@@ -19,6 +19,7 @@ calibox-dirtls = { path = "../crates/dirtls" }
 calibox-dns = { path = "../crates/dns" }
 calibox-hy2 = { path = "../crates/hy2" }
 calibox-link = { path = "../crates/link" }
+calibox-naive = { path = "../crates/naive" }
 calibox-proxy = { path = "../crates/proxy" }
 calibox-reality = { path = "../crates/reality" }
 calibox-route = { path = "../crates/route" }
@@ -93,6 +94,13 @@ bench = false
 [[bin]]
 name = "sudoku_wire"
 path = "fuzz_targets/sudoku_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "naive_wire"
+path = "fuzz_targets/naive_wire.rs"
 test = false
 doc = false
 bench = false

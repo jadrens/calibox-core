@@ -21,6 +21,7 @@ const FEATURED_SLUGS = new Set([
   "protocols/shadowsocks",
   "protocols/anytls",
   "protocols/sudoku",
+  "protocols/naive",
   "protocols/lfp",
   "protocols/wireguard",
   "other/cli",

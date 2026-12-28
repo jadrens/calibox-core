@@ -832,7 +832,8 @@ mod tests {
         let records = users();
         let dir = Directory::new(&records)?;
         for kind in [
-            "http", "https", "socks5", "ss", "ss2022", "hy2", "anytls", "vless", "lfp", "tuic",
+            "http", "https", "socks5", "naive", "ss", "ss2022", "hy2", "anytls", "vless", "lfp",
+            "tuic",
         ] {
             for reference in [
                 json!("a"),
@@ -844,7 +845,7 @@ mod tests {
                 let names = dir.expand(kind, node.as_object_mut().unwrap(), false)?;
                 assert_eq!(names, [Some(Arc::from("a"))]);
                 let expected = match kind {
-                    "http" | "https" | "socks5" => {
+                    "http" | "https" | "socks5" | "naive" => {
                         json!({"auth":{"username":"login","password":"test-short"},"port":1000})
                     }
                     "vless" | "lfp" => json!({"uuid":uuid(10),"port":1000}),
@@ -871,7 +872,7 @@ mod tests {
             }
         }
         for kind in [
-            "http", "https", "socks5", "mixed", "hy2", "anytls", "vless", "lfp", "tuic",
+            "http", "https", "socks5", "mixed", "naive", "hy2", "anytls", "vless", "lfp", "tuic",
         ] {
             rejected(&dir, kind, true, json!({"user":"a","port":1000}));
         }
@@ -882,7 +883,7 @@ mod tests {
     fn mixed_inbound_order_and_password_fallback() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        for kind in ["http", "https", "socks5", "mixed", "hy2", "anytls"] {
+        for kind in ["http", "https", "socks5", "mixed", "naive", "hy2", "anytls"] {
             let inline = if kind == "hy2" {
                 json!({"auth":"test-inline"})
             } else if kind == "anytls" {

@@ -31,6 +31,7 @@ A list of outbound nodes. `DIRECT` and `REJECT` are built in and always availabl
 | `lfp` | [LFP](/docs/config/outbounds/lfp/) |
 | `anytls` | [AnyTLS](/docs/config/outbounds/anytls/) |
 | `sudoku` | [Sudoku](/docs/config/outbounds/sudoku/) |
+| `naive` | [NaiveProxy](/docs/config/outbounds/naive/) |
 | `tsubasa` | [Tsubasa](/docs/config/outbounds/tsubasa/) |
 | `wireguard` | [WireGuard](/docs/config/outbounds/wireguard/) |
 | `tailscale` | [Tailscale](/docs/config/outbounds/tailscale/) |
@@ -42,7 +43,7 @@ Each outbound has a level that says which traffic it can carry. A level includes
 | Level | Traffic | Outbounds |
 | --- | --- | --- |
 | `L4T` | TCP | `http`, `https`, and nodes with `allow-udp: false` |
-| `L4UT` | TCP and UDP | `socks5`, `ss`, `ss2022`, `hy2`, `tuic`, `vless`, `anytls`, `sudoku`, `tsubasa` |
+| `L4UT` | TCP and UDP | `socks5`, `ss`, `ss2022`, `hy2`, `tuic`, `vless`, `anytls`, `sudoku`, `naive`, `tsubasa` |
 | `L3` | TCP, UDP and pings | `direct`, `direct-lab`, `wireguard`, `tailscale`, `lfp` |
 
 Traffic is refused if the outbound chosen by the rules has too low a level. See [When Rules Are Checked](/docs/config/route/#when-rules-are-checked).

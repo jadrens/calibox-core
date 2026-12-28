@@ -413,6 +413,22 @@ fn sanitize_node_section(
             }
         }
 
+        if node_kind == "naive" {
+            let remove_masquerade = get_canon(obj, "masquerade")
+                .and_then(Value::as_object)
+                .and_then(|m| get_canon(m, "type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(canon_key(t).as_str(), "file" | "proxy"));
+            if remove_masquerade {
+                for k in remove_canon_keys(obj, &["masquerade"]) {
+                    warnings.push(format!(
+                        "subscription: {section} {label:?}: removed {k} (file/proxy)"
+                    ));
+                    changed = true;
+                }
+            }
+        }
+
         let mut tls_depleted = false;
         for (k, v) in obj.iter_mut() {
             if canon_key(k) == "tls"
@@ -1635,5 +1651,42 @@ route:
 
         let route = root["route"].as_array().unwrap();
         assert_eq!(route, &[json!("MATCH,ActiveGroup")]);
+    }
+
+    #[test]
+    fn strips_naive_file_and_proxy_masquerade_in_subscription() {
+        let raw = r#"
+inbounds:
+  - name: naive-file
+    type: naive
+    listen: 127.0.0.1:18443
+    users:
+      - username: u
+        password: p
+    masquerade:
+      type: file
+      dir: /etc
+  - name: naive-str
+    type: naive
+    listen: 127.0.0.1:18444
+    users:
+      - username: u
+        password: p
+    masquerade:
+      type: string
+      content: ok
+outbounds:
+  - name: direct-out
+    type: direct
+route:
+  - MATCH,DIRECT
+"#;
+        let converted = convert(raw, None, &Options::default()).unwrap();
+        assert!(converted.sanitized);
+        let inbounds = converted.config["inbounds"].as_array().unwrap();
+        let n_file = inbounds.iter().find(|i| i["name"] == "naive-file").unwrap();
+        assert!(n_file.get("masquerade").is_none());
+        let n_str = inbounds.iter().find(|i| i["name"] == "naive-str").unwrap();
+        assert!(n_str.get("masquerade").is_some());
     }
 }

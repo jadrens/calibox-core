@@ -5,6 +5,7 @@
 #   - SagerNet/sing-box       v1.14.11
 #   - HyNetworks/hysteria     app/v2.14.1 (baseline non-AVX)
 #   - shadowsocks-rust        v1.25.0 (ssserver + sslocal)
+#   - klzgrad/naiveproxy      v154.0.8037.49-5 (naive)
 set -euo pipefail
 
 BIN_DIR="${1:-${INTEROP_BIN_DIR:-${HOME:-/tmp}/.cache/calibox-interop/v1/bin}}"
@@ -35,7 +36,11 @@ SSRUST_SHA256="874f817fcf3e6d7681ec715a1c13c686c6eaae936524d102639b38364f3966ae"
 TSUDOKU_REPO="https://github.com/SUDOKU-ASCII/tsudoku.git"
 TSUDOKU_COMMIT="853aaf6ea9e3bf03cf75402841efc94bb65f7e95"
 
-STAMP="xray=${XRAY_SHA256};mihomo=${MIHOMO_SHA256};singbox=${SINGBOX_SHA256};hysteria=${HYSTERIA_SHA256};ssrust=${SSRUST_SHA256};tsudoku=${TSUDOKU_COMMIT}"
+NAIVE_VER="v154.0.8037.49-5"
+NAIVE_URL="https://github.com/klzgrad/naiveproxy/releases/download/${NAIVE_VER}/naiveproxy-${NAIVE_VER}-linux-x64.tar.xz"
+NAIVE_SHA256="80214dfea1767f6ecf63a3a79dc9f48b203460f51abc609357fff48dd5844c7d"
+
+STAMP="xray=${XRAY_SHA256};mihomo=${MIHOMO_SHA256};singbox=${SINGBOX_SHA256};hysteria=${HYSTERIA_SHA256};ssrust=${SSRUST_SHA256};tsudoku=${TSUDOKU_COMMIT};naive=${NAIVE_SHA256}"
 
 if [ -f "$MANIFEST" ] && [ -f "$BIN_DIR/.stamp" ] && [ "$(cat "$BIN_DIR/.stamp")" = "$STAMP" ]; then
   if (cd "$BIN_DIR" && sha256sum -c --status "$MANIFEST" 2>/dev/null); then
@@ -46,7 +51,7 @@ fi
 
 # Invalidate cached binaries whenever pinned versions/checksums change.
 if [ ! -f "$BIN_DIR/.stamp" ] || [ "$(cat "$BIN_DIR/.stamp")" != "$STAMP" ]; then
-  rm -f "$BIN_DIR/xray" "$BIN_DIR/mihomo" "$BIN_DIR/sing-box" "$BIN_DIR/hysteria" "$BIN_DIR/ssserver" "$BIN_DIR/sslocal" "$BIN_DIR/tsudoku" "$MANIFEST"
+  rm -f "$BIN_DIR/xray" "$BIN_DIR/mihomo" "$BIN_DIR/sing-box" "$BIN_DIR/hysteria" "$BIN_DIR/ssserver" "$BIN_DIR/sslocal" "$BIN_DIR/tsudoku" "$BIN_DIR/naive" "$MANIFEST"
 fi
 
 WORK="$(mktemp -d)"
@@ -123,13 +128,22 @@ if [ ! -x "$BIN_DIR/tsudoku" ]; then
   pids+=("$!")
 fi
 
+if [ ! -x "$BIN_DIR/naive" ]; then
+  (
+    download_and_verify naiveproxy "$NAIVE_URL" "$NAIVE_SHA256" "$WORK/naive.tar.xz"
+    tar -xJf "$WORK/naive.tar.xz" -C "$WORK" "naiveproxy-${NAIVE_VER}-linux-x64/naive"
+    install -m 0755 "$WORK/naiveproxy-${NAIVE_VER}-linux-x64/naive" "$BIN_DIR/naive"
+  ) &
+  pids+=("$!")
+fi
+
 for pid in "${pids[@]}"; do
   wait "$pid"
 done
 
 (
   cd "$BIN_DIR"
-  sha256sum xray mihomo sing-box hysteria ssserver sslocal tsudoku > "$MANIFEST"
+  sha256sum xray mihomo sing-box hysteria ssserver sslocal tsudoku naive > "$MANIFEST"
 )
 printf '%s\n' "$STAMP" > "$BIN_DIR/.stamp"
 echo "interop binaries installed and verified in $BIN_DIR" >&2
