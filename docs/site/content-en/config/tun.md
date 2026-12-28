@@ -22,7 +22,7 @@ proxy:
     # stack: smoltcp                                  # smoltcp | mixed | system. Default: smoltcp
     # mtu: 1500                                       # At least 576, with IPv6 1280. Default: 1500
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32']
-    # auto-redirect: false                            # Redirect TCP with nf_tables. Default: false
+    # auto-redirect: false                            # Redirect TCP, mark UDP/ICMP & DNAT DNS with nf_tables. Default: false
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
     # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
@@ -31,6 +31,7 @@ proxy:
     # exclude-uid: [1001]                             # Users that bypass TUN. Default: []
     # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
     # routing-mark: 2026                              # Mark of the core's own sockets, 1-2147483647. Default: 2026
+    # auto-redirect-input-mark: 0x2023                # Packet mark for auto-redirect UDP/ICMP steering, 1-2147483647. Default: 0x2023 (8227)
     # fullcone: false                                 # Full cone NAT for UDP through DIRECT. Default: false
     # forward-icmp: blackhole                         # blackhole | local | route. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
@@ -73,7 +74,7 @@ Whether to install the routes that send the traffic of this machine to TUN. Defa
 
 **`auto-redirect`**: `boolean`
 
-Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`. When it is on, connections through `lfp` and `wireguard` outbounds do not keep [the TCP fingerprint of the system](/docs/protocols/lfp/#tcp-fingerprint).
+Whether to use `nf_tables` to redirect TCP transparently, steer UDP and ICMP echo requests into TUN by packet mark (`output_udp_icmp` / `prerouting_udp_icmp`), and DNAT port-53 TCP/UDP queries when `dns.hijack-dns` is enabled. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`. When it is on, connections through `lfp` and `wireguard` outbounds do not keep [the TCP fingerprint of the system](/docs/protocols/lfp/#tcp-fingerprint).
 
 **`strict-route`**: `boolean`
 
@@ -110,6 +111,10 @@ UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends
 **`routing-mark`**: `integer`
 
 The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. It is only set with `auto-route` or `auto-redirect`. Default value is `2026`. The valid range is `1–2147483647`.
+
+**`auto-redirect-input-mark`**: `integer`
+
+The firewall packet mark stamped by `auto-redirect`'s `output_udp_icmp` and `prerouting_udp_icmp` chains on qualifying UDP and ICMP echo packets so policy routing steers them into table `2026`. Default value is `0x2023` (`8227`). The valid range is `1–2147483647`, and it must differ from `routing-mark`.
 
 **`fullcone`**: `boolean`
 
@@ -166,6 +171,8 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 
 | Priority | Linux | Android |
 | --- | --- | --- |
+| `8793` | `auto-redirect` only: skip to 8801 for TUN input and `routing-mark` | `auto-redirect` only: `android_fwmark(routing-mark)` → `goto 8801` |
+| `8794` | `auto-redirect` only: `fwmark <auto-redirect-input-mark>` and (with `hijack-dns`) `to <TUN DNS peer>` → `lookup 2026` | `auto-redirect` only: `android_fwmark(auto-redirect-input-mark)` and `to <TUN DNS peer>` → `lookup 2026` |
 | `8795` | `throw` routes in `table 2026` | `dst <excluded>` → `goto 8801` |
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | Same → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
@@ -176,7 +183,7 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 
 - Linux installs 8799 only for configured address families. IPv4 matches `not iif lo`, `from 0.0.0.0/32 iif lo` and `from <TUN prefix> iif lo` at 8800. IPv6 sends local TUN sources to 8800 first, then skips to 8801 for other local sources matching `::/1` or `8000::/1`. Initial IPv6 lookups without a source skip those prefix tests.
 - Linux derives unique TUN prefixes from `addresses` and uses only the interface address for a `/0`. Avoid overlap with physical networks. Local replies and sockets bound to sources outside these prefixes follow host routing. The separate nftables redirect policy still applies.
-- `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. When `allow-lan` is off, `output` redirects local host traffic while `prerouting` only redirects traffic from `device` and `include-interface` (the listener stays on the unspecified address so connections rewritten to the TUN or bridge interface address can reach it, and direct un-redirected connections are dropped); enabling `allow-lan` opens `prerouting` to other non-excluded interfaces. The `dns.fake-ip` ranges are never excluded.
+- `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. The table contains `output` / `prerouting` (`nat` chains for TCP transparent redirect and port-53 TCP/UDP `dnat` when `hijack-dns` is enabled), `output_udp_icmp` / `prerouting_udp_icmp` (`route`/`filter` chains stamping `auto-redirect-input-mark` on non-exempt UDP and ICMP echo packets so priority `8794` steers them into TUN even when `auto-route` is off), and a `forward` accept chain when forwarding is enabled. When `allow-lan` is off, the `output` chains handle local host traffic while the `prerouting` chains only handle traffic from `include-interface` (and `device`); enabling `allow-lan` opens `prerouting` to other non-excluded interfaces. The `dns.fake-ip` ranges are never excluded.
 - With `auto-route-lan: true`, the rule with priority `8798` is left out.
 - The rules and routes are removed on a clean exit. If the core was killed, they stay until it starts again with `auto-route`. Use `ip rule` and `ip route show table 2026` to find them.
 - A reload keeps the interface if `device`, `mtu` and `addresses` have not changed.

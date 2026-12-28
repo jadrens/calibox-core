@@ -22,7 +22,7 @@ proxy:
     # stack: smoltcp                                  # smoltcp | mixed | system．默认：smoltcp
     # mtu: 1500                                       # 至少 576，使用 IPv6 时至少 1280．默认：1500
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32']
-    # auto-redirect: false                            # 用 nf_tables 重定向 TCP．默认：false
+    # auto-redirect: false                            # 用 nf_tables 接管 TCP 重定向、UDP/ICMP 打标与 DNS DNAT．默认：false
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
@@ -31,6 +31,7 @@ proxy:
     # exclude-uid: [1001]                             # 不经过 TUN 的用户．默认：[]
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
+    # auto-redirect-input-mark: 0x2023                # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
     # fullcone: false                                 # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
     # forward-icmp: blackhole                         # blackhole | local | route．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
@@ -75,7 +76,7 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 **`auto-redirect`**: `boolean`
 
-是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．启用后，经 `lfp` 和 `wireguard` 出站的连接不再保留[系统的 TCP 指纹](/docs/protocols/lfp/#tcp-zhi-wen)．
+是否通过 `nf_tables` 在内核中透明重定向 TCP、通过防火墙打标（`output_udp_icmp` / `prerouting_udp_icmp`）将 UDP 与 ICMP Echo 导流进 TUN，并在启用 `dns.hijack-dns` 时对 53 端口 TCP/UDP 执行防火墙 `dnat`．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．启用后，经 `lfp` 和 `wireguard` 出站的连接不再保留[系统的 TCP 指纹](/docs/protocols/lfp/#tcp-zhi-wen)．
 
 **`strict-route`**: `boolean`
 
@@ -112,6 +113,10 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 **`routing-mark`**: `integer`
 
 为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．仅在启用 `auto-route` 或 `auto-redirect` 时设置．默认为 `2026`，取值范围为 `1–2147483647`．
+
+**`auto-redirect-input-mark`**: `integer`
+
+`auto-redirect` 的 `output_udp_icmp` 与 `prerouting_udp_icmp` 链为待接管 UDP 和 ICMP Echo 数据包打上的防火墙标记，策略路由据此将其送入表 `2026`．默认为 `0x2023`（`8227`），取值范围为 `1–2147483647`，且不能与 `routing-mark` 相同．
 
 **`fullcone`**: `boolean`
 
@@ -168,6 +173,8 @@ proxy:
 
 | 优先级 | Linux | Android |
 | --- | --- | --- |
+| `8793` | 仅 `auto-redirect`：TUN 回注流量与 `routing-mark` 跳至 8801 | 仅 `auto-redirect`：`android_fwmark(routing-mark)` → `goto 8801` |
+| `8794` | 仅 `auto-redirect`：`fwmark <auto-redirect-input-mark>` 与（启用 `hijack-dns` 时）`to <TUN DNS 对端>` → `lookup 2026` | 仅 `auto-redirect`：`android_fwmark(auto-redirect-input-mark)` 与 `to <TUN DNS 对端>` → `lookup 2026` |
 | `8795` | `table 2026` 中写 `throw` 路由 | `dst <excluded>` → `goto 8801` |
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | 同左 → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
@@ -178,7 +185,7 @@ proxy:
 
 - Linux 仅对已配置的地址族安装 8799．IPv4 在 8800 依次匹配 `not iif lo`、`from 0.0.0.0/32 iif lo` 和 `from <TUN 网段> iif lo`．IPv6 在 8799 先将本机 TUN 网段源地址送往 8800，再用 `::/1` 和 `8000::/1` 将其他已选源的本机流量送往 8801．未选源的 IPv6 查路会跳过源前缀匹配．
 - 源网段来自 `addresses`，同网段只安装一次，`/0` 仅取接口地址．请避免与物理接口网段重叠．源地址在这些网段外的本机回包及显式绑定该地址的出站流量沿用主机路由．独立的 nftables 重定向仍然生效．
-- `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．未开启 `allow-lan` 时，`output` 链重定向本机发出的流量，`prerouting` 链只重定向来自 `device` 和 `include-interface` 所列网卡的流量（监听器绑定通配地址以接收改写到 TUN 或网桥接口地址的连接，未经过重定向的直连会被丢弃）；开启 `allow-lan` 后，`prerouting` 链才会接管其余非豁免网卡的转发流量．`dns.fake-ip` 网段始终不会被排除．
+- `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．表中包含 `output` / `prerouting`（`nat`：TCP 透明重定向与 `hijack-dns` 下的 53 端口 TCP/UDP `dnat`）、`output_udp_icmp` / `prerouting_udp_icmp`（`route`/`filter`：为非豁免 UDP 与 ICMP Echo 打上 `auto-redirect-input-mark` 并经优先级 `8794` 导入 TUN，即使未开启 `auto-route` 也能接管 UDP/ICMP）以及转发启用时的 `forward` 放行链．未开启 `allow-lan` 时，`output` 系列链处理本机发出的流量，`prerouting` 系列链只处理来自 `include-interface`（及 `device`）的流量；开启 `allow-lan` 后才会接管其余非豁免网卡的转发流量．`dns.fake-ip` 网段始终不会被排除．
 - `auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
 - 正常退出时会删除规则和路由．进程被强制终止时会残留，直到下次以 `auto-route` 启动．可以用 `ip rule` 和 `ip route show table 2026` 查看．
 - 重载时，如果 `device`、`mtu` 和 `addresses` 没有变化，会保留网卡．

@@ -20,11 +20,12 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
-    Config,
+    Config, effective_auto_redirect_marks,
     netlink::{NetlinkRoute, RT_TABLE_MAIN, open_route_monitor, resolve_table_id},
-    nft::NftSession,
+    nft::{NftParams, NftSession},
     routes::parse_uid_ranges,
     stack::Dispatcher,
+    tun_dns_peers,
 };
 
 const NFT_TABLE: &str = "calibox_auto_redirect";
@@ -36,6 +37,13 @@ pub(crate) struct Redirect {
     v6: Option<TcpListener>,
     port_v4: Option<u16>,
     port_v6: Option<u16>,
+    dns_v4: Option<Ipv4Addr>,
+    dns_v6: Option<Ipv6Addr>,
+    mark_v4: bool,
+    mark_v6: bool,
+    routing_mark: (u32, Option<u32>),
+    input_mark: (u32, Option<u32>),
+    explicit_excluded_nets: Vec<IpNet>,
     config: Config,
     config_addrs: Vec<IpAddr>,
     uid_ranges: Vec<(u32, u32)>,
@@ -294,13 +302,41 @@ fn is_nft_kernel_unsupported(err: &io::Error) -> bool {
 }
 
 impl Redirect {
+    fn nft_params(&self) -> NftParams<'_> {
+        NftParams {
+            routing_mark: self.routing_mark,
+            input_mark: self.input_mark,
+            port_v4: self.port_v4,
+            port_v6: self.port_v6,
+            dns_v4: self.dns_v4,
+            dns_v6: self.dns_v6,
+            mark_v4: self.mark_v4,
+            mark_v6: self.mark_v6,
+            tun_device: &self.config.device,
+            allow_lan: self.config.allow_lan,
+            include_interfaces: &self.config.include_interface,
+            exclude_interfaces: &self.config.exclude_interface,
+            explicit_excluded_nets: &self.explicit_excluded_nets,
+            uid_ranges: &self.uid_ranges,
+        }
+    }
+
     pub(crate) fn install(config: &Config) -> Result<Option<Self>> {
         if !config.auto_redirect {
             return Ok(None);
         }
-        let addresses = config.addresses()?;
-        let need_v4 = addresses.is_empty() || addresses.iter().any(|ip| ip.is_ipv4());
-        let need_v6 = addresses.iter().any(|ip| ip.is_ipv6());
+        let address_nets = config.validated_nets()?;
+        let addresses: Vec<IpAddr> = address_nets.iter().map(|net| net.addr()).collect();
+        if !config.auto_route && addresses.is_empty() {
+            tracing::warn!(
+                device = %config.device,
+                "TUN addresses is empty with auto-route disabled; auto-redirect UDP/ICMP MarkMode and DNS DNAT require TUN addresses (only TCP redirect is active)"
+            );
+        }
+        let mark_v4 = addresses.iter().any(|ip| ip.is_ipv4());
+        let mark_v6 = addresses.iter().any(|ip| ip.is_ipv6());
+        let need_v4 = addresses.is_empty() || mark_v4;
+        let need_v6 = mark_v6;
         let v4 = if need_v4 {
             Some(bind_listener(false).context("bind IPv4 auto-redirect listener")?)
         } else {
@@ -322,6 +358,31 @@ impl Redirect {
             .transpose()?
             .map(|a| a.port());
 
+        let explicit_excluded_nets = config
+            .route_exclude_address
+            .iter()
+            .map(|s| s.parse::<IpNet>())
+            .collect::<Result<Vec<_>, _>>()?;
+        let (dns_v4, dns_v6) = if config.dns_hijack {
+            let peers = tun_dns_peers(&address_nets, &explicit_excluded_nets);
+            let v4 = peers.iter().find_map(|ip| match ip {
+                IpAddr::V4(v) => Some(*v),
+                IpAddr::V6(_) => None,
+            });
+            let v6 = peers.iter().find_map(|ip| match ip {
+                IpAddr::V4(_) => None,
+                IpAddr::V6(v) => Some(*v),
+            });
+            (v4, v6)
+        } else {
+            (None, None)
+        };
+        let (routing_mark, input_mark) = effective_auto_redirect_marks(
+            config.routing_mark,
+            config.auto_redirect_input_mark,
+            cfg!(target_os = "android"),
+        );
+
         let (excluded_with_fib, excluded_without_fib) = compute_exclusion_sets(
             config,
             &addresses,
@@ -331,19 +392,29 @@ impl Redirect {
         )?;
         let uid_ranges = parse_uid_ranges(config)?;
 
-        let nft = match NftSession::install(
-            NFT_TABLE,
-            config.routing_mark,
-            cfg!(target_os = "android"),
+        let params = NftParams {
+            routing_mark,
+            input_mark,
             port_v4,
             port_v6,
-            &config.device,
-            config.allow_lan,
-            &config.include_interface,
-            &config.exclude_interface,
+            dns_v4,
+            dns_v6,
+            mark_v4,
+            mark_v6,
+            tun_device: &config.device,
+            allow_lan: config.allow_lan,
+            include_interfaces: &config.include_interface,
+            exclude_interfaces: &config.exclude_interface,
+            explicit_excluded_nets: &explicit_excluded_nets,
+            uid_ranges: &uid_ranges,
+        };
+
+        let nft = match NftSession::install(
+            NFT_TABLE,
+            &params,
             &excluded_with_fib,
             &excluded_without_fib,
-            &uid_ranges,
+            config.auto_route,
         ) {
             Ok(nft) => nft,
             Err(err) if config.auto_route && is_nft_kernel_unsupported(&err) => {
@@ -368,6 +439,9 @@ impl Redirect {
         tracing::info!(
             ?port_v4,
             ?port_v6,
+            ?dns_v4,
+            ?dns_v6,
+            mark_mode = nft.uses_mark_mode(),
             "TUN auto-redirect installed natively via netlink"
         );
         Ok(Some(Self {
@@ -375,6 +449,13 @@ impl Redirect {
             v6,
             port_v4,
             port_v6,
+            dns_v4,
+            dns_v6,
+            mark_v4,
+            mark_v6,
+            routing_mark,
+            input_mark,
+            explicit_excluded_nets,
             config: config.clone(),
             config_addrs: addresses,
             uid_ranges,
@@ -409,18 +490,8 @@ impl Redirect {
         if next == self.current_exclusions {
             return true;
         }
-        match self.nft.refresh(
-            self.config.routing_mark,
-            cfg!(target_os = "android"),
-            self.port_v4,
-            self.port_v6,
-            &self.config.device,
-            self.config.allow_lan,
-            &self.config.include_interface,
-            &self.config.exclude_interface,
-            &next,
-            &self.uid_ranges,
-        ) {
+        let params = self.nft_params();
+        match self.nft.refresh(&params, &next) {
             Ok(()) => {
                 debug!(
                     count = next.len(),
