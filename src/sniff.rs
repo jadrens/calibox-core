@@ -24,9 +24,26 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
     sniffer: &calibox_sniffer::Sniffer,
     plan: &TcpPlan,
 ) -> Result<(Vec<u8>, Option<SniffResult>)> {
+    let mut buf = Vec::new();
+    let sniffed = sniff_tcp_prefix_into(client, sniffer, plan, &mut buf).await?;
+    Ok((buf, sniffed))
+}
+
+pub(crate) async fn sniff_tcp_prefix_into<S: AsyncRead + Unpin>(
+    client: &mut S,
+    sniffer: &calibox_sniffer::Sniffer,
+    plan: &TcpPlan,
+    buf: &mut Vec<u8>,
+) -> Result<Option<SniffResult>> {
     use tokio::io::AsyncReadExt;
 
-    let mut buf = Vec::new();
+    if !buf.is_empty() {
+        match sniffer.sniff_tcp(*plan, buf) {
+            SniffStatus::Matched(res) => return Ok(Some(res)),
+            SniffStatus::NotMatched => return Ok(None),
+            SniffStatus::NeedMore => {}
+        }
+    }
     let start = Instant::now();
     let mut chunk = [0u8; 4096];
     while buf.len() < MAX_SNIFF_BUF {
@@ -43,14 +60,13 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
             Ok(Err(err)) => return Err(err.into()),
         };
         buf.extend_from_slice(&chunk[..read]);
-        match sniffer.sniff_tcp(*plan, &buf) {
-            SniffStatus::Matched(res) => return Ok((buf, Some(res))),
-            SniffStatus::NotMatched => return Ok((buf, None)),
+        match sniffer.sniff_tcp(*plan, buf) {
+            SniffStatus::Matched(res) => return Ok(Some(res)),
+            SniffStatus::NotMatched => return Ok(None),
             SniffStatus::NeedMore => {}
         }
     }
-    let sniffed = sniffer.finish_tcp(*plan, &buf);
-    Ok((buf, sniffed))
+    Ok(sniffer.finish_tcp(*plan, buf))
 }
 
 pub(crate) type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;

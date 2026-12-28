@@ -60,7 +60,7 @@ sidebar_position: 4
 
 可以用 [`perf.route`](/docs/config/perf/#perf-route) 修改．没有规则匹配时，连接被关闭．`global` 和 `direct` 模式跳过这一步．
 
-**转发**：在 Linux 上，普通的 `DIRECT` TCP 连接和符合条件的 DirTLS 连接由内核用 `splice(2)` 转发，数据不经过核心的内存．有流量限额的用户除外．
+**转发**：在 Linux 上，普通的 `DIRECT` TCP、SOCKS5 出站、不带 TLS 的 HTTP 出站和符合条件的 DirTLS 连接由内核用 `splice(2)` 转发，数据不经过核心的内存．有流量限额的用户除外．
 
 ## DNS 查询
 

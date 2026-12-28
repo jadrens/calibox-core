@@ -24,7 +24,7 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
     assert_eq!(r.salamander_xor, ResolvedSimd::Simd);
     assert_eq!(r.gf256_fec, ResolvedSimd::Simd);
     assert_eq!(r.relay_buffer_bytes, 64 * 1024);
-    assert_eq!(r.linux.splice_pipe_bytes, 256 * 1024);
+    assert_eq!(r.linux.splice_pipe_bytes, 1024 * 1024);
     assert_eq!(r.tun_tcp_buffer_bytes, 64 * 1024);
     assert_eq!(r.dir24_8_min_ranges, 64);
     assert!(!r.linux.huge_pages);
@@ -160,7 +160,7 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
     assert_eq!(rm.salamander_xor, ResolvedSimd::Simd);
     assert_eq!(rm.gf256_fec, ResolvedSimd::Simd);
     assert_eq!(rm.relay_buffer_bytes, 128 * 1024);
-    assert_eq!(rm.linux.splice_pipe_bytes, 256 * 1024);
+    assert_eq!(rm.linux.splice_pipe_bytes, 1024 * 1024);
     assert_eq!(rm.tun_tcp_buffer_bytes, 128 * 1024);
     assert!(rm.linux.huge_pages);
     assert_eq!((rm.route_cache_min, rm.route_cache_max), (1024, 1024));
@@ -260,7 +260,7 @@ fn perf_all_ten_profiles() {
             (512, 512),
             (1024, 1024),
             (2048, 2048),
-            (64, 256, 64),
+            (64, 1024, 64),
             (64, 32, 1024),
             (4, true, 256),
             false,
@@ -274,7 +274,7 @@ fn perf_all_ten_profiles() {
             (2048, 2048),
             (2048, 2048),
             (4096, 4096),
-            (128, 256, 128),
+            (128, 1024, 128),
             (128, 48, 2048),
             (4, true, 512),
             false,
@@ -330,7 +330,7 @@ fn perf_all_ten_profiles() {
             (1024, 1024),
             (4096, 4096),
             (8192, 8192),
-            (128, 256, 128),
+            (128, 1024, 128),
             (256, 64, 2048),
             (8, false, 1024),
             false,
@@ -344,7 +344,7 @@ fn perf_all_ten_profiles() {
             (64, 4096),
             (256, 8192),
             (512, 16384),
-            (64, 256, 64),
+            (64, 1024, 64),
             (64, 32, 2048),
             (4, true, 256),
             true,

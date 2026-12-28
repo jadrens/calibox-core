@@ -65,6 +65,21 @@ impl Upstream {
         }
     }
 
+    pub async fn tcp_target(
+        &self,
+        target: &crate::Target,
+        options: &ConnectOptions,
+    ) -> Result<Stream> {
+        if self.dialer.is_none()
+            && let crate::Host::Ip(ip) = target.host
+        {
+            let addr = self.check_ip_target(ip, target.port)?;
+            return Ok(Box::new(self.connect_tcp_to(&[addr], options).await?));
+        }
+        let host = target.host.text();
+        self.tcp(&host, target.port, options).await
+    }
+
     pub async fn udp(
         &self,
         host: &str,
@@ -78,6 +93,50 @@ impl Upstream {
                 Ok(Box::new(Connected(socket)))
             }
         }
+    }
+
+    pub async fn udp_target(
+        &self,
+        target: &crate::Target,
+        options: &ConnectOptions,
+    ) -> Result<Association> {
+        if self.dialer.is_none()
+            && let crate::Host::Ip(ip) = target.host
+        {
+            let addr = self.check_ip_target(ip, target.port)?;
+            let socket = self.connect_udp_to(addr, options.udp_buffer).await?;
+            return Ok(Box::new(Connected(socket)));
+        }
+        let host = target.host.text();
+        self.udp(&host, target.port, options).await
+    }
+
+    fn check_ip_target(&self, ip: IpAddr, port: u16) -> io::Result<SocketAddr> {
+        if let Some(usable) = &self.usable
+            && !usable(ip)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no usable address for {ip}:{port}"),
+            ));
+        }
+        let allowed = if ip.is_ipv4() {
+            self.bind.allows_ipv4()
+        } else {
+            self.bind.allows_ipv6()
+        };
+        if !allowed {
+            let need = if self.bind.ipv4.is_some() {
+                "IPv4"
+            } else {
+                "IPv6"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no {need} target address matches configured {need} bind-address"),
+            ));
+        }
+        Ok(SocketAddr::new(ip, port))
     }
 
     /// A socket of our own, for callers that have ruled out a `dialer`.

@@ -1,18 +1,31 @@
 name: Protocol Benchmark
 
-# Compares protocols, and not revisions:
+# Compares protocols and proxy cores, and not revisions. Every round of a comparison stays on one runner.
+# - Throughput, upload, new connections, request latency, CPU and peak memory against Concord,
+#   mihomo, sing-box and Xray (tools/protocol_bench/throughput.py)
+# - Where the CPU time and the system calls of calibox-core and Concord go
+#   (tools/protocol_bench/profile_run.py)
 # - ADTP, tsubasa and WireGuard on a lossy path of 100 Mbit/s and 120 ms (tools/protocol_bench/loss.py)
 # - DirTLS and REALITY + Vision (tests/interop/dirtls_bench.py)
-# - SOCKS5, HTTPS and Shadowsocks: throughput and memory against mihomo, sing-box and Xray
-#   (tools/protocol_bench/throughput.py)
-# Either push to a proto-bench/** branch, or run it by hand. proto-bench/loss** only runs the lossy path.
-# proto-bench/loss-trace** runs only ADTP Fake-TCP fec and ADTP fec at 20% and 1% loss for 30 rounds each.
-# Every round of a comparison stays on one runner.
+# Either push to a proto-bench/** branch, or run it by hand. The last two run with extra_suites, and
+# proto-bench/loss** only runs the lossy path.
 on:
   push:
     branches:
       - 'proto-bench/**'
   workflow_dispatch:
+    inputs:
+      rounds:
+        description: Alternating rounds for throughput
+        default: '6'
+      extra_suites:
+        description: Also run slow loss and DirTLS suites
+        type: boolean
+        default: false
+      baseline_ref:
+        description: Optional git ref to build as calibox-base for A/B comparison
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -31,20 +44,72 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
-      - run: cargo build --release --locked --bin calibox-core
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Build release core and loadgen
+        run: |
+          cargo build --release --locked --bin calibox-core
+          cargo build --release --manifest-path tools/protocol_bench/loadgen/Cargo.toml --target-dir target/loadgen
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core
+          cp target/loadgen/release/protocol-bench-loadgen dist/protocol-bench-loadgen
+      - uses: actions/upload-artifact@v4
         with:
           name: core
-          path: target/release/calibox-core
+          path: dist/*
+
+  build-base:
+    if: ${{ startsWith(github.ref_name, 'proto-bench/ab') || (inputs.baseline_ref || '') != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.baseline_ref || 'main' }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build release core baseline
+        run: |
+          cargo build --release --locked --bin calibox-core
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core-base
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-base
+          path: dist/calibox-core-base
+
+  build-profile:
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') && !startsWith(github.ref_name, 'proto-bench/ab') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build release core with symbols and frame pointers
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          RUSTFLAGS: -C force-frame-pointers=yes
+        run: |
+          cargo build --release --locked --bin calibox-core
+          mkdir -p dist
+          cp target/release/calibox-core dist/calibox-core-sym
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-profile
+          path: dist/calibox-core-sym
 
   loss:
+    if: ${{ inputs.extra_suites == true || startsWith(github.ref_name, 'proto-bench/loss') }}
     needs: build
     name: loss ${{ matrix.loss }}%, part ${{ matrix.part }}
     runs-on: ubuntu-24.04
@@ -54,83 +119,65 @@ jobs:
       # Leaves runners for the other workflows of the account.
       max-parallel: 6
       matrix:
-        loss: ${{ fromJSON(startsWith(github.ref_name, 'proto-bench/loss-trace') && '[20, 1]' || '[0, 1, 5, 10, 20, 30]') }}
+        loss: [0, 1, 5, 10, 20, 30]
         part: [0, 1, 2]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v4
         with:
           name: core
           path: bin
       # Under the PolyForm Noncommercial licence: built here and not passed on.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
+      - uses: actions/checkout@v4
         with:
           repository: AFK-in-RL/tsubasa
           ref: fb306e7c80cdd577c937dc8847dd81ec7ca94836
           path: ext/tsubasa
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
+      - uses: actions/checkout@v4
         with:
           repository: AFK-in-RL/yamabiko
           ref: e5522fb3c2d447bba7ada99ec410facb0746251a
           path: ext/yamabiko
           persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
+      - uses: actions/setup-go@v5
         with:
           go-version-file: ext/tsubasa/go.mod
           cache: false
       - name: Prepare
         run: |
           chmod +x bin/calibox-core
-          if [[ "${{ github.ref_name }}" != proto-bench/loss-trace* ]]; then
-            go build -C ext/tsubasa -o "$PWD/bin/tsubasa-tun" ./cmd/tsubasa-tun
-            go build -C ext/yamabiko -o "$PWD/bin/yamabiko" ./cmd/yamabiko
-            sudo apt-get update -q
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends wireguard-tools
-            mods=(sch_netem tcp_bbr wireguard)
-          else
-            mods=(sch_netem tcp_bbr)
-          fi
-          if ! sudo modprobe -a "${mods[@]}"; then
-            sudo apt-get update -q
+          go build -C ext/tsubasa -o "$PWD/bin/tsubasa-tun" ./cmd/tsubasa-tun
+          go build -C ext/yamabiko -o "$PWD/bin/yamabiko" ./cmd/yamabiko
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends wireguard-tools
+          if ! sudo modprobe -a sch_netem tcp_bbr wireguard; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends "linux-modules-extra-$(uname -r)"
-            sudo modprobe -a "${mods[@]}"
+            sudo modprobe -a sch_netem tcp_bbr wireguard
           fi
       - name: Run
         run: |
-          if [[ "${{ github.ref_name }}" == proto-bench/loss-trace* ]]; then
-            sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core \
-              --stack "ADTP Fake-TCP fec, AES-128" "ADTP fec" \
-              --loss ${{ matrix.loss }} --rounds 10 --first-round $((10 * ${{ matrix.part }})) \
-              --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
-          else
-            sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --tsubasa bin --only "ADTP|tsubasa" \
-              --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
-              --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          sudo python3 tools/protocol_bench/loss.py --calibox bin/calibox-core --tsubasa bin --only "ADTP|tsubasa" \
+            --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
+            --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-loss-${{ matrix.loss }}-${{ matrix.part }}
-          path: |
-            loss-*.json
-            loss-*-traces
+          path: loss-*.json
 
   dirtls:
+    if: ${{ inputs.extra_suites == true }}
     needs: build
-    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v4
         with:
           name: core
           path: bin
@@ -142,59 +189,131 @@ jobs:
           venv/bin/pip install -q cryptography
           venv/bin/python tests/interop/dirtls_bench.py --calibox bin/calibox-core --xray bin/xray \
             --rounds 9 --mib 1024 --log-dir logs --out dirtls.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-dirtls
           path: dirtls.json
 
   throughput:
-    needs: build
-    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') }}
+    if: ${{ !cancelled() && !startsWith(github.ref_name, 'proto-bench/loss') && needs.build.result == 'success' && (needs.build-base.result == 'success' || needs.build-base.result == 'skipped') }}
+    needs: [build, build-base]
     name: throughput ${{ matrix.protocol }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        protocol: [direct, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
+        protocol: [direct, http, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v4
         with:
           name: core
           path: bin
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.build-base.result == 'success' }}
+        with:
+          name: core-base
+          path: bin
       - name: Run
+        env:
+          ROUNDS: ${{ inputs.rounds || '6' }}
         run: |
-          chmod +x bin/calibox-core
+          chmod +x bin/calibox-core bin/protocol-bench-loadgen
+          if [ -f bin/calibox-core-base ]; then
+            chmod +x bin/calibox-core-base
+          fi
           ./tests/interop/fetch_external_bins.sh "$PWD/bin"
+          ./tools/protocol_bench/fetch_concord.sh "$PWD/bin"
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152 || true
           lscpu -e
           ulimit -n "$(ulimit -Hn)"
-          python3 tools/protocol_bench/throughput.py --calibox bin/calibox-core --bins bin \
-            --protocols ${{ matrix.protocol }} --rounds 8 --out throughput-${{ matrix.protocol }}.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          python3 tools/protocol_bench/throughput.py \
+            --calibox bin/calibox-core \
+            --bins bin \
+            --loadgen bin/protocol-bench-loadgen \
+            --protocols ${{ matrix.protocol }} \
+            --cores calibox concord mihomo sing-box xray \
+            --rounds "$ROUNDS" \
+            --out throughput-${{ matrix.protocol }}.json
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-throughput-${{ matrix.protocol }}
           path: throughput-*.json
 
+  profile:
+    if: ${{ !startsWith(github.ref_name, 'proto-bench/loss') && !startsWith(github.ref_name, 'proto-bench/ab') }}
+    needs: [build, build-profile]
+    name: profile ${{ matrix.protocol }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [http, socks5, https]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: core
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-profile
+          path: bin
+      - name: Prepare perf and strace
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            strace linux-tools-common linux-tools-generic
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            "linux-tools-$(uname -r)" || \
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+              linux-tools-azure || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          sudo sysctl -w kernel.kptr_restrict=0 || true
+          sudo sysctl -w kernel.yama.ptrace_scope=0 || true
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152 || true
+      - name: Run profile
+        run: |
+          chmod +x bin/calibox-core-sym bin/protocol-bench-loadgen
+          ./tests/interop/fetch_external_bins.sh "$PWD/bin"
+          ./tools/protocol_bench/fetch_concord.sh "$PWD/bin"
+          lscpu -e
+          ulimit -n "$(ulimit -Hn)"
+          python3 tools/protocol_bench/profile_run.py \
+            --calibox bin/calibox-core-sym \
+            --bins bin \
+            --loadgen bin/protocol-bench-loadgen \
+            --protocol ${{ matrix.protocol }} \
+            --out profile-${{ matrix.protocol }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-profile-${{ matrix.protocol }}
+          path: profile-*.json
+
   report:
-    needs: [loss, dirtls, throughput]
-    if: ${{ !cancelled() }}
+    needs: [loss, dirtls, throughput, profile]
+    if: ${{ !cancelled() && (needs.loss.result != 'skipped' || needs.dirtls.result != 'skipped' || needs.throughput.result != 'skipped' || needs.profile.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v4
         with:
           pattern: result-*
           path: results
       - run: python3 tools/protocol_bench/report.py results | tee report.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v4
         with:
           name: report
           path: |

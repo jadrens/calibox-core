@@ -4343,4 +4343,680 @@ route:
         let _ = timeout(Duration::from_secs(2), task).await?;
         Ok(())
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn proxy_splice_coalesced_handshake_half_close_bidi_and_exact_stats() -> Result<()> {
+        with_large_stack(proxy_splice_and_https_e2e())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn proxy_splice_and_https_e2e() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn fill_pattern(seed: u8, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            let mut s = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) + 7;
+            for chunk in out.chunks_mut(8) {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let b = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+            out
+        }
+
+        async fn socket_pair() -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let a = tokio::net::TcpStream::connect(l.local_addr()?).await?;
+            let (b, _) = l.accept().await?;
+            Ok((a, b))
+        }
+
+        let dir = tempfile::tempdir()?;
+        let tls_gen = rcgen::generate_simple_self_signed(vec!["proxy.invalid".into()])?;
+        let cert_path = dir.path().join("proxy-cert.pem");
+        let key_path = dir.path().join("proxy-key.pem");
+        std::fs::write(&cert_path, tls_gen.cert.pem())?;
+        std::fs::write(&key_path, tls_gen.key_pair.serialize_pem())?;
+
+        // Mock SOCKS5 server that coalesces REP=0 + early download banner on port 7001,
+        // and runs full-duplex streaming on port 7002.
+        let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let socks_port = socks_listener.local_addr()?.port();
+        let early_socks = fill_pattern(0x11, 12_345);
+        let tail_socks = fill_pattern(0x12, 262_144);
+        let bidi_up_socks = fill_pattern(0x13, 1024 * 1024);
+        let bidi_down_socks = fill_pattern(0x14, 1024 * 1024);
+
+        let early_socks_s = early_socks.clone();
+        let tail_socks_s = tail_socks.clone();
+        let bidi_up_socks_s = bidi_up_socks.clone();
+        let bidi_down_socks_s = bidi_down_socks.clone();
+        let socks_srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut s, _) = socks_listener.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 0]).await.unwrap();
+                let mut h4 = [0u8; 4];
+                s.read_exact(&mut h4).await.unwrap();
+                let rem_addr = match h4[3] {
+                    1 => 6,
+                    4 => 18,
+                    3 => {
+                        let mut l = [0u8; 1];
+                        s.read_exact(&mut l).await.unwrap();
+                        usize::from(l[0]) + 2
+                    }
+                    _ => panic!("unexpected ATYP"),
+                };
+                let mut rest = vec![0u8; rem_addr];
+                s.read_exact(&mut rest).await.unwrap();
+                if idx == 0 {
+                    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1, 0x1b, 0x59];
+                    reply.extend_from_slice(&early_socks_s);
+                    s.write_all(&reply).await.unwrap();
+                    let mut uploaded = Vec::new();
+                    s.read_to_end(&mut uploaded).await.unwrap();
+                    assert!(uploaded.starts_with(
+                        b"POST /upload HTTP/1.1\r\nHost: socks-sniff.invalid\r\n\r\n"
+                    ));
+                    assert_eq!(uploaded.len(), 52 + 65_536);
+                    s.write_all(&tail_socks_s).await.unwrap();
+                    s.shutdown().await.unwrap();
+                } else {
+                    s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1b, 0x5a])
+                        .await
+                        .unwrap();
+                    let (mut rx, mut tx) = tokio::io::split(s);
+                    let down = bidi_down_socks_s.clone();
+                    let writer = tokio::spawn(async move {
+                        for chunk in down.chunks(65_536) {
+                            tx.write_all(chunk).await.unwrap();
+                        }
+                        tx.shutdown().await.unwrap();
+                    });
+                    let mut got = Vec::with_capacity(bidi_up_socks_s.len());
+                    rx.read_to_end(&mut got).await.unwrap();
+                    writer.await.unwrap();
+                    assert_eq!(got, bidi_up_socks_s);
+                }
+            }
+        });
+
+        // Mock plain HTTP CONNECT proxy that coalesces 200 OK + early download bytes.
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let http_port = http_listener.local_addr()?.port();
+        let early_http = fill_pattern(0x21, 9_999);
+        let tail_http = fill_pattern(0x22, 131_072);
+        let early_http_s = early_http.clone();
+        let tail_http_s = tail_http.clone();
+        let http_srv = tokio::spawn(async move {
+            let (mut s, _) = http_listener.accept().await.unwrap();
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 256];
+            while !hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                hdr.extend_from_slice(&b[..n]);
+            }
+            let mut reply = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+            reply.extend_from_slice(&early_http_s);
+            s.write_all(&reply).await.unwrap();
+            let mut up = Vec::new();
+            s.read_to_end(&mut up).await.unwrap();
+            assert_eq!(up.len(), 32_768);
+            s.write_all(&tail_http_s).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        // Mock HTTPS CONNECT proxy (TLS 1.3) for coalesced early bytes + concurrent bidi + stats.
+        let https_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let https_port = https_listener.local_addr()?.port();
+        let cert_der = rustls::pki_types::CertificateDer::from(tls_gen.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(tls_gen.key_pair.serialize_der().into());
+        let srv_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls_cfg));
+        let early_https = fill_pattern(0x31, 20_000);
+        let bidi_up_https = fill_pattern(0x32, 1024 * 1024);
+        let bidi_down_https = fill_pattern(0x33, 1024 * 1024);
+        let early_https_s = early_https.clone();
+        let bidi_up_https_s = bidi_up_https.clone();
+        let bidi_down_https_s = bidi_down_https.clone();
+        let https_srv = tokio::spawn(async move {
+            let (raw, _) = https_listener.accept().await.unwrap();
+            let mut tls_s = acceptor.accept(raw).await.unwrap();
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 256];
+            while !hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls_s.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                hdr.extend_from_slice(&b[..n]);
+            }
+            let mut reply = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+            reply.extend_from_slice(&early_https_s);
+            tls_s.write_all(&reply).await.unwrap();
+            let (mut rx, mut tx) = tokio::io::split(tls_s);
+            let down = bidi_down_https_s;
+            let writer = tokio::spawn(async move {
+                for chunk in down.chunks(65_536) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                tx.shutdown().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(bidi_up_https_s.len());
+            rx.read_to_end(&mut got).await.unwrap();
+            writer.await.unwrap();
+            assert_eq!(got, bidi_up_https_s);
+        });
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+stats: {{ connections: true }}
+sniffer:
+  enable: true
+  sniff:
+    http:
+      ports: [7001]
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: out-socks, type: socks5, server: 127.0.0.1, port: {socks_port} }}
+  - {{ name: out-http, type: http, server: 127.0.0.1, port: {http_port} }}
+  - name: out-https
+    type: https
+    server: 127.0.0.1
+    port: {https_port}
+    tls:
+      ca-file: '{}'
+      server-name: proxy.invalid
+  - name: socks-over-https
+    type: socks5
+    server: 127.0.0.1
+    port: {socks_port}
+    dialer-proxy: out-https
+route:
+  - DOMAIN,socks-sniff.invalid,out-socks
+  - DST-PORT,7002,out-socks
+  - DST-PORT,7003,out-http
+  - DST-PORT,7004,out-https
+  - MATCH,DIRECT
+"#,
+            dir.path().display(),
+            cert_path.display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // Verify relay_tcp_with_prefix future stays under the 16 KiB per-connection budget.
+        {
+            let (a, b) = socket_pair().await?;
+            let f = Flow::new(
+                Target::new("127.0.0.1", 1),
+                Origin::new("local", a.local_addr()?),
+            );
+            let fut = engine.relay_tcp_with_prefix(b, f, b"pre", Default::default());
+            let sz = std::mem::size_of_val(&*fut);
+            assert!(
+                sz < 16 * 1024,
+                "relay_tcp_with_prefix future too large: {sz}"
+            );
+        }
+
+        // Verify encrypted outbounds (out-https and socks-over-https) never unwrap as raw TCP.
+        assert!(
+            !engine.direct_nodes.contains("out-socks")
+                && !engine.direct_nodes.contains("out-http")
+                && !engine.direct_nodes.contains("out-https"),
+            "proxy outbounds must not be added to direct_nodes"
+        );
+
+        const SOCKS_OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        const SOCKS_ERR: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = calibox_transport::TcpReply {
+            ok: &SOCKS_OK,
+            err: &SOCKS_ERR,
+        };
+
+        // 1. SOCKS5 outbound splice: inbound pipelined prefix + sniffing + client half-close
+        //    + outbound handshake-coalesced early download bytes.
+        let mut up_1 = b"POST /upload HTTP/1.1\r\nHost: socks-sniff.invalid\r\n\r\n".to_vec();
+        up_1.extend_from_slice(&fill_pattern(0x41, 65_536));
+        let up_1_len = up_1.len() as u64;
+        let down_1_len = (early_socks.len() + tail_socks.len()) as u64;
+        {
+            let (mut app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("198.51.100.10", 7001),
+                Origin::new("local", app.local_addr()?),
+            );
+            let split_at = 64;
+            let prefix_part = up_1[..split_at].to_vec();
+            let rest_part = up_1[split_at..].to_vec();
+            let eng = engine.clone();
+            let relay_task = tokio::spawn(async move {
+                eng.relay_tcp_with_prefix(accepted, flow, &prefix_part, reply)
+                    .await
+            });
+            app.write_all(&rest_part).await?;
+            app.shutdown().await?;
+            let mut ok_hdr = [0u8; 10];
+            app.read_exact(&mut ok_hdr).await?;
+            assert_eq!(ok_hdr, SOCKS_OK);
+            let mut got_down = Vec::new();
+            app.read_to_end(&mut got_down).await?;
+            relay_task.await??;
+            assert_eq!(got_down.len() as u64, down_1_len);
+            assert_eq!(&got_down[..early_socks.len()], &early_socks[..]);
+            assert_eq!(&got_down[early_socks.len()..], &tail_socks[..]);
+        }
+
+        // 2. SOCKS5 outbound splice: 1 MiB simultaneous bidirectional transfer.
+        {
+            let (app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 7002),
+                Origin::new("local", app.local_addr()?),
+            );
+            let eng = engine.clone();
+            let relay_task =
+                tokio::spawn(async move { eng.relay_tcp(accepted, flow, reply).await });
+            let (mut rx, mut tx) = tokio::io::split(app);
+            let mut ok_hdr = [0u8; 10];
+            rx.read_exact(&mut ok_hdr).await?;
+            assert_eq!(ok_hdr, SOCKS_OK);
+            let up_data = bidi_up_socks.clone();
+            let writer = tokio::spawn(async move {
+                for chunk in up_data.chunks(49_152) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                tx.shutdown().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(bidi_down_socks.len());
+            rx.read_to_end(&mut got).await?;
+            writer.await?;
+            relay_task.await??;
+            assert_eq!(got, bidi_down_socks);
+        }
+
+        // 3. Plain HTTP outbound splice: coalesced 200 OK + early bytes + client half-close.
+        let http_up = fill_pattern(0x52, 32_768);
+        let http_up_len = http_up.len() as u64;
+        let http_down_len = (early_http.len() + tail_http.len()) as u64;
+        {
+            let (mut app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 7003),
+                Origin::new("local", app.local_addr()?),
+            );
+            let eng = engine.clone();
+            let http_prefix = http_up[..128].to_vec();
+            let relay_task = tokio::spawn(async move {
+                eng.relay_tcp_with_prefix(accepted, flow, &http_prefix, reply)
+                    .await
+            });
+            app.write_all(&http_up[128..]).await?;
+            app.shutdown().await?;
+            let mut ok_hdr = [0u8; 10];
+            app.read_exact(&mut ok_hdr).await?;
+            assert_eq!(ok_hdr, SOCKS_OK);
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await?;
+            relay_task.await??;
+            assert_eq!(got.len() as u64, http_down_len);
+            assert_eq!(&got[..early_http.len()], &early_http[..]);
+            assert_eq!(&got[early_http.len()..], &tail_http[..]);
+        }
+
+        // 4. HTTPS outbound (ProxyTlsStream): coalesced 200 OK + 20 KiB early bytes + 1 MiB concurrent bidi.
+        let https_up_len = bidi_up_https.len() as u64;
+        let https_down_len = (early_https.len() + bidi_down_https.len()) as u64;
+        {
+            let (app, accepted) = socket_pair().await?;
+            let flow = Flow::new(
+                Target::new("127.0.0.1", 7004),
+                Origin::new("local", app.local_addr()?),
+            );
+            let eng = engine.clone();
+            let relay_task =
+                tokio::spawn(async move { eng.relay_tcp(accepted, flow, reply).await });
+            let (mut rx, mut tx) = tokio::io::split(app);
+            let mut ok_hdr = [0u8; 10];
+            rx.read_exact(&mut ok_hdr).await?;
+            assert_eq!(ok_hdr, SOCKS_OK);
+            let up_data = bidi_up_https.clone();
+            let writer = tokio::spawn(async move {
+                for chunk in up_data.chunks(49_152) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                tx.shutdown().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(https_down_len as usize);
+            rx.read_to_end(&mut got).await?;
+            writer.await?;
+            relay_task.await??;
+            assert_eq!(got.len() as u64, https_down_len);
+            assert_eq!(&got[..early_https.len()], &early_https[..]);
+            assert_eq!(&got[early_https.len()..], &bidi_down_https[..]);
+        }
+
+        socks_srv.await?;
+        http_srv.await?;
+        https_srv.await?;
+
+        // 5. Verify exact upload & download byte accounting across all 4 flows and per-outbound buckets.
+        let snap = engine.stats.connections();
+        let exp_socks_up = up_1_len + bidi_up_socks.len() as u64;
+        let exp_socks_down = down_1_len + bidi_down_socks.len() as u64;
+        let exp_total_up = exp_socks_up + http_up_len + https_up_len;
+        let exp_total_down = exp_socks_down + http_down_len + https_down_len;
+
+        assert_eq!(snap["uploadTotal"].as_u64(), Some(exp_total_up));
+        assert_eq!(snap["downloadTotal"].as_u64(), Some(exp_total_down));
+        assert_eq!(
+            snap["outbounds"]["out-socks"]["upload"].as_u64(),
+            Some(exp_socks_up)
+        );
+        assert_eq!(
+            snap["outbounds"]["out-socks"]["download"].as_u64(),
+            Some(exp_socks_down)
+        );
+        assert_eq!(
+            snap["outbounds"]["out-http"]["upload"].as_u64(),
+            Some(http_up_len)
+        );
+        assert_eq!(
+            snap["outbounds"]["out-http"]["download"].as_u64(),
+            Some(http_down_len)
+        );
+        assert_eq!(
+            snap["outbounds"]["out-https"]["upload"].as_u64(),
+            Some(https_up_len)
+        );
+        assert_eq!(
+            snap["outbounds"]["out-https"]["download"].as_u64(),
+            Some(https_down_len)
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn direct_tcp_and_splice_respect_quota_panel_close_and_send_rst_on_error() -> Result<()> {
+        with_large_stack(direct_tcp_quota_panel_close_and_rst_e2e())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn direct_tcp_quota_panel_close_and_rst_e2e() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn socket_pair() -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let a = tokio::net::TcpStream::connect(l.local_addr()?).await?;
+            let (b, _) = l.accept().await?;
+            Ok((a, b))
+        }
+
+        async fn accept_socks(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            s.write_all(&[5, g[2]]).await.unwrap();
+            if g[2] == 2 {
+                let mut login = [0u8; b"\x01\x07limited\x02pw".len()];
+                s.read_exact(&mut login).await.unwrap();
+                assert_eq!(&login, b"\x01\x07limited\x02pw");
+                s.write_all(&[1, 0]).await.unwrap();
+            }
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1b, 0xbd])
+                .await
+                .unwrap();
+            s
+        }
+
+        let dir = tempfile::tempdir()?;
+        let tls_gen = rcgen::generate_simple_self_signed(vec!["proxy.invalid".into()])?;
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, tls_gen.cert.pem())?;
+        std::fs::write(&key_path, tls_gen.key_pair.serialize_pem())?;
+
+        let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let socks_port = socks_listener.local_addr()?.port();
+        let socks_srv = tokio::spawn(async move {
+            // 1. direct_tcp probe (unlimited SOCKS5)
+            let _s1 = accept_socks(&socks_listener).await;
+            // 2. direct_tcp probe (quota SOCKS5)
+            let _s2 = accept_socks(&socks_listener).await;
+            // 3. quota relay_tcp: echo until client closes or quota cuts it off
+            let mut s3 = accept_socks(&socks_listener).await;
+            let mut buf = [0u8; 512];
+            while let Ok(n) = s3.read(&mut buf).await {
+                if n == 0 || s3.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            // 4. active splice connection closed mid-flight from stats panel
+            let mut s4 = accept_socks(&socks_listener).await;
+            let mut up = vec![0u8; 32 * 1024];
+            s4.read_exact(&mut up).await.unwrap();
+            s4.write_all(&vec![0xab; 16 * 1024]).await.unwrap();
+            // Hold open until panel closes the flow.
+            let mut drain = [0u8; 64];
+            let _ = s4.read(&mut drain).await;
+        });
+
+        let cert_der = rustls::pki_types::CertificateDer::from(tls_gen.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(tls_gen.key_pair.serialize_der().into());
+        let srv_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)?;
+        let https_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls_cfg));
+        let https_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let https_port = https_listener.local_addr()?.port();
+        let https_srv = tokio::spawn(async move {
+            // 1. direct_tcp probe (HTTPS)
+            let (raw1, _) = https_listener.accept().await.unwrap();
+            let mut tls1 = https_acceptor.accept(raw1).await.unwrap();
+            let mut h = Vec::new();
+            let mut b = [0u8; 256];
+            while !h.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls1.read(&mut b).await.unwrap();
+                h.extend_from_slice(&b[..n]);
+            }
+            tls1.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tls1.read(&mut b).await;
+
+            // 2. HTTPS truncation without close_notify -> engine must RST client
+            let (raw2, _) = https_listener.accept().await.unwrap();
+            let mut tls2 = https_acceptor.accept(raw2).await.unwrap();
+            h.clear();
+            while !h.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls2.read(&mut b).await.unwrap();
+                h.extend_from_slice(&b[..n]);
+            }
+            tls2.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nVALID-PREFIX")
+                .await
+                .unwrap();
+            tls2.flush().await.unwrap();
+            let mut go = [0u8; 2];
+            tls2.read_exact(&mut go).await.unwrap();
+            assert_eq!(&go, b"GO");
+            // Drop raw socket without TLS close_notify.
+            let (raw2, _) = tls2.into_inner();
+            drop(raw2);
+        });
+
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  connections: true
+  users: true
+users:
+  - {{ name: limited, password: pw, traffic-limit: 1024 }}
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: out-socks, type: socks5, server: 127.0.0.1, port: {socks_port} }}
+  - {{ name: out-socks-quota, type: socks5, server: 127.0.0.1, port: {socks_port}, user: limited }}
+  - {{ name: out-https, type: https, server: 127.0.0.1, port: {https_port}, tls: {{ ca-file: '{}', server-name: proxy.invalid }} }}
+route:
+  - DST-PORT,7101,out-socks
+  - DST-PORT,7102,out-socks-quota
+  - DST-PORT,7103,out-https
+  - MATCH,DIRECT
+"#,
+            dir.path().display(),
+            cert_path.display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+        let make_flow = |port| {
+            Flow::new(
+                Target::new("127.0.0.1", port),
+                Origin::new("local", "127.0.0.1:45000".parse().unwrap()),
+            )
+        };
+
+        // A. direct_tcp allows unlimited raw SOCKS5 TCP, refuses quota-wrapped and TLS streams.
+        {
+            let (mut s_socks, _) = engine.open_tcp(make_flow(7101)).await?;
+            assert!(
+                engine.direct_tcp(&mut s_socks).is_some(),
+                "unlimited raw SOCKS5 stream must opt in to direct_tcp"
+            );
+            let (mut s_quota, _) = engine.open_tcp(make_flow(7102)).await?;
+            assert!(
+                engine.direct_tcp(&mut s_quota).is_none(),
+                "quota-limited stream must never unwrap in direct_tcp"
+            );
+            let (mut s_https, _) = engine.open_tcp(make_flow(7103)).await?;
+            assert!(
+                engine.direct_tcp(&mut s_https).is_none(),
+                "HTTPS TLS stream must never unwrap in direct_tcp"
+            );
+        }
+
+        // B. Quota user relaying over SOCKS5 is enforced and exhausted cleanly.
+        {
+            let (mut app, accepted) = socket_pair().await?;
+            let eng = engine.clone();
+            let relay_task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    accepted,
+                    make_flow(7102),
+                    calibox_transport::TcpReply::default(),
+                )
+                .await
+            });
+            app.write_all(&vec![0x33; 512]).await?;
+            let mut echoed = vec![0u8; 512];
+            app.read_exact(&mut echoed).await?;
+            // Next write exceeds the 1024-byte total quota (512 up + 512 down already used).
+            let _ = app.write_all(&[0x44; 64]).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await?;
+            let err = engine
+                .open_tcp(make_flow(7102))
+                .await
+                .err()
+                .expect("quota exceeded");
+            assert!(err.to_string().contains("quota"), "{err:#}");
+        }
+
+        // C. Active SOCKS5 splice flow reports exact stats and disconnects promptly via panel close.
+        {
+            let (mut app, accepted) = socket_pair().await?;
+            let eng = engine.clone();
+            let relay_task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    accepted,
+                    make_flow(7101),
+                    calibox_transport::TcpReply::default(),
+                )
+                .await
+            });
+            app.write_all(&vec![0x11; 32 * 1024]).await?;
+            let mut down = vec![0u8; 16 * 1024];
+            app.read_exact(&mut down).await?;
+
+            let conn_id = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let snap = engine.stats.connections();
+                    if let Some(arr) = snap["connections"].as_array()
+                        && let Some(c) = arr.iter().find(|c| {
+                            c["upload"].as_u64() == Some(32 * 1024)
+                                && c["download"].as_u64() == Some(16 * 1024)
+                        })
+                    {
+                        return c["id"].as_str().unwrap().to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert!(engine.stats.close(Some(&conn_id)));
+            tokio::time::timeout(Duration::from_secs(3), relay_task).await???;
+            let snap = engine.stats.connections();
+            assert_eq!(snap["connections"], serde_json::json!([]));
+            assert_eq!(
+                snap["outbounds"]["out-socks"]["upload"].as_u64(),
+                Some(32 * 1024)
+            );
+            assert_eq!(
+                snap["outbounds"]["out-socks"]["download"].as_u64(),
+                Some(16 * 1024)
+            );
+        }
+
+        // D. Upstream HTTPS TLS truncation sends RST (ConnectionReset), not clean EOF, to client.
+        {
+            let (mut app, accepted) = socket_pair().await?;
+            let eng = engine.clone();
+            let relay_task = tokio::spawn(async move {
+                eng.relay_tcp(
+                    accepted,
+                    make_flow(7103),
+                    calibox_transport::TcpReply::default(),
+                )
+                .await
+            });
+            let mut prefix = [0u8; 12];
+            app.read_exact(&mut prefix).await?;
+            assert_eq!(&prefix, b"VALID-PREFIX");
+            app.write_all(b"GO").await?;
+            let mut tail = [0u8; 64];
+            let err = app
+                .read(&mut tail)
+                .await
+                .expect_err("truncated TLS upstream must RST client instead of clean EOF");
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+            let relay_res = tokio::time::timeout(Duration::from_secs(3), relay_task).await??;
+            assert!(relay_res.is_err());
+        }
+
+        socks_srv.await?;
+        https_srv.await?;
+        Ok(())
+    }
 }

@@ -307,7 +307,7 @@ impl DnsRuntimePatch {
     pub(crate) fn remove_subkey(&mut self, subkey: &str) -> Option<bool> {
         let removed = match subkey {
             "enable" => self.enable.take().is_some(),
-            "ipv6" | "ipv6" => self.ipv6.take().is_some(),
+            "ipv6" => self.ipv6.take().is_some(),
             "mode" => self.mode.take().is_some(),
             "prefer" => self.prefer.take().is_some(),
             "dns-hijack" | "hijack-dns" => self.dns_hijack.take().is_some(),
@@ -501,9 +501,9 @@ impl TunRuntimePatch {
         let removed = match subkey {
             "stack" => self.stack.take().is_some(),
             "mtu" => self.mtu.take().is_some(),
-            "auto-route" | "auto-route" => self.auto_route.take().is_some(),
-            "auto-redirect" | "auto-redirect" => self.auto_redirect.take().is_some(),
-            "strict-route" | "strict-route" => self.strict_route.take().is_some(),
+            "auto-route" => self.auto_route.take().is_some(),
+            "auto-redirect" => self.auto_redirect.take().is_some(),
+            "strict-route" => self.strict_route.take().is_some(),
             "endpoint-independent-nat" | "fullcone" => {
                 self.endpoint_independent_nat.take().is_some()
             }

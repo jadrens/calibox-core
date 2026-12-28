@@ -31,7 +31,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 | | |
 | --- | --- |
 | **接管流量** | [TUN](https://jadrens.github.io/calibox-core/zh/docs/config/tun/)、TPROXY、[HTTP / HTTPS](https://jadrens.github.io/calibox-core/zh/docs/protocols/http/)、[SOCKS5](https://jadrens.github.io/calibox-core/zh/docs/protocols/socks5/) |
-| **代理协议** | [VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/vless/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[TUIC v5](https://jadrens.github.io/calibox-core/zh/docs/protocols/tuic/)、[Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[AnyTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/anytls/)、[Sudoku](https://jadrens.github.io/calibox-core/zh/docs/protocols/sudoku/)、[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/protocols/wireguard/)，都可以做客户端和服务端 |
+| **代理协议** | [VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/vless/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[TUIC v5](https://jadrens.github.io/calibox-core/zh/docs/protocols/tuic/)、[Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[AnyTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/anytls/)、[Sudoku](https://jadrens.github.io/calibox-core/zh/docs/protocols/sudoku/)、[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/protocols/wireguard/)、[Tsubasa](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tsubasa/)，都可以做客户端和服务端。Tsubasa 只包含在 `-noncommercial` 安装包中，不可商用 |
 | **VLESS 传输** | [REALITY / Vision / DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、TLS、WebSocket、XHTTP、ADTP |
 | **组网** | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/)（仅客户端） |
 | **[路由](https://jadrens.github.io/calibox-core/zh/docs/config/route/)** | 按域名、IP、端口、进程、用户等分流，支持逻辑组合和 Lua 脚本 |
@@ -248,36 +248,45 @@ route:
 
 ### 与 Concord 比较
 
-[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核。两者在同一台机器上交替运行，被测内核只用 1 个 CPU，Concord 为官方发布的 `v0.1.1+3`。整套测试跑了两次（[第一次](https://github.com/jadrens/calibox-core/actions/runs/52142932858)、[第二次](https://github.com/jadrens/calibox-core/actions/runs/52142937236)，2026-12-28），分到的机器快慢不同。calibox 使用的是 [`perf/tcp-relay`](https://github.com/jadrens/calibox-core/tree/perf/tcp-relay) 分支，其中的转发优化还没有合并。下表是 calibox 相对 Concord 的变化，斜线前后分别是两次的结果：
+[Concord](https://github.com/concord-net/concord) 是 FlClash 使用的 Rust 内核，版本为官方发布的 `v0.1.1+3`。两者在同一台机器上交替运行，被测内核只用 1 个 CPU，每项测 6 轮。直连和两种 SS 测了两次（[第一次](https://github.com/jadrens/calibox-core/actions/runs/52238444021)、[第二次](https://github.com/jadrens/calibox-core/actions/runs/52244551954)，2026-12-28），分到的机器不同。下表是 calibox 相对 Concord 的变化，两次结果不同时用斜线隔开：
 
-| calibox 相对 Concord | 直连 | SS AES-128 |
-| --- | ---: | ---: |
-| 单连接下载吞吐 | 持平 | 持平 / **+26%** |
-| 下载 CPU（每 GB） | 持平 | 持平 / **−21%** |
-| 上传 CPU（每 GB） | 持平 | 持平 / **−29%** |
-| 每秒新建连接 | **+17% / +12%** | **+12% / +16%** |
-| 新建连接 CPU | **−13% / −14%** | **−14% / −16%** |
-| 64 字节请求的 CPU | +5% / +3% | 持平 / **−8%** |
-| 下载时的峰值内存 | **−19% / −21%** | **−20% / −19%** |
+| | 直连 | HTTP | SOCKS5 | HTTPS | SS AES-128 | SS2022 AES-128 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 单连接下载吞吐 | — | — | — | **+3%** | **+19%** / 持平 | — / −11% |
+| 下载 CPU（每 GB） | 持平 | 持平 | 持平 | 持平 | **−17%** / 持平 | +6% / +15% |
+| 上传 CPU（每 GB） | 持平 | 持平 | 持平 | 持平 | **−29%** / 持平 | 持平 |
+| 每秒新建连接 | **+16%** | **+9%** | **+7%** | **+29%** | 持平 | 持平 / **+9%** |
+| 新建连接 CPU | 持平 / **−15%** | **−11%** | **−10%** | **−26%** | **−16%** / **−14%** | **−13%** / **−15%** |
+| 64 字节请求的 CPU | 持平 / +5% | 持平 | +4% | 持平 | **−9%** / **−4%** | **−1%** / 持平 |
+| 下载时的峰值内存 | **−18%** | **−19%** | **−19%** | **−15%** | **−17%** / **−18%** | **−20%** |
+| 1000 个连接的内存 | **−4%** / **−3%** | **−3%** | **−3%** | +10% | **−8%** | **−11%** |
 
 - “持平”指差值的 95% 置信区间包含 0。
-- 直连转发小数据包时，calibox 每次请求多用 3%–5% 的 CPU。
-- 第一次运行的直连下载和上传，以及两次运行的 SS 上传，瓶颈都不在被测内核，所以没有列出上传吞吐。
+- SS 的吞吐和传输 CPU 与机器型号有关，换一台机器，领先的一方可能不同。
+- “—”表示瓶颈在测试工具或服务端，比不出两个内核的吞吐。上传吞吐全部如此，没有列出。
 
 ### 吞吐和内存
 
-calibox-core 同样使用上述分支。被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端，单连接下载。五个协议分在不同的机器上测（[同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52145276534)，2026-12-28），所以只能横向比较：
+被测内核只用 1 个 CPU，作为客户端连接同一个 sing-box 服务端，每项测 6 轮取中位数。各协议分在不同的机器上测（[同一次运行](https://github.com/jadrens/calibox-core/actions/runs/52238444021)，2026-12-28），所以只能横向比较：
 
 | | calibox-core | Concord | mihomo | sing-box | Xray |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SS2022 AES-128 下载（Gbps） | **9.9** | 9.6 | 5.9 | 7.9 | 7.6 |
-| SS AES-128 下载（Gbps） | **7.4** | 6.2 | 3.0 | 3.3 | 7.0 |
-| HTTPS 下载（Gbps） | 5.7 | **8.5** | 4.0 | 3.9 | 3.1 |
-| SOCKS5 下载（Gbps） | 11.8 | 29.9 | 29.6 | **31.5** | 10.9 |
-| 空闲内存（MiB） | **20–23** | 24–27 | 41–44 | 51–52 | 30–31 |
-| 1000 个连接的内存（MiB） | 31–43 | 33–39 | 62–108 | 67–122 | 72–130 |
+| HTTP 下载（Gbps）¹ | 24.4 | 24.6 | 24.3 | 26.9 | 14.1 |
+| SOCKS5 下载（Gbps）¹ | 36.5 | 36.9 | 36.3 | 37.5 | 15.8 |
+| HTTPS 下载（Gbps） | **12.3** | 11.9 | 11.8 | 11.9 | 10.5 |
+| SS AES-128 下载（Gbps） | **7.4** | 6.2 | 3.0 | 3.3 | 6.6 |
+| SS2022 AES-128 下载（Gbps）² | 16.7 | 16.9 | 11.7 | 16.7 | 15.1 |
+| HTTP 每秒新建连接 | **8,110** | 7,420 | 4,960 | 4,970 | 4,260 |
+| SOCKS5 每秒新建连接 | **7,340** | 6,870 | 5,160 | 5,370 | 5,640 |
+| HTTPS 每秒新建连接 | **3,860** | 2,990 | 1,850 | 1,520 | 1,180 |
+| SS AES-128 每秒新建连接 | **4,140** | 3,730 | 3,030 | 3,220 | 2,720 |
+| SS2022 AES-128 每秒新建连接 | **8,260** | 7,640 | 6,180 | 6,610 | 3,950 |
+| 空闲内存（MiB） | **20–24** | 25–28 | 42–43 | 50–52 | 30–32 |
+| 1000 个连接的内存（MiB） | 32–44 | 33–40 | 66–108 | 67–123 | 76–134 |
 
-SOCKS5 下载时，各内核都没有用满分到的 CPU，这一行只供参考。
+¹ 除 Xray 外，测试工具先于内核用满 CPU，各内核的差值在误差范围内，只能说明速度相当。
+
+² Concord 这一项受服务端限制；calibox-core、Concord 和 sing-box 的差值在误差范围内。
 
 ### DirTLS
 

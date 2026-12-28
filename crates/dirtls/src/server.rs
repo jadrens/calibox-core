@@ -2,6 +2,7 @@ use crate::{
     HANDSHAKE,
     config::Id,
     encryption, fallback, guard, hello,
+    http_target::HttpTarget,
     probe::{
         CachedTemplate, TargetTemplateCache, finish_server_flight1, read_probe_server_hello,
         server_hello,
@@ -66,10 +67,18 @@ pub(crate) struct RealityServer {
     pub(crate) recent: Mutex<HashMap<[u8; 32], Instant>>,
     pub(crate) tags: HashMap<[u8; 2], Member>,
     pub(crate) reality: RealityServerConfig,
-    pub(crate) target: fallback::TargetAddr,
+    pub(crate) cover: Cover,
     pub(crate) xver: u8,
     pub(crate) fallbacks: Vec<fallback::FallbackRule>,
     pub(crate) target_templates: TargetTemplateCache,
+}
+
+/// Who answers the clients that are not ours.
+pub(crate) enum Cover {
+    /// `target`: a TLS server that gets their bytes as they are.
+    Tls(fallback::TargetAddr),
+    /// `ext.http-target`: this server, with its own certificate and an HTTP site.
+    Http(Arc<HttpTarget>),
 }
 
 impl RealityServer {
@@ -344,12 +353,25 @@ impl Server {
         local: SocketAddr,
     ) -> Result<Vec<bytes::Bytes>> {
         let probe_hello = calibox_reality::probe_client_hello(sni)?;
-        let mut target = timeout(
-            TARGET_PROBE_TIMEOUT,
-            fallback::connect_target(&r.target, r.xver, source, local),
-        )
-        .await??;
-        timeout(TARGET_PROBE_TIMEOUT, target.write_all(&probe_hello)).await??;
+        match &r.cover {
+            Cover::Tls(target) => {
+                let target = timeout(
+                    TARGET_PROBE_TIMEOUT,
+                    fallback::connect_target(target, r.xver, source, local),
+                )
+                .await??;
+                Self::read_template(target, &probe_hello).await
+            }
+            Cover::Http(http) => Self::read_template(http.probe(), &probe_hello).await,
+        }
+    }
+
+    /// The first flight that a TLS server sends in answer to `probe_hello`.
+    async fn read_template(
+        mut target: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+        probe_hello: &[u8],
+    ) -> Result<Vec<bytes::Bytes>> {
+        timeout(TARGET_PROBE_TIMEOUT, target.write_all(probe_hello)).await??;
         let sh = timeout(TARGET_PROBE_TIMEOUT, server_hello(&mut target)).await??;
         let mut records: Vec<bytes::Bytes> = vec![sh.into()];
         let mut saw_ccs = false;
@@ -506,15 +528,32 @@ impl Server {
     ) -> Result<()> {
         let hello = initial.client_hello.as_deref();
         let sni = hello::extract_sni(hello.unwrap_or(&initial.raw));
-        let (dest, xver, rxcap, txcap) = fallback::select_tls_target(
-            &r.fallbacks,
-            sni.as_deref(),
-            hello.is_some(),
-            &r.target,
-            r.xver,
-        );
         let raw = &initial.raw;
-        fallback::relay(client, dest, xver, source, local, raw, rxcap, txcap).await
+        match &r.cover {
+            Cover::Tls(target) => {
+                let (dest, xver, rxcap, txcap) = fallback::select_tls_target(
+                    &r.fallbacks,
+                    sni.as_deref(),
+                    hello.is_some(),
+                    target,
+                    r.xver,
+                );
+                fallback::relay(client, dest, xver, source, local, raw, rxcap, txcap).await
+            }
+            Cover::Http(http) => {
+                match fallback::select_tls_rule(&r.fallbacks, sni.as_deref(), hello.is_some()) {
+                    Some(rule) => {
+                        let (dest, xver) = (&rule.dest, rule.xver);
+                        let (rxcap, txcap) = (rule.rxcap, rule.txcap);
+                        fallback::relay(client, dest, xver, source, local, raw, rxcap, txcap).await
+                    }
+                    None => {
+                        http.serve(client, raw, hello.is_some(), source, local)
+                            .await
+                    }
+                }
+            }
+        }
     }
 
     /// A connection of `transport`. With XHTTP it carries many streams, each its own VLESS

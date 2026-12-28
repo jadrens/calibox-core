@@ -319,7 +319,7 @@ transport:
 
 **`target`**: `string`
 
-回落目标，同时用作证书模板的来源．必填．可以填写 `host:port`、本地端口或 Unix 套接字．
+回落目标，同时用作证书模板的来源．可以填写 `host:port`、本地端口或 Unix 套接字．与 [`ext.http-target`](#transport-config-ext) 二选一，必须填写其中一项．
 
 **`private-key`**: `string`
 
@@ -347,7 +347,7 @@ VLESS 流控方式，必须与客户端一致．可选．`xtls-rprx-vision` 表�
 
 **`xver`**: `integer`
 
-回落到 `target` 时使用的 PROXY protocol 版本．可选值为 `0`、`1` 和 `2`．默认为 `0`．
+回落到 `target` 或 `ext.http-target` 的网站时使用的 PROXY protocol 版本．可选值为 `0`、`1` 和 `2`．默认为 `0`．
 
 **`fallbacks`**: `对象列表`
 
@@ -521,9 +521,13 @@ ext:
     enable: true                        # 启用 DirTLS
     secret: '<DirTLS secret>'           # 两端相同
   # <!-- quote: yaml-vision-seed -->
+  http-target:                          # 代替 target
+    dest: '127.0.0.1:8080'              # HTTP 网站
+    cert-file: /etc/ssl/cover.crt       # 自己的证书
+    key-file: /etc/ssl/cover.key
 ```
 
-`type: reality` 中不与主流协议兼容的参数．DirTLS 与 `vision-seed` 都需要用 `flow` 启用 Vision．
+`type: reality` 中不与主流协议兼容的参数．DirTLS 与 `vision-seed` 都需要用 `flow` 启用 Vision，`http-target` 不需要．
 
 **`dirtls.enable`**: `boolean`
 
@@ -538,6 +542,18 @@ DirTLS 的共享密钥，两端必须一致．`dirtls.enable: true` 时必填．
 Vision 填充参数．可选．
 
 <!-- quote: vision-seed -->
+
+**`http-target`**: `object`
+
+代替 `target` 接待非合法客户端，只用于服务端，两者只能选择一项．`target` 只能借用别人的 TLS 网站及其证书；`http-target` 由服务端自己用 `cert-file` 和 `key-file` 完成 TLS 握手，再把解密后的请求反向代理到一个 HTTP 网站．合法客户端的握手仍按这张证书的记录长度伪装．客户端不需要任何改动，也可以与 Xray 客户端互通．
+
+- `dest`：HTTP 网站，写法与 `target` 相同．必填．
+- `cert-file` / `cert`：证书链．`cert-file` 是 PEM 文件路径，`cert` 是内联 PEM 的行列表．必填，两者只能选择一项．
+- `key-file` / `key`：私钥，写法同上．必填，两者只能选择一项．
+- `host`：改写每个请求的 `Host`，用于只认自己域名的网站．可选．默认保留访问者的 `Host`（HTTP/2 的 `:authority`）．
+- `alpn`：TLS 握手提供的 ALPN．只能是 `h2` 和 `http/1.1`．默认为 `[h2, http/1.1]`．无论访问者使用哪种协议，发往网站的都是 HTTP/1.1．
+
+`server-names` 应当是证书覆盖的域名．`fallbacks` 中按 SNI 匹配的项仍然优先．不以 TLS 开头的连接按明文 HTTP 处理，同样转发到该网站．`xver` 决定发往网站的 PROXY protocol 版本．网站无法连接时，访问者收到 `502`．
 
 ## `transport.config.tcp-congestion`
 

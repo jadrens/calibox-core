@@ -573,7 +573,7 @@ impl ConnDriver {
         }
         self.peer_addr = new_peer;
         for path in self.paths_mut() {
-            path.link.peer = new_peer;
+            path.move_peer(new_peer);
         }
     }
 
@@ -1015,6 +1015,7 @@ impl ConnDriver {
     }
 
     async fn probe_path_mtu(&mut self, now: Instant) {
+        self.path.sync_mtu(&self.path_cfg);
         // DPLPMTUD via PING + PADDING (every 10s if current_mtu < max_mtu).
         // Expire unacknowledged tail PMTUD probes after 5s so lost tail probes reaped by TLP
         // never block future MTU discovery.
@@ -1067,6 +1068,7 @@ impl ConnDriver {
                         // Nothing left the host: do not track the probe. `EMSGSIZE` is a
                         // definite local answer that this size cannot be sent, so stop probing above the current MTU.
                         if is_msg_too_big(&e) {
+                            self.path.probe_ceiling = self.path.current_mtu;
                             self.path.max_mtu = self.path.current_mtu;
                         }
                         tracing::debug!(cid = self.cid, error = %e, "adtp PMTUD probe send failed");
@@ -1630,6 +1632,66 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_route_keeps_its_challenge_rtt() {
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _, _) = make_retx_driver("198.51.100.32:443".parse().unwrap(), cache);
+        let now = Instant::now();
+        let mut next = drv.path.link.clone();
+        next.peer.set_port(8443);
+        drv.path.stalled = Some(now);
+        drv.path.start_probe(next, [7; 8], now);
+        let received = now + Duration::from_millis(37);
+        assert!(drv.path.on_path_response([7; 8], &drv.path_cfg, received));
+        assert_eq!(drv.path.arq.rtt.srtt_us, 37_000);
+    }
+
+    #[tokio::test]
+    async fn probes_apply_the_carrier_limit_before_the_next_flush() {
+        use crate::carrier::{quic::QuicCarrier, udp::UdpCarrier};
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _, _) = make_retx_driver("127.0.0.1:443".parse().unwrap(), cache);
+        let udp = UdpCarrier::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        drv.path.link.carrier = Arc::new(QuicCarrier::client(udp, &[4; 32], "test.example", false));
+        drv.update_peer_addr("127.0.0.1:8443".parse().unwrap());
+        drv.probe_path_mtu(Instant::now()).await;
+        assert_eq!(drv.path.max_mtu, 1229);
+        assert_eq!(drv.path.current_mtu, 1229);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_probe_limit_survives_flush() {
+        struct Limited;
+        impl PacketCarrier for Limited {
+            fn max_inner_payload(&self, mtu: usize, _: bool) -> usize {
+                mtu - 28
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("127.0.0.1:40000".parse().unwrap())
+            }
+            fn send_inner<'a>(&'a self, _: SocketAddr, _: &'a [u8]) -> CarrierFuture<'a, ()> {
+                Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE)) })
+            }
+            fn recv_inner<'a>(&'a self, _: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _, _) = make_retx_driver("198.51.100.32:443".parse().unwrap(), cache);
+        drv.path.link.carrier = Arc::new(Limited);
+        let now = Instant::now() + Duration::from_secs(11);
+        drv.probe_path_mtu(now).await;
+        assert_eq!(drv.path.max_mtu, drv.path.current_mtu);
+        drv.flush_tx().await;
+        assert_eq!(drv.path.max_mtu, drv.path.current_mtu);
+        drv.update_peer_addr("198.51.100.33:443".parse().unwrap());
+        drv.flush_tx().await;
+        assert!(drv.path.max_mtu > drv.path.current_mtu);
+    }
+
+    #[test]
     fn a_new_path_learns_nothing_from_its_probes() {
         let cache = Arc::new(PathProfileCache::default());
         let (mut drv, _s_rx, _d_rx) = make_retx_driver("198.51.100.32:443".parse().unwrap(), cache);
@@ -1737,6 +1799,27 @@ mod tests {
         fn recv_inner<'a>(&'a self, _buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
             Box::pin(async { std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await })
         }
+    }
+
+    #[tokio::test]
+    async fn datagrams_that_fit_without_repairs_stay_within_mtu() {
+        let carrier = Arc::new(PartialBatchCarrier {
+            batch_accept: 0,
+            wire_packets: std::sync::Mutex::default(),
+        });
+        let (mut drv, _, _) = make_driver(
+            "198.51.100.40:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        drv.path.link.carrier = carrier.clone();
+        let room = drv.max_frame_budget();
+        drv.handle_command(ConnCommand::SendDatagram(Bytes::from(vec![42; room - 3])));
+        drv.flush_tx().await;
+        let packets = carrier.wire_packets.lock().unwrap();
+        let mtu = usize::from(drv.path.current_mtu);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].len(), mtu);
     }
 
     #[tokio::test]

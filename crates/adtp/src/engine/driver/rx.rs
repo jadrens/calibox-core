@@ -52,7 +52,7 @@ impl ConnDriver {
         } else {
             full_pn
         };
-        // Promote authenticated fallback peer immediately after short-packet open + CID match.
+
         self.rx_link.carrier.confirm_authenticated_peer(src);
 
         if !self.path.replay_win.is_acceptable(full_pn) {
@@ -106,6 +106,7 @@ impl ConnDriver {
         }
         self.last_activity = now;
         if !early {
+            self.rx_link.carrier.confirm_data(src, &pkt);
             // The client has completed the handshake.
             self.early_rx = None;
         }
@@ -405,8 +406,9 @@ impl ConnDriver {
             let probe_acked = recv_ranges
                 .iter()
                 .any(|&(s, l)| l > 0 && probe_pn >= s && probe_pn < s + l);
-            if probe_acked && probe_mtu > self.path.current_mtu {
-                self.path.current_mtu = probe_mtu;
+            let capped = probe_mtu.min(self.path.max_mtu);
+            if probe_acked && capped > self.path.current_mtu {
+                self.path.current_mtu = capped;
                 self.path.pmtud_probe_pn = None;
             }
         }

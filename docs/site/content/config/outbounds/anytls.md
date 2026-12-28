@@ -30,6 +30,7 @@ outbounds:
     # idle-session-check-interval: 30s          # 检查空闲连接的间隔．默认：30s
     # idle-session-timeout: 30s                 # 空闲多久后关闭．默认：30s
     # min-idle-session: 0                       # 至少保留的空闲连接数．默认：0
+    # client-metadata: 'calibox/0.1.0'          # 发送给服务端的客户端标识．默认：calibox/<版本>
     # disable-reuse: false                      # 每个请求使用新连接．默认：false
     <!-- quote: yaml-happy-eyeballs -->
     <!-- quote: yaml-dial -->
@@ -116,6 +117,10 @@ TLS 设置．可选．出站始终使用 TLS．
 **`min-idle-session`**: `integer`
 
 检查时至少保留的空闲连接数．默认为 `0`．
+
+**`client-metadata`**: `string`
+
+发送给服务端的客户端标识．可选，省略或为空时默认为 `calibox/<版本>`．
 
 **`disable-reuse`**: `boolean`
 

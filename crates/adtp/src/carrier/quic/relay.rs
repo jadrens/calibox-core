@@ -21,7 +21,7 @@ use tokio::task::AbortHandle;
 use super::client::Initials;
 use super::packet::{connection_ids_of, is_long};
 use super::shape::{Shape, Shapes};
-use super::{CID, tls};
+use super::{CID, Cid, tls};
 use crate::carrier::PacketCarrier;
 use crate::carrier::udp::UdpCarrier;
 use crate::clock::Instant;
@@ -364,6 +364,7 @@ impl Shared {
         let site = self.connect_to(address).await?;
         let mut dcid = [0; CID];
         OsRng.fill_bytes(&mut dcid);
+        let dcid = Cid::from(dcid);
         let hello = tls::client_hello(&mut OsRng, name, tls::Form::Full(&[]));
         let mut initials = Initials::new(dcid, hello);
         let mut answers: Vec<Vec<u8>> = Vec::new();
@@ -390,7 +391,7 @@ impl Shared {
         }
         // CONNECTION_CLOSE without an error, so that the site does not wait for us.
         let scid = connection_ids_of(answers.first()?)?.1;
-        let close = initials.reply(scid, vec![0x1c, 0, 0, 0], &[]);
+        let close = initials.reply(scid, vec![0x1c, 0, 0, 0]);
         let _ = site.send(&close).await;
         Shape::read(&answers, &dcid)
     }

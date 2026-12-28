@@ -30,6 +30,26 @@ struct Site {
 
 impl Site {
     fn open() -> Self {
+        Self::open_configured(8, 1250)
+    }
+
+    fn open_configured(cid_len: usize, max_udp_payload: u16) -> Self {
+        struct FixedCidGen(usize);
+        impl quinn::ConnectionIdGenerator for FixedCidGen {
+            fn generate_cid(&mut self) -> quinn::ConnectionId {
+                use rand::RngCore;
+                let mut bytes = vec![0u8; self.0];
+                rand::rngs::OsRng.fill_bytes(&mut bytes);
+                quinn::ConnectionId::new(&bytes)
+            }
+            fn cid_len(&self) -> usize {
+                self.0
+            }
+            fn cid_lifetime(&self) -> Option<Duration> {
+                None
+            }
+        }
+
         let mut names = vec!["www.example.com".to_owned(), "other.example".into()];
         // A chain of the usual length takes more than one datagram.
         names.extend((0..80).map(|n| format!("alternative-name-{n}.example.com")));
@@ -46,8 +66,23 @@ impl Site {
         .unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        let endpoint = quinn::Endpoint::server(config, LOCAL.parse().unwrap()).unwrap();
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.initial_mtu(max_udp_payload);
+        transport.min_mtu(max_udp_payload);
+        transport.mtu_discovery_config(None);
+        config.transport_config(Arc::new(transport));
+        let mut endpoint_cfg = quinn::EndpointConfig::default();
+        endpoint_cfg.cid_generator(move || Box::new(FixedCidGen(cid_len)));
+        let std_sock = std::net::UdpSocket::bind(LOCAL).unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let endpoint = quinn::Endpoint::new(
+            endpoint_cfg,
+            Some(config),
+            std_sock,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
         let (tx, greeted) = mpsc::unbounded_channel();
         let accepting = endpoint.clone();
         tokio::spawn(async move {
@@ -467,5 +502,126 @@ async fn a_stranger_gets_at_most_three_times_its_bytes() {
         site.send_to(&answer, relay).await.unwrap();
         let got = timeout(WAIT, stranger.recv_from(&mut buf)).await;
         assert_eq!(got.unwrap().unwrap(), (1000, address));
+    }
+}
+
+#[tokio::test]
+async fn wire_datagrams_respect_site_mtu_and_cid_lengths_end_to_end() {
+    use crate::config::AdtpMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (cid_len, site_mtu, mode, user_small_mtu) in [
+        (20usize, 1200u16, AdtpMode::Fec, None),
+        (8, 1250, AdtpMode::Retransmit, None),
+        (4, 1200, AdtpMode::Fec, Some(1200u16)),
+    ] {
+        let site = Site::open_configured(cid_len, site_mtu);
+        let target = format!("localhost:{}", site.address.port());
+        let mut server_cfg = ServerConfig {
+            listen_addr: LOCAL.parse().unwrap(),
+            psks: vec![PSK],
+            carrier: CarrierKind::UdpQuic,
+            cipher: CipherSuite::ChaCha20Poly1305,
+            mode,
+            target: Some(target),
+            ..Default::default()
+        };
+        let mut client_cfg = ClientConfig {
+            psk: Some(PSK),
+            carrier: CarrierKind::UdpQuic,
+            cipher: CipherSuite::ChaCha20Poly1305,
+            mode,
+            sni: Some("localhost".into()),
+            ..Default::default()
+        };
+        if let Some(m) = user_small_mtu {
+            client_cfg.mtu = MtuConfig { initial: m, max: m };
+            server_cfg.mtu = MtuConfig { initial: m, max: m };
+        }
+
+        let listener = AdtpListener::bind(server_cfg).await.unwrap();
+        let server_addr = listener.local_addr();
+        let echo = tokio::spawn(echo_all(listener));
+        // Allow initial target shape measurement of `localhost` to finish.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let front = UdpSocket::bind(LOCAL).await.unwrap();
+        let back = UdpSocket::bind(LOCAL).await.unwrap();
+        client_cfg.server_addr = front.local_addr().unwrap();
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(bool, Vec<u8>)>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let proxy = tokio::spawn(async move {
+            let mut client_addr = None;
+            let (mut a, mut b) = (vec![0u8; 65_535], vec![0u8; 65_535]);
+            loop {
+                tokio::select! {
+                    Ok((n, src)) = front.recv_from(&mut a) => {
+                        client_addr = Some(src);
+                        rec_clone.lock().unwrap().push((true, a[..n].to_vec()));
+                        let _ = back.send_to(&a[..n], server_addr).await;
+                    }
+                    Ok((n, _)) = back.recv_from(&mut b) => {
+                        rec_clone.lock().unwrap().push((false, b[..n].to_vec()));
+                        if let Some(c) = client_addr {
+                            let _ = front.send_to(&b[..n], c).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let pool = AdtpClientPool::new(client_cfg).unwrap();
+        let conn = timeout(WAIT, pool.connect()).await.unwrap().unwrap();
+        let mut stream = conn.open_stream().await.unwrap();
+        let payload: Vec<u8> = (0..260_000u32)
+            .map(|n| (n.wrapping_mul(37) >> 3) as u8)
+            .collect();
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        timeout(WAIT, stream.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, payload);
+        conn.close(0, "done");
+        proxy.abort();
+        echo.abort();
+
+        let log = recorded.lock().unwrap();
+        let up_cap = user_small_mtu
+            .map(|m| (usize::from(m) + 1 + cid_len).min(1250))
+            .unwrap_or(1250);
+        let mut up_hs_lengths = Vec::new();
+        let mut max_up_short = 0usize;
+        let mut max_dn_short = 0usize;
+        for (up, dgram) in log.iter() {
+            if *up {
+                assert!(
+                    dgram.len() <= 1250,
+                    "uplink datagram {} exceeded 1250 (cid_len={cid_len})",
+                    dgram.len()
+                );
+                if dgram[0] & 0x80 == 0 {
+                    assert!(dgram.len() <= up_cap);
+                    max_up_short = max_up_short.max(dgram.len());
+                } else if (dgram[0] >> 4) & 3 == packet::HANDSHAKE {
+                    up_hs_lengths.push(dgram.len());
+                }
+            } else {
+                assert!(
+                    dgram.len() <= usize::from(site_mtu),
+                    "downlink datagram {} exceeded site_mtu={site_mtu} (cid_len={cid_len})",
+                    dgram.len()
+                );
+                if dgram[0] & 0x80 == 0 {
+                    max_dn_short = max_dn_short.max(dgram.len());
+                }
+            }
+        }
+        assert!(max_up_short > 1100);
+        assert!(max_dn_short > 1100);
+        assert_eq!(up_hs_lengths, vec![31 + cid_len, 65 + cid_len]);
     }
 }

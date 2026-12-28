@@ -138,8 +138,7 @@ impl Endpoint {
             );
             ensure!(wire.len() <= MAX_WIRE, "oversized Shadowsocks UDP datagram");
             if custom_kind.has_udp_salt() {
-                self.context
-                    .check_nonce_replay(self.config.method(), &wire[..32])?;
+                self.check_salt_replay(self.config.method(), &wire[..32])?;
             }
             return Ok(wire);
         }
@@ -176,8 +175,7 @@ impl Endpoint {
         }
         ensure!(wire.len() <= MAX_WIRE, "oversized Shadowsocks UDP datagram");
         if method.is_aead() {
-            self.context
-                .check_nonce_replay(method, &wire[..method.salt_len()])?;
+            self.check_salt_replay(method, &wire[..method.salt_len()])?;
         }
         Ok(wire)
     }
@@ -190,6 +188,7 @@ impl Endpoint {
         if let Some((custom_kind, master_key)) = self.custom_cipher {
             let (addr, payload, ctrl) = crate::custom_cipher::decrypt_udp_packet(
                 &self.context,
+                self.client_replay.as_deref(),
                 custom_kind,
                 &master_key,
                 matches!(direction, Direction::Request),
@@ -223,9 +222,7 @@ impl Endpoint {
         }
         .ok()?;
         if let Some(len) = salt_len {
-            self.context
-                .check_nonce_replay(method, &salt_buf[..len])
-                .ok()?;
+            self.check_salt_replay(method, &salt_buf[..len]).ok()?;
         }
         Some(result)
     }
@@ -1444,5 +1441,162 @@ mod tests {
         assert_eq!(got.data, b"dns-ok");
 
         pump.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_ss2022_udp_sliding_window_rejects_replay_old_and_forged() {
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x5au8; 32]);
+        let target = Address::SocketAddress(SocketAddr::from(([1, 1, 1, 1], 53)));
+
+        for cipher in [
+            "2022-blake3-none",
+            "2022-blake3-chacha8-lite",
+            "2022-blake3-chacha8-poly1305",
+            "2022-blake3-chacha12-poly1305",
+        ] {
+            let (cfg, custom_cipher) = crate::server_config(
+                "ss2022",
+                SocketAddr::from(([127, 0, 0, 1], 8388)).into(),
+                cipher,
+                &key_b64,
+                false,
+            )
+            .unwrap();
+            let endpoint =
+                Endpoint::new(shadowsocks::config::ServerType::Server, cfg, custom_cipher);
+            let mut sessions = Sessions::default();
+            let sid = 0x1122_3344_5566_7788u64;
+
+            let make_pkt = |session_id: u64, packet_id: u64| -> Vec<u8> {
+                let mut ctrl = Control::default();
+                ctrl.client_session_id = session_id;
+                ctrl.packet_id = packet_id;
+                endpoint
+                    .encode(Direction::Request, &target, &mut ctrl, b"payload")
+                    .unwrap()
+                    .to_vec()
+            };
+            let accept_pkt = |sessions: &mut Sessions, wire: &[u8]| -> bool {
+                let mut buf = wire.to_vec();
+                let Some((_, _, Some(ctrl))) = endpoint.decode(Direction::Request, &mut buf) else {
+                    return false;
+                };
+                sessions.accept(ctrl.client_session_id, ctrl.packet_id, 2)
+            };
+
+            let p10 = make_pkt(sid, 10);
+            assert!(accept_pkt(&mut sessions, &p10), "{cipher}: initial packet");
+            assert!(
+                !accept_pkt(&mut sessions, &p10),
+                "{cipher}: replay must fail"
+            );
+
+            let p8 = make_pkt(sid, 8);
+            let p9 = make_pkt(sid, 9);
+            assert!(accept_pkt(&mut sessions, &p8), "{cipher}: out-of-order 8");
+            assert!(accept_pkt(&mut sessions, &p9), "{cipher}: out-of-order 9");
+            assert!(
+                !accept_pkt(&mut sessions, &p8),
+                "{cipher}: replay 8 must fail"
+            );
+
+            let p200 = make_pkt(sid, 200);
+            let p73 = make_pkt(sid, 73);
+            let p72 = make_pkt(sid, 72);
+            assert!(accept_pkt(&mut sessions, &p200), "{cipher}: advance to 200");
+            assert!(accept_pkt(&mut sessions, &p73), "{cipher}: boundary 73 ok");
+            assert!(
+                !accept_pkt(&mut sessions, &p72),
+                "{cipher}: too-old 72 rejected"
+            );
+
+            let p201 = make_pkt(sid, 201);
+            let mut forged_201 = p201.clone();
+            *forged_201.last_mut().unwrap() ^= 0xff;
+            assert!(
+                !accept_pkt(&mut sessions, &forged_201),
+                "{cipher}: forged 201 rejected"
+            );
+            assert!(
+                accept_pkt(&mut sessions, &p201),
+                "{cipher}: forged 201 did not poison window"
+            );
+
+            let mut forged_500 = make_pkt(sid, 500);
+            *forged_500.last_mut().unwrap() ^= 0x01;
+            assert!(
+                !accept_pkt(&mut sessions, &forged_500),
+                "{cipher}: forged 500 rejected"
+            );
+            let p74 = make_pkt(sid, 74);
+            assert!(
+                accept_pkt(&mut sessions, &p74),
+                "{cipher}: forged 500 did not advance window"
+            );
+
+            assert!(
+                accept_pkt(&mut sessions, &make_pkt(sid + 1, 1)),
+                "{cipher}: second session"
+            );
+            assert!(
+                !accept_pkt(&mut sessions, &make_pkt(sid + 2, 1)),
+                "{cipher}: session cap"
+            );
+            tokio::time::advance(IDLE).await;
+            assert!(
+                accept_pkt(&mut sessions, &make_pkt(sid + 2, 1)),
+                "{cipher}: expired sessions freed"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_client_udp_rejects_self_reflection_and_replayed_server_replies() {
+        for (kind, cipher) in [("ss", "aes-128-gcm"), ("ss", "chacha8-ietf-poly1305")] {
+            let addr: shadowsocks::ServerAddr = SocketAddr::from(([127, 0, 0, 1], 8388)).into();
+            let (c_cfg, c_custom) =
+                crate::server_config(kind, addr.clone(), cipher, "secret-pw", true).unwrap();
+            let (s_cfg, s_custom) =
+                crate::server_config(kind, addr, cipher, "secret-pw", false).unwrap();
+            let client_ep = Endpoint::new(shadowsocks::config::ServerType::Local, c_cfg, c_custom);
+            let server_ep = Endpoint::new(shadowsocks::config::ServerType::Server, s_cfg, s_custom);
+
+            let target = Address::SocketAddress(SocketAddr::from(([8, 8, 8, 8], 53)));
+            let mut ctrl = Control::default();
+            let req_wire = client_ep
+                .encode(Direction::Request, &target, &mut ctrl, b"dns-query")
+                .unwrap();
+
+            // 1. MITM reflects client's own UDP request back to client: must be rejected.
+            let mut reflected = req_wire.to_vec();
+            assert!(
+                client_ep.decode(Direction::Reply, &mut reflected).is_none(),
+                "{cipher}: reflected client UDP datagram must be rejected"
+            );
+
+            // 2. Garbage unauthenticated datagram with server's upcoming salt must not poison filter.
+            let reply_wire = server_ep
+                .encode(Direction::Reply, &target, &mut ctrl, b"dns-answer")
+                .unwrap();
+            let mut forged = reply_wire.to_vec();
+            let last = forged.len() - 1;
+            forged[last] ^= 0xff;
+            assert!(client_ep.decode(Direction::Reply, &mut forged).is_none());
+
+            // 3. First legitimate server reply succeeds; replayed copy of it is rejected.
+            let mut first = reply_wire.to_vec();
+            let (len, got_addr, _) = client_ep
+                .decode(Direction::Reply, &mut first)
+                .expect("first valid server reply must succeed");
+            assert_eq!(got_addr, target);
+            assert_eq!(&first[..len], b"dns-answer");
+
+            let mut replay = reply_wire.to_vec();
+            assert!(
+                client_ep.decode(Direction::Reply, &mut replay).is_none(),
+                "{cipher}: replayed server UDP reply must be rejected"
+            );
+        }
     }
 }
