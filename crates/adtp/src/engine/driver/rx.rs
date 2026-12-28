@@ -3,17 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clock::Instant;
-
 use crate::config::FecPolicy;
 use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq_of_wire_pn};
 use crate::mux::CONN_ERR_STREAM_LIMIT;
-use crate::optimizer::{MAX_DATAGRAM_REPAIRS, OBS_WINDOW_MAX_US, UtilityObservation};
+use crate::optimizer::MAX_DATAGRAM_REPAIRS;
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, PacketHeader, PacketType, decode_frames,
     decode_frames_bytes, open_data_packet_bytes,
 };
 
 use super::super::controller::ModeController;
+use super::super::fec_window::{FecAckAction, FecAckInput};
 use super::super::types::InboundPkt;
 use super::ConnDriver;
 use super::paths::Link;
@@ -57,9 +57,6 @@ impl ConnDriver {
 
         if !self.path.replay_win.is_acceptable(full_pn) {
             if self.path.ack_rx.is_fec_only_recovered(full_pn) {
-                // Late physical arrival of a packet previously recovered via FEC
-                // (e.g. Wi-Fi jitter reordering). Record physical reception so the
-                // sender deducts this spurious FEC loss, without re-delivering frames.
                 self.path.ack_rx.on_physical_recv(
                     full_pn,
                     false,
@@ -69,8 +66,6 @@ impl ConnDriver {
             }
             return;
         }
-        // Decode frames before mutating replay_win / peer_addr so pure rejected
-        // FEC frames on a Retransmit connection cannot poison replay_win or migrate peer_addr.
         let Ok(frames) = decode_frames_bytes(&plain) else {
             return;
         };
@@ -107,7 +102,6 @@ impl ConnDriver {
         self.last_activity = now;
         if !early {
             self.rx_link.carrier.confirm_data(src, &pkt);
-            // The client has completed the handshake.
             self.early_rx = None;
         }
         if !self.multi() && src != self.peer_addr {
@@ -140,7 +134,6 @@ impl ConnDriver {
         for frame in frames {
             self.handle_frame(frame, now);
         }
-        // On a dead route answers stay missing for good.
         let owed = self.paths().any(|p| p.usable() && p.arq.awaits_ack());
         if let Some(live) = &mut self.liveness {
             live.heard(now, owed);
@@ -155,8 +148,6 @@ impl ConnDriver {
         }
     }
 
-    /// Select the path an authenticated packet belongs to, and return its number there. On the
-    /// server a new number opens the path and a new address makes it prove itself.
     fn select_rx_path(
         &mut self,
         local_id: u16,
@@ -219,13 +210,11 @@ impl ConnDriver {
             && !rx.tx_started
             && !self.path.arq.rtt.has_sample()
         {
-            // ACK-only packets elicit no RTT feedback. One PING is sufficient.
             self.path.ctrl_queue.push_back(Frame::Ping);
         }
     }
 
     pub(super) fn handle_frame(&mut self, frame: Frame, now: Instant) {
-        // Strict mode enforcement: Retransmit mode rejects all FEC-only frames!
         if self.mode.is_retransmit() && frame.is_fec_only() {
             self.fec_frames_rejected += 1;
             return;
@@ -256,8 +245,6 @@ impl ConnDriver {
                 self.mux.on_stop_sending(stream_id, error_code);
             }
             Frame::Datagram { data } => {
-                // Bounded: a peer flooding datagrams the application never reads loses the
-                // excess instead of growing this queue without limit.
                 let bytes = data.len();
                 if self.datagram_tx.try_send(data).is_ok() {
                     self.observe_rx(bytes, now);
@@ -399,7 +386,6 @@ impl ConnDriver {
             self.path.delays.note(sent_at, rtt);
         }
 
-        // Check PMTUD probe acknowledgement
         if let Some((probe_pn, probe_mtu)) = self.path.pmtud_probe_pn
             && largest_acked >= probe_pn
         {
@@ -417,13 +403,15 @@ impl ConnDriver {
             self.path.mtu_blackhole_losses = 0;
         }
 
-        // Queue lost retransmittable frames (Stream/control only; DATAGRAM is never retransmitted)
         let mut lost_bytes = 0u64;
         let mut lost_pkts = 0u64;
-        for lost in outcome.lost_packets {
+        for lost in outcome.lost_packets.iter() {
             if !lost.is_pmtud_probe {
                 self.note_large_packet_loss(lost.bytes, now);
             }
+        }
+        let mut rest_lost = Vec::new();
+        for lost in outcome.lost_packets {
             if lost.is_pmtud_probe {
                 if self
                     .path
@@ -439,19 +427,28 @@ impl ConnDriver {
             }
             lost_bytes += lost.bytes as u64;
             lost_pkts += 1;
-            self.recover_lost(lost.frames, lost.retx_gen.saturating_add(1));
+            rest_lost.push((lost.frames, lost.retx_gen.saturating_add(1)));
+        }
+        for (frames, next_gen) in rest_lost {
+            self.recover_lost(frames, next_gen);
         }
 
         let obs_rtt_us = self.path.arq.rtt.adjusted_rtt_us;
         let min_rtt_us = self.path.arq.rtt.min_rtt_us;
         let srtt_us = self.path.arq.rtt.srtt_us;
         let q_delay_us = self.path.arq.rtt.queueing_delay_us();
+        let rtt_has_sample = self.path.arq.rtt.has_sample();
+        let (sender_avg_us, sender_p95_us) = self.path.arq.rtt.window_avg_p95_us();
+        let reo_extra_grace = self.path.arq.reo_extra_grace();
         let frame_budget = self.max_frame_budget().max(512);
         let has_tx_backlog = self.mux.has_sendable_data(self.path.hold)
             || self.datagrams_waiting()
             || self.retransmits_waiting();
+        let has_pending_repairs = !self.path.pending_repairs.is_empty();
+        let pacer_waiting = self.path.pacer_deadline.is_some();
+        let in_flight_now = self.path.arq.bytes_in_flight;
         let fc_blocked = self.mux.is_flow_control_blocked();
-        // A new path starts with probes. Timed from their ACK, the first flight looks slow.
+        let capped_pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
         let before_data = self.multi()
             && self
                 .path
@@ -461,7 +458,6 @@ impl ConnDriver {
         let mut retx_post_action: Option<(bool, bool, bool)> = None;
         match &mut self.path.ctrl {
             ModeController::Retransmit { cc, .. } => {
-                // Before data starts only ARQ needs the control packet RTT.
                 if self
                     .path
                     .rx_sampler
@@ -496,365 +492,112 @@ impl ConnDriver {
             ModeController::Fec {
                 optimizer,
                 fec_enc,
+                window,
                 fec_policy,
                 fec_max_window,
                 fec_fixed_redundancy_bps,
                 last_redundancy_bps,
-                last_source_at,
-                last_delivery_at,
-                rtt_window_start,
-                interval_goodput_bytes,
-                interval_delivery_bytes,
-                interval_max_sampler_bps,
-                interval_has_non_app_limited,
-                interval_hit_cwnd,
-                interval_hit_pacer,
-                interval_hit_fc,
-                interval_saw_app_starved,
-                interval_sent_bytes,
-                interval_phys_recv,
-                interval_phys_lost,
-                interval_burst_sum,
-                interval_burst_cnt,
-                interval_rank_deficit,
-                tx_src_pkts,
-                tx_src_bytes,
                 ..
             } => {
-                let stale_idle_dur = Duration::from_micros(srtt_us.max(4_000).saturating_mul(2));
-                // A download keeps generating ACKs for window updates and
-                // their repairs. After the request has drained, those tiny
-                // samples say nothing about the capacity for the next upload.
-                // ARQ, PMTUD and the path RTT have already processed this ACK.
-                if last_source_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > stale_idle_dur)
-                {
-                    return;
-                }
-                // A slow sender may deliver less than 6 KiB in two RTTs. Age
-                // the gap between deliveries, not the entire observation:
-                // otherwise the timeout below never closes a low-rate window.
-                if last_delivery_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > stale_idle_dur)
-                {
-                    *rtt_window_start = now;
-                    *interval_goodput_bytes = 0;
-                    *interval_delivery_bytes = 0;
-                    *interval_max_sampler_bps = 0;
-                    *interval_has_non_app_limited = false;
-                    *interval_hit_cwnd = false;
-                    *interval_hit_pacer = false;
-                    *interval_hit_fc = false;
-                    *interval_saw_app_starved = false;
-                    *interval_sent_bytes = 0;
-                    *interval_phys_recv = 0;
-                    *interval_phys_lost = 0;
-                    *interval_burst_sum = 0.0;
-                    *interval_burst_cnt = 0;
-                    *interval_rank_deficit = 0;
-                }
-                if outcome.physical_acked_wire_bytes > 0 || outcome.fec_recovered_bytes > 0 {
-                    *last_delivery_at = Some(now);
-                }
-                if self.path.arq.rtt.has_sample() {
-                    optimizer.observe_min_rtt(min_rtt_us as f64);
-                    optimizer.observe_srtt(srtt_us as f64);
-                }
-
-                if outcome.rate_sample.delivery_rate_bps > 0 {
-                    if outcome.rate_sample.delivery_rate_bps > *interval_max_sampler_bps {
-                        *interval_max_sampler_bps = outcome.rate_sample.delivery_rate_bps;
-                    }
-                    if !outcome.rate_sample.is_app_limited {
-                        *interval_has_non_app_limited = true;
-                    }
-                }
-                let cwnd_now = optimizer.decision().cwnd_bytes.max(frame_budget * 4) as u64;
-                let in_flight_now = self.path.arq.bytes_in_flight;
-                let in_flight_before_ack = in_flight_now
-                    .saturating_add(outcome.physical_acked_wire_bytes)
-                    .saturating_add(outcome.fec_recovered_bytes)
-                    .saturating_add(lost_bytes);
-                if fc_blocked {
-                    *interval_hit_fc = true;
-                }
-                if self.path.pacer_deadline.is_some()
-                    && (has_tx_backlog || !self.path.pending_repairs.is_empty())
-                {
-                    *interval_hit_pacer = true;
-                }
-                if (has_tx_backlog && in_flight_now.saturating_add(frame_budget as u64) >= cwnd_now)
-                    || in_flight_before_ack >= cwnd_now
-                {
-                    *interval_hit_cwnd = true;
-                }
-                if !has_tx_backlog
-                    && !fc_blocked
-                    && self.path.pacer_deadline.is_none()
-                    && in_flight_now < cwnd_now
-                {
-                    *interval_saw_app_starved = true;
-                }
-
-                let plan_changed = if optimizer.is_legacy() {
-                    optimizer.on_traffic_sample(
+                let action = window.on_ack(
+                    optimizer,
+                    FecAckInput {
+                        outcome: &outcome,
+                        recv_ranges,
+                        ack_delay_us,
+                        lost_bytes,
+                        lost_pkts,
+                        obs_rtt_us,
+                        min_rtt_us,
+                        srtt_us,
+                        rtt_has_sample,
+                        sender_avg_us,
+                        sender_p95_us,
+                        rx_d_avg_us,
+                        rx_d_p95_us,
+                        rank_deficit,
+                        reo_extra_grace,
+                        frame_budget,
+                        in_flight_now,
+                        has_tx_backlog,
+                        has_pending_repairs,
+                        pacer_waiting,
+                        capped_pacing_bps,
+                        fc_blocked,
                         now,
-                        outcome.physical_acked_packets + outcome.fec_recovered_packets + lost_pkts,
-                        outcome.physical_acked_bytes + outcome.fec_recovered_bytes,
-                        outcome.rate_sample.delivery_rate_bps > 0
-                            && !outcome.rate_sample.is_app_limited,
-                    )
-                } else {
-                    let sp = std::mem::take(tx_src_pkts);
-                    let sb = std::mem::take(tx_src_bytes);
-                    optimizer.on_traffic_sample(
-                        now,
-                        sp,
-                        sb,
-                        outcome.rate_sample.delivery_rate_bps > 0
-                            && !outcome.rate_sample.is_app_limited,
-                    )
-                };
-
-                let acked_useful = outcome.physical_acked_bytes + outcome.fec_recovered_bytes;
-                optimizer.ack_delay = Duration::from_micros(ack_delay_us);
-                optimizer.on_startup_ack(
-                    outcome.physical_acked_bytes,
-                    lost_pkts > 0 || outcome.fec_recovered_packets > 0,
-                    obs_rtt_us,
-                    now,
+                    },
                 );
-                let allow_cwnd_growth = *interval_hit_cwnd
-                    && !fc_blocked
-                    && !(*interval_hit_fc && !*interval_hit_cwnd)
-                    && srtt_us < min_rtt_us.saturating_mul(2)
-                    && obs_rtt_us < min_rtt_us.saturating_mul(2);
-                if allow_cwnd_growth {
-                    optimizer.on_ack_progress(acked_useful);
-                }
+                match action {
+                    FecAckAction::StaleIdle | FecAckAction::None => {}
+                    FecAckAction::SyncEncoder { window_closed } => {
+                        if window_closed {
+                            let opt_rtts = optimizer.rtt_count();
+                            if !self.peer_ip_migrated
+                                && opt_rtts >= self.path.last_cache_save_rtt + 16
+                                && let Some(ref cache) = self.path.path_cache
+                            {
+                                cache.save_fec_with_delta(
+                                    self.peer_addr.ip(),
+                                    optimizer,
+                                    &mut self.path.last_saved_samples_rtts,
+                                );
+                                self.path.last_cache_save_rtt = opt_rtts;
+                            }
+                        }
 
-                *interval_goodput_bytes += acked_useful;
-                *interval_delivery_bytes += outcome.physical_acked_wire_bytes;
-                *interval_phys_recv += outcome.physical_acked_packets;
-                if outcome.spurious_losses > 0 {
-                    optimizer.on_spurious_losses(outcome.spurious_losses);
-                }
-                let raw_phys_lost = outcome.fec_recovered_packets + lost_pkts;
-                let ack_phys_lost = raw_phys_lost.saturating_sub(outcome.spurious_losses);
-                if outcome.spurious_losses > raw_phys_lost {
-                    let extra_spurious = outcome.spurious_losses - raw_phys_lost;
-                    *interval_phys_lost = interval_phys_lost.saturating_sub(extra_spurious);
-                } else {
-                    *interval_phys_lost += ack_phys_lost;
-                }
-                if ack_phys_lost > 0 {
-                    *interval_burst_sum += outcome.burst_len_sample;
-                    *interval_burst_cnt += 1;
-                }
-                *interval_rank_deficit = (*interval_rank_deficit).max(rank_deficit);
+                        fec_enc.set_span(Duration::from_micros(
+                            (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
+                        ));
+                        let win_len = fec_enc.window_len();
+                        let covered = if win_len > 0 && win_len <= 40 {
+                            (win_len * 2 / 5).clamp(8, 24)
+                        } else {
+                            win_len.clamp(8, usize::from(*fec_max_window).max(8))
+                        };
+                        optimizer.set_window_k(covered as u8);
 
-                let rtt_period =
-                    Duration::from_micros(srtt_us.clamp(4_000, OBS_WINDOW_MAX_US as u64));
-                let elapsed = now.saturating_duration_since(*rtt_window_start);
-                let min_sample_bytes = 12 * 1024u64;
-                let window_ready = elapsed >= rtt_period
-                    && (*interval_delivery_bytes >= min_sample_bytes
-                        || elapsed >= rtt_period.saturating_mul(2));
-
-                let mut apply_decision = None;
-                if window_ready {
-                    let dt = elapsed.as_secs_f64().max(0.001);
-                    let goodput_bps = *interval_goodput_bytes as f64 / dt;
-                    let window_delivery_bps = *interval_delivery_bytes as f64 / dt;
-                    let q_bar_us = (min_rtt_us / 16).clamp(4_000, 10_000);
-                    let real_queue = obs_rtt_us > min_rtt_us.saturating_add(q_bar_us);
-                    let pacing_bps = self
-                        .path
-                        .pacer
-                        .rate(optimizer.decision().pacing_rate_bps as u64);
-                    let pacer_budget = pacing_bps as f64 * dt;
-                    let pacer_limited = *interval_hit_pacer
-                        && (has_tx_backlog
-                            || (*interval_sent_bytes as f64 >= pacer_budget * 0.50
-                                && pacer_budget > 0.0));
-                    let fc_limited = *interval_hit_fc && !*interval_hit_cwnd && !pacer_limited;
-                    let net_or_proto_limited =
-                        *interval_hit_cwnd || pacer_limited || *interval_hit_fc || real_queue;
-                    let cwnd_starved_startup = !optimizer.has_bw_sample()
-                        && !real_queue
-                        && !*interval_hit_fc
-                        && *interval_delivery_bytes
-                            <= optimizer.initial_startup_window().saturating_mul(4);
-                    let app_limited = cwnd_starved_startup
-                        || (!net_or_proto_limited
-                            && (*interval_saw_app_starved
-                                || !*interval_has_non_app_limited
-                                || (!has_tx_backlog
-                                    && in_flight_now.saturating_mul(4)
-                                        < cwnd_now.saturating_mul(3))));
-                    let total_interval_pkts = *interval_phys_recv + *interval_phys_lost;
-                    let cwnd_limited_cold_start = optimizer.in_cold_start()
-                        && *interval_hit_cwnd
-                        && !pacer_limited
-                        && !*interval_hit_fc
-                        && total_interval_pkts > 0
-                        && interval_phys_lost.saturating_mul(3) < total_interval_pkts;
-                    let delivery_bps = if (app_limited || cwnd_limited_cold_start)
-                        && *interval_max_sampler_bps > 0
-                    {
-                        (*interval_max_sampler_bps as f64).max(window_delivery_bps)
-                    } else {
-                        window_delivery_bps
-                    };
-                    let burst_len = if *interval_burst_cnt > 0 {
-                        *interval_burst_sum / *interval_burst_cnt as f64
-                    } else {
-                        1.0
-                    };
-                    let (sender_avg, sender_p95) = self.path.arq.rtt.window_avg_p95_us();
-                    let d_avg = if rx_d_avg_us > 100 {
-                        f64::from(rx_d_avg_us)
-                    } else {
-                        f64::from(sender_avg)
-                    };
-                    let d_p95 = if rx_d_p95_us > 100 {
-                        f64::from(rx_d_p95_us)
-                    } else {
-                        f64::from(sender_p95)
-                    };
-
-                    optimizer.set_interval_app_limited(app_limited);
-                    optimizer.set_interval_fc_limited(fc_limited);
-                    let decision = optimizer.on_observation(UtilityObservation {
-                        rtt_us: obs_rtt_us as f64,
-                        d_avg_us: d_avg,
-                        d_p95_us: d_p95,
-                        goodput_bps,
-                        delivery_rate_bps: delivery_bps,
-                        phys_lost: *interval_phys_lost,
-                        phys_received: *interval_phys_recv,
-                        burst_len,
-                        rank_deficit: *interval_rank_deficit,
-                    });
-
-                    *rtt_window_start = now;
-                    *interval_goodput_bytes = 0;
-                    *interval_delivery_bytes = 0;
-                    *interval_max_sampler_bps = 0;
-                    *interval_has_non_app_limited = false;
-                    let next_cwnd = decision.cwnd_bytes.max(frame_budget * 4) as u64;
-                    *interval_hit_cwnd = has_tx_backlog
-                        && in_flight_now.saturating_add(frame_budget as u64) >= next_cwnd;
-                    *interval_hit_pacer = self.path.pacer_deadline.is_some()
-                        && (has_tx_backlog || !self.path.pending_repairs.is_empty());
-                    *interval_hit_fc = fc_blocked;
-                    *interval_saw_app_starved = !has_tx_backlog
-                        && !fc_blocked
-                        && self.path.pacer_deadline.is_none()
-                        && in_flight_now < next_cwnd;
-                    *interval_sent_bytes = 0;
-                    *interval_phys_recv = 0;
-                    *interval_phys_lost = 0;
-                    *interval_burst_sum = 0.0;
-                    *interval_burst_cnt = 0;
-                    *interval_rank_deficit = 0;
-                    apply_decision = Some(decision);
-
-                    // Periodically snapshot steady-state path profile (every 16 RTTs) using delta
-                    // tracking so repeated saves never double-count `samples_rtts`.
-                    let opt_rtts = optimizer.rtt_count();
-                    if !self.peer_ip_migrated
-                        && opt_rtts >= self.path.last_cache_save_rtt + 16
-                        && let Some(ref cache) = self.path.path_cache
-                    {
-                        cache.save_fec_with_delta(
-                            self.peer_addr.ip(),
-                            optimizer,
-                            &mut self.path.last_saved_samples_rtts,
-                        );
-                        self.path.last_cache_save_rtt = opt_rtts;
+                        let target_bps = match *fec_policy {
+                            FecPolicy::Off => 0,
+                            FecPolicy::Fixed => *fec_fixed_redundancy_bps,
+                            FecPolicy::Auto => (optimizer.repair_share() * 10_000.0)
+                                .round()
+                                .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
+                                as u16,
+                        };
+                        if target_bps.abs_diff(*last_redundancy_bps) >= 50
+                            || (target_bps == 0 && *last_redundancy_bps != 0)
+                            || (target_bps > 0 && *last_redundancy_bps == 0)
+                        {
+                            *last_redundancy_bps = target_bps;
+                            fec_enc.set_redundancy(target_bps);
+                        }
+                        let jitter_spread_us =
+                            u64::from(sender_p95_us.saturating_sub(sender_avg_us));
+                        let jitter_grace = if (*last_redundancy_bps > 0
+                            || !reo_extra_grace.is_zero())
+                            && optimizer.is_high_jitter()
+                            && jitter_spread_us > 5_000
+                        {
+                            Duration::from_micros(((jitter_spread_us * 12) / 10).min(45_000))
+                        } else {
+                            Duration::ZERO
+                        };
+                        let base_fec_grace = if *last_redundancy_bps > 500 {
+                            Duration::from_micros((srtt_us / 2).clamp(8_000, 25_000))
+                        } else if *last_redundancy_bps > 0 {
+                            Duration::from_micros((srtt_us / 5).clamp(4_000, 12_000))
+                        } else {
+                            Duration::ZERO
+                        };
+                        let grace = base_fec_grace.max(jitter_grace).max(reo_extra_grace);
+                        self.path.arq.set_fec_grace(grace);
                     }
-                } else if (ack_phys_lost > 0 || rank_deficit > 0)
-                    && outcome.spurious_losses == 0
-                    && (self.path.arq.reo_extra_grace().is_zero() || rank_deficit > 0)
-                    && (!optimizer.is_high_jitter() || ack_phys_lost >= 3 || rank_deficit > 0)
-                {
-                    let expected_pkts =
-                        (optimizer.decision().cwnd_bytes / frame_budget).max(16) as u64;
-                    let total_so_far =
-                        (*interval_phys_recv + *interval_phys_lost).max(expected_pkts / 2);
-                    let instant_loss = *interval_phys_lost as f64 / total_so_far.max(1) as f64;
-                    let burst_len = if *interval_burst_cnt > 0 {
-                        *interval_burst_sum / *interval_burst_cnt as f64
-                    } else {
-                        outcome.burst_len_sample.max(1.0)
-                    };
-                    apply_decision =
-                        Some(optimizer.on_loss_onset(instant_loss, burst_len, rank_deficit));
-                }
-
-                if apply_decision.is_none() && plan_changed {
-                    apply_decision = Some(optimizer.decision());
-                }
-                if apply_decision.is_some() {
-                    // Cover up to ~1.25 RTT so overlapping repairs span real bursts before ARQ.
-                    fec_enc.set_span(Duration::from_micros(
-                        (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
-                    ));
-                    let win_len = fec_enc.window_len();
-                    let covered = if win_len > 0 && win_len <= 40 {
-                        (win_len * 2 / 5).clamp(8, 24)
-                    } else {
-                        win_len.clamp(8, usize::from(*fec_max_window).max(8))
-                    };
-                    optimizer.set_window_k(covered as u8);
-
-                    let target_bps = match *fec_policy {
-                        FecPolicy::Off => 0,
-                        FecPolicy::Fixed => *fec_fixed_redundancy_bps,
-                        FecPolicy::Auto => (optimizer.repair_share() * 10_000.0)
-                            .round()
-                            .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
-                            as u16,
-                    };
-                    if target_bps.abs_diff(*last_redundancy_bps) >= 50
-                        || (target_bps == 0 && *last_redundancy_bps != 0)
-                        || (target_bps > 0 && *last_redundancy_bps == 0)
-                    {
-                        *last_redundancy_bps = target_bps;
-                        fec_enc.set_redundancy(target_bps);
-                    }
-                    let (sender_avg, sender_p95) = self.path.arq.rtt.window_avg_p95_us();
-                    let jitter_spread_us = u64::from(sender_p95.saturating_sub(sender_avg));
-                    let jitter_grace = if (*last_redundancy_bps > 0
-                        || !self.path.arq.reo_extra_grace().is_zero())
-                        && optimizer.is_high_jitter()
-                        && jitter_spread_us > 5_000
-                    {
-                        Duration::from_micros(((jitter_spread_us * 12) / 10).min(45_000))
-                    } else {
-                        Duration::ZERO
-                    };
-                    let base_fec_grace = if *last_redundancy_bps > 500 {
-                        Duration::from_micros((srtt_us / 2).clamp(8_000, 25_000))
-                    } else if *last_redundancy_bps > 0 {
-                        Duration::from_micros((srtt_us / 5).clamp(4_000, 12_000))
-                    } else {
-                        Duration::ZERO
-                    };
-                    let grace = base_fec_grace
-                        .max(jitter_grace)
-                        .max(self.path.arq.reo_extra_grace());
-                    self.path.arq.set_fec_grace(grace);
                 }
             }
         }
 
         if let Some((is_resuming, just_confirmed_decline, periodic_due)) = retx_post_action {
             if self.path.retx_peak.is_some() && !is_resuming {
-                // Resume finished (confirmed or reverted): save any learned profile and
-                // IMMEDIATELY release `retx_peak` Arc lease so concurrent pool connections
-                // can Warm-Start, while keeping `retx_peak_weak` alive for PeakProbe decline.
                 if !self.peer_ip_migrated {
                     self.save_path_profile(self.peer_addr.ip());
                 }

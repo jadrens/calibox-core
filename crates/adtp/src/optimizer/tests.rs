@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -292,9 +293,9 @@ fn wifi_isolated_400ms_spike_does_not_collapse_bandwidth_or_x() {
         opt.x()
     );
     assert!(
-        opt.bw_est_bps >= 30_000_000.0,
+        opt.bw.bw_est_bps >= 30_000_000.0,
         "isolated 400 ms Wi-Fi spikes must not collapse bw_est_bps, got {}",
-        opt.bw_est_bps
+        opt.bw.bw_est_bps
     );
 }
 
@@ -317,7 +318,7 @@ fn ge_wireless_burst_does_not_falsely_trigger_policer_cliff() {
         });
     }
     assert_eq!(
-        opt.policer_bw_cap_bps, None,
+        opt.policer.policer_bw_cap_bps, None,
         "GE wireless bursts must not falsely engage policer_bw_cap_bps"
     );
     assert!(
@@ -388,7 +389,7 @@ fn shallow_policer_model_locks_wmax_and_suppresses_useless_fec() {
         rank_deficit: 0,
     });
     assert!(
-        opt.w_max_ratio.is_some(),
+        opt.policer.w_max_ratio.is_some(),
         "shallow policer cliff must identify w_max_ratio"
     );
     assert!(
@@ -452,13 +453,13 @@ fn exponential_startup_and_self_learning_probe_bw() {
             rank_deficit: 0,
         });
     }
-    assert_eq!(opt.phase, OptPhase::Steady);
+    assert_eq!(opt.pacing.phase, OptPhase::Steady);
 
     // Now link expands 5x (4 MB/s -> 20 MB/s): probe should chain exponentially and raise aggressiveness
     let mut max_probe_x = 1.0_f64;
     let mut bw = 4_000_000.0_f64;
     for _ in 0..8 {
-        if opt.probing_bw {
+        if opt.pacing.probing_bw {
             bw = (bw * 1.45).min(20_000_000.0);
         }
         let dec = opt.on_observation(UtilityObservation {
@@ -816,10 +817,10 @@ fn path_profile_cache_enforces_lru_capacity_and_ttl() {
 #[test]
 fn fec_queued_startup_holds_growth_until_delay_recovers() {
     let mut opt = UtilityOptimizer::new(0, 1200, 16);
-    opt.has_bw_sample = true;
-    opt.bw_est_bps = 2_500_000.0;
-    opt.d0_us = 40_000.0;
-    opt.startup_cwnd_bytes = 200_000.0;
+    opt.bw.has_bw_sample = true;
+    opt.bw.bw_est_bps = 2_500_000.0;
+    opt.delay.d0_us = 40_000.0;
+    opt.pacing.startup_cwnd_bytes = 200_000.0;
     let before = opt.decision();
     let now = Instant::now();
     opt.on_startup_ack(1200, false, 46_000, now);
@@ -912,7 +913,7 @@ fn fec_full_trial_requires_recent_stable_delivery_and_is_single_use() {
         let mut opt = UtilityOptimizer::new(0, 1200, 16);
         opt.set_startup(startup);
         assert!(cache.resume_fec(ip, &mut opt));
-        opt.resume_train.unwrap().full_trial
+        opt.resume.resume_train.unwrap().full_trial
     };
     assert!(!trial(Startup::Conservative));
     assert!(trial(Startup::Normal));
@@ -952,7 +953,7 @@ fn fec_full_trial_rejects_weak_or_changed_history() {
         },
     ] {
         assert!(opt.seed_trial(&profile, true));
-        assert!(!opt.resume_train.as_ref().unwrap().full_trial);
+        assert!(!opt.resume.resume_train.as_ref().unwrap().full_trial);
     }
     assert!(opt.seed_trial(
         &PathProfile {
@@ -961,7 +962,7 @@ fn fec_full_trial_rejects_weak_or_changed_history() {
         },
         true
     ));
-    assert_eq!(opt.bw_est_bps, 2_000_000.0);
+    assert_eq!(opt.bw.bw_est_bps, 2_000_000.0);
     let cache = PathProfileCache::new(1, Duration::from_secs(600));
     let ip = "192.0.2.1".parse().unwrap();
     cache.put(ip, p);
@@ -980,7 +981,7 @@ fn fec_peak_reuse_requires_matching_live_acks() {
     ] {
         let mut opt = UtilityOptimizer::new(0, 1200, 16);
         assert!(opt.seed_trial(&warm_profile(2_500_000.0), eligible));
-        assert_eq!(opt.bw_est_bps, 2_125_000.0);
+        assert_eq!(opt.bw.bw_est_bps, 2_125_000.0);
         opt.on_resume_sent(RESUME_TRAIN_BYTES);
         let start = Instant::now();
         for n in 0..=10 {
@@ -988,7 +989,7 @@ fn fec_peak_reuse_requires_matching_live_acks() {
         }
         assert_eq!(opt.resumed_full_rate, restored);
         assert_eq!(
-            opt.bw_est_bps,
+            opt.bw.bw_est_bps,
             if restored { 2_500_000.0 } else { 2_125_000.0 }
         );
     }
@@ -1001,8 +1002,8 @@ fn fec_normal_reduces_stale_peak_before_queue_overflows() {
     for n in 0..=3 {
         opt.on_startup_ack(4096, false, 43_000, start + Duration::from_micros(n * 2700));
     }
-    assert!(opt.bw_est_bps < 1_600_000.0);
-    assert_eq!(opt.g_max_bps, opt.bw_est_bps);
+    assert!(opt.bw.bw_est_bps < 1_600_000.0);
+    assert_eq!(opt.bw.g_max_bps, opt.bw.bw_est_bps);
     assert!(!opt.resumed_full_rate);
 }
 
@@ -1017,7 +1018,7 @@ fn warm_optimizer() -> UtilityOptimizer {
 fn resume_fast_delivery_reopens_startup_without_inflating_bandwidth() {
     let mut opt = warm_optimizer();
     let start = Instant::now();
-    let seeded = opt.bw_est_bps;
+    let seeded = opt.bw.bw_est_bps;
     let before = opt.decision();
     opt.on_startup_ack(4096, false, 40_000, start);
     for n in 1..=10 {
@@ -1025,13 +1026,13 @@ fn resume_fast_delivery_reopens_startup_without_inflating_bandwidth() {
         opt.on_ack_progress(4096);
     }
     assert!(!opt.is_resuming_from_cache());
-    assert_eq!(opt.bw_est_bps, seeded);
+    assert_eq!(opt.bw.bw_est_bps, seeded);
     // A fast train reopens growth, but the pacing brake waits for the queue to drain.
     assert!(opt.decision().pacing_rate_bps <= before.pacing_rate_bps);
     opt.on_startup_ack(4096, false, 40_000, start + Duration::from_millis(11));
     opt.on_ack_progress(4096);
     assert!(opt.decision().pacing_rate_bps > before.pacing_rate_bps);
-    assert_eq!(opt.phase, OptPhase::ColdStart);
+    assert_eq!(opt.pacing.phase, OptPhase::ColdStart);
 }
 
 #[test]
@@ -1119,7 +1120,7 @@ fn careful_resume_warm_starts_and_retreats_on_rtt_mismatch() {
         });
     }
     assert!(!opt2.is_resuming_from_cache());
-    assert_eq!(opt2.phase, OptPhase::Steady);
+    assert_eq!(opt2.pacing.phase, OptPhase::Steady);
 
     // Conn 3 hits a route change / congested narrower path (RTT jumps 3x + 20% loss): must retreat!
     let mut opt3 = UtilityOptimizer::new(0, 1200, 16);
@@ -1220,9 +1221,9 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     let mut warm = UtilityOptimizer::new(0, 1200, 16);
     warm.configure_startup(Startup::Normal, overrides);
     assert!(warm.seed_trial(&warm_profile(100_000_000.0), true));
-    assert!(!warm.resume_train.as_ref().unwrap().full_trial);
-    assert_eq!(warm.resume_validate_rtts, 4);
-    assert_eq!(warm.bw_est_bps, 95_000_000.0);
+    assert!(!warm.resume.resume_train.as_ref().unwrap().full_trial);
+    assert_eq!(warm.resume.resume_validate_rtts, 4);
+    assert_eq!(warm.bw.bw_est_bps, 95_000_000.0);
     assert_eq!(warm.decision().cwnd_bytes, 256 * 1024);
 
     let mut policed = UtilityOptimizer::new(0, 1200, 16);
@@ -1230,16 +1231,16 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     let mut p = warm_profile(100_000_000.0);
     p.w_max_ratio = Some(1.2);
     assert!(policed.seed_trial(&p, true));
-    assert_eq!(policed.bw_est_bps, 80_000_000.0);
+    assert_eq!(policed.bw.bw_est_bps, 80_000_000.0);
 
     let mut val = UtilityOptimizer::new(0, 1200, 16);
     val.configure_startup(Startup::Normal, overrides);
     assert!(val.seed_from_profile(&warm_profile(2_500_000.0)));
-    let seeded_cwnd = val.startup_cwnd_bytes;
-    let bdp = val.bw_est_bps * (val.d0_us / 1_000_000.0);
+    let seeded_cwnd = val.pacing.startup_cwnd_bytes;
+    let bdp = val.bw.bw_est_bps * (val.delay.d0_us / 1_000_000.0);
     val.on_ack_progress(10_000);
     assert_eq!(
-        val.startup_cwnd_bytes,
+        val.pacing.startup_cwnd_bytes,
         (seeded_cwnd + 1_000.0).min(bdp * 1.05)
     );
 
@@ -1251,7 +1252,7 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     slow.on_startup_ack(1024, false, 41_500, start);
     slow.on_startup_ack(8 * 1024, false, 41_500, start + Duration::from_millis(5));
     slow.on_startup_ack(8 * 1024, false, 41_500, start + Duration::from_millis(10));
-    assert!(slow.bw_est_bps < 2_500_000.0 * 0.95);
+    assert!(slow.bw.bw_est_bps < 2_500_000.0 * 0.95);
 
     let mut reopen = UtilityOptimizer::new(0, 1200, 16);
     reopen.configure_startup(Startup::Normal, overrides);
@@ -1281,7 +1282,7 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
         o.goodput_bps = o.delivery_rate_bps;
         rounds.on_observation(o);
     }
-    assert_ne!(rounds.phase, OptPhase::ColdStart);
+    assert_ne!(rounds.pacing.phase, OptPhase::ColdStart);
 }
 
 fn window(rtt_ms: f64, rate: f64, lost: u64, received: u64) -> UtilityObservation {
@@ -1307,7 +1308,7 @@ fn first_bulk_overrun_after_clean_short_responses_uses_physical_delivery() {
             opt.set_interval_app_limited(true);
             opt.on_observation(window(120.0, 500_000.0, 0, 48));
         }
-        assert!(!opt.has_bw_sample);
+        assert!(!opt.bw.has_bw_sample);
         opt.set_interval_app_limited(true);
         opt.on_observation(UtilityObservation {
             burst_len,
@@ -1318,16 +1319,16 @@ fn first_bulk_overrun_after_clean_short_responses_uses_physical_delivery() {
     };
 
     let opt = run(8, 240, 20.0);
-    assert!(opt.has_bw_sample);
-    assert_eq!(opt.phase, OptPhase::Steady);
-    assert!(opt.policer_cooldown > 0);
-    assert_eq!(opt.p_base, 0.0);
+    assert!(opt.bw.has_bw_sample);
+    assert_eq!(opt.pacing.phase, OptPhase::Steady);
+    assert!(opt.policer.policer_cooldown > 0);
+    assert_eq!(opt.policer.p_base, 0.0);
     assert_eq!(opt.decision().y, 0.0);
     assert!((12_000_000.0..12_500_000.0).contains(&opt.decision().pacing_rate_bps));
 
     // A short history, small sample or scattered losses do not identify a bucket.
     for other in [run(1, 240, 20.0), run(8, 32, 20.0), run(8, 240, 1.5)] {
-        assert!(other.policer_bw_cap_bps.is_none());
+        assert!(other.policer.policer_bw_cap_bps.is_none());
     }
 }
 
@@ -1354,8 +1355,8 @@ fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
             "dial={dial}: RTT close must keep protection, y={}",
             closed.y
         );
-        assert_eq!(opt.policer_cooldown, 0, "dial={dial}");
-        assert!(opt.w_max_ratio.is_none(), "dial={dial}");
+        assert_eq!(opt.policer.policer_cooldown, 0, "dial={dial}");
+        assert!(opt.policer.w_max_ratio.is_none(), "dial={dial}");
     }
 
     // A backlogged sender in the same state really did push: the guard must still hold.
@@ -1371,15 +1372,15 @@ fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
 fn clean_windows_clear_loss_faster_for_backlogged_senders() {
     let after_clean = |app_limited: bool| {
         let mut opt = UtilityOptimizer::new(0, 1300, 16);
-        opt.phase = OptPhase::Steady;
-        opt.p_fast = 0.10;
-        opt.p_slow = 0.10;
-        opt.p_base = 0.10;
+        opt.pacing.phase = OptPhase::Steady;
+        opt.policer.p_fast = 0.10;
+        opt.policer.p_slow = 0.10;
+        opt.policer.p_base = 0.10;
         for _ in 0..4 {
             opt.set_interval_app_limited(app_limited);
             opt.on_observation(window(40.0, 250_000.0, 0, 12));
         }
-        opt.p_slow
+        opt.policer.p_slow
     };
     let (backlogged, sparse) = (after_clean(false), after_clean(true));
     assert!(backlogged < 0.03, "backlogged p_slow={backlogged}");
@@ -1395,14 +1396,14 @@ fn drain_test_counts_round_trips_not_observation_windows() {
         for _ in 0..20 {
             opt.on_observation(window(d0_ms, 2_500_000.0, 0, 200));
         }
-        opt.phase = OptPhase::Steady;
+        opt.pacing.phase = OptPhase::Steady;
         (1..=60).find(|_| {
             // Keep the preconditions of the drain test fixed; only its clock is under test.
-            opt.jitter_spread_ema_us = 20_000.0;
-            opt.x = 0.70;
-            let rate = 0.70 * opt.bw_est_bps;
+            opt.delay.jitter_spread_ema_us = 20_000.0;
+            opt.pacing.x = 0.70;
+            let rate = 0.70 * opt.bw.bw_est_bps;
             opt.on_observation(window(d0_ms + 100.0, rate, 0, 200));
-            opt.exo_delay_us > 0.0
+            opt.delay.exo_delay_us > 0.0
         })
     };
     let long = learned_after(300.0).unwrap_or(usize::MAX);
@@ -1416,11 +1417,11 @@ fn long_rtt_waits_for_feedback_before_declaring_a_startup_plateau() {
         for _ in 0..5 {
             opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
         }
-        assert_eq!(opt.phase, expected);
+        assert_eq!(opt.pacing.phase, expected);
         for _ in 0..5 {
             opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
         }
-        assert_eq!(opt.phase, OptPhase::Steady);
+        assert_eq!(opt.pacing.phase, OptPhase::Steady);
     }
 }
 
@@ -1433,18 +1434,18 @@ fn long_rtt_drains_a_standing_queue_before_a_quarter_round_trip() {
     for _ in 0..4 {
         opt.on_observation(window(670.0, 1_250_000.0, 0, 100));
     }
-    assert!(opt.sustained_q_rtts > 0);
+    assert!(opt.pacing.sustained_q_rtts > 0);
 }
 
 #[test]
 fn sparse_repair_budget_tracks_loss_and_spare_capacity() {
     let mut opt = UtilityOptimizer::new(0, 1300, 16);
     opt.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
-    opt.d0_us = 300_000.0;
-    opt.last_app_limited = true;
-    opt.src_pkt_rate = 40.0;
-    opt.src_byte_rate = 50_000.0;
-    opt.p_fast = 0.03;
+    opt.delay.d0_us = 300_000.0;
+    opt.traffic.last_app_limited = true;
+    opt.traffic.src_pkt_rate = 40.0;
+    opt.traffic.src_byte_rate = 50_000.0;
+    opt.policer.p_fast = 0.03;
     opt.y = 0.11;
     opt.refresh_plan();
     assert_eq!(opt.decision().y, 0.22);
@@ -1452,13 +1453,13 @@ fn sparse_repair_budget_tracks_loss_and_spare_capacity() {
     opt.refresh_plan();
     assert_eq!(opt.decision().y, 0.29);
     opt.y = 0.11;
-    opt.has_bw_sample = true;
-    opt.bw_est_bps = 100_000.0;
-    opt.src_byte_rate = 72_000.0;
+    opt.bw.has_bw_sample = true;
+    opt.bw.bw_est_bps = 100_000.0;
+    opt.traffic.src_byte_rate = 72_000.0;
     opt.refresh_plan();
     let expected = 0.85 * 97_000.0 / 72_000.0 - 1.0;
     assert!((opt.decision().y - expected).abs() < 1e-9);
-    opt.p_fast = 0.0;
+    opt.policer.p_fast = 0.0;
     opt.y = 0.0;
     opt.refresh_plan();
     assert_eq!(opt.decision().y, 0.0);
@@ -1469,11 +1470,11 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
     let check = |change: fn(&mut UtilityOptimizer)| {
         let mut opt = UtilityOptimizer::new(0, 1300, 16);
         opt.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
-        opt.d0_us = 40_000.0;
-        opt.last_app_limited = true;
-        opt.src_pkt_rate = 150.0;
-        opt.src_byte_rate = 180_000.0;
-        opt.p_fast = 0.03;
+        opt.delay.d0_us = 40_000.0;
+        opt.traffic.last_app_limited = true;
+        opt.traffic.src_pkt_rate = 150.0;
+        opt.traffic.src_byte_rate = 180_000.0;
+        opt.policer.p_fast = 0.03;
         opt.y = 0.11;
         opt.refresh_plan();
         assert_eq!(opt.decision().y, 0.22);
@@ -1481,16 +1482,16 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
         opt.refresh_plan();
         assert_eq!(opt.decision().y, 0.11);
     };
-    check(|opt| opt.last_unqueued = false);
-    check(|opt| opt.last_app_limited = false);
-    check(|opt| opt.app_limited_ema = 0.2);
-    check(|opt| opt.policer_cooldown = 1);
-    check(|opt| opt.w_max_ratio = Some(1.0));
+    check(|opt| opt.delay.last_unqueued = false);
+    check(|opt| opt.traffic.last_app_limited = false);
+    check(|opt| opt.traffic.app_limited_ema = 0.2);
+    check(|opt| opt.policer.policer_cooldown = 1);
+    check(|opt| opt.policer.w_max_ratio = Some(1.0));
     check(|opt| opt.dial = 50);
-    check(|opt| opt.src_byte_rate = 10_000.0);
+    check(|opt| opt.traffic.src_byte_rate = 10_000.0);
     check(|opt| {
-        opt.src_pkt_rate = 500.0;
-        opt.src_byte_rate = 600_000.0;
+        opt.traffic.src_pkt_rate = 500.0;
+        opt.traffic.src_byte_rate = 600_000.0;
     });
 }
 
@@ -1498,7 +1499,7 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
 fn queued_first_flight_arms_the_startup_brake() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
     opt.observe_min_rtt(120_000.0);
-    let flight = opt.overrides.initial_cwnd(opt.startup);
+    let flight = opt.pacing.overrides.initial_cwnd(opt.pacing.startup);
     assert!(!opt.queued_startup_window(flight));
     opt.on_startup_ack(1300, false, 160_000, Instant::now());
     assert!(!opt.queued_startup_window(flight - 1));
@@ -1511,7 +1512,7 @@ fn queued_first_flight_arms_the_startup_brake() {
 #[test]
 fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
-    opt.initial_train.limit = Some(3_000_000);
+    opt.pacing.initial_train.limit = Some(3_000_000);
     let sample = window(120.0, 3_000_000.0, 0, 270);
     let first = opt.on_observation(sample);
     assert!(first.pacing_rate_bps <= 3_150_001.0);
@@ -1521,9 +1522,9 @@ fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
         change(&mut guarded);
         assert!(guarded.on_observation(sample).pacing_rate_bps <= 3_150_001.0);
     };
-    limited(|o| o.startup_queued = true);
+    limited(|o| o.pacing.startup_queued = true);
     limited(|o| o.set_startup(Startup::Conservative));
-    limited(|o| o.overrides.probe_limit_percent = Some(100));
+    limited(|o| o.pacing.overrides.probe_limit_percent = Some(100));
     limited(|o| o.set_recovery(crate::config::RecoveryPolicy::Legacy, 0.25, true));
 
     let reopened = opt.on_observation(sample);
@@ -1536,13 +1537,13 @@ fn clean_feedback_reopens_startup_after_a_slow_initial_train() {
 fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
     let mut bulk = UtilityOptimizer::new(0, 1300, 48);
     bulk.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
-    bulk.d0_us = 120_000.0;
-    bulk.has_bw_sample = true;
-    bulk.bw_est_bps = 12_000_000.0;
-    bulk.src_byte_rate = 11_000_000.0;
-    bulk.app_limited_ema = 0.1;
-    bulk.busy_secs = 1.0;
-    bulk.p_fast = 0.01;
+    bulk.delay.d0_us = 120_000.0;
+    bulk.bw.has_bw_sample = true;
+    bulk.bw.bw_est_bps = 12_000_000.0;
+    bulk.traffic.src_byte_rate = 11_000_000.0;
+    bulk.traffic.app_limited_ema = 0.1;
+    bulk.traffic.busy_secs = 1.0;
+    bulk.policer.p_fast = 0.01;
     bulk.y = 0.04;
     bulk.refresh_plan();
     assert_eq!(bulk.decision().y, 0.0);
@@ -1553,37 +1554,37 @@ fn low_loss_bulk_releases_repair_budget_only_on_saturated_streams() {
         opt.refresh_plan();
         assert!(opt.decision().y > 0.0);
     };
-    protected(|opt| opt.busy_secs = 0.3);
-    protected(|opt| opt.src_byte_rate = 5_000_000.0);
-    protected(|opt| opt.last_app_limited = true);
-    protected(|opt| opt.thin_ema = 0.6);
+    protected(|opt| opt.traffic.busy_secs = 0.3);
+    protected(|opt| opt.traffic.src_byte_rate = 5_000_000.0);
+    protected(|opt| opt.traffic.last_app_limited = true);
+    protected(|opt| opt.traffic.thin_ema = 0.6);
     protected(|opt| opt.note_datagram_sent(Instant::now()));
-    protected(|opt| opt.l_burst = 3.0);
-    protected(|opt| opt.p_fast = 0.05);
+    protected(|opt| opt.policer.l_burst = 3.0);
+    protected(|opt| opt.policer.p_fast = 0.05);
 }
 
 #[test]
 fn standing_queue_drains_more_sharply_on_excess_loss() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
-    opt.phase = OptPhase::Steady;
+    opt.pacing.phase = OptPhase::Steady;
     opt.rtt_count = 10;
     opt.observe_min_rtt(120_000.0);
-    opt.has_bw_sample = true;
+    opt.bw.has_bw_sample = true;
     opt.push_bw_sample(12_500_000.0);
-    opt.p_base = 0.20;
-    opt.p_slow = 0.20;
-    opt.p_fast = 0.20;
-    opt.startup_min_loss = Some(0.12);
-    opt.x = 0.85;
+    opt.policer.p_base = 0.20;
+    opt.policer.p_slow = 0.20;
+    opt.policer.p_fast = 0.20;
+    opt.policer.startup_min_loss = Some(0.12);
+    opt.pacing.x = 0.85;
     for _ in 0..3 {
         opt.record_rtt_sample(200_000.0);
     }
     let mut surge = opt.clone();
     let mut clean_start = opt.clone();
-    clean_start.startup_min_loss = Some(0.0);
+    clean_start.policer.startup_min_loss = Some(0.0);
     let normal = opt.on_observation(window(200.0, 10e6, 200, 800));
     let overloaded = surge.on_observation(window(200.0, 10e6, 350, 650));
-    assert!(opt.draining_queue && surge.draining_queue);
+    assert!(opt.pacing.draining_queue && surge.pacing.draining_queue);
     assert_eq!(normal.x, 0.85);
     assert!(overloaded.x < normal.x);
     assert!(clean_start.on_observation(window(200.0, 10e6, 200, 800)).x < normal.x);
@@ -1592,23 +1593,23 @@ fn standing_queue_drains_more_sharply_on_excess_loss() {
 #[test]
 fn bulk_can_overlap_retransmission_with_two_coding_windows() {
     let mut opt = UtilityOptimizer::new(0, 1300, 48);
-    opt.d0_us = 120_000.0;
-    opt.has_bw_sample = true;
-    opt.bw_est_bps = 1_000_000.0;
-    opt.src_byte_rate = 850_000.0;
-    opt.app_limited_ema = 0.1;
-    opt.busy_secs = 1.0;
-    opt.p_fast = 0.10;
+    opt.delay.d0_us = 120_000.0;
+    opt.bw.has_bw_sample = true;
+    opt.bw.bw_est_bps = 1_000_000.0;
+    opt.traffic.src_byte_rate = 850_000.0;
+    opt.traffic.app_limited_ema = 0.1;
+    opt.traffic.busy_secs = 1.0;
+    opt.policer.p_fast = 0.10;
     opt.y = 0.2;
     // A standing queue must not make the window count look larger.
-    opt.recent_rtts.push_back(250_000.0);
-    opt.src_pkt_rate = 600.0;
+    opt.delay.recent_rtts.push_back(250_000.0);
+    opt.traffic.src_pkt_rate = 600.0;
     assert!(!opt.capacity_limited());
-    opt.src_pkt_rate = 700.0;
+    opt.traffic.src_pkt_rate = 700.0;
     assert!(opt.capacity_limited());
-    opt.src_byte_rate = 500_000.0;
+    opt.traffic.src_byte_rate = 500_000.0;
     assert!(!opt.capacity_limited());
-    opt.last_unqueued = false;
+    opt.delay.last_unqueued = false;
     assert!(opt.capacity_limited());
     opt.note_datagram_sent(Instant::now());
     assert!(!opt.capacity_limited());
@@ -1650,11 +1651,11 @@ fn run_lagged_link(
 fn steady_probe_waits_for_its_own_acknowledgements() {
     for (rtt_us, lag) in [(40_000.0, 1), (120_000.0, 1), (300_000.0, 3)] {
         let mut opt = UtilityOptimizer::new(0, 1300, 16);
-        opt.phase = OptPhase::Steady;
-        opt.bw_window = [0.0; 12];
+        opt.pacing.phase = OptPhase::Steady;
+        opt.bw.bw_window = [0.0; 12];
         opt.push_bw_sample(3_000_000.0);
-        opt.g_max_bps = 3_000_000.0;
-        opt.has_bw_sample = true;
+        opt.bw.g_max_bps = 3_000_000.0;
+        opt.bw.has_bw_sample = true;
         opt.observe_min_rtt(rtt_us);
         let got = run_lagged_link(&mut opt, 12_000_000.0, rtt_us, lag + 1, 80);
         assert!(
@@ -1684,15 +1685,15 @@ fn startup_opens_up_under_random_loss_but_not_under_overload() {
         });
     };
     let growth = |opt: &mut UtilityOptimizer| {
-        let before = opt.startup_cwnd_bytes;
+        let before = opt.pacing.startup_cwnd_bytes;
         opt.on_ack_progress(10_000);
-        (opt.startup_cwnd_bytes - before) / 10_000.0
+        (opt.pacing.startup_cwnd_bytes - before) / 10_000.0
     };
     let mut opt = UtilityOptimizer::new(0, 1300, 16);
     opt.observe_min_rtt(100_000.0);
     for rate in [1e6, 2e6, 4e6] {
         window(&mut opt, rate);
-        assert!(opt.startup_loss_random);
+        assert!(opt.policer.startup_loss_random);
     }
     assert!(growth(&mut opt) > 1.5);
     assert!(
@@ -1702,7 +1703,7 @@ fn startup_opens_up_under_random_loss_but_not_under_overload() {
         opt.y()
     );
     window(&mut opt, 4e6);
-    assert!(!opt.startup_loss_random);
+    assert!(!opt.policer.startup_loss_random);
     assert!(growth(&mut opt) <= 1.0);
 }
 
@@ -1726,7 +1727,7 @@ fn startup_accepts_high_loss_only_if_it_did_not_come_with_the_rate() {
                 rank_deficit: 0,
             });
         }
-        opt.phase == OptPhase::ColdStart && opt.startup_loss_random
+        opt.pacing.phase == OptPhase::ColdStart && opt.policer.startup_loss_random
     };
     assert!(random_after([20, 20, 22]));
     assert!(!random_after([0, 0, 22]));
@@ -1736,18 +1737,18 @@ fn startup_accepts_high_loss_only_if_it_did_not_come_with_the_rate() {
 #[test]
 fn repair_share_covers_loss_only_when_the_plan_repairs() {
     let mut opt = UtilityOptimizer::new(0, 1300, 16);
-    opt.p_base = 0.2;
-    opt.p_slow = 0.2;
-    opt.p_fast = 0.2;
+    opt.policer.p_base = 0.2;
+    opt.policer.p_slow = 0.2;
+    opt.policer.p_fast = 0.2;
     opt.y = 0.1;
-    opt.last_app_limited = true;
-    opt.last_unqueued = true;
-    opt.plan.y = 0.0;
+    opt.traffic.last_app_limited = true;
+    opt.delay.last_unqueued = true;
+    opt.traffic.plan.y = 0.0;
     assert_eq!(opt.repair_share(), 0.0);
-    opt.plan.y = 0.1;
+    opt.traffic.plan.y = 0.1;
     let y = opt.repair_share();
     assert!(y / (1.0 + y) > 0.2, "{y}");
-    opt.last_app_limited = false;
+    opt.traffic.last_app_limited = false;
     assert_eq!(opt.repair_share(), opt.decision().y);
 }
 
@@ -1762,14 +1763,14 @@ fn shallow_fifo_15ms_tail_drop_exits_startup_and_suppresses_fec() {
     // Hit 15 ms shallow FIFO tail-drop: rtt jumps to 135 ms and drops 28%.
     opt.on_observation(window(135.0, 12_500_000.0, 56, 144));
     assert_eq!(
-        opt.phase,
+        opt.pacing.phase,
         OptPhase::Steady,
         "15ms queue + tail-drop must exit ColdStart"
     );
     assert!(
-        opt.bw_est_bps <= 13_500_000.0,
+        opt.bw.bw_est_bps <= 13_500_000.0,
         "shallow FIFO tail-drop must not inflate bw_est_bps, got {}",
-        opt.bw_est_bps
+        opt.bw.bw_est_bps
     );
     // Subsequent steady window at the same shallow cliff locks W_max and keeps FEC suppressed.
     opt.on_observation(window(135.0, 12_500_000.0, 30, 170));
@@ -1787,24 +1788,24 @@ fn probe_rtt_prevents_standing_queue_from_poisoning_d0_and_adopts_real_shift() {
     for _ in 0..4 {
         opt.on_observation(window(120.0, 12_500_000.0, 0, 200));
     }
-    opt.phase = OptPhase::Steady;
+    opt.pacing.phase = OptPhase::Steady;
 
     // 1) Expired min_rtt jump to 135ms triggers ProbeRTT drain instead of shifting d0_us.
     opt.observe_min_rtt(135_000.0);
-    assert_eq!(opt.probe_rtt_rtts, 2);
+    assert_eq!(opt.delay.probe_rtt_rtts, 2);
     assert!((opt.d0_us() - 120_000.0).abs() < 1e-3);
     // Draining reveals the true 120ms base RTT -> clears ProbeRTT and keeps d0_us at 120ms.
     opt.on_observation(window(120.5, 8_000_000.0, 0, 120));
-    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert_eq!(opt.delay.probe_rtt_rtts, 0);
     assert!(opt.d0_us() <= 121_000.0);
 
     // 2) If RTT stays genuinely elevated across the 2-window drain, adopt the route shift.
     opt.observe_min_rtt(160_000.0);
-    assert_eq!(opt.probe_rtt_rtts, 2);
+    assert_eq!(opt.delay.probe_rtt_rtts, 2);
     opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
-    assert_eq!(opt.probe_rtt_rtts, 1);
+    assert_eq!(opt.delay.probe_rtt_rtts, 1);
     opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
-    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert_eq!(opt.delay.probe_rtt_rtts, 0);
     assert!(
         opt.d0_us() >= 158_000.0,
         "expected real route shift adoption, got {}",
@@ -1820,7 +1821,7 @@ fn burst_loss_in_cold_start_does_not_trigger_raw_wall_cliff_and_releases_stale_c
     for rate in [1_500_000.0, 4_000_000.0, 9_000_000.0] {
         opt.on_observation(window(120.0, rate, 0, 180));
     }
-    assert_eq!(opt.phase, OptPhase::ColdStart);
+    assert_eq!(opt.pacing.phase, OptPhase::ColdStart);
     // Early burst fragment during ColdStart must NOT trip raw_wall_cliff.
     opt.on_observation(UtilityObservation {
         rtt_us: 120_500.0,
@@ -1834,22 +1835,22 @@ fn burst_loss_in_cold_start_does_not_trigger_raw_wall_cliff_and_releases_stale_c
         rank_deficit: 0,
     });
     assert!(
-        opt.policer_bw_cap_bps.is_none(),
+        opt.policer.policer_bw_cap_bps.is_none(),
         "ColdStart burst fragment must not lock policer_bw_cap_bps"
     );
 
     // Even if a stale policer cap was set, non-overpushed burst loss below cap releases it.
-    opt.phase = OptPhase::Steady;
-    opt.w_max_ratio = Some(1.05);
-    opt.policer_bw_cap_bps = Some(12_000_000.0);
-    opt.policer_cap_rtts = 35;
-    opt.policer_cooldown = 0;
-    opt.p_base = 0.005;
-    opt.x = 1.00;
+    opt.pacing.phase = OptPhase::Steady;
+    opt.policer.w_max_ratio = Some(1.05);
+    opt.policer.policer_bw_cap_bps = Some(12_000_000.0);
+    opt.policer.policer_cap_rtts = 35;
+    opt.policer.policer_cooldown = 0;
+    opt.policer.p_base = 0.005;
+    opt.pacing.x = 1.00;
     opt.y = 0.0;
-    opt.probing_bw = false;
-    opt.probe_pending = 0;
-    opt.prev_rtt_x = 1.0;
+    opt.pacing.probing_bw = false;
+    opt.pacing.probe_pending = 0;
+    opt.policer.prev_rtt_x = 1.0;
     opt.on_observation(UtilityObservation {
         rtt_us: 120_500.0,
         d_avg_us: 120_500.0,
@@ -1862,7 +1863,7 @@ fn burst_loss_in_cold_start_does_not_trigger_raw_wall_cliff_and_releases_stale_c
         rank_deficit: 0,
     });
     assert!(
-        opt.policer_bw_cap_bps.is_none() && opt.w_max_ratio.is_none(),
+        opt.policer.policer_bw_cap_bps.is_none() && opt.policer.w_max_ratio.is_none(),
         "persistent below-cap burst loss must release stale policer cap"
     );
 }
@@ -1874,14 +1875,14 @@ fn steady_uniform_zero_queue_wall_triggers_raw_wall_cliff_and_holds_cap() {
     for rate in [2_000_000.0, 6_000_000.0, 12_000_000.0] {
         opt.on_observation(window(120.0, rate, 0, 200));
     }
-    opt.phase = OptPhase::Steady;
-    opt.startup_min_loss = Some(0.0);
-    opt.l_burst = 1.1;
-    opt.p_base = 0.004;
-    opt.x = 1.20;
+    opt.pacing.phase = OptPhase::Steady;
+    opt.policer.startup_min_loss = Some(0.0);
+    opt.policer.l_burst = 1.1;
+    opt.policer.p_base = 0.004;
+    opt.pacing.x = 1.20;
     opt.y = 0.0;
-    opt.prev_rtt_x = 1.20;
-    opt.prev_rtt_wire_load = 1.20;
+    opt.policer.prev_rtt_x = 1.20;
+    opt.policer.prev_rtt_wire_load = 1.20;
     opt.on_observation(UtilityObservation {
         rtt_us: 121_000.0,
         d_avg_us: 121_000.0,
@@ -1894,13 +1895,13 @@ fn steady_uniform_zero_queue_wall_triggers_raw_wall_cliff_and_holds_cap() {
         rank_deficit: 0,
     });
     assert!(
-        opt.policer_bw_cap_bps.is_some() && opt.w_max_ratio.is_some(),
+        opt.policer.policer_bw_cap_bps.is_some() && opt.policer.w_max_ratio.is_some(),
         "uniform zero-queue rate wall in Steady must set policer cap"
     );
-    let cap_before = opt.policer_bw_cap_bps;
+    let cap_before = opt.policer.policer_bw_cap_bps;
     // Clean cruising at cap keeps policer_bw_cap_bps locked.
     opt.on_observation(window(120.5, 11_900_000.0, 0, 200));
-    assert!(opt.policer_bw_cap_bps.is_some() && opt.policer_cap_rtts > 0);
+    assert!(opt.policer.policer_bw_cap_bps.is_some() && opt.policer.policer_cap_rtts > 0);
     assert!(cap_before.unwrap() <= 12_100_000.0);
 }
 
@@ -1916,7 +1917,7 @@ fn startup_keeps_opening_while_the_rate_rises_without_a_queue() {
             opt.on_observation(window(rtt_ms, rate, 20, 80));
             rate *= growth;
         }
-        opt.phase
+        opt.pacing.phase
     };
     assert_eq!(phase_after(14, 1.2, 100.0), OptPhase::ColdStart);
     assert_eq!(phase_after(14, 1.0, 100.0), OptPhase::Steady);
@@ -1930,22 +1931,22 @@ fn startup_keeps_opening_while_the_rate_rises_without_a_queue() {
 fn held_back_repairs_do_not_hide_the_loss_rate_of_the_path() {
     let mut opt = UtilityOptimizer::new(0, 1300, 16);
     opt.observe_min_rtt(120_000.0);
-    opt.phase = OptPhase::Steady;
-    opt.has_bw_sample = true;
+    opt.pacing.phase = OptPhase::Steady;
+    opt.bw.has_bw_sample = true;
     opt.rtt_count = 20;
-    opt.startup_min_loss = Some(0.25);
-    opt.bw_est_bps = 3_000_000.0;
-    opt.g_max_bps = 3_000_000.0;
-    opt.p_base = 0.08;
-    opt.p_fast = 0.08;
-    opt.p_slow = 0.08;
+    opt.policer.startup_min_loss = Some(0.25);
+    opt.bw.bw_est_bps = 3_000_000.0;
+    opt.bw.g_max_bps = 3_000_000.0;
+    opt.policer.p_base = 0.08;
+    opt.policer.p_fast = 0.08;
+    opt.policer.p_slow = 0.08;
     for _ in 0..12 {
-        opt.x = 1.0;
+        opt.pacing.x = 1.0;
         opt.y = 0.4;
-        opt.plan.y = 0.0;
+        opt.traffic.plan.y = 0.0;
         opt.on_observation(window(120.0, 2_100_000.0, 60, 140));
     }
-    assert!(opt.p_base > 0.25, "p_base={}", opt.p_base);
+    assert!(opt.policer.p_base > 0.25, "p_base={}", opt.policer.p_base);
 }
 
 /// A few late arrivals among many real losses are no proof that the path only reorders.
@@ -1953,12 +1954,12 @@ fn held_back_repairs_do_not_hide_the_loss_rate_of_the_path() {
 fn spurious_losses_count_by_their_share_of_all_losses() {
     let p_base_after = |lost: u64, spurious: u64| {
         let mut opt = UtilityOptimizer::new(0, 1300, 16);
-        opt.p_base = 0.3;
-        opt.p_fast = 0.3;
-        opt.p_slow = 0.3;
-        opt.recent_lost = lost as f64;
+        opt.policer.p_base = 0.3;
+        opt.policer.p_fast = 0.3;
+        opt.policer.p_slow = 0.3;
+        opt.policer.recent_lost = lost as f64;
         opt.on_spurious_losses(spurious);
-        opt.p_base
+        opt.policer.p_base
     };
     assert!(p_base_after(60, 4) > 0.25);
     assert!(p_base_after(4, 4) < 0.08);
@@ -1972,14 +1973,14 @@ fn sparse_datagrams_get_repairs_for_low_delay() {
     let start = Instant::now();
     let flow = |p: f64, dial: i8| {
         let mut opt = UtilityOptimizer::new(dial, 1300, 48);
-        (opt.p_base, opt.p_slow, opt.p_fast) = (p, p, p);
-        (opt.y, opt.plan.y) = (0.1, 0.1);
-        (opt.last_app_limited, opt.last_unqueued) = (true, true);
-        (opt.has_bw_sample, opt.bw_est_bps) = (true, 12_000_000.0);
-        (opt.src_pkt_rate, opt.src_byte_rate) = (200.0, 110_000.0);
-        opt.traffic_start = Some(start);
+        (opt.policer.p_base, opt.policer.p_slow, opt.policer.p_fast) = (p, p, p);
+        (opt.y, opt.traffic.plan.y) = (0.1, 0.1);
+        (opt.traffic.last_app_limited, opt.delay.last_unqueued) = (true, true);
+        (opt.bw.has_bw_sample, opt.bw.bw_est_bps) = (true, 12_000_000.0);
+        (opt.traffic.src_pkt_rate, opt.traffic.src_byte_rate) = (200.0, 110_000.0);
+        opt.traffic.traffic_start = Some(start);
         opt.note_datagram_sent(start);
-        opt.datagram_repairs = recovery::RepairBudget::with_rate(1e9);
+        opt.traffic.datagram_repairs = recovery::RepairBudget::with_rate(1e9);
         opt
     };
     let share = |p| flow(p, 0).repair_share();
@@ -1994,14 +1995,14 @@ fn sparse_datagrams_get_repairs_for_low_delay() {
         change(&mut opt);
         opt.repair_share()
     };
-    let plain = usual(|o| o.last_datagram_at = None);
+    let plain = usual(|o| o.traffic.last_datagram_at = None);
     assert!(plain <= 0.5, "{plain}");
-    assert_eq!(usual(|o| o.policer_cooldown = 1), plain);
-    assert!(usual(|o| o.last_unqueued = false) <= plain);
+    assert_eq!(usual(|o| o.policer.policer_cooldown = 1), plain);
+    assert!(usual(|o| o.delay.last_unqueued = false) <= plain);
     // A flow of 6 MB/s on a path of 12 MB/s has no room for copies.
-    assert_eq!(usual(|o| o.src_byte_rate = 6_000_000.0), plain);
+    assert_eq!(usual(|o| o.traffic.src_byte_rate = 6_000_000.0), plain);
     // Without a measured capacity, repairs stay within a fixed rate.
-    let slow = usual(|o| (o.bw_est_bps, o.src_byte_rate) = (120_000.0, 300_000.0));
+    let slow = usual(|o| (o.bw.bw_est_bps, o.traffic.src_byte_rate) = (120_000.0, 300_000.0));
     assert!((slow - 500.0 / 300.0).abs() < 1e-9, "{slow}");
 }
 
@@ -2045,8 +2046,8 @@ fn app_limited_windows_never_shrink_bw_or_exit_startup_even_with_echo_delay() {
             rank_deficit: 0,
         });
     }
-    assert_eq!(opt.phase, OptPhase::ColdStart);
-    assert!(!opt.has_bw_sample);
+    assert_eq!(opt.pacing.phase, OptPhase::ColdStart);
+    assert!(!opt.bw.has_bw_sample);
     assert!(
         opt.bw_est_bps() >= 16_000_000.0,
         "app-limited startup windows must not lower initial bw_est_bps, got {}",
@@ -2071,7 +2072,7 @@ fn app_limited_windows_never_shrink_bw_or_exit_startup_even_with_echo_delay() {
         opt.set_interval_app_limited(true);
         opt.on_observation(window(138.0, 500_000.0, 10, 40));
     }
-    assert_eq!(opt.phase, OptPhase::ColdStart);
+    assert_eq!(opt.pacing.phase, OptPhase::ColdStart);
     assert!(
         opt.bw_est_bps() >= measured,
         "subsequent app-limited windows must not shrink measured bw_est_bps: {} < {measured}",
@@ -2083,18 +2084,18 @@ fn app_limited_windows_never_shrink_bw_or_exit_startup_even_with_echo_delay() {
 fn post_startup_rising_unqueued_samples_ramp_multiplicatively_under_20pct_loss() {
     let mut opt = UtilityOptimizer::new(0, 1300, 16);
     opt.observe_min_rtt(120_000.0);
-    opt.phase = OptPhase::Steady;
-    opt.has_bw_sample = true;
+    opt.pacing.phase = OptPhase::Steady;
+    opt.bw.has_bw_sample = true;
     opt.rtt_count = 10;
-    opt.bw_window = [0.0; 12];
+    opt.bw.bw_window = [0.0; 12];
     opt.push_bw_sample(1_500_000.0);
-    opt.g_max_bps = 1_500_000.0;
-    opt.smoothed_raw_rate_bps = 1_200_000.0;
-    opt.p_base = 0.20;
-    opt.p_slow = 0.20;
-    opt.p_fast = 0.20;
+    opt.bw.g_max_bps = 1_500_000.0;
+    opt.bw.smoothed_raw_rate_bps = 1_200_000.0;
+    opt.policer.p_base = 0.20;
+    opt.policer.p_slow = 0.20;
+    opt.policer.p_fast = 0.20;
     opt.y = 0.50;
-    opt.startup_min_loss = Some(0.0);
+    opt.policer.startup_min_loss = Some(0.0);
 
     let wire_capacity = 15_000_000.0;
     let mut sent = VecDeque::from(vec![opt.decision().pacing_rate_bps / 1.035; 2]);
@@ -2160,7 +2161,7 @@ fn constant_20pct_random_loss_does_not_lock_policer_wmax_and_releases_stale_caps
             ..window(rtt_ms, wire_bps * 0.80, lost, pkts - lost)
         });
     }
-    assert_eq!(opt.phase, OptPhase::Steady);
+    assert_eq!(opt.pacing.phase, OptPhase::Steady);
 
     for step in 0..30 {
         let dec = opt.on_observation(UtilityObservation {
@@ -2191,17 +2192,17 @@ fn constant_20pct_random_loss_does_not_lock_policer_wmax_and_releases_stale_caps
     );
 
     // A stale w_max_ratio + policer_bw_cap_bps with planned y > 0 must release under unqueued constant loss.
-    opt.w_max_ratio = Some(1.10);
-    opt.policer_bw_cap_bps = Some(12_500_000.0);
-    opt.policer_cap_rtts = 40;
-    opt.wmax_cap_rtts = 48;
-    opt.policer_cooldown = 4;
-    opt.p_base = 0.049;
-    opt.x = 1.00;
+    opt.policer.w_max_ratio = Some(1.10);
+    opt.policer.policer_bw_cap_bps = Some(12_500_000.0);
+    opt.policer.policer_cap_rtts = 40;
+    opt.policer.wmax_cap_rtts = 48;
+    opt.policer.policer_cooldown = 4;
+    opt.policer.p_base = 0.049;
+    opt.pacing.x = 1.00;
     opt.y = 0.35;
-    opt.probing_bw = false;
-    opt.probe_pending = 0;
-    opt.prev_rtt_x = 1.00;
+    opt.pacing.probing_bw = false;
+    opt.pacing.probe_pending = 0;
+    opt.policer.prev_rtt_x = 1.00;
     for _ in 0..4 {
         opt.on_observation(UtilityObservation {
             rtt_us: 121_000.0,
@@ -2223,17 +2224,17 @@ fn constant_20pct_random_loss_does_not_lock_policer_wmax_and_releases_stale_caps
     // Even on a quiet path without new cliffs, w_max_ratio expires after its bounded TTL.
     let mut ttl_opt = UtilityOptimizer::new(0, 1300, 16);
     ttl_opt.observe_min_rtt(120_000.0);
-    ttl_opt.phase = OptPhase::Steady;
-    ttl_opt.has_bw_sample = true;
+    ttl_opt.pacing.phase = OptPhase::Steady;
+    ttl_opt.bw.has_bw_sample = true;
     ttl_opt.rtt_count = 8;
     ttl_opt.push_bw_sample(10_000_000.0);
-    ttl_opt.g_max_bps = 10_000_000.0;
-    ttl_opt.w_max_ratio = Some(1.08);
-    ttl_opt.wmax_cap_rtts = 48;
+    ttl_opt.bw.g_max_bps = 10_000_000.0;
+    ttl_opt.policer.w_max_ratio = Some(1.08);
+    ttl_opt.policer.wmax_cap_rtts = 48;
     for _ in 0..50 {
-        ttl_opt.x = 1.00;
-        ttl_opt.probing_bw = false;
-        ttl_opt.probe_pending = 0;
+        ttl_opt.pacing.x = 1.00;
+        ttl_opt.pacing.probing_bw = false;
+        ttl_opt.pacing.probe_pending = 0;
         ttl_opt.on_observation(window(120.5, 9_900_000.0, 0, 180));
     }
     assert!(
@@ -2248,12 +2249,12 @@ fn sustained_real_queue_exits_cold_start_even_when_app_limited_and_high_srtt_cap
     opt.observe_min_rtt(120_000.0);
 
     // App-limited windows with no real queue must not grow x or cwnd.
-    opt.startup_cwnd_bytes = 256.0 * 1024.0;
+    opt.pacing.startup_cwnd_bytes = 256.0 * 1024.0;
     let before_app_lim = opt.decision();
     for _ in 0..4 {
         opt.set_interval_app_limited(true);
         let dec = opt.on_observation(window(120.5, 500_000.0, 0, 40));
-        assert_eq!(opt.phase, OptPhase::ColdStart);
+        assert_eq!(opt.pacing.phase, OptPhase::ColdStart);
         assert!(
             dec.cwnd_bytes <= before_app_lim.cwnd_bytes,
             "app-limited ColdStart window must not grow cwnd: {} > {}",
@@ -2279,11 +2280,11 @@ fn sustained_real_queue_exits_cold_start_even_when_app_limited_and_high_srtt_cap
         opt.on_observation(window(165.0, 12_000_000.0, 1, 99));
     }
     assert_eq!(
-        opt.phase,
+        opt.pacing.phase,
         OptPhase::Steady,
         "sustained real queueing must exit ColdStart even when app_limited"
     );
-    assert!(opt.has_bw_sample);
+    assert!(opt.bw.has_bw_sample);
     assert!(
         opt.bw_est_bps() >= 11_000_000.0 && opt.bw_est_bps() <= 13_500_000.0,
         "real queue exit must adopt delivery rate, got {}",
@@ -2334,7 +2335,7 @@ fn low_loss_lagged_fifo_steady_drain_does_not_underflow_and_20pct_stays_uncapped
             let lost = 200 * loss_pct / 100;
             opt.on_observation(window(rtt_ms, rate, lost, 200 - lost));
         }
-        assert_eq!(opt.phase, OptPhase::Steady);
+        assert_eq!(opt.pacing.phase, OptPhase::Steady);
 
         let init_dec = opt.decision();
         assert!(
@@ -2425,4 +2426,41 @@ fn low_loss_lagged_fifo_steady_drain_does_not_underflow_and_20pct_stays_uncapped
         "20% random loss bw_est_bps must compensate back near 12.5 MB/s, got {}",
         hi.bw_est_bps()
     );
+}
+
+#[test]
+fn steady_mid_random_loss_stays_compensated_and_unqueued_spsa_keeps_full_rate() {
+    const D0_US: f64 = 120_000.0;
+    const CAP_BPS: f64 = 12_500_000.0;
+
+    for loss_pct in [1u64, 5, 10] {
+        let mut opt = UtilityOptimizer::new(0, 1350, 16);
+        opt.observe_min_rtt(D0_US);
+        let phys_bps = CAP_BPS * (100 - loss_pct) as f64 / 100.0;
+        let lost = 200 * loss_pct / 100;
+        let recv = 200 - lost;
+        for rate in [3_000_000.0, 8_000_000.0, phys_bps, phys_bps, phys_bps] {
+            opt.on_observation(window(121.0, rate, lost, recv));
+        }
+        assert_eq!(opt.pacing.phase, OptPhase::Steady);
+
+        for step in 0..40 {
+            let rtt_ms = if step % 6 == 2 { 127.0 } else { 121.5 };
+            let dec = opt.on_observation(window(rtt_ms, phys_bps, lost, recv));
+            assert!(
+                dec.x >= 1.00,
+                "loss={loss_pct}% step={step}: unqueued dial=0 steady x must not dip below 1.00, got {}",
+                dec.x
+            );
+            assert!(
+                !opt.has_policer_cap() && !opt.has_wmax_cap(),
+                "loss={loss_pct}% step={step}: random loss must not lock policer/wmax"
+            );
+        }
+        assert!(
+            opt.bw_est_bps() >= CAP_BPS * 0.985,
+            "loss={loss_pct}%: steady bw_est_bps must compensate random loss back to capacity, got {}",
+            opt.bw_est_bps()
+        );
+    }
 }

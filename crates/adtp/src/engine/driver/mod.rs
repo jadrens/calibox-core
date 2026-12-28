@@ -2,6 +2,7 @@ mod paths;
 mod rx;
 mod shared;
 mod tx;
+mod tx_plan;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -920,26 +921,15 @@ impl ConnDriver {
         let pacer_waiting = self.path.pacer_deadline.is_some();
         let in_flight = self.path.arq.bytes_in_flight;
 
-        if let ModeController::Fec {
-            interval_hit_cwnd,
-            interval_hit_pacer,
-            interval_hit_fc,
-            interval_saw_app_starved,
-            ..
-        } = &mut self.path.ctrl
-        {
-            if fc_blocked {
-                *interval_hit_fc = true;
-            }
-            if pacer_waiting && (has_sendable || !self.path.pending_repairs.is_empty()) {
-                *interval_hit_pacer = true;
-            }
-            if in_flight >= cwnd && has_sendable {
-                *interval_hit_cwnd = true;
-            }
-            if !has_sendable && !fc_blocked && !pacer_waiting && in_flight < cwnd {
-                *interval_saw_app_starved = true;
-            }
+        if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
+            window.note_limits(
+                in_flight,
+                cwnd,
+                has_sendable,
+                !self.path.pending_repairs.is_empty(),
+                pacer_waiting,
+                fc_blocked,
+            );
         }
 
         let clearly_below_cwnd = in_flight.saturating_mul(4) < cwnd.saturating_mul(3);
@@ -2689,5 +2679,68 @@ mod tests {
                 "round {round}: cwnd must not grow while flow-control limited ({cwnd_now} > {cwnd_before})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tx_plan_prioritizes_control_and_avoids_retx_deadlock_under_contracted_cwnd() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut drv, _s_rx, _d_rx) = make_driver(
+            "198.51.100.55:443".parse().unwrap(),
+            Arc::new(PathProfileCache::default()),
+            AdtpMode::Fec,
+        );
+        let budget = drv.max_frame_budget();
+        let now = Instant::now();
+
+        let mut stream = drv.mux.open_stream();
+        stream.write_all(&vec![0x44; 16 * 1024]).await.unwrap();
+
+        // Inflate bytes_in_flight above cwnd to simulate a contracted congestion window.
+        let cwnd = drv.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
+        drv.path.arq.bytes_in_flight = cwnd + 32 * 1024;
+
+        // 1) Control frames must still leave immediately even when both cwnd and pacer block data.
+        drv.path.ctrl_queue.push_back(Frame::Ping);
+        let repair_wait = Some(now + Duration::from_millis(10));
+        let ctrl_plan = drv
+            .plan_next_tx_packet(0, budget, repair_wait, now)
+            .expect("control frame must bypass cwnd and pacer");
+        assert!(!ctrl_plan.has_data_frame);
+        assert!(!ctrl_plan.has_new_data);
+        assert!(drv.mux.has_sendable_data(0));
+
+        // 2) New stream data alone must stay blocked while bytes_in_flight >= cwnd.
+        assert!(drv.plan_next_tx_packet(0, budget, None, now).is_none());
+
+        // 3) Queued ARQ retransmissions must still drain (up to 4 packets/flush) without deadlocking,
+        //    while new stream data remains gated behind cwnd.
+        drv.retransmit_queue.push_back((
+            Frame::Stream {
+                stream_id: stream.stream_id(),
+                offset: 0,
+                fin: false,
+                data: Bytes::from_static(b"retx-payload"),
+            },
+            1,
+        ));
+        let retx_plan = drv
+            .plan_next_tx_packet(0, budget, None, now)
+            .expect("retransmit must bypass contracted cwnd when burst_sent < 4");
+        assert!(retx_plan.has_data_frame);
+        assert!(!retx_plan.has_new_data);
+        assert_eq!(retx_plan.packet.retx_gen, 1);
+
+        // Once burst_sent reaches 4 while bytes_in_flight >= cwnd, further retransmits wait.
+        drv.retransmit_queue.push_back((
+            Frame::Stream {
+                stream_id: stream.stream_id(),
+                offset: 12,
+                fin: false,
+                data: Bytes::from_static(b"retx-second"),
+            },
+            1,
+        ));
+        assert!(drv.plan_next_tx_packet(4, budget, None, now).is_none());
     }
 }

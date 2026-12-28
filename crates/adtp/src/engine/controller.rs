@@ -1,11 +1,12 @@
 use std::time::Duration;
 
-use crate::clock::Instant;
-
 use crate::cc::{CcStateSnapshot, CongestionController, build_cc};
+use crate::clock::Instant;
 use crate::config::{CcAlgo, FecPolicy};
 use crate::fec::{FecDecoder, FecEncoder};
 use crate::optimizer::UtilityOptimizer;
+
+use super::fec_window::FecWindow;
 
 /// Mode-Dedicated Controller (Compile-Time Isolation of FEC vs Retransmit).
 pub(super) enum ModeController {
@@ -14,30 +15,12 @@ pub(super) enum ModeController {
         optimizer: Box<UtilityOptimizer>,
         fec_enc: Box<FecEncoder>,
         fec_dec: Box<FecDecoder>,
+        window: FecWindow,
         fec_policy: FecPolicy,
         fec_max_window: u8,
         fec_fixed_redundancy_bps: u16,
         last_redundancy_bps: u16,
-        last_source_at: Option<Instant>,
-        last_delivery_at: Option<Instant>,
-        rtt_window_start: Instant,
-        interval_goodput_bytes: u64,
-        interval_delivery_bytes: u64,
-        interval_max_sampler_bps: u64,
-        interval_has_non_app_limited: bool,
-        interval_hit_cwnd: bool,
-        interval_hit_pacer: bool,
-        interval_hit_fc: bool,
-        interval_saw_app_starved: bool,
-        interval_sent_bytes: u64,
-        interval_phys_recv: u64,
-        interval_phys_lost: u64,
-        interval_burst_sum: f64,
-        interval_burst_cnt: u64,
-        interval_rank_deficit: u16,
         last_unrec_count: u64,
-        tx_src_pkts: u64,
-        tx_src_bytes: u64,
         selective_fec_budget_bytes: i64,
     },
     /// Explicit Retransmit Mode (`cid & 1 == 1`): zero FEC memory allocation; RACK-TLP + BBRv3/Copa.
@@ -62,7 +45,7 @@ impl ModeController {
         let init_bps = if fec_policy == FecPolicy::Fixed {
             fec_fixed_redundancy_bps
         } else {
-            0 // Mandatory zero-loss start: 0% redundancy until loss is observed
+            0
         };
         let mut fec_enc = Box::new(FecEncoder::new(fec_max_window, init_bps, simd));
         fec_enc.set_span(Duration::from_millis(150));
@@ -73,30 +56,12 @@ impl ModeController {
             optimizer,
             fec_enc,
             fec_dec,
+            window: FecWindow::new(now),
             fec_policy,
             fec_max_window,
             fec_fixed_redundancy_bps,
             last_redundancy_bps: init_bps,
-            last_source_at: None,
-            last_delivery_at: None,
-            rtt_window_start: now,
-            interval_goodput_bytes: 0,
-            interval_delivery_bytes: 0,
-            interval_max_sampler_bps: 0,
-            interval_has_non_app_limited: false,
-            interval_hit_cwnd: false,
-            interval_hit_pacer: false,
-            interval_hit_fc: false,
-            interval_saw_app_starved: false,
-            interval_sent_bytes: 0,
-            interval_phys_recv: 0,
-            interval_phys_lost: 0,
-            interval_burst_sum: 0.0,
-            interval_burst_cnt: 0,
-            interval_rank_deficit: 0,
             last_unrec_count: 0,
-            tx_src_pkts: 0,
-            tx_src_bytes: 0,
             selective_fec_budget_bytes: 3_000,
         }
     }

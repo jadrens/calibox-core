@@ -11,6 +11,7 @@
 mod connection;
 mod controller;
 mod driver;
+mod fec_window;
 mod handshake;
 mod listener;
 mod liveness;
