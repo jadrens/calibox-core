@@ -52,7 +52,7 @@ impl ConnDriver {
         } else {
             full_pn
         };
-        // Promote authenticated fallback peer immediately after short-packet open + CID match.
+
         self.rx_link.carrier.confirm_authenticated_peer(src);
 
         if !self.path.replay_win.is_acceptable(full_pn) {
@@ -106,6 +106,7 @@ impl ConnDriver {
         }
         self.last_activity = now;
         if !early {
+            self.rx_link.carrier.confirm_data(src, &pkt);
             // The client has completed the handshake.
             self.early_rx = None;
         }

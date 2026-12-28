@@ -153,7 +153,13 @@ fn message(ty: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// What Chrome sends in one of its extensions.
-fn extension(ty: u16, rng: &mut impl RngCore, sni: &str, hidden: &[u8]) -> Vec<u8> {
+fn extension(
+    ty: u16,
+    rng: &mut impl RngCore,
+    sni: &str,
+    hidden: &[u8],
+    initial_rtt: Option<u64>,
+) -> Vec<u8> {
     match ty {
         EXT_SERVER_NAME => server_name(sni),
         EXT_SUPPORTED_GROUPS => list16(&SUPPORTED_GROUPS),
@@ -163,7 +169,7 @@ fn extension(ty: u16, rng: &mut impl RngCore, sni: &str, hidden: &[u8]) -> Vec<u
         EXT_SUPPORTED_VERSIONS => vec![2, 3, 4],
         EXT_PSK_KEY_EXCHANGE_MODES => vec![1, 1],
         EXT_KEY_SHARE => key_shares(rng, hidden),
-        EXT_QUIC_TRANSPORT_PARAMETERS => transport_parameters_with_initial_rtt(None),
+        EXT_QUIC_TRANSPORT_PARAMETERS => transport_parameters_with_initial_rtt(initial_rtt),
         EXT_TRUST_ANCHORS => TRUST_ANCHORS_BODY.to_vec(),
         EXT_ENCRYPTED_CLIENT_HELLO => grease_ech(),
         _ => unreachable!("extension {ty} of the Chrome list has no body here"),
@@ -187,14 +193,7 @@ pub(super) fn client_hello(rng: &mut impl RngCore, sni: &str, form: Form) -> Vec
     };
     let mut extensions: Vec<_> = EXTENSIONS
         .into_iter()
-        .map(|ty| {
-            let body = if ty == EXT_QUIC_TRANSPORT_PARAMETERS {
-                transport_parameters_with_initial_rtt(initial_rtt)
-            } else {
-                extension(ty, rng, sni, hidden)
-            };
-            (ty, body)
-        })
+        .map(|ty| (ty, extension(ty, rng, sni, hidden, initial_rtt)))
         .collect();
     if matches!(form, Form::Resumed(_)) {
         extensions.push((EXT_EARLY_DATA, Vec::new()));

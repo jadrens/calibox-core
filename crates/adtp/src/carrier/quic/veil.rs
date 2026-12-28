@@ -146,11 +146,12 @@ impl Veil {
         &self,
         out: &mut Vec<u8>,
         dcid: &[u8],
+        binding: &[u8],
         note: &[u8],
         packet: &[u8],
         padding: usize,
     ) {
-        let sealed = self.tx.seal(&[], note, packet, padding);
+        let sealed = self.tx.seal(binding, note, packet, padding);
         let mask = self.tx.mask(&sealed);
         out.push(0x40 | (mask[0] ^ SEALED) & PROTECTED_BITS);
         out.extend_from_slice(dcid);
@@ -188,10 +189,7 @@ impl Veil {
                 }
                 Some(Short::Data(start..buf.len()))
             }
-            SEALED => {
-                let plain = self.rx.open(&[], &mut buf[start..])?;
-                Some(Short::Sealed(start + plain.start..start + plain.end))
-            }
+            SEALED => Some(Short::Sealed(start..buf.len())),
             _ => None,
         }
     }

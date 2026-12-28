@@ -391,7 +391,7 @@ impl Shared {
         }
         // CONNECTION_CLOSE without an error, so that the site does not wait for us.
         let scid = connection_ids_of(answers.first()?)?.1;
-        let close = initials.reply(scid, vec![0x1c, 0, 0, 0], &[]);
+        let close = initials.reply(scid, vec![0x1c, 0, 0, 0]);
         let _ = site.send(&close).await;
         Shape::read(&answers, &dcid)
     }

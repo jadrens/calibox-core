@@ -34,6 +34,11 @@ pub type CarrierFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Sen
 
 /// Unified outer packet carrier interface (ADTP v1 §3.4).
 pub trait PacketCarrier: Send + Sync {
+    /// Changes when a cached payload limit needs refreshing.
+    fn mtu_generation(&self) -> u64 {
+        0
+    }
+
     /// Maximum datagram payload size for this carrier (e.g. Chrome uplink cap 1250B).
     fn max_datagram_payload(&self, is_ipv6: bool) -> Option<usize> {
         let _ = is_ipv6;
@@ -104,6 +109,9 @@ pub trait PacketCarrier: Send + Sync {
     /// `ClientHello` or authenticated short packet), allowing fallback peer tables to
     /// promote `peer` out of unauthenticated pending slots.
     fn confirm_authenticated_peer(&self, _peer: SocketAddr) {}
+
+    /// A fresh 1-RTT packet passed authentication, replay and frame checks.
+    fn confirm_data(&self, _peer: SocketAddr, _packet: &[u8]) {}
 
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;

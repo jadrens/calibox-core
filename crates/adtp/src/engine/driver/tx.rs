@@ -516,7 +516,7 @@ impl ConnDriver {
                     let datagrams = self.datagrams_waiting();
                     let max_unprotected = self.max_frame_budget();
                     while datagrams && let Some(dg) = self.datagram_queue.front() {
-                        let need = 1 + 4 + dg.len();
+                        let need = 1 + crate::wire::varint_len(dg.len() as u64) + dg.len();
                         if need > max_unprotected {
                             self.datagram_queue.pop_front();
                             continue;
@@ -585,7 +585,8 @@ impl ConnDriver {
             };
             let protected = selective > 0
                 || (ack_eliciting
-                    && (self.protects() || (has_datagram && self.auto_fec_enabled())));
+                    && (self.protects() || (has_datagram && self.auto_fec_enabled()))
+                    && self.tx_plain_buf.len() <= self.protected_budget());
             if protected && let ModeController::Fec { fec_enc, .. } = &self.path.ctrl {
                 Frame::FecSource {
                     sn: fec_enc.next_sn(),

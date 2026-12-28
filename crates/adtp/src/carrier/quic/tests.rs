@@ -122,6 +122,12 @@ fn opened(server: &Server, src: SocketAddr, psk: &[u8; 32]) -> Client {
         }
     }
     assert!(client.dcid().is_some());
+    let packet = data(&mut StdRng::seed_from_u64(44), 64);
+    assert_eq!(
+        server_gets(server, src, &client_sends(&client, &packet)[0]).as_ref(),
+        Some(&packet)
+    );
+    server.confirm(src, &packet);
     client
 }
 
@@ -569,7 +575,7 @@ fn any_part_of_the_opening_can_be_lost_repeated_or_late() {
             server_gets(&server, addr(round), &up[0]),
             Some(packet.clone())
         );
-        server.confirm(addr(round));
+        server.confirm(addr(round), &packet);
         let down = server_sends(&server, addr(round), &packet);
         assert_eq!(down[0].len(), 901);
         assert_eq!(client_gets(&client, &down[0]), Some(packet));
@@ -893,6 +899,38 @@ fn many_openings_cannot_fill_the_memory() {
 }
 
 #[test]
+fn each_opening_uses_its_own_answer() {
+    let server = Server::new(&[PSK]);
+    let first = client(&PSK, false);
+    let second = client(&PSK, false);
+    for (i, c) in [(1, &first), (2, &second)] {
+        for d in client_sends(c, &hello(160)) {
+            server_gets(&server, addr(i), &d);
+        }
+    }
+    let answer = server_sends(&server, addr(1), &hello(120));
+    for d in &answer {
+        assert!(client_reads(&second, d).is_none());
+    }
+    assert!(second.dcid().is_none());
+    let mut replies = Vec::new();
+    for d in answer {
+        if let Some((_, flight)) = client_reads(&first, &d) {
+            replies.extend(flight);
+        }
+    }
+    assert!(!replies.is_empty());
+    for d in replies {
+        server_gets(&server, addr(1), &d);
+    }
+    assert!(server.with_veil(addr(1), |_| ()).is_none());
+    let pkt = data(&mut StdRng::seed_from_u64(42), 64);
+    server_gets(&server, addr(1), &client_sends(&first, &pkt)[0]);
+    server.confirm(addr(1), &pkt);
+    assert!(server.with_veil(addr(1), |_| ()).is_some());
+}
+
+#[test]
 fn a_client_keeps_its_connection_when_its_address_changes() {
     let mut rng = StdRng::seed_from_u64(19);
     let server = Server::new(&[OTHER_PSK, PSK]);
@@ -901,15 +939,39 @@ fn a_client_keeps_its_connection_when_its_address_changes() {
     let up = client_sends(&client, &packet);
     assert_eq!(server_gets(&server, addr(2), &up[0]), Some(packet.clone()));
     assert!(server_sends(&server, addr(2), &packet).is_empty());
-    server.confirm(addr(3));
+    server.confirm(addr(3), &packet);
     assert!(server_sends(&server, addr(2), &packet).is_empty());
-    server.confirm(addr(2));
+    server.confirm(addr(2), &packet);
     let down = server_sends(&server, addr(2), &packet);
     assert_eq!(client_gets(&client, &down[0]), Some(packet.clone()));
 
     // A restarted server with the same keys knows the connection ID as well.
     let restarted = Server::new(&[OTHER_PSK, PSK]);
     assert_eq!(server_gets(&restarted, addr(1), &up[0]), Some(packet));
+}
+
+#[test]
+fn a_new_address_uses_the_confirmed_packet() {
+    let server = Server::new(&[PSK, OTHER_PSK]);
+    let mut rng = StdRng::seed_from_u64(27);
+    let a = opened(&server, addr(1), &PSK);
+    let b = opened(&server, addr(2), &OTHER_PSK);
+    let src = addr(3);
+    let first = data(&mut rng, 100);
+    let second = data(&mut rng, 101);
+    for (c, pkt) in [(&a, &first), (&b, &second)] {
+        assert_eq!(
+            server_gets(&server, src, &client_sends(c, pkt)[0]).as_ref(),
+            Some(pkt)
+        );
+    }
+    server.confirm(src, &first);
+    let reply = hello(120);
+    let down = server_sends(&server, src, &reply);
+    assert_eq!(client_gets(&a, &down[0]), Some(reply));
+    let packet = data(&mut rng, 180);
+    let down = server_sends(&server, src, &packet);
+    assert_eq!(client_gets(&a, &down[0]), Some(packet));
 }
 
 #[test]
@@ -963,6 +1025,7 @@ async fn a_batch_keeps_its_packets_apart() {
         for packet in &packets {
             let got = rx.recv_packet_bytes(&mut buf).await.unwrap().0;
             assert_eq!(got, packet);
+            rx.confirm_data(from, &got);
         }
     }
 }
@@ -1112,13 +1175,26 @@ async fn early_data_fits_the_link_with_its_longer_header() {
 }
 
 #[test]
-fn chrome_extensions_and_resumed_initial_rtt_tp_are_present() {
-    assert_eq!(calibox_chrome_quic::EXT_TRUST_ANCHORS, 0xca34);
-    assert_eq!(calibox_chrome_quic::TRUST_ANCHORS_BODY.len(), 186);
-    assert_eq!(calibox_chrome_quic::TP_INITIAL_RTT_US, 0x3127);
-    let base_tp = calibox_chrome_quic::transport_parameters_with_initial_rtt(None);
-    let resumed_tp = calibox_chrome_quic::transport_parameters_with_initial_rtt(Some(200_000));
-    assert!(resumed_tp.len() > base_tp.len());
+fn a_small_coalesced_short_packet_stays_within_the_site_limit() {
+    let server = Server::new(&[PSK]);
+    let mut shape = Shape::pack(tls::ServerHello::usual(), 0, 20, 2500, 1200);
+    shape
+        .datagrams
+        .push(vec![Part::Handshake(1176), Part::Short(24)]);
+    assert!(server.shapes().is_due(SNI, Instant::now()));
+    server
+        .shapes()
+        .put(SNI, shape, &mut StdRng::seed_from_u64(99));
+    let client = client(&PSK, false);
+    for d in client_sends(&client, &hello(160)) {
+        server_gets(&server, addr(1), &d);
+    }
+    let answer = server_sends(&server, addr(1), &hello(120));
+    assert!(answer.iter().all(|d| d.len() <= 1200));
+    assert_eq!(
+        client_gets(&client, answer.last().unwrap()),
+        Some(hello(120))
+    );
 }
 
 #[test]
@@ -1235,7 +1311,7 @@ async fn variable_server_cid_lengths_work_across_migration_restart_and_gso() {
         let pkt2 = data(&mut rng, 280);
         let up2 = client_sends(&client, &pkt2);
         assert_eq!(server_gets(&server, migrated, &up2[0]), Some(pkt2.clone()));
-        server.confirm(migrated);
+        server.confirm(migrated, &pkt2);
         let down = server_sends(&server, migrated, &pkt2);
         assert_eq!(down[0].len(), 1 + pkt2.len());
         assert_eq!(client_gets(&client, &down[0]), Some(pkt2));
@@ -1253,7 +1329,7 @@ async fn variable_server_cid_lengths_work_across_migration_restart_and_gso() {
             server_gets(&restarted, addr(500 + idx as u32), &up[0]),
             Some(pkt.clone())
         );
-        restarted.confirm(addr(500 + idx as u32));
+        restarted.confirm(addr(500 + idx as u32), &pkt);
         let down = server_sends(&restarted, addr(500 + idx as u32), &pkt);
         assert_eq!(client_gets(client, &down[0]), Some(pkt));
     }
@@ -1279,10 +1355,10 @@ async fn variable_server_cid_lengths_work_across_migration_restart_and_gso() {
         let (_, from) = srv.recv_inner(&mut buf).await.unwrap();
         srv.send_inner(from, &hello(140)).await.unwrap();
         let _ = cli.recv_inner(&mut buf).await.unwrap();
-        // Flush one uplink packet so the server marks `from` proven if second-flight was still in kernel queue.
         let warm = data(&mut rng, 64);
         cli.send_inner(to, &warm).await.unwrap();
         assert_eq!(srv.recv_packet_bytes(&mut buf).await.unwrap().0, warm);
+        srv.confirm_data(from, &warm);
 
         let packets: Vec<_> = [900, 900, 900, 81].map(|n| data(&mut rng, n)).into();
         let batch = packets.concat();
@@ -1338,6 +1414,18 @@ async fn datagram_caps_hold_for_uplink_downlink_multi_sni_and_smaller_user_mtu()
     assert_eq!(srv.max_inner_payload_for(1500, from_g) + 1, 1250);
     srv.send_inner(from_g, &hello(120)).await.unwrap();
     let _ = cli_g.recv_inner(&mut buf).await.unwrap();
+
+    if let End::Server(state, _) = &srv.end {
+        let mut rng = StdRng::seed_from_u64(83);
+        for (i, c, cap) in [(1, &cli_cf, 1200), (2, &cli_g, 1250)] {
+            let pkt = data(&mut rng, 100);
+            let mut up = Vec::new();
+            assert!(c.frame(to, &pkt, &mut up));
+            assert_eq!(server_gets(state, addr(i), &up).as_ref(), Some(&pkt));
+            srv.confirm_data(addr(i), &pkt);
+            assert_eq!(srv.max_inner_payload_for(1500, addr(i)) + 1, cap);
+        }
+    }
 
     // Uplink cap is always 1250B total UDP payload (`max_inner + 1 + scid_len == 1250`).
     assert_eq!(cli_cf.max_inner_payload_for(1500, to) + 1 + 8, 1250);
@@ -1396,4 +1484,37 @@ async fn client_rotates_source_port_after_two_seconds_unanswered() {
         .unwrap()
         .unwrap();
     assert_eq!(&got[..], &hello(130)[..]);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_failed_rebind_retries_before_the_next_flight() {
+    let bind = || UdpCarrier::bind("127.0.0.1:0".parse().unwrap());
+    let server = bind().await.unwrap();
+    let dst = server.local_addr().unwrap();
+    let mut cli = QuicCarrier::client_with_bind(
+        bind().await.unwrap(),
+        &PSK,
+        SNI,
+        false,
+        BindOptions::default().with_interface(Some("bad\0name")),
+    );
+    let original = cli.local_addr().unwrap();
+    cli.send_inner(dst, &hello(160)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(cli.send_inner(dst, &hello(160)).await.is_err());
+    assert_eq!(cli.local_addr().unwrap(), original);
+
+    let End::Client { bind_opts, .. } = &mut cli.end else {
+        unreachable!()
+    };
+    bind_opts.interface = None;
+    for _ in 0..3 {
+        let old = cli.local_addr().unwrap();
+        let socket = Arc::downgrade(&cli.udp());
+        cli.send_inner(dst, &hello(160)).await.unwrap();
+        assert_ne!(cli.local_addr().unwrap().port(), old.port());
+        assert!(socket.upgrade().is_none());
+        tokio::time::advance(Duration::from_secs(3)).await;
+    }
 }

@@ -170,6 +170,8 @@ pub(super) struct Path {
     pub(super) batch_enabled: bool,
     pub(super) current_mtu: u16,
     pub(super) max_mtu: u16,
+    mtu_generation: Option<u64>,
+    pub(super) probe_ceiling: u16,
     /// Base MTU the path started with; PMTUD falls back to it on a suspected blackhole.
     pub(super) initial_mtu: u16,
     pub(super) mtu_blackhole_losses: u32,
@@ -214,6 +216,7 @@ impl Path {
         path_cache: Option<Arc<PathProfileCache>>,
         now: Instant,
     ) -> Box<Self> {
+        let mtu_generation = link.carrier.mtu_generation();
         let (initial_mtu, max_mtu) = mtu_range(cfg, &link);
         let mut ctrl = cfg.controller(initial_mtu, now);
         // Each mode uses its own history within the shared cache capacity.
@@ -295,6 +298,8 @@ impl Path {
             repair_stagger_at: None,
             current_mtu: initial_mtu,
             max_mtu,
+            mtu_generation: Some(mtu_generation),
+            probe_ceiling: u16::MAX,
             initial_mtu,
             mtu_blackhole_losses: 0,
             last_pmtud_probe: now,
@@ -452,17 +457,19 @@ impl Path {
         };
         let rtt = now.saturating_duration_since(probe.sent_at);
         let new_route = self.validated && self.stalled.is_some();
-        if (!self.validated || new_route) && probe.retries == 0 {
-            self.arq.rtt.update_at(rtt.as_micros() as u64, 0, now);
-        }
         let old = std::mem::replace(&mut self.link, probe.link);
         if self.validated {
             self.replaced.push((old, now + DRAIN));
         }
+        self.probe_ceiling = u16::MAX;
+        self.mtu_generation = Some(self.link.carrier.mtu_generation());
         if new_route {
             self.reset_route(cfg, now);
         } else {
-            self.sync_mtu(cfg);
+            self.refresh_mtu(cfg);
+        }
+        if (!self.validated || new_route) && probe.retries == 0 {
+            self.arq.rtt.update_at(rtt.as_micros() as u64, 0, now);
         }
         self.batch_enabled = self.link.carrier.supports_segments();
         self.validated = true;
@@ -587,10 +594,26 @@ impl Path {
         self.ctrl.cwnd_bytes().saturating_mul(1_000_000) / self.arq.rtt.srtt_us.max(1)
     }
 
-    /// Refresh MTU bounds when the carrier learns a tighter or updated datagram cap (e.g. target
-    /// site measurement completed or server connection ID length became known).
+    pub(super) fn move_peer(&mut self, peer: SocketAddr) {
+        self.link.peer = peer;
+        self.probe_ceiling = u16::MAX;
+        self.pmtud_probe_pn = None;
+        self.mtu_generation = None;
+    }
+
     pub(super) fn sync_mtu(&mut self, cfg: &PathConfig) -> bool {
+        let generation = Some(self.link.carrier.mtu_generation());
+        if self.mtu_generation == generation {
+            return false;
+        }
+        self.mtu_generation = generation;
+        self.refresh_mtu(cfg)
+    }
+
+    fn refresh_mtu(&mut self, cfg: &PathConfig) -> bool {
         let (initial, max) = mtu_range(cfg, &self.link);
+        let max = max.min(self.probe_ceiling);
+        let initial = initial.min(max);
         if (initial, max) == (self.initial_mtu, self.max_mtu) {
             return false;
         }

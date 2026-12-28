@@ -2,6 +2,7 @@
 //! packets of which size are in them. It is copied from the answers of the real site, or made up.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -286,6 +287,7 @@ struct Measured {
 
 /// The shapes by server name.
 pub(super) struct Shapes {
+    generation: AtomicU64,
     made_up: Arc<Pair>,
     measured: Mutex<HashMap<String, Measured>>,
 }
@@ -294,9 +296,18 @@ impl Shapes {
     pub(super) fn new(mut rng: StdRng) -> Self {
         let made_up = Shape::made_up(&mut rng);
         Self {
+            generation: AtomicU64::default(),
             made_up: Pair::new(made_up, &mut rng),
             measured: Mutex::default(),
         }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn get(&self, name: &str) -> Arc<Pair> {
@@ -328,6 +339,7 @@ impl Shapes {
         if let Some(entry) = self.measured.lock().unwrap().get_mut(name) {
             entry.pair = Some(Pair::new(shape, rng));
             entry.again = Instant::now() + MEASURE_AGAIN;
+            self.invalidate();
         }
     }
 }

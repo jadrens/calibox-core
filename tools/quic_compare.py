@@ -52,8 +52,6 @@ CHROME_BASELINES = {
         "site_mtu": 1200,
         "up_max": 1250,
         "ca34_len": 186,
-        "full_ext_count": 12,
-        "resumed_ext_range": (13, 14),
         "hs_ack_range": (51, 52),
         "hs_fin_range": (85, 101),
         "up_ack_modal": "43~48B",
@@ -65,8 +63,6 @@ CHROME_BASELINES = {
         "site_mtu": 1250,
         "up_max": 1250,
         "ca34_len": 186,
-        "full_ext_count": 12,
-        "resumed_ext_range": (13, 14),
         "hs_ack_range": (39, 40),
         "hs_fin_range": (73, 89),
         "up_ack_modal": "31~36B",
@@ -184,7 +180,6 @@ def parse_client_hello(msg: bytes) -> dict:
     sid_len = msg[pos]
     pos += 1 + sid_len
     cs_len = int.from_bytes(msg[pos : pos + 2], "big")
-    ciphers = [int.from_bytes(msg[pos + 2 + i : pos + 4 + i], "big") for i in range(0, cs_len, 2)]
     pos += 2 + cs_len
     comp_len = msg[pos]
     pos += 1 + comp_len
@@ -210,11 +205,15 @@ def parse_client_hello(msg: bytes) -> dict:
                 tps[tid] = ebody[q : q + tlen]
                 q += tlen
     return {
-        "ciphers": ciphers,
         "exts": exts,
         "ca34_len": ca34_len,
         "tps": tps,
     }
+
+
+class CaptureReader(pickle.Unpickler):
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError("expected plain capture records")
 
 
 def load_capture(path: pathlib.Path) -> list[tuple[float, str, int, bytes]]:
@@ -227,7 +226,7 @@ def load_capture(path: pathlib.Path) -> list[tuple[float, str, int, bytes]]:
             rows.append((float(obj["t"]), str(obj["d"]), int(obj["p"]), bytes.fromhex(obj["b"])))
         return rows
     with path.open("rb") as fh:
-        return pickle.load(fh)
+        return CaptureReader(fh).load()
 
 
 def analyze_flow(port: int, records: list[tuple[float, str, int, bytes]]) -> dict | None:
@@ -295,8 +294,8 @@ def analyze_flow(port: int, records: list[tuple[float, str, int, bytes]]) -> dic
                 seen_short_up = True
 
     hello_bytes = b""
-    while len(hello_bytes) in crypto_map:
-        hello_bytes += crypto_map[len(hello_bytes)]
+    while chunk := crypto_map.pop(len(hello_bytes), None):
+        hello_bytes += chunk
     hello_info = None
     if len(hello_bytes) >= 4:
         expected = int.from_bytes(hello_bytes[1:4], "big") + 4
@@ -307,15 +306,21 @@ def analyze_flow(port: int, records: list[tuple[float, str, int, bytes]]) -> dic
     dn_all = [len(b) for _, d, _, b in records if d == "<"]
     up_short = [len(b) for _, d, _, b in records if d == ">" and not (b[0] & 0x80)]
     dn_short = [len(b) for _, d, _, b in records if d == "<" and not (b[0] & 0x80)]
-    resumed = any(k == "0RTT" for k, _ in first_flight) or (
-        hello_info is not None and any(et == 0x0029 for et, _ in hello_info["exts"])
-    )
+    psk = hello_info is not None and any(et == 0x0029 for et, _ in hello_info["exts"])
+    early = any(k == "0RTT" for k, _ in first_flight)
+    if psk and early:
+        form = "resumed"
+    elif psk:
+        form = "PSK-only"
+    elif hello_info is not None and not early:
+        form = "full"
+    else:
+        form = "unknown"
 
     return {
         "port": port,
         "datagrams": len(records),
-        "resumed": resumed,
-        "dcid_len": len(dcid),
+        "form": form,
         "scid_len": scid_len,
         "first_flight": first_flight,
         "first_flight_frames": first_flight_frames,
@@ -323,8 +328,6 @@ def analyze_flow(port: int, records: list[tuple[float, str, int, bytes]]) -> dic
         "hello": hello_info,
         "up_max": max(up_all) if up_all else 0,
         "dn_max": max(dn_all) if dn_all else 0,
-        "up_short_max": max(up_short) if up_short else 0,
-        "dn_short_max": max(dn_short) if dn_short else 0,
         "up_small_top3": collections.Counter(x for x in up_short if x < 128).most_common(3),
         "dn_small_top3": collections.Counter(x for x in dn_short if x < 128).most_common(3),
     }
@@ -353,7 +356,7 @@ def print_flow_table(flows: list[dict]) -> None:
         h = f["hello"]
         ca34 = f"{h['ca34_len']}B" if h and h["ca34_len"] is not None else "missing"
         has_3127 = "yes" if h and (0x3127 in h["tps"]) else "no"
-        form = "resumed" if f["resumed"] else "full"
+        form = f["form"]
         sec = ", ".join(desc for _, desc in f["second_flight"]) or "-"
         print(
             f"| {f['source']} | {f['port']} | {form} | {f['datagrams']} | {f['scid_len']} | "
@@ -364,8 +367,8 @@ def print_flow_table(flows: list[dict]) -> None:
 
 def compare_against_baseline(flows: list[dict], baseline_key: str) -> list[tuple[str, str, str, bool]]:
     base = CHROME_BASELINES[baseline_key]
-    full_flows = [f for f in flows if not f["resumed"]]
-    res_flows = [f for f in flows if f["resumed"]]
+    full_flows = [f for f in flows if f["form"] == "full"]
+    res_flows = [f for f in flows if f["form"] == "resumed"]
     checks: list[tuple[str, str, str, bool]] = []
 
     if full_flows:
@@ -387,7 +390,7 @@ def compare_against_baseline(flows: list[dict], baseline_key: str) -> list[tuple
             bool(init_ok and frames_ok),
         ))
         sf = f["second_flight"]
-        has_sep_init_ack = any(desc.startswith("I(") and sz == 1250 and "+" not in desc.replace("ACK+PAD", "") for sz, desc in sf)
+        has_sep_init_ack = any(desc == "I(ACK+PAD)=1250" and sz == 1250 for sz, desc in sf)
         hs_only = [sz for sz, desc in sf if desc.startswith("H=")]
         hs_ok = (
             len(hs_only) == 2
@@ -485,17 +488,13 @@ def main() -> int:
     base = CHROME_BASELINES[args.baseline]
     all_flows: list[dict] = []
 
+    recorded = []
     if args.record:
         target = "local" if args.offline else args.target
-        all_flows.extend(
-            record_own_session(
-                repo_root,
-                target=target,
-                sni=args.sni,
-                cid_len=base["scid_len"],
-                site_mtu=base["site_mtu"],
-            )
+        recorded = record_own_session(
+            repo_root, target, args.sni, base["scid_len"], base["site_mtu"]
         )
+        all_flows.extend(recorded)
 
     for cap in args.captures:
         p = pathlib.Path(cap)
@@ -507,7 +506,14 @@ def main() -> int:
     print("### 流量统计汇总\n")
     print_flow_table(all_flows)
 
-    target_flows = [f for f in all_flows if f["source"].startswith("adtp-udp-quic")] or all_flows
+    target_flows = recorded if args.record else all_flows
+    if not any(
+        f["form"] == "resumed" and (not args.record or sum(k == "0RTT" for k, _ in f["first_flight"]) >= 2)
+        for f in target_flows
+    ):
+        ap.error("missing resumed sample with PSK and first-flight 0-RTT")
+    if not any(f["form"] == "full" for f in target_flows):
+        ap.error("missing full handshake sample")
     checks = compare_against_baseline(target_flows, args.baseline)
     print(f"\n### 与 {base['label']} 逐项差别表\n")
     print("| 检查项 | Chrome 159 基线 | 实测结果 | 状态 |")

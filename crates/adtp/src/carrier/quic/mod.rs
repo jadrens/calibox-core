@@ -42,9 +42,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::ops::{Deref, Range};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use bytes::{Buf, Bytes};
 use calibox_chrome_quic::INITIAL_PACKET_SIZE;
@@ -249,7 +249,6 @@ fn is_data(packet: &[u8]) -> bool {
 enum End {
     Client {
         state: client::Client,
-        bind_ip: IpAddr,
         bind_opts: BindOptions,
     },
     /// Without a relay, strangers get no answer.
@@ -258,9 +257,8 @@ enum End {
 
 /// UDP carrier whose datagrams form QUIC connections, one for each path.
 pub struct QuicCarrier {
-    udp: RwLock<Arc<UdpCarrier>>,
+    fixed: OnceLock<Arc<UdpCarrier>>,
     udp_tx: watch::Sender<Arc<UdpCarrier>>,
-    udp_rx: watch::Receiver<Arc<UdpCarrier>>,
     end: End,
 }
 
@@ -298,18 +296,11 @@ impl QuicCarrier {
         zero_rtt: bool,
         bind_opts: BindOptions,
     ) -> Self {
-        let bind_ip = udp
-            .local_addr()
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-        let udp = Arc::new(udp);
-        let (udp_tx, udp_rx) = watch::channel(Arc::clone(&udp));
         Self {
-            udp: RwLock::new(udp),
-            udp_tx,
-            udp_rx,
+            fixed: OnceLock::new(),
+            udp_tx: watch::channel(Arc::new(udp)).0,
             end: End::Client {
                 state: client::Client::new(psk, sni, zero_rtt),
-                bind_ip,
                 bind_opts,
             },
         }
@@ -337,38 +328,29 @@ impl QuicCarrier {
         {
             relay.measure(name.to_owned(), Arc::clone(server.shapes()));
         }
-        let (udp_tx, udp_rx) = watch::channel(Arc::clone(&udp));
         Ok(Self {
-            udp: RwLock::new(udp),
-            udp_tx,
-            udp_rx,
+            fixed: OnceLock::from(Arc::clone(&udp)),
+            udp_tx: watch::channel(udp).0,
             end: End::Server(server, relay),
         })
     }
 
     #[inline]
     pub(super) fn udp(&self) -> Arc<UdpCarrier> {
-        self.udp.read().unwrap().clone()
+        self.fixed
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.udp_tx.borrow().clone())
     }
 
-    /// Bind a fresh UDP socket on a new ephemeral source port (applying `BindOptions` and Android
-    /// `protect`) before dropping the previous socket so the kernel never reuses the old port.
-    fn rotate_client_socket(&self) -> io::Result<Arc<UdpCarrier>> {
-        let End::Client {
-            bind_ip, bind_opts, ..
-        } = &self.end
-        else {
-            return Ok(self.udp());
-        };
-        let old = self.udp();
-        let raw = UdpCarrier::open_socket(SocketAddr::new(*bind_ip, 0), bind_opts)?;
-        let next = Arc::new(UdpCarrier::from_socket(tokio::net::UdpSocket::from_std(
-            raw.into(),
-        )?));
-        *self.udp.write().unwrap() = Arc::clone(&next);
-        let _ = self.udp_tx.send_replace(Arc::clone(&next));
-        drop(old);
-        Ok(next)
+    fn rotate_client_socket(&self, bind: &BindOptions) -> io::Result<()> {
+        let mut addr = self.udp().local_addr()?;
+        addr.set_port(0);
+        let raw = UdpCarrier::open_socket(addr, bind)?;
+        let socket = tokio::net::UdpSocket::from_std(raw.into())?;
+        self.udp_tx
+            .send_replace(Arc::new(UdpCarrier::from_socket(socket)));
+        Ok(())
     }
 
     /// Bytes in front of every data packet.
@@ -386,17 +368,13 @@ impl QuicCarrier {
         }
     }
 
-    fn open_with(&self, dst: SocketAddr, packet: &[u8]) -> (Vec<Vec<u8>>, bool) {
-        match &self.end {
-            End::Client { state, .. } => state.open_with_status(dst.ip(), packet, Instant::now()),
-            End::Server(server, _) => (server.open_with(dst, packet), false),
-        }
-    }
-
     fn accept(&self, buf: &mut [u8], src: SocketAddr) -> Option<Range<usize>> {
         match &self.end {
             End::Client { state, .. } => {
                 let (packet, replies) = state.accept(buf, src.ip())?;
+                if self.fixed.get().is_none() && state.dcid().is_some() {
+                    self.fixed.get_or_init(|| self.udp_tx.borrow().clone());
+                }
                 self.reply(src, &replies);
                 packet
             }
@@ -425,6 +403,9 @@ impl QuicCarrier {
     }
 
     fn reply(&self, dst: SocketAddr, datagrams: &[Vec<u8>]) {
+        if datagrams.is_empty() {
+            return;
+        }
         let udp = self.udp();
         for datagram in datagrams {
             let _ = udp.try_send_inner(dst, datagram);
@@ -458,6 +439,13 @@ impl QuicCarrier {
 }
 
 impl PacketCarrier for QuicCarrier {
+    fn mtu_generation(&self) -> u64 {
+        match &self.end {
+            End::Client { state, .. } => u64::from(state.dcid().is_some()),
+            End::Server(server, _) => server.shapes().generation(),
+        }
+    }
+
     fn max_datagram_payload(&self, _is_ipv6: bool) -> Option<usize> {
         match &self.end {
             End::Client { .. } => Some(usize::from(INITIAL_PACKET_SIZE)),
@@ -537,9 +525,9 @@ impl PacketCarrier for QuicCarrier {
             .then(|| room.saturating_sub(overhead))
     }
 
-    fn confirm_authenticated_peer(&self, peer: SocketAddr) {
+    fn confirm_data(&self, peer: SocketAddr, packet: &[u8]) {
         if let End::Server(server, _) = &self.end {
-            server.confirm(peer);
+            server.confirm(peer, packet);
         }
     }
 
@@ -549,12 +537,15 @@ impl PacketCarrier for QuicCarrier {
             if self.frame(dst, packet, &mut out) {
                 return self.udp().send_inner(dst, &out).await;
             }
-            let (datagrams, rotate_port) = self.open_with(dst, packet);
-            let udp = if rotate_port {
-                self.rotate_client_socket()?
-            } else {
-                self.udp()
+            let datagrams = match &self.end {
+                End::Client { state, bind_opts } => {
+                    state.open_with_rebind(dst.ip(), packet, Instant::now(), || {
+                        self.rotate_client_socket(bind_opts)
+                    })?
+                }
+                End::Server(server, _) => server.open_with(dst, packet),
             };
+            let udp = self.udp();
             for datagram in datagrams {
                 udp.send_inner(dst, &datagram).await?;
             }
@@ -564,26 +555,10 @@ impl PacketCarrier for QuicCarrier {
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
         Box::pin(async move {
-            let mut rx = self.udp_rx.clone();
-            loop {
-                let udp = rx.borrow_and_update().clone();
-                if let Some((packet, src)) = udp.try_recv_packet_bytes() {
-                    let n = packet.len().min(buf.len());
-                    buf[..n].copy_from_slice(&packet[..n]);
-                    return Ok((n, src));
-                }
-                let got = tokio::select! {
-                    biased;
-                    Ok(()) = rx.changed() => continue,
-                    got = udp.inner_socket().recv_from(buf) => got,
-                };
-                let (n, src) = got?;
-                if let Some(packet) = self.accept(&mut buf[..n], src) {
-                    let len = packet.len();
-                    buf.copy_within(packet, 0);
-                    return Ok((len, src));
-                }
-            }
+            let (packet, src) = self.recv_packet_bytes(buf).await?;
+            let n = packet.len().min(buf.len());
+            buf[..n].copy_from_slice(&packet[..n]);
+            Ok((n, src))
         })
     }
 
@@ -596,24 +571,27 @@ impl PacketCarrier for QuicCarrier {
         _buf: &'a mut [u8],
     ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
         Box::pin(async move {
-            let mut rx = self.udp_rx.clone();
+            let take = |datagram: &[u8], src, slab: &mut bytes::BytesMut| {
+                slab.extend_from_slice(datagram);
+                let Some(packet) = self.accept(&mut slab[..], src) else {
+                    slab.clear();
+                    return None;
+                };
+                slab.truncate(packet.end);
+                slab.advance(packet.start);
+                Some(slab.split().freeze())
+            };
+            if let Some(udp) = self.fixed.get() {
+                return udp.recv_batch(take).await;
+            }
+            let mut rx = self.udp_tx.subscribe();
             loop {
                 let udp = rx.borrow_and_update().clone();
-                let got = tokio::select! {
+                tokio::select! {
                     biased;
                     Ok(()) = rx.changed() => continue,
-                    got = udp.recv_batch(|datagram, src, slab| {
-                        slab.extend_from_slice(datagram);
-                        let Some(packet) = self.accept(&mut slab[..], src) else {
-                            slab.clear();
-                            return None;
-                        };
-                        slab.truncate(packet.end);
-                        slab.advance(packet.start);
-                        Some(slab.split().freeze())
-                    }) => got,
-                };
-                return got;
+                    got = udp.recv_batch(take) => return got,
+                }
             }
         })
     }

@@ -144,6 +144,7 @@ async fn record_and_verify_quic_disguise() {
         cipher: CipherSuite::ChaCha20Poly1305,
         mode: AdtpMode::Fec,
         target: Some(target),
+        replay_window_ms: 300,
         ..Default::default()
     };
     let listener = AdtpListener::bind(server_cfg).await.unwrap();
@@ -153,12 +154,12 @@ async fn record_and_verify_quic_disguise() {
             tokio::spawn(async move {
                 while let Ok(mut stream) = conn.accept_stream().await {
                     let mut req = Vec::new();
-                    let _ = stream.read_to_end(&mut req).await;
-                    let reply_len = req
-                        .get(..4)
-                        .and_then(|h| <[u8; 4]>::try_from(h).ok())
-                        .map(u32::from_be_bytes)
-                        .unwrap_or(req.len() as u32) as usize;
+                    stream.read_to_end(&mut req).await.unwrap();
+                    let reply_len = match req.len() {
+                        200_000 => 240_000usize,
+                        120_000 => 150_000,
+                        _ => panic!("unexpected upload length {}", req.len()),
+                    };
                     let reply: Vec<u8> = (0..reply_len)
                         .map(|i| (i.wrapping_mul(131).wrapping_add(17)) as u8)
                         .collect();
@@ -170,7 +171,7 @@ async fn record_and_verify_quic_disguise() {
     });
 
     // Wait briefly so initial target measurement finishes when target has a hostname.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
 
     let front = Arc::new(UdpSocket::bind(LOCAL).await.unwrap());
     let forwarder_addr = front.local_addr().unwrap();
@@ -199,7 +200,13 @@ async fn record_and_verify_quic_disguise() {
                     let log_rx = Arc::clone(&log);
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65_535];
+                        // Give early writes one simulated RTT before delivering the first reply.
+                        let mut first = true;
                         while let Ok(m) = sock_rx.recv(&mut rbuf).await {
+                            if first {
+                                first = false;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                             let t = started.elapsed().as_secs_f64();
                             log_rx.lock().unwrap().push((
                                 t,
@@ -235,9 +242,9 @@ async fn record_and_verify_quic_disguise() {
             .unwrap()
             .unwrap();
         let mut stream = conn.open_stream().await.unwrap();
-        let mut upload = Vec::with_capacity(200_000);
-        upload.extend_from_slice(&(240_000u32).to_be_bytes());
-        upload.extend((4..200_000u32).map(|i| (i.wrapping_mul(73) >> 2) as u8));
+        let upload: Vec<_> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(73) >> 2) as u8)
+            .collect();
         stream.write_all(&upload).await.unwrap();
         stream.shutdown().await.unwrap();
         let mut down = Vec::new();
@@ -257,9 +264,12 @@ async fn record_and_verify_quic_disguise() {
         let pool = AdtpClientPool::new(base_client).unwrap();
         let stream = pool.open_stream().await.unwrap();
         let mut stream = stream.early_gate().watch(stream);
-        let mut upload = Vec::with_capacity(120_000);
-        upload.extend_from_slice(&(150_000u32).to_be_bytes());
-        upload.extend((4..120_000u32).map(|i| (i.wrapping_mul(41) >> 1) as u8));
+        let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
+        hello.resize(1792, 5);
+        stream.write_all(&hello).await.unwrap();
+        let upload: Vec<_> = (1792..120_000u32)
+            .map(|i| (i.wrapping_mul(41) >> 1) as u8)
+            .collect();
         stream.write_all(&upload).await.unwrap();
         stream.shutdown().await.unwrap();
         let mut down = Vec::new();
