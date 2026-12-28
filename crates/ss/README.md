@@ -44,7 +44,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   - **ADTP 加密（`cipher`）**：默认 `none`（避免与 SS/SS2022 双重加密，零 AEAD/16B Tag 开销）；可选标准 `auto` / `chacha20-poly1305` / `aes-128-gcm`，以及面向弱 CPU 的轻量套件 `auto-fast` / `chacha8-poly1305` / `chacha12-poly1305` / `chacha8-lite`（开启加密时必须配置 `psk`/`psks`）。
   - **传输模式（`mode`）与旋钮（`dial`）**：`fec`（默认，纠错模式，`dial` 范围 `-100..=100` 默认 `0`）或 `retransmit`（纯重传模式，零 FEC 内存开销，可配置 `congestion.algo`: `auto` / `bbr3` / `copa` / `brutal` / `brutal-guarded`）。
   - **多流、连接池与节点级 `perf`**：`max-streams`（默认 `256`）、`max-pool-connections`（出站默认 `1`）、`path-cache-capacity` / `path-cache-ttl-secs`，以及按字段继承覆盖全局 `perf` 的节点级 `transport.config.perf`。
-  - **UDP over ADTP**：出站开启 `allow-udp: true` 时默认自动启用 UoT v2 复用 ADTP 流转发 UDP。
+  - **UDP over ADTP**：出站开启 `allow-udp: true` 时默认直接走带自动 MTU 分片的原生 ADTP Datagram 转发 UDP；显式启用 `udp-over-tcp` 时走 ADTP 流内的 UoT。
 
 ### 其他可选扩展字段
 
@@ -54,7 +54,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 出站 `Proxy` 另支持 UDP-over-TCP（SagerNet UoT v1/v2）：
 
 - `udp-over-tcp`：默认关闭；支持 `true`/`false`、版本号 `1`/`2`，或对象 `{"enabled": true, "version": 2}`。
-- `udp-over-tcp-version`（可选 `1` 或 `2`，默认 `2`）：与布尔形式 `udp-over-tcp: true` 配合使用。
+- `udp-over-tcp-version`（可选 `1` 或 `2`，默认 `2`）：优先于 `udp-over-tcp` 中的版本；未启用 `udp-over-tcp` 时不生效。
 - 入站启用 `allow-udp: true` 时自动识别 UoT v1（`sp.udp-over-tcp.arpa:0`）和 v2（`sp.v2.udp-over-tcp.arpa:0`）魔术地址并按包转发，无需额外开关。
 
 入站 `Inbound` 示例（外层类型 `ss`）
