@@ -4,6 +4,7 @@ use crate::{
     flows::{Counts, Flows, Ingress, Way},
     frame::Id,
     link::Queue,
+    networks,
     nft::Rules,
     sysctl::Forwarding,
 };
@@ -13,7 +14,7 @@ use calibox_wireguard::nat::{self, Side};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Weak},
 };
@@ -206,6 +207,9 @@ pub(crate) struct Gateway {
 /// configuration, so that clients can go on with their connections.
 static GATEWAYS: Mutex<Vec<(Vec<IpNet>, Weak<Gateway>)>> = Mutex::new(Vec::new());
 
+/// The names of all interfaces that this program has opened.
+static NAMES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 fn free_name() -> Result<String> {
     // Unlike /sys, this always shows the network namespace of the program itself.
     let interfaces = std::fs::read_to_string("/proc/self/net/dev")?;
@@ -236,7 +240,9 @@ impl Gateway {
 
     fn open(nets: &[IpNet]) -> Result<Self> {
         let pool = Pool::new(nets)?;
+        networks::check(nets, &NAMES.lock())?;
         let name = free_name()?;
+        NAMES.lock().insert(name.clone());
         let mut builder = DeviceBuilder::new().name(&name).mtu(MTU).enable(true);
         for net in nets {
             builder = match net {

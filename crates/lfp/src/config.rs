@@ -70,6 +70,12 @@ impl InboundConfig {
             let bits = net.max_prefix_len() - net.prefix_len();
             ensure!(bits >= 2, "pool: {net} is too small");
             ensure!(*net == net.trunc(), "pool: {net} is not a network");
+            ensure!(net.prefix_len() >= 8, "pool: {net} is too large");
+            let ip = net.network();
+            ensure!(
+                !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
+                "pool: {net} cannot be used for tunnels"
+            );
         }
         Ok(())
     }
@@ -140,6 +146,7 @@ mod tests {
         inbound("unsent-buffer", json!("4KiB")).unwrap();
         inbound("pool", json!(["10.0.0.0/30"])).unwrap();
         inbound("pool", json!(["10.0.0.0/8", "fd00::/64"])).unwrap();
+        inbound("pool", json!(["10.0.0.0/8", "fd00::/8"])).unwrap();
         for (field, value) in [
             ("users", json!([])),
             ("unsent-buffer", json!(48)),
@@ -148,6 +155,12 @@ mod tests {
             ("pool", json!([])),
             ("pool", json!(["10.0.0.0/31"])),
             ("pool", json!(["10.0.0.1/24"])),
+            ("pool", json!(["0.0.0.0/0"])),
+            ("pool", json!(["0.0.0.0/8"])),
+            ("pool", json!(["128.0.0.0/1"])),
+            ("pool", json!(["127.0.0.0/8"])),
+            ("pool", json!(["224.0.0.0/8"])),
+            ("pool", json!(["10.0.0.0/24", "::/0"])),
             ("pool", json!(["fd00::/64"])),
             ("pool", json!(["10.0.0.0/24", "10.1.0.0/24"])),
             ("invalid-user", json!("fallback")),

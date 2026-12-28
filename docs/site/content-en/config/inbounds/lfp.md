@@ -83,7 +83,7 @@ The transport and its settings. Required. It can be `reality`, `tls`, `ws`, `wss
 
 **`pool`**: `list of strings`
 
-Private networks for the tunnels. Defaults to `[10.213.0.0/16]`. Takes one IPv4 network and at most one IPv6 network. They must not overlap with networks of the server.
+Private networks for the tunnels. Defaults to `[10.213.0.0/16]`. Takes one IPv4 network and at most one IPv6 network. They must not overlap with networks that the server is directly connected to, or the inbound does not start. The prefix length must be at least `8`.
 
 For IPv6, add an IPv6 network, for example `[10.213.0.0/16, 'fd00:10::/64']`. The server needs IPv6 access itself. This also turns on IPv6 forwarding, and changes `accept_ra` from `1` to `2` so that the server does not lose its own IPv6 address.
 

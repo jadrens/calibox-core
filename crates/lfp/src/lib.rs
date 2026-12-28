@@ -11,6 +11,8 @@ mod gateway;
 mod inbound;
 mod link;
 #[cfg(target_os = "linux")]
+mod networks;
+#[cfg(target_os = "linux")]
 mod nft;
 mod outbound;
 #[cfg(target_os = "linux")]
