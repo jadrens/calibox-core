@@ -100,6 +100,7 @@ impl UtilityOptimizer {
         self.wmax_cap_rtts = if profile.w_max_ratio.is_some() { 48 } else { 0 };
         self.steady_grow_rtts = 0;
         self.below_cap_loss_rtts = 0;
+        self.cold_start_q_rtts = 0;
         self.overload_slope = profile.overload_slope.max(0.0);
         self.p_base = profile.p_base.clamp(0.0, 0.45);
         self.l_burst = profile.l_burst.clamp(1.0, 8.0);
@@ -181,6 +182,7 @@ impl UtilityOptimizer {
         }
         // Apply the same sub-RTT pressure signal as BBR3. A full window can
         // arrive too late to prevent the next burst from overflowing a FIFO.
+        self.latest_startup_rtt_us = rtt_us as f64;
         self.startup_queued =
             rtt_us as f64 - self.d0_us > (self.d0_us / 16.0).clamp(4_000.0, 10_000.0);
         let Some(train) = &mut self.resume_train else {
@@ -282,7 +284,16 @@ impl UtilityOptimizer {
     /// Offline discrete-RTT simulators that never call this method remain purely `x * BDP` driven.
     pub fn on_ack_progress(&mut self, acked_bytes: u64) {
         if self.phase == OptPhase::ColdStart && acked_bytes > 0 {
-            if self.startup_queued && self.has_bw_sample && !self.resuming_from_cache {
+            let high_srtt = self.has_min_rtt
+                && (self.latest_srtt_us >= self.d0_us * 2.0
+                    || self.latest_startup_rtt_us >= self.d0_us * 2.0);
+            let severe_startup_queue = self.startup_queued
+                && !self.resuming_from_cache
+                && self.latest_startup_rtt_us > self.d0_us + (self.d0_us * 0.25).max(15_000.0);
+            if high_srtt
+                || severe_startup_queue
+                || (self.startup_queued && self.has_bw_sample && !self.resuming_from_cache)
+            {
                 return;
             }
             let base = self.startup_cwnd_bytes.max(self.initial_window());
@@ -308,9 +319,13 @@ impl UtilityOptimizer {
                 self.startup_growth_gain
             };
             let growth = (acked_bytes as f64) * gain;
-            let cap = if self.has_bw_sample {
+            let cap = if self.has_bw_sample
+                && (self.startup_queued
+                    || self.cold_start_plateau > 0
+                    || (self.has_min_rtt && self.latest_srtt_us > self.d0_us * 1.25))
+            {
                 let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
-                (bdp_bytes * (1.0 + self.startup_growth_gain + 0.25 * dial_pos))
+                (bdp_bytes * (1.0 + self.startup_growth_gain + 0.25 * dial_pos).min(3.5))
                     .clamp(self.initial_window() * 4.0, MAX_CWND_BYTES)
             } else {
                 MAX_CWND_BYTES
@@ -382,8 +397,7 @@ impl UtilityOptimizer {
         self.p_slow = (0.85 * self.p_slow + 0.15 * loss_sample).max(self.p_slow);
         // Only attribute sub-RTT loss to baseline wireless `p_base` in Steady state below BDP
         // when neither the current nor previous RTT was an active probe/ColdStart push.
-        let wire_load = self.x * (1.0 + self.y);
-        if self.phase == OptPhase::Steady && wire_load <= 1.05 && !recent_overpush {
+        if self.phase == OptPhase::Steady && self.x <= 1.05 && !recent_overpush {
             self.p_base = (0.80 * self.p_base + 0.20 * loss_sample).max(self.p_base);
         }
         let b = burst_len.clamp(1.0, 8.0);
@@ -445,9 +459,17 @@ impl UtilityOptimizer {
         } else {
             let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
             if self.phase == OptPhase::ColdStart {
-                let cwnd_f = (self.x * bdp_bytes)
+                let mut cwnd_f = (self.x * bdp_bytes)
                     .max(self.startup_cwnd_bytes)
                     .clamp(min_cwnd, MAX_CWND_BYTES);
+                if self.startup_queued
+                    || self.cold_start_plateau > 0
+                    || (self.has_min_rtt && self.latest_srtt_us > self.d0_us * 1.25)
+                {
+                    let cwnd_cap =
+                        (bdp_bytes * 3.5).clamp(self.initial_window() * 4.0, MAX_CWND_BYTES);
+                    cwnd_f = cwnd_f.min(cwnd_cap);
+                }
                 let rtt_s = (self.d0_us / 1_000_000.0).max(0.002);
                 let cwnd_rate = cwnd_f / rtt_s;
                 let loss_active =
@@ -487,13 +509,20 @@ impl UtilityOptimizer {
             } else {
                 // Pacer enforces the exact L2-compensated wire rate `x * bw_est_bps`; give `cwnd`
                 // a BBRv3-style 2.25x BDP cushion (2.5x on high-jitter Wi-Fi/cellular links).
-                let base_cwnd_gain = if self.last_high_jitter { 2.50 } else { 2.25 };
+                let base_cwnd_gain = if self.draining_queue {
+                    1.50
+                } else if self.last_high_jitter {
+                    2.50
+                } else {
+                    2.25
+                };
                 let cwnd_gain = if self.probing_bw && self.x > 1.25 {
                     (2.60 / self.x).clamp(1.25, base_cwnd_gain)
                 } else {
                     base_cwnd_gain
                 };
-                let mut cwnd_f = (self.x * bdp_bytes * cwnd_gain).clamp(min_cwnd, MAX_CWND_BYTES);
+                let cwnd_cap = (bdp_bytes * 3.5).clamp(min_cwnd, MAX_CWND_BYTES);
+                let mut cwnd_f = (self.x * bdp_bytes * cwnd_gain).clamp(min_cwnd, cwnd_cap);
                 // Account for ~3.5% L2 framing charged to `EdtPacer` (identical to `Bbr3`) so
                 // `x == 1.0` cruises at 100% of bottleneck capacity on clean links across all dials >= 0.
                 let mut pacing = (self.x * self.bw_est_bps * 1.035)

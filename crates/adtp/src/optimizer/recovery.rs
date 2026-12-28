@@ -194,6 +194,11 @@ impl UtilityOptimizer {
         self.interval_app_limited = app_limited;
     }
 
+    /// Mark whether the current RTT observation interval was flow-control limited.
+    pub fn set_interval_fc_limited(&mut self, fc_limited: bool) {
+        self.interval_fc_limited = fc_limited;
+    }
+
     /// Whether the legacy (pre-v2) decision policy is active.
     #[inline]
     pub fn is_legacy(&self) -> bool {

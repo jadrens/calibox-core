@@ -157,7 +157,11 @@ impl ConnDriver {
                 rtt_window_start,
                 interval_delivery_bytes,
                 interval_phys_recv,
-                interval_saw_app_limited,
+                interval_hit_cwnd,
+                interval_hit_pacer,
+                interval_hit_fc,
+                interval_saw_app_starved,
+                interval_sent_bytes,
                 optimizer,
                 tx_src_pkts,
                 tx_src_bytes,
@@ -172,13 +176,21 @@ impl ConnDriver {
                     if last_delivery_at.is_none() {
                         *last_delivery_at = Some(sent_at);
                         *rtt_window_start = sent_at;
-                        *interval_saw_app_limited = false;
+                        *interval_hit_cwnd = false;
+                        *interval_hit_pacer = false;
+                        *interval_hit_fc = false;
+                        *interval_saw_app_starved = false;
+                        *interval_sent_bytes = 0;
                     } else if self.path.arq.bytes_in_flight == 0
                         && *interval_delivery_bytes == 0
                         && *interval_phys_recv == 0
                     {
                         *rtt_window_start = sent_at;
-                        *interval_saw_app_limited = false;
+                        *interval_hit_cwnd = false;
+                        *interval_hit_pacer = false;
+                        *interval_hit_fc = false;
+                        *interval_saw_app_starved = false;
+                        *interval_sent_bytes = 0;
                     }
                     *tx_src_pkts = tx_src_pkts.saturating_add(1);
                     *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);
@@ -191,11 +203,24 @@ impl ConnDriver {
         packet.sent_at = sent_at;
         self.path.arq.on_packet_sent(packet);
 
-        if has_data_frame
-            && let ModeController::Retransmit { cc, .. } = &mut self.path.ctrl
-            && self.path.arq.bytes_in_flight >= cc.cwnd_bytes()
-        {
-            cc.note_cwnd_limited(sent_at);
+        match &mut self.path.ctrl {
+            ModeController::Retransmit { cc, .. } => {
+                if has_data_frame && self.path.arq.bytes_in_flight >= cc.cwnd_bytes() {
+                    cc.note_cwnd_limited(sent_at);
+                }
+            }
+            ModeController::Fec {
+                optimizer,
+                interval_hit_cwnd,
+                interval_sent_bytes,
+                ..
+            } => {
+                *interval_sent_bytes = interval_sent_bytes.saturating_add(wire_len as u64);
+                let cwnd = optimizer.decision().cwnd_bytes as u64;
+                if has_data_frame && self.path.arq.bytes_in_flight >= cwnd {
+                    *interval_hit_cwnd = true;
+                }
+            }
         }
     }
 
@@ -553,6 +578,12 @@ impl ConnDriver {
                             optimizer.on_short_data_packet();
                         }
                     }
+                } else if (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold))
+                    && let ModeController::Fec {
+                        interval_hit_cwnd, ..
+                    } = &mut self.path.ctrl
+                {
+                    *interval_hit_cwnd = true;
                 }
             } else if allow_retx
                 || (can_send_data
@@ -560,6 +591,12 @@ impl ConnDriver {
             {
                 self.path.pacer_deadline =
                     Some(pacer_now + pacer_wait.min(Duration::from_millis(25)));
+                if let ModeController::Fec {
+                    interval_hit_pacer, ..
+                } = &mut self.path.ctrl
+                {
+                    *interval_hit_pacer = true;
+                }
             }
 
             if frames.is_empty() {
@@ -841,6 +878,13 @@ impl ConnDriver {
                 self.path.pacer.charge(r_len as u64 + 42, pacing_bps, now);
             }
             self.packets_sent += 1;
+            if let ModeController::Fec {
+                interval_sent_bytes,
+                ..
+            } = &mut self.path.ctrl
+            {
+                *interval_sent_bytes = interval_sent_bytes.saturating_add(r_len as u64);
+            }
             self.path.arq.on_packet_sent(SentPacket {
                 pn: r_pn,
                 sent_at: now,

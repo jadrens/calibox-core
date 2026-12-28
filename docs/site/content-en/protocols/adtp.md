@@ -277,7 +277,7 @@ On paths with loss throughout startup and a recent loss baseline of at least 15%
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
-Application-limited windows neither lower the bandwidth estimate nor end startup. After startup ends, if there is no queue and bandwidth samples keep rising, the sender probes upward by multiples. Policing is detected only when raising the sending rate drives loss up sharply while physical delivery stops growing. Any policing cap expires after a bounded number of round trips and releases early when there is no queue and loss does not vary with the sending rate.
+A window counts as application-limited only when bytes in flight stay clearly below `cwnd` and the window hits neither `cwnd`, pacing, flow control, nor real queueing (after subtracting `ack_delay`). Application-limited and flow-control-limited windows do not grow `cwnd`, and `cwnd` stops growing once `srtt` reaches 2x baseline. Application-limited windows do not lower the bandwidth estimate, while sustained real queueing still ends startup regardless of application-limited markers. After startup ends, if there is no queue and bandwidth samples keep rising, the sender probes upward by multiples. Policing is detected only when raising the sending rate drives loss up sharply while physical delivery stops growing. Any policing cap expires after a bounded number of round trips and releases early when there is no queue and loss does not vary with the sending rate.
 
 ### Optional Multi-Socket & Port Hopping
 

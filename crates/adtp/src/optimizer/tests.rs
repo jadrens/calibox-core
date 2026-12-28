@@ -2241,3 +2241,70 @@ fn constant_20pct_random_loss_does_not_lock_policer_wmax_and_releases_stale_caps
         "w_max_ratio cap must expire once its TTL elapses without a new policer cliff"
     );
 }
+
+#[test]
+fn sustained_real_queue_exits_cold_start_even_when_app_limited_and_high_srtt_caps_cwnd() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+
+    // App-limited windows with no real queue must not grow x or cwnd.
+    opt.startup_cwnd_bytes = 256.0 * 1024.0;
+    let before_app_lim = opt.decision();
+    for _ in 0..4 {
+        opt.set_interval_app_limited(true);
+        let dec = opt.on_observation(window(120.5, 500_000.0, 0, 40));
+        assert_eq!(opt.phase, OptPhase::ColdStart);
+        assert!(
+            dec.cwnd_bytes <= before_app_lim.cwnd_bytes,
+            "app-limited ColdStart window must not grow cwnd: {} > {}",
+            dec.cwnd_bytes,
+            before_app_lim.cwnd_bytes
+        );
+    }
+
+    // High SRTT (>= 2x baseline) must stop ACK-clocked cwnd growth even before bw_est is locked.
+    opt.observe_srtt(250_000.0);
+    let cwnd_at_high_srtt = opt.decision().cwnd_bytes;
+    opt.on_ack_progress(128 * 1024);
+    assert_eq!(
+        opt.decision().cwnd_bytes,
+        cwnd_at_high_srtt,
+        "cwnd must not grow while srtt >= 2x baseline"
+    );
+
+    // Sustained real queueing (ack_delay already removed) must exit ColdStart and capture bw_est
+    // regardless of app_limited.
+    for _ in 0..3 {
+        opt.set_interval_app_limited(true);
+        opt.on_observation(window(165.0, 12_000_000.0, 1, 99));
+    }
+    assert_eq!(
+        opt.phase,
+        OptPhase::Steady,
+        "sustained real queueing must exit ColdStart even when app_limited"
+    );
+    assert!(opt.has_bw_sample);
+    assert!(
+        opt.bw_est_bps() >= 11_000_000.0 && opt.bw_est_bps() <= 13_500_000.0,
+        "real queue exit must adopt delivery rate, got {}",
+        opt.bw_est_bps()
+    );
+
+    // Once the startup queue drains in Steady, app-limited windows must not trigger ProbeBW
+    // or grow cwnd.
+    opt.observe_srtt(120_500.0);
+    for _ in 0..3 {
+        opt.on_observation(window(120.5, 12_000_000.0, 0, 120));
+    }
+    let steady_cwnd = opt.decision().cwnd_bytes;
+    for _ in 0..10 {
+        opt.set_interval_app_limited(true);
+        let dec = opt.on_observation(window(120.5, 500_000.0, 0, 40));
+        assert!(
+            dec.cwnd_bytes <= steady_cwnd,
+            "app-limited Steady window must not grow cwnd: {} > {}",
+            dec.cwnd_bytes,
+            steady_cwnd
+        );
+    }
+}
