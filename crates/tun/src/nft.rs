@@ -399,11 +399,13 @@ fn build_nat_chains(batch: &mut Vec<u8>, spec: &RedirectSpec<'_>) {
         }
 
         // 8. Redirect TCP to local IPv4 / IPv6 listener port.
+        // Match `NFT_META_L4PROTO` rather than raw `ip6.nexthdr` so IPv6 packets carrying
+        // extension headers are still transparently redirected.
         if let Some(port) = p.port_v4 {
             add_inet_rule(batch, spec.table_name, chain, |e| {
                 expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[NFPROTO_IPV4]);
-                expr_net_payload(e, NFT_REG_1, 9, 1);
+                expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
                 expr_immediate_bytes(e, NFT_REG_1, &port.to_be_bytes());
                 expr(e, "redir", |d| {
@@ -416,7 +418,7 @@ fn build_nat_chains(batch: &mut Vec<u8>, spec: &RedirectSpec<'_>) {
             add_inet_rule(batch, spec.table_name, chain, |e| {
                 expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[NFPROTO_IPV6]);
-                expr_net_payload(e, NFT_REG_1, 6, 1);
+                expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
                 expr_immediate_bytes(e, NFT_REG_1, &port.to_be_bytes());
                 expr(e, "redir", |d| {
@@ -643,16 +645,52 @@ fn build_forward_chain(batch: &mut Vec<u8>, spec: &RedirectSpec<'_>) {
         NF_INET_FORWARD,
         -10,
     );
-    add_inet_rule(batch, spec.table_name, "forward", |e| {
-        expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
-        expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
-        expr_verdict(e, NF_ACCEPT as i32);
-    });
-    add_inet_rule(batch, spec.table_name, "forward", |e| {
-        expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
-        expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
-        expr_verdict(e, NF_ACCEPT as i32);
-    });
+    // Respect `exclude-interface` before accepting any forwarded TUN traffic.
+    for iface in p.exclude_interfaces {
+        let excl_pad = ifname_padded(iface);
+        add_inet_rule(batch, spec.table_name, "forward", |e| {
+            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &excl_pad);
+            expr_return(e);
+        });
+        add_inet_rule(batch, spec.table_name, "forward", |e| {
+            expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &excl_pad);
+            expr_return(e);
+        });
+    }
+    if p.allow_lan {
+        add_inet_rule(batch, spec.table_name, "forward", |e| {
+            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
+            expr_verdict(e, NF_ACCEPT as i32);
+        });
+        add_inet_rule(batch, spec.table_name, "forward", |e| {
+            expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
+            expr_verdict(e, NF_ACCEPT as i32);
+        });
+    } else {
+        // When `allow-lan` is false, restrict FORWARD acceptance strictly to the configured
+        // `include-interface` bridges paired with `tun_device`.
+        for iface in p.include_interfaces {
+            let br_pad = ifname_padded(iface);
+            add_inet_rule(batch, spec.table_name, "forward", |e| {
+                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &br_pad);
+                expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
+                expr_verdict(e, NF_ACCEPT as i32);
+            });
+            add_inet_rule(batch, spec.table_name, "forward", |e| {
+                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &tun_pad);
+                expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &br_pad);
+                expr_verdict(e, NF_ACCEPT as i32);
+            });
+        }
+    }
 }
 
 pub(crate) fn build_install_batch(spec: &RedirectSpec<'_>, include_del_first: bool) -> Vec<u8> {

@@ -448,18 +448,31 @@ pub fn send_batch(fd: &OwnedFd, batch: &[u8]) -> io::Result<()> {
     kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
 
     // SAFETY: fd is live and batch/kernel are valid.
-    let sent = unsafe {
-        libc::sendto(
-            fd.as_raw_fd(),
-            batch.as_ptr().cast(),
-            batch.len(),
-            0,
-            (&kernel as *const libc::sockaddr_nl).cast(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        let sent = unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                batch.as_ptr().cast(),
+                batch.len(),
+                0,
+                (&kernel as *const libc::sockaddr_nl).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if (sent as usize) != batch.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "truncated netlink nf_tables batch send",
+            ));
+        }
+        break;
     }
 
     let mut seen_acks = 0usize;

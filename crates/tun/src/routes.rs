@@ -338,6 +338,27 @@ fn plan_family_ops_for(
         }
 
         if !config.auto_route {
+            // Ensure `Stack::System` / `Stack::Mixed` kernel relay sockets bound to TUN local
+            // addresses (e.g. `172.19.0.1/32` or `fd00:19::1/128` with `SO_BINDTODEVICE` and
+            // `SO_MARK = 0`) can route reply datagrams back into `TABLE_ID` (`default dev <tun>`).
+            let tun_sources: std::collections::BTreeSet<_> = addresses
+                .iter()
+                .filter(|net| net.addr().is_ipv4() == v4)
+                .map(|net| {
+                    if net.prefix_len() == 0 {
+                        IpNet::from(net.addr())
+                    } else {
+                        net.trunc()
+                    }
+                })
+                .collect();
+            for net in tun_sources {
+                let mut relay_src =
+                    base_rule(family, AUTO_REDIRECT_PRIORITY, RuleAction::Lookup(TABLE_ID));
+                relay_src.iifname = Some("lo".into());
+                relay_src.src = Some(net);
+                ops.push(PlannedOp::Rule(relay_src));
+            }
             return ops;
         }
     }
@@ -1197,6 +1218,17 @@ mod tests {
             assert!(rules.iter().any(|r| {
                 r.priority == AUTO_REDIRECT_PRIORITY
                     && r.dst == Some(expected_net)
+                    && r.action == RuleAction::Lookup(TABLE_ID)
+            }));
+            let expected_tun_src: IpNet = if v4 {
+                "172.19.0.1/32".parse().unwrap()
+            } else {
+                "fd00:19::1/128".parse().unwrap()
+            };
+            assert!(rules.iter().any(|r| {
+                r.priority == AUTO_REDIRECT_PRIORITY
+                    && r.iifname.as_deref() == Some("lo")
+                    && r.src == Some(expected_tun_src)
                     && r.action == RuleAction::Lookup(TABLE_ID)
             }));
         }

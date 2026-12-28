@@ -327,6 +327,12 @@ impl Redirect {
         }
         let address_nets = config.validated_nets()?;
         let addresses: Vec<IpAddr> = address_nets.iter().map(|net| net.addr()).collect();
+        if !config.auto_route && addresses.is_empty() {
+            tracing::warn!(
+                device = %config.device,
+                "TUN addresses is empty with auto-route disabled; auto-redirect UDP/ICMP MarkMode and DNS DNAT require TUN addresses (only TCP redirect is active)"
+            );
+        }
         let mark_v4 = addresses.iter().any(|ip| ip.is_ipv4());
         let mark_v6 = addresses.iter().any(|ip| ip.is_ipv6());
         let need_v4 = addresses.is_empty() || mark_v4;
