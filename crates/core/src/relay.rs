@@ -5,6 +5,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -14,6 +15,7 @@ pub const DEFAULT_RELAY_BUF: usize = AEAD_MAX_PACKET * 8;
 const POOL_BUF_CAP: usize = DEFAULT_RELAY_BUF;
 const LOCAL_POOL_MAX: usize = 8;
 const MAX_BATCHES_PER_TURN: usize = 8;
+const ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 thread_local! {
     static RELAY_BUF_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
@@ -31,12 +33,16 @@ pub fn aligned_relay_size(requested: usize) -> usize {
 }
 
 #[inline]
-fn checkout_buf(limit: usize) -> Box<[u8]> {
-    if let Some(buf) = RELAY_BUF_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        let idx = pool.iter().rposition(|b| b.len() >= limit)?;
-        Some(pool.swap_remove(idx))
-    }) {
+pub(crate) fn checkout_buf(limit: usize) -> Box<[u8]> {
+    if let Some(buf) = RELAY_BUF_POOL
+        .try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let idx = pool.iter().rposition(|b| b.len() >= limit)?;
+            Some(pool.swap_remove(idx))
+        })
+        .ok()
+        .flatten()
+    {
         return buf;
     }
     let alloc_len = if limit > 32 * 1024 {
@@ -48,12 +54,14 @@ fn checkout_buf(limit: usize) -> Box<[u8]> {
 }
 
 #[inline]
-fn checkin_buf(buf: Box<[u8]>) {
-    if buf.len() == POOL_BUF_CAP {
-        RELAY_BUF_POOL.with(|pool| {
+pub(crate) fn checkin_buf(buf: Box<[u8]>) {
+    if buf.len() >= 1024 {
+        let _ = RELAY_BUF_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < LOCAL_POOL_MAX {
                 pool.push(buf);
+            } else if let Some(idx) = pool.iter().position(|b| b.len() < buf.len()) {
+                pool[idx] = buf;
             }
         });
     }
@@ -65,6 +73,7 @@ struct Direction {
     cap: usize,
     limit: usize,
     need_flush: bool,
+    pending_read_err: Option<io::Error>,
     read_eof: bool,
     done: bool,
     transferred: u64,
@@ -78,10 +87,57 @@ impl Direction {
             cap: 0,
             limit: aligned_relay_size(requested_size),
             need_flush: false,
+            pending_read_err: None,
             read_eof: false,
             done: false,
             transferred: 0,
         }
+    }
+
+    #[inline]
+    fn has_buffered_output(&self) -> bool {
+        self.pos < self.cap || self.need_flush
+    }
+
+    fn poll_drain_buffered<W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        writer: &mut W,
+    ) -> Poll<io::Result<()>>
+    where
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        while self.pos < self.cap {
+            let slice = &self.buf.as_ref().expect("buffer present")[self.pos..self.cap];
+            match Pin::new(&mut *writer).poll_write(cx, slice) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pos += n;
+                    self.transferred += n as u64;
+                    self.need_flush = true;
+                }
+            }
+        }
+        if self.cap > 0 {
+            self.pos = 0;
+            self.cap = 0;
+            if let Some(buf) = self.buf.take() {
+                checkin_buf(buf);
+            }
+        }
+        if self.need_flush {
+            ready!(Pin::new(&mut *writer).poll_flush(cx))?;
+            self.need_flush = false;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_transfer<R, W>(
@@ -118,6 +174,20 @@ impl Direction {
                         self.need_flush = true;
                     }
                 }
+            }
+
+            if self.pending_read_err.is_some() {
+                if let Some(buf) = self.buf.take() {
+                    checkin_buf(buf);
+                }
+                if self.need_flush {
+                    ready!(Pin::new(&mut *writer).poll_flush(cx))?;
+                    self.need_flush = false;
+                }
+                return Poll::Ready(Err(self
+                    .pending_read_err
+                    .take()
+                    .expect("pending_read_err checked")));
             }
 
             if self.cap > 0 {
@@ -169,6 +239,15 @@ impl Direction {
                 }
                 Poll::Ready(Err(err)) => {
                     checkin_buf(buf);
+                    if self.need_flush {
+                        self.pending_read_err = Some(err);
+                        ready!(Pin::new(&mut *writer).poll_flush(cx))?;
+                        self.need_flush = false;
+                        return Poll::Ready(Err(self
+                            .pending_read_err
+                            .take()
+                            .expect("pending_read_err set")));
+                    }
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(())) => {
@@ -201,6 +280,7 @@ struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
     a_to_b: Direction,
     b_to_a: Direction,
     a_first: bool,
+    pending_err: Option<(bool, io::Error, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl<A, B> Future for CopyBidirectional<'_, A, B>
@@ -212,22 +292,86 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
+        if let Some((a_failed, _, deadline)) = &mut this.pending_err {
+            let drain = if *a_failed {
+                this.b_to_a.poll_drain_buffered(cx, this.a)
+            } else {
+                this.a_to_b.poll_drain_buffered(cx, this.b)
+            };
+            if drain.is_pending() && deadline.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            return Poll::Ready(Err(this.pending_err.take().expect("checked").1));
+        }
+
         this.a_first = !this.a_first;
         let mut capped = false;
 
         if this.a_first {
-            if let Poll::Ready(false) = this.a_to_b.poll_transfer(cx, this.a, this.b)? {
-                capped = true;
+            match this.a_to_b.poll_transfer(cx, this.a, this.b) {
+                Poll::Ready(Ok(false)) => capped = true,
+                Poll::Ready(Err(err)) => {
+                    if this.b_to_a.has_buffered_output()
+                        && this.b_to_a.poll_drain_buffered(cx, this.a).is_pending()
+                    {
+                        let mut deadline = Box::pin(tokio::time::sleep(ERROR_DRAIN_TIMEOUT));
+                        if deadline.as_mut().poll(cx).is_pending() {
+                            this.pending_err = Some((true, err, deadline));
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(true)) | Poll::Pending => {}
             }
-            if let Poll::Ready(false) = this.b_to_a.poll_transfer(cx, this.b, this.a)? {
-                capped = true;
+            match this.b_to_a.poll_transfer(cx, this.b, this.a) {
+                Poll::Ready(Ok(false)) => capped = true,
+                Poll::Ready(Err(err)) => {
+                    if this.a_to_b.has_buffered_output()
+                        && this.a_to_b.poll_drain_buffered(cx, this.b).is_pending()
+                    {
+                        let mut deadline = Box::pin(tokio::time::sleep(ERROR_DRAIN_TIMEOUT));
+                        if deadline.as_mut().poll(cx).is_pending() {
+                            this.pending_err = Some((false, err, deadline));
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(true)) | Poll::Pending => {}
             }
         } else {
-            if let Poll::Ready(false) = this.b_to_a.poll_transfer(cx, this.b, this.a)? {
-                capped = true;
+            match this.b_to_a.poll_transfer(cx, this.b, this.a) {
+                Poll::Ready(Ok(false)) => capped = true,
+                Poll::Ready(Err(err)) => {
+                    if this.a_to_b.has_buffered_output()
+                        && this.a_to_b.poll_drain_buffered(cx, this.b).is_pending()
+                    {
+                        let mut deadline = Box::pin(tokio::time::sleep(ERROR_DRAIN_TIMEOUT));
+                        if deadline.as_mut().poll(cx).is_pending() {
+                            this.pending_err = Some((false, err, deadline));
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(true)) | Poll::Pending => {}
             }
-            if let Poll::Ready(false) = this.a_to_b.poll_transfer(cx, this.a, this.b)? {
-                capped = true;
+            match this.a_to_b.poll_transfer(cx, this.a, this.b) {
+                Poll::Ready(Ok(false)) => capped = true,
+                Poll::Ready(Err(err)) => {
+                    if this.b_to_a.has_buffered_output()
+                        && this.b_to_a.poll_drain_buffered(cx, this.a).is_pending()
+                    {
+                        let mut deadline = Box::pin(tokio::time::sleep(ERROR_DRAIN_TIMEOUT));
+                        if deadline.as_mut().poll(cx).is_pending() {
+                            this.pending_err = Some((true, err, deadline));
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(true)) | Poll::Pending => {}
             }
         }
 
@@ -257,6 +401,7 @@ where
         a_to_b: Direction::new(a_to_b_buf_size),
         b_to_a: Direction::new(b_to_a_buf_size),
         a_first: false,
+        pending_err: None,
     }
     .await
 }
@@ -653,5 +798,252 @@ mod tests {
             .unwrap();
         assert!(up > 0);
         assert_eq!(down, 8 * 16);
+    }
+
+    struct BufferedFlushWriter {
+        inner: tokio::io::DuplexStream,
+        staged: Vec<u8>,
+        stall_first_flush: bool,
+    }
+
+    impl AsyncRead for BufferedFlushWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BufferedFlushWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.staged.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.stall_first_flush {
+                this.stall_first_flush = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            while !this.staged.is_empty() {
+                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.staged))?;
+                this.staged.drain(..n);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct TailThenResetPeer {
+        payload: Vec<u8>,
+        sent: bool,
+        write_err_on_upload: bool,
+    }
+
+    impl AsyncRead for TailThenResetPeer {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.sent {
+                self.sent = true;
+                buf.put_slice(&self.payload);
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "peer reset right after tail packet",
+            )))
+        }
+    }
+
+    impl AsyncWrite for TailThenResetPeer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.write_err_on_upload {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "upstream closed after sending error reply",
+                )));
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn flushes_buffered_writer_before_returning_same_turn_read_reset() {
+        let (mut client_rx, proxy_client) = tokio::io::duplex(64 * 1024);
+        let mut a = BufferedFlushWriter {
+            inner: proxy_client,
+            staged: Vec::new(),
+            stall_first_flush: true,
+        };
+        let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nTAIL".to_vec();
+        let mut b = TailThenResetPeer {
+            payload: expected.clone(),
+            sent: false,
+            write_err_on_upload: false,
+        };
+
+        let err = copy_bidirectional_with_sizes(&mut a, &mut b, 65536, 65536)
+            .await
+            .expect_err("reset must still surface after flushing tail bytes");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        drop(a);
+
+        let mut got = Vec::new();
+        client_rx.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn drains_reverse_buffered_reply_when_upload_fails() {
+        let (mut client_side, proxy_client) = tokio::io::duplex(64 * 1024);
+        client_side
+            .write_all(b"POST /large HTTP/1.1\r\n")
+            .await
+            .unwrap();
+
+        let mut a = BufferedFlushWriter {
+            inner: proxy_client,
+            staged: Vec::new(),
+            stall_first_flush: true,
+        };
+        let expected = b"HTTP/1.1 413 Payload Too Large\r\n\r\n".to_vec();
+        let mut b = TailThenResetPeer {
+            payload: expected.clone(),
+            sent: false,
+            write_err_on_upload: true,
+        };
+
+        a.a_first_seed(&mut b).await;
+        drop(a);
+
+        let mut got = vec![0u8; expected.len()];
+        client_side.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    impl BufferedFlushWriter {
+        async fn a_first_seed(&mut self, peer: &mut TailThenResetPeer) {
+            let err = CopyBidirectional {
+                a: self,
+                b: peer,
+                a_to_b: Direction::new(65536),
+                b_to_a: Direction::new(65536),
+                a_first: true,
+                pending_err: None,
+            }
+            .await
+            .expect_err("broken pipe must surface after reverse reply drains");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    #[test]
+    fn pools_sub_64k_relay_buffers_for_low_mem_and_lite_profiles() {
+        RELAY_BUF_POOL.with(|pool| pool.borrow_mut().clear());
+
+        for req_kb in [16usize, 32usize] {
+            let limit = aligned_relay_size(req_kb * 1024);
+            let b1 = checkout_buf(limit);
+            let ptr1 = b1.as_ptr();
+            assert_eq!(b1.len(), limit);
+            checkin_buf(b1);
+
+            let b2 = checkout_buf(limit);
+            assert_eq!(
+                b2.as_ptr(),
+                ptr1,
+                "buffer for {req_kb} KiB profile was not pooled"
+            );
+            checkin_buf(b2);
+            RELAY_BUF_POOL.with(|pool| pool.borrow_mut().clear());
+        }
+    }
+
+    struct PermanentlyStalledFlushWriter {
+        inner: tokio::io::DuplexStream,
+    }
+
+    impl AsyncRead for PermanentlyStalledFlushWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PermanentlyStalledFlushWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_reverse_peer_on_error_times_out_instead_of_hanging() {
+        let (mut client_side, proxy_client) = tokio::io::duplex(4096);
+        client_side.write_all(b"POST /upload").await.unwrap();
+
+        let mut a = PermanentlyStalledFlushWriter {
+            inner: proxy_client,
+        };
+        let mut b = TailThenResetPeer {
+            payload: b"HTTP/1.1 413 Payload Too Large\r\n\r\n".to_vec(),
+            sent: false,
+            write_err_on_upload: true,
+        };
+
+        let fut = CopyBidirectional {
+            a: &mut a,
+            b: &mut b,
+            a_to_b: Direction::new(65536),
+            b_to_a: Direction::new(65536),
+            a_first: true,
+            pending_err: None,
+        };
+        let err = tokio::time::timeout(Duration::from_millis(500), fut)
+            .await
+            .expect("error-path reverse drain must time out instead of hanging forever")
+            .expect_err("original write error must be returned");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
