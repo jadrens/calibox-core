@@ -168,6 +168,10 @@ impl Client {
 
     fn start(&self, server: IpAddr, packet: &[u8], now: Instant) -> Opening {
         let dcid = self.proof.mint(Ticks::now(), &mut OsRng);
+        self.start_with_dcid(server, packet, now, dcid)
+    }
+
+    fn start_with_dcid(&self, server: IpAddr, packet: &[u8], now: Instant, dcid: Cid) -> Opening {
         let mut hidden = Vec::new();
         let hello = if let Some(rtt_us) = self.resumed_rtt_us(server) {
             tls::client_hello(&mut OsRng, &self.sni, tls::Form::Resumed(rtt_us))
@@ -221,6 +225,21 @@ impl Client {
     pub(super) fn open_with(&self, server: IpAddr, packet: &[u8], now: Instant) -> Vec<Vec<u8>> {
         self.open_with_rebind(server, packet, now, || Ok(()))
             .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_with_dcid(
+        &self,
+        server: IpAddr,
+        packet: &[u8],
+        now: Instant,
+        dcid: Cid,
+    ) -> Vec<Vec<u8>> {
+        {
+            let mut guard = self.opening.lock().unwrap();
+            *guard = Some(self.start_with_dcid(server, packet, now, dcid));
+        }
+        self.open_with(server, packet, now)
     }
 
     pub(super) fn open_with_rebind(

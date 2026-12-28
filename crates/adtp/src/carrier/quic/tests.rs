@@ -1518,3 +1518,52 @@ async fn a_failed_rebind_retries_before_the_next_flight() {
         tokio::time::advance(Duration::from_secs(3)).await;
     }
 }
+
+#[test]
+fn multi_psk_handshake_survives_earlier_proof_collision() {
+    let server = Server::new(&[OTHER_PSK, PSK]);
+    let other = super::proof::Proof::new(&OTHER_PSK);
+    let real = super::proof::Proof::new(&PSK);
+    let mut rng = StdRng::seed_from_u64(1);
+    for (idx, resumed) in [(1u32, false), (2, true)] {
+        let now = Ticks::now();
+        let dcid = loop {
+            let candidate = real.mint(now, &mut rng);
+            if other.read(&candidate, now).is_some() {
+                break candidate;
+            }
+        };
+        let client = client(&PSK, resumed);
+        let src = addr(idx);
+        let mut got = Vec::new();
+        for datagram in client.open_with_dcid(HOME, &hello(200), Instant::now(), dcid) {
+            if let Some(pkt) = server_gets(&server, src, &datagram) {
+                got.push(pkt);
+            }
+        }
+        assert_eq!(got, [hello(200)]);
+        let answer = server_sends(&server, src, &hello(150));
+        assert!(!answer.is_empty());
+        for datagram in answer {
+            client_reads(&client, &datagram);
+        }
+        assert!(client.dcid().is_some());
+    }
+}
+
+#[test]
+fn many_random_handshakes_succeed() {
+    let mut rng = StdRng::seed_from_u64(2026);
+    for batch in 0..10u32 {
+        let mut psks = [[0u8; 32]; 8];
+        for psk in &mut psks {
+            rng.fill_bytes(psk);
+        }
+        let server = Server::new(&psks);
+        let target_psk = &psks[7];
+        for i in 0..100u32 {
+            let client = opened(&server, addr(batch * 100 + i), target_psk);
+            assert!(client.dcid().is_some());
+        }
+    }
+}
