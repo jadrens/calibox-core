@@ -44,6 +44,10 @@ pub(crate) struct OutboundRealityConfig {
 impl OutboundRealityConfig {
     /// REALITY itself, without what VLESS adds to it.
     pub(crate) fn client(&self) -> Result<RealityClient> {
+        ensure!(
+            self.ext.http_target.is_none(),
+            "transport.config.ext.http-target is an option of the server"
+        );
         let public_key = self
             .public_key
             .as_deref()

@@ -5,7 +5,7 @@ use super::{
     transport::{RealityExt, Transport, vision},
 };
 use crate::{
-    RealityServer, Server, ServerMode, TargetTemplateCache, User as Account,
+    Cover, RealityServer, Server, ServerMode, TargetTemplateCache, User as Account,
     encryption::ServerInstance,
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
@@ -49,11 +49,16 @@ impl InboundRealityConfig {
             self.xver <= 2,
             "invalid PROXY protocol xver (expected 0, 1, or 2)"
         );
-        let target = TargetAddr::parse(
-            self.target
-                .as_deref()
-                .context("reality requires transport.config.target")?,
-        )?;
+        let cover = match (self.target.as_deref(), self.ext.http_target.take()) {
+            (Some(target), None) => Cover::Tls(TargetAddr::parse(target)?),
+            (None, Some(http)) => Cover::Http(std::sync::Arc::new(http.build(self.xver)?)),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("transport.config.target and ext.http-target are mutually exclusive")
+            }
+            (None, None) => anyhow::bail!(
+                "reality requires transport.config.target or transport.config.ext.http-target"
+            ),
+        };
         let private_key_raw = self
             .private_key
             .as_deref()
@@ -151,7 +156,7 @@ impl InboundRealityConfig {
             private: StaticSecret::from(private_key),
             tags: HashMap::new(),
             reality,
-            target,
+            cover,
             xver: self.xver,
             fallbacks,
             recent: Mutex::default(),

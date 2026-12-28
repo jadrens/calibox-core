@@ -1,4 +1,5 @@
 use crate::{
+    http_target::HttpTargetConfig,
     splice::{CHROME, EchLimit, EchOverflow},
     vision::{Seed, VISION_FLOW},
 };
@@ -52,6 +53,9 @@ pub(crate) struct RealityExt {
     #[serde(default)]
     pub(super) dirtls: Dirtls,
     pub(super) vision_seed: Option<Seed>,
+    /// Only for a server, instead of `target`: who answers the clients that are not ours.
+    /// Every protocol may use it, so [`Self::is_empty`] leaves it out.
+    pub(super) http_target: Option<HttpTargetConfig>,
 }
 
 #[derive(Default, Deserialize)]

@@ -88,6 +88,7 @@ struct AeadV1Stream<S> {
     need_tx_flush: bool,
     standalone_header_unflushed: bool,
     standalone_read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
     pending_header: [u8; 260],
     pending_header_len: u16,
     header_timer: Option<Pin<Box<Sleep>>>,
@@ -183,6 +184,7 @@ impl<S> AeadV1Stream<S> {
             need_tx_flush: false,
             standalone_header_unflushed: false,
             standalone_read_waker: None,
+            write_waker: None,
             pending_header: [0u8; 260],
             pending_header_len: 0,
             header_timer: None,
@@ -515,7 +517,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AeadV1Stream<S> {
                 Poll::Ready(()) => {
                     this.header_timer = None;
                     if this.tx_pos < this.tx_len {
-                        match this.poll_drain_tx(cx) {
+                        let sent = this.poll_drain_tx(cx);
+                        this.wake_writer();
+                        match sent {
                             Poll::Pending => {
                                 this.standalone_read_waker = Some(cx.waker().clone());
                                 return if out.filled().len() > before {
@@ -540,7 +544,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AeadV1Stream<S> {
         }
 
         if this.standalone_header_unflushed {
-            match this.poll_flush_tx(cx) {
+            let sent = this.poll_flush_tx(cx);
+            this.wake_writer();
+            match sent {
                 Poll::Pending => {
                     this.standalone_read_waker = Some(cx.waker().clone());
                     return if out.filled().len() > before {
@@ -678,16 +684,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AeadV1Stream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for AeadV1Stream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl<S: AsyncWrite + Unpin> AeadV1Stream<S> {
+    fn write_part(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let this = &mut *self;
+        let this = self;
 
         if this.tx_pos < this.tx_len {
             ready!(this.poll_drain_tx(cx))?;
@@ -736,8 +738,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AeadV1Stream<S> {
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
+    fn flush_part(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self;
         if this.tx_pos < this.tx_len {
             ready!(this.poll_drain_tx(cx))?;
         }
@@ -747,10 +749,52 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AeadV1Stream<S> {
         this.poll_flush_tx(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        ready!(Pin::new(&mut *this).poll_flush(cx))?;
+    fn shutdown_part(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self;
+        ready!(this.flush_part(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+    // The transport keeps one write waker, and both halves drive the same write.
+    fn wake_writer(&mut self) {
+        if let Some(w) = self.write_waker.take() {
+            w.wake();
+        }
+    }
+
+    fn after_write<T>(&mut self, cx: &Context<'_>, res: Poll<T>) -> Poll<T> {
+        if res.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        } else {
+            self.write_waker = None;
+            if let Some(w) = self.standalone_read_waker.take() {
+                w.wake();
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AeadV1Stream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let res = this.write_part(cx, buf);
+        this.after_write(cx, res)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = this.flush_part(cx);
+        this.after_write(cx, res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = this.shutdown_part(cx);
+        this.after_write(cx, res)
     }
 }
 
@@ -1351,6 +1395,7 @@ struct LazySs2022Stream {
     in_flight_writing: bool,
     standalone_header_unflushed: bool,
     standalone_read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
     pending_target: Option<Address>,
     is_2022: bool,
     header_timer: Option<Pin<Box<Sleep>>>,
@@ -1363,6 +1408,7 @@ impl LazySs2022Stream {
             in_flight_writing: false,
             standalone_header_unflushed: false,
             standalone_read_waker: None,
+            write_waker: None,
             pending_target: Some(target),
             is_2022,
             header_timer: None,
@@ -1428,6 +1474,7 @@ impl LazySs2022Stream {
             }
             Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
                 self.in_flight_writing = true;
+                cx.waker().wake_by_ref();
                 Poll::Pending
             }
             Poll::Ready(Err(err)) => {
@@ -1481,13 +1528,17 @@ impl AsyncRead for LazySs2022Stream {
                 }
                 Poll::Ready(()) => {
                     this.header_timer = None;
-                    if this.poll_drain_writing(cx)?.is_pending() {
+                    let sent = this.poll_drain_writing(cx);
+                    this.wake_writer();
+                    if sent?.is_pending() {
                         this.standalone_read_waker = Some(cx.waker().clone());
                         return Poll::Pending;
                     }
                     if let Some(header) = this.build_standalone_header() {
                         this.standalone_header_unflushed = true;
-                        if this.start_encrypted_frame(cx, &header)?.is_pending() {
+                        let sent = this.start_encrypted_frame(cx, &header);
+                        this.wake_writer();
+                        if sent?.is_pending() {
                             this.standalone_read_waker = Some(cx.waker().clone());
                             return Poll::Pending;
                         }
@@ -1496,25 +1547,25 @@ impl AsyncRead for LazySs2022Stream {
             }
         }
 
-        if this.standalone_header_unflushed && this.poll_flush_standalone(cx)?.is_pending() {
-            this.standalone_read_waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        if this.standalone_header_unflushed {
+            let sent = this.poll_flush_standalone(cx);
+            this.wake_writer();
+            if sent?.is_pending() {
+                this.standalone_read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
         }
 
         Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for LazySs2022Stream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl LazySs2022Stream {
+    fn write_part(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let this = self.get_mut();
+        let this = self;
         ready!(this.poll_drain_writing(cx))?;
 
         let (consumed, start_res) = if let Some(target) = this.pending_target.take() {
@@ -1543,8 +1594,8 @@ impl AsyncWrite for LazySs2022Stream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
+    fn flush_part(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self;
         ready!(this.poll_drain_writing(cx))?;
         if let Some(header) = this.build_standalone_header() {
             this.standalone_header_unflushed = true;
@@ -1553,10 +1604,52 @@ impl AsyncWrite for LazySs2022Stream {
         this.poll_flush_standalone(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        ready!(Pin::new(&mut *this).poll_flush(cx))?;
+    fn shutdown_part(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self;
+        ready!(this.flush_part(cx))?;
         this.inner.stream.poll_shutdown(cx).map_err(io::Error::from)
+    }
+    // The transport keeps one write waker, and both halves drive the same write.
+    fn wake_writer(&mut self) {
+        if let Some(w) = self.write_waker.take() {
+            w.wake();
+        }
+    }
+
+    fn after_write<T>(&mut self, cx: &Context<'_>, res: Poll<T>) -> Poll<T> {
+        if res.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        } else {
+            self.write_waker = None;
+            if let Some(w) = self.standalone_read_waker.take() {
+                w.wake();
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for LazySs2022Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let res = this.write_part(cx, buf);
+        this.after_write(cx, res)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = this.flush_part(cx);
+        this.after_write(cx, res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = this.shutdown_part(cx);
+        this.after_write(cx, res)
     }
 }
 
@@ -3019,6 +3112,86 @@ mod tests {
         })
         .await
         .expect("split read/write tasks lost waker under concurrent TX backpressure");
+    }
+
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn read_is_pending(client: &mut (impl AsyncRead + Unpin), cx: &mut Context<'_>) -> bool {
+        let mut space = [0u8; 64];
+        Pin::new(client)
+            .poll_read(cx, &mut ReadBuf::new(&mut space))
+            .is_pending()
+    }
+
+    async fn writer_finishes_after_the_reader_took_its_waker(
+        name: &str,
+        mut client: impl AsyncRead + AsyncWrite + Unpin,
+        mut peer: tokio::io::DuplexStream,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (r, w) = (Arc::new(Woken(false.into())), Arc::new(Woken(false.into())));
+        let (r_waker, w_waker) = (Waker::from(r.clone()), Waker::from(w.clone()));
+        let mut r_cx = Context::from_waker(&r_waker);
+        let mut w_cx = Context::from_waker(&w_waker);
+        assert!(read_is_pending(&mut client, &mut r_cx), "{name}");
+        tokio::time::advance(LAZY_HEADER_DELAY * 2).await;
+        assert!(read_is_pending(&mut client, &mut r_cx), "{name}");
+        assert!(
+            Pin::new(&mut client).poll_flush(&mut w_cx).is_pending(),
+            "{name}"
+        );
+        assert!(read_is_pending(&mut client, &mut r_cx), "{name}");
+
+        for _ in 0..4096 {
+            let mut chunk = [0u8; 8];
+            let _ = Pin::new(&mut peer).poll_read(
+                &mut Context::from_waker(Waker::noop()),
+                &mut ReadBuf::new(&mut chunk),
+            );
+            if r.0.swap(false, SeqCst) {
+                assert!(read_is_pending(&mut client, &mut r_cx), "{name}");
+            }
+            if w.0.swap(false, SeqCst) {
+                if let Poll::Ready(res) = Pin::new(&mut client).poll_flush(&mut w_cx) {
+                    res.unwrap();
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{name}: the writer was never woken");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_sends_the_header_does_not_strand_the_writer() {
+        let target = Address::SocketAddress("127.0.0.1:2222".parse().unwrap());
+        let ctx = || SharedContext::new(SsContext::new(shadowsocks::config::ServerType::Local));
+
+        let (raw, peer) = tokio::io::duplex(8);
+        let client =
+            AeadV1Stream::new_client(raw, ctx(), CipherKind::AES_128_GCM, &[0x91; 16], &target);
+        writer_finishes_after_the_reader_took_its_waker("aes-128-gcm", client, peer).await;
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let (raw, peer) = tokio::io::duplex(8);
+        let c = ctx();
+        let stream = wrap_header_buffer(Box::new(raw), method, StreamType::Client);
+        let inner = ClientStream {
+            stream: CryptoStream::from_stream(&c, stream, StreamType::Client, method, &[0x92; 16]),
+            context: c,
+            in_flight: None,
+            max_chunk: max_write_chunk(method),
+            salt_verified: false,
+            pending_rx_err: None,
+        };
+        let client = LazySs2022Stream::new(inner, target, true);
+        writer_finishes_after_the_reader_took_its_waker("2022-aes-128", client, peer).await;
     }
 
     struct DataThenErrorStream {

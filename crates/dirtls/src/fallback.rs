@@ -166,22 +166,32 @@ pub(crate) fn select_tls_target<'a>(
     default_target: &'a TargetAddr,
     default_xver: u8,
 ) -> (&'a TargetAddr, u8, Option<RateLimit>, Option<RateLimit>) {
+    match select_tls_rule(fallbacks, sni, is_tls) {
+        Some(rule) => (&rule.dest, rule.xver, rule.rxcap, rule.txcap),
+        None => (default_target, default_xver, None, None),
+    }
+}
+
+/// The rule of [`select_tls_target`] that overrides the default target, if any.
+pub(crate) fn select_tls_rule<'a>(
+    fallbacks: &'a [FallbackRule],
+    sni: Option<&str>,
+    is_tls: bool,
+) -> Option<&'a FallbackRule> {
     if let Some(sni) = sni {
         let sni = sni.to_ascii_lowercase();
         if let Some(rule) = fallbacks.iter().find(|r| {
             r.alpn.is_none() && r.path.is_none() && r.name.as_deref() == Some(sni.as_str())
         }) {
-            return (&rule.dest, rule.xver, rule.rxcap, rule.txcap);
+            return Some(rule);
         }
     }
-    if !is_tls
-        && let Some(rule) = fallbacks
+    if !is_tls {
+        return fallbacks
             .iter()
-            .find(|r| r.name.is_none() && r.alpn.is_none() && r.path.is_none())
-    {
-        return (&rule.dest, rule.xver, rule.rxcap, rule.txcap);
+            .find(|r| r.name.is_none() && r.alpn.is_none() && r.path.is_none());
     }
-    (default_target, default_xver, None, None)
+    None
 }
 
 /// Extract HTTP/1.x request path from the first bytes of a plaintext stream.

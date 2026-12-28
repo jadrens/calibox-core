@@ -48,6 +48,25 @@ fn transport(options: &mut Options) -> Option<(String, &mut Value)> {
     Some((kind, transport.get_mut("config")?))
 }
 
+/// `transport.config.ext.http-target` of REALITY, whatever the protocol.
+pub(crate) fn reality(base: &Path, options: &mut Options) -> Result<()> {
+    let Some((kind, Value::Object(config))) = transport(options) else {
+        return Ok(());
+    };
+    if kind != "reality" {
+        return Ok(());
+    }
+    let http = config
+        .get_mut("ext")
+        .and_then(Value::as_object_mut)
+        .and_then(|ext| ext.get_mut("http-target"))
+        .and_then(Value::as_object_mut);
+    match http {
+        Some(http) => relative_paths(base, http, &["cert-file", "key-file"]),
+        None => Ok(()),
+    }
+}
+
 fn driver(base: &Path, config: &mut Options) -> Result<()> {
     let object = config.get("ebpf-object").and_then(Value::as_str);
     if object.is_some_and(|o| o.trim() == "built-in") {

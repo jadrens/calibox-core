@@ -17,6 +17,9 @@ mod fallback_tests;
 mod flight_recorder;
 mod guard;
 mod hello;
+mod http_target;
+#[cfg(test)]
+mod http_target_tests;
 mod io;
 mod mlkem_seed;
 mod names;
@@ -52,7 +55,7 @@ pub(crate) use outbound::{OutboundMode, RealityClient, RealityOutbound};
 pub(crate) use probe::record;
 pub(crate) use probe::{Guards, TargetTemplateCache};
 pub(crate) use relay::{ActivityIo, HalfCloseActivity, join_half_close};
-pub(crate) use server::{RealityServer, ServerMode, User};
+pub(crate) use server::{Cover, RealityServer, ServerMode, User};
 
 #[doc(hidden)]
 pub mod fuzz {

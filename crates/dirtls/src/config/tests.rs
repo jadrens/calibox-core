@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     Outbound, OutboundMode, Server, ServerMode,
+    http_target::HttpTargetConfig,
     splice::{EchLimit, EchOverflow},
     xudp::XudpReuseMode,
 };
@@ -28,6 +29,8 @@ pub(crate) struct SampleOptions {
     pub client_ver: Option<String>,
     /// ECH payload size in the application's ClientHello.
     pub app_ech: Option<usize>,
+    /// Answers strangers instead of a target; see [`sample_full`].
+    pub http_target: Option<HttpTargetConfig>,
 }
 
 impl Default for SampleOptions {
@@ -42,6 +45,7 @@ impl Default for SampleOptions {
             ver_limit: None,
             client_ver: None,
             app_ech: None,
+            http_target: None,
         }
     }
 }
@@ -113,6 +117,7 @@ fn sample_full(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             short_id: Some("01".into()),
             mldsa65_verify: opts.mldsa65_verify,
@@ -146,8 +151,10 @@ fn sample_full(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: opts.http_target,
             },
-            target: Some(target.into()),
+            // An empty target leaves the cover to `opts.http_target`.
+            target: (!target.is_empty()).then(|| target.into()),
             xver,
             fallbacks,
             short_id: Some("01".into()),
@@ -188,6 +195,7 @@ pub(crate) fn sample_with_encryption(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             short_id: Some("01".into()),
             ..Default::default()
@@ -214,6 +222,7 @@ pub(crate) fn sample_with_encryption(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             target: Some(target.into()),
             short_id: Some("01".into()),
@@ -263,6 +272,7 @@ pub(crate) fn sample_with_xudp_encryption(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             short_id: Some("01".into()),
             ..Default::default()
@@ -289,6 +299,7 @@ pub(crate) fn sample_with_xudp_encryption(
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             target: Some(target.into()),
             short_id: Some("01".into()),
@@ -349,6 +360,7 @@ fn base_inbound(priv_b64: &str) -> Inbound {
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             target: Some("127.0.0.1:443".into()),
             short_id: Some("01".into()),
@@ -376,6 +388,7 @@ fn base_proxy(pub_b64: &str) -> Proxy {
                     ..Default::default()
                 },
                 vision_seed: None,
+                http_target: None,
             },
             short_id: Some("01".into()),
             ..Default::default()
@@ -1329,4 +1342,58 @@ async fn tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
         assert!(server.tfo);
         assert!(outbound.options.tfo.enabled());
     }
+}
+
+#[test]
+fn http_target_parses_and_is_only_for_servers() {
+    let (priv_b64, pub_b64, _, _) = test_keys();
+    let uuid = uuid::Uuid::from_bytes([1; 16]).to_string();
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["cover.example".to_owned()]).unwrap();
+    let lines = |pem: String| pem.lines().map(str::to_owned).collect::<Vec<_>>();
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "uuid": uuid }],
+        "transport": {
+            "type": "reality",
+            "config": {
+                "private-key": priv_b64,
+                "server-name": "cover.example",
+                "ext": { "http-target": {
+                    "dest": "127.0.0.1:8080",
+                    "host": "site.example",
+                    "cert": lines(cert.pem()),
+                    "key": lines(key_pair.serialize_pem()),
+                    "alpn": ["http/1.1"]
+                } },
+                "short-id": "01"
+            }
+        }
+    }))
+    .unwrap();
+    match Server::new(inbound) {
+        Ok(Server {
+            mode: ServerMode::Reality(r),
+            ..
+        }) => assert!(matches!(r.cover, crate::Cover::Http(_))),
+        Ok(_) => panic!("expected a REALITY server"),
+        Err(error) => panic!("{error:#}"),
+    }
+
+    let outbound: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "uuid": uuid,
+        "transport": {
+            "type": "reality",
+            "config": {
+                "public-key": pub_b64,
+                "server-name": "cover.example",
+                "ext": { "http-target": { "dest": "127.0.0.1:8080" } },
+                "short-id": "01"
+            }
+        }
+    }))
+    .unwrap();
+    let error = Outbound::new(outbound).err().unwrap().to_string();
+    assert!(error.contains("option of the server"), "{error}");
 }
