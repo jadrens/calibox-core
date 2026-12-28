@@ -167,6 +167,7 @@ pub fn build_with_perf(
         "hy2" => hy2(node, upstream, perf),
         "tuic" => tuic(node, upstream),
         "anytls" => anytls(node, upstream),
+        "sudoku" => sudoku(node, upstream),
         #[cfg(feature = "tsubasa")]
         "tsubasa" => tsubasa(node, upstream),
         "wireguard" => wireguard(node, upstream, perf),
@@ -210,6 +211,13 @@ fn hy2(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Ha
 
 fn anytls(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
     let outbound = calibox_anytls::Outbound::new(node.decode()?)?
+        .with_name(&node.name)
+        .with_upstream(upstream)?;
+    Ok(Arc::new(outbound))
+}
+
+fn sudoku(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
+    let outbound = calibox_sudoku::Outbound::new(node.decode()?)?
         .with_name(&node.name)
         .with_upstream(upstream)?;
     Ok(Arc::new(outbound))

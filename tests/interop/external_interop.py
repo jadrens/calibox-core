@@ -725,11 +725,13 @@ def calibox_server(calibox_bin: Path, work: Path, sp: int, inbound: dict, ready_
     return ProcSpec([str(calibox_bin), "-c", str(cpath)], sdir, sp, ready_proto, "calibox-srv")
 
 
-def calibox_client(calibox_bin: Path, work: Path, cp: int, outbound: dict) -> ProcSpec:
+def calibox_client(
+    calibox_bin: Path, work: Path, cp: int, outbound: dict, log_level: str = "warning"
+) -> ProcSpec:
     cdir = work / "cb_cli"
     cdir.mkdir(exist_ok=True)
     cfg = {
-        "config": {"data-dir": str(cdir), "log-level": "warning"},
+        "config": {"data-dir": str(cdir), "log-level": log_level},
         "dns": {"enable": False},
         "api": {"enable": False},
         "inbounds": [{"name": "socks", "type": "socks5", "listen": f"{HOST}:{cp}"}],
@@ -906,6 +908,67 @@ def ssrust_client(sslocal_bin: Path, work: Path, cp: int, sp: int, cipher: str, 
     cpath = cdir / "sslocal.json"
     cpath.write_text(json.dumps(cfg))
     return ProcSpec([str(sslocal_bin), "-c", str(cpath)], cdir, cp, "tcp", "sslocal")
+
+
+def gen_sudoku_keys() -> tuple[str, str, str]:
+    raw = os.urandom(32)
+    sk = x25519.X25519PrivateKey.from_private_bytes(raw)
+    pub = sk.public_key().public_bytes_raw()
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(raw)
+    uid = digest.finalize()[:8]
+    return b64url_nopad(raw), b64url_nopad(pub), b64url_nopad(uid + pub)
+
+
+def tsudoku_server(tsudoku_bin: Path, work: Path, sp: int, cfg_body: dict, ready_proto: str = "tcp") -> ProcSpec:
+    sdir = work / "ts_srv"
+    sdir.mkdir(exist_ok=True)
+    cfg = dict(cfg_body, listen=f"{HOST}:{sp}", log="debug")
+    cpath = sdir / "server.json"
+    cpath.write_text(json.dumps(cfg))
+    return ProcSpec([str(tsudoku_bin), "-c", str(cpath)], sdir, sp, ready_proto, "tsudoku-srv", settle=0.25)
+
+
+def tsudoku_client(tsudoku_bin: Path, work: Path, cp: int, sp: int, cfg_body: dict) -> ProcSpec:
+    cdir = work / "ts_cli"
+    cdir.mkdir(exist_ok=True)
+    cfg = dict(
+        cfg_body,
+        server=f"{HOST}:{sp}",
+        listen=f"{HOST}:{cp}",
+        mode="global",
+        rules=[],
+        log="debug",
+    )
+    cpath = cdir / "client.json"
+    cpath.write_text(json.dumps(cfg))
+    return ProcSpec([str(tsudoku_bin), "-c", str(cpath)], cdir, cp, "tcp", "tsudoku-cli", settle=0.25)
+
+
+def calibox_sudoku_server_with_domain_map(
+    calibox_bin: Path, work: Path, sp: int, inbound: dict, domain: str, ready_proto: str = "tcp"
+) -> ProcSpec:
+    sdir = work / "cb_srv"
+    sdir.mkdir(exist_ok=True)
+    cfg = {
+        "config": {"data-dir": str(sdir), "log-level": "debug"},
+        "dns": {
+            "enable": True,
+            "listen": f"{HOST}:{alloc_port()}",
+            "hosts": {
+                "enable": True,
+                "use-system": False,
+                "use-config": True,
+                "entries": {domain: HOST},
+            },
+        },
+        "api": {"enable": False},
+        "inbounds": [dict(inbound, name="in", listen=f"{HOST}:{sp}")],
+        "route": ["MATCH,DIRECT"],
+    }
+    cpath = sdir / "server.yaml"
+    cpath.write_text(json.dumps(cfg))
+    return ProcSpec([str(calibox_bin), "-c", str(cpath)], sdir, sp, ready_proto, "calibox-srv")
 
 
 # ---------------------------------------------------------------------------
@@ -2307,10 +2370,132 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
 
             cases.append(Case("shadowsocks-rust", f"{kind}-{cipher}", direction, _ss_rust()))
 
+    # =========================================================================
+    # 6. Official SUDOKU-ASCII/tsudoku (v2.0.0, commit 853aaf6ea9e3)
+    # =========================================================================
+    if "tsudoku" in bins:
+        ts = bins["tsudoku"]
+        sudoku_domain = "origin.interop.test"
+
+        def assert_domain_tcp_and_udp(socks_port: int, origins: Origins) -> None:
+            with socks5_tcp(socks_port, sudoku_domain, origins.tcp_echo_port) as conn:
+                payload = os.urandom(131072)
+                conn.sendall(payload)
+                assert recv_exact(conn, len(payload)) == payload
+            with socks5_tcp(socks_port, sudoku_domain, origins.server_first_port) as conn:
+                assert recv_exact(conn, 28) == b"220-calibox-interop-banner\r\n"
+                conn.sendall(b"HELO-probe")
+                assert recv_exact(conn, 14) == b"ACK:HELO-probe"
+            hb = sudoku_domain.encode()
+            hdr = b"\x00\x00\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", origins.udp_echo_port)
+            ctrl, udp, relay_addr = socks5_udp(socks_port)
+            with ctrl, udp:
+                token = b"MULTI:" + secrets.token_hex(8).encode()
+                udp.sendto(hdr + token, relay_addr)
+                replies = {
+                    strip_socks5_udp_header(udp.recvfrom(4096)[0]),
+                    strip_socks5_udp_header(udp.recvfrom(4096)[0]),
+                }
+                assert replies == {token + b":1", token + b":2"}
+                large = os.urandom(2400)
+                udp.sendto(hdr + large, relay_addr)
+                pkt, _ = udp.recvfrom(8192)
+                assert strip_socks5_udp_header(pkt) == large
+
+        for smode, udp_mode, low_ent, use_httpht in [
+            ("tcp-uot", "off", False, False),
+            ("low-entropy", "off", True, False),
+            ("native-udp", "on", False, False),
+            ("force-quic", "force", False, False),
+            ("httpht", "off", False, True),
+        ]:
+            for direction in ("calibox->peer", "peer->calibox"):
+                def _ts_case(
+                    d: str = direction,
+                    um: str = udp_mode,
+                    le: bool = low_ent,
+                    ht: bool = use_httpht,
+                ):
+                    def _run(work: Path, _b: dict[str, Path], _pki: dict[str, str], origins: Origins) -> None:
+                        sp, cp = alloc_port(), alloc_port()
+                        srv_priv, srv_pub, _ = gen_sudoku_keys()
+                        usr_priv, _, usr_cred = gen_sudoku_keys()
+                        fb_addr = f"{HOST}:{origins.server_first_port}"
+                        ready = "udp" if um == "force" else "tcp"
+
+                        cb_in: dict = {
+                            "type": "sudoku",
+                            "private-key": srv_priv,
+                            "users": [{"name": "u", "credential": usr_cred}],
+                            "udp-mode": um,
+                            "padding-rate": 0.1,
+                            "allow-udp": True,
+                        }
+                        if um != "force":
+                            cb_in["fallback"] = fb_addr
+                        if ht:
+                            cb_in["httpmask"] = {"enable": True}
+
+                        cb_out: dict = {
+                            "type": "sudoku",
+                            "server": HOST,
+                            "port": sp,
+                            "private-key": usr_priv,
+                            "server-key": srv_pub,
+                            "udp-mode": um,
+                            "padding-rate": 0.1,
+                            "table-type": "prefer-entropy" if le else "prefer-ascii",
+                            "allow-udp": True,
+                        }
+                        if ht:
+                            cb_out["httpmask"] = {"enable": True, "tls": False, "host": f"{HOST}:{sp}"}
+
+                        ts_in: dict = {
+                            "private-key": srv_priv,
+                            "users": [{"alias": "u", "key": usr_cred}],
+                            "udp": um,
+                            "padding-rate": 0.1,
+                        }
+                        if um != "force":
+                            ts_in["fallback"] = fb_addr
+                        if ht:
+                            ts_in["httpht"] = {"enable": True}
+
+                        ts_out: dict = {
+                            "server-key": srv_pub,
+                            "private-key": usr_priv,
+                            "udp": um,
+                            "padding-rate": 0.1,
+                            "low-entropy": le,
+                        }
+                        if ht:
+                            ts_out["httpht"] = {"enable": True, "host": f"http://{HOST}:{sp}"}
+
+                        if d == "calibox->peer":
+                            srv = tsudoku_server(ts, work, sp, ts_in, ready)
+                            cli = calibox_client(cb, work, cp, cb_out, log_level="debug")
+                            execute_pair(srv, cli, cp, origins, udp=True)
+                        else:
+                            srv = calibox_sudoku_server_with_domain_map(cb, work, sp, cb_in, sudoku_domain, ready)
+                            cli = tsudoku_client(ts, work, cp, sp, ts_out)
+                            execute_pair(
+                                srv,
+                                cli,
+                                cp,
+                                origins,
+                                tcp=False,
+                                udp=False,
+                                extra_check=lambda: assert_domain_tcp_and_udp(cp, origins),
+                            )
+
+                    return _run
+
+                cases.append(Case("tsudoku", f"sudoku-{smode}", direction, _ts_case()))
+
     return cases
 
 
-def resolve_bins(calibox_arg: Path | None, bin_dir_arg: Path | None) -> dict[str, Path]:
+def resolve_bins(calibox_arg: Path | None, bin_dir_arg: Path | None, peer: str = "all") -> dict[str, Path]:
     if calibox_arg is not None:
         calibox = calibox_arg
     else:
@@ -2326,17 +2511,18 @@ def resolve_bins(calibox_arg: Path | None, bin_dir_arg: Path | None) -> dict[str
         bdir = Path(os.environ.get("HOME", "/tmp")) / ".cache" / "calibox-interop" / "v1" / "bin"
 
     bins = {"calibox": calibox}
-    for name in ("xray", "mihomo", "sing-box", "hysteria", "ssserver", "sslocal"):
+    for name in ("xray", "mihomo", "sing-box", "hysteria", "ssserver", "sslocal", "tsudoku"):
         candidate = bdir / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             bins[name] = candidate.resolve()
         else:
             found = shutil.which(name)
-            if not found:
+            if found:
+                bins[name] = Path(found).resolve()
+            elif name != "tsudoku" or peer in ("all", "tsudoku"):
                 raise FileNotFoundError(
                     f"missing external binary '{name}' in {bdir} (run tests/interop/fetch_external_bins.sh first)"
                 )
-            bins[name] = Path(found).resolve()
     return bins
 
 
@@ -2346,7 +2532,7 @@ def main() -> int:
     ap.add_argument("--bin-dir", type=Path, help="Directory holding external official binaries")
     ap.add_argument(
         "--peer",
-        choices=("all", "xray", "mihomo", "sing-box", "hysteria", "shadowsocks-rust"),
+        choices=("all", "xray", "mihomo", "sing-box", "hysteria", "shadowsocks-rust", "tsudoku"),
         default="all",
         help="Filter by external implementation",
     )
@@ -2356,7 +2542,7 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="List matched test cases and exit")
     args = ap.parse_args()
 
-    bins = resolve_bins(args.calibox, args.bin_dir)
+    bins = resolve_bins(args.calibox, args.bin_dir, args.peer)
     all_cases = build_cases(bins)
     selected = [
         c
@@ -2383,12 +2569,21 @@ def main() -> int:
 
         def run_one(case: Case) -> tuple[Case, float, str | None]:
             t0 = time.perf_counter()
-            with tempfile.TemporaryDirectory(prefix=f"interop-{case.peer}-") as td:
-                try:
-                    case.run(Path(td), bins, pki, origins)
-                    return case, time.perf_counter() - t0, None
-                except Exception as exc:
-                    return case, time.perf_counter() - t0, str(exc)
+            last_err: str | None = None
+            for attempt in range(3):
+                with tempfile.TemporaryDirectory(prefix=f"interop-{case.peer}-") as td:
+                    try:
+                        case.run(Path(td), bins, pki, origins)
+                        return case, time.perf_counter() - t0, None
+                    except Exception as exc:
+                        last_err = str(exc)
+                        if (
+                            "Address already in use" in last_err
+                            or "os error 98" in last_err
+                        ) and attempt < 2:
+                            continue
+                        return case, time.perf_counter() - t0, last_err
+            return case, time.perf_counter() - t0, last_err
 
         try:
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
