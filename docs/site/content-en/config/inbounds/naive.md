@@ -32,7 +32,7 @@ inbounds:
 
 **`users`**: `object[]`
 
-Users allowed to connect, at least one. Each has a `username`, a `password`, and an optional `name`, or refers to a top-level [user](/docs/config/users/) with `user`. A `username` cannot contain `:`.
+Users allowed to connect, at least one. Each has a `username`, a non-empty `password`, and an optional `name`, or refers to a top-level [user](/docs/config/users/) with `user`. Usernames must be unique and cannot contain `:`.
 
 **`tls`**: `object`
 
@@ -44,14 +44,14 @@ Networks to listen on. `tcp` serves HTTP/2 and HTTP/1.1, `udp` serves HTTP/3. De
 
 **`probe-resistance`**: `boolean`
 
-Answers a wrong password with the decoy website. Default: `true`. With `false`, the server replies `407`, which reveals the proxy.
+Answers a wrong password or unauthenticated request like an ordinary website (serving `masquerade` for regular requests and `405` for `CONNECT`, without `Proxy-Authenticate`). Default: `true`. With `false`, unauthenticated `CONNECT` replies `407`, which reveals the proxy.
 
 **`masquerade`**: `object`
 
 The decoy website. Default: a `404` page. `type` is one of:
 
 - `not-found`: a `404` page.
-- `string`: fixed content from `status-code` (default `200`), `headers`, and `content`.
+- `string`: fixed content from `status-code` (`200–599` except `407`, default `200`), `headers`, and `content`.
 - `file`: static files from the directory `dir`, up to 16 MiB each.
 - `proxy`: forwards to `url` (`http://`, `https://`, or `unix:`). `rewrite-host` sets `Host` to the target; `insecure` skips checking its certificate. Responses are limited to 16 MiB.
 
@@ -77,6 +77,10 @@ Congestion control for HTTP/3. Default: `'bbr'`.
 
 Receive windows of one request and of the whole connection, such as `8MiB`. Defaults: 6 MiB and 15 MiB.
 
-**`tfo`**: `'off'` | `'on'` | `'auto'` / **`tcp-congestion`**: `string`
+**`tfo`**: `boolean | 'auto'`
 
-TCP Fast Open and congestion control of the listening socket. Optional.
+Whether to enable TCP Fast Open on the listening socket. Default: `false`. `auto` enables it on supported platforms; clients decide whether to use it.
+
+**`tcp-congestion`**: [`object`](/docs/config/outbounds/vless/#transport-config-tcp-congestion)
+
+TCP congestion control. Optional. Keeps the system default when omitted.

@@ -903,7 +903,8 @@ fn tcp_h2_client_hello_matches_chrome_fingerprint_and_shuffles_extensions() -> R
 #[tokio::test]
 async fn tcp_h2_preface_sends_chrome_settings_and_window_update() -> Result<()> {
     let (cert_pem, key_pem) = generate_test_cert();
-    let server_tls = crate::tls::build_tcp_server_config(&make_server_tls(&cert_pem, &key_pem))?;
+    let server_tls =
+        crate::tls::build_tcp_server_config(&make_server_tls(&cert_pem, &key_pem), None)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -970,5 +971,291 @@ async fn tcp_h2_preface_sends_chrome_settings_and_window_update() -> Result<()> 
         vec![(1, 65_536), (2, 0), (4, 6 * 1024 * 1024), (6, 262_144),]
     );
     assert_eq!(wu_inc, 15 * 1024 * 1024 - 65_535);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallback_for_alpn_negotiates_unknown_alpn_and_ignores_h2_http11() -> Result<()> {
+    use tokio_rustls::rustls as tcp_rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
+
+    // Local TCP fallback server for custom ALPN "foo".
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = fb_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(b"FOO-FB:").await;
+                    let _ = sock.write_all(&buf[..n]).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let (cert_pem, key_pem) = generate_test_cert();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "username": "alice", "password": "secret" }],
+        "network": "tcp",
+        "tls": {
+            "certs": [{
+                "cert": [cert_pem],
+                "key": [key_pem]
+            }]
+        },
+        "masquerade": {
+            "type": "string",
+            "status-code": 200,
+            "content": "decoy-home"
+        },
+        "fallback-for-alpn": {
+            "foo": fb_addr.to_string(),
+            "h2": "127.0.0.1:1",
+            "http/1.1": "127.0.0.1:1"
+        }
+    }))?;
+    inbound.check()?;
+
+    let server_task = tokio::spawn(prepare_with_listener(
+        listener,
+        "naive-alpn".to_owned(),
+        inbound,
+        Arc::new(LocalDirectHandler),
+    )?);
+
+    let build_connector = |alpns: &[&[u8]]| -> Result<tokio_rustls::TlsConnector> {
+        let mut roots = tcp_rustls::RootCertStore::empty();
+        for cert in tcp_rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+            roots.add(cert?)?;
+        }
+        let provider = Arc::new(tcp_rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = tcp_rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpns.iter().map(|p| p.to_vec()).collect();
+        Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+    };
+
+    // 1. Client offers ONLY unknown ALPN `["foo"]`: must negotiate `"foo"` and forward decrypted bytes.
+    let foo_conn = build_connector(&[b"foo"])?;
+    let sni = tcp_rustls::pki_types::ServerName::try_from("localhost")?;
+    let mut tls_foo = foo_conn
+        .connect(sni.clone(), TcpStream::connect(addr).await?)
+        .await?;
+    assert_eq!(tls_foo.get_ref().1.alpn_protocol(), Some(b"foo".as_slice()));
+    tls_foo.write_all(b"ping-custom").await?;
+    tls_foo.flush().await?;
+    let mut reply = Vec::new();
+    tls_foo.read_to_end(&mut reply).await?;
+    assert_eq!(reply, b"FOO-FB:ping-custom");
+
+    // 2. Client offers `["foo", "h2"]`: server prefers `"h2"` and ignores `"h2"` entry in fallback-for-alpn.
+    let both_conn = build_connector(&[b"foo", b"h2"])?;
+    let tls_h2 = both_conn
+        .connect(sni.clone(), TcpStream::connect(addr).await?)
+        .await?;
+    assert_eq!(tls_h2.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    let (mut h2_req, h2_driver) = h2::client::handshake(tls_h2).await?;
+    tokio::spawn(h2_driver);
+    let get_req = http::Request::builder()
+        .method(Method::GET)
+        .uri("https://localhost/")
+        .body(())?;
+    let (resp_fut, _) = h2_req.send_request(get_req, true)?;
+    let resp = resp_fut.await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Client offers ONLY unconfigured ALPN `["bar"]`: must still fail TLS ALPN negotiation.
+    let bar_conn = build_connector(&[b"bar"])?;
+    assert!(
+        bar_conn
+            .connect(sni, TcpStream::connect(addr).await?)
+            .await
+            .is_err(),
+        "unconfigured ALPN must be rejected during TLS handshake"
+    );
+
+    server_task.abort();
+    Ok(())
+}
+
+#[test]
+fn strict_config_validation_for_users_passwords_status_concurrency_and_net_opts() {
+    // 1. Duplicate usernames in inbound.users must be rejected even when passwords differ.
+    let dup_users: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [
+            { "username": "alice", "password": "pw1" },
+            { "username": "alice", "password": "pw2" }
+        ]
+    }))
+    .unwrap();
+    assert!(dup_users.check().is_err());
+
+    // 2. Missing or empty password must be rejected on inbound and outbound.
+    assert!(
+        serde_json::from_value::<Inbound>(serde_json::json!({
+            "users": [{ "username": "alice" }]
+        }))
+        .is_err(),
+        "missing password on inbound user must fail deserialization"
+    );
+    let empty_in_pw: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "username": "alice", "password": "" }]
+    }))
+    .unwrap();
+    assert!(empty_in_pw.check().is_err());
+
+    assert!(
+        serde_json::from_value::<Proxy>(serde_json::json!({
+            "server": "example.com",
+            "port": 443,
+            "auth": { "username": "alice" }
+        }))
+        .is_err(),
+        "missing password in outbound auth object must fail deserialization"
+    );
+    for bad_out in [
+        serde_json::json!({ "server": "example.com", "port": 443, "username": "alice" }),
+        serde_json::json!({ "server": "example.com", "port": 443, "username": "alice", "password": "" }),
+        serde_json::json!({ "server": "example.com", "port": 443, "username": "", "password": "pw" }),
+        serde_json::json!({ "server": "example.com", "port": 443, "password": "pw" }),
+    ] {
+        let p: Proxy = serde_json::from_value(bad_out.clone()).unwrap();
+        assert!(p.check().is_err(), "expected error for {bad_out}");
+    }
+
+    // 3. masquerade.status-code must be in 200..=599 and != 407.
+    for bad_code in [0u16, 99, 100, 101, 199, 407, 600, 999] {
+        let m: Masquerade = serde_json::from_value(serde_json::json!({
+            "type": "string",
+            "status-code": bad_code,
+            "content": "x"
+        }))
+        .unwrap();
+        assert!(
+            crate::masquerade::DecoySite::validate(&m).is_err(),
+            "status-code {bad_code} must be rejected"
+        );
+    }
+    for ok_code in [200u16, 204, 301, 403, 404, 503, 599] {
+        let m: Masquerade = serde_json::from_value(serde_json::json!({
+            "type": "string",
+            "status-code": ok_code,
+            "content": "x"
+        }))
+        .unwrap();
+        crate::masquerade::DecoySite::validate(&m)
+            .unwrap_or_else(|e| panic!("status-code {ok_code} should pass: {e}"));
+    }
+
+    // 4. insecure-concurrency defaults to 1 when omitted, and rejects 0 or > 64.
+    let default_proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "example.com",
+        "port": 443
+    }))
+    .unwrap();
+    assert_eq!(default_proxy.insecure_concurrency, 1);
+    default_proxy.check().unwrap();
+
+    for bad_conc in [0usize, 65] {
+        let p: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "example.com",
+            "port": 443,
+            "insecure-concurrency": bad_conc
+        }))
+        .unwrap();
+        assert!(p.check().is_err(), "concurrency {bad_conc} must fail");
+    }
+
+    // 5. tfo (boolean | 'auto'), happy-eyeballs subfields, and tcp-congestion object schema.
+    for tfo_val in [
+        serde_json::json!(false),
+        serde_json::json!(true),
+        serde_json::json!("auto"),
+    ] {
+        let p: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "example.com",
+            "port": 443,
+            "tfo": tfo_val,
+            "happy-eyeballs": {
+                "enable": true,
+                "try-delay-ms": 200,
+                "ipver-prefer": "ipv6",
+                "interleave": 2,
+                "max-concurrent-try": 6
+            },
+            "tcp-congestion": {
+                "algorithm": "bbr",
+                "prefer": "kernel",
+                "bbr-profile": "aggressive"
+            }
+        }))
+        .unwrap();
+        p.check().unwrap();
+    }
+    for bad_tfo in ["on", "off"] {
+        assert!(
+            serde_json::from_value::<Proxy>(serde_json::json!({
+                "server": "example.com",
+                "port": 443,
+                "tfo": bad_tfo
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn probe_resistance_false_returns_407_on_connect_and_decoy_on_get() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "username": "bob", "password": "secret" }],
+        "probe-resistance": false,
+        "masquerade": {
+            "type": "string",
+            "status-code": 200,
+            "content": "public-page"
+        }
+    }))?;
+    inbound.check()?;
+    let server = tokio::spawn(prepare_with_listener(
+        listener,
+        "naive-no-pr".to_owned(),
+        inbound,
+        Arc::new(LocalDirectHandler),
+    )?);
+
+    let (mut requests, conn) = h2::client::handshake(TcpStream::connect(addr).await?).await?;
+    tokio::spawn(conn);
+
+    // Unauthenticated CONNECT with probe-resistance: false -> 407 + Proxy-Authenticate.
+    let connect_req = http::Request::builder()
+        .method(Method::CONNECT)
+        .uri("127.0.0.1:80")
+        .body(())?;
+    let (resp, _open): (_, h2::SendStream<bytes::Bytes>) =
+        requests.send_request(connect_req, false)?;
+    let resp = resp.await?;
+    assert_eq!(resp.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    assert!(resp.headers().contains_key("proxy-authenticate"));
+
+    // Regular GET / still serves masquerade decoy page.
+    let get_req = http::Request::builder()
+        .method(Method::GET)
+        .uri("http://localhost/")
+        .body(())?;
+    let (get_resp, _) = requests.send_request(get_req, true)?;
+    let get_resp = get_resp.await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+
+    server.abort();
     Ok(())
 }
