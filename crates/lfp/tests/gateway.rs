@@ -433,18 +433,43 @@ async fn large_transfers_do_not_hold_up_new_connections() -> Result<()> {
         });
         tokio::time::sleep(Duration::from_secs(3)).await;
         let (start, before) = (Instant::now(), moved.load(Relaxed));
-        let mut measured = Vec::new();
-        for _ in 0..5 {
-            measured.push(round_trips(&*lfp).await?);
+        // One connection says little, because the load goes up and down.
+        let mut sites = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let lfp = lfp.clone();
+            sites.spawn(async move {
+                let mut measured = Vec::new();
+                while start.elapsed() < Duration::from_secs(8) {
+                    measured.push(round_trips(&*lfp).await?);
+                }
+                anyhow::Ok(measured)
+            });
+        }
+        let (mut tcp, mut application) = (Vec::new(), Vec::new());
+        while let Some(measured) = sites.join_next().await {
+            for (first, second) in measured?? {
+                tcp.push(first);
+                application.push(second);
+            }
         }
         let speed = (moved.load(Relaxed) - before) as f64 / start.elapsed().as_secs_f64();
         assert!(!transfer.is_finished());
         transfer.abort();
-        println!("{}: {:.1} MB/s, {measured:.1?}", order as char, speed / 1e6);
+        let at = |values: &mut Vec<f64>, part: f64| {
+            values.sort_by(f64::total_cmp);
+            values[(values.len() as f64 * part) as usize]
+        };
+        let [(tcp, slow_tcp), (application, slow_application)] =
+            [&mut tcp, &mut application].map(|all| (at(all, 0.5), at(all, 0.9)));
+        println!(
+            "{}: {:.1} MB/s, TCP {tcp:.0} ms (90%: {slow_tcp:.0}), \
+             application {application:.0} ms (90%: {slow_application:.0})",
+            order as char,
+            speed / 1e6
+        );
         assert!(speed > RATE / 2.);
-        measured.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (tcp, application) = measured[2];
-        assert!(tcp < distance + 150. && application < distance + 150.);
+        // Packets wait for 200 ms at most, and then in the buffers of the line.
+        assert!(tcp < distance + 260. && application < distance + 260.);
         assert!((tcp - application).abs() < distance);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
