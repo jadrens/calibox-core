@@ -79,36 +79,75 @@ async fn authenticate<R: AsyncRead + AsyncWrite + Unpin>(
     let head = hb.ensure(socket, 2).await?;
     ensure!(head[0] == 5, "expected SOCKS5 greeting");
     let nmethods = usize::from(head[1]);
-    ensure!(nmethods > 0, "empty SOCKS5 field");
     let frame = hb.ensure(socket, 2 + nmethods).await?;
     let method = if session.auth.is_empty() { 0 } else { 2 };
     let accepted = frame[2..2 + nmethods].contains(&method);
     hb.consume(2 + nmethods);
     if !accepted {
         socket.write_all(&[5, 0xff]).await?;
+        socket.flush().await?;
         bail!("no acceptable SOCKS5 auth method");
     }
     socket.write_all(&[5, method]).await?;
+    socket.flush().await?;
     if !session.auth.is_empty() {
+        let ver = hb.ensure(socket, 1).await?[0];
+        if ver != 1 {
+            socket.write_all(&[1, 1]).await?;
+            socket.flush().await?;
+            bail!("invalid SOCKS5 auth version");
+        }
         let auth_head = hb.ensure(socket, 2).await?;
-        ensure!(auth_head[0] == 1, "invalid SOCKS5 auth version");
         let ulen = usize::from(auth_head[1]);
-        ensure!(ulen > 0, "empty SOCKS5 field");
         let with_plen = hb.ensure(socket, 2 + ulen + 1).await?;
         let plen = usize::from(with_plen[2 + ulen]);
-        ensure!(plen > 0, "empty SOCKS5 field");
         let full = hb.ensure(socket, 3 + ulen + plen).await?;
         let username = &full[2..2 + ulen];
         let password = &full[3 + ulen..3 + ulen + plen];
-        session.user = session.auth.iter().position(|auth| {
-            username == auth.username.as_bytes() && password == auth.password.as_bytes()
-        });
+        session.user = (ulen > 0 && plen > 0)
+            .then(|| {
+                session.auth.iter().position(|auth| {
+                    username == auth.username.as_bytes() && password == auth.password.as_bytes()
+                })
+            })
+            .flatten();
         hb.consume(3 + ulen + plen);
         let valid = session.user.is_some();
         socket.write_all(&[1, u8::from(!valid)]).await?;
+        socket.flush().await?;
         ensure!(valid, "SOCKS5 authentication failed");
     }
     Ok(())
+}
+
+const fn reply_frame(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+fn connect_err_reply(error: &anyhow::Error) -> &'static [u8] {
+    const GENERAL: [u8; 10] = reply_frame(1);
+    const NOT_ALLOWED: [u8; 10] = reply_frame(2);
+    const NET_UNREACH: [u8; 10] = reply_frame(3);
+    const HOST_UNREACH: [u8; 10] = reply_frame(4);
+    const REFUSED: [u8; 10] = reply_frame(5);
+
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::PermissionDenied => return &NOT_ALLOWED,
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::NetworkDown => {
+                    return &NET_UNREACH;
+                }
+                std::io::ErrorKind::HostUnreachable => return &HOST_UNREACH,
+                std::io::ErrorKind::ConnectionRefused => return &REFUSED,
+                _ => {}
+            }
+        }
+        if cause.to_string() == "route rejected" {
+            return &NOT_ALLOWED;
+        }
+    }
+    &GENERAL
 }
 
 async fn reply<W: AsyncWrite + Unpin>(
@@ -122,9 +161,9 @@ async fn reply<W: AsyncWrite + Unpin>(
         AddressFormat::SOCKS.put(&mut bytes, &addr.into())?;
         socket.write_all(&bytes).await?;
     } else {
-        let bytes = [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
-        socket.write_all(&bytes).await?;
+        socket.write_all(&reply_frame(code)).await?;
     }
+    socket.flush().await?;
     Ok(())
 }
 
@@ -135,37 +174,45 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(u8, Target)> {
     authenticate(socket, hb, session).await?;
     let header = hb.ensure(socket, 4).await?;
-    ensure!(header[0] == 5 && header[2] == 0, "invalid SOCKS5 request");
-    let (cmd, atyp) = (header[1], header[3]);
-    let parsed: Result<(usize, Target)> = async {
-        let total = match atyp {
-            1 => 4 + 4 + 2,
-            4 => 4 + 16 + 2,
-            3 => {
-                let h5 = hb.ensure(socket, 5).await?;
-                4 + 1 + usize::from(h5[4]) + 2
-            }
-            other => bail!("invalid address type {other}"),
-        };
-        let raw = hb.ensure(socket, total).await?;
-        let (target, rest) = AddressFormat::SOCKS
-            .split(&raw[3..total])?
-            .ok_or_else(|| anyhow::anyhow!("truncated SOCKS5 target"))?;
-        debug_assert!(rest.is_empty());
-        ensure!(!target.host.is_empty(), "empty SOCKS5 host name");
-        Ok((total, target))
+    if header[0] != 5 || header[2] != 0 {
+        reply(socket, 1, None).await?;
+        bail!("invalid SOCKS5 request");
     }
-    .await;
-    match parsed {
-        Ok((total, target)) => {
-            hb.consume(total);
-            Ok((cmd, target))
+    let (cmd, atyp) = (header[1], header[3]);
+    let total = match atyp {
+        1 => 4 + 4 + 2,
+        4 => 4 + 16 + 2,
+        3 => {
+            let h5 = hb.ensure(socket, 5).await?;
+            4 + 1 + usize::from(h5[4]) + 2
+        }
+        other => {
+            let code = if matches!(cmd, CONNECT | UDP_ASSOCIATE) {
+                8
+            } else {
+                7
+            };
+            reply(socket, code, None).await?;
+            bail!("invalid address type {other}");
+        }
+    };
+    let raw = hb.ensure(socket, total).await?;
+    let target = match AddressFormat::SOCKS.split(&raw[3..total]) {
+        Ok(Some((target, rest))) if !target.host.is_empty() => {
+            debug_assert!(rest.is_empty());
+            target
+        }
+        Ok(_) => {
+            reply(socket, 1, None).await?;
+            bail!("empty SOCKS5 host name");
         }
         Err(error) => {
-            reply(socket, 8, None).await?;
-            Err(error)
+            reply(socket, 1, None).await?;
+            return Err(error);
         }
-    }
+    };
+    hb.consume(total);
+    Ok((cmd, target))
 }
 
 pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
@@ -174,14 +221,18 @@ pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
         timeout(HANDSHAKE, request(&mut socket, &mut hb, &mut session)).await??;
     match command {
         CONNECT if target.port != 0 => {
-            const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-            const ERR: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+            const OK: [u8; 10] = reply_frame(0);
+            const ERR: [u8; 10] = reply_frame(1);
             session
                 .relay_tcp_with_prefix(
                     socket,
                     target,
                     hb.remainder(),
-                    calibox_transport::TcpReply { ok: &OK, err: &ERR },
+                    calibox_transport::TcpReply {
+                        ok: &OK,
+                        err: &ERR,
+                        map_err: Some(connect_err_reply),
+                    },
                 )
                 .await
         }
@@ -387,5 +438,40 @@ mod tests {
         assert_eq!(target, Target::new("127.0.0.1", 8080));
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         assert_eq!(hb.remainder(), b"PING");
+    }
+
+    #[test]
+    fn maps_connect_errors_to_rfc1928_rep_codes() {
+        let check = |err: anyhow::Error, expected: u8| {
+            let reply = connect_err_reply(&err);
+            assert_eq!(reply, &[5, expected, 0, 1, 0, 0, 0, 0, 0, 0]);
+        };
+        check(
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            5,
+        );
+        check(
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("dial failed"),
+            5,
+        );
+        check(
+            std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into(),
+            3,
+        );
+        check(
+            std::io::Error::from(std::io::ErrorKind::NetworkDown).into(),
+            3,
+        );
+        check(
+            std::io::Error::from(std::io::ErrorKind::HostUnreachable).into(),
+            4,
+        );
+        check(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+            2,
+        );
+        check(anyhow::anyhow!("route rejected"), 2);
+        check(anyhow::anyhow!("other upstream error"), 1);
     }
 }

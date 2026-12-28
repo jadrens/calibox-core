@@ -48,6 +48,7 @@ SOCKS5 入站和出站分别可用 `{"type":"socks5"}` 和 `{"type":"socks5","se
 | --- | --- | --- |
 | `type` | 两端必填 | `http`、`https`、`socks5`、`mixed`（仅入站） |
 | 入站 `users` | 入站可选 | 含非空 `username`、`password` 的对象数组（不可为空数组，用户名不得重复）；省略表示免认证 |
+| 入站 `fullcone` | `socks5`/`mixed` 入站可选 | 布尔值，默认省略（`false`）；供根程序为直连 UDP 启用 Fullcone NAT，`http`/`https` 入站拒绝该字段 |
 | 出站 `auth` | 出站可选 | 含非空字符串 `username`、`password` 的对象。省略表示免认证。HTTP Basic 用户名不能含冒号，SOCKS5 按 RFC 1929 限制每项为 1–255 字节；`mixed` 同时满足两项约束 |
 | `server`、`port` | 出站必填 | 代理主机名或无方括号 IP，端口为 1–65535 的整数 |
 | `tls.certs` | HTTPS 入站必填 | 证书列表，字段与 VLESS 入站的 `tls` 相同：`cert-file`/`cert`、`key-file`/`key`、`server-names`。同级的 `client-ca-file`/`client-ca` 启用 mTLS，`alpn` 只能为 `[http/1.1]` |

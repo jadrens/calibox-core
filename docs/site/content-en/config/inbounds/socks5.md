@@ -14,6 +14,7 @@ inbounds:
     type: socks5                        # Required
     listen: '127.0.0.1:17891'           # IP:port or a list. Required
     # interface-name: eth0              # Bind to one interface. Default: not bound
+    # fullcone: false                   # Fullcone NAT for direct UDP. Default: false
     <!-- quote: yaml-users -->
 ```
 
@@ -36,6 +37,10 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 **`interface-name`**: `string`
 
 The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
+
+**`fullcone`**: `boolean`
+
+Whether to use Fullcone NAT for UDP sessions that connect directly. Default value is `false` (each destination uses a connected UDP socket and only accepts replies from the original target address and port). When `true`, flows from the same client source endpoint (isolated per authenticated user) share an outgoing port, accept replies from other ports or endpoints, and write the actual sender address into the SOCKS5 UDP reply header.
 
 **`users`**: [`list of objects`](#users)
 

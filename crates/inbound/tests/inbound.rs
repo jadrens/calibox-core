@@ -51,10 +51,29 @@ fn inbound_validates_mixed_and_tproxy_configs() {
         "name": "mix",
         "type": "mixed",
         "listen": "127.0.0.1:17891",
+        "fullcone": true,
         "users": [{"username": "u", "password": "p"}]
     }))
     .unwrap();
     assert!(Listener::new(&valid_mixed).is_ok());
+
+    let valid_socks_cone: calibox_config::Inbound = serde_json::from_value(json!({
+        "name": "socks-cone",
+        "type": "socks5",
+        "listen": "127.0.0.1:17895",
+        "fullcone": false
+    }))
+    .unwrap();
+    assert!(Listener::new(&valid_socks_cone).is_ok());
+
+    let http_fullcone: calibox_config::Inbound = serde_json::from_value(json!({
+        "name": "http-cone",
+        "type": "http",
+        "listen": "127.0.0.1:17896",
+        "fullcone": true
+    }))
+    .unwrap();
+    assert!(Listener::new(&http_fullcone).is_err());
 
     let single_auth_mixed: calibox_config::Inbound = serde_json::from_value(json!({
         "name": "mix-legacy",

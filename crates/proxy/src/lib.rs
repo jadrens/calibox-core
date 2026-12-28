@@ -54,6 +54,7 @@ pub struct Inbound {
     pub protocol: Protocol,
     pub users: Option<Vec<Auth>>,
     pub tls: Option<ServerTls>,
+    pub fullcone: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -126,6 +127,10 @@ impl Session {
 impl Inbound {
     fn validate_users(&self) -> Result<()> {
         validate(self.protocol, None, self.tls.is_some())?;
+        ensure!(
+            matches!(self.protocol, Protocol::Socks5 | Protocol::Mixed) || self.fullcone.is_none(),
+            "fullcone requires type socks5 or mixed"
+        );
         if let Some(users) = &self.users {
             ensure!(!users.is_empty(), "expected nonempty users");
             let mut names = std::collections::HashSet::new();
