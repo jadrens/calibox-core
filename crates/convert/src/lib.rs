@@ -2013,6 +2013,7 @@ pub fn convert(text: &str, format: Option<Format>, opts: &Options) -> Result<Con
             format: Format::Clash,
             config,
             warnings: warnings.take(),
+            sanitized: false,
         });
     }
     let doc = parse_document(text)?;
