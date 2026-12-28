@@ -9,9 +9,8 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
+use bytes::BytesMut;
 use calibox_transport::Stream;
-use futures_util::{Sink, Stream as FuturesStream};
 use http::{
     Request, Response, StatusCode,
     header::{HeaderName, HeaderValue},
@@ -19,12 +18,11 @@ use http::{
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async, client_async,
+    accept_hdr_async,
     tungstenite::{
-        Error as WsError, Message,
         client::IntoClientRequest,
-        error::ProtocolError,
         handshake::{
+            client::generate_request,
             derive_accept_key,
             server::{ErrorResponse, Request as WsServerRequest, Response as WsServerResponse},
         },
@@ -34,6 +32,15 @@ use tokio_tungstenite::{
 
 const DEFAULT_EARLY_DATA_HEADER: &str = "Sec-WebSocket-Protocol";
 const MAX_EARLY_DATA_LIMIT: usize = 65536;
+const MAX_WRITE_FRAME_PAYLOAD: usize = 64 * 1024;
+const RX_SCRATCH_LEN: usize = 32 * 1024;
+
+const OP_CONTINUATION: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -54,15 +61,6 @@ pub struct WsOptions {
     pub headers: BTreeMap<String, String>,
     pub max_early_data: usize,
     pub early_data_header_name: String,
-}
-
-/// WebSocket cannot close only one direction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Shutdown {
-    /// Tells the peer that we are done. It may then stop sending.
-    Close,
-    /// Keeps the connection open, so that the rest of a response still arrives.
-    Flush,
 }
 
 impl WsConfig {
@@ -182,33 +180,28 @@ async fn client_ws_handshake<S>(
     req: Request<()>,
     mut stream: S,
     allow_missing_subprotocol: bool,
-) -> Result<WebSocketStream<S>>
+) -> Result<ReadyWs<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if !allow_missing_subprotocol {
-        let (ws, _) = client_async(req, stream).await?;
-        return Ok(ws);
-    }
-    let sec_ws_key = req
-        .headers()
-        .get(http::header::SEC_WEBSOCKET_KEY)
-        .and_then(|v| v.to_str().ok())
-        .context("missing Sec-WebSocket-Key")?;
+    let requested_subprotocols = match req.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL) {
+        Some(val) => {
+            let text = val
+                .to_str()
+                .context("invalid UTF-8 in Sec-WebSocket-Protocol request header")?;
+            let list: Vec<String> = text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if list.is_empty() { None } else { Some(list) }
+        }
+        None => None,
+    };
+
+    let (raw_req, sec_ws_key) = generate_request(req)?;
     let expected_accept = derive_accept_key(sec_ws_key.as_bytes());
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let mut raw_req = format!("GET {path} HTTP/1.1\r\n").into_bytes();
-    for (name, value) in req.headers() {
-        raw_req.extend_from_slice(name.as_str().as_bytes());
-        raw_req.extend_from_slice(b": ");
-        raw_req.extend_from_slice(value.as_bytes());
-        raw_req.extend_from_slice(b"\r\n");
-    }
-    raw_req.extend_from_slice(b"\r\n");
     stream.write_all(&raw_req).await?;
     stream.flush().await?;
 
@@ -230,29 +223,53 @@ where
         .context("invalid UTF-8 in WebSocket handshake response")?;
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().context("empty WebSocket handshake response")?;
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut status_parts = status_line.split_whitespace();
+    let http_ver = status_parts
+        .next()
+        .context("malformed WebSocket status line")?;
+    ensure!(
+        http_ver.eq_ignore_ascii_case("HTTP/1.1"),
+        "unexpected HTTP version in WebSocket response: {http_ver}"
+    );
+    let status_code = status_parts
+        .next()
         .context("malformed WebSocket status line")?;
     ensure!(
         status_code == "101",
         "WebSocket upgrade rejected with status {status_code}"
     );
+
     let mut has_upgrade = false;
     let mut has_connection = false;
+    let mut accept_count = 0usize;
     let mut accept_ok = false;
+    let mut returned_subprotocol: Option<&str> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim();
             let value = value.trim();
             if name.eq_ignore_ascii_case("upgrade") {
-                has_upgrade = value.eq_ignore_ascii_case("websocket");
+                has_upgrade |= value
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("websocket"));
             } else if name.eq_ignore_ascii_case("connection") {
-                has_connection = value
+                has_connection |= value
                     .split(',')
                     .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
             } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                accept_count += 1;
                 accept_ok = value == expected_accept;
+            } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+                ensure!(
+                    value.is_empty(),
+                    "unexpected Sec-WebSocket-Extensions in WebSocket response"
+                );
+            } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                ensure!(
+                    returned_subprotocol.is_none(),
+                    "duplicate Sec-WebSocket-Protocol in WebSocket response"
+                );
+                returned_subprotocol = Some(value);
             }
         }
     }
@@ -265,35 +282,52 @@ where
         "missing or invalid Connection header in WebSocket response"
     );
     ensure!(
-        accept_ok,
+        accept_count == 1 && accept_ok,
         "invalid Sec-WebSocket-Accept in WebSocket response"
     );
-    let trailing = resp_buf[header_end + 4..].to_vec();
-    Ok(WebSocketStream::from_partially_read(stream, trailing, Role::Client, None).await)
+    match (&requested_subprotocols, returned_subprotocol) {
+        (Some(allowed), Some(actual)) => {
+            ensure!(
+                allowed.iter().any(|p| p == actual),
+                "server returned unrequested Sec-WebSocket-Protocol: {actual}"
+            );
+        }
+        (Some(_), None) if !allow_missing_subprotocol => {
+            anyhow::bail!("missing Sec-WebSocket-Protocol in WebSocket response");
+        }
+        (Some(_), None) => {}
+        (None, Some(actual)) => {
+            anyhow::bail!("unexpected Sec-WebSocket-Protocol in WebSocket response: {actual}");
+        }
+        (None, None) => {}
+    }
+
+    let trailing = &resp_buf[header_end + 4..];
+    Ok(ReadyWs::new(stream, Role::Client, trailing))
 }
 
 pub async fn connect(stream: Stream, authority: String, opts: &WsOptions) -> Result<Stream> {
     if opts.max_early_data == 0 {
         let req = build_request(&authority, opts, None)?;
-        connect_with(stream, req, Shutdown::Close).await
+        connect_with(stream, req).await
     } else {
         Ok(Box::new(WsStream::pending(stream, authority, opts.clone())))
     }
 }
 
-pub async fn connect_with(
-    stream: Stream,
-    request: Request<()>,
-    shutdown: Shutdown,
-) -> Result<Stream> {
-    let (ws, _) = client_async(request, stream).await?;
-    Ok(Box::new(WsStream::ready(ws, Vec::new(), shutdown)))
+pub async fn connect_with(stream: Stream, request: Request<()>) -> Result<Stream> {
+    let ws = client_ws_handshake(stream_request(request), stream, false).await?;
+    Ok(Box::new(WsStream::ready(ws, Vec::new())))
+}
+
+#[inline]
+fn stream_request(request: Request<()>) -> Request<()> {
+    request
 }
 
 /// Accepts the requests that `check` agrees with. Early data is ignored.
 pub async fn accept_with(
     stream: Stream,
-    shutdown: Shutdown,
     check: impl Fn(&WsServerRequest) -> Result<(), StatusCode> + Unpin,
 ) -> Result<Stream> {
     let respond = |req: &WsServerRequest, resp| match check(req) {
@@ -301,7 +335,10 @@ pub async fn accept_with(
         Err(status) => Err(reject_response(status, "not found")),
     };
     let ws = accept_hdr_async(stream, respond).await?;
-    Ok(Box::new(WsStream::ready(ws, Vec::new(), shutdown)))
+    Ok(Box::new(WsStream::ready(
+        ReadyWs::new(ws.into_inner(), Role::Server, &[]),
+        Vec::new(),
+    )))
 }
 
 pub async fn accept(stream: Stream, opts: &WsOptions) -> Result<Stream> {
@@ -415,13 +452,631 @@ pub async fn accept(stream: Stream, opts: &WsOptions) -> Result<Stream> {
     .await?;
 
     Ok(Box::new(WsStream::ready(
-        ws,
+        ReadyWs::new(ws.into_inner(), Role::Server, &[]),
         early_data.unwrap_or_default(),
-        Shutdown::Close,
     )))
 }
 
-type HandshakeFuture<S> = Pin<Box<dyn Future<Output = Result<WebSocketStream<S>>> + Send>>;
+fn protocol_err(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn is_valid_wire_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+fn is_benign_close_io_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn apply_mask(mut buf: &mut [u8], mask: [u8; 4], mut offset: usize) {
+    offset &= 3;
+    while !buf.is_empty() && offset != 0 {
+        buf[0] ^= mask[offset];
+        buf = &mut buf[1..];
+        offset = (offset + 1) & 3;
+    }
+    for chunk in buf.chunks_exact_mut(4) {
+        chunk[0] ^= mask[0];
+        chunk[1] ^= mask[1];
+        chunk[2] ^= mask[2];
+        chunk[3] ^= mask[3];
+    }
+    let rem = buf.chunks_exact_mut(4).into_remainder();
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b ^= mask[i];
+    }
+}
+
+fn append_frame(dst: &mut Vec<u8>, role: Role, opcode: u8, payload: &[u8]) {
+    let masked = matches!(role, Role::Client);
+    let mask_bit = if masked { 0x80 } else { 0x00 };
+    let len = payload.len();
+    dst.reserve(14 + len);
+    dst.push(0x80 | (opcode & 0x0f));
+    if len <= 125 {
+        dst.push(mask_bit | (len as u8));
+    } else if len <= u16::MAX as usize {
+        dst.push(mask_bit | 126);
+        dst.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        dst.push(mask_bit | 127);
+        dst.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if masked {
+        let mask: [u8; 4] = rand::random();
+        dst.extend_from_slice(&mask);
+        let start = dst.len();
+        dst.extend_from_slice(payload);
+        apply_mask(&mut dst[start..], mask, 0);
+    } else {
+        dst.extend_from_slice(payload);
+    }
+}
+
+enum HeaderParse {
+    NeedMore,
+    Control {
+        opcode: u8,
+        hdr_len: usize,
+        total_hdr_len: usize,
+        payload_len: usize,
+        masked: bool,
+    },
+    Data {
+        opcode: u8,
+        fin: bool,
+        hdr_len: usize,
+        total_hdr_len: usize,
+        payload_len: usize,
+        masked: bool,
+    },
+}
+
+/// Post-handshake RFC 6455 frame stream with independent read/write half-close states.
+///
+/// Receiving a `Close` frame surfaces clean EOF on `poll_read` without disabling `poll_write`,
+/// allowing the local side to finish transmitting any remaining response frames before sending its
+/// reply `Close` frame in `poll_shutdown`. Conversely, `poll_shutdown` sends our `Close` frame
+/// without shutting down the underlying transport until the peer has also closed.
+struct ReadyWs<S> {
+    io: S,
+    role: Role,
+    rx_wire: BytesMut,
+    rx_scratch: Box<[u8]>,
+    rx_data_remaining: usize,
+    rx_mask: Option<([u8; 4], usize)>,
+    rx_in_fragment: bool,
+    rx_data_fin: bool,
+    peer_closed: bool,
+    peer_close_code: Option<u16>,
+    pending_pong: Option<Vec<u8>>,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+    writer_waiting: bool,
+    close_queued: bool,
+    write_closed: bool,
+}
+
+impl<S> ReadyWs<S> {
+    fn new(io: S, role: Role, initial_wire: &[u8]) -> Self {
+        let mut rx_wire = BytesMut::with_capacity(initial_wire.len().max(4096));
+        if !initial_wire.is_empty() {
+            rx_wire.extend_from_slice(initial_wire);
+        }
+        Self {
+            io,
+            role,
+            rx_wire,
+            rx_scratch: vec![0u8; RX_SCRATCH_LEN].into_boxed_slice(),
+            rx_data_remaining: 0,
+            rx_mask: None,
+            rx_in_fragment: false,
+            rx_data_fin: true,
+            peer_closed: false,
+            peer_close_code: None,
+            pending_pong: None,
+            tx_buf: Vec::new(),
+            tx_pos: 0,
+            writer_waiting: false,
+            close_queued: false,
+            write_closed: false,
+        }
+    }
+
+    fn parse_next_header(&self) -> io::Result<HeaderParse> {
+        if self.rx_wire.len() < 2 {
+            return Ok(HeaderParse::NeedMore);
+        }
+        let b0 = self.rx_wire[0];
+        let b1 = self.rx_wire[1];
+        if (b0 & 0x70) != 0 {
+            return Err(protocol_err("non-zero WebSocket RSV bits"));
+        }
+        let fin = (b0 & 0x80) != 0;
+        let opcode = b0 & 0x0f;
+        let masked = (b1 & 0x80) != 0;
+        if matches!(self.role, Role::Server) && !masked {
+            return Err(protocol_err("unmasked WebSocket frame from client"));
+        }
+        if matches!(self.role, Role::Client) && masked {
+            return Err(protocol_err("masked WebSocket frame from server"));
+        }
+
+        let is_control = (opcode & 0x08) != 0;
+        if is_control && !fin {
+            return Err(protocol_err("fragmented WebSocket control frame"));
+        }
+
+        let len7 = (b1 & 0x7f) as usize;
+        let (hdr_len, payload_len) = match len7 {
+            0..=125 => (2usize, len7),
+            126 => {
+                if is_control {
+                    return Err(protocol_err("WebSocket control frame exceeds 125 bytes"));
+                }
+                if self.rx_wire.len() < 4 {
+                    return Ok(HeaderParse::NeedMore);
+                }
+                let len16 = u16::from_be_bytes([self.rx_wire[2], self.rx_wire[3]]) as usize;
+                if len16 < 126 {
+                    return Err(protocol_err("non-minimal WebSocket frame length"));
+                }
+                (4, len16)
+            }
+            127 => {
+                if is_control {
+                    return Err(protocol_err("WebSocket control frame exceeds 125 bytes"));
+                }
+                if self.rx_wire.len() < 10 {
+                    return Ok(HeaderParse::NeedMore);
+                }
+                let raw = [
+                    self.rx_wire[2],
+                    self.rx_wire[3],
+                    self.rx_wire[4],
+                    self.rx_wire[5],
+                    self.rx_wire[6],
+                    self.rx_wire[7],
+                    self.rx_wire[8],
+                    self.rx_wire[9],
+                ];
+                let len64 = u64::from_be_bytes(raw);
+                if (len64 >> 63) != 0 || len64 <= u16::MAX as u64 {
+                    return Err(protocol_err("invalid 64-bit WebSocket frame length"));
+                }
+                let len = usize::try_from(len64)
+                    .map_err(|_| protocol_err("WebSocket frame exceeds platform usize"))?;
+                (10, len)
+            }
+            _ => unreachable!(),
+        };
+
+        let total_hdr_len = hdr_len + if masked { 4 } else { 0 };
+        if self.rx_wire.len() < total_hdr_len {
+            return Ok(HeaderParse::NeedMore);
+        }
+
+        if is_control {
+            if self.rx_wire.len() < total_hdr_len + payload_len {
+                return Ok(HeaderParse::NeedMore);
+            }
+            Ok(HeaderParse::Control {
+                opcode,
+                hdr_len,
+                total_hdr_len,
+                payload_len,
+                masked,
+            })
+        } else {
+            Ok(HeaderParse::Data {
+                opcode,
+                fin,
+                hdr_len,
+                total_hdr_len,
+                payload_len,
+                masked,
+            })
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
+    fn poll_drain_tx_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Pending => {
+                    self.writer_waiting = true;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(e)) => {
+                    self.writer_waiting = false;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    self.writer_waiting = false;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte to WebSocket transport",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.tx_pos += n;
+                }
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        self.writer_waiting = false;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_drain_and_flush_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_tx_buf(cx))?;
+        match Pin::new(&mut self.io).poll_flush(cx) {
+            Poll::Pending => {
+                self.writer_waiting = true;
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                self.writer_waiting = false;
+                Poll::Ready(res)
+            }
+        }
+    }
+
+    /// Opportunistically drives pending Pong or residual buffered frame bytes from `poll_read`
+    /// only when no writer task is currently parked on `self.io`'s write waker.
+    fn try_bg_drive_tx(&mut self, cx: &mut Context<'_>) {
+        if self.writer_waiting || self.write_closed {
+            return;
+        }
+        if !self.close_queued
+            && self.tx_pos == self.tx_buf.len()
+            && let Some(pong) = self.pending_pong.take()
+        {
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            append_frame(&mut self.tx_buf, self.role, OP_PONG, &pong);
+        }
+        if self.tx_pos < self.tx_buf.len() {
+            while self.tx_pos < self.tx_buf.len() {
+                match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                    Poll::Ready(Ok(n)) if n > 0 => self.tx_pos += n,
+                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    _ => return,
+                }
+            }
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            let _ = Pin::new(&mut self.io).poll_flush(cx);
+        }
+    }
+
+    fn poll_fill_rx_wire(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut rbuf = ReadBuf::new(&mut self.rx_scratch);
+        ready!(Pin::new(&mut self.io).poll_read(cx, &mut rbuf))?;
+        let filled = rbuf.filled();
+        let n = filled.len();
+        if n > 0 {
+            self.rx_wire.extend_from_slice(filled);
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.try_bg_drive_tx(cx);
+
+        loop {
+            if self.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.rx_data_remaining > 0 {
+                if !self.rx_wire.is_empty() {
+                    let n = self
+                        .rx_wire
+                        .len()
+                        .min(self.rx_data_remaining)
+                        .min(buf.remaining());
+                    let mut chunk = self.rx_wire.split_to(n);
+                    if let Some((mask, offset)) = &mut self.rx_mask {
+                        apply_mask(&mut chunk, *mask, *offset);
+                        *offset = (*offset + n) & 3;
+                    }
+                    buf.put_slice(&chunk);
+                    self.rx_data_remaining -= n;
+                    if self.rx_data_remaining == 0 {
+                        self.rx_mask = None;
+                        if self.rx_data_fin {
+                            self.rx_in_fragment = false;
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+
+                let limit = self
+                    .rx_data_remaining
+                    .min(buf.remaining())
+                    .min(self.rx_scratch.len());
+                let mut rbuf = ReadBuf::new(&mut self.rx_scratch[..limit]);
+                ready!(Pin::new(&mut self.io).poll_read(cx, &mut rbuf))?;
+                let filled = rbuf.filled_mut();
+                if filled.is_empty() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF mid WebSocket frame",
+                    )));
+                }
+                let n = filled.len();
+                if let Some((mask, offset)) = &mut self.rx_mask {
+                    apply_mask(filled, *mask, *offset);
+                    *offset = (*offset + n) & 3;
+                }
+                buf.put_slice(filled);
+                self.rx_data_remaining -= n;
+                if self.rx_data_remaining == 0 {
+                    self.rx_mask = None;
+                    if self.rx_data_fin {
+                        self.rx_in_fragment = false;
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.parse_next_header()? {
+                HeaderParse::NeedMore => {
+                    let n = ready!(self.poll_fill_rx_wire(cx))?;
+                    if n == 0 {
+                        if self.rx_wire.is_empty() && !self.rx_in_fragment {
+                            self.peer_closed = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF during WebSocket frame",
+                        )));
+                    }
+                }
+                HeaderParse::Control {
+                    opcode,
+                    hdr_len,
+                    total_hdr_len,
+                    payload_len,
+                    masked,
+                } => {
+                    let mask = masked.then(|| {
+                        [
+                            self.rx_wire[hdr_len],
+                            self.rx_wire[hdr_len + 1],
+                            self.rx_wire[hdr_len + 2],
+                            self.rx_wire[hdr_len + 3],
+                        ]
+                    });
+                    let _ = self.rx_wire.split_to(total_hdr_len);
+                    let mut payload = self.rx_wire.split_to(payload_len);
+                    if let Some(m) = mask {
+                        apply_mask(&mut payload, m, 0);
+                    }
+                    match opcode {
+                        OP_CLOSE => {
+                            if payload.len() == 1 {
+                                return Poll::Ready(Err(protocol_err(
+                                    "invalid 1-byte WebSocket close payload",
+                                )));
+                            }
+                            let echo_code = if payload.len() >= 2 {
+                                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                                if is_valid_wire_close_code(code)
+                                    && std::str::from_utf8(&payload[2..]).is_ok()
+                                {
+                                    code
+                                } else {
+                                    1002
+                                }
+                            } else {
+                                1000
+                            };
+                            self.peer_closed = true;
+                            self.peer_close_code = Some(echo_code);
+                            if self.write_closed && !self.writer_waiting {
+                                let _ = Pin::new(&mut self.io).poll_shutdown(cx);
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                        OP_PING => {
+                            if !self.close_queued && !self.write_closed {
+                                self.pending_pong = Some(payload.to_vec());
+                                self.try_bg_drive_tx(cx);
+                            }
+                        }
+                        OP_PONG => {}
+                        _ => {
+                            return Poll::Ready(Err(protocol_err(
+                                "unknown WebSocket control opcode",
+                            )));
+                        }
+                    }
+                }
+                HeaderParse::Data {
+                    opcode,
+                    fin,
+                    hdr_len,
+                    total_hdr_len,
+                    payload_len,
+                    masked,
+                } => {
+                    match opcode {
+                        OP_CONTINUATION => {
+                            if !self.rx_in_fragment {
+                                return Poll::Ready(Err(protocol_err(
+                                    "unexpected WebSocket continuation frame",
+                                )));
+                            }
+                        }
+                        OP_TEXT | OP_BINARY => {
+                            if self.rx_in_fragment {
+                                return Poll::Ready(Err(protocol_err(
+                                    "new WebSocket data frame while fragmented message in progress",
+                                )));
+                            }
+                            if !fin {
+                                self.rx_in_fragment = true;
+                            }
+                        }
+                        _ => {
+                            return Poll::Ready(Err(protocol_err("unknown WebSocket data opcode")));
+                        }
+                    }
+                    let mask = masked.then(|| {
+                        [
+                            self.rx_wire[hdr_len],
+                            self.rx_wire[hdr_len + 1],
+                            self.rx_wire[hdr_len + 2],
+                            self.rx_wire[hdr_len + 3],
+                        ]
+                    });
+                    let _ = self.rx_wire.split_to(total_hdr_len);
+                    if payload_len == 0 {
+                        if fin {
+                            self.rx_in_fragment = false;
+                        }
+                        continue;
+                    }
+                    self.rx_data_remaining = payload_len;
+                    self.rx_data_fin = fin;
+                    self.rx_mask = mask.map(|m| (m, 0));
+                }
+            }
+        }
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if self.close_queued || self.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self.poll_drain_tx_buf(cx))?;
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        if let Some(pong) = self.pending_pong.take() {
+            append_frame(&mut self.tx_buf, self.role, OP_PONG, &pong);
+        }
+        let n = buf.len().min(MAX_WRITE_FRAME_PAYLOAD);
+        append_frame(&mut self.tx_buf, self.role, OP_BINARY, &buf[..n]);
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(e)) => {
+                    self.tx_buf.clear();
+                    self.tx_pos = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    self.tx_buf.clear();
+                    self.tx_pos = 0;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte to WebSocket transport",
+                    )));
+                }
+                Poll::Ready(Ok(written)) => {
+                    self.tx_pos += written;
+                }
+            }
+        }
+        if self.tx_pos == self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            if let Poll::Ready(Err(e)) = Pin::new(&mut self.io).poll_flush(cx) {
+                return Poll::Ready(Err(e));
+            }
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.close_queued
+            && self.tx_pos == self.tx_buf.len()
+            && let Some(pong) = self.pending_pong.take()
+        {
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            append_frame(&mut self.tx_buf, self.role, OP_PONG, &pong);
+        }
+        self.poll_drain_and_flush_io(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.close_queued {
+            if let Err(e) = ready!(self.poll_drain_tx_buf(cx)) {
+                if self.peer_closed && is_benign_close_io_err(&e) {
+                    self.write_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(e));
+            }
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            if let Some(pong) = self.pending_pong.take() {
+                append_frame(&mut self.tx_buf, self.role, OP_PONG, &pong);
+            }
+            let close_code = self.peer_close_code.unwrap_or(1000).to_be_bytes();
+            append_frame(&mut self.tx_buf, self.role, OP_CLOSE, &close_code);
+            self.close_queued = true;
+        }
+
+        if let Err(e) = ready!(self.poll_drain_and_flush_io(cx)) {
+            if self.peer_closed && is_benign_close_io_err(&e) {
+                self.write_closed = true;
+                return Poll::Ready(Ok(()));
+            }
+            self.write_closed = true;
+            return Poll::Ready(Err(e));
+        }
+
+        if self.peer_closed {
+            match Pin::new(&mut self.io).poll_shutdown(cx) {
+                Poll::Pending => {
+                    self.writer_waiting = true;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) if is_benign_close_io_err(&e) => {}
+                Poll::Ready(Err(e)) => {
+                    self.writer_waiting = false;
+                    self.write_closed = true;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        self.writer_waiting = false;
+        self.write_closed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+type HandshakeFuture<S> = Pin<Box<dyn Future<Output = Result<ReadyWs<S>>> + Send>>;
 
 #[derive(Default)]
 struct HandshakeWakers {
@@ -499,30 +1154,27 @@ enum WsState<S> {
         fut: HandshakeFuture<S>,
         wakers: Arc<HandshakeWakers>,
     },
-    Ready(WebSocketStream<S>),
-    Closed,
+    Ready(Box<ReadyWs<S>>),
     /// The deferred handshake failed; both halves report it.
     Failed(String),
 }
 
 struct WsStream<S> {
     state: WsState<S>,
-    read_buf: Vec<u8>,
-    read_pos: usize,
+    early_buf: Vec<u8>,
+    early_pos: usize,
     read_waker: Option<Waker>,
     write_closed: bool,
-    shutdown: Shutdown,
 }
 
 impl<S> WsStream<S> {
-    fn ready(ws: WebSocketStream<S>, early_data: Vec<u8>, shutdown: Shutdown) -> Self {
+    fn ready(ws: ReadyWs<S>, early_data: Vec<u8>) -> Self {
         Self {
-            state: WsState::Ready(ws),
-            read_buf: early_data,
-            read_pos: 0,
+            state: WsState::Ready(Box::new(ws)),
+            early_buf: early_data,
+            early_pos: 0,
             read_waker: None,
             write_closed: false,
-            shutdown,
         }
     }
 
@@ -533,11 +1185,10 @@ impl<S> WsStream<S> {
                 authority,
                 opts,
             },
-            read_buf: Vec::new(),
-            read_pos: 0,
+            early_buf: Vec::new(),
+            early_pos: 0,
             read_waker: None,
             write_closed: false,
-            shutdown: Shutdown::Close,
         }
     }
 
@@ -562,7 +1213,7 @@ impl<S> WsStream<S> {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(ws)) => {
                 if let WsState::Handshaking { wakers, .. } =
-                    std::mem::replace(&mut self.state, WsState::Ready(ws))
+                    std::mem::replace(&mut self.state, WsState::Ready(Box::new(ws)))
                 {
                     if is_read {
                         wakers.wake_writer();
@@ -602,18 +1253,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for WsStream<
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            if this.read_pos < this.read_buf.len() {
-                let avail = &this.read_buf[this.read_pos..];
+            if this.early_pos < this.early_buf.len() {
+                let avail = &this.early_buf[this.early_pos..];
                 let n = avail.len().min(buf.remaining());
                 buf.put_slice(&avail[..n]);
-                this.read_pos += n;
-                if this.read_pos == this.read_buf.len() {
-                    this.read_buf.clear();
-                    this.read_pos = 0;
+                this.early_pos += n;
+                if this.early_pos == this.early_buf.len() {
+                    this.early_buf.clear();
+                    this.early_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
-            let ws = match &mut this.state {
+            match &mut this.state {
                 WsState::Pending { .. } => {
                     match &mut this.read_waker {
                         Some(existing) if existing.will_wake(cx.waker()) => {}
@@ -623,44 +1274,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for WsStream<
                 }
                 WsState::Handshaking { .. } => {
                     ready!(this.poll_handshaking(true, cx))?;
-                    continue;
                 }
-                WsState::Ready(ws) => ws,
-                WsState::Closed => return Poll::Ready(Ok(())),
+                WsState::Ready(ws) => return ws.poll_read(cx, buf),
                 WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
-            };
-            match ready!(Pin::new(ws).poll_next(cx)) {
-                Some(Ok(Message::Binary(data))) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    this.read_buf = data.to_vec();
-                    this.read_pos = 0;
-                }
-                Some(Ok(Message::Text(text))) => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    this.read_buf = text.as_bytes().to_vec();
-                    this.read_pos = 0;
-                }
-                Some(Ok(Message::Close(_))) | None => {
-                    this.state = WsState::Closed;
-                    return Poll::Ready(Ok(()));
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
-                Some(Err(
-                    WsError::ConnectionClosed
-                    | WsError::AlreadyClosed
-                    | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-                )) => {
-                    this.state = WsState::Closed;
-                    return Poll::Ready(Ok(()));
-                }
-                Some(Err(err)) => {
-                    this.state = WsState::Closed;
-                    return Poll::Ready(Err(io::Error::other(err.to_string())));
-                }
             }
         }
     }
@@ -710,7 +1326,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                             return Poll::Ready(Ok(early_len));
                         }
                         Poll::Ready(Ok(ws)) => {
-                            this.state = WsState::Ready(ws);
+                            this.state = WsState::Ready(Box::new(ws));
                             this.wake_reader();
                             return Poll::Ready(Ok(early_len));
                         }
@@ -724,21 +1340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                 WsState::Handshaking { .. } => {
                     ready!(this.poll_handshaking(false, cx))?;
                 }
-                WsState::Ready(ws) => {
-                    if buf.is_empty() {
-                        return Poll::Ready(Ok(0));
-                    }
-                    ready!(Pin::new(&mut *ws).poll_ready(cx))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    Pin::new(&mut *ws)
-                        .start_send(Message::Binary(Bytes::copy_from_slice(buf)))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    if let Poll::Ready(Err(e)) = Pin::new(ws).poll_flush(cx) {
-                        return Poll::Ready(Err(io::Error::other(e.to_string())));
-                    }
-                    return Poll::Ready(Ok(buf.len()));
-                }
-                WsState::Closed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                WsState::Ready(ws) => return ws.poll_write(cx, buf),
                 WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
             }
         }
@@ -751,38 +1353,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
         }
         loop {
             match &mut this.state {
-                WsState::Pending { .. } | WsState::Closed => return Poll::Ready(Ok(())),
+                WsState::Pending { .. } => return Poll::Ready(Ok(())),
                 WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
                 WsState::Handshaking { .. } => {
                     ready!(this.poll_handshaking(false, cx))?;
                 }
-                WsState::Ready(ws) => {
-                    return Pin::new(ws)
-                        .poll_flush(cx)
-                        .map_err(|e| io::Error::other(e.to_string()));
-                }
+                WsState::Ready(ws) => return ws.poll_flush(cx),
             }
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown == Shutdown::Flush {
-            return self.poll_flush(cx);
-        }
         let this = self.get_mut();
         if this.write_closed {
             return Poll::Ready(Ok(()));
         }
         loop {
             match &mut this.state {
-                WsState::Pending { stream, .. } => {
-                    if let Some(s) = stream.as_mut() {
-                        ready!(Pin::new(s).poll_shutdown(cx))?;
-                    }
-                    this.write_closed = true;
-                    this.state = WsState::Closed;
+                WsState::Pending {
+                    stream,
+                    authority,
+                    opts,
+                } => {
+                    let req = build_request(authority, opts, None)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    let s = stream
+                        .take()
+                        .ok_or_else(|| io::Error::other("missing WebSocket stream"))?;
+                    let fut: HandshakeFuture<S> =
+                        Box::pin(async move { client_ws_handshake(req, s, false).await });
+                    let wakers = Arc::new(HandshakeWakers::default());
+                    this.state = WsState::Handshaking { fut, wakers };
                     this.wake_reader();
-                    return Poll::Ready(Ok(()));
                 }
                 WsState::Handshaking { .. } => {
                     if let Err(err) = ready!(this.poll_handshaking(false, cx)) {
@@ -791,17 +1393,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                     }
                 }
                 WsState::Ready(ws) => {
-                    match ready!(Pin::new(ws).poll_close(cx)) {
-                        Ok(()) | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {}
-                        Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
-                    }
-                    // Keep WsState::Ready so reverse poll_read can still drain incoming frames.
+                    ready!(ws.poll_shutdown(cx))?;
                     this.write_closed = true;
                     return Poll::Ready(Ok(()));
                 }
-                WsState::Closed | WsState::Failed(_) => {
+                WsState::Failed(err) => {
+                    let msg = err.clone();
                     this.write_closed = true;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Err(io::Error::other(msg)));
                 }
             }
         }
@@ -839,5 +1438,158 @@ mod tests {
         assert_eq!(writer.write(b"hello").await.unwrap(), 5);
         assert!(writer.write(b"more").await.is_err());
         assert!(read.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn client_half_close_propagates_eof_and_receives_full_response() {
+        for payload_len in [3usize, 512 * 1024] {
+            let opts = WsConfig::default().validate().unwrap();
+            let (c_raw, s_raw) = tokio::io::duplex(64 * 1024);
+            let s_opts = opts.clone();
+            let server_task = tokio::spawn(async move {
+                let mut ws = accept(Box::new(s_raw), &s_opts).await.unwrap();
+                let mut req = Vec::new();
+                ws.read_to_end(&mut req).await.unwrap();
+                assert_eq!(req.len(), payload_len);
+                let mut resp = b"RESP:".to_vec();
+                resp.extend_from_slice(&req);
+                ws.write_all(&resp).await.unwrap();
+                ws.shutdown().await.unwrap();
+            });
+
+            let mut client_ws = connect(Box::new(c_raw), "example.com".to_owned(), &opts)
+                .await
+                .unwrap();
+            let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            client_ws.write_all(&payload).await.unwrap();
+            client_ws.shutdown().await.unwrap();
+
+            let mut received = Vec::new();
+            client_ws.read_to_end(&mut received).await.unwrap();
+            assert_eq!(&received[..5], b"RESP:");
+            assert_eq!(&received[5..], payload.as_slice());
+            server_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn server_half_close_allows_client_to_continue_writing() {
+        let opts = WsConfig::default().validate().unwrap();
+        let (c_raw, s_raw) = tokio::io::duplex(64 * 1024);
+        let s_opts = opts.clone();
+        let server_task = tokio::spawn(async move {
+            let mut ws = accept(Box::new(s_raw), &s_opts).await.unwrap();
+            ws.write_all(b"banner-first").await.unwrap();
+            ws.shutdown().await.unwrap();
+
+            let mut tail = Vec::new();
+            ws.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail.len(), 128 * 1024);
+            assert!(tail.iter().all(|&b| b == 0x5a));
+        });
+
+        let mut client_ws = connect(Box::new(c_raw), "example.com".to_owned(), &opts)
+            .await
+            .unwrap();
+        let mut banner = Vec::new();
+        client_ws.read_to_end(&mut banner).await.unwrap();
+        assert_eq!(banner, b"banner-first");
+
+        let client_payload = vec![0x5au8; 128 * 1024];
+        client_ws.write_all(&client_payload).await.unwrap();
+        client_ws.shutdown().await.unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_early_data_zero_byte_shutdown_completes_handshake() {
+        let server_opts = WsConfig::default().validate().unwrap();
+        let client_opts = WsOptions {
+            max_early_data: 2048,
+            ..server_opts.clone()
+        };
+        let (c_raw, s_raw) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut ws = accept(Box::new(s_raw), &server_opts).await.unwrap();
+            let mut req = Vec::new();
+            ws.read_to_end(&mut req).await.unwrap();
+            assert!(req.is_empty());
+            ws.write_all(b"eof-ack").await.unwrap();
+            ws.shutdown().await.unwrap();
+        });
+
+        let mut client_ws = connect(Box::new(c_raw), "example.com".to_owned(), &client_opts)
+            .await
+            .unwrap();
+        client_ws.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client_ws.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"eof-ack");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragmented_frames_interleaved_ping_and_pipelined_post_101_bytes() {
+        let (c_raw, mut s_raw) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let end = loop {
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let n = s_raw.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            };
+            let hdr_text = std::str::from_utf8(&req_buf[..end]).unwrap();
+            let key = hdr_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim())
+                })
+                .unwrap();
+            let accept_val = derive_accept_key(key.as_bytes());
+            let mut wire = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+            )
+            .into_bytes();
+            // Fragment 1 (FIN=0, Binary, "hel") immediately pipelined after 101 headers
+            wire.extend_from_slice(&[0x02, 3, b'h', b'e', b'l']);
+            // Interleaved Ping (FIN=1, Ping, "hb")
+            wire.extend_from_slice(&[0x89, 2, b'h', b'b']);
+            // Continuation (FIN=1, Cont, "lo!")
+            wire.extend_from_slice(&[0x80, 3, b'l', b'o', b'!']);
+            // Close(1000)
+            wire.extend_from_slice(&[0x88, 2, 0x03, 0xe8]);
+            s_raw.write_all(&wire).await.unwrap();
+            s_raw.flush().await.unwrap();
+
+            // Read back the client's masked Pong("hb") frame (2 hdr + 4 mask + 2 payload = 8 bytes)
+            let mut pong = [0u8; 8];
+            s_raw.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[0], 0x8A);
+            assert_eq!(pong[1], 0x80 | 2);
+            let mask = [pong[2], pong[3], pong[4], pong[5]];
+            let mut body = [pong[6], pong[7]];
+            apply_mask(&mut body, mask, 0);
+            assert_eq!(&body, b"hb");
+        });
+
+        let opts = WsConfig::default().validate().unwrap();
+        let mut client_ws = connect(Box::new(c_raw), "example.com".to_owned(), &opts)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client_ws.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello!");
+        client_ws.shutdown().await.unwrap();
+        server_task.await.unwrap();
     }
 }
