@@ -740,8 +740,7 @@ mod tests {
         let fd1 = p1.pipe.as_ref().unwrap().read.as_raw_fd();
         drop(p1);
 
-        // Immediate re-acquire hits thread-local slot without touching global PIPE_POOL.
-        assert!(PIPE_POOL.lock().unwrap().is_empty());
+        // Immediate re-acquire hits the thread-local slot. Other tests may fill PIPE_POOL meanwhile.
         let p2 = PooledPipe::acquire(256 * 1024, false).unwrap();
         let fd2 = p2.pipe.as_ref().unwrap().read.as_raw_fd();
         assert_eq!(fd1, fd2);
@@ -777,8 +776,8 @@ mod tests {
         p1.dirty = true;
         drop(p1);
 
+        // A pipe that is kept goes there first. Other tests may fill PIPE_POOL meanwhile.
         assert!(LOCAL_PIPE.with(|slot| slot.borrow().0.is_none()));
-        assert!(PIPE_POOL.lock().unwrap().is_empty());
 
         let p2 = PooledPipe::acquire(256 * 1024, false).unwrap();
         let mut probe = [0u8; 32];
