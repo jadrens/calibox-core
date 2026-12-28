@@ -67,7 +67,7 @@ ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密�
 FEC 参数．可选．仅用于 `fec` 模式．
 
 - `policy`：冗余策略．可选值为 `auto`、`fixed` 和 `off`．默认为 `auto`．
-- `max-window`：一个修复包最多覆盖的包数．默认为 `64`，取值范围为 `1–64`，同时受 `perf` 的 `fec-max-window` 限制．
+- `max-window`：一个修复包最多覆盖的包数．默认为 `64`，取值范围为 `1–64`，同时受 `perf` 的 `fec-max-window` 限制． 自动模式下，如果一个数据报有多个主动修复包，第二个只覆盖最近两个源包，以减少较早丢包对新数据报的影响．
 - `fixed-redundancy-bps`：`policy: fixed` 时的冗余率，单位为万分之一．取值范围为 `0–10000`．默认为 `2000`，即 20%．
 - `recovery`：`policy` 为 `auto` 时的冗余决策方式．默认为 `analytic`．可选值：
   - `analytic`：发送端有积压时只用重传，其他情况下沿用 `legacy` 的规则．

@@ -657,15 +657,21 @@ impl ConnDriver {
             } = &mut self.path.ctrl
         {
             fec_enc.push(pn, &self.tx_plain_buf, sent_at);
-            let mut pushed_proactive = false;
-            while let Some(repair) = fec_enc.next_repair() {
+            // Keep one full equation for older losses. A second paid equation can
+            // recover a recent datagram without waiting on an older rank deficit.
+            let mut repairs = 0;
+            while let Some(repair) = if plan.has_datagram && repairs == 1 {
+                fec_enc.next_repair_for_window(2)
+            } else {
+                fec_enc.next_repair()
+            } {
                 self.path.pending_repairs.push_back(repair);
-                pushed_proactive = true;
+                repairs += 1;
             }
-            if pushed_proactive
+            if repairs == 1
                 && plan.has_datagram
                 && fec_enc.gap() >= Duration::from_millis(2)
-                && self.path.pending_repairs.len() <= 2
+                && self.path.pending_repairs.len() == 1
             {
                 let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
                 self.path.repair_stagger_at = Some(sent_at + stagger);

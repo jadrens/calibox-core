@@ -41,7 +41,7 @@ This option requires `auto`/`bbr3` and `ml-startup: false`. `warm-cap-kib` must 
 The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 
 - `policy`: `auto`, `fixed` or `off`. Default value is `auto`.
-- `max-window`: the most packets one repair packet covers. The valid range is `1–64`. Default value is `64`. `fec-max-window` in `perf` also limits it.
+- `max-window`: the most packets one repair packet covers. The valid range is `1–64`. Default value is `64`. `fec-max-window` in `perf` also limits it. In automatic mode, when a datagram earns multiple proactive repairs, the second covers only the two latest source packets so that older losses delay fewer new datagrams.
 - `fixed-redundancy-bps`: the redundancy with `policy: fixed`, in hundredths of a percent. The valid range is `0–10000`. Default value is `2000`, which is 20%.
 - `recovery`: how redundancy is decided when `policy` is `auto`. Default value is `analytic`. Available values:
   - `analytic`: retransmission only while the sender is backlogged, and the `legacy` rule otherwise.

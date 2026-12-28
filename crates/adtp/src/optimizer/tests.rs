@@ -1990,6 +1990,13 @@ fn sparse_datagrams_get_repairs_for_low_delay() {
     assert!(flow(0.1, -100).repair_share() > share(0.1));
     assert!(flow(0.1, 50).repair_share() < 0.5);
 
+    // A rate change alone must resync the encoder even if the plan stays put.
+    let mut faster = flow(0.2, 0);
+    let end = start + Duration::from_millis(400);
+    faster.note_datagram_sent(end);
+    assert!(faster.on_traffic_sample(end, 240, 132_000, false));
+    assert!(faster.repair_share() < share(0.2));
+
     let usual = |change: fn(&mut UtilityOptimizer)| {
         let mut opt = flow(0.2, 0);
         change(&mut opt);

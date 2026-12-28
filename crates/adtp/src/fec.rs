@@ -320,11 +320,15 @@ impl FecEncoder {
 
     /// A repair that the packets sent so far have paid for.
     pub fn next_repair(&mut self) -> Option<FecRepair> {
+        self.next_repair_for_window(MAX_FEC_WINDOW)
+    }
+
+    pub(crate) fn next_repair_for_window(&mut self, limit: usize) -> Option<FecRepair> {
         if !self.active() || self.credit < Self::REPAIR {
             return None;
         }
         self.credit -= Self::REPAIR;
-        self.repair()
+        self.repair_suffix(limit)
     }
 
     /// When to call `tail_repair`: once the flow has paused after its last packets.
@@ -367,11 +371,16 @@ impl FecEncoder {
 
     /// A repair over the current window, whatever the budget.
     pub fn repair(&mut self) -> Option<FecRepair> {
+        self.repair_suffix(MAX_FEC_WINDOW)
+    }
+
+    fn repair_suffix(&mut self, limit: usize) -> Option<FecRepair> {
         self.fresh = 0;
-        let size = self.window.iter().map(|s| s.symbol.len()).max()?;
+        let len = self.window.len().min(limit);
+        let sources = self.window.range(self.window.len() - len..);
+        let size = sources.clone().map(|s| s.symbol.len()).max()?;
         let seed = self.next_seed;
         self.next_seed = seed.wrapping_add(1).max(1);
-        let len = self.window.len();
         let mut coeffs = [0u8; MAX_FEC_WINDOW];
         TinyMt32::fill_nonzero_coeffs(u32::from(seed), &mut coeffs[..len]);
         if self.repair_slab.capacity() < size {
@@ -379,7 +388,7 @@ impl FecEncoder {
         }
         self.repair_slab.clear();
         self.repair_slab.resize(size, 0);
-        for (source, &coeff) in self.window.iter().zip(&coeffs) {
+        for (source, &coeff) in sources.zip(&coeffs) {
             (self.mul_add)(
                 &mut self.repair_slab[..source.symbol.len()],
                 &source.symbol,
@@ -895,6 +904,23 @@ mod tests {
             assert_eq!(r.full_pn(pn(r.sn) + 40), pn(r.sn));
         }
         recovered.iter().map(|r| r.sn).collect()
+    }
+
+    #[test]
+    fn short_repair_recovers_recent_datagram_despite_old_gaps() {
+        let mut enc = FecEncoder::new(64, 20_000, SimdMode::Auto);
+        let mut dec = FecDecoder::new(SimdMode::Auto);
+        let start = Instant::now();
+        send(&mut enc, 5, start);
+        dec.on_source(4, pn(4), &packet(4));
+        enc.push(pn(5), &packet(5), start + Duration::from_millis(25));
+        let full = enc.next_repair().unwrap();
+        assert!(dec.on_repair(&full).is_empty());
+        let short = enc.next_repair_for_window(2).unwrap();
+        assert_eq!((short.first_sn, short.len), (4, 2));
+        assert_eq!(check(&dec.on_repair(&short)), [5]);
+        assert!(enc.next_repair().is_none());
+        assert_eq!(enc.window_len(), 6);
     }
 
     #[test]

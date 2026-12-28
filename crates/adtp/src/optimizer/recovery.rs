@@ -143,6 +143,11 @@ impl UtilityOptimizer {
         if dt * 1_000_000.0 < window_us {
             return false;
         }
+        let before = (
+            self.traffic.plan.y,
+            self.traffic.plan.block,
+            self.repair_share(),
+        );
         let flag = if self.traffic.traffic_path_limited {
             0.0
         } else {
@@ -173,17 +178,11 @@ impl UtilityOptimizer {
         self.traffic.traffic_pkts = 0;
         self.traffic.traffic_bytes = 0;
         self.traffic.traffic_path_limited = false;
-        let before = (
-            self.traffic.plan.y,
-            self.traffic.plan.block,
-            self.repair_share(),
-        );
         if self.datagrams_in_last_window() {
+            let used = self.repair_share() * self.traffic.src_byte_rate;
             let queued = self.delay.recent_median_rtt_us()
                 > self.delay.d0_us + (self.delay.d0_us / 20.0).max(5_000.0);
-            self.traffic
-                .datagram_repairs
-                .update(before.2 * self.traffic.src_byte_rate, queued);
+            self.traffic.datagram_repairs.update(used, queued);
         }
         self.refresh_plan();
         (before.0 - self.traffic.plan.y).abs() >= 0.005
