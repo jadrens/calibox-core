@@ -317,7 +317,7 @@ The SNIs borrowed from the target site that clients may use. Required. Only one 
 
 **`target`**: `string`
 
-The fallback target, which also serves as the certificate template. Required. Accepts `host:port`, a local port or a Unix socket.
+The fallback target, which also serves as the certificate template. Accepts `host:port`, a local port or a Unix socket. Exactly one of `target` and [`ext.http-target`](#transport-config-ext) must be set.
 
 **`private-key`**: `string`
 
@@ -345,7 +345,7 @@ The range of client versions to accept. Optional. Versions look like `26.3.27`. 
 
 **`xver`**: `integer`
 
-The PROXY protocol version used when falling back to `target`. Available values: `0`, `1`, `2`. Default value is `0`.
+The PROXY protocol version used when falling back to `target` or the site of `ext.http-target`. Available values: `0`, `1`, `2`. Default value is `0`.
 
 **`fallbacks`**: `list of objects`
 
@@ -519,9 +519,13 @@ ext:
     enable: true                        # Turn on DirTLS
     secret: '<DirTLS secret>'           # Same on both ends
   # <!-- quote: yaml-vision-seed -->
+  http-target:                          # Instead of target
+    dest: '127.0.0.1:8080'              # The HTTP site
+    cert-file: /etc/ssl/cover.crt       # Your own certificate
+    key-file: /etc/ssl/cover.key
 ```
 
-Settings of `type: reality` that are not compatible with mainstream protocols. DirTLS and `vision-seed` need Vision, which `flow` turns on.
+Settings of `type: reality` that are not compatible with mainstream protocols. DirTLS and `vision-seed` need Vision, which `flow` turns on. `http-target` does not.
 
 **`dirtls.enable`**: `boolean`
 
@@ -536,6 +540,18 @@ The shared secret of DirTLS. It must be the same on both ends. Required with `di
 The Vision padding settings. Optional.
 
 <!-- quote: vision-seed -->
+
+**`http-target`**: `object`
+
+Answers connections that are not valid clients instead of `target`. Server only. Only one of the two can be set. `target` can only borrow someone else's TLS site and its certificate. With `http-target`, the server does the TLS handshake itself with `cert-file` and `key-file`, and passes the decrypted requests to an HTTP site through a reverse proxy. The handshakes of valid clients still copy the record sizes of this certificate. Clients need no change, and Xray clients keep working.
+
+- `dest`: the HTTP site, written like `target`. Required.
+- `cert-file` / `cert`: the certificate chain. `cert-file` is the path of a PEM file, `cert` a list of inline PEM lines. Required. Only one of the two can be set.
+- `key-file` / `key`: the private key, written the same way. Required. Only one of the two can be set.
+- `host`: replaces the `Host` of every request, for a site that only answers its own name. Optional. By default the visitor's `Host` (`:authority` with HTTP/2) is kept.
+- `alpn`: the ALPN offered in the TLS handshake. Only `h2` and `http/1.1`. Default value is `[h2, http/1.1]`. The site always gets HTTP/1.1, whatever the visitor uses.
+
+`server-names` should be names that the certificate covers. Items of `fallbacks` that match by SNI still come first. Connections that do not start with TLS are taken as plain HTTP and go to the same site. `xver` sets the PROXY protocol version sent to the site. If the site cannot be reached, the visitor gets `502`.
 
 ## `transport.config.tcp-congestion`
 

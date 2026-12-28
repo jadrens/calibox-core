@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::{
-    Config, Inbound, Protocol, Role, paths::resolve_tls_paths, users,
+    Config, Inbound, Protocol, Role, paths, paths::resolve_tls_paths, users,
     validate::validate_interface_name,
 };
 
@@ -123,6 +123,7 @@ impl Config {
             if let Some(tls) = options.get_mut("tls").and_then(Value::as_object_mut) {
                 resolve_tls_paths(base, tls)?;
             }
+            paths::reality(base, options)?;
             if let Some(protocol) = Protocol::find(&node.kind) {
                 (protocol.resolve_paths)(base, options)?;
             }
