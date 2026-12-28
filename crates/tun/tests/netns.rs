@@ -115,7 +115,7 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         "{rules_v4}"
     );
     assert!(rules_v4.contains("uidrange 0-0 lookup main"), "{rules_v4}");
-    assert!(rules_v4.contains("fwmark 0x1b59 lookup 2026"), "{rules_v4}");
+    assert!(rules_v4.contains("fwmark 0x1b59 goto 8801"), "{rules_v4}");
 
     let table6 = cmd_out("ip", &["-6", "route", "show", "table", "2026"]);
     assert!(
@@ -460,16 +460,30 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         "expected IPv6 not dport 53 rule, got:\n{rules_v6}"
     );
 
+    // Exercise forwarding lookups in this isolated namespace only.
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+    std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1")?;
     // The same remote peer can be an outbound target or an inbound client.
     // Source selection must survive a second lookup, including marked sockets.
-    for (peer, physical, tun) in [
-        ("198.51.100.7", "172.31.1.2", "172.19.0.1"),
-        ("2001:db8::7", "fd25:a07c:6a30::2", "fd00:19::1"),
+    for (peer, physical, tun, client) in [
+        ("198.51.100.7", "172.31.1.2", "172.19.0.1", "172.31.1.3"),
+        (
+            "2001:db8::7",
+            "fd25:a07c:6a30::2",
+            "fd00:19::1",
+            "fd25:a07c:6a30::3",
+        ),
     ] {
         for (args, dev) in [
             (&[][..], "calibox0"),
             (&["from", tun], "calibox0"),
             (&["from", physical], "lan_dns0"),
+            (&["from", client, "iif", "lan_dns0"], "calibox0"),
+            (&["from", client, "iif", "calibox0"], "lan_dns0"),
+            (
+                &["from", client, "iif", "lan_dns0", "mark", "7001"],
+                "lan_dns0",
+            ),
             (&["from", tun, "mark", "7001"], "lan_dns0"),
         ] {
             let mut query = vec!["route", "get", peer];

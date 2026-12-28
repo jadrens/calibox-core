@@ -170,12 +170,12 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | Same → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
 | `8798` | `lookup main suppress_prefixlength 0`, with `not dport 53` if `hijack-dns` is on | `lookup main` and `lookup local_network`, both with `suppress_prefixlength 0` |
-| `8799` | Local traffic with a selected non-TUN source skips to 8801 | — |
-| `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
+| `8799` | Skip to 8801 for TUN input and marked IPv4 packets. See below for IPv6 source selection. | — |
+| `8800` | IPv4 selects forwarded, unbound and TUN-sourced traffic for table 2026. IPv6 looks up 2026 with `not fwmark <routing-mark>`. | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | `nop` | `nop` |
 
-- Linux installs 8799 only for families with a TUN address. Replies from local services and sockets explicitly bound to a non-TUN source follow host routing. Forwarded packets, initial lookups without a source and packets sourced from a TUN address still reach the mark check at 8800. The separate nftables redirect policy is unchanged.
-
+- Linux installs 8799 only for configured address families. IPv4 matches `not iif lo`, `from 0.0.0.0/32 iif lo` and `from <TUN prefix> iif lo` at 8800. IPv6 sends local TUN sources to 8800 first, then skips to 8801 for other local sources matching `::/1` or `8000::/1`. Initial IPv6 lookups without a source skip those prefix tests.
+- Linux derives unique TUN prefixes from `addresses` and uses only the interface address for a `/0`. Avoid overlap with physical networks. Local replies and sockets bound to sources outside these prefixes follow host routing. The separate nftables redirect policy still applies.
 - `auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. When `allow-lan` is off, `output` redirects local host traffic while `prerouting` only redirects traffic from `device` and `include-interface` (the listener stays on the unspecified address so connections rewritten to the TUN or bridge interface address can reach it, and direct un-redirected connections are dropped); enabling `allow-lan` opens `prerouting` to other non-excluded interfaces. The `dns.fake-ip` ranges are never excluded.
 - With `auto-route-lan: true`, the rule with priority `8798` is left out.
 - The rules and routes are removed on a clean exit. If the core was killed, they stay until it starts again with `auto-route`. Use `ip rule` and `ip route show table 2026` to find them.
