@@ -26,7 +26,7 @@ The address the controller listens on. Default value is `127.0.0.1:19090`. The p
 
 **`secret`**: `string`
 
-The Bearer token used to authenticate requests. WebSocket endpoints also accept `?token=`. Required unless `listen` is a loopback address. Without it, only requests whose `Host` and `Origin` are loopback addresses are accepted, so that other websites cannot use the API.
+The Bearer token used to authenticate requests. WebSocket endpoints also accept `?token=`. Required unless `listen` is a loopback address. Without it, only requests whose `Host` and `Origin` are loopback addresses are accepted, and only status queries, node selection and reloading the startup configuration file are allowed; runtime configuration changes, inline `payload` or custom `path` reloads, process restart, upgrades, dynamic route writes, MITM certificate or rule management, and packet capture access all require a `secret`. See [Without a secret](/docs/other/webapi/requests/#without-a-secret).
 
 **`ui`**: `string`
 

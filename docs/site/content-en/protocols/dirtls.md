@@ -177,8 +177,9 @@ The client replaces the SNI with the cover name and puts an encrypted block of 3
 
 - Two layers encrypt it, each a four-round Feistel cipher with HMAC-SHA512. The outer key comes from `dirtls.secret`, the inner one from the user. A change of any bit of the ClientHello garbles the whole block, and the connection goes to `target`.
 - The clocks may differ by `60` seconds. The server remembers used blocks and refuses replays.
-- If the application sends ECH, the block has no room for an ephemeral key, and its keys only depend on the secret and the user. Whoever gets hold of a client configuration can find out which domains earlier recorded traffic went to, but not the content that the origin's TLS protects.
-- For an in-place upgrade, the client sends an X25519 key in its first application record. Both sides change their keys before any data.
+- When the application sends no ECH, the 64-byte block carries an ephemeral X25519 public key negotiated against the server's static private key, binding both the hidden block and any in-place upgrade to the server's static key.
+- When the application sends ECH, the 32-byte block has no room for an ephemeral key, so the keys for the hidden block and for the in-place upgrade handshake depend only on `dirtls.secret` and the user's `uuid`, without using the server's static private key. Give each user on a shared server a separate `uuid`; if those keys leak later, earlier recorded handshakes reveal the target domains in the hidden blocks, though not the content protected by the origin's TLS.
+- For an in-place upgrade, the client sends an ephemeral X25519 key in its first application record and exchanges it with the server's ephemeral key before any data is sent.
 
 ### Padding: looking like Chrome's GREASE
 

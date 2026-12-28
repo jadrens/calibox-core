@@ -226,6 +226,7 @@ fn open_file(path: &Path) -> Result<Connection> {
     let open = || -> rusqlite::Result<Connection> {
         let conn = Connection::open(path)?;
         create(&conn)?;
+        calibox_transport::protect_database(path);
         Ok(conn)
     };
     open().with_context(|| format!("cannot open {}", path.display()))

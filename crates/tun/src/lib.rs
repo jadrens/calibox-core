@@ -98,6 +98,8 @@ pub struct Config {
     pub route_exclude_address: Vec<String>,
     /// Interfaces excluded from auto-route and auto-redirect (e.g. hotspot/tethering interfaces).
     pub exclude_interface: Vec<String>,
+    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
+    pub include_interface: Vec<String>,
     /// UIDs excluded from auto-route and auto-redirect.
     pub exclude_uid: Vec<u32>,
     /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
@@ -139,6 +141,9 @@ pub struct Config {
     /// Active Fake-IP CIDR ranges from `dns.fake-ip` so `auto-redirect` never excludes Fake-IP routes.
     #[serde(skip)]
     pub fake_ip_ranges: Vec<ipnet::IpNet>,
+    /// Whether LAN/gateway traffic may be transparently redirected on Linux `prerouting`.
+    #[serde(skip)]
+    pub allow_lan: bool,
 }
 
 impl Config {
@@ -171,6 +176,16 @@ impl Config {
 
     pub fn with_fake_ip_ranges(mut self, ranges: Vec<ipnet::IpNet>) -> Self {
         self.fake_ip_ranges = ranges;
+        self
+    }
+
+    pub fn with_allow_lan(mut self, allow_lan: bool) -> Self {
+        self.allow_lan = allow_lan;
+        self
+    }
+
+    pub fn with_include_interface(mut self, interfaces: Vec<String>) -> Self {
+        self.include_interface = interfaces;
         self
     }
 
@@ -361,6 +376,7 @@ impl Default for Config {
             auto_route_lan: false,
             route_exclude_address: Vec::new(),
             exclude_interface: Vec::new(),
+            include_interface: Vec::new(),
             exclude_uid: Vec::new(),
             exclude_uid_range: Vec::new(),
             routing_mark: 2026,
@@ -377,6 +393,7 @@ impl Default for Config {
             dns_enabled: false,
             dns_hijack: false,
             fake_ip_ranges: Vec::new(),
+            allow_lan: false,
         }
     }
 }

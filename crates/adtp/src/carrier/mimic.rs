@@ -81,22 +81,13 @@ enum BpfAttachment {
     /// Kernel automatically detaches on FD close / process exit (`SIGKILL`-proof).
     TcxLinks { _fds: Vec<OwnedFd>, has_xdp: bool },
     /// Legacy Linux 5.10..6.5 `tc filter` fallback.
-    LegacyTc {
-        iface: String,
-        prio: u32,
-        temp_obj: PathBuf,
-    },
+    LegacyTc { iface: String, prio: u32 },
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for BpfAttachment {
     fn drop(&mut self) {
-        if let Self::LegacyTc {
-            iface,
-            prio,
-            temp_obj,
-        } = self
-        {
+        if let Self::LegacyTc { iface, prio } = self {
             let prio_s = prio.to_string();
             let _ = std::process::Command::new("tc")
                 .args(["filter", "del", "dev", iface, "egress", "prio", &prio_s])
@@ -104,8 +95,62 @@ impl Drop for BpfAttachment {
             let _ = std::process::Command::new("tc")
                 .args(["filter", "del", "dev", iface, "ingress", "prio", &prio_s])
                 .output();
-            let _ = std::fs::remove_file(&temp_obj);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct TempObjFile {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl TempObjFile {
+    fn create(patched_elf: &[u8], local_port: u16) -> Result<Self> {
+        use rand::RngCore as _;
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let base_dir = std::env::temp_dir();
+        for _ in 0..16 {
+            let mut rnd = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut rnd);
+            let mut hex = String::with_capacity(32);
+            for b in rnd {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            let path = base_dir.join(format!("calibox_adtp_mimic_{local_port}_{hex}.o"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(AdtpError::Io)?;
+                    file.write_all(patched_elf).map_err(AdtpError::Io)?;
+                    file.flush().map_err(AdtpError::Io)?;
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(AdtpError::Io(err)),
+            }
+        }
+        Err(AdtpError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary eBPF object file",
+        )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempObjFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -825,12 +870,8 @@ fn attach_mimic_bpf(
             let mut patched_elf = elf_bytes.to_vec();
             let expected_sites = count_port_patch_sites(&patched_elf).max(2);
             patch_port_in_bytes(&mut patched_elf, local_port, expected_sites)?;
-            let temp_obj = std::env::temp_dir().join(format!(
-                "calibox_adtp_mimic_{}_{}.o",
-                std::process::id(),
-                local_port
-            ));
-            std::fs::write(&temp_obj, &patched_elf).map_err(AdtpError::Io)?;
+            let temp_obj = TempObjFile::create(&patched_elf, local_port)?;
+            let temp_obj_arg = temp_obj.path.to_string_lossy().into_owned();
             let prio = 20_000u32 + u32::from(local_port % 25_000);
             let prio_s = prio.to_string();
 
@@ -852,20 +893,19 @@ fn attach_mimic_bpf(
                     "bpf",
                     "da",
                     "obj",
-                    &temp_obj.to_string_lossy(),
+                    &temp_obj_arg,
                     "sec",
                     "tc/egress",
                 ])
                 .output()
                 .map_err(AdtpError::Io)?;
             if !eg.status.success() {
-                let _ = std::fs::remove_file(&temp_obj);
                 return Err(AdtpError::Unsupported(format!(
                     "mimic BPF attach failed on {iface} (TCX err: {tcx_err}; tc egress err: {})",
                     String::from_utf8_lossy(&eg.stderr).trim()
                 )));
             }
-            let ing = std::process::Command::new("tc")
+            let ing = match std::process::Command::new("tc")
                 .args([
                     "filter",
                     "replace",
@@ -879,17 +919,24 @@ fn attach_mimic_bpf(
                     "bpf",
                     "da",
                     "obj",
-                    &temp_obj.to_string_lossy(),
+                    &temp_obj_arg,
                     "sec",
                     "tc/ingress",
                 ])
                 .output()
-                .map_err(AdtpError::Io)?;
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = std::process::Command::new("tc")
+                        .args(["filter", "del", "dev", iface, "egress", "prio", &prio_s])
+                        .output();
+                    return Err(AdtpError::Io(err));
+                }
+            };
             if !ing.status.success() {
                 let _ = std::process::Command::new("tc")
                     .args(["filter", "del", "dev", iface, "egress", "prio", &prio_s])
                     .output();
-                let _ = std::fs::remove_file(&temp_obj);
                 return Err(AdtpError::Unsupported(format!(
                     "mimic tc ingress BPF attach failed on {iface}: {}",
                     String::from_utf8_lossy(&ing.stderr).trim()
@@ -898,7 +945,6 @@ fn attach_mimic_bpf(
             Ok(BpfAttachment::LegacyTc {
                 iface: iface.to_owned(),
                 prio,
-                temp_obj,
             })
         }
     }
@@ -1372,6 +1418,43 @@ fn single_frame_requires_exact_nonempty_length() {
     for data in [&[0][..], &[0, 0], &[0, 2, 1], &[0, 1, 42, 0, 1, 43]] {
         assert_eq!(single_frame(data), None);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn mimic_temp_object_uses_exclusive_private_file_and_cleans_up_on_drop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sample = b"\x7fELF-sample";
+    let first_path;
+    let second_path;
+    {
+        let obj1 = TempObjFile::create(sample, 44321).unwrap();
+        let obj2 = TempObjFile::create(sample, 44321).unwrap();
+        first_path = obj1.path.clone();
+        second_path = obj2.path.clone();
+        assert_ne!(first_path, second_path);
+        assert_eq!(std::fs::read(&first_path).unwrap(), sample);
+        let mode = std::fs::symlink_metadata(&first_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(!first_path.exists());
+    assert!(!second_path.exists());
+
+    // Early error return after creation must also remove the temporary file.
+    let mut err_path = PathBuf::new();
+    let res: Result<()> = (|| {
+        let obj = TempObjFile::create(sample, 44322)?;
+        err_path = obj.path.clone();
+        assert!(err_path.is_file());
+        Err(AdtpError::Unsupported("simulated tc failure".into()))
+    })();
+    assert!(res.is_err());
+    assert!(!err_path.exists());
 }
 
 #[cfg(target_os = "linux")]

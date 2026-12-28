@@ -122,6 +122,18 @@ impl Control for Engine {
             .manage(self, action, body)
             .await
     }
+    fn is_startup_config_path(&self, path: &str) -> bool {
+        let Some(runtime) = &self.runtime else {
+            return false;
+        };
+        match (
+            std::path::Path::new(path).canonicalize(),
+            runtime.path.canonicalize(),
+        ) {
+            (Ok(given), Ok(startup)) => given == startup,
+            _ => false,
+        }
+    }
     fn users(&self) -> Value {
         Value::Object(
             self.accounts

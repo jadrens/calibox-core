@@ -661,8 +661,10 @@ async fn config_overrides_endpoints_sanitize_nameservers_and_map_errors() {
 
 #[tokio::test]
 async fn capture_websocket_reports_skipped_messages_when_it_lags() {
-    let s = Server::start(false).await;
-    let (mut ws, _) = timeout(LIMIT, connect_async(format!("ws://{}/capture/ws", s.addr)))
+    let s = Server::start(true).await;
+    let mut url = reqwest::Url::parse(&format!("ws://{}/capture/ws", s.addr)).unwrap();
+    url.query_pairs_mut().append_pair("token", &s.token);
+    let (mut ws, _) = timeout(LIMIT, connect_async(url.as_str()))
         .await
         .unwrap()
         .unwrap();

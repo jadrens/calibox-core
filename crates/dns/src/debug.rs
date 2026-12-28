@@ -114,6 +114,7 @@ fn build_query_packet(name: &str, kind: &str) -> Result<Vec<u8>> {
 }
 
 fn parse_response_json(raw: &[u8]) -> Result<Value> {
+    crate::validate_dns_wire_counts(raw)?;
     let message = Message::from_bytes(raw).context("failed to decode dns response packet")?;
     Ok(message_to_json(&message))
 }
