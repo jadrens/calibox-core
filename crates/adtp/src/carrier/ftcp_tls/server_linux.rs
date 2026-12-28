@@ -858,8 +858,7 @@ async fn handle_accepted_connection(
         );
     }
 
-    let CleanupGuard(cleanup_shared, cleanup_peer, mut armed) =
-        CleanupGuard(Arc::clone(&shared), peer_addr, true);
+    let mut cleanup = CleanupGuard(Arc::clone(&shared), peer_addr, true);
 
     if shared
         .ready_tx
@@ -1009,9 +1008,8 @@ async fn handle_accepted_connection(
         }
 
         peers.insert(peer_addr, PeerEntry::Adopted(adopted));
-        armed = false;
+        cleanup.2 = false;
     }
-    let _ = (cleanup_shared, cleanup_peer, armed);
 
     for pkt in ready_pkts {
         let _ = shared.ready_tx.send((pkt, peer_addr));

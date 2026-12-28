@@ -411,8 +411,8 @@ async fn run_server_demux(
                 &s_sk,
                 &ch.client_ephemeral_pk,
                 &transcript,
-                selected_cipher,
                 hybrid.as_ref(),
+                selected_cipher,
             );
             (sess.s2c_app, sess.c2s_app)
         };

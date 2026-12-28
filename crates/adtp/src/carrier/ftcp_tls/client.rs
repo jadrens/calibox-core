@@ -112,45 +112,15 @@ enum FlowPhase {
     Closed,
 }
 
-struct ClientFlow {
-    local_ip: Option<IpAddr>,
+struct HeaderGen {
     local_port: u16,
     ip_id: u16,
     flow_label: u32,
     window: u16,
-    isn: u32,
-    snd_una: u32,
-    snd_nxt: u32,
-    irs: u32,
-    rcv_nxt: u32,
-    phase: FlowPhase,
-    ready_rx: VecDeque<(Bytes, SocketAddr)>,
 }
 
-impl ClientFlow {
-    fn new(local_port: u16) -> Self {
-        let mut rnd = [0u8; 10];
-        rand::rngs::OsRng.fill_bytes(&mut rnd);
-        let isn = u32::from_ne_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]);
-        let ip_id = u16::from_ne_bytes([rnd[4], rnd[5]]);
-        let flow_label = u32::from_ne_bytes([rnd[6], rnd[7], rnd[8], rnd[9]]) & 0xf_ffff;
-        Self {
-            local_ip: None,
-            local_port,
-            ip_id,
-            flow_label,
-            window: DEFAULT_TCP_WINDOW,
-            isn,
-            snd_una: isn,
-            snd_nxt: isn,
-            irs: 0,
-            rcv_nxt: 0,
-            phase: FlowPhase::Idle,
-            ready_rx: VecDeque::with_capacity(32),
-        }
-    }
-
-    fn next_header(
+impl HeaderGen {
+    fn next(
         &mut self,
         local_ip: IpAddr,
         dst: SocketAddr,
@@ -174,6 +144,44 @@ impl ClientFlow {
             flow_label: self.flow_label,
             mss,
             tfo: Default::default(),
+        }
+    }
+}
+
+struct ClientFlow {
+    local_ip: Option<IpAddr>,
+    hdr: HeaderGen,
+    isn: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    irs: u32,
+    rcv_nxt: u32,
+    phase: FlowPhase,
+    ready_rx: VecDeque<(Bytes, SocketAddr)>,
+}
+
+impl ClientFlow {
+    fn new(local_port: u16) -> Self {
+        let mut rnd = [0u8; 10];
+        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        let isn = u32::from_ne_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]);
+        let ip_id = u16::from_ne_bytes([rnd[4], rnd[5]]);
+        let flow_label = u32::from_ne_bytes([rnd[6], rnd[7], rnd[8], rnd[9]]) & 0xf_ffff;
+        Self {
+            local_ip: None,
+            hdr: HeaderGen {
+                local_port,
+                ip_id,
+                flow_label,
+                window: DEFAULT_TCP_WINDOW,
+            },
+            isn,
+            snd_una: isn,
+            snd_nxt: isn,
+            irs: 0,
+            rcv_nxt: 0,
+            phase: FlowPhase::Idle,
+            ready_rx: VecDeque::with_capacity(32),
         }
     }
 }
@@ -261,8 +269,9 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             ));
         }
 
-        let mut flow = self.flow.lock().unwrap();
-        let local_ip = self.ensure_local_ip(&mut flow)?;
+        let mut flow_guard = self.flow.lock().unwrap();
+        let flow = &mut *flow_guard;
+        let local_ip = self.ensure_local_ip(flow)?;
         let now = Instant::now();
         let mut out = Vec::new();
 
@@ -289,7 +298,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 let isn = flow.isn;
                 flow.snd_una = isn;
                 flow.snd_nxt = isn.wrapping_add(1);
-                let syn_hdr = flow.next_header(local_ip, dst, isn, 0, SYN, advertised_mss);
+                let syn_hdr = flow.hdr.next(local_ip, dst, isn, 0, SYN, advertised_mss);
                 out.push((syn_hdr, DEFAULT_TCP_WINDOW, Vec::new()));
                 flow.phase = FlowPhase::SynSent {
                     first_adtp_pkt: first.to_vec(),
@@ -326,7 +335,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     *last_tx_at = now;
                     let mss = *syn_mss;
                     let isn = flow.isn;
-                    let syn_hdr = flow.next_header(local_ip, dst, isn, 0, SYN, mss);
+                    let syn_hdr = flow.hdr.next(local_ip, dst, isn, 0, SYN, mss);
                     out.push((syn_hdr, DEFAULT_TCP_WINDOW, Vec::new()));
                 }
             }
@@ -365,9 +374,10 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 let count = segs.len();
                 for (i, (off, bytes)) in segs.into_iter().enumerate() {
                     let flags = if i + 1 == count { ACK | PSH } else { ACK };
-                    let h =
-                        flow.next_header(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
-                    out.push((h, flow.window, bytes.to_vec()));
+                    let h = flow
+                        .hdr
+                        .next(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.hdr.window, bytes.to_vec()));
                 }
             }
             FlowPhase::Established { local_closed, .. } => {
@@ -388,8 +398,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     let seq = flow.snd_nxt;
                     flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
                     let flags = if i + 1 == count { ACK | PSH } else { ACK };
-                    let h = flow.next_header(local_ip, dst, seq, ack, flags, 0);
-                    out.push((h, flow.window, rec));
+                    let h = flow.hdr.next(local_ip, dst, seq, ack, flags, 0);
+                    out.push((h, flow.hdr.window, rec));
                 }
             }
             FlowPhase::Closed => {
@@ -413,7 +423,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
     }
 
     fn on_timer_expired(&self) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
-        let mut flow = self.flow.lock().unwrap();
+        let mut flow_guard = self.flow.lock().unwrap();
+        let flow = &mut *flow_guard;
         let Some(local_ip) = flow.local_ip else {
             return Ok(Vec::new());
         };
@@ -443,7 +454,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 *last_tx_at = now;
                 let mss = *syn_mss;
                 let isn = flow.isn;
-                let h = flow.next_header(local_ip, dst, isn, 0, SYN, mss);
+                let h = flow.hdr.next(local_ip, dst, isn, 0, SYN, mss);
                 out.push((h, DEFAULT_TCP_WINDOW, Vec::new()));
             }
             FlowPhase::Handshaking {
@@ -464,9 +475,10 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 let count = segs.len();
                 for (i, (off, bytes)) in segs.into_iter().enumerate() {
                     let flags = if i + 1 == count { ACK | PSH } else { ACK };
-                    let h =
-                        flow.next_header(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
-                    out.push((h, flow.window, bytes.to_vec()));
+                    let h = flow
+                        .hdr
+                        .next(local_ip, dst, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.hdr.window, bytes.to_vec()));
                 }
             }
             _ => {}
@@ -479,8 +491,9 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
         if src != self.server {
             return Ok(Vec::new());
         }
-        let mut flow = self.flow.lock().unwrap();
-        let local_ip = self.ensure_local_ip(&mut flow)?;
+        let mut flow_guard = self.flow.lock().unwrap();
+        let flow = &mut *flow_guard;
+        let local_ip = self.ensure_local_ip(flow)?;
         let now = Instant::now();
         let mut out = Vec::new();
 
@@ -535,17 +548,18 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 let base_seq = flow.isn.wrapping_add(1);
                 let ack = flow.rcv_nxt;
                 // 3WHS completion bare ACK followed immediately by segmented ClientHello (+ 0-RTT).
-                let ack_hdr = flow.next_header(local_ip, src, base_seq, ack, ACK, 0);
-                out.push((ack_hdr, flow.window, Vec::new()));
+                let ack_hdr = flow.hdr.next(local_ip, src, base_seq, ack, ACK, 0);
+                out.push((ack_hdr, flow.hdr.window, Vec::new()));
 
                 let segs = tx_stream.unacked_segments(0);
                 flow.snd_nxt = base_seq.wrapping_add(tx_stream.total_len());
                 let count = segs.len();
                 for (i, (off, bytes)) in segs.into_iter().enumerate() {
                     let flags = if i + 1 == count { ACK | PSH } else { ACK };
-                    let h =
-                        flow.next_header(local_ip, src, base_seq.wrapping_add(off), ack, flags, 0);
-                    out.push((h, flow.window, bytes.to_vec()));
+                    let h = flow
+                        .hdr
+                        .next(local_ip, src, base_seq.wrapping_add(off), ack, flags, 0);
+                    out.push((h, flow.hdr.window, bytes.to_vec()));
                 }
 
                 flow.phase = FlowPhase::Handshaking {
@@ -591,7 +605,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                             {
                                 *last_tx_at = now;
                                 let ack = flow.rcv_nxt;
-                                let h = flow.next_header(
+                                let h = flow.hdr.next(
                                     local_ip,
                                     src,
                                     base_seq.wrapping_add(off),
@@ -599,7 +613,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                                     ACK | PSH,
                                     0,
                                 );
-                                out.push((h, flow.window, bytes.to_vec()));
+                                out.push((h, flow.hdr.window, bytes.to_vec()));
                             }
                         }
                     }
@@ -632,9 +646,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                         let flight3_seq = base_seq.wrapping_add(tx_stream.total_len());
                         flow.snd_nxt = flight3_seq.wrapping_add(flight3_bytes.len() as u32);
                         let ack = flow.rcv_nxt;
-                        let fin_hdr =
-                            flow.next_header(local_ip, src, flight3_seq, ack, ACK | PSH, 0);
-                        out.push((fin_hdr, flow.window, flight3_bytes.to_vec()));
+                        let fin_hdr = flow.hdr.next(local_ip, src, flight3_seq, ack, ACK | PSH, 0);
+                        out.push((fin_hdr, flow.hdr.window, flight3_bytes.to_vec()));
 
                         if !done.reply_adtp_pkt.is_empty() {
                             flow.ready_rx
@@ -666,8 +679,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                         // the server's kernel TCP fast-retransmits lost ServerFlight segments).
                         let snd_nxt = flow.snd_nxt;
                         let ack = flow.rcv_nxt;
-                        let ack_hdr = flow.next_header(local_ip, src, snd_nxt, ack, ACK, 0);
-                        out.push((ack_hdr, flow.window, Vec::new()));
+                        let ack_hdr = flow.hdr.next(local_ip, src, snd_nxt, ack, ACK, 0);
+                        out.push((ack_hdr, flow.hdr.window, Vec::new()));
                     }
                 }
             }
@@ -698,8 +711,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     let f3_seq = *flight3_seq;
                     let f3_payload = flight3_bytes.to_vec();
                     let ack = flow.rcv_nxt;
-                    let h = flow.next_header(local_ip, src, f3_seq, ack, ACK | PSH, 0);
-                    out.push((h, flow.window, f3_payload));
+                    let h = flow.hdr.next(local_ip, src, f3_seq, ack, ACK | PSH, 0);
+                    out.push((h, flow.hdr.window, f3_payload));
                     return Ok(out);
                 }
 
@@ -767,15 +780,15 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
                     flow.snd_nxt = fin_seq.wrapping_add(1);
                     let ack = flow.rcv_nxt;
-                    let h1 = flow.next_header(local_ip, src, alert_seq, ack, ACK | PSH, 0);
-                    let h2 = flow.next_header(local_ip, src, fin_seq, ack, FIN | ACK, 0);
-                    out.push((h1, flow.window, alert.to_vec()));
-                    out.push((h2, flow.window, Vec::new()));
+                    let h1 = flow.hdr.next(local_ip, src, alert_seq, ack, ACK | PSH, 0);
+                    let h2 = flow.hdr.next(local_ip, src, fin_seq, ack, FIN | ACK, 0);
+                    out.push((h1, flow.hdr.window, alert.to_vec()));
+                    out.push((h2, flow.hdr.window, Vec::new()));
                 } else if need_bare_ack {
                     let snd = flow.snd_nxt;
                     let ack = flow.rcv_nxt;
-                    let h = flow.next_header(local_ip, src, snd, ack, ACK, 0);
-                    out.push((h, flow.window, Vec::new()));
+                    let h = flow.hdr.next(local_ip, src, snd, ack, ACK, 0);
+                    out.push((h, flow.hdr.window, Vec::new()));
                 }
             }
         }
@@ -805,7 +818,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
     }
 
     fn build_close_segments(&self) -> Vec<(Header, u16, Vec<u8>)> {
-        let mut flow = self.flow.lock().unwrap();
+        let mut flow_guard = self.flow.lock().unwrap();
+        let flow = &mut *flow_guard;
         let Some(local_ip) = flow.local_ip else {
             return Vec::new();
         };
@@ -819,11 +833,11 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
             flow.snd_nxt = fin_seq.wrapping_add(1);
             let ack = flow.rcv_nxt;
-            let h1 = flow.next_header(local_ip, dst, alert_seq, ack, ACK | PSH, 0);
-            let h2 = flow.next_header(local_ip, dst, fin_seq, ack, FIN | ACK, 0);
+            let h1 = flow.hdr.next(local_ip, dst, alert_seq, ack, ACK | PSH, 0);
+            let h2 = flow.hdr.next(local_ip, dst, fin_seq, ack, FIN | ACK, 0);
             return vec![
-                (h1, flow.window, alert.to_vec()),
-                (h2, flow.window, Vec::new()),
+                (h1, flow.hdr.window, alert.to_vec()),
+                (h2, flow.hdr.window, Vec::new()),
             ];
         }
         Vec::new()
@@ -899,7 +913,8 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
         let chunks: Vec<&[u8]> = data.chunks(seg_len).collect();
         let count = chunks.len();
         let built: Vec<(Header, u16, Vec<u8>)> = {
-            let mut flow = self.flow.lock().unwrap();
+            let mut flow_guard = self.flow.lock().unwrap();
+            let flow = &mut *flow_guard;
             if !matches!(
                 flow.phase,
                 FlowPhase::Established {
@@ -909,7 +924,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
             ) {
                 return Err(one_by_one());
             }
-            let Ok(local_ip) = self.ensure_local_ip(&mut flow) else {
+            let Ok(local_ip) = self.ensure_local_ip(flow) else {
                 return Err(one_by_one());
             };
             let ack = flow.rcv_nxt;
@@ -921,8 +936,8 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
                 let seq = flow.snd_nxt;
                 flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
                 let flags = if i + 1 == count { ACK | PSH } else { ACK };
-                let h = flow.next_header(local_ip, dst, seq, ack, flags, 0);
-                records.push((h, flow.window, rec));
+                let h = flow.hdr.next(local_ip, dst, seq, ack, flags, 0);
+                records.push((h, flow.hdr.window, rec));
             }
             records
         };

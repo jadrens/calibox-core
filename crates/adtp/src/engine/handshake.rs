@@ -83,8 +83,8 @@ impl Attempt {
             &self.c_sk,
             &hello.server_ephemeral_pk,
             &transcript,
-            hello.selected_cipher,
             hybrid_secret,
+            hello.selected_cipher,
         );
         Some((hello, keys.c2s_app, keys.s2c_app))
     }

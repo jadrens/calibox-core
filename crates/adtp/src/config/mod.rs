@@ -460,8 +460,7 @@ impl ServerConfig {
         self.carrier_options().validate_for_carrier(self.carrier)?;
         validate_disguise_cipher(self.carrier, self.cipher)?;
         if self.carrier == CarrierKind::FtcpTls {
-            #[cfg(not(target_os = "linux"))]
-            {
+            if !cfg!(target_os = "linux") {
                 return Err(AdtpError::InvalidConfig(
                     "adtp-ftcp-tls server is only supported on Linux".into(),
                 ));

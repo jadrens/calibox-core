@@ -169,7 +169,7 @@ async fn connect_one(
 ) -> io::Result<TcpStream> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
-    let _ = sock.set_nodelay(true);
+    let _ = sock.set_tcp_nodelay(true);
     #[cfg(target_os = "linux")]
     if let Some(iface) = bind.interface.as_deref() {
         sock.bind_device(Some(iface.as_bytes()))?;

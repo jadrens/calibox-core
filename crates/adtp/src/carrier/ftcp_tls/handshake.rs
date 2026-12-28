@@ -880,11 +880,12 @@ impl ClientHandshake {
     /// full server handshake flight has been verified and consumed.
     pub(crate) fn on_rx_bytes(&mut self, bytes: &[u8]) -> Result<Option<ClientHandshakeDone>> {
         if let ClientPhase::Done(done) = &self.phase {
+            let done = done.clone();
             if !bytes.is_empty() {
                 self.deframer.push(bytes)?;
                 self.drain_trailing_records()?;
             }
-            return Ok(Some(done.clone()));
+            return Ok(Some(done));
         }
 
         self.deframer.push(bytes)?;
@@ -901,8 +902,9 @@ impl ClientHandshake {
                 } => {
                     self.process_record(content_type, body)?;
                     if let ClientPhase::Done(done) = &self.phase {
+                        let done = done.clone();
                         self.drain_trailing_records()?;
-                        return Ok(Some(done.clone()));
+                        return Ok(Some(done));
                     }
                 }
             }
