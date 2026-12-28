@@ -1324,11 +1324,24 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
                 .unwrap();
                 tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 tcp.write_all(wrong_hs.client_hello_record()).unwrap();
-                let mut reply = vec![0u8; 4096];
-                let n = tcp.read(&mut reply).unwrap();
-                assert!(n >= 90 && reply[0..3] == [0x16, 0x03, 0x03]);
-                // `target` does not know PSK, so `ClientHandshake` rejects `target`'s flight.
-                assert!(wrong_hs.on_rx_bytes(&reply[..n]).is_err());
+                let mut chunk = [0u8; 4096];
+                let mut total = 0usize;
+                let rejected = loop {
+                    let n = tcp.read(&mut chunk).unwrap();
+                    assert!(n > 0, "target closed before completing ServerHello flight");
+                    if total == 0 {
+                        assert_eq!(&chunk[0..3], &[0x16, 0x03, 0x03]);
+                    }
+                    total += n;
+                    // `target` does not know PSK, so once the first `0x17` record finishes
+                    // arriving across TCP segments, `ClientHandshake` rejects `target`'s flight.
+                    match wrong_hs.on_rx_bytes(&chunk[..n]) {
+                        Ok(None) => continue,
+                        Ok(Some(_)) => break false,
+                        Err(_) => break true,
+                    }
+                };
+                assert!(total >= 90 && rejected);
                 let _ = bad_psk_tx.send(());
             });
             bad_psk_rx.await.unwrap();
