@@ -4527,7 +4527,7 @@ dns:
 sniffer:
   enable: true
   sniff:
-    HTTP:
+    http:
       ports: [7001]
 inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:1080' }}
