@@ -72,4 +72,10 @@ A client that connects again sends the same session ID. The server keeps the add
 
 ## Queues
 
-If the transport runs over TCP, queued data adds delay and makes the retransmissions of the two TCP layers interfere. LFP keeps only short queues on both sides. A packet is dropped if it has waited for 200 ms or the queue is full, and TCP inside the tunnel then slows down. The outer socket holds at most 128 KiB of unsent data.
+If the transport runs over TCP, queued data adds delay and makes the retransmissions of the two TCP layers interfere. LFP keeps only short queues on both sides. A packet that has waited for more than 200 ms is dropped, and TCP inside the tunnel then slows down. If the queue is full, the connection with the most waiting packets loses one.
+
+Each connection has a queue of its own, and they take turns. The first packets of a new connection go first, so a large download does not slow down new connections. LFP never prefers handshake packets or small packets alone, because the delay of TCP would then be shorter than that of TLS.
+
+If both ends of a connection support ECN, packets are marked once the wait stays above 20 ms, so the sender slows down before packets are lost.
+
+The outer socket holds at most 128 KiB of unsent data.

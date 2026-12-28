@@ -159,6 +159,31 @@ fn rewrite_from(packet: &mut [u8], side: Side, from: IpAddr, to: IpAddr, may_quo
     true
 }
 
+/// Whether this is a part of a larger packet.
+pub fn is_fragmented(packet: &[u8]) -> bool {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => word(packet, 6).is_some_and(|field| field & 0x3fff != 0),
+        _ => packet.get(6) == Some(&44),
+    }
+}
+
+/// Tells the receiver that the way is congested, if both ends know ECN.
+pub fn mark_congested(packet: &mut [u8]) {
+    let Some(old) = word(packet, 0) else {
+        return;
+    };
+    let v6 = old >> 12 == 6;
+    let shift = if v6 { 4 } else { 0 };
+    if !matches!(old >> shift & 3, 1 | 2) {
+        return;
+    }
+    let new = old | 3 << shift;
+    packet[..2].copy_from_slice(&new.to_be_bytes());
+    if !v6 {
+        correct(packet, 10, old, new);
+    }
+}
+
 /// The source and the destination of a TCP packet.
 pub fn tcp_ends(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     let (TCP, start) = transport(packet)? else {
@@ -304,6 +329,19 @@ mod tests {
             }
         }
         body
+    }
+
+    #[test]
+    fn marks_only_packets_that_know_ecn() {
+        for (ecn, marked) in [(0, 0), (1, 3), (2, 3), (3, 3)] {
+            let mut packet = [0; 40];
+            (packet[0], packet[1]) = (0x6a, 0xb7 & 0xcf | ecn << 4);
+            let before = packet;
+            mark_congested(&mut packet);
+            assert_eq!(packet[1] >> 4 & 3, marked);
+            assert_eq!(packet[1] & 0xcf, before[1] & 0xcf);
+            assert_eq!((packet[0], &packet[2..]), (before[0], &before[2..]));
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::{
     CLIENT, CLIENT_V4, CLIENT_V6, HANDSHAKE, MTU, RESUME, UNSENT_LIMIT,
     config::OutboundConfig,
     frame::{self, Addons, Head, Id, Kind, Reader},
-    link::{self, Out, Queue},
+    link::{self, Queue},
 };
 use anyhow::{Context, Result, bail, ensure};
 use calibox_adtp::AdtpPerf;
@@ -17,14 +17,13 @@ use calibox_transport::{
 use calibox_wireguard::{Names, Stack, Target};
 use parking_lot::Mutex;
 use std::{
-    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncRead,
-    sync::{Notify, mpsc::error::TrySendError, watch},
+    sync::{Notify, watch},
     time::{MissedTickBehavior, timeout},
 };
 
@@ -39,6 +38,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(300);
 /// Frames handled before the sockets run again.
 const BATCH: usize = 64;
+/// Packets that our own TCP sends before it looks for room again.
+const BURST: usize = 32;
 const MAX_TARGETS: usize = 4;
 
 pub struct Outbound {
@@ -366,7 +367,7 @@ impl Driver {
             mtu: Some(MTU),
             ..Default::default()
         };
-        let _ = queue.try_send(Out::Frame(Kind::Open(self.user), open));
+        queue.frame(Kind::Open(self.user), open);
         let mut write = std::pin::pin!(link::write(write, packets));
         let end = tokio::select! {
             end = self.exchange(Reader::new(read), queue) => end?,
@@ -388,24 +389,24 @@ impl Driver {
         let mut timers = Timers::new();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut waiting = VecDeque::new();
-        let mut delay = None;
         loop {
-            // Our own TCP can wait for space in the queue, so nothing has to be dropped here.
-            if waiting.is_empty() {
-                let (packets, next) = self.stack.poll();
-                waiting.extend(packets.into_iter().map(Out::packet));
+            for packet in self.stack.take_others() {
+                timers.sent();
+                queue.push(packet);
+            }
+            // Our own TCP can wait, so nothing of it has to be dropped.
+            let has_room = queue.has_room();
+            let mut delay = None;
+            if has_room {
+                let (packets, next) = self.stack.poll_sockets(BURST);
+                for packet in packets {
+                    timers.sent();
+                    queue.push_local(packet);
+                }
                 delay = next;
             }
-            while let Some(packet) = waiting.pop_front() {
-                timers.sent();
-                if let Err(TrySendError::Full(packet)) = queue.try_send(packet) {
-                    waiting.push_front(packet);
-                    break;
-                }
-            }
-            if self.detached.is_cancelled() && self.stack.is_idle() && waiting.is_empty() {
-                let _ = queue.try_send(Out::Frame(Kind::Close, Addons::default()));
+            if self.detached.is_cancelled() && self.stack.is_idle() && has_room {
+                queue.frame(Kind::Close, Addons::default());
                 return Ok(End::Idle);
             }
             tokio::select! {
@@ -425,20 +426,20 @@ impl Driver {
                         return Ok(end);
                     }
                 }
-                Ok(_) = queue.reserve(), if !waiting.is_empty() => {}
-                () = self.stack.work(), if waiting.is_empty() => {}
-                () = tokio::time::sleep(delay.unwrap_or(TICK)), if waiting.is_empty() && delay.is_some() => {}
+                () = queue.room(), if !has_room => {}
+                () = self.stack.work() => {}
+                () = tokio::time::sleep(delay.unwrap_or(TICK)), if delay.is_some() => {}
                 () = self.detached.cancelled(), if !self.detached.is_cancelled() => {}
                 () = self.redial.notified() => bail!("the network has changed"),
                 _ = tick.tick() => match timers.next(self.stack.is_idle()) {
                     Step::Wait => {}
                     Step::Ask => {
                         let ping = Addons { ping: Some(0), ..Default::default() };
-                        let _ = queue.try_send(Out::Frame(Kind::Control, ping));
+                        queue.frame(Kind::Control, ping);
                     }
                     Step::Lost => bail!("the server does not answer"),
                     Step::Idle => {
-                        let _ = queue.try_send(Out::Frame(Kind::Close, Addons::default()));
+                        queue.frame(Kind::Close, Addons::default());
                         return Ok(End::Idle);
                     }
                 },
@@ -459,7 +460,7 @@ impl Driver {
                         pong: addons.ping,
                         ..Default::default()
                     };
-                    let _ = queue.try_send(Out::Frame(Kind::Control, pong));
+                    queue.frame(Kind::Control, pong);
                 }
             }
             Kind::Reject => {

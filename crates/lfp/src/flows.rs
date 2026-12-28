@@ -264,7 +264,7 @@ impl Counts {
                 let sender = SocketAddr::new(from, u16::from_be_bytes([*a, *b]));
                 let key = (protocol, u16::from_be_bytes([*c, *d]), sender);
                 let found = counted.flows.get(&key).cloned();
-                if is_fragmented(packet) {
+                if nat::is_fragmented(packet) {
                     counted.fragmented = found.clone().map(|passage| (from, passage));
                 }
                 found
@@ -327,13 +327,6 @@ impl Packet {
     }
 }
 
-fn is_fragmented(packet: &[u8]) -> bool {
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) => packet.get(6).is_some_and(|flags| flags & 0x20 != 0),
-        _ => packet.get(6) == Some(&44),
-    }
-}
-
 impl Flows {
     /// `deliver` takes packets for the address of the tunnel.
     pub(crate) fn new(ingress: Ingress, user: usize, deliver: Deliver) -> Self {
@@ -364,7 +357,7 @@ impl Flows {
             Some(first) => self.ask(&first, packet, source, target).await,
             None => Way::Kernel(None),
         };
-        if is_fragmented(packet) {
+        if nat::is_fragmented(packet) {
             self.fragmented = Some((target, way.clone()));
         }
         way
