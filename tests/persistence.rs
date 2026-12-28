@@ -78,7 +78,7 @@ async fn api_json(
     expected_status: u16,
 ) -> Result<Value> {
     let url = format!("http://{addr}{path}");
-    let mut req = client.request(method, url);
+    let mut req = client.request(method, url).bearer_auth("test-secret");
     if let Some(payload) = body {
         req = req
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -195,7 +195,8 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
             "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
-                "listen": controller_addr
+                "listen": controller_addr,
+                "secret": "test-secret"
             },
             "dns": { "enable": false },
             "sniffer": { "enable": true },
@@ -356,7 +357,8 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
             "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
-                "listen": controller_addr
+                "listen": controller_addr,
+                "secret": "test-secret"
             },
             "dns": { "enable": false },
             "sniffer": { "enable": true },
@@ -531,7 +533,8 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
             "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
-                "listen": controller_addr
+                "listen": controller_addr,
+                "secret": "test-secret"
             },
             "stats": {
                 "persist": true,
@@ -694,7 +697,8 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
             "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
-                "listen": controller_addr
+                "listen": controller_addr,
+                "secret": "test-secret"
             },
             "dns": {
                 "enable": false,
@@ -847,7 +851,7 @@ async fn allow_lan_rebinds_local_proxies_and_survives_restart() -> Result<()> {
                 "data-dir": dir.path().join("data"),
                 "persist": { "runtime-config": true }
             },
-            "api": { "enable": true, "listen": controller_addr },
+            "api": { "enable": true, "listen": controller_addr, "secret": "test-secret" },
             "dns": { "enable": false },
             "inbounds": [
                 { "name": "local", "type": "mixed", "listen": proxy_addr },

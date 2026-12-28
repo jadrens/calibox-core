@@ -37,9 +37,22 @@ async fn reserve_dns() -> Result<(TcpListener, UdpSocket)> {
 }
 
 async fn api(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<String> {
+    api_with_secret(address, method, path, body, None).await
+}
+
+async fn api_with_secret(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    secret: Option<&str>,
+) -> Result<String> {
     let mut conn = TcpStream::connect(address).await?;
+    let auth = secret
+        .map(|s| format!("Authorization: Bearer {s}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     conn.write_all(request.as_bytes()).await?;
@@ -611,7 +624,7 @@ async fn log_levels_can_change_at_runtime() -> Result<()> {
         &config,
         format!(
             "config: {{log-level: info}}
-api: {{enable: true, listen: '{api_address}'}}
+api: {{enable: true, listen: '{api_address}', secret: 'test-secret'}}
 dns: {{enable: false}}
 inbounds: [{{name: local, type: socks5, listen: '{proxy}'}}]
 route: ['MATCH,DIRECT']
@@ -628,7 +641,10 @@ route: ['MATCH,DIRECT']
         .spawn()?;
     count(child.stdout.take().unwrap(), &TERMINAL);
     timeout(Duration::from_secs(5), async {
-        while api(api_address, "GET", "/configs", "").await.is_err() {
+        while api_with_secret(api_address, "GET", "/configs", "", Some("test-secret"))
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -651,7 +667,7 @@ route: ['MATCH,DIRECT']
     };
     let set_level = async |level: &str| {
         let body = format!(r#"{{"log-level":"{level}"}}"#);
-        api(api_address, "PATCH", "/configs", &body).await
+        api_with_secret(api_address, "PATCH", "/configs", &body, Some("test-secret")).await
     };
     assert_eq!(events().await?, (0, 0));
     set_level("debug").await?;
@@ -660,8 +676,10 @@ route: ['MATCH,DIRECT']
     assert_eq!(events().await?, (0, 0));
 
     let mut logs = TcpStream::connect(api_address).await?;
-    logs.write_all(b"GET /logs?level=debug HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await?;
+    logs.write_all(
+        b"GET /logs?level=debug HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-secret\r\n\r\n",
+    )
+    .await?;
     logs.read_u8().await?;
     count(logs, &LOGS);
     assert_eq!(events().await?, (0, 1));
@@ -844,6 +862,7 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
 api:
   enable: true
   listen: '{api_addr}'
+  secret: test-secret
   ui: ./ui
 inbounds:
   - {{name: app, type: socks5, listen: '{socks_addr}'}}
@@ -880,18 +899,18 @@ route:
         // 2. Hot-reloading interval with identical update URLs succeeds,
         //    whereas changing an update URL at runtime is still rejected.
         let reload_ok_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'https://{update_addr}/ui.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'https://{update_addr}/ui.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  secret: test-secret\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let ok_body = serde_json::json!({ "payload": reload_ok_yaml }).to_string();
-        api(api_addr, "PUT", "/configs", &ok_body).await?;
+        api_with_secret(api_addr, "PUT", "/configs", &ok_body, Some("test-secret")).await?;
 
         let reload_bad_url_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'https://{update_addr}/evil.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    ui:\n      url: 'https://{update_addr}/evil.zip'\n      interval: 0\napi:\n  enable: true\n  listen: '{api_addr}'\n  secret: test-secret\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let bad_body = serde_json::json!({ "payload": reload_bad_url_yaml }).to_string();
         let mut conn = TcpStream::connect(api_addr).await?;
         let req = format!(
-            "PUT /configs HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            "PUT /configs HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer test-secret\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{bad_body}",
             bad_body.len()
         );
         conn.write_all(req.as_bytes()).await?;

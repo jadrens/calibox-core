@@ -58,6 +58,9 @@ pub(super) async fn capture_ws(State(app): State<App>, req: Request) -> Response
         if let Err(response) = app.authorize(&parts.headers, None) {
             return response;
         }
+        if let Err(err) = app.require_secret("Streaming captured traffic requires api.secret") {
+            return err.into_response();
+        }
         return ControlError::Invalid.into_response();
     };
     let upgrade = match ws {
@@ -66,11 +69,17 @@ pub(super) async fn capture_ws(State(app): State<App>, req: Request) -> Response
             if let Err(response) = app.authorize(&parts.headers, token) {
                 return response;
             }
+            if let Err(err) = app.require_secret("Streaming captured traffic requires api.secret") {
+                return err.into_response();
+            }
             ws
         }
         Err(rejection) => {
             if let Err(response) = app.authorize(&parts.headers, None) {
                 return response;
+            }
+            if let Err(err) = app.require_secret("Streaming captured traffic requires api.secret") {
+                return err.into_response();
             }
             return rejection.into_response();
         }

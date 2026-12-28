@@ -15,7 +15,9 @@ pub mod netlink;
 pub mod nft;
 mod private_file;
 pub mod privilege;
-pub use private_file::protect_database;
+pub use private_file::{
+    create_private_dir_if_new, open_private_log, protect_database, protect_file, rotate_private_log,
+};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 mod target;

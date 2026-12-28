@@ -33,13 +33,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
       - run: cargo build --release --locked --bin calibox-core
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: core
           path: target/release/calibox-core
@@ -57,29 +57,29 @@ jobs:
         loss: ${{ fromJSON(startsWith(github.ref_name, 'proto-bench/loss-trace') && '[20, 1]' || '[0, 1, 5, 10, 20, 30]') }}
         part: [0, 1, 2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: core
           path: bin
       # Under the PolyForm Noncommercial licence: built here and not passed on.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           repository: AFK-in-RL/tsubasa
           ref: fb306e7c80cdd577c937dc8847dd81ec7ca94836
           path: ext/tsubasa
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           repository: AFK-in-RL/yamabiko
           ref: e5522fb3c2d447bba7ada99ec410facb0746251a
           path: ext/yamabiko
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         if: ${{ !startsWith(github.ref_name, 'proto-bench/loss-trace') }}
         with:
           go-version-file: ext/tsubasa/go.mod
@@ -113,7 +113,7 @@ jobs:
               --loss ${{ matrix.loss }} --rounds 2 --first-round $((2 * ${{ matrix.part }})) \
               --out loss-${{ matrix.loss }}-${{ matrix.part }}.json
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: result-loss-${{ matrix.loss }}-${{ matrix.part }}
@@ -127,10 +127,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: core
           path: bin
@@ -142,7 +142,7 @@ jobs:
           venv/bin/pip install -q cryptography
           venv/bin/python tests/interop/dirtls_bench.py --calibox bin/calibox-core --xray bin/xray \
             --rounds 9 --mib 1024 --log-dir logs --out dirtls.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: result-dirtls
@@ -159,10 +159,10 @@ jobs:
       matrix:
         protocol: [direct, socks5, https, ss-aes-128-gcm, ss-2022-aes-128]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: core
           path: bin
@@ -174,7 +174,7 @@ jobs:
           ulimit -n "$(ulimit -Hn)"
           python3 tools/protocol_bench/throughput.py --calibox bin/calibox-core --bins bin \
             --protocols ${{ matrix.protocol }} --rounds 8 --out throughput-${{ matrix.protocol }}.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: result-throughput-${{ matrix.protocol }}
@@ -186,15 +186,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: result-*
           path: results
       - run: python3 tools/protocol_bench/report.py results | tee report.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: report
           path: |

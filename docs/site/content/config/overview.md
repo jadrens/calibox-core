@@ -1396,7 +1396,8 @@ route:                                          # 路由规则列表（从上到
 #     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #     routing-mark: 2026                        # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # 从自动路由/重定向中豁免的目标 CIDR 网段列表（依赖 auto-route 或 auto-redirect） [需 root / CAP_NET_ADMIN]
-#     exclude-interface: []                     # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0', 'docker0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     exclude-interface: []                     # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     include-interface: []                     # 未开启 allow-lan 时允许 auto-redirect prerouting 透明转发的网桥列表（如 ['docker0', 'virbr0']，依赖 auto-redirect） [需 root / CAP_NET_ADMIN]
 #     exclude-uid: []                           # 从策略路由与重定向中豁免的本机 UID 列表（如 [1000]，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #     exclude-uid-range: []                     # 从策略路由与重定向中豁免的 UID 闭区间列表（格式 '1000-1010' 或 '1000:1010'，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #   system-proxy:                               # [可选] 桌面环境（GNOME gsettings）系统代理自动设置
