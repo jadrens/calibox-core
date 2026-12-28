@@ -368,7 +368,7 @@ impl ConnDriver {
         rank_deficit: u16,
         now: Instant,
     ) {
-        let outcome = self.path.arq.on_ack_received(
+        let mut outcome = self.path.arq.on_ack_received(
             largest_acked,
             ack_delay_us,
             recv_ranges,
@@ -405,13 +405,14 @@ impl ConnDriver {
 
         let mut lost_bytes = 0u64;
         let mut lost_pkts = 0u64;
-        for lost in outcome.lost_packets.iter() {
+        let lost_packets = std::mem::take(&mut outcome.lost_packets);
+        for lost in &lost_packets {
             if !lost.is_pmtud_probe {
                 self.note_large_packet_loss(lost.bytes, now);
             }
         }
         let mut rest_lost = Vec::new();
-        for lost in outcome.lost_packets {
+        for lost in lost_packets {
             if lost.is_pmtud_probe {
                 if self
                     .path

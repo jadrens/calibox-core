@@ -668,7 +668,7 @@ impl ConnDriver {
                 && self.path.pending_repairs.len() <= 2
             {
                 let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
-                self.path.repair_stagger_at = Some(plan.packet_sent_anchor(sent_at) + stagger);
+                self.path.repair_stagger_at = Some(sent_at + stagger);
             }
             for _ in 0..plan.selective_repairs {
                 if let Some(repair) = fec_enc.repair() {
@@ -707,12 +707,5 @@ impl ConnDriver {
             retx_gen: 0,
             frames: Vec::new(),
         })
-    }
-}
-
-impl PlannedTxPacket {
-    #[inline]
-    fn packet_sent_anchor(&self, fallback: Instant) -> Instant {
-        fallback
     }
 }
