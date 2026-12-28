@@ -128,7 +128,7 @@ impl Handler for PacketHandler {
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 enum Source {
-    Local(SocketAddr),
+    Local(String, Option<usize>, SocketAddr),
     Tunnel(String, usize, [u8; 8]),
 }
 type Key = (Source, bool, calibox_transport::net::BindOptions);
@@ -244,7 +244,11 @@ impl PacketHandler {
                     .context("missing authenticated user")?,
                 id,
             ),
-            None => Source::Local(flow.origin.client.source),
+            None => Source::Local(
+                flow.origin.client.inbound.clone(),
+                flow.origin.client.user,
+                flow.origin.client.source,
+            ),
         };
         self.mappings.associate(source, target, preserve_dest, bind)
     }
@@ -499,10 +503,18 @@ mod tests {
             let a = UdpSocket::bind("127.0.0.1:0").await?;
             let b = UdpSocket::bind("127.0.0.1:0").await?;
             let c = UdpSocket::bind("127.0.0.1:0").await?;
-            let mut first =
-                mappings.associate(Source::Local(source), a.local_addr()?, false, &default_bind)?;
-            let mut second =
-                mappings.associate(Source::Local(source), b.local_addr()?, false, &default_bind)?;
+            let mut first = mappings.associate(
+                Source::Local("in".into(), None, source),
+                a.local_addr()?,
+                false,
+                &default_bind,
+            )?;
+            let mut second = mappings.associate(
+                Source::Local("in".into(), None, source),
+                b.local_addr()?,
+                false,
+                &default_bind,
+            )?;
             first.send(vec![1]).await?;
             second.send(vec![2]).await?;
             let mut buf = [0; 1];
@@ -571,7 +583,7 @@ mod tests {
             let third_party = UdpSocket::bind("127.0.0.1:0").await?;
 
             let mut first = mappings.associate(
-                Source::Local(source),
+                Source::Local("in".into(), None, source),
                 target.local_addr()?,
                 true,
                 &default_bind,
@@ -590,7 +602,7 @@ mod tests {
 
             // Duplicate target on the same source falls back to a dedicated private socket.
             let mut dup = mappings.associate(
-                Source::Local(source),
+                Source::Local("in".into(), None, source),
                 target.local_addr()?,
                 true,
                 &default_bind,
@@ -619,10 +631,18 @@ mod tests {
         let bind2 = calibox_transport::net::BindOptions::default()
             .with_ips(Some(std::net::Ipv4Addr::new(127, 0, 0, 2)), None);
 
-        let mut s1 =
-            mappings.associate(Source::Local(source), target_a.local_addr()?, false, &bind1)?;
-        let mut s2 =
-            mappings.associate(Source::Local(source), target_b.local_addr()?, false, &bind2)?;
+        let mut s1 = mappings.associate(
+            Source::Local("in".into(), None, source),
+            target_a.local_addr()?,
+            false,
+            &bind1,
+        )?;
+        let mut s2 = mappings.associate(
+            Source::Local("in".into(), None, source),
+            target_b.local_addr()?,
+            false,
+            &bind2,
+        )?;
         s1.send(vec![0xaa]).await?;
         s2.send(vec![0xbb]).await?;
 
@@ -666,20 +686,20 @@ mod tests {
 
         // 1. Two active bindings fill max_bindings=2; a 3rd active binding fails with io::Error.
         let s1 = mappings.associate(
-            Source::Local("192.0.2.1:1001".parse()?),
+            Source::Local("in".into(), None, "192.0.2.1:1001".parse()?),
             target_addr,
             false,
             &default_bind,
         )?;
         let s2 = mappings.associate(
-            Source::Local("192.0.2.1:1002".parse()?),
+            Source::Local("in".into(), None, "192.0.2.1:1002".parse()?),
             target_addr,
             false,
             &default_bind,
         )?;
         let err = mappings
             .associate(
-                Source::Local("192.0.2.1:1003".parse()?),
+                Source::Local("in".into(), None, "192.0.2.1:1003".parse()?),
                 target_addr,
                 false,
                 &default_bind,
@@ -749,6 +769,161 @@ mod tests {
             mappings2.table.lock().is_empty(),
             "dead-pump tunnel binding must be removed immediately on Session drop"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_direct_udp_fullcone_delivers_alternate_port_reply_and_isolates_users()
+    -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let reserve = || -> Result<u16> {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            Ok(l.local_addr()?.port())
+        };
+        let strict_port = reserve()?;
+        let cone_port = reserve()?;
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"
+config:
+  data-dir: '{}'
+dns:
+  enable: false
+users:
+  - {{ name: alice, password: pw1 }}
+  - {{ name: bob, password: pw2 }}
+inbounds:
+  - {{ name: socks-strict, type: socks5, listen: '127.0.0.1:{strict_port}' }}
+  - name: socks-cone
+    type: mixed
+    listen: '127.0.0.1:{cone_port}'
+    fullcone: true
+    users:
+      - {{ user: alice }}
+      - {{ user: bob }}
+route:
+  - MATCH,DIRECT
+"#,
+            dir.path().display()
+        );
+        let cfg = calibox_config::Config::parse(&dir.path().join("config.yaml"), &yaml)?;
+        let perf = cfg.perf.resolve();
+        let engine = Arc::new(Engine::build(
+            &cfg,
+            Arc::new(crate::platform::Native),
+            false,
+            None,
+        )?);
+        let mut tasks = Vec::new();
+        for inbound in &cfg.inbounds {
+            let use_nat = inbound
+                .node
+                .option("fullcone")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let svc = calibox_inbound::Listener::new_with_perf(inbound, perf)?
+                .start(crate::packet_handler(engine.clone(), use_nat))
+                .await?;
+            tasks.push(tokio::spawn(svc));
+        }
+
+        // Server receives on port A (e.g. 19283) and replies from port B (e.g. 19284).
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let reply_sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let recv_addr = recv_sock.local_addr()?;
+        let reply_addr = reply_sock.local_addr()?;
+
+        let open_udp = async |port: u16,
+                              auth: Option<(&str, &str)>|
+               -> Result<(tokio::net::TcpStream, SocketAddr)> {
+            let mut ctrl = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+            let mut r2 = [0u8; 2];
+            if let Some((u, p)) = auth {
+                ctrl.write_all(&[5, 1, 2]).await?;
+                ctrl.read_exact(&mut r2).await?;
+                assert_eq!(r2, [5, 2]);
+                let mut frame = vec![1, u.len() as u8];
+                frame.extend_from_slice(u.as_bytes());
+                frame.push(p.len() as u8);
+                frame.extend_from_slice(p.as_bytes());
+                ctrl.write_all(&frame).await?;
+                ctrl.read_exact(&mut r2).await?;
+                assert_eq!(r2, [1, 0]);
+            } else {
+                ctrl.write_all(&[5, 1, 0]).await?;
+                ctrl.read_exact(&mut r2).await?;
+                assert_eq!(r2, [5, 0]);
+            }
+            ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            let mut rep = [0u8; 10];
+            ctrl.read_exact(&mut rep).await?;
+            assert_eq!(rep[1], 0);
+            let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+            Ok((ctrl, SocketAddr::from(([127, 0, 0, 1], relay_port))))
+        };
+
+        let build_dgram = |dst: SocketAddr, payload: &[u8]| -> Vec<u8> {
+            let mut pkt = vec![0, 0, 0];
+            calibox_transport::AddressFormat::SOCKS
+                .put(&mut pkt, &dst.into())
+                .unwrap();
+            pkt.extend_from_slice(payload);
+            pkt
+        };
+
+        // 1. Default fullcone=false: reply from alternate port B is dropped, same-port reply arrives.
+        let (_strict_ctrl, strict_relay) = open_udp(strict_port, None).await?;
+        let client_strict = UdpSocket::bind("127.0.0.1:0").await?;
+        client_strict
+            .send_to(&build_dgram(recv_addr, b"ping-strict"), strict_relay)
+            .await?;
+        let mut sbuf = [0u8; 64];
+        let (n, strict_ext) =
+            timeout(Duration::from_secs(2), recv_sock.recv_from(&mut sbuf)).await??;
+        assert_eq!(&sbuf[..n], b"ping-strict");
+        reply_sock.send_to(b"from-other-port", strict_ext).await?;
+        assert!(
+            timeout(
+                Duration::from_millis(80),
+                client_strict.recv_from(&mut sbuf)
+            )
+            .await
+            .is_err(),
+            "connected UDP socket must drop replies from a different source port when fullcone=false"
+        );
+        recv_sock.send_to(b"from-same-port", strict_ext).await?;
+        let (n, _) = timeout(Duration::from_secs(2), client_strict.recv_from(&mut sbuf)).await??;
+        assert_eq!(&sbuf[10..n], b"from-same-port");
+
+        // 2. fullcone=true (even with top-level user account): reply from alternate port B arrives
+        //    with port B encoded in the SOCKS5 UDP reply header, and distinct users get distinct ports.
+        let (_cone_ctrl_a, cone_relay_a) = open_udp(cone_port, Some(("alice", "pw1"))).await?;
+        let client_a = UdpSocket::bind("127.0.0.1:0").await?;
+        client_a
+            .send_to(&build_dgram(recv_addr, b"ping-cone"), cone_relay_a)
+            .await?;
+        let (n, ext_a) = timeout(Duration::from_secs(2), recv_sock.recv_from(&mut sbuf)).await??;
+        assert_eq!(&sbuf[..n], b"ping-cone");
+        reply_sock.send_to(b"pong-from-19284", ext_a).await?;
+        let (n, _) = timeout(Duration::from_secs(2), client_a.recv_from(&mut sbuf)).await??;
+        let expected_hdr = build_dgram(reply_addr, b"pong-from-19284");
+        assert_eq!(&sbuf[..n], &expected_hdr[..]);
+
+        let (_cone_ctrl_b, cone_relay_b) = open_udp(cone_port, Some(("bob", "pw2"))).await?;
+        let client_b = UdpSocket::bind("127.0.0.1:0").await?;
+        client_b
+            .send_to(&build_dgram(recv_addr, b"ping-bob"), cone_relay_b)
+            .await?;
+        let (_, ext_b) = timeout(Duration::from_secs(2), recv_sock.recv_from(&mut sbuf)).await??;
+        assert_ne!(
+            ext_a, ext_b,
+            "distinct authenticated users must not share a FullCone binding"
+        );
+
+        for t in tasks {
+            t.abort();
+        }
         Ok(())
     }
 }

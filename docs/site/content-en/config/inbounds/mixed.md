@@ -14,6 +14,7 @@ inbounds:
     type: mixed                         # Required
     listen: '127.0.0.1:17897'           # IP:port or a list. Required
     # interface-name: eth0              # Bind to one interface. Default: not bound
+    # fullcone: false                   # Fullcone NAT for direct UDP. Default: false
     <!-- quote: yaml-users -->
 ```
 
@@ -34,6 +35,10 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 **`interface-name`**: `string`
 
 The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
+
+**`fullcone`**: `boolean`
+
+Whether to use Fullcone NAT for SOCKS5 UDP sessions that connect directly. Default value is `false`. Works the same way as [`fullcone` on the SOCKS5 inbound](/docs/config/inbounds/socks5/).
 
 **`users`**: [`list of objects`](#users)
 

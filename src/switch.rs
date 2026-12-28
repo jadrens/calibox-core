@@ -413,7 +413,6 @@ pub(crate) struct UdpReconnectCtx {
     pub(crate) relookup: Option<crate::stats::Relookup>,
     pub(crate) original_v4: Option<bool>,
     pub(crate) preserve_dest: bool,
-    pub(crate) has_account: bool,
     pub(crate) mappings: Option<PacketHandler>,
 }
 
@@ -451,7 +450,6 @@ impl UdpConnector {
                             ctx.relookup.as_ref(),
                             ctx.original_v4,
                             ctx.preserve_dest,
-                            ctx.has_account,
                             ctx.mappings.as_ref(),
                         )
                         .await

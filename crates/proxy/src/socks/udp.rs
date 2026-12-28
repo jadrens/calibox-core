@@ -115,6 +115,8 @@ struct Associate {
     control: Stream,
     socket: calibox_transport::udp::Association,
     header: Vec<u8>,
+    target: Option<SocketAddr>,
+    reply_peer: Option<SocketAddr>,
 }
 
 pub async fn associate(
@@ -166,10 +168,16 @@ pub async fn associate(
         .await?;
     let mut header = vec![0, 0, 0];
     AddressFormat::SOCKS.put(&mut header, &flow.target)?;
+    let target = flow
+        .target
+        .addr()
+        .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()));
     Ok(Box::new(Associate {
         control,
         socket,
         header,
+        target,
+        reply_peer: None,
     }))
 }
 
@@ -187,12 +195,23 @@ impl calibox_transport::udp::Datagram for Associate {
                 _ = self.control.read_u8() => bail!("SOCKS5 UDP association closed"),
                 result = self.socket.recv() => result?,
             };
-            if let Ok((_, data)) = unpack(&packet).await {
+            if let Ok((sender, data)) = unpack(&packet).await {
+                self.reply_peer = match (self.target, sender.addr()) {
+                    (Some(target), Some(peer)) => {
+                        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+                        (peer != target && calibox_transport::udp::same_reply_family(target, peer))
+                            .then_some(peer)
+                    }
+                    _ => None,
+                };
                 let header_len = packet.len() - data.len();
                 packet.drain(..header_len);
                 return Ok(packet);
             }
         }
+    }
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        self.reply_peer
     }
 }
 

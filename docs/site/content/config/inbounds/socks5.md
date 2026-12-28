@@ -14,6 +14,7 @@ inbounds:
     type: socks5                        # 必填
     listen: '127.0.0.1:17891'           # IP:port 或列表．必填
     # interface-name: eth0              # 绑定网卡．默认：不绑定
+    # fullcone: false                   # 直连 UDP 使用 Fullcone NAT．默认：false
     <!-- quote: yaml-users -->
 ```
 
@@ -36,6 +37,10 @@ UDP 使用随机端口．服务端位于 NAT 之后（例如云服务器只有�
 **`interface-name`**: `string`
 
 监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
+
+**`fullcone`**: `boolean`
+
+是否为直连 UDP 会话启用 Fullcone NAT．默认为 `false`（每个目标使用已连接的 UDP 套接字，只接收目标原地址和原端口的回包）．设为 `true` 时，同一客户端源端点（按认证用户隔离）共享对外端口，接受其他地址或端口发来的回包，并在 SOCKS5 UDP 头中写入真实来源地址．
 
 **`users`**: [`对象列表`](#users)
 

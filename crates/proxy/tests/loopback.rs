@@ -1039,3 +1039,75 @@ async fn socks5_rfc_edge_cases_and_error_replies() -> Result<()> {
     })
     .await?
 }
+
+struct AlternatePortUdpHandler {
+    alt_reply_peer: SocketAddr,
+}
+
+#[async_trait]
+impl Handler for AlternatePortUdpHandler {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        bail!("unused")
+    }
+
+    async fn associate(&self, _flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
+        struct AltDatagram {
+            reply: Option<Vec<u8>>,
+            peer: SocketAddr,
+        }
+        #[async_trait]
+        impl calibox_transport::udp::Datagram for AltDatagram {
+            async fn send(&mut self, mut packet: Vec<u8>) -> Result<()> {
+                packet.reverse();
+                self.reply = Some(packet);
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Vec<u8>> {
+                match self.reply.take() {
+                    Some(pkt) => Ok(pkt),
+                    None => std::future::pending().await,
+                }
+            }
+            fn reply_peer(&self) -> Option<SocketAddr> {
+                Some(self.peer)
+            }
+        }
+        Ok(Some(Box::new(AltDatagram {
+            reply: None,
+            peer: self.alt_reply_peer,
+        })))
+    }
+}
+
+#[tokio::test]
+async fn socks5_udp_preserves_alternate_reply_port_end_to_end() -> Result<()> {
+    timeout(LIMIT, async {
+        let alt_peer: SocketAddr = "127.0.0.1:19284".parse()?;
+        let addr = listen(
+            json!({"type": "socks5", "fullcone": true}),
+            Arc::new(AlternatePortUdpHandler {
+                alt_reply_peer: alt_peer,
+            }),
+        )
+        .await?;
+        let socks_out = Outbound::new(from_value(json!({
+            "type": "socks5",
+            "server": "127.0.0.1",
+            "port": addr.port()
+        }))?)?;
+
+        let mut assoc = socks_out
+            .associate(Flow::new(
+                Target::new("127.0.0.1", 19283),
+                Origin::new("test", "127.0.0.1:50000".parse()?),
+            ))
+            .await?
+            .expect("SOCKS5 UDP association");
+        assoc.send(vec![10, 20, 30]).await?;
+        let got = assoc.recv().await?;
+        assert_eq!(got, vec![30, 20, 10]);
+        assert_eq!(assoc.reply_peer(), Some(alt_peer));
+        Ok(())
+    })
+    .await?
+}
