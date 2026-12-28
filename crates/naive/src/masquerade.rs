@@ -236,24 +236,9 @@ impl DecoySite {
         req_body: Bytes,
         budget: &DecoyBudget,
     ) -> DecoyResponse {
-        // An unauthenticated or malformed `CONNECT` presented to a real web server yields
-        // 405 Method Not Allowed or 400 Bad Request — never 407 Proxy Authentication Required!
+        // A website refuses `CONNECT`. A success would tell the client that the tunnel is open.
         if *method == Method::CONNECT {
-            return match self {
-                Self::ReverseProxy(_) | Self::StaticDir { .. } | Self::NotFound => {
-                    fixed_405_or_404(StatusCode::METHOD_NOT_ALLOWED)
-                }
-                Self::Fixed {
-                    status,
-                    headers,
-                    body,
-                } => DecoyResponse {
-                    status: *status,
-                    headers: headers.clone(),
-                    body: body.clone(),
-                    _held: Held::default(),
-                },
-            };
+            return fixed_405_or_404(StatusCode::METHOD_NOT_ALLOWED);
         }
 
         let head_only = *method == Method::HEAD;

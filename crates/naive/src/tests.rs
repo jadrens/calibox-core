@@ -498,7 +498,7 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
     );
 
     // Also test cleartext HTTP/1.1 backend mode with BOTH `masquerade` and non-HTTP `fallback`:
-    // - HTTP/1.1 `GET /` and unauthenticated `CONNECT` must both serve `masquerade` (never 407, never raw fallback)
+    // - HTTP/1.1 `GET /` must serve `masquerade` and unauthenticated `CONNECT` must get 405 (never 407, never raw fallback)
     // - Arbitrary non-HTTP binary traffic must forward to `fallback`!
     let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
     let fb_addr = fb_listener.local_addr()?;
@@ -563,7 +563,7 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
     assert!(raw_resp.ends_with("decoy-ok"));
     assert!(!raw_resp.to_ascii_lowercase().contains("proxy-authenticate"));
 
-    // 4b. Unauthenticated HTTP/1.1 CONNECT also returns decoy (NOT 407 and NOT raw fallback).
+    // 4b. Unauthenticated HTTP/1.1 CONNECT is refused like on a website (NOT 407 and NOT raw fallback).
     let mut probe_conn = TcpStream::connect(h1_addr).await?;
     probe_conn
         .write_all(
@@ -572,10 +572,12 @@ async fn h2_and_h3_end_to_end_tcp_and_uot_udp_plus_probe_resistance() -> Result<
         .await?;
     let mut conn_resp = String::new();
     probe_conn.read_to_string(&mut conn_resp).await?;
-    assert!(conn_resp.starts_with("HTTP/1.1 200"));
-    assert!(conn_resp.to_ascii_lowercase().contains("content-length: 8"));
-    assert!(conn_resp.ends_with("decoy-ok"));
-    assert!(!conn_resp.contains("407"));
+    assert!(conn_resp.starts_with("HTTP/1.1 405"), "{conn_resp}");
+    assert!(
+        !conn_resp
+            .to_ascii_lowercase()
+            .contains("proxy-authenticate")
+    );
 
     // 4c. Binary non-HTTP prefix forwards cleanly to raw TCP `fallback`.
     let mut bin_probe = TcpStream::connect(h1_addr).await?;
