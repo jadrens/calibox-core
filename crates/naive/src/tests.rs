@@ -684,3 +684,291 @@ async fn decoy_responses_share_a_memory_budget() -> Result<()> {
     assert_eq!(get().await.status, StatusCode::OK);
     Ok(())
 }
+
+fn is_rfc8701_grease(v: u16) -> bool {
+    let [hi, lo] = v.to_be_bytes();
+    hi == lo && (hi & 0x0f) == 0x0a
+}
+
+#[derive(Debug)]
+struct ParsedClientHello {
+    record_version: u16,
+    client_version: u16,
+    session_id: Vec<u8>,
+    cipher_suites: Vec<u16>,
+    compression_methods: Vec<u8>,
+    extensions: Vec<(u16, Vec<u8>)>,
+}
+
+fn parse_tls_client_hello_record(wire: &[u8]) -> ParsedClientHello {
+    assert!(wire.len() > 48, "short TLS record: {}", wire.len());
+    assert_eq!(wire[0], 0x16, "expected Handshake content_type (0x16)");
+    let record_version = u16::from_be_bytes([wire[1], wire[2]]);
+    let record_len = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+    assert_eq!(
+        5 + record_len,
+        wire.len(),
+        "single coalesced ClientHello TLS record expected"
+    );
+
+    let hs = &wire[5..];
+    assert_eq!(hs[0], 0x01, "expected ClientHello (0x01)");
+    let hs_len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
+    assert_eq!(4 + hs_len, hs.len());
+
+    let mut pos = 4;
+    let client_version = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+    pos += 2 + 32; // version + random
+    let sid_len = usize::from(hs[pos]);
+    pos += 1;
+    let session_id = hs[pos..pos + sid_len].to_vec();
+    pos += sid_len;
+
+    let cs_bytes = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
+    pos += 2;
+    assert_eq!(cs_bytes % 2, 0);
+    let mut cipher_suites = Vec::with_capacity(cs_bytes / 2);
+    for chunk in hs[pos..pos + cs_bytes].chunks_exact(2) {
+        cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    pos += cs_bytes;
+
+    let comp_len = usize::from(hs[pos]);
+    pos += 1;
+    let compression_methods = hs[pos..pos + comp_len].to_vec();
+    pos += comp_len;
+
+    let ext_total = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
+    pos += 2;
+    assert_eq!(pos + ext_total, hs.len());
+
+    let mut extensions = Vec::new();
+    let end = pos + ext_total;
+    while pos < end {
+        let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+        let ext_len = usize::from(u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]));
+        pos += 4;
+        extensions.push((ext_type, hs[pos..pos + ext_len].to_vec()));
+        pos += ext_len;
+    }
+
+    ParsedClientHello {
+        record_version,
+        client_version,
+        session_id,
+        cipher_suites,
+        compression_methods,
+        extensions,
+    }
+}
+
+#[test]
+fn tcp_h2_client_hello_matches_chrome_fingerprint_and_shuffles_extensions() -> Result<()> {
+    use std::collections::HashSet;
+
+    let cfg = crate::tls::build_tcp_client_config(&ClientTls::default())?;
+
+    let expected_ciphers: [u16; 15] = [
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+    let expected_middle_set: HashSet<u16> = [
+        0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b, 0x0023, 0x002b,
+        0x002d, 0x0033, 0x44cd, 0xca34, 0xfe0d, 0xff01,
+    ]
+    .into_iter()
+    .collect();
+
+    let mut seen_middle_orders = HashSet::new();
+
+    for _ in 0..8 {
+        let sni = rustls::pki_types::ServerName::try_from("localhost")?;
+        let mut conn = rustls::ClientConnection::new(Arc::clone(&cfg), sni)?;
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire)?;
+
+        let ch = parse_tls_client_hello_record(&wire);
+        assert_eq!(ch.record_version, 0x0301);
+        assert_eq!(ch.client_version, 0x0303);
+        assert_eq!(ch.session_id.len(), 32);
+        assert!(ch.session_id.iter().any(|&b| b != 0));
+        assert_eq!(ch.compression_methods, vec![0x00]);
+
+        assert_eq!(ch.cipher_suites.len(), 16);
+        assert!(is_rfc8701_grease(ch.cipher_suites[0]));
+        assert_eq!(&ch.cipher_suites[1..], &expected_ciphers);
+
+        assert_eq!(ch.extensions.len(), 19);
+        let (first_type, first_body) = &ch.extensions[0];
+        let (last_type, last_body) = &ch.extensions[18];
+        assert!(is_rfc8701_grease(*first_type));
+        assert!(first_body.is_empty());
+        assert!(is_rfc8701_grease(*last_type));
+        assert_ne!(first_type, last_type);
+        assert_eq!(last_body.as_slice(), &[0x00]);
+
+        let middle: Vec<u16> = ch.extensions[1..18].iter().map(|(t, _)| *t).collect();
+        let middle_set: HashSet<u16> = middle.iter().copied().collect();
+        assert_eq!(middle_set, expected_middle_set);
+        seen_middle_orders.insert(middle);
+
+        let ext_map: BTreeMap<u16, &[u8]> = ch
+            .extensions
+            .iter()
+            .map(|(t, b)| (*t, b.as_slice()))
+            .collect();
+
+        // ALPN: ["h2", "http/1.1"] and ALPS (0x44cd): ["h2"]
+        assert_eq!(ext_map[&0x0010], b"\x00\x0c\x02h2\x08http/1.1");
+        assert_eq!(ext_map[&0x44cd], b"\x00\x03\x02h2");
+        // Brotli cert compression, OCSP status_request, renegotiation_info, EMS, SCT, ticket, PSK modes
+        assert_eq!(ext_map[&0x001b], &[0x02, 0x00, 0x02]);
+        assert_eq!(ext_map[&0x0005], &[0x01, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(ext_map[&0xff01], &[0x00]);
+        assert_eq!(ext_map[&0x000b], &[0x01, 0x00]);
+        assert!(ext_map[&0x0017].is_empty());
+        assert!(ext_map[&0x0012].is_empty());
+        assert!(ext_map[&0x0023].is_empty());
+        assert_eq!(ext_map[&0x002d], &[0x01, 0x01]);
+
+        // supported_versions: [GREASE_ver, TLS 1.3 (0x0304), TLS 1.2 (0x0303)]
+        let sv = ext_map[&0x002b];
+        assert_eq!(sv.len(), 7);
+        assert_eq!(sv[0], 6);
+        assert!(is_rfc8701_grease(u16::from_be_bytes([sv[1], sv[2]])));
+        assert_eq!(&sv[3..], &[0x03, 0x04, 0x03, 0x03]);
+
+        // supported_groups & key_share share the same GREASE group at index 0 + X25519MLKEM768 + X25519
+        let sg = ext_map[&0x000a];
+        assert_eq!(sg.len(), 12);
+        assert_eq!(u16::from_be_bytes([sg[0], sg[1]]), 10);
+        let grease_grp = u16::from_be_bytes([sg[2], sg[3]]);
+        assert!(is_rfc8701_grease(grease_grp));
+        assert_eq!(&sg[4..], &[0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
+
+        let ks = ext_map[&0x0033];
+        assert_eq!(ks.len(), 2 + (4 + 1) + (4 + 1216) + (4 + 32));
+        assert_eq!(u16::from_be_bytes([ks[2], ks[3]]), grease_grp);
+        assert_eq!(&ks[4..7], &[0x00, 0x01, 0x00]);
+        assert_eq!(u16::from_be_bytes([ks[7], ks[8]]), 0x11ec);
+        assert_eq!(u16::from_be_bytes([ks[9], ks[10]]), 1216);
+        let x25519_off = 7 + 4 + 1216;
+        assert_eq!(
+            u16::from_be_bytes([ks[x25519_off], ks[x25519_off + 1]]),
+            0x001d
+        );
+        assert_eq!(
+            u16::from_be_bytes([ks[x25519_off + 2], ks[x25519_off + 3]]),
+            32
+        );
+
+        // signature_algorithms: [GREASE_sig, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, ...]
+        let sa = ext_map[&0x000d];
+        assert_eq!(sa.len(), 26);
+        assert_eq!(u16::from_be_bytes([sa[0], sa[1]]), 24);
+        assert!(is_rfc8701_grease(u16::from_be_bytes([sa[2], sa[3]])));
+        assert_eq!(
+            &sa[4..],
+            &[
+                0x09, 0x04, 0x09, 0x05, 0x09, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03,
+                0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01,
+            ]
+        );
+
+        // trust_anchors (186B) & GREASE ECH (186/218/250/282B)
+        assert_eq!(ext_map[&0xca34], &calibox_chrome_quic::TRUST_ANCHORS_BODY);
+        assert!(matches!(ext_map[&0xfe0d].len(), 186 | 218 | 250 | 282));
+    }
+
+    assert!(
+        seen_middle_orders.len() >= 2,
+        "Chrome middle extensions must be randomly permuted across handshakes"
+    );
+
+    // IP-literal target omits `0x0000` SNI per RFC 6066 while preserving trailing GREASE.
+    let ip_sni = rustls::pki_types::ServerName::try_from("127.0.0.1")?;
+    let mut ip_conn = rustls::ClientConnection::new(cfg, ip_sni)?;
+    let mut ip_wire = Vec::new();
+    ip_conn.write_tls(&mut ip_wire)?;
+    let ip_ch = parse_tls_client_hello_record(&ip_wire);
+    assert_eq!(ip_ch.extensions.len(), 18);
+    assert!(is_rfc8701_grease(ip_ch.extensions[0].0));
+    assert!(is_rfc8701_grease(ip_ch.extensions[17].0));
+    assert_eq!(ip_ch.extensions[17].1.as_slice(), &[0x00]);
+    assert!(!ip_ch.extensions.iter().any(|(t, _)| *t == 0x0000));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_h2_preface_sends_chrome_settings_and_window_update() -> Result<()> {
+    let (cert_pem, key_pem) = generate_test_cert();
+    let server_tls = crate::tls::build_tcp_server_config(&make_server_tls(&cert_pem, &key_pem))?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+
+    let inspect_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await?;
+        let mut tls = acceptor.accept(tcp).await?;
+        let mut preface = [0u8; 24];
+        tls.read_exact(&mut preface).await?;
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // Frame 1: SETTINGS (type = 0x04, flags = 0x00, stream_id = 0)
+        let mut fh = [0u8; 9];
+        tls.read_exact(&mut fh).await?;
+        let len = (usize::from(fh[0]) << 16) | (usize::from(fh[1]) << 8) | usize::from(fh[2]);
+        assert_eq!(fh[3], 0x04);
+        assert_eq!(fh[4], 0x00);
+        assert_eq!(&fh[5..9], &[0, 0, 0, 0]);
+        let mut payload = vec![0u8; len];
+        tls.read_exact(&mut payload).await?;
+        let mut settings = Vec::new();
+        for entry in payload.chunks_exact(6) {
+            let id = u16::from_be_bytes([entry[0], entry[1]]);
+            let val = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+            settings.push((id, val));
+        }
+
+        // Frame 2: WINDOW_UPDATE (type = 0x08, flags = 0x00, stream_id = 0)
+        tls.read_exact(&mut fh).await?;
+        let wu_len = (usize::from(fh[0]) << 16) | (usize::from(fh[1]) << 8) | usize::from(fh[2]);
+        assert_eq!(wu_len, 4);
+        assert_eq!(fh[3], 0x08);
+        assert_eq!(&fh[5..9], &[0, 0, 0, 0]);
+        let mut wu_buf = [0u8; 4];
+        tls.read_exact(&mut wu_buf).await?;
+        let wu_inc = u32::from_be_bytes(wu_buf) & 0x7fff_ffff;
+        Ok::<_, anyhow::Error>((settings, wu_inc))
+    });
+
+    let proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": addr.port(),
+        "username": "alice",
+        "password": "secret",
+        "tls": {
+            "server-name": "localhost",
+            "ca": [cert_pem],
+        }
+    }))?;
+    let outbound = Outbound::new(proxy)?;
+    let _ = outbound
+        .connect(Flow {
+            target: Target {
+                host: Host::Domain("example.com".to_owned()),
+                port: 80,
+            },
+            origin: Origin::internal("test"),
+        })
+        .await;
+
+    let (settings, wu_inc) = inspect_task.await??;
+    assert_eq!(
+        settings,
+        vec![(1, 65_536), (2, 0), (4, 6 * 1024 * 1024), (6, 262_144),]
+    );
+    assert_eq!(wu_inc, 15 * 1024 * 1024 - 65_535);
+    Ok(())
+}

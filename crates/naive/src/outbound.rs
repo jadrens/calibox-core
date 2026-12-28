@@ -14,11 +14,10 @@ use calibox_transport::net::tune_udp_socket;
 use calibox_transport::udp::Association;
 use calibox_transport::{ConnectOptions, Flow, Handler, Host, Stream, Target, Upstream};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use rustls::pki_types::ServerName as TcpServerName;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName as TcpServerName;
 
 use crate::config::Proxy;
 use crate::h2_stream::H2Stream;
@@ -31,7 +30,8 @@ use crate::padding::{
     parse_response_padding,
 };
 use crate::tls::{
-    EmptyCidGenerator, TunnelUdpSocket, build_quic_client_config, build_tcp_client_config,
+    EmptyCidGenerator, ShapedClientTlsConnector, TunnelUdpSocket, build_quic_client_config,
+    build_tcp_client_config,
 };
 use crate::uot::{UotDatagram, target_for_version};
 
@@ -41,7 +41,7 @@ const QUIC_UDP_BUF_SIZE: usize = 7 * 1024 * 1024;
 
 enum TransportConfig {
     H2 {
-        connector: TlsConnector,
+        connector: ShapedClientTlsConnector,
         sni: TcpServerName<'static>,
         connect_opts: ConnectOptions,
     },
@@ -211,7 +211,7 @@ impl Outbound {
                 ..Default::default()
             };
             TransportConfig::H2 {
-                connector: TlsConnector::from(tls_cfg),
+                connector: ShapedClientTlsConnector::from(tls_cfg),
                 sni,
                 connect_opts,
             }
@@ -305,16 +305,21 @@ impl Outbound {
                     .await
                     .context("naive TLS handshake timed out")?
                     .context("naive TLS handshake failed")?;
-                let negotiated = tls.get_ref().1.alpn_protocol();
+                let negotiated = tls.alpn_protocol();
                 ensure!(
                     negotiated == Some(b"h2".as_slice()),
                     "naive server did not negotiate ALPN 'h2' (got {:?})",
                     negotiated.map(|b| String::from_utf8_lossy(b))
                 );
 
+                // Match Chrome / official NaiveProxy HTTP/2 connection preface SETTINGS
+                // (1: 65536, 2: 0, 4: stream_window, 6: 262144) + connection WINDOW_UPDATE.
                 let mut builder = h2::client::Builder::new();
                 builder
+                    .header_table_size(65_536)
+                    .enable_push(false)
                     .initial_window_size(self.config.effective_stream_window())
+                    .max_header_list_size(262_144)
                     .initial_connection_window_size(self.config.effective_connection_window());
                 let (sender, conn) = timeout(DIAL_TIMEOUT, builder.handshake(tls))
                     .await
