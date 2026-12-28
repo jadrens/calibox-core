@@ -4524,6 +4524,7 @@ config:
   data-dir: '{}'
 dns:
   enable: false
+stats: {{ connections: true }}
 sniffer:
   enable: true
   sniff:
