@@ -3,8 +3,9 @@
 //! Clean-room NaiveProxy (`type: naive`) outbound and inbound implementation for `calibox-core`.
 //!
 //! Features:
-//! - HTTP/2 over TLS/TCP (`h2`) and HTTP/3 over Chrome-shaped QUIC (`h3` + `calibox-chrome-quic`)
-//!   outbounds with session multiplexing, `insecure-concurrency` pooling, and session rotation.
+//! - HTTP/2 over Chrome-shaped TLS/TCP (`shaped-rustls` + `h2`) and HTTP/3 over Chrome-shaped QUIC
+//!   (`h3` + `calibox-chrome-quic`) outbounds with session multiplexing, `insecure-concurrency`
+//!   pooling, and session rotation.
 //! - HTTP/2, HTTP/1.1 (TLS or cleartext backend), and HTTP/3 inbound servers with constant-time
 //!   Basic Auth, active-probing resistant decoy masquerade (`404`, static directory, fixed response,
 //!   reverse proxy), and raw TCP/ALPN fallback.
