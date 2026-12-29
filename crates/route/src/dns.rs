@@ -16,14 +16,15 @@ use crate::{
     Rule,
 };
 
+/// Finds the first rule that matches a name and one address of its answer.
+pub type DnsMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>;
+
 /// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))`.
 ///
 /// The result gives the index of the first rule that matches a queried name and, unless
 /// `domain_only`, one address of its answer. Without an address, only rules that match the name
 /// whatever its address count, so `NOT,((DST-GEOIP,CN))` does not match. Conditions on the
 /// connection, such as ports or processes, are errors: a lookup has none.
-pub type DnsMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>;
-
 pub fn dns_matcher(
     rules: &[String],
     data_dir: &Path,
