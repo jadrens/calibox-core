@@ -37,6 +37,43 @@ pub(crate) fn networks(routes: &[Route], outbound: u32, excluded: &[IpNet]) -> V
     networks
 }
 
+/// The interfaces that lead to the internet, each with the networks that `strict-route` leaves
+/// to them. `lan` tells whether the LAN stays out of the TUN.
+pub(crate) fn bypasses(
+    routes: &[Route],
+    ipv6: bool,
+    excluded: &[IpNet],
+    lan: bool,
+) -> Vec<(u32, Vec<IpNet>)> {
+    let on_link: &[&str] = if ipv6 {
+        &["fe80::/10", "ff00::/8"]
+    } else {
+        &["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"]
+    };
+    let mut interfaces: Vec<u32> = routes
+        .iter()
+        .filter(|route| route.net.prefix_len() == 0)
+        .map(|route| route.if_index)
+        .collect();
+    interfaces.sort_unstable();
+    interfaces.dedup();
+    let allowed = |interface| {
+        let mut allowed: Vec<IpNet> = on_link
+            .iter()
+            .map(|net| net.parse().expect("a valid network"))
+            .chain(excluded.iter().map(IpNet::trunc))
+            .filter(|net| net.addr().is_ipv6() == ipv6)
+            .collect();
+        if lan {
+            allowed.extend(networks(routes, interface, excluded));
+        }
+        allowed.sort();
+        allowed.dedup();
+        allowed
+    };
+    interfaces.into_iter().map(|i| (i, allowed(i))).collect()
+}
+
 fn stays_on_link(ip: IpAddr) -> bool {
     ip.is_loopback()
         || ip.is_multicast()
@@ -107,6 +144,28 @@ mod tests {
             networks(&table(), 7, &nets(&["192.168.0.0/16", "10.0.0.0/8"])),
             nets(&["2001:db8:1::/64"])
         );
+    }
+
+    #[test]
+    fn strict_route_leaves_the_lan_and_exclusions_to_the_interface() {
+        let excluded = nets(&["203.0.113.0/24", "2001:db8:2::/64"]);
+        let v4: Vec<Route> = table()
+            .into_iter()
+            .filter(|route| route.net.addr().is_ipv4())
+            .collect();
+        let on_link = ["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
+        let mut wanted = nets(&on_link);
+        wanted.extend(nets(&["203.0.113.0/24"]));
+        wanted.sort();
+        assert_eq!(
+            bypasses(&v4, false, &excluded, false),
+            [(7, wanted.clone())]
+        );
+        wanted.extend(nets(&["10.0.0.0/8", "10.9.9.9/32", "192.168.1.0/24"]));
+        wanted.sort();
+        assert_eq!(bypasses(&v4, false, &excluded, true), [(7, wanted)]);
+        // An interface without a default route, like that of Hyper-V, is not in the way.
+        assert!(bypasses(&v4[2..], false, &excluded, true).is_empty());
     }
 
     #[test]

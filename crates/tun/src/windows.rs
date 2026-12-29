@@ -813,8 +813,11 @@ fn sweep_stale_split_routes(tun_name: &str, current_if_index: u32) {
             if !(is_split_default_prefix(net) || old_luid == Some(row_luid)) {
                 continue;
             }
+            // `strict-route` blocks a family with such routes to the loopback interface, which a
+            // killed process leaves behind.
+            let loopback = row.InterfaceIndex == 1;
             let iface_missing = interface_metric(family, row.InterfaceIndex).is_none();
-            if iface_missing || old_luid == Some(row_luid) {
+            if loopback || iface_missing || old_luid == Some(row_luid) {
                 let rc = unsafe { DeleteIpForwardEntry2(row) };
                 if rc == NO_ERROR {
                     tracing::info!(route = %net, if_index = row.InterfaceIndex, "cleaned stale Wintun route");
@@ -989,6 +992,7 @@ pub(crate) struct Routes {
     /// Present with auto-route: what is needed to keep the binding current.
     outbound: Option<OutboundState>,
     lan: Option<LanRoutes>,
+    strict: Option<StrictRoute>,
 }
 
 /// The networks of the LAN in the TUN, with `auto-route-lan`.
@@ -1036,18 +1040,32 @@ impl LanRoutes {
             }
         }
     }
+}
 
-    async fn follow(&self) {
-        let mut changes = calibox_transport::net::subscribe_network_changes();
-        loop {
-            // The timer is for changes that nobody has reported.
-            let recheck = tokio::time::sleep(std::time::Duration::from_secs(60));
-            tokio::select! {
-                Ok(()) = changes.changed() => {}
-                () = recheck => {}
-            }
-            self.update();
+/// Keeps other programs from going around the TUN, with `strict-route`.
+struct StrictRoute {
+    tun_if_index: u32,
+    excluded: Vec<IpNet>,
+    lan: bool,
+    guard: windows_wfp::StrictGuard,
+}
+
+impl StrictRoute {
+    fn update(&self) -> Result<()> {
+        let mut bypasses = Vec::new();
+        for ipv6 in [false, true] {
+            let table = routing_table(ipv6, self.tun_if_index);
+            bypasses.extend(
+                lan::bypasses(&table, ipv6, &self.excluded, self.lan)
+                    .into_iter()
+                    .map(|(if_index, allowed)| windows_wfp::Bypass {
+                        if_index,
+                        ipv6,
+                        allowed,
+                    }),
+            );
         }
+        self.guard.update(bypasses)
     }
 }
 
@@ -1232,6 +1250,16 @@ impl Routes {
         if let Some(lan) = &routes.lan {
             lan.update();
         }
+        if config.strict_route {
+            let strict = StrictRoute {
+                tun_if_index: if_index,
+                excluded: excluded.clone(),
+                lan: !config.auto_route_lan,
+                guard: windows_wfp::StrictGuard::open().context("strict-route")?,
+            };
+            strict.update().context("strict-route")?;
+            routes.strict = Some(strict);
+        }
         routes._dns_guard = configure_adapter_dns(config, if_index, &nets, &excluded);
         if should_install_dns_leak_guard(config) {
             routes._wfp_guard = windows_wfp::install_dns_leak_guard(if_index);
@@ -1246,10 +1274,21 @@ impl Routes {
             return std::future::pending().await;
         };
         let (tun_if_index, need_v4, need_v6) = (state.tun_if_index, state.need_v4, state.need_v6);
-        let lan = async {
-            match &self.lan {
-                Some(lan) => lan.follow().await,
-                None => std::future::pending().await,
+        let networks = async {
+            let mut changes = calibox_transport::net::subscribe_network_changes();
+            while self.lan.is_some() || self.strict.is_some() {
+                // The timer is for changes that nobody has reported.
+                let recheck = tokio::time::sleep(std::time::Duration::from_secs(60));
+                tokio::select! {
+                    Ok(()) = changes.changed() => {}
+                    () = recheck => {}
+                }
+                if let Some(lan) = &self.lan {
+                    lan.update();
+                }
+                if let Some(Err(error)) = self.strict.as_ref().map(StrictRoute::update) {
+                    tracing::warn!(%error, "strict-route does not cover the new network");
+                }
             }
         };
         let outbound = crate::outbound::follow_default_route(
@@ -1260,7 +1299,7 @@ impl Routes {
             |next| calibox_transport::net::set_outbound_interface(next.v4, next.v6),
             calibox_transport::net::subscribe_network_changes(),
         );
-        tokio::join!(outbound, lan);
+        tokio::join!(outbound, networks);
     }
 }
 

@@ -78,6 +78,8 @@ Whether to install the routes that send the traffic of this machine to TUN. Defa
 
 Whether to block IPv4 or IPv6 if `addresses` has no address of that family, so that its traffic does not bypass TUN. Default value is `false`. Requires `auto-route`.
 
+On Windows, it also uses the firewall platform of the system (WFP) to block programs that bind to a physical interface or its address. The routing table does not apply to them, so they would bypass TUN. Only TCP and UDP that other programs on this machine start through an interface with a default route are blocked. The LAN, `route-exclude-address`, DHCP and connections that other hosts open to this machine still work. With `auto-route-lan`, the LAN is blocked too. Other VPN clients may fail to connect, so add their servers to `route-exclude-address`. The rules disappear when the process exits or crashes, and the settings of Windows Firewall stay as they are.
+
 **`auto-route-lan`**: `boolean`
 
 Whether to capture LAN traffic too. Default value is `false`: the LAN that the host is connected to and other networks in the routing table are excluded automatically. Linux and Windows only.

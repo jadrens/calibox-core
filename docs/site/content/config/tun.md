@@ -80,6 +80,8 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 `addresses` 中没有 IPv4 或 IPv6 地址时，是否阻断该协议的流量，防止其绕过 TUN．默认为 `false`．依赖 `auto-route`．
 
+在 Windows 上还会用系统防火墙平台（WFP）阻断绑定物理网卡或其地址的程序，它们不受路由表约束，否则会绕过 TUN．只阻断本机其他程序经带默认路由的网卡主动发起的 TCP 和 UDP．局域网、`route-exclude-address`、DHCP 和外部主动访问本机的连接不受影响，开启 `auto-route-lan` 时局域网也会阻断．其他 VPN 客户端可能因此无法连接，请将其服务器加入 `route-exclude-address`．规则随进程退出或崩溃自动消失，不修改 Windows 防火墙的设置．
+
 **`auto-route-lan`**: `boolean`
 
 是否同时接管局域网流量．默认为 `false`，即自动排除当前直连的局域网，以及路由表中已配置的其他网段．支持 Linux 和 Windows．
