@@ -177,6 +177,7 @@ function getPageItems(locale: Locale, docs: readonly DocMeta[]): readonly Sideba
 }
 
 function inferActiveCategory(slug: string): DocCategory {
+  if (slug.startsWith("guide/")) return "guide";
   if (slug.startsWith("protocols/")) return "protocols";
   if (slug.startsWith("other/")) return "other";
   return "config";

@@ -34,7 +34,7 @@ dns:
   hijack-dns: true
 proxy:
   tun:
-    enable: true
+    inbound: local-mixed      # inbounds 中的名称
     auto-route: true
 ```
 

@@ -119,7 +119,8 @@ route:
 
 | 客户端日志 | 含义 |
 | --- | --- |
-| `dirtls client splice negotiated` | DirTLS 已经生效 |
+| `dirtls client splice negotiated` 或 `dirtls splice negotiated` | DirTLS 已经生效 |
+| `dirtls upgraded in place to REALITY` | 目标不支持 TLS 1.3，已在同一条连接上改用 REALITY |
 | `dirtls REALITY fallback negotiated` | 这条连接使用了普通 REALITY |
 
 个别连接使用 REALITY 是正常的，例如目标不支持 TLS 1.3，或[补包策略](#bu-bao-ce-lve-mo-ni-chrome-de-grease)选择了 REALITY．如果始终没有第一种日志，按下表检查：

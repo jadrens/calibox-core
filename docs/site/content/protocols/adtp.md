@@ -146,7 +146,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ### 双模式硬隔离（`cid & 1`）
 
-FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢失的包不重传，由新的修复包补齐，见[流的条带编码](#liu-de-tiao-dai-bian-ma)．`DATAGRAM` 由滑动窗口修复包保护，也不重传．确认帧为 `FEC_ACK`．该模式有自己的速率控制，不使用 `congestion` 中的算法．没有丢包时不发修复包．
+FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢失的包不重传，由新的修复包补齐，见[流的条带编码](#liu-de-tiao-dai-bian-ma)．`DATAGRAM` 由滑动窗口修复包保护，也不重传．确认帧为 `FEC_ACK`．该模式有自己的速率控制，不使用 `congestion` 中的算法．没有丢包时，流数据不发修复包，数据报只带少量．
 
 重传模式（`cid & 1 == 1`）不分配 FEC 编解码内存，也没有 `T_fec_grace` 等待．该模式仅使用 `RETX_ACK` 与 RACK-TLP，可搭配 `bbr3`、`copa`、`brutal-guarded` 或 `brutal`．
 

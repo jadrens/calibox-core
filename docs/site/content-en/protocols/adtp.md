@@ -132,7 +132,7 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 ## Core Mechanisms
 
-**FEC mode** (`cid & 1 == 0`, default) sends streams in coded stripes. A lost packet is not sent again; a new repair takes its place. `DATAGRAM` is protected by repairs over a sliding window and is not resent either. Acknowledgements use `FEC_ACK`. This mode has its own rate control and does not use the algorithms of `congestion`. It sends no repairs while nothing is lost.
+**FEC mode** (`cid & 1 == 0`, default) sends streams in coded stripes. A lost packet is not sent again; a new repair takes its place. `DATAGRAM` is protected by repairs over a sliding window and is not resent either. Acknowledgements use `FEC_ACK`. This mode has its own rate control and does not use the algorithms of `congestion`. While nothing is lost, streams get no repairs and datagrams only a few.
 
 **Coded stripes.** The sender groups consecutive packets with stream data into a stripe of about half a round trip, between 64 and 255 packets. A repair is a random linear combination of all packets of the stripe, and any repair can stand in for any lost packet.
 
