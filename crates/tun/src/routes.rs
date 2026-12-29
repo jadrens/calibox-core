@@ -428,8 +428,8 @@ fn plan_family_ops_for(
     }
 
     // Keep Android's masked mark and strict-route's unreachable family intact.
-    let contra = config.route_mode == crate::RouteMode::ContraTun;
-    if android || !has_family || !v4 || contra {
+    let by_source = config.route_mode == crate::RouteMode::Black;
+    if android || !has_family || !v4 || !by_source {
         let mut catch_all = base_rule(family, PRIORITY, RuleAction::Lookup(TABLE_ID));
         catch_all.invert = true;
         catch_all.fwmark = Some(fwmark);
@@ -448,9 +448,10 @@ fn plan_family_ops_for(
     reinjected.iifname = Some(config.device.clone());
     ops.push(PlannedOp::Rule(reinjected));
 
-    // Both families use the unmarked catch-all above. The route output hook
-    // marks tracked replies and asks the kernel to repeat the lookup.
-    if contra {
+    // The other modes use the unmarked catch-all above for both families. In
+    // contra-tun, the route output hook marks tracked replies and asks the
+    // kernel to repeat the lookup.
+    if !by_source {
         return ops;
     }
 

@@ -24,7 +24,7 @@ proxy:
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32']
     # auto-redirect: false                            # 用 nf_tables 接管 TCP 重定向、UDP/ICMP 打标与 DNS DNAT．默认：false
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
-    # route-mode: black                               # Linux 选源策略．可选 black 或 contra-tun
+    # route-mode: black                               # Linux 选源策略．可选 black、white 或 contra-tun
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
     # exclude-interface: ['ap0']                      # 不经过 TUN 的网卡．默认：[]
@@ -75,9 +75,11 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 是否安装路由，将本机流量导入 TUN．默认为 `false`．在 Linux 和 Android 上使用策略路由，见[下表](#xie-yi-zhan-yu-lu-you-biao-2026)，需要 `CAP_NET_ADMIN`．
 
-**`route-mode`**: `black` | `contra-tun`
+**`route-mode`**: `black` | `white` | `contra-tun`
 
 Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用劫持的 DNS 查询除外．`contra-tun` 需要 `auto-route: true`、`CAP_NET_ADMIN`、支持所有者绑定的 nftables 路由链和 `nft_ct`．它可以独立于 `auto-redirect` 使用．
+
+`white` 需要 `auto-route: true`．除本机地址、局域网、显式排除和带 `routing-mark` 的流量外，其余流量都进入 TUN，绑定物理源地址的连接和本机服务的回包也不例外．它不依赖 nftables．外网主动访问本机服务时，回包不会从原路返回，连接通常会失败，因此只适合不对外提供服务的机器．
 
 `contra-tun` 保留本机地址、局域网和显式排除规则．其余本机连接即使绑定物理源地址也进入 TUN．对原本会进入 TUN 的本机服务回包，`output` 路由链在优先级 `-151` 读取内核缓存的连接方向，为回复方向设置 `routing-mark`，重新查主机路由．不修改连接标记，不重新建立代理连接．未跟踪、已过期或未命中反向元组的包按普通出站处理．启用前已建立但未被跟踪的连接可能需要重连．无法安装规则时启动失败．
 
@@ -190,7 +192,7 @@ proxy:
 | `8800` | IPv4 转发、未选源和 TUN 网段源地址查表 2026．IPv6 使用 `not fwmark <routing-mark>` 查表 2026 | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | `nop` | `nop` |
 
-- 表中 8799 和 8800 的源地址选择只适用于 `black`．`contra-tun` 在 8799 排除 TUN 回注流量，双栈均在 8800 使用 `not fwmark <routing-mark> lookup 2026`．
+- 表中 8799 和 8800 的源地址选择只适用于 `black`．`white` 和 `contra-tun` 在 8799 排除 TUN 回注流量，双栈均在 8800 使用 `not fwmark <routing-mark> lookup 2026`．
 - Linux 仅对已配置的地址族安装 8799．IPv4 在 8800 依次匹配 `not iif lo`、`from 0.0.0.0/32 iif lo` 和 `from <TUN 网段> iif lo`．IPv6 在 8799 先将本机 TUN 网段源地址送往 8800，再用 `::/1` 和 `8000::/1` 将其他已选源的本机流量送往 8801．未选源的 IPv6 查路会跳过源前缀匹配．
 - 源网段来自 `addresses`，同网段只安装一次，`/0` 仅取接口地址．请避免与物理接口网段重叠．源地址在这些网段外的本机回包及显式绑定该地址的出站流量沿用主机路由．独立的 nftables 重定向仍然生效．
 - 启用 `auto-route` 和 `hijack-dns` 后，本机发往端口 53 的查询优先于物理源地址旁路．IPv4 在 8800 查表，IPv6 在 8799 跳至 8800 检查标记．即使该地址族没有可用的 DNS DNAT 对端，已绑定物理源地址的查询也能进入 TUN．显式排除和上游绕行标记仍生效．

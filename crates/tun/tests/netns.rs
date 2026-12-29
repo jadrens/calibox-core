@@ -996,6 +996,99 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
 }
 
 #[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn white_captures_physical_sources_and_keeps_exclusions() -> Result<()> {
+    use tokio::net::{TcpSocket, UdpSocket};
+
+    calibox_transport::net::set_routing_mark(7001)?;
+    for args in [
+        "link add wan0 type dummy",
+        "link set wan0 up",
+        "addr add 192.0.2.2/24 dev wan0",
+        "-6 addr add fd00:1::2/64 dev wan0 nodad",
+        "route add default via 192.0.2.1",
+        "-6 route add default via fd00:1::1",
+    ] {
+        cmd_out("ip", &args.split(' ').collect::<Vec<_>>());
+    }
+    let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        auto_route: true,
+        route_mode: calibox_tun::RouteMode::White,
+        routing_mark: 7001,
+        addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
+        route_exclude_address: vec!["203.0.113.0/24".into(), "2001:db8:1::/48".into()],
+        ..Config::default()
+    };
+    let service = prepare(config, "tun-in".into(), handler.clone()).await?;
+    let task = tokio::spawn(service);
+
+    for (family, src, public, excluded, lan) in [
+        (
+            "-4",
+            "192.0.2.2",
+            "198.51.100.1",
+            "203.0.113.1",
+            "192.0.2.9",
+        ),
+        (
+            "-6",
+            "fd00:1::2",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            "fd00:1::9",
+        ),
+    ] {
+        let device = |args: &str| {
+            let mut all = vec![family, "route", "get"];
+            all.extend(args.split(' '));
+            let out = cmd_out("ip", &all);
+            let mut words = out.split_whitespace();
+            words.find(|word| *word == "dev").unwrap();
+            words.next().unwrap().to_owned()
+        };
+        assert_eq!(device(public), "calibox0");
+        assert_eq!(device(&format!("{public} from {src}")), "calibox0");
+        assert_eq!(device(&format!("{public} from {src} mark 7001")), "wan0");
+        assert_eq!(device(&format!("{excluded} from {src}")), "wan0");
+        assert_eq!(device(&format!("{lan} from {src}")), "wan0");
+    }
+
+    for (src, dst) in [
+        ("192.0.2.2:0", "198.51.100.1:31002"),
+        ("[fd00:1::2]:0", "[2001:db8::1]:31002"),
+    ] {
+        let src: std::net::SocketAddr = src.parse()?;
+        let dst: std::net::SocketAddr = dst.parse()?;
+        let socket = if src.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.bind(src)?;
+        let mut tcp = timeout(Duration::from_secs(5), socket.connect(dst)).await??;
+        tcp.write_all(b"out").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(5), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"out");
+        let udp = UdpSocket::bind(src).await?;
+        udp.send_to(b"udp", dst).await?;
+        let (n, from) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await??;
+        assert_eq!((n, from), (3, dst));
+    }
+    assert_eq!(handler.flows.lock().unwrap().len(), 4);
+
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
+        rules
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
 async fn contra_tun_preserves_server_replies_and_captures_bound_clients() -> Result<()> {
     check_contra_tun(Stack::Smoltcp, false).await

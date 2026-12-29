@@ -73,6 +73,8 @@ pub enum RouteMode {
     /// Preserve the host route for physical source addresses.
     #[default]
     Black,
+    /// Send everything to TUN except LAN routes and explicit exclusions.
+    White,
     /// Keep only tracked replies on the host route.
     ContraTun,
 }
@@ -233,13 +235,16 @@ impl Config {
     }
 
     fn validate_route_mode(&self) -> Result<()> {
-        if self.route_mode == RouteMode::ContraTun {
-            anyhow::ensure!(
-                cfg!(target_os = "linux"),
-                "route-mode contra-tun requires Linux"
-            );
-            anyhow::ensure!(self.auto_route, "route-mode contra-tun requires auto-route");
-        }
+        let mode = match self.route_mode {
+            RouteMode::Black => return Ok(()),
+            RouteMode::White => "white",
+            RouteMode::ContraTun => "contra-tun",
+        };
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "route-mode {mode} requires Linux"
+        );
+        anyhow::ensure!(self.auto_route, "route-mode {mode} requires auto-route");
         Ok(())
     }
 

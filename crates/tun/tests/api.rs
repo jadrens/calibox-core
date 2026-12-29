@@ -247,14 +247,17 @@ fn supported_stacks_and_validation() {
 
 #[test]
 fn route_mode_requires_linux_auto_route() {
-    let mut cfg: Config = serde_json::from_value(json!({"route-mode":"contra-tun"})).unwrap();
-    assert_eq!(cfg.route_mode, calibox_tun::RouteMode::ContraTun);
-    assert_eq!(
-        serde_json::to_value(&cfg).unwrap()["route-mode"],
-        "contra-tun"
-    );
-    assert!(cfg.addresses().is_err());
-    cfg.auto_route = true;
-    assert_eq!(cfg.addresses().is_ok(), cfg!(target_os = "linux"));
+    use calibox_tun::RouteMode;
+    for (name, mode) in [
+        ("white", RouteMode::White),
+        ("contra-tun", RouteMode::ContraTun),
+    ] {
+        let mut cfg: Config = serde_json::from_value(json!({"route-mode": name})).unwrap();
+        assert_eq!(cfg.route_mode, mode);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["route-mode"], name);
+        assert!(cfg.addresses().is_err());
+        cfg.auto_route = true;
+        assert_eq!(cfg.addresses().is_ok(), cfg!(target_os = "linux"));
+    }
     assert!(serde_json::from_value::<Config>(json!({"route-mode":"unknown"})).is_err());
 }
