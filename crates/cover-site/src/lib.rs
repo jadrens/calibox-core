@@ -58,6 +58,8 @@ pub(crate) const MAX_HEADER_BYTES: u64 = 16 * 1024;
 const PROBE_DUPLEX_BUFFER: usize = 64 * 1024;
 /// Retries ephemeral port pairing when a TCP loopback port is already occupied on UDP.
 const MAX_SHARED_PORT_ATTEMPTS: usize = 32;
+/// Pause after a failed `accept`, which happens while the process is out of file descriptors.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// TLS record content type for Handshake (`0x16`).
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 /// Default TCP/TLS ALPN protocols offered to strangers, matching nginx/Caddy defaults.
@@ -451,8 +453,13 @@ impl HttpTarget {
                 tokio::select! {
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
                     accepted = listener.accept() => {
-                        let Ok((mut stream, source)) = accepted else {
-                            break;
+                        let (mut stream, source) = match accepted {
+                            Ok(accepted) => accepted,
+                            Err(error) => {
+                                tracing::debug!(%error, "cover-site accept failed");
+                                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                                continue;
+                            }
                         };
                         let Ok(permit) = permits.clone().try_acquire_owned() else {
                             continue;

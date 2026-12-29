@@ -149,9 +149,18 @@ async fn serve_connection(
 
     let mut requests = JoinSet::new();
     loop {
+        // A long download without another request is not idle.
+        let idle = requests.is_empty();
+        let accept = async {
+            if idle {
+                timeout(QUIC_MAX_IDLE_TIMEOUT, h3_conn.accept()).await
+            } else {
+                Ok(h3_conn.accept().await)
+            }
+        };
         tokio::select! {
             Some(_) = requests.join_next(), if !requests.is_empty() => {}
-            accepted = timeout(QUIC_MAX_IDLE_TIMEOUT, h3_conn.accept()), if requests.len() < MAX_CONCURRENT_STREAMS as usize => {
+            accepted = accept, if requests.len() < MAX_CONCURRENT_STREAMS as usize => {
                 let Some(resolver) = accepted.context("http-target HTTP/3 idle timeout")?? else {
                     break;
                 };
