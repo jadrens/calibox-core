@@ -272,6 +272,28 @@ mod net_tests {
     }
 
     #[tokio::test]
+    async fn a_wildcard_listener_takes_both_families() {
+        use super::super::io::wildcard;
+        let any: SocketAddr = "[::]:0".parse().unwrap();
+        assert_eq!(wildcard(any, || true), any);
+        assert_eq!(wildcard(any, || false), "0.0.0.0:0".parse().unwrap());
+        let one: SocketAddr = "[::1]:0".parse().unwrap();
+        assert_eq!(wildcard(one, || false), one);
+
+        let _guard = PRESSURE_LOCK.lock().await;
+        let tcp = listen_tcp_with_interface(any, false, None).unwrap();
+        let udp = bind_udp_with_interface(any, None).unwrap();
+        let localhost = Ipv4Addr::LOCALHOST;
+        tokio::net::TcpStream::connect((localhost, tcp.local_addr().unwrap().port()))
+            .await
+            .unwrap();
+        let client = tokio::net::UdpSocket::bind((localhost, 0)).await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        client.send_to(b"v4", (localhost, port)).await.unwrap();
+        assert_eq!(udp.recv(&mut [0; 8]).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn socket_tuning_applies_nodelay_keepalive_and_buffers() {
         let _guard = PRESSURE_LOCK.lock().await;
         struct ResetGuard;
