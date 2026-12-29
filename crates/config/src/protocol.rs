@@ -205,6 +205,7 @@ pub static PROTOCOLS: &[Protocol] = &[
     Protocol {
         network: Network::Udp,
         encrypts: |_| true,
+        resolve_paths: paths::tsubasa,
         ..proxy("tsubasa", "Tsubasa")
     },
     Protocol {

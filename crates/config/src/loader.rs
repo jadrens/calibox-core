@@ -124,6 +124,7 @@ impl Config {
                 resolve_tls_paths(base, tls)?;
             }
             paths::reality(base, options)?;
+            paths::adtp_http_target(base, options)?;
             if let Some(protocol) = Protocol::find(&node.kind) {
                 (protocol.resolve_paths)(base, options)?;
             }

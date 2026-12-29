@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 
 [features]
 # Not under the GPL: builds with this feature must not be used commercially. See NOTICE.
-tsubasa = ["dep:calibox-tsubasa"]
+tsubasa = ["dep:calibox-tsubasa", "dep:calibox-cover-site"]
 
 [dependencies]
 calibox-ss = { path = "../ss" }
@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 calibox-transport = { path = "../core" }
 calibox-config = { path = "../config" }
+calibox-cover-site = { path = "../cover-site", optional = true }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
 calibox-tuic = { path = "../tuic" }

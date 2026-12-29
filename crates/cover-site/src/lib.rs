@@ -63,12 +63,30 @@ const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 /// Default TCP/TLS ALPN protocols offered to strangers, matching nginx/Caddy defaults.
 const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 
+fn deserialize_dest<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrPort {
+        Text(String),
+        Port(u16),
+    }
+    Ok(match Option::<StringOrPort>::deserialize(deserializer)? {
+        Some(StringOrPort::Text(s)) => Some(s),
+        Some(StringOrPort::Port(p)) => Some(p.to_string()),
+        None => None,
+    })
+}
+
 /// `http-target` configuration shared by REALITY, ADTP (`adtp-udp-quic`, `adtp-ftcp-tls`),
 /// and `tsubasa` inbounds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HttpTargetConfig {
     /// The HTTP site: `host:port`, a port on `127.0.0.1`, or a Unix socket path.
+    #[serde(default, deserialize_with = "deserialize_dest")]
     pub dest: Option<String>,
     /// Overrides the `Host` header of every forwarded request when set.
     pub host: Option<String>,

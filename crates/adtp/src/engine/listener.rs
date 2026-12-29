@@ -43,6 +43,11 @@ pub struct AdtpListener {
 impl Drop for AdtpListener {
     fn drop(&mut self) {
         self.carrier.close_listener();
+        if let Ok(mut rx) = self.accept_rx.try_lock() {
+            while let Ok(conn) = rx.try_recv() {
+                conn.close(0, "listener closed");
+            }
+        }
     }
 }
 
@@ -583,7 +588,8 @@ async fn run_server_demux(
             dgram_mux: Arc::new(std::sync::OnceLock::new()),
             stats,
         };
-        if accept_tx.send(conn).is_err() {
+        if let Err(err) = accept_tx.send(conn) {
+            err.0.close(0, "listener closed");
             break;
         }
     }

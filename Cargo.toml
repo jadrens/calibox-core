@@ -80,12 +80,20 @@ calibox-windows = { path = "crates/windows" }
 [dev-dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+bytes = "1"
 flate2 = "1"
 hkdf = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "http1", "http2"] }
 maxminddb-writer = "0.1.4"
 rcgen = "0.13"
 sha2 = "0.10"
 hickory-proto = "0.24.4"
+shaped_rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["aws_lc_rs", "std", "brotli"] }
+xray_h3 = { package = "xray-h3", version = "=0.0.800" }
+xray_h3_quinn = { package = "xray-h3-quinn", version = "=0.0.1000" }
+xray_quinn = { package = "xray-quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 
 [profile.dev]
 debug = 0
