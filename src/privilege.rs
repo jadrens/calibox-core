@@ -189,6 +189,7 @@ fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
 
 fn clear_host_managed_tun_routing(opts: &mut calibox_tun::Config) {
     opts.auto_route = false;
+    opts.route_mode = calibox_tun::RouteMode::Black;
     opts.auto_redirect = false;
     opts.strict_route = false;
     opts.auto_route_lan = false;

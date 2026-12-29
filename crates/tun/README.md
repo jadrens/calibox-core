@@ -42,6 +42,7 @@ proxy:
   - `output_udp_icmp`（`type route` `-150`）与 `prerouting_udp_icmp`（`type filter` `-150`）：MarkMode 防火墙打标导流，对非豁免 UDP 与 ICMP/ICMPv6 Echo 请求打上 `auto-redirect-input-mark`（默认 `0x2023`，自动豁免 DHCPv4/v6、非 Echo ICMP/ICMPv6 控制报文如 NDP/MLD/PMTUD 及 `ct direction reply` 入站服务回包）并经策略路由优先级 `8794` 导入 TUN（即使 `auto-route: false` 或套接字显式绑定物理网卡源 IP 也能工作）。
   - `forward`（`type filter` `-10`）：当开启 `allow-lan` 或配置了 `include-interface` 时显式放行进出 TUN 网卡的转发流量，兼容 Docker 等 `FORWARD policy drop` 宿主环境。
 - `strict-route`（默认 `false`，需配合 `auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
+- Linux `route-mode` 默认 `black`。选择 `contra-tun` 需要 `auto-route` 和 nftables conntrack。已选物理源地址的主动连接也受 TUN 路由约束，已跟踪的服务回包通过 OUTPUT 链读取连接方向、设置包标记并重新查路。
 - `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
 - `exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。
 - `include-interface`（仅 Linux/Android，需配合 `auto-redirect`）：未开启 `allow-lan` 时，`auto-redirect` 的 `prerouting` 链默认仅接收 `device` 网卡的流量，可通过该项额外放行容器或虚拟机网桥（如 `docker0`、`virbr0`）。

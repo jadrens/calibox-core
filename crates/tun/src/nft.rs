@@ -693,6 +693,86 @@ fn build_forward_chain(batch: &mut Vec<u8>, spec: &RedirectSpec<'_>) {
     }
 }
 
+/// Independent of auto-redirect. Keep the owner socket until all routes are gone.
+#[cfg(target_os = "linux")]
+pub(crate) struct ContraGuard(OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl ContraGuard {
+    const TABLE: &'static str = "calibox_contra_tun";
+
+    pub(crate) fn install(config: &crate::Config, addresses: &[IpNet]) -> io::Result<Self> {
+        let fd = open_socket()?;
+        let mut batch = Vec::new();
+        push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
+        push_nlmsg(
+            &mut batch,
+            NFT_MSG_NEWTABLE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | libc::NLM_F_EXCL as u16,
+            next_seq(),
+            NFPROTO_INET,
+            0,
+            |b| {
+                attr_str(b, NFTA_TABLE_NAME, Self::TABLE);
+                attr_u32_be(b, NFTA_TABLE_FLAGS, NFT_TABLE_F_OWNER);
+            },
+        );
+
+        // After conntrack (-200), before auto-redirect (-150) and DNAT (-100).
+        // The kernel has already associated this skb with a connection. Read
+        // its direction without a second tuple lookup or a userspace cache.
+        add_chain(
+            &mut batch,
+            NFPROTO_INET,
+            Self::TABLE,
+            "output",
+            "route",
+            NF_INET_LOCAL_OUT,
+            -151,
+        );
+        for family in [NFPROTO_IPV4, NFPROTO_IPV6] {
+            let matches = |net: &IpNet| net.addr().is_ipv4() == (family == NFPROTO_IPV4);
+            if !addresses.iter().any(matches) {
+                continue;
+            }
+            add_inet_rule(&mut batch, Self::TABLE, "output", |e| {
+                expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[family]);
+                expr_ct_load(e, NFT_CT_DIRECTION, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[IP_CT_DIR_REPLY]);
+                expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifname_padded(&config.device));
+                // The system stack's local relay replies to a synthetic peer
+                // on the TUN. Those replies must go back through the stack.
+                for net in addresses.iter().filter(|net| matches(net)) {
+                    match net.addr() {
+                        std::net::IpAddr::V4(ip) => {
+                            expr_net_payload(e, NFT_REG_1, 12, 4);
+                            expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ip.octets());
+                        }
+                        std::net::IpAddr::V6(ip) => {
+                            expr_net_payload(e, NFT_REG_1, 8, 16);
+                            expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ip.octets());
+                        }
+                    }
+                }
+                expr_immediate_bytes(e, NFT_REG_1, &config.routing_mark.to_ne_bytes());
+                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+            });
+        }
+        push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
+        send_batch(&fd, &batch)?;
+        Ok(Self(fd))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ContraGuard {
+    fn drop(&mut self) {
+        let _ = send_batch(&self.0, &build_delete_batch(NFPROTO_INET, Self::TABLE));
+    }
+}
+
 pub(crate) fn build_install_batch(spec: &RedirectSpec<'_>, include_del_first: bool) -> Vec<u8> {
     let mut batch = Vec::with_capacity(16_384);
     push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);

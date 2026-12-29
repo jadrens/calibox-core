@@ -134,6 +134,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "auto-route-lan"
                 | "auto-redirect"
                 | "endpoint-independent-nat" => value.is_boolean(),
+                "route-mode" => matches!(value.as_str(), Some("black" | "contra-tun")),
                 "device" | "stack" | "forward-icmp" => value.is_string(),
                 "dns-hijack"
                 | "addresses"

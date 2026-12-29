@@ -994,3 +994,161 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_preserves_server_replies_and_captures_bound_clients() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use tokio::net::{TcpListener, TcpSocket, UdpSocket};
+
+    calibox_transport::net::set_routing_mark(7001)?;
+    let before = cmd_out("nft", &["list", "tables"]);
+    let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
+    // A separate network namespace sends both TCP and UDP to local listeners.
+    // Use a source behind the gateway so main's connected prefix cannot hide
+    // a broken reply path. No named namespaces survive a failed assertion.
+    let mut peer = Command::new("unshare")
+        .args([
+            "--net",
+            "python3",
+            "-uc",
+            r#"
+import socket, subprocess
+print('ready')
+input()
+def ip(args):
+    subprocess.run(['ip'] + args.split(), check=True)
+ip('link set lo up')
+ip('link set peer0 up')
+ip('addr add 192.0.2.1/24 dev peer0')
+ip('-6 addr add fd00:1::1/64 dev peer0 nodad')
+ip('addr add 198.51.100.1/32 dev lo')
+ip('-6 addr add 2001:db8::1/128 dev lo nodad')
+for af, src, dst in [(socket.AF_INET,'198.51.100.1','192.0.2.2'),
+                      (socket.AF_INET6,'2001:db8::1','fd00:1::2')]:
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(af,kind) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31001))
+            for msg in (b'one', b'two'):
+                s.sendall(msg)
+                assert s.recv(3, socket.MSG_WAITALL) == msg
+input()
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut ready)?;
+    assert_eq!(ready.trim(), "ready");
+    cmd_out(
+        "ip",
+        &[
+            "link",
+            "add",
+            "wan0",
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "peer0",
+            "netns",
+            &peer.id().to_string(),
+        ],
+    );
+    cmd_out("ip", &["link", "set", "wan0", "up"]);
+    cmd_out("ip", &["addr", "add", "192.0.2.2/24", "dev", "wan0"]);
+    cmd_out(
+        "ip",
+        &["-6", "addr", "add", "fd00:1::2/64", "dev", "wan0", "nodad"],
+    );
+    cmd_out(
+        "ip",
+        &["route", "add", "default", "via", "192.0.2.1", "dev", "wan0"],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd00:1::1",
+            "dev",
+            "wan0",
+        ],
+    );
+    std::fs::write("/proc/sys/net/ipv4/conf/wan0/rp_filter", "2")?;
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        auto_route: true,
+        route_mode: calibox_tun::RouteMode::ContraTun,
+        routing_mark: 7001,
+        addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
+        ..Config::default()
+    };
+    let service = prepare(config, "tun-in".into(), handler.clone()).await?;
+    let task = tokio::spawn(service);
+    let servers = ["192.0.2.2:31001", "[fd00:1::2]:31001"];
+    let mut listeners = Vec::new();
+    for addr in servers {
+        listeners.push((TcpListener::bind(addr).await?, UdpSocket::bind(addr).await?));
+    }
+    writeln!(peer.stdin.as_mut().unwrap(), "go")?;
+    timeout(Duration::from_secs(15), async {
+        for (listener, udp) in listeners {
+            let (mut tcp, _) = listener.accept().await?;
+            let mut buf = [0; 3];
+            for _ in 0..2 {
+                tcp.read_exact(&mut buf).await?;
+                tcp.write_all(&buf).await?;
+            }
+            for _ in 0..2 {
+                let (n, from) = udp.recv_from(&mut buf).await?;
+                udp.send_to(&buf[..n], from).await?;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    assert!(handler.flows.lock().unwrap().is_empty());
+    // A bound client using the very same address pair is a new connection.
+    for (src, dst) in [
+        ("192.0.2.2:0", "198.51.100.1:31002"),
+        ("[fd00:1::2]:0", "[2001:db8::1]:31002"),
+    ] {
+        let src: std::net::SocketAddr = src.parse()?;
+        let dst: std::net::SocketAddr = dst.parse()?;
+        let socket = if src.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.bind(src)?;
+        let mut tcp = timeout(Duration::from_secs(5), socket.connect(dst)).await??;
+        tcp.write_all(b"out").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(5), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"out");
+        let udp = UdpSocket::bind(src).await?;
+        udp.send_to(b"udp", dst).await?;
+        let (n, from) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await??;
+        assert_eq!((n, from), (3, dst));
+        assert_eq!(&buf, b"udp");
+    }
+    assert_eq!(handler.flows.lock().unwrap().len(), 4);
+    writeln!(peer.stdin.take().unwrap(), "done")?;
+    assert!(peer.wait()?.success());
+    task.abort();
+    let _ = task.await;
+    assert_eq!(cmd_out("nft", &["list", "tables"]), before);
+    assert_eq!(
+        ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
+        rules
+    );
+    Ok(())
+}

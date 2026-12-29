@@ -29,6 +29,7 @@ fn public_contract() {
         addresses,
         stack,
         auto_route,
+        route_mode,
         auto_redirect,
         strict_route,
         auto_route_lan,
@@ -67,6 +68,7 @@ fn public_contract() {
     assert!(include_interface.is_empty());
     assert_eq!(mtu, 1420);
     assert!(!auto_route);
+    assert_eq!(route_mode, calibox_tun::RouteMode::Black);
     assert!(!auto_redirect);
     assert!(!strict_route);
     assert!(!auto_route_lan);
@@ -241,4 +243,18 @@ fn supported_stacks_and_validation() {
     assert!(dns_ips.contains(&"172.19.0.1".parse().unwrap()));
     assert!(dns_ips.contains(&"fdfe:dcba:9876::2".parse().unwrap()));
     assert!(dns_ips.contains(&"fdfe:dcba:9876::1".parse().unwrap()));
+}
+
+#[test]
+fn route_mode_requires_linux_auto_route() {
+    let mut cfg: Config = serde_json::from_value(json!({"route-mode":"contra-tun"})).unwrap();
+    assert_eq!(cfg.route_mode, calibox_tun::RouteMode::ContraTun);
+    assert_eq!(
+        serde_json::to_value(&cfg).unwrap()["route-mode"],
+        "contra-tun"
+    );
+    assert!(cfg.addresses().is_err());
+    cfg.auto_route = true;
+    assert_eq!(cfg.addresses().is_ok(), cfg!(target_os = "linux"));
+    assert!(serde_json::from_value::<Config>(json!({"route-mode":"unknown"})).is_err());
 }

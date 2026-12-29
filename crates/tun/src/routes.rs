@@ -428,7 +428,8 @@ fn plan_family_ops_for(
     }
 
     // Keep Android's masked mark and strict-route's unreachable family intact.
-    if android || !has_family || !v4 {
+    let contra = config.route_mode == crate::RouteMode::ContraTun;
+    if android || !has_family || !v4 || contra {
         let mut catch_all = base_rule(family, PRIORITY, RuleAction::Lookup(TABLE_ID));
         catch_all.invert = true;
         catch_all.fwmark = Some(fwmark);
@@ -446,6 +447,12 @@ fn plan_family_ops_for(
     );
     reinjected.iifname = Some(config.device.clone());
     ops.push(PlannedOp::Rule(reinjected));
+
+    // Both families use the unmarked catch-all above. The route output hook
+    // marks tracked replies and asks the kernel to repeat the lookup.
+    if contra {
+        return ops;
+    }
 
     // Multiple TUN addresses may belong to the same prefix. A /0 must not
     // turn every physical source into a TUN source.
@@ -551,6 +558,8 @@ use crate::tun_dns_peers;
 pub(crate) struct Routes {
     #[cfg(target_os = "linux")]
     resolved: Option<crate::resolved::ResolvedGuard>,
+    #[cfg(target_os = "linux")]
+    contra: Option<crate::nft::ContraGuard>,
     rp_filter_restore: Option<(String, String)>,
     undo: Vec<UndoOp>,
 }
@@ -676,6 +685,15 @@ impl Routes {
             .with_context(|| format!("resolve TUN interface index for {}", config.device))?;
         let nl = NetlinkRoute::open().context("open NETLINK_ROUTE socket for auto-route")?;
 
+        // Install before changing the RPDB, and keep the hook until after
+        // rollback. Never fall back to capturing all replies without conntrack.
+        #[cfg(target_os = "linux")]
+        if config.route_mode == crate::RouteMode::ContraTun {
+            routes.contra = Some(
+                crate::nft::ContraGuard::install(config, &address_nets)
+                    .context("route-mode contra-tun requires an nftables route hook and nft_ct")?,
+            );
+        }
         if config.auto_redirect && address_nets.iter().any(|net| net.addr().is_ipv4()) {
             routes.rp_filter_restore = relax_tun_rp_filter(&config.device);
         }

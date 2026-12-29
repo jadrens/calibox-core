@@ -66,6 +66,17 @@ pub enum ForwardIcmp {
     Route,
 }
 
+/// Linux policy for local packets whose source address is already known.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteMode {
+    /// Preserve the host route for physical source addresses.
+    #[default]
+    Black,
+    /// Keep only tracked replies on the host route.
+    ContraTun,
+}
+
 /// Selects how packets delivered by the TUN device become Handler calls.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -113,6 +124,7 @@ pub struct Config {
     pub addresses: Vec<String>,
     #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
+    pub route_mode: RouteMode,
     /// Linux nf_tables TCP transparent redirect to a local listener.
     #[serde(rename(deserialize = "auto-redirect"))]
     pub auto_redirect: bool,
@@ -220,7 +232,19 @@ impl Config {
         self
     }
 
+    fn validate_route_mode(&self) -> Result<()> {
+        if self.route_mode == RouteMode::ContraTun {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "route-mode contra-tun requires Linux"
+            );
+            anyhow::ensure!(self.auto_route, "route-mode contra-tun requires auto-route");
+        }
+        Ok(())
+    }
+
     pub(crate) fn validated_nets(&self) -> Result<Vec<ipnet::IpNet>> {
+        self.validate_route_mode()?;
         #[cfg(target_os = "linux")]
         {
             linux::validate(self)
@@ -402,6 +426,7 @@ impl Default for Config {
             mtu: stack::DEFAULT_MTU,
             addresses: vec!["172.19.0.1/32".into()],
             auto_route: false,
+            route_mode: RouteMode::Black,
             auto_redirect: false,
             strict_route: false,
             auto_route_lan: false,
@@ -463,6 +488,7 @@ fn prepare_linux_device(
         stack = ?config.stack,
         auto_route = config.auto_route,
         auto_redirect = redirect.is_some(),
+        route_mode = ?config.route_mode,
         strict_route = config.strict_route,
         auto_route_lan = config.auto_route_lan,
         endpoint_independent_nat = config.endpoint_independent_nat,
@@ -490,6 +516,7 @@ pub async fn prepare_cached(
 ) -> Result<Service> {
     #[cfg(target_os = "linux")]
     if let Some(cache) = cache {
+        config.validate_route_mode()?;
         let device = linux::open_or_reuse(&config, &cache.inner).await?;
         return prepare_linux_device(device, config, inbound, handler);
     }
@@ -503,6 +530,7 @@ pub async fn prepare(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
+    config.validate_route_mode()?;
     #[cfg(target_os = "linux")]
     {
         let device = Arc::new(linux::open(&config).await?);
