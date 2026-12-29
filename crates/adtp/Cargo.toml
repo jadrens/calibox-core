@@ -16,6 +16,7 @@ base64 = "0.22"
 blake3 = "1"
 bytes = "1"
 calibox-chrome-quic = { path = "../chrome-quic" }
+calibox-cover-site = { path = "../cover-site" }
 calibox-reality = { path = "../reality" }
 calibox-transport = { path = "../core" }
 chacha20 = "0.9"
@@ -50,7 +51,17 @@ calibox-ss = { path = "../ss" }
 poly1305 = "0.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = "1"
+shaped_rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["aws_lc_rs", "std", "brotli"] }
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "http1", "http2"] }
+xray_h3 = { package = "xray-h3", version = "=0.0.800" }
+xray_h3_quinn = { package = "xray-h3-quinn", version = "=0.0.1000" }
+xray_quinn = { package = "xray-quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

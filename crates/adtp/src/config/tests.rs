@@ -803,3 +803,114 @@ fn ftcp_tls_config_validation() {
         }
     }
 }
+
+#[test]
+fn http_target_validates_exclusivity_fields_carriers_and_rejects_client_config() {
+    let certified = rcgen::generate_simple_self_signed(vec!["own.example.com".to_owned()]).unwrap();
+    let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
+    let good_http = crate::config::HttpTargetConfig {
+        dest: Some("127.0.0.1:8080".into()),
+        host: Some("origin.internal".into()),
+        cert: Some(lines(certified.cert.pem())),
+        key: Some(lines(certified.signing_key.serialize_pem())),
+        ..Default::default()
+    };
+
+    // Valid on adtp-udp-quic (without target).
+    let quic_srv = ServerConfig {
+        carrier: CarrierKind::UdpQuic,
+        psks: vec![[7; 32]],
+        cipher: CipherSuite::ChaCha20Poly1305,
+        http_target: Some(good_http.clone()),
+        ..Default::default()
+    };
+    quic_srv.validate().unwrap();
+
+    // Valid on adtp-ftcp-tls on Linux (replaces target).
+    #[cfg(target_os = "linux")]
+    {
+        let ftcp_srv = ServerConfig {
+            carrier: CarrierKind::FtcpTls,
+            psks: vec![[7; 32]],
+            cipher: CipherSuite::Auto,
+            http_target: Some(good_http.clone()),
+            ..Default::default()
+        };
+        ftcp_srv.validate().unwrap();
+
+        // Mutual exclusion with `target`.
+        assert!(
+            ServerConfig {
+                target: Some("127.0.0.1:8443".into()),
+                ..ftcp_srv
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    // Mutual exclusion on adtp-udp-quic.
+    assert!(
+        ServerConfig {
+            target: Some("127.0.0.1:8443".into()),
+            ..quic_srv.clone()
+        }
+        .validate()
+        .is_err()
+    );
+
+    // Invalid carriers.
+    for bad_carrier in [CarrierKind::Udp, CarrierKind::UdpObfs, CarrierKind::Ftcp] {
+        assert!(
+            ServerConfig {
+                carrier: bad_carrier,
+                obfs_password: (bad_carrier == CarrierKind::UdpObfs).then(|| "secret123".into()),
+                ..quic_srv.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    // Missing dest, missing cert, missing key, conflicting cert+cert_file, invalid alpn.
+    for bad_http in [
+        crate::config::HttpTargetConfig {
+            dest: None,
+            ..good_http.clone()
+        },
+        crate::config::HttpTargetConfig {
+            cert: None,
+            ..good_http.clone()
+        },
+        crate::config::HttpTargetConfig {
+            key: None,
+            ..good_http.clone()
+        },
+        crate::config::HttpTargetConfig {
+            cert_file: Some("/tmp/c.crt".into()),
+            ..good_http.clone()
+        },
+        crate::config::HttpTargetConfig {
+            alpn: Some(vec!["h3".into()]),
+            ..good_http.clone()
+        },
+    ] {
+        assert!(
+            ServerConfig {
+                http_target: Some(bad_http),
+                ..quic_srv.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    // ClientConfig must reject `http-target`.
+    let client_json = serde_json::json!({
+        "sni": "own.example.com",
+        "psk": "11".repeat(32),
+        "cipher": "chacha20-poly1305",
+        "http-target": { "dest": "127.0.0.1:8080" },
+    });
+    assert!(serde_json::from_value::<ClientConfig>(client_json).is_err());
+}

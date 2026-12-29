@@ -84,7 +84,7 @@ transport:
 
 ### `type: adtp-ftcp-tls`
 
-外形是浏览器访问 TLS 1.3 网站的 Fake-TCP 连接，不能通过认证或非 TLS 的连接从第 0 字节起原样转发给 [`target`](#target)．原理与限制见 [`adtp-ftcp-tls` 的伪装](/docs/protocols/adtp/#adtp-ftcp-tls-de-wei-zhuang)．
+外形是浏览器访问 TLS 1.3 网站的 Fake-TCP 连接，不能通过认证或非 TLS 的连接由 [`target`](#target) 或 [`http-target`](#http-target) 接待．原理与限制见 [`adtp-ftcp-tls` 的伪装](/docs/protocols/adtp/#adtp-ftcp-tls-de-wei-zhuang)．
 
 ```yaml typical
 transport:
@@ -96,4 +96,4 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-server -->
 ```
 
-使用 [`adtp-udp`](#type-adtp-udp) 的通用字段，以及 [`target`](#target) 和 [`ftcp-mode`](#ftcp-mode)．`psks` 和 `target` 必填，`cipher` 不能为 `none`，服务端仅支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，其他模式直接报错），不支持 `tfo` 和 `allow-udp-fallback`．每台服务器应使用不同的 PSK．
+使用 [`adtp-udp`](#type-adtp-udp) 的通用字段，以及 [`target`](#target)（或 [`http-target`](#http-target)）和 [`ftcp-mode`](#ftcp-mode)．`psks` 必填，`target` 与 `http-target` 必须二选一，`cipher` 不能为 `none`，服务端仅支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，其他模式直接报错），不支持 `tfo` 和 `allow-udp-fallback`．每台服务器应使用不同的 PSK．

@@ -316,13 +316,19 @@ inbounds:                                       # Inbound listener list (at leas
     #   config:                                 # External SIP003 plugin config
     #     plugin: /usr/local/bin/custom-sip003  # External SIP003 executable name or path
     #     opts: 'server;mode=custom'            # Semicolon string or key-value object passed to SS_PLUGIN_OPTIONS (optional)
-    # transport:                                # [variant 5/6/7] Carried over ADTP (Adaptive Datagram Transport Protocol), a loss-resilient multiplexed transport
-    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (UDP that looks like QUIC, requires psks and a cipher other than none, no privileges) | adtp-ftcp (Fake-TCP, Linux and Windows, see ftcp-mode) [requires root / administrator or the capabilities listed at ftcp-mode]
+    # transport:                                # [variant 5/6/7/8/9] Carried over ADTP (Adaptive Datagram Transport Protocol), a loss-resilient multiplexed transport
+    #   type: adtp-udp                          # Transport type, pick one: adtp-udp (standard UDP encapsulation, UDP port only, no privileges) | adtp-udp-obfs (UDP with every datagram scrambled by obfs-password, no privileges) | adtp-udp-quic (UDP that looks like QUIC, requires psks and a cipher other than none, no privileges) | adtp-ftcp (Fake-TCP, Linux and Windows, see ftcp-mode) [requires root / administrator or the capabilities listed at ftcp-mode] | adtp-ftcp-tls (Fake-TCP that looks like Chrome TLS 1.3, Linux raw only on servers, requires psks and either target or http-target)
     #   config:                                 # ADTP server config
     #     cipher: none                          # Data-plane cipher: none (default, avoids double encryption) | auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
     #     # obfs-password: '<password>'         # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
-    #     # target: 'www.example.com:443'       # [adtp-udp-quic only, optional] HTTP/3 website for strangers, host:port or a local port (no answer if omitted)
+    #     # target: 'www.example.com:443'       # [adtp-udp-quic / adtp-ftcp-tls, mutually exclusive with http-target] Real HTTP/3 or TLS 1.3 website for strangers, host:port or a local port (adtp-ftcp-tls requires either target or http-target)
+    #     # http-target:                        # [adtp-udp-quic / adtp-ftcp-tls server only, mutually exclusive with target] Answer strangers with own certificate (HTTP/3 or TLS h2/http1.1) and reverse-proxy an ordinary HTTP site
+    #     #   dest: '127.0.0.1:8080'            # The HTTP site: host:port, local port, or Unix socket (required)
+    #     #   cert-file: ./certs/cover.crt      # Certificate chain PEM path (or inline cert line array, required)
+    #     #   key-file: ./certs/cover.key       # Private key PEM path (or inline key line array, required)
+    #     #   host: www.example.com             # [optional] Rewrite Host header sent to the HTTP site
+    #     #   alpn: [h2, http/1.1]              # [optional, adtp-ftcp-tls only] TLS ALPN, only h2 and http/1.1 (default [h2, http/1.1])
     #     # ftcp-mode: auto                     # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
     #     # driver-type: default                # [optional, only if ftcp-mode can choose driver] Driver: default (default; eBPF on Linux, WinDivert or ftcp-win.sys on Windows) | ebpf (Linux only)
     #     # driver-iface: eth0                  # [optional, Linux only if ftcp-mode can choose driver] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
@@ -524,7 +530,13 @@ inbounds:                                       # Inbound listener list (at leas
   #   password: '<shared password>'             # Shared password (or users: [{ name, password }])
   #   transport: auto                           # Transport: udp (default) | faketcp | auto (faketcp/auto Linux only) [needs CAP_NET_RAW + CAP_NET_ADMIN]
   #   look: quic                                # Mimicry mode: none (default) | quic | tls (server auto-detects client framing)
-  #   look-site: 'cover.example.org:443'        # [optional] Cover target for stranger UDP/TCP connections (defaults to learned public SNI:443)
+  #   look-site: 'cover.example.org:443'        # [optional, mutually exclusive with http-target] Cover target for stranger UDP/TCP connections (defaults to learned public SNI:443)
+  #   # http-target:                            # [optional, instead of look-site; requires look: quic or tls] Answer strangers with own certificate (HTTP/3 on UDP, TLS on FakeTCP, both on transport: auto) and reverse-proxy an ordinary HTTP site
+  #   #   dest: '127.0.0.1:8080'                # The HTTP site: host:port, local port, or Unix socket (required)
+  #   #   cert-file: ./certs/cover.crt          # Certificate chain PEM path (or inline cert line array, required)
+  #   #   key-file: ./certs/cover.key           # Private key PEM path (or inline key line array, required)
+  #   #   host: cover.example.org               # [optional] Rewrite Host header sent to the HTTP site
+  #   #   alpn: [h2, http/1.1]                  # [optional] FakeTCP TLS ALPN (default [h2, http/1.1])
   #   allow-udp: true                           # Whether to relay inner UDP (default true)
 
   # - name: local-wg                            # [optional] WireGuard inbound (runs in user space, no network interface)

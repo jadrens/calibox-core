@@ -197,6 +197,9 @@ pub struct CarrierOptions {
     pub sni: Option<String>,
     /// Site that `adtp-udp-quic` or `adtp-ftcp-tls` shows to strangers. Servers only.
     pub target: Option<String>,
+    /// Whether `target` is an in-process loopback `CoverListener` answering any SNI with our certificate.
+    #[serde(skip)]
+    pub own_cover: bool,
     /// Whether `adtp-udp-quic` or `adtp-ftcp-tls` clients send 0-RTT early data.
     #[serde(skip)]
     pub zero_rtt: bool,
@@ -240,6 +243,7 @@ impl Default for CarrierOptions {
         Self {
             sni: None,
             target: None,
+            own_cover: false,
             zero_rtt: false,
             psks: Vec::new(),
             replay_window_ms: 30_000,

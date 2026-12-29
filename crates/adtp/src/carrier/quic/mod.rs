@@ -264,12 +264,28 @@ pub struct QuicCarrier {
     end: End,
 }
 
+/// Initial SNI probed against our own loopback `http-target` so the first authenticated client
+/// gets the real certificate handshake shape before per-SNI probes complete.
+const OWN_COVER_INITIAL_SNI: &str = "localhost";
+
 impl QuicCarrier {
     pub(super) fn new(udp: UdpCarrier, is_server: bool, opts: &CarrierOptions) -> Result<Self> {
         if is_server {
             let target = opts.target.as_deref();
             let site = target.map(|target| (target, opts.bind.clone()));
-            return Self::server(udp, &opts.psks, site);
+            let carrier = Self::server(udp, &opts.psks, site)?;
+            if opts.own_cover
+                && let End::Server(server, Some(relay)) = &carrier.end
+                && server
+                    .shapes()
+                    .is_due(OWN_COVER_INITIAL_SNI, Instant::now())
+            {
+                relay.measure(
+                    OWN_COVER_INITIAL_SNI.to_owned(),
+                    Arc::clone(server.shapes()),
+                );
+            }
+            return Ok(carrier);
         }
         match (opts.psks.as_slice(), &opts.sni) {
             ([psk], Some(sni)) => Ok(Self::client_with_bind(
@@ -530,6 +546,12 @@ impl PacketCarrier for QuicCarrier {
     fn confirm_data(&self, peer: SocketAddr, packet: &[u8]) {
         if let End::Server(server, _) = &self.end {
             server.confirm(peer, packet);
+        }
+    }
+
+    fn close_listener(&self) {
+        if let End::Server(_, Some(relay)) = &self.end {
+            relay.close();
         }
     }
 

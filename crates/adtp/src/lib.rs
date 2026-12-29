@@ -34,8 +34,8 @@ pub mod wire;
 pub use carrier::{PacketCarrier, bind_carrier};
 pub use config::{
     AdtpMode, AdtpPerf, CarrierKind, CarrierOptions, CcAlgo, CipherSuite, ClientConfig,
-    CongestionConfig, DriverType, EbpfObject, FecConfig, FecPolicy, HopPorts, MtuConfig,
-    PerfProfile, ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
+    CongestionConfig, DriverType, EbpfObject, FecConfig, FecPolicy, HopPorts, HttpTargetConfig,
+    MtuConfig, PerfProfile, ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
 };
 pub use crypto::{ADTP_SHORT_VER, ADTP_VERSION, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
 pub use early::EarlyGate;

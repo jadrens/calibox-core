@@ -313,14 +313,22 @@ impl Streams {
     }
 
     fn serve(&mut self, connection: AdtpConnection) {
+        struct CloseOnDrop(AdtpConnection);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close(0, "listener closed");
+            }
+        }
+
         let peer = connection.peer_addr();
         if let Some(datagrams) = &self.datagrams {
             self.connections.spawn(datagrams(connection.clone(), peer));
         }
         let sender = self.sender.clone();
         self.connections.spawn(async move {
+            let guard = CloseOnDrop(connection);
             loop {
-                match connection.accept_stream().await {
+                match guard.0.accept_stream().await {
                     Ok(stream) => {
                         if sender.send((stream, peer)).await.is_err() {
                             break;

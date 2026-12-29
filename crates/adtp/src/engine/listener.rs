@@ -34,6 +34,7 @@ use super::types::{
 pub struct AdtpListener {
     local_addr: SocketAddr,
     carrier: Arc<dyn PacketCarrier>,
+    _cover: Option<calibox_cover_site::CoverListener>,
     accept_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpConnection>>,
     path_cache: Arc<PathProfileCache>,
     _task: tokio::task::JoinHandle<()>,
@@ -42,15 +43,56 @@ pub struct AdtpListener {
 impl Drop for AdtpListener {
     fn drop(&mut self) {
         self.carrier.close_listener();
+        if let Ok(mut rx) = self.accept_rx.try_lock() {
+            while let Ok(conn) = rx.try_recv() {
+                conn.close(0, "listener closed");
+            }
+        }
     }
 }
 
 impl AdtpListener {
-    pub async fn bind(config: ServerConfig) -> Result<Self> {
+    pub async fn bind(mut config: ServerConfig) -> Result<Self> {
         config.validate()?;
-        let opts = config.carrier_options();
+        let cover = match config.http_target.take() {
+            Some(http) => {
+                let site = Arc::new(
+                    http.build_with_label(0, "transport.config.http-target")
+                        .map_err(|e| AdtpError::InvalidConfig(format!("{e:#}")))?,
+                );
+                let mode = match config.carrier {
+                    crate::config::CarrierKind::UdpQuic => calibox_cover_site::ListenMode::H3,
+                    crate::config::CarrierKind::FtcpTls => calibox_cover_site::ListenMode::Tls,
+                    _ => {
+                        return Err(AdtpError::InvalidConfig(
+                            "http-target is only valid on adtp-udp-quic or adtp-ftcp-tls transport"
+                                .into(),
+                        ));
+                    }
+                };
+                let listener = site.listen(mode).map_err(|e| {
+                    AdtpError::Io(std::io::Error::other(format!(
+                        "cover-site listener failed: {e:#}"
+                    )))
+                })?;
+                config.target = Some(listener.local_addr().to_string());
+                Some(listener)
+            }
+            None => None,
+        };
+        let mut opts = config.carrier_options();
+        if cover.is_some() {
+            opts.own_cover = true;
+        }
         let carrier = bind_carrier_for_server(config.carrier, config.listen_addr, &opts).await?;
-        Self::with_carrier(config, carrier)
+        let mut listener = Self::with_carrier(config, carrier)?;
+        listener._cover = cover;
+        Ok(listener)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cover_local_addr(&self) -> Option<SocketAddr> {
+        self._cover.as_ref().map(|c| c.local_addr())
     }
 
     pub fn with_carrier(config: ServerConfig, carrier: Arc<dyn PacketCarrier>) -> Result<Self> {
@@ -71,6 +113,7 @@ impl AdtpListener {
         Ok(Self {
             local_addr,
             carrier: listener_carrier,
+            _cover: None,
             accept_rx: tokio::sync::Mutex::new(accept_rx),
             path_cache,
             _task: task,
@@ -155,6 +198,7 @@ async fn run_server_demux(
     rand::thread_rng().fill_bytes(&mut retry_secret);
     type ConnMap = Arc<RwLock<HashMap<u32, mpsc::UnboundedSender<InboundPkt>>>>;
     let conns: ConnMap = Arc::new(RwLock::new(HashMap::new()));
+    let all_conns_closed = Arc::new(tokio::sync::Notify::new());
     // Cache recent ServerHello packets keyed by CID so a lost ServerHello can be
     // retransmitted immediately when the client resends its authenticated ClientHello.
     let mut recent_server_hellos: HashMap<u32, ([u8; 16], Bytes, Instant)> = HashMap::new();
@@ -178,7 +222,19 @@ async fn run_server_demux(
                     r = carrier.recv_packet_bytes(&mut buf) => r,
                 }
             } else {
-                carrier.recv_packet_bytes(&mut buf).await
+                let notified = all_conns_closed.notified();
+                if conns.read().unwrap().is_empty() && accept_tx.is_closed() {
+                    break;
+                }
+                tokio::select! {
+                    () = notified => {
+                        if conns.read().unwrap().is_empty() && accept_tx.is_closed() {
+                            break;
+                        }
+                        continue;
+                    }
+                    r = carrier.recv_packet_bytes(&mut buf) => r,
+                }
             };
             match recv_res {
                 Ok(v) => {
@@ -466,6 +522,7 @@ async fn run_server_demux(
         });
         conns.write().unwrap().insert(cid, inbound_tx);
         let conns_cleanup = Arc::clone(&conns);
+        let closed_notify = Arc::clone(&all_conns_closed);
 
         let driver = ConnDriver::new(ConnInitParams {
             cid,
@@ -495,7 +552,14 @@ async fn run_server_demux(
             datagram_tx,
             local_max_streams: config.max_streams,
             on_close: Some(Box::new(move |dead_cid| {
-                conns_cleanup.write().unwrap().remove(&dead_cid);
+                let empty = {
+                    let mut map = conns_cleanup.write().unwrap();
+                    map.remove(&dead_cid);
+                    map.is_empty()
+                };
+                if empty {
+                    closed_notify.notify_waiters();
+                }
             })),
             path_cache: Some(Arc::clone(&path_cache)),
             rate_cap: rate_cap.clone(),
@@ -524,7 +588,8 @@ async fn run_server_demux(
             dgram_mux: Arc::new(std::sync::OnceLock::new()),
             stats,
         };
-        if accept_tx.send(conn).is_err() {
+        if let Err(err) = accept_tx.send(conn) {
+            err.0.close(0, "listener closed");
             break;
         }
     }

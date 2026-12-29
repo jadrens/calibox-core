@@ -37,7 +37,13 @@ inbounds:
     # obfs: false                               # 外层 AES-256-CTR 混淆．默认：false
     # obfs-prefix: auto                         # auto | none | tls．默认：auto
     # look: none                                # none | quic | tls．默认：none
-    # look-site: 'cover.example.org:443'        # 陌生 UDP/TCP 探测回落转发目标．默认：客户端请求的公共 SNI:443
+    # look-site: 'cover.example.org:443'        # 陌生 UDP/TCP 探测回落转发目标，与 http-target 互斥．默认：客户端请求的公共 SNI:443
+    # http-target:                              # 代替 look-site：用自己的证书接待陌生人，反代 HTTP 网站（要求 look 为 quic 或 tls）
+    #   dest: '127.0.0.1:8080'                  # HTTP 网站，host:port、本地端口或 Unix 套接字．必填
+    #   cert-file: /etc/ssl/cover.crt           # 证书链 PEM，也可用 cert 写内联 PEM 行．必填
+    #   key-file: /etc/ssl/cover.key            # 私钥 PEM，也可用 key 写内联 PEM 行．必填
+    #   host: www.example.org                   # 改写请求的 Host．默认：访问者的 Host
+    #   alpn: [h2, http/1.1]                    # FakeTCP TLS 的 ALPN，只能是 h2 和 http/1.1．默认：[h2, http/1.1]
     # mtu: 1320                                 # 外层载荷上限字节数．默认：1320
     # window: '300-600'                         # 丢包尺寸窗口（lo-hi 或 none）
     # policy: auto                              # auto | pad-up | split | pad-only．默认：auto
@@ -109,7 +115,19 @@ Linux 下每个 UDP 端口通过 `SO_REUSEPORT` 并行接收的协程数．可�
 
 **`look-site`**: `string`
 
-未通过认证的陌生连接转发目标（`host:port`）．UDP 下按 3 倍放大上限转发陌生 QUIC 长头与短头探测包（已认证用户刚过期的残留短头包会被直接丢弃，不会外泄给该站点）；FakeTCP 下将未认证的内核 TCP 连接从首字节起无损转交给该站点，不暴露代理身份．若填写域名，其 DNS 解析结果必须是公网全局单播地址（解析到私网、回环或保留地址会被拒绝）；管理员直接填写 IP 字面量（包括 `127.0.0.1:8443` 或 `[::1]:8443` 等本机反代地址）仍然允许．省略时，服务端会自动回落到已认证客户端握手中声明的公共互联网 `SNI:443`（解析结果带有效期缓存，自动拒绝私网、回环及保留地址；陌生 UDP 短头包仅在已有未过期的缓存地址时转发，不会在收包路径触发 DNS 解析）．
+未通过认证的陌生连接转发目标（`host:port`），与 `http-target` 互斥．UDP 下按 3 倍放大上限转发陌生 QUIC 长头与短头探测包（已认证用户刚过期的残留短头包会被直接丢弃，不会外泄给该站点）；FakeTCP 下将未认证的内核 TCP 连接从首字节起无损转交给该站点，不暴露代理身份．若填写域名，其 DNS 解析结果必须是公网全局单播地址（解析到私网、回环或保留地址会被拒绝）；管理员直接填写 IP 字面量（包括 `127.0.0.1:8443` 或 `[::1]:8443` 等本机反代地址）仍然允许．与 `http-target` 都省略时，服务端会自动回落到已认证客户端握手中声明的公共互联网 `SNI:443`（解析结果带有效期缓存，自动拒绝私网、回环及保留地址；陌生 UDP 短头包仅在已有未过期的缓存地址时转发，不会在收包路径触发 DNS 解析）．
+
+**`http-target`**: `object`
+
+代替 `look-site` 接待陌生连接，与 `look-site` 互斥，且要求 `look` 为 `quic` 或 `tls`（`look: none` 时报错）．服务端用自己的证书和私钥向陌生人回应（UDP 上以 HTTP/3 回应，FakeTCP 上以 TLS 的 `h2` 或 `http/1.1` 回应，不以 TLS 开头的连接按明文 HTTP 处理；`transport: auto` 时 UDP 与 TCP 两边都会回应），再把请求反向代理到一个普通 HTTP 网站：
+
+- `dest`：HTTP 网站，填写 `host:port`、本地端口或 Unix 套接字．必填．
+- `cert-file` / `cert`：证书链．`cert-file` 是 PEM 文件路径（相对配置文件目录解析），`cert` 是内联 PEM 的行列表．必填，两者只能选择一项．
+- `key-file` / `key`：私钥，写法同上．必填，两者只能选择一项．
+- `host`：改写每个请求的 `Host`．可选．默认保留访问者的 `Host`（HTTP/2 与 HTTP/3 的 `:authority`）．
+- `alpn`：FakeTCP TLS 握手提供的 ALPN，只能是 `h2` 和 `http/1.1`．默认为 `[h2, http/1.1]`．发往 `dest` 的请求始终是 HTTP/1.1．
+
+客户端的 `look-name` 应当填证书覆盖的域名．网站无法连接时，访问者收到 `502`．
 
 **`mtu` / `window` / `policy`**: `integer` / `string` / `string`
 
