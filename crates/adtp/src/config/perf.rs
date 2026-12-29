@@ -33,7 +33,6 @@ pub struct AdtpPerf {
     pub stream_window: usize,
     pub fec_max_window: u8,
     pub replay_window_packets: usize,
-    pub slab_pool_bytes: usize,
     #[serde(skip)]
     explicit_mask: u8,
 }
@@ -47,7 +46,6 @@ impl PartialEq for AdtpPerf {
             && self.stream_window == other.stream_window
             && self.fec_max_window == other.fec_max_window
             && self.replay_window_packets == other.replay_window_packets
-            && self.slab_pool_bytes == other.slab_pool_bytes
     }
 }
 
@@ -68,7 +66,6 @@ impl<'de> Deserialize<'de> for AdtpPerf {
             stream_window: Option<usize>,
             fec_max_window: Option<u8>,
             replay_window_packets: Option<usize>,
-            slab_pool_bytes: Option<usize>,
         }
 
         let w = AdtpPerfWire::deserialize(deserializer)?;
@@ -105,10 +102,6 @@ impl<'de> Deserialize<'de> for AdtpPerf {
             out.replay_window_packets = v;
             mask |= 1 << 6;
         }
-        if let Some(v) = w.slab_pool_bytes {
-            out.slab_pool_bytes = v;
-            mask |= 1 << 7;
-        }
         out.explicit_mask = mask;
         Ok(out)
     }
@@ -125,7 +118,6 @@ impl AdtpPerf {
                 stream_window: 256 * 1024,
                 fec_max_window: 16,
                 replay_window_packets: 512,
-                slab_pool_bytes: 512 * 1024,
                 explicit_mask: 0,
             },
             PerfProfile::Balanced => Self {
@@ -136,7 +128,6 @@ impl AdtpPerf {
                 stream_window: 1024 * 1024,
                 fec_max_window: 32,
                 replay_window_packets: 2048,
-                slab_pool_bytes: 2 * 1024 * 1024,
                 explicit_mask: 0,
             },
             PerfProfile::MaxThroughput => Self {
@@ -147,7 +138,6 @@ impl AdtpPerf {
                 stream_window: 4 * 1024 * 1024,
                 fec_max_window: 64,
                 replay_window_packets: 4096,
-                slab_pool_bytes: 8 * 1024 * 1024,
                 explicit_mask: 0,
             },
         }
@@ -177,9 +167,6 @@ impl AdtpPerf {
             }
             if (mask & (1 << 6)) != 0 {
                 self.replay_window_packets = saved.replay_window_packets;
-            }
-            if (mask & (1 << 7)) != 0 {
-                self.slab_pool_bytes = saved.slab_pool_bytes;
             }
         } else {
             if (mask & (1 << 1)) == 0 {
@@ -215,11 +202,6 @@ impl AdtpPerf {
         if self.replay_window_packets < 64 {
             return Err(AdtpError::InvalidConfig(
                 "perf.replay_window_packets must be at least 64".into(),
-            ));
-        }
-        if self.slab_pool_bytes == 0 {
-            return Err(AdtpError::InvalidConfig(
-                "perf.slab_pool_bytes must be greater than 0".into(),
             ));
         }
         Ok(())

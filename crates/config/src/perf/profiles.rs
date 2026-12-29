@@ -40,7 +40,6 @@ pub(super) struct ProfileDefaults {
     pub(super) adtp_stream_window_kb: usize,
     pub(super) adtp_fec_max_window: u8,
     pub(super) adtp_replay_window: usize,
-    pub(super) adtp_slab_pool_kb: usize,
 }
 
 impl ProfileDefaults {
@@ -86,7 +85,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 256,
                 adtp_fec_max_window: 16,
                 adtp_replay_window: 512,
-                adtp_slab_pool_kb: 512,
             },
             PerfProfile::LowCompute => Self {
                 ip_matcher: ResolvedIpMatcher::BinarySearch,
@@ -128,7 +126,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 256,
                 adtp_fec_max_window: 16,
                 adtp_replay_window: 512,
-                adtp_slab_pool_kb: 512,
             },
             PerfProfile::ClientLite => Self {
                 ip_matcher: ResolvedIpMatcher::BinarySearch,
@@ -170,7 +167,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 256,
                 adtp_fec_max_window: 16,
                 adtp_replay_window: 512,
-                adtp_slab_pool_kb: 512,
             },
             PerfProfile::Client => Self {
                 ip_matcher: ResolvedIpMatcher::BinarySearch,
@@ -212,7 +208,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 1024,
                 adtp_fec_max_window: 32,
                 adtp_replay_window: 2048,
-                adtp_slab_pool_kb: 2048,
             },
             PerfProfile::ClientHeavy => Self {
                 ip_matcher: ResolvedIpMatcher::Dir24_8,
@@ -254,7 +249,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 4096,
                 adtp_fec_max_window: 64,
                 adtp_replay_window: 4096,
-                adtp_slab_pool_kb: 8192,
             },
             PerfProfile::ServerLite => Self {
                 ip_matcher: ResolvedIpMatcher::BinarySearch,
@@ -296,7 +290,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 256,
                 adtp_fec_max_window: 16,
                 adtp_replay_window: 512,
-                adtp_slab_pool_kb: 512,
             },
             PerfProfile::Server => Self {
                 ip_matcher: ResolvedIpMatcher::Dir24_8,
@@ -338,7 +331,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 1024,
                 adtp_fec_max_window: 32,
                 adtp_replay_window: 2048,
-                adtp_slab_pool_kb: 2048,
             },
             PerfProfile::ServerHeavy => Self {
                 ip_matcher: ResolvedIpMatcher::Dir24_8,
@@ -380,7 +372,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 4096,
                 adtp_fec_max_window: 64,
                 adtp_replay_window: 4096,
-                adtp_slab_pool_kb: 8192,
             },
             PerfProfile::MaxThroughput => Self {
                 ip_matcher: ResolvedIpMatcher::Dir24_8,
@@ -422,7 +413,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 4096,
                 adtp_fec_max_window: 64,
                 adtp_replay_window: 4096,
-                adtp_slab_pool_kb: 8192,
             },
             PerfProfile::Dynamic => Self {
                 ip_matcher: ResolvedIpMatcher::BinarySearch,
@@ -464,7 +454,6 @@ impl ProfileDefaults {
                 adtp_stream_window_kb: 1024,
                 adtp_fec_max_window: 32,
                 adtp_replay_window: 2048,
-                adtp_slab_pool_kb: 2048,
             },
         }
     }

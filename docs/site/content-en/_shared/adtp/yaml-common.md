@@ -1,5 +1,5 @@
 mode: fec                             # fec | retransmit. Default: fec
-dial: 0                               # -100 less loss, 100 more speed, fec only. Default: 0
+dial: 0                               # Negative sends more repairs, positive fewer. -100 to 100, only with fec. Default: 0
 startup: normal                       # conservative | normal | aggressive | insane. Default: normal
 startup-overrides:                    # Replaces single values of the preset, here those of normal
   initial-cwnd-kib: 64                # 6-1024
@@ -26,25 +26,21 @@ fec:                                  # Only with mode: fec
 #   rx-warm-start: true               # Use the receive history as a hint. Default: true
 #   ml-startup: false                 # Not with startup-overrides. Default: false
 #   up-bps: 13107200                  # Bytes per second, for brutal*. Default: 13107200
-#   down-bps: 26214400                # Bytes per second, for brutal*. Default: 26214400
 #   guard-delay-ms: 45                # For brutal-guarded, 1-5000. Default: 45
 max-rate-bps: 0                       # Ceiling of the sending rate in bytes per second, 0 is none. Default: 0
 mtu:                                  # Packet size of ADTP
   initial: 1380                       # At least 1200. Default: 1380
   max: 1460                           # Up to 9000. Default: 1460
 max-streams: 256                      # Streams per connection. Default: 256
-max-datagram-size: 1200               # Bytes. Default: 1200
 keepalive-interval-sec: 15            # 5-120. Default: 15
 idle-timeout-sec: 120                 # At least keepalive-interval-sec. Default: 120
 path-cache-capacity: 256              # Remembered peers, 0 turns it off. Default: 256
 path-cache-ttl-secs: 1800             # Default: 1800
-algo-switch-caps: 7                   # Bit mask of algorithms to negotiate. Default: 7
 # perf:                               # Memory of this node. Default: the global perf
 #   profile: balanced                 # low-memory | balanced | max-throughput
 #   conn-window: 4194304              # Bytes, at least 65536
 #   stream-window: 1048576            # Bytes, 16384 to conn-window
 #   fec-max-window: 32                # 1-64
 #   replay-window-packets: 2048       # At least 64
-#   slab-pool-bytes: 2097152          # Bytes
 #   gf256-fec: auto                   # auto | scalar | simd
 #   checksum: auto                    # auto | scalar | simd

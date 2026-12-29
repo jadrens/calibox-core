@@ -74,7 +74,6 @@ perf:
   # adtp-stream-window-kb: profile           # 流的接收窗口，16-65536．默认：profile
   # adtp-fec-max-window: profile             # 1-64．默认：profile
   # adtp-replay-window: profile              # 包数，64-65536．默认：profile
-  # adtp-slab-pool-kb: profile               # 0-65536．0：关闭．默认：profile
 ```
 
 调整匹配器、缓冲区、缓存、线程和套接字．所有字段均可选．
@@ -276,10 +275,6 @@ ADTP FEC 数据分片窗口的上限．取值范围为 `1–64`．默认为 `pro
 **`adtp-replay-window`**: `integer`
 
 ADTP 抗重放滑动窗口的大小．取值范围为 `64–65536` 包．默认为 `profile`．
-
-**`adtp-slab-pool-kb`**: `integer`
-
-ADTP slab 缓冲池的内存上限．取值范围为 `0–65536` KiB，`0` 表示禁用．默认为 `profile`．
 
 ## `perf.route`
 
@@ -504,4 +499,3 @@ perf:
 | `adtp-stream-window-kb` | `256` | `256` | `256` | `1024` | `4096` | `256` | `1024` | `4096` | `4096` | `1024` |
 | `adtp-fec-max-window` | `16` | `16` | `16` | `32` | `64` | `16` | `32` | `64` | `64` | `32` |
 | `adtp-replay-window` | `512` | `512` | `512` | `2048` | `4096` | `512` | `2048` | `4096` | `4096` | `2048` |
-| `adtp-slab-pool-kb` | `512` | `512` | `512` | `2048` | `8192` | `512` | `2048` | `8192` | `8192` | `2048` |

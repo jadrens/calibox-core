@@ -140,15 +140,20 @@ fn client_and_server_config_validation() {
     retx_server.congestion.algo = CcAlgo::Bbr3;
     assert!(retx_server.validate().is_ok());
 
+    // The client chooses the mode, so a server may have the options for both.
     let fec_server = ServerConfig {
         mode: AdtpMode::Fec,
+        startup_overrides: StartupOverrides {
+            retx_stall_rounds: Some(5),
+            ..Default::default()
+        },
         congestion: CongestionConfig {
             algo: CcAlgo::Bbr3,
             ..Default::default()
         },
         ..Default::default()
     };
-    assert!(fec_server.validate().is_err());
+    assert!(fec_server.validate().is_ok());
 }
 
 #[test]
@@ -314,21 +319,6 @@ fn obfs_password_belongs_to_adtp_udp_obfs() {
         assert_eq!(client.validate().is_ok(), ok, "{carrier:?} {password:?}");
         assert_eq!(server.validate().is_ok(), ok, "{carrier:?} {password:?}");
     }
-}
-
-#[test]
-fn perf_rejects_zero_slab_pool_bytes() {
-    let mut perf = AdtpPerf::default();
-    perf.slab_pool_bytes = 0;
-    assert!(perf.validate().is_err());
-
-    let mut client = ClientConfig::default();
-    client.perf.slab_pool_bytes = 0;
-    assert!(client.validate().is_err());
-
-    let mut server = ServerConfig::default();
-    server.perf.slab_pool_bytes = 0;
-    assert!(server.validate().is_err());
 }
 
 #[test]

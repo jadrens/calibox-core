@@ -6,7 +6,7 @@
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, FecPolicy};
+use crate::config::{AdtpMode, CipherSuite};
 use crate::crypto::{
     ADTP_SHORT_VER, AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, blake3_mac16,
     decode_pn_u32,
@@ -370,15 +370,9 @@ pub fn find_ext(tlvs: &[ExtTlv], ty: u16) -> Option<&[u8]> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    pub fec_policy: FecPolicy,
-    pub fec_max_window: u8,
-    pub cc_algos: Vec<CcAlgo>,
-    pub max_datagram_size: u16,
     pub max_streams: u64,
     pub max_data: u64,
     pub max_stream_data: u64,
-    pub idle_timeout_sec: u16,
-    pub algo_switch_caps: u8,
     pub cipher_suites: Vec<u8>,
     pub mode: AdtpMode,
     pub dial: i8,
@@ -391,15 +385,9 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            fec_policy: FecPolicy::Auto,
-            fec_max_window: 32,
-            cc_algos: vec![CcAlgo::Bbr3, CcAlgo::Copa],
-            max_datagram_size: 1200,
             max_streams: 256,
             max_data: 4 * 1024 * 1024,
             max_stream_data: 1024 * 1024,
-            idle_timeout_sec: 120,
-            algo_switch_caps: 0x07,
             cipher_suites: vec![0x00],
             mode: AdtpMode::Fec,
             dial: 0,
@@ -411,18 +399,9 @@ impl Default for Capabilities {
 
 impl Capabilities {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.fec_policy.as_u8());
-        out.push(self.fec_max_window);
-        out.push(self.cc_algos.len() as u8);
-        for a in &self.cc_algos {
-            out.push(a.as_u8());
-        }
-        out.extend_from_slice(&self.max_datagram_size.to_be_bytes());
         encode_varint(self.max_streams, out);
         encode_varint(self.max_data, out);
         encode_varint(self.max_stream_data, out);
-        out.extend_from_slice(&self.idle_timeout_sec.to_be_bytes());
-        out.push(self.algo_switch_caps);
         out.push(self.cipher_suites.len() as u8);
         out.extend_from_slice(&self.cipher_suites);
         out.push(self.mode.as_u8());
@@ -436,23 +415,9 @@ impl Capabilities {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut pos = 0;
-        let fec_policy = FecPolicy::from_u8(read_u8(buf, &mut pos)?)
-            .ok_or_else(|| AdtpError::Wire("invalid fec_policy".into()))?;
-        let fec_max_window = read_u8(buf, &mut pos)?;
-        let n_cc = read_u8(buf, &mut pos)? as usize;
-        let mut cc_algos = Vec::with_capacity(n_cc);
-        for _ in 0..n_cc {
-            let b = read_u8(buf, &mut pos)?;
-            if let Some(a) = CcAlgo::from_u8(b) {
-                cc_algos.push(a);
-            }
-        }
-        let max_datagram_size = read_u16(buf, &mut pos)?;
         let max_streams = read_varint_at(buf, &mut pos)?;
         let max_data = read_varint_at(buf, &mut pos)?;
         let max_stream_data = read_varint_at(buf, &mut pos)?;
-        let idle_timeout_sec = read_u16(buf, &mut pos)?;
-        let algo_switch_caps = read_u8(buf, &mut pos)?;
         let n_cs = read_u8(buf, &mut pos)? as usize;
         let cipher_suites = read_bytes(buf, &mut pos, n_cs)?.to_vec();
         let mode = if pos < buf.len() {
@@ -476,15 +441,9 @@ impl Capabilities {
             (1, 1)
         };
         Ok(Self {
-            fec_policy,
-            fec_max_window,
-            cc_algos,
-            max_datagram_size,
             max_streams,
             max_data,
             max_stream_data,
-            idle_timeout_sec,
-            algo_switch_caps,
             cipher_suites,
             mode,
             dial,

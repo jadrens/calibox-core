@@ -481,7 +481,6 @@ async fn run_link_scenario(
     } else {
         srv_cfg.congestion.algo = cc_algo;
         srv_cfg.congestion.up_bps = brutal_bps;
-        srv_cfg.congestion.down_bps = brutal_bps;
     }
 
     let mut cli_cfg = ClientConfig {
@@ -499,7 +498,6 @@ async fn run_link_scenario(
     } else {
         cli_cfg.congestion.algo = cc_algo;
         cli_cfg.congestion.up_bps = brutal_bps;
-        cli_cfg.congestion.down_bps = brutal_bps;
     }
 
     let listener = AdtpListener::with_carrier(srv_cfg, srv_carrier)?;

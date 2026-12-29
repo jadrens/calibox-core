@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig};
+use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, ServerConfig};
 use crate::crypto::ADTP_VERSION;
 use crate::error::Result;
 use crate::mux::AdtpStream;
@@ -232,19 +232,9 @@ pub(super) enum ConnCommand {
 
 pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
     Capabilities {
-        fec_policy: if cfg.mode.is_retransmit() {
-            FecPolicy::Off
-        } else {
-            cfg.fec.policy
-        },
-        fec_max_window: cfg.fec.max_window.min(cfg.perf.fec_max_window),
-        cc_algos: vec![cfg.congestion.algo, CcAlgo::Bbr3, CcAlgo::Copa],
-        max_datagram_size: cfg.max_datagram_size,
         max_streams: cfg.max_streams,
         max_data: cfg.perf.conn_window as u64,
         max_stream_data: cfg.perf.stream_window as u64,
-        idle_timeout_sec: cfg.idle_timeout_sec,
-        algo_switch_caps: cfg.algo_switch_caps,
         cipher_suites: cfg.cipher.preferred_list(),
         mode: cfg.mode,
         dial: cfg.dial,
@@ -258,19 +248,9 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
 
 pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) -> Capabilities {
     Capabilities {
-        fec_policy: if mode.is_retransmit() {
-            FecPolicy::Off
-        } else {
-            cfg.fec.policy
-        },
-        fec_max_window: cfg.fec.max_window.min(cfg.perf.fec_max_window),
-        cc_algos: vec![cfg.congestion.algo, CcAlgo::Bbr3, CcAlgo::Copa],
-        max_datagram_size: cfg.max_datagram_size,
         max_streams: cfg.max_streams,
         max_data: cfg.perf.conn_window as u64,
         max_stream_data: cfg.perf.stream_window as u64,
-        idle_timeout_sec: cfg.idle_timeout_sec,
-        algo_switch_caps: cfg.algo_switch_caps,
         cipher_suites: cfg.cipher.preferred_list(),
         mode,
         dial,

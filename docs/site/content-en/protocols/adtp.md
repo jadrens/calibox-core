@@ -300,7 +300,7 @@ After startup, `bbr3` slows down slightly at regular intervals. Loss that remain
 
 See [Configuration](#configuration) for all keys and bounds.
 
-The redundancy of datagrams follows from `dial`, the loss rate and the time between packets. With `dial: 0`, about 1% of the datagrams are still incomplete after 10 ms. Each step of 25 below that divides this share by ten, and each step above multiplies it by ten, up to 50%. Nothing is added while nothing is lost, and there are at most 2 repairs per packet. When burst or tail loss exceeds the repairs, the receiver reports what is missing with `FEC_FEEDBACK` (`0x0E`) and the sender adds it.
+The redundancy of datagrams follows from `dial`, the loss rate and the time between packets. Datagrams sent within 5 ms share their repairs. With `dial: 0`, about 1% of them still cannot be restored. Each step of 25 below that divides this share by ten, and each step above multiplies it by ten, up to 50%. The repairs at the end of stream data follow the same share. The first datagrams of a new connection come with repairs. After that, nothing is added while nothing is lost, unless `dial` is below `-25`. There are at most 2 repairs per packet. When burst or tail loss exceeds the repairs, the receiver reports what is missing with `FEC_FEEDBACK` (`0x0E`) and the sender adds it.
 
 ### Optional Multi-Socket & Port Hopping
 

@@ -4,14 +4,23 @@ The encryption method of ADTP. Default value is `none`, which avoids encrypting 
 
 **`mode`**: `string`
 
-How lost packets are recovered. Default value is `fec`. Available values:
-
-- `fec`: forward error correction.
-- `retransmit`: retransmission only.
+How lost packets are recovered. Available values: `fec` (forward error correction), `retransmit`. Default value is `fec`. The client decides, and the value of the server has no effect.
 
 **`dial`**: `integer`
 
-The balance between residual loss and throughput. Default value is `0`. The valid range is `-100 to 100`. Values `< 0` lower residual loss and repair UDP datagrams sooner, and values `> 0` favor throughput. A non-zero value is only valid in `fec` mode.
+Trades more repair packets for less waiting, or the other way round. Default value is `0`. The valid range is `-100–100`. Values other than `0` require `fec` mode. The client decides, and the value of the server has no effect.
+
+It sets the chance that the repairs sent at once are not enough. It applies to UDP datagrams and to the end of stream data, and does not change the rate of bulk transfers:
+
+| `dial` | Chance to fall short |
+| :---: | :---: |
+| `-50` | 0.01% |
+| `-25` | 0.1% |
+| `0` | 1% |
+| `25` | 10% |
+| `43` and above | 50% |
+
+A new connection does not know the loss of the path yet, so its first datagrams come with repairs. After that, a path without loss gets none with values above `-25`. Lower values always send them, so that even the first loss needs no waiting.
 
 **`startup`**: `string`
 
@@ -47,13 +56,13 @@ The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 
 **`congestion`**: `object`
 
-The congestion control settings. Optional. This option is only valid in `retransmit` mode. Fields:
+The congestion control settings. Optional. This option only applies to `retransmit` mode. A client in `fec` mode must not set it. A server may always set it for the clients that use `retransmit`. Fields:
 
 - `algo`: `auto`, `bbr3`, `copa`, `brutal-guarded` or `brutal`. Default value is `auto`.
 - `warm-start`: whether to warm start from the local send history. Default value is `true`.
 - `rx-warm-start`: whether to use the receive history of the reverse direction as a warm start hint. Default value is `true`.
 - `ml-startup`: whether an ML model selects the startup tier dynamically. Default value is `false`. It is only valid with `auto`/`bbr3`, and it disables `startup-overrides`.
-- `up-bps`, `down-bps`: the upload and download rates for `brutal` and `brutal-guarded`, in bytes per second. The defaults are `13107200` and `26214400`, which is 100 and 200 Mbps in 1024-based units.
+- `up-bps`: the rate at which this end sends with `brutal` and `brutal-guarded`, in bytes per second. The client value controls upload and the server value controls download. Default value is `13107200`, which is 100 Mbps in 1024-based units.
 - `guard-delay-ms`: the valid range is `1–5000`. Default value is `45`.
 
 **`max-rate-bps`**: `integer`
@@ -70,10 +79,6 @@ The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`. `i
 
 The maximum number of concurrent streams per connection. Default value is `256`.
 
-**`max-datagram-size`**: `integer`
-
-The maximum datagram size. Default value is `1200`.
-
 **`keepalive-interval-sec` / `idle-timeout-sec`**: `integer`
 
 The keepalive interval and the idle timeout, in seconds. The defaults are `15` and `120`. The interval is `5–120`, and the timeout cannot be shorter than the interval.
@@ -81,10 +86,6 @@ The keepalive interval and the idle timeout, in seconds. The defaults are `15` a
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `integer`
 
 The capacity and TTL of the path profile cache, which is keyed by peer IP. The TTL is in seconds. The defaults are `256` and `1800`. A capacity of `0` turns the cache off. FEC profiles expire after the TTL.
-
-**`algo-switch-caps`**: `integer`
-
-The capability bitmask for dynamic algorithm negotiation. Default value is `7`.
 
 **`perf`**: `object`
 
@@ -95,5 +96,4 @@ Window and memory settings for this node only. Optional. Omitted keys follow the
 - `stream-window`: the stream window in bytes, at least `16384` and no larger than `conn-window`. The presets use 256 KiB, 1 MiB and 4 MiB.
 - `fec-max-window`: the largest FEC window, `1–64`. The presets use `16`, `32` and `64`.
 - `replay-window-packets`: the anti-replay window in packets, at least `64`. The presets use `512`, `2048` and `4096`.
-- `slab-pool-bytes`: the memory pool in bytes. The presets use 512 KiB, 2 MiB and 8 MiB.
 - `gf256-fec` and `checksum`: the SIMD choice. Available values: `auto`, `scalar`, `simd`.

@@ -1796,25 +1796,6 @@ route: ['MATCH,DIRECT']
         assert!(msg.contains("bad-adtp-node"), "{msg}");
     }
 
-    // Zero slab-pool-bytes must be rejected.
-    let err = parse(
-        r#"
-inbounds:
-  - name: zero-slab
-    type: vless
-    listen: '0.0.0.0:8443'
-    transport:
-      type: adtp-udp
-      config:
-        perf:
-          slab-pool-bytes: 0
-route: ['MATCH,DIRECT']
-"#,
-    )
-    .err()
-    .expect("expected zero slab-pool-bytes error");
-    assert!(format!("{err:#}").contains("slab-pool-bytes"), "{err:#}");
-
     // Unknown field, wrong type, invalid profile, and boundary violations must be rejected.
     for bad_obj in [
         "unknown-field: 1",

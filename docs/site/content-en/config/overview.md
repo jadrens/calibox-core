@@ -181,7 +181,6 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   adtp-stream-window-kb: profile              # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window)
 #   adtp-fec-max-window: profile                # Default ADTP FEC data shard window cap (1..=64)
 #   adtp-replay-window: profile                 # Default ADTP anti-replay sliding window (packets, 64..=65536)
-#   adtp-slab-pool-kb: profile                  # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables)
 
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases; resolved relative to this file (default .)
@@ -337,7 +336,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
     #     mode: fec                             # Default transport mode: fec (default, forward error correction) | retransmit (retransmission only, zero FEC overhead)
-    #     dial: 0                               # FEC utility dial (-100..=100, default 0; non-zero only with mode: fec; <0 lowers residual loss, >0 favors throughput)
+    #     dial: 0                               # Amount of repairs (-100..=100, default 0; negative sends more and waits less, positive sends fewer; only with mode: fec; the client decides)
     #     startup: normal                       # Per-sender startup preset: conservative | normal (default) | aggressive | insane (client controls upload, server controls download)
     #     # startup-overrides:                  # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
     #     #   # --- Common (2 fields, FEC & Retransmit) ---
@@ -366,7 +365,6 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   rx-warm-start: true               # Enable reverse receive-history warm-start hint (default true)
     #     #   ml-startup: false                 # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
     #     #   up-bps: 13107200                  # brutal / brutal-guarded target send rate (bytes/s, default 13107200, about 100 Mbps)
-    #     #   down-bps: 26214400                # brutal / brutal-guarded target receive rate (bytes/s, default 26214400, about 200 Mbps)
     #     #   guard-delay-ms: 45                # brutal-guarded queuing-delay guard in ms (1..=5000, default 45)
     #     max-rate-bps: 0                       # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
     #     mtu:                                  # ADTP packet MTU budget
@@ -380,12 +378,9 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   stream-window: 1048576            # Per-stream receive window in bytes (>= 16384 and <= conn-window, balanced default 1048576)
     #     #   fec-max-window: 32                # FEC window upper bound (1..=64, balanced default 32)
     #     #   replay-window-packets: 2048       # Data packet anti-replay sliding window in packets (>= 64, balanced default 2048)
-    #     #   slab-pool-bytes: 2097152          # Packet buffer pool size cap in bytes (balanced default 2097152)
     #     max-streams: 256                      # Max concurrent multiplexed streams per connection (>= 1, default 256)
-    #     max-datagram-size: 1200               # Max payload bytes per datagram (default 1200)
     #     keepalive-interval-sec: 15            # Keepalive probe interval in seconds (5..=120, default 15)
     #     idle-timeout-sec: 120                 # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)
-    #     algo-switch-caps: 7                   # Dynamic algorithm negotiation capability bitmask (default 7)
     #     path-cache-capacity: 256              # Capacity of the per-peer-IP path history profile cache (0 disables, default 256)
     #     path-cache-ttl-secs: 1800             # Path history profile cache TTL in seconds (default 1800)
 
@@ -723,7 +718,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
   #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp [requires root]
-  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps)
+  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
@@ -837,7 +832,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
   #   #     send-earlydata: true                # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
-  #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
+  #   #     dial: 0                             # Amount of repairs (-100..=100, default 0; negative sends more and waits less, positive sends fewer; only with mode: fec; the client decides)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
   #   #     # startup-overrides:                # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
   #   #     #   # --- Common (2 fields, FEC & Retransmit) ---
@@ -866,21 +861,18 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   rx-warm-start: true             # Enable reverse receive-history warm-start hint (default true)
   #   #     #   ml-startup: false               # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded send rate (B/s, default 13107200)
-  #   #     #   down-bps: 26214400              # brutal / brutal-guarded receive rate (B/s, default 26214400)
   #   #     #   guard-delay-ms: 45              # brutal-guarded latency guard in ms (1..=5000, default 45)
   #   #     max-rate-bps: 0                     # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
   #   #     mtu: { initial: 1380, max: 1460 }   # Initial MTU (default 1380) and max MTU (default 1460, range 1200..=9000)
-  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [optional] Per-node, per-field override of global perf
+  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048 } # [optional] Per-node, per-field override of global perf
   #   #     max-streams: 256                    # Max concurrent streams per ADTP connection (>= 1, default 256)
   #   #     max-pool-connections: 1             # Concurrent connections in the client's underlying ADTP connection pool (>= 1, default 1)
   #   #     sockets: 1                          # Concurrent local carrier sockets per connection (1..=8, udp and ftcp, default 1)
   #   #     hop-interval-sec: 0                 # Port-hopping interval in seconds (0 off, or 5..=3600, default 0; udp and ftcp)
   #   #     # hop-ports: '8443,20000-20100'     # [optional] Destination port set (requires hop-interval-sec >= 5 or sockets > 1)
-  #   #     max-datagram-size: 1200             # Max payload bytes per datagram (default 1200)
   #   #     keepalive-interval-sec: 15          # Keepalive interval in seconds (5..=120, default 15)
   #   #     idle-timeout-sec: 120               # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)
   #   #     handshake-timeout-ms: 5000          # Handshake timeout in ms (>= 100, default 5000)
-  #   #     algo-switch-caps: 7                 # Bitmask of dynamic algorithm negotiation capabilities (default 7)
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
 

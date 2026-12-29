@@ -74,7 +74,6 @@ perf:
   # adtp-stream-window-kb: profile           # Receive window of a stream, 16-65536. Default: profile
   # adtp-fec-max-window: profile             # 1-64. Default: profile
   # adtp-replay-window: profile              # Packets, 64-65536. Default: profile
-  # adtp-slab-pool-kb: profile               # 0-65536. 0: off. Default: profile
 ```
 
 Settings for lookup tables, buffers, caches, threads and sockets. All fields are optional.
@@ -276,10 +275,6 @@ The maximum window of FEC data shards. The valid range is `1–64`. Default valu
 **`adtp-replay-window`**: `integer`
 
 The size of the anti-replay sliding window, in packets. The valid range is `64–65536`. Default value is `profile`.
-
-**`adtp-slab-pool-kb`**: `integer`
-
-The memory budget of the ADTP slab buffer pool, in KiB. The valid range is `0–65536`. `0` disables the pool. Default value is `profile`.
 
 ## `perf.route`
 
@@ -504,4 +499,3 @@ The following values are the same on all profiles and are not listed in the tabl
 | `adtp-stream-window-kb` | `256` | `256` | `256` | `1024` | `4096` | `256` | `1024` | `4096` | `4096` | `1024` |
 | `adtp-fec-max-window` | `16` | `16` | `16` | `32` | `64` | `16` | `32` | `64` | `64` | `32` |
 | `adtp-replay-window` | `512` | `512` | `512` | `2048` | `4096` | `512` | `2048` | `4096` | `4096` | `2048` |
-| `adtp-slab-pool-kb` | `512` | `512` | `512` | `2048` | `8192` | `512` | `2048` | `8192` | `8192` | `2048` |

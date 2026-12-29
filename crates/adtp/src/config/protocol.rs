@@ -296,10 +296,8 @@ pub struct CongestionConfig {
     pub warm_start: bool,
     /// Allow a conservative reverse-direction hint when no send history exists.
     pub rx_warm_start: bool,
-    /// Target uplink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
+    /// Rate at which this end sends with `brutal` / `brutal-guarded`, in bytes/sec.
     pub up_bps: u64,
-    /// Target downlink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
-    pub down_bps: u64,
     /// Queueing delay guardrail threshold in ms for `brutal-guarded`.
     pub guard_delay_ms: u16,
 }
@@ -311,8 +309,7 @@ impl Default for CongestionConfig {
             ml_startup: false,
             warm_start: true,
             rx_warm_start: true,
-            up_bps: 100 * 131_072,   // 100 Mbps (1024-based)
-            down_bps: 200 * 131_072, // 200 Mbps
+            up_bps: 100 * 131_072, // 100 Mbps (1024-based)
             guard_delay_ms: 45,
         }
     }
@@ -325,11 +322,9 @@ impl CongestionConfig {
                 "ml-startup requires auto or bbr3".into(),
             ));
         }
-        if matches!(self.algo, CcAlgo::Brutal | CcAlgo::BrutalGuarded)
-            && (self.up_bps == 0 || self.down_bps == 0)
-        {
+        if matches!(self.algo, CcAlgo::Brutal | CcAlgo::BrutalGuarded) && self.up_bps == 0 {
             return Err(AdtpError::InvalidConfig(
-                "brutal / brutal-guarded requires non-zero up_bps and down_bps".into(),
+                "brutal / brutal-guarded requires a non-zero up_bps".into(),
             ));
         }
         if self.guard_delay_ms == 0 || self.guard_delay_ms > 5_000 {

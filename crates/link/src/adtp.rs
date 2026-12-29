@@ -45,7 +45,6 @@ pub fn perf(perf: ResolvedPerf) -> AdtpPerf {
     adtp.stream_window = perf.adtp_stream_window_bytes;
     adtp.fec_max_window = perf.adtp_fec_max_window;
     adtp.replay_window_packets = perf.adtp_replay_window;
-    adtp.slab_pool_bytes = perf.adtp_slab_pool_bytes;
     adtp
 }
 
@@ -429,7 +428,6 @@ mod tests {
             adtp_stream_window_kb: calibox_config::ProfileOr::Set(2048),
             adtp_fec_max_window: calibox_config::ProfileOr::Set(48),
             adtp_replay_window: calibox_config::ProfileOr::Set(4096),
-            adtp_slab_pool_kb: calibox_config::ProfileOr::Set(1024),
             ..Default::default()
         };
         let resolved = cfg.resolve();
@@ -438,7 +436,6 @@ mod tests {
         assert_eq!(global_adtp.stream_window, 2048 * 1024);
         assert_eq!(global_adtp.fec_max_window, 48);
         assert_eq!(global_adtp.replay_window_packets, 4096);
-        assert_eq!(global_adtp.slab_pool_bytes, 1024 * 1024);
 
         // Node omitting perf inherits all global ADTP tuning parameters.
         let mut inherited = calibox_adtp::AdtpPerf::default();

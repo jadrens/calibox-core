@@ -1,5 +1,5 @@
 mode: fec                             # fec | retransmit．默认：fec
-dial: 0                               # -100 减少丢包，100 提高速度，仅用于 fec．默认：0
+dial: 0                               # 负值多发修复包，正值少发，-100 至 100，仅用于 fec．默认：0
 startup: normal                       # conservative | normal | aggressive | insane．默认：normal
 startup-overrides:                    # 单独覆盖档位中的参数，此处为 normal 的值
   initial-cwnd-kib: 64                # 6-1024
@@ -26,25 +26,21 @@ fec:                                  # 仅用于 mode: fec
 #   rx-warm-start: true               # 参考接收历史．默认：true
 #   ml-startup: false                 # 不能与 startup-overrides 同用．默认：false
 #   up-bps: 13107200                  # 字节每秒，用于 brutal*．默认：13107200
-#   down-bps: 26214400                # 字节每秒，用于 brutal*．默认：26214400
 #   guard-delay-ms: 45                # 用于 brutal-guarded，1-5000．默认：45
 max-rate-bps: 0                       # 发送速率上限，字节每秒，0 表示不限制．默认：0
 mtu:                                  # ADTP 的包长
   initial: 1380                       # 至少 1200．默认：1380
   max: 1460                           # 最大 9000．默认：1460
 max-streams: 256                      # 每个连接的流数．默认：256
-max-datagram-size: 1200               # 字节．默认：1200
 keepalive-interval-sec: 15            # 5-120．默认：15
 idle-timeout-sec: 120                 # 不小于 keepalive-interval-sec．默认：120
 path-cache-capacity: 256              # 记住的对端数，0 表示关闭．默认：256
 path-cache-ttl-secs: 1800             # 默认：1800
-algo-switch-caps: 7                   # 可协商算法的位掩码．默认：7
 # perf:                               # 本节点的内存设置．默认：全局 perf
 #   profile: balanced                 # low-memory | balanced | max-throughput
 #   conn-window: 4194304              # 字节，至少 65536
 #   stream-window: 1048576            # 字节，16384 至 conn-window
 #   fec-max-window: 32                # 1-64
 #   replay-window-packets: 2048       # 至少 64
-#   slab-pool-bytes: 2097152          # 字节
 #   gf256-fec: auto                   # auto | scalar | simd
 #   checksum: auto                    # auto | scalar | simd

@@ -144,7 +144,8 @@ impl StartupOverrides {
     pub(super) fn validate(
         &self,
         tier: Startup,
-        mode: AdtpMode,
+        // None for a server, whose clients choose it.
+        mode: Option<AdtpMode>,
         cc: CongestionConfig,
     ) -> Result<()> {
         if self.is_empty() {
@@ -161,7 +162,7 @@ impl StartupOverrides {
                 if let Some(value) = self.$field {
                     let key = stringify!($field).replace('_', "-");
                     $(
-                        if mode != AdtpMode::$mode {
+                        if mode.is_some_and(|m| m != AdtpMode::$mode) {
                             return Err(AdtpError::InvalidConfig(
                                 format!("startup-overrides.{key} requires {} mode", stringify!($mode)),
                             ));
@@ -188,12 +189,12 @@ impl StartupOverrides {
         check!(retx_progress_percent, 101..=200, Retransmit);
         check!(retx_stall_rounds, 1..=32, Retransmit);
         check!(retx_flight_limit_percent, 0..=800, Retransmit);
-        if mode != AdtpMode::Retransmit && self.retx_early_brake.is_some() {
+        if mode == Some(AdtpMode::Fec) && self.retx_early_brake.is_some() {
             return Err(AdtpError::InvalidConfig(
                 "startup-overrides.retx-early-brake requires retransmit mode".into(),
             ));
         }
-        if mode == AdtpMode::Retransmit && self.warm_cap(tier) < self.initial_cwnd(tier) {
+        if mode != Some(AdtpMode::Fec) && self.warm_cap(tier) < self.initial_cwnd(tier) {
             return Err(AdtpError::InvalidConfig(
                 "startup-overrides.warm-cap-kib must cover the initial congestion window".into(),
             ));
