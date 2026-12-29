@@ -27,7 +27,7 @@ Download speed of one connection (Mbit/s):
 - At 30% loss, the speed of ADTP varies more: 74–83 Mbit/s over UDP, against 73–77 for tsubasa, and 74–86 over Fake-TCP, against 83–86.
 - At 30% loss, the response time of a 64 KiB file varies less with ADTP: 143–156 ms over Fake-TCP, against 151–198 ms for tsubasa.
 
-Known issue: with 300 Mbit/s available and 10% loss or more, ADTP in alpha-v0.1.1 gets much slower in some rounds, down to less than 20 Mbit/s ([test](https://github.com/jadrens/calibox-core/actions/runs/52503806478)).
+Known issue: with 300 Mbit/s available and 10% loss or more, ADTP in alpha-v0.1.1 gets much slower in some rounds, down to less than 20 Mbit/s. alpha-v0.1.2 fixes it ([test](https://github.com/jadrens/calibox-core/actions/runs/52503806478)).
 
 Forwarded UDP data, 200 packets of 500 bytes per second, with tsubasa in its TUN mode:
 

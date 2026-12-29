@@ -346,6 +346,8 @@ dependencies = [
  "blake3",
  "bytes",
  "calibox-chrome-quic",
+ "calibox-cover-site",
+ "calibox-reality",
  "calibox-transport",
  "calibox-windows",
  "chacha20 0.9.1",
@@ -367,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "calibox-anytls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -431,6 +433,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-cover-site"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "calibox-transport",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "shaped-rustls",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xray-h3",
+ "xray-h3-quinn",
+ "xray-quinn",
+]
+
+[[package]]
 name = "calibox-dirtls"
 version = "0.1.0"
 dependencies = [
@@ -443,6 +467,7 @@ dependencies = [
  "blake3",
  "bytes",
  "calibox-adtp",
+ "calibox-cover-site",
  "calibox-link",
  "calibox-reality",
  "calibox-transport",

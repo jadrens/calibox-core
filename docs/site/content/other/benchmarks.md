@@ -27,7 +27,7 @@ sidebar_position: 2
 - 30% 丢包时，ADTP 的速度波动更大：UDP 各轮为 74–83 Mbit/s，tsubasa 为 73–77；Fake-TCP 为 74–86，tsubasa 为 83–86．
 - 30% 丢包时，64 KiB 小文件的响应时间是 ADTP 更稳定：Fake-TCP 为 143–156 ms，tsubasa 为 151–198 ms．
 
-已知问题：可用带宽为 300 Mbit/s、丢包达到 10% 时，alpha-v0.1.1 的 ADTP 有些轮次会明显变慢，最慢的不到 20 Mbit/s（[测试](https://github.com/jadrens/calibox-core/actions/runs/52503806478)）．
+已知问题：可用带宽为 300 Mbit/s、丢包达到 10% 时，alpha-v0.1.1 的 ADTP 有些轮次会明显变慢，最慢的不到 20 Mbit/s，alpha-v0.1.2 已修复（[测试](https://github.com/jadrens/calibox-core/actions/runs/52503806478)）．
 
 转发 UDP 数据（每秒 200 个 500 字节的报文），tsubasa 使用 TUN 模式：
 
