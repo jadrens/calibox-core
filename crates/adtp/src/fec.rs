@@ -495,20 +495,23 @@ impl FecEncoder {
 
 /// Repairs per 10000 packets with datagrams that are sent every `gap`, so that at most a share of
 /// `risk` of them comes neither by itself nor by a repair soon after.
-pub fn datagram_redundancy(loss: &Loss, gap: Duration, risk: f64, max_window: u8) -> u16 {
-    /// Little against the time any path takes, but enough for packets that follow each other
-    /// closely to share repairs.
-    const SOON: Duration = Duration::from_millis(5);
+pub fn datagram_redundancy(
+    loss: &Loss,
+    gap: Duration,
+    risk: f64,
+    rtt: Duration,
+    max_window: u8,
+) -> u16 {
+    /// Wait for a repair if as many get lost as may fail. The rarer the loss, the longer the
+    /// wait may be, and the more packets share a repair.
+    const WAIT: f64 = 0.01;
     const MAX: usize = 20_000;
-    // Rounded, as `gap` is only about right.
-    let gap = gap.as_micros().max(1);
-    let packets = ((SOON.as_micros() + gap / 2) / gap) as usize;
+    // Far less than it takes to send it again.
+    let wait = (WAIT * risk / loss.rate()).min(rtt.as_secs_f64() / 4.0);
+    let packets = (wait / gap.as_secs_f64().max(1e-6)).round() as usize;
     let packets = packets.clamp(1, usize::from(max_window));
-    let mut repairs = pieces_to_send(packets, 0, loss.rate(), risk) - packets;
-    if loss.any() {
-        // A loss that nothing covers takes another round trip.
-        repairs = repairs.max(1);
-    }
+    // Even without a loss so far, the first one should not take another round trip.
+    let repairs = (pieces_to_send(packets, 0, loss.rate(), risk) - packets).max(1);
     (repairs * 10_000 / packets).min(MAX) as u16
 }
 
@@ -889,15 +892,18 @@ mod tests {
     #[test]
     fn repairs_for_datagrams_follow_loss_and_risk() {
         let ms = Duration::from_millis;
-        let mut loss = Loss::default();
-        (0..Loss::PACKETS).for_each(|_| loss.add(false));
-        assert_eq!(datagram_redundancy(&loss, ms(20), 0.01, 32), 0);
-        assert_eq!(datagram_redundancy(&loss, ms(20), 1e-6, 32), 10_000);
-        loss.add(true);
-        assert_eq!(datagram_redundancy(&loss, ms(20), 0.01, 32), 10_000);
-        // Ten packets within 5 ms share one.
-        let gap = Duration::from_micros(500);
-        assert_eq!(datagram_redundancy(&loss, gap, 0.01, 32), 1_000);
+        let share = |lost: usize, gap, risk| {
+            let mut loss = Loss::default();
+            (0..Loss::PACKETS).for_each(|n| loss.add(n < lost));
+            datagram_redundancy(&loss, gap, risk, ms(120), 32)
+        };
+        // Six packets within a quarter of the round trip share one, just in case.
+        assert_eq!(share(0, ms(5), 0.01), 1_666);
+        // The more get lost, the sooner a repair comes.
+        assert_eq!(share(5, ms(5), 0.01), 5_000);
+        assert_eq!(share(25, ms(5), 0.01), 10_000);
+        assert_eq!(share(102, ms(5), 0.01), 20_000);
+        assert!(share(5, ms(5), 0.1) < share(5, ms(5), 0.001));
     }
 
     fn packet(sn: u64) -> Vec<u8> {

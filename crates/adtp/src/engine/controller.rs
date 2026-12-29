@@ -108,7 +108,13 @@ impl ModeController {
         } = self
         {
             let risk = dial_risk(*dial);
-            let bps = datagram_redundancy(rate.loss(), fec_enc.gap(), risk, *fec_max_window);
+            let bps = datagram_redundancy(
+                rate.loss(),
+                fec_enc.gap(),
+                risk,
+                rate.min_rtt(),
+                *fec_max_window,
+            );
             if bps != *last_redundancy_bps {
                 *last_redundancy_bps = bps;
                 fec_enc.set_redundancy(bps);

@@ -20,7 +20,7 @@ It sets the chance that the repairs sent at once are not enough. It applies to U
 | `25` | 10% |
 | `43` and above | 50% |
 
-A new connection does not know the loss of the path yet, so its first datagrams come with repairs. After that, a path without loss gets none with values above `-25`. Lower values always send them, so that even the first loss needs no waiting.
+Datagrams get a few repairs even while nothing is lost, so that the first loss need not be sent again.
 
 **`startup`**: `string`
 
