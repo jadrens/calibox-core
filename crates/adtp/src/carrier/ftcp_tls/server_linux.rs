@@ -47,10 +47,10 @@ use super::veil::{
     TLS_RECORD_HDR_LEN, Veil,
 };
 use crate::carrier::ftcp::canonical;
-use crate::carrier::ftcp::segment::{ACK, Encoded, FIN, Header, PSH, RST, encode_raw, overhead};
+use crate::carrier::ftcp::device::{Inbound, Link, Outbound};
+use crate::carrier::ftcp::segment::{ACK, FIN, Header, PSH, RST, overhead};
 use crate::carrier::quic::Target;
-use crate::carrier::raw::send_batches;
-use crate::carrier::raw::sock::{RawPair, Received, RxBatch, default_route_probe, probe_route};
+use crate::carrier::raw::RawDevice;
 use crate::carrier::{CarrierFuture, PacketCarrier};
 use crate::config::CarrierOptions;
 use crate::engine_now_ms_fallback;
@@ -173,10 +173,7 @@ enum PeerEntry {
 
 struct ServerShared {
     local_addr: SocketAddr,
-    v4: Option<RawPair>,
-    v6: Option<RawPair>,
-    mtu_v4: u16,
-    mtu_v6: u16,
+    link: Link,
     bind: BindOptions,
     keyring: EchKeyRing,
     replay: Mutex<TlsReplayCache>,
@@ -184,32 +181,10 @@ struct ServerShared {
     peers: Mutex<HashMap<SocketAddr, PeerEntry>>,
     reap_notify: tokio::sync::Notify,
     ready_tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
-    bad_checksums: AtomicU64,
     aux_batch_errors: AtomicU64,
 }
 
 impl ServerShared {
-    fn pair(&self, dst: SocketAddr) -> io::Result<&RawPair> {
-        if dst.is_ipv6() { &self.v6 } else { &self.v4 }
-            .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    format!("raw TLS server on {} cannot reach {dst}", self.local_addr),
-                )
-            })
-    }
-
-    fn send_raw_now(
-        &self,
-        src_ip: IpAddr,
-        dst: SocketAddr,
-        segs: &[(Encoded, &[u8])],
-    ) -> io::Result<usize> {
-        let pair = self.pair(dst)?;
-        send_batches(segs, |batch| pair.try_send(src_ip, dst, batch))
-    }
-
     fn reap_expired_peers(&self, now: Instant) -> Option<Duration> {
         let mut peers = self.peers.lock().unwrap();
         let mut next_due: Option<Instant> = None;
@@ -253,26 +228,26 @@ impl ServerShared {
             let w2 = flow.window;
             flow.closing_fin_seq =
                 Some((fin_seq.wrapping_add(1), Instant::now() + CLOSING_DRAIN_WAIT));
-            (flow.local_ip, h1, w1, alert, h2, w2)
+            (h1, w1, alert, h2, w2)
         };
         self.reap_notify.notify_one();
-        let (local_ip, h1, w1, alert, h2, w2) = to_send;
+        let (h1, w1, alert, h2, w2) = to_send;
         let segs = [
-            (encode_raw(&h1, w1, &alert), &alert[..]),
-            (encode_raw(&h2, w2, &[]), &[][..]),
+            Outbound::stream(h1, w1, &alert),
+            Outbound::stream(h2, w2, &[]),
         ];
-        let _ = self.send_raw_now(local_ip, peer, &segs);
+        let _ = self.link.try_send(&segs);
     }
 
-    fn on_raw_segment(&self, batch: &RxBatch, seg: &Received) -> bool {
-        if seg.tcp.dst_port != self.local_addr.port() {
+    fn on_raw_segment(&self, seg: &Inbound) -> bool {
+        let Some(tcp) = seg.tcp else {
             return false;
-        }
+        };
         let src = canonical(seg.src);
-        let payload = batch.payload(seg);
+        let payload = &seg.payload;
 
         let mut delivered = Vec::new();
-        let mut replies: Vec<(IpAddr, Header, u16, Vec<u8>)> = Vec::new();
+        let mut replies: Vec<(Header, u16, Vec<u8>)> = Vec::new();
         let mut drop_peer = false;
         let mut notify_reap = false;
 
@@ -281,30 +256,28 @@ impl ServerShared {
             match peers.get_mut(&src) {
                 None => return false,
                 Some(PeerEntry::Pending(pending)) => {
-                    if !payload.is_empty() || seg.tcp.flags & (FIN | RST) != 0 {
+                    if !payload.is_empty() || tcp.flags & (FIN | RST) != 0 {
                         if pending.early_raw_segs.len() >= MAX_PENDING_RAW_SEGS {
                             pending.early_raw_segs.pop_front();
                         }
-                        pending.early_raw_segs.push_back((
-                            seg.tcp.seq,
-                            seg.tcp.flags,
-                            Bytes::copy_from_slice(payload),
-                        ));
+                        pending
+                            .early_raw_segs
+                            .push_back((tcp.seq, tcp.flags, payload.clone()));
                     }
                     return false;
                 }
                 Some(PeerEntry::Adopted(flow)) => {
                     flow.last_seen = Instant::now();
-                    if seg.tcp.flags & RST != 0 {
-                        if seq_in_window(seg.tcp.seq, flow.rcv_nxt, 1 << 20) {
+                    if tcp.flags & RST != 0 {
+                        if seq_in_window(tcp.seq, flow.rcv_nxt, 1 << 20) {
                             drop_peer = true;
                         }
                     } else {
-                        let seg_end = seg.tcp.seq.wrapping_add(payload.len() as u32);
+                        let seg_end = tcp.seq.wrapping_add(payload.len() as u32);
                         let mut saw_close = false;
                         if !payload.is_empty() && seq_gt(seg_end, flow.rcv_nxt) {
-                            let slice = if seq_lt(seg.tcp.seq, flow.rcv_nxt) {
-                                let trim = flow.rcv_nxt.wrapping_sub(seg.tcp.seq) as usize;
+                            let slice = if seq_lt(tcp.seq, flow.rcv_nxt) {
+                                let trim = flow.rcv_nxt.wrapping_sub(tcp.seq) as usize;
                                 &payload[trim.min(payload.len())..]
                             } else {
                                 payload
@@ -318,7 +291,7 @@ impl ServerShared {
                             saw_close = flow.feed_stream_bytes(slice, &mut delivered);
                         }
 
-                        let peer_fin = seg.tcp.flags & FIN != 0;
+                        let peer_fin = tcp.flags & FIN != 0;
                         if peer_fin {
                             let fin_end = seg_end.wrapping_add(1);
                             if seq_gt(fin_end, flow.rcv_nxt) {
@@ -337,8 +310,8 @@ impl ServerShared {
                                 let w1 = flow.window;
                                 let h2 = flow.next_header(fin_seq, ack, FIN | ACK);
                                 let w2 = flow.window;
-                                replies.push((flow.local_ip, h1, w1, alert.to_vec()));
-                                replies.push((flow.local_ip, h2, w2, Vec::new()));
+                                replies.push((h1, w1, alert.to_vec()));
+                                replies.push((h2, w2, Vec::new()));
                                 flow.closing_fin_seq = Some((
                                     fin_seq.wrapping_add(1),
                                     Instant::now() + CLOSING_DRAIN_WAIT,
@@ -349,7 +322,7 @@ impl ServerShared {
                                 let ack = flow.rcv_nxt;
                                 let h = flow.next_header(snd, ack, ACK);
                                 let w = flow.window;
-                                replies.push((flow.local_ip, h, w, Vec::new()));
+                                replies.push((h, w, Vec::new()));
                             }
                         }
                     }
@@ -368,12 +341,7 @@ impl ServerShared {
             let _ = self.ready_tx.send((pkt, src));
         }
         if !replies.is_empty() {
-            let local_ip = replies[0].0;
-            let encoded: Vec<(Encoded, &[u8])> = replies
-                .iter()
-                .map(|(_, h, w, p)| (encode_raw(h, *w, p), p.as_slice()))
-                .collect();
-            if self.send_raw_now(local_ip, src, &encoded).is_err() {
+            if self.link.try_send(&outbound(&replies)).is_err() {
                 self.aux_batch_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -384,7 +352,6 @@ impl ServerShared {
 /// Linux `ftcp-mode: raw` server `PacketCarrier` for `adtp-ftcp-tls`.
 pub(crate) struct FtcpTlsServerCarrier {
     shared: Arc<ServerShared>,
-    rx_batch: tokio::sync::Mutex<RxBatch>,
     ready_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>>,
     accept_task: tokio::task::AbortHandle,
 }
@@ -411,37 +378,14 @@ impl FtcpTlsServerCarrier {
 
         let listener = open_tcp_listener(listen_addr, &opts.bind).map_err(AdtpError::Io)?;
         let local_addr = listener.local_addr().map_err(AdtpError::Io)?;
-        let port = local_addr.port();
-        let bind_ip = Some(local_addr.ip().to_canonical()).filter(|ip| !ip.is_unspecified());
-        let (use_v4, use_v6) = match bind_ip {
-            Some(ip) => (ip.is_ipv4(), ip.is_ipv6()),
-            None => (true, local_addr.is_ipv6()),
-        };
-
-        let v4 = use_v4
-            .then(|| RawPair::open(false, bind_ip, port, None, &opts.bind))
-            .transpose()
-            .map_err(AdtpError::Io)?;
-        let v6 = use_v6
-            .then(|| RawPair::open(true, bind_ip, port, None, &opts.bind))
-            .transpose()
-            .map_err(AdtpError::Io)?;
-
-        let mtu = |on: bool, is_v6: bool| {
-            on.then(|| probe_route(default_route_probe(is_v6), bind_ip, &opts.bind).ok())
-                .flatten()
-                .map_or(u16::MAX, |(_, m)| m)
-        };
+        let device = RawDevice::beside_listener(local_addr, &opts.bind).map_err(AdtpError::Io)?;
         let prober = TargetRecordProber::new(target, local_addr, opts.bind.clone());
         let _ = prober.current_or_trigger();
 
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(ServerShared {
             local_addr,
-            v4,
-            v6,
-            mtu_v4: mtu(use_v4, false),
-            mtu_v6: mtu(use_v6, true),
+            link: Link::new(Arc::new(device)),
             bind: opts.bind.clone(),
             keyring: EchKeyRing::new(&opts.psks),
             replay: Mutex::new(TlsReplayCache::new(
@@ -453,7 +397,6 @@ impl FtcpTlsServerCarrier {
             peers: Mutex::new(HashMap::new()),
             reap_notify: tokio::sync::Notify::new(),
             ready_tx,
-            bad_checksums: AtomicU64::new(0),
             aux_batch_errors: AtomicU64::new(0),
         });
 
@@ -465,63 +408,33 @@ impl FtcpTlsServerCarrier {
 
         Ok(Self {
             shared,
-            rx_batch: tokio::sync::Mutex::new(RxBatch::new()),
             ready_rx: tokio::sync::Mutex::new(ready_rx),
             accept_task: join.abort_handle(),
         })
     }
 
-    async fn poll_raw_once(&self, batch: &mut RxBatch) -> io::Result<()> {
+    /// Handle segments until one of them brings a packet.
+    async fn poll_raw_once(&self) -> io::Result<()> {
         let mut produced = false;
         loop {
-            let mut bad = 0;
-            let next = batch.next_segment(&mut bad);
-            if bad != 0 {
-                self.shared.bad_checksums.fetch_add(bad, Ordering::Relaxed);
-            }
-            if let Some(seg) = next {
-                produced |= self.shared.on_raw_segment(batch, &seg);
-                continue;
+            while let Some(seg) = self.shared.link.try_next() {
+                produced |= self.shared.on_raw_segment(&seg);
             }
             if produced {
                 return Ok(());
             }
-
-            let order = if batch.is_v6() {
-                [&self.shared.v4, &self.shared.v6]
-            } else {
-                [&self.shared.v6, &self.shared.v4]
-            };
-            let mut got_any = false;
-            for pair in order.into_iter().flatten() {
-                match pair.try_recv(batch) {
-                    Ok(()) => {
-                        got_any = true;
-                        break;
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(e) => return Err(e),
+            let next_reap = async {
+                match self.shared.reap_expired_peers(Instant::now()) {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending().await,
                 }
-            }
-            if got_any {
-                continue;
-            }
-
-            let next_reap = self.shared.reap_expired_peers(Instant::now());
+            };
             tokio::select! {
-                r = readable(&self.shared.v4) => r?,
-                r = readable(&self.shared.v6) => r?,
+                // First, so that expired peers are looked for only when nothing has arrived.
+                biased;
+                seg = self.shared.link.recv() => produced = self.shared.on_raw_segment(&seg?),
                 () = self.shared.reap_notify.notified() => {}
-                () = async {
-                    match next_reap {
-                        Some(wait) => tokio::time::sleep(wait).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
+                () = next_reap => {}
             }
         }
     }
@@ -539,7 +452,7 @@ impl FtcpTlsServerCarrier {
         let dst = canonical(dst);
         let chunks: Vec<&[u8]> = data.chunks(segment).collect();
         let count = chunks.len();
-        let (local_ip, built): (IpAddr, Vec<(Header, u16, Vec<u8>)>) = {
+        let built: Vec<(Header, u16, Vec<u8>)> = {
             let mut peers = self.shared.peers.lock().unwrap();
             let Some(PeerEntry::Adopted(flow)) = peers.get_mut(&dst) else {
                 return Err(one_by_one());
@@ -562,13 +475,9 @@ impl FtcpTlsServerCarrier {
                 let h = flow.next_header(seq, ack, flags);
                 out.push((h, flow.window, rec));
             }
-            (flow.local_ip, out)
+            out
         };
-        let encoded: Vec<(Encoded, &[u8])> = built
-            .iter()
-            .map(|(h, w, rec)| (encode_raw(h, *w, rec), rec.as_slice()))
-            .collect();
-        match self.shared.send_raw_now(local_ip, dst, &encoded) {
+        match self.shared.link.try_send(&outbound(&built)) {
             Ok(sent) => {
                 if sent < count {
                     let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
@@ -595,15 +504,9 @@ impl FtcpTlsServerCarrier {
 
 impl PacketCarrier for FtcpTlsServerCarrier {
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
-        let mtu = if is_ipv6 {
-            self.shared.mtu_v6
-        } else {
-            self.shared.mtu_v4
-        };
-        // `overhead` includes IP(20/40) + TCP(20) + 2B; add +3B (`TLS_RECORD_HDR_LEN - 2`) for 5B TLS record header.
-        link_mtu
-            .min(usize::from(mtu))
-            .saturating_sub(overhead(is_ipv6) + (TLS_RECORD_HDR_LEN - 2))
+        let link = &self.shared.link;
+        link.max_payload(link_mtu, is_ipv6)
+            .saturating_sub(TLS_RECORD_HDR_LEN)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -678,17 +581,14 @@ impl PacketCarrier for FtcpTlsServerCarrier {
                         flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
                         let ack = flow.rcv_nxt;
                         let h = flow.next_header(seq, ack, ACK | PSH);
-                        Some((flow.local_ip, h, flow.window, rec))
+                        Some((h, flow.window, rec))
                     }
                     None => None,
                 }
             };
-            if let Some((local_ip, h, win, rec)) = prepared {
-                let head = encode_raw(&h, win, &rec);
-                self.shared
-                    .pair(dst)?
-                    .send(local_ip, dst, &head, &rec)
-                    .await?;
+            if let Some((h, window, rec)) = prepared {
+                let segment = Outbound::stream(h, window, &rec);
+                self.shared.link.send(&[segment]).await?;
             }
             Ok(())
         })
@@ -716,14 +616,13 @@ impl PacketCarrier for FtcpTlsServerCarrier {
             if let Ok(item) = ready.try_recv() {
                 return Ok(item);
             }
-            let mut batch = self.rx_batch.lock().await;
             loop {
                 tokio::select! {
                     biased;
                     some = ready.recv() => {
                         return some.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof));
                     }
-                    res = self.poll_raw_once(&mut batch) => {
+                    res = self.poll_raw_once() => {
                         res?;
                     }
                 }
@@ -1047,14 +946,7 @@ async fn handle_accepted_connection(
     for pkt in ready_pkts {
         let _ = shared.ready_tx.send((pkt, peer_addr));
     }
-    if !to_flush_records.is_empty()
-        && let Ok(pair) = shared.pair(peer_addr)
-    {
-        for (h, w, rec) in to_flush_records {
-            let head = encode_raw(&h, w, &rec);
-            let _ = pair.send(local_ip, peer_addr, &head, &rec).await;
-        }
-    }
+    let _ = shared.link.send(&outbound(&to_flush_records)).await;
     if saw_early_close {
         shared.initiate_close_for(peer_addr);
     }
@@ -1247,11 +1139,11 @@ fn read_repair_queue_seq(fd: RawFd, queue: libc::c_int) -> io::Result<u32> {
     }
 }
 
-async fn readable(pair: &Option<RawPair>) -> io::Result<()> {
-    match pair {
-        Some(p) => p.readable().await,
-        None => std::future::pending().await,
-    }
+fn outbound(segments: &[(Header, u16, Vec<u8>)]) -> Vec<Outbound<'_>> {
+    let segments = segments.iter();
+    segments
+        .map(|(h, window, payload)| Outbound::stream(*h, *window, payload))
+        .collect()
 }
 
 #[inline]

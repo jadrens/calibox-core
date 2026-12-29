@@ -1,20 +1,25 @@
 //! Raw sockets: one header-included sender and one filtered receiver per IP family.
 
+use std::collections::VecDeque;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use calibox_transport::net::{BindOptions, bind_interface, mark_with_bind};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
-use super::super::ftcp::segment::{Encoded, Tcp, checksum_ok, next_frame, parse_ipv4, parse_tcp};
+use super::super::ftcp::device::{Inbound, Outbound, in_batches};
+use super::super::ftcp::segment::{Encoded, checksum_ok, encode, parse_ipv4, parse_tcp};
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Messages per `sendmmsg` / `recvmmsg`.
-pub(crate) const BATCH: usize = 16;
+const BATCH: usize = 16;
 /// GRO and local TSO deliver merged segments of up to 64 KiB.
 const SLOT: usize = 65_536;
 /// Room for one `in_pktinfo` or `in6_pktinfo` control message.
@@ -197,14 +202,14 @@ fn sockaddr_ip(addr: SocketAddr) -> SockAddr {
 }
 
 /// The two raw sockets of one IP family.
-pub(crate) struct RawPair {
+struct RawPair {
     v6: bool,
     rx: AsyncFd<Socket>,
     tx: AsyncFd<Socket>,
 }
 
 impl RawPair {
-    pub(crate) fn open(
+    fn open(
         v6: bool,
         local_ip: Option<IpAddr>,
         port: u16,
@@ -271,41 +276,161 @@ impl RawPair {
         })
     }
 
-    pub(crate) async fn send(
-        &self,
-        src: IpAddr,
-        dst: SocketAddr,
-        head: &Encoded,
-        inner: &[u8],
-    ) -> io::Result<()> {
-        self.tx
-            .async_io(Interest::WRITABLE, |sock| {
-                send_batch(sock.as_raw_fd(), src, dst, &[(head.as_slice(), inner)])
-            })
-            .await
-            .map(drop)
-    }
-
     /// Send up to [`BATCH`] segments without waiting. Returns how many the kernel took; an
     /// error means none.
-    pub(crate) fn try_send(
-        &self,
-        src: IpAddr,
-        dst: SocketAddr,
-        segs: &[(&[u8], &[u8])],
-    ) -> io::Result<usize> {
-        send_batch(self.tx.get_ref().as_raw_fd(), src, dst, segs)
+    fn try_send(&self, src: IpAddr, dst: SocketAddr, segs: &[(&[u8], &[u8])]) -> io::Result<usize> {
+        let send = |sock: &Socket| send_batch(sock.as_raw_fd(), src, dst, segs);
+        match send(self.tx.get_ref()) {
+            // Once more, so that `writable` waits from now on.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.tx.try_io(Interest::WRITABLE, send)
+            }
+            done => done,
+        }
     }
 
-    pub(crate) async fn readable(&self) -> io::Result<()> {
-        self.rx.readable().await.map(drop)
+    async fn readable(pair: Option<&Self>) -> io::Result<()> {
+        match pair {
+            Some(pair) => pair.rx.readable().await.map(drop),
+            None => std::future::pending().await,
+        }
     }
 
     /// Fill `batch` with what has arrived; `WouldBlock` if nothing has.
-    pub(crate) fn try_recv(&self, batch: &mut RxBatch) -> io::Result<()> {
+    fn try_recv(&self, batch: &mut RxBatch) -> io::Result<()> {
         self.rx.try_io(Interest::READABLE, |sock| {
             batch.recv(sock.as_raw_fd(), self.v6)
         })
+    }
+}
+
+/// The raw sockets of one local TCP port.
+pub(crate) struct RawSockets {
+    v4: Option<RawPair>,
+    v6: Option<RawPair>,
+    mtu_v4: u16,
+    mtu_v6: u16,
+    port: u16,
+    /// The only one to receive from.
+    peer: Option<SocketAddr>,
+    batch: Mutex<RxBatch>,
+    pub(crate) bad_checksums: AtomicU64,
+}
+
+impl RawSockets {
+    pub(crate) fn open(
+        (v4, v6): (bool, bool),
+        local_ip: Option<IpAddr>,
+        port: u16,
+        peer: Option<SocketAddr>,
+        bind: &BindOptions,
+    ) -> io::Result<Self> {
+        let pair = |v6| RawPair::open(v6, local_ip, port, peer, bind);
+        // Without a route yet (a client started offline) the caller's assumption stands.
+        let mtu = |on: bool, v6: bool| {
+            let dst = peer.unwrap_or_else(|| default_route_probe(v6));
+            on.then(|| probe_route(dst, local_ip, bind).ok())
+                .flatten()
+                .map_or(u16::MAX, |(_, mtu)| mtu)
+        };
+        Ok(Self {
+            v4: v4.then(|| pair(false)).transpose()?,
+            v6: v6.then(|| pair(true)).transpose()?,
+            mtu_v4: mtu(v4, false),
+            mtu_v6: mtu(v6, true),
+            port,
+            peer,
+            batch: Mutex::new(RxBatch::new()),
+            bad_checksums: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn mtu(&self, v6: bool) -> u16 {
+        if v6 { self.mtu_v6 } else { self.mtu_v4 }
+    }
+
+    fn pair(&self, dst: SocketAddr) -> io::Result<&RawPair> {
+        if dst.is_ipv6() { &self.v6 } else { &self.v4 }
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("raw Fake-TCP port {} cannot reach {dst}", self.port),
+                )
+            })
+    }
+
+    /// See [`super::super::ftcp::device::Device::try_send`].
+    pub(crate) fn try_send(&self, segments: &[Outbound<'_>]) -> io::Result<usize> {
+        let Some(first) = segments.first() else {
+            return Ok(0);
+        };
+        let (src, dst) = (first.header.src.ip(), first.header.dst);
+        let pair = self.pair(dst)?;
+        if let [segment] = segments {
+            return pair.try_send(src, dst, &[(encode(segment).as_slice(), segment.payload)]);
+        }
+        let heads: Vec<Encoded> = segments.iter().map(encode).collect();
+        let parts: Vec<(&[u8], &[u8])> = (heads.iter().zip(segments))
+            .map(|(head, segment)| (head.as_slice(), segment.payload))
+            .collect();
+        in_batches(&parts, BATCH, |batch| pair.try_send(src, dst, batch))
+    }
+
+    pub(crate) async fn writable(&self, dst: SocketAddr) -> io::Result<()> {
+        self.pair(dst)?.tx.writable().await.map(drop)
+    }
+
+    /// See [`super::super::ftcp::device::Device::recv`].
+    pub(crate) async fn recv(&self, queue: &mut VecDeque<Inbound>) -> io::Result<()> {
+        while !self.try_recv(queue)? {
+            tokio::select! {
+                r = RawPair::readable(self.v4.as_ref()) => r?,
+                r = RawPair::readable(self.v6.as_ref()) => r?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether anything had arrived.
+    fn try_recv(&self, queue: &mut VecDeque<Inbound>) -> io::Result<bool> {
+        let mut batch = self.batch.lock().unwrap();
+        // The family that was not served last goes first, so neither starves the other.
+        let order = if batch.v6 {
+            [&self.v4, &self.v6]
+        } else {
+            [&self.v6, &self.v4]
+        };
+        for pair in order.into_iter().flatten() {
+            match pair.try_recv(&mut batch) {
+                Ok(()) => {
+                    self.take(&batch, queue);
+                    return Ok(true);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    fn take(&self, batch: &RxBatch, queue: &mut VecDeque<Inbound>) {
+        let mut bad = 0;
+        let segments = (0..batch.count).filter_map(|slot| batch.segment(slot, &mut bad));
+        queue.extend(segments.filter(|segment| {
+            segment.tcp.is_some_and(|tcp| tcp.dst_port == self.port)
+                && self.peer.is_none_or(|peer| peer == segment.src)
+        }));
+        if bad != 0 {
+            let total = self.bad_checksums.fetch_add(bad, Ordering::Relaxed) + bad;
+            if total.is_power_of_two() {
+                tracing::warn!(total, "raw Fake-TCP dropped segments with a bad checksum");
+            }
+        }
     }
 }
 
@@ -394,17 +519,8 @@ fn send_batch(
     cvt(rc)
 }
 
-/// One received segment, located inside its slot.
-pub(crate) struct Received {
-    pub(crate) src: SocketAddr,
-    pub(crate) dst_ip: IpAddr,
-    pub(crate) tcp: Tcp,
-    slot: usize,
-    payload: std::ops::Range<usize>,
-}
-
-/// Received messages, handed out one inner packet at a time.
-pub(crate) struct RxBatch {
+/// Received messages.
+struct RxBatch {
     /// Zero pages until touched: a slot costs memory only as far as a segment filled it.
     data: Vec<u8>,
     names: [libc::sockaddr_storage; BATCH],
@@ -412,14 +528,11 @@ pub(crate) struct RxBatch {
     controllens: [usize; BATCH],
     lens: [usize; BATCH],
     v6: bool,
-    next: usize,
     count: usize,
-    /// Frames not handed out yet: source and position in `data`.
-    frames: Option<(SocketAddr, std::ops::Range<usize>)>,
 }
 
 impl RxBatch {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             data: vec![0; SLOT * BATCH],
             // SAFETY: an all-zero sockaddr_storage is valid.
@@ -428,9 +541,7 @@ impl RxBatch {
             controllens: [0; BATCH],
             lens: [0; BATCH],
             v6: false,
-            next: 0,
             count: 0,
-            frames: None,
         }
     }
 
@@ -460,7 +571,6 @@ impl RxBatch {
             )
         };
         self.count = cvt(rc as isize)?;
-        self.next = 0;
         self.v6 = v6;
         for ((len, clen), msg) in self
             .lens
@@ -479,51 +589,22 @@ impl RxBatch {
         Ok(())
     }
 
-    /// Family of the last batch.
-    pub(crate) fn is_v6(&self) -> bool {
-        self.v6
-    }
-
-    /// Next packet out of the current segment.
-    pub(super) fn next_packet(&mut self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
-        let (src, range) = self.frames.as_mut()?;
-        let Some((packet, rest)) = next_frame(&self.data[range.clone()]) else {
-            self.frames = None;
+    /// The segment in `slot`, if it is valid.
+    fn segment(&self, slot: usize, bad_checksum: &mut u64) -> Option<Inbound> {
+        let pkt = &self.data[slot * SLOT..][..self.lens[slot]];
+        let (mut src, dst_ip, tcp_at) = self.addresses(slot, pkt)?;
+        let tcp = parse_tcp(&pkt[tcp_at..])?;
+        if !checksum_ok(src.ip(), dst_ip, &pkt[tcp_at..]) {
+            *bad_checksum += 1;
             return None;
-        };
-        let n = packet.len().min(buf.len());
-        buf[..n].copy_from_slice(&packet[..n]);
-        range.start = range.end - rest.len();
-        Some((n, *src))
-    }
-
-    /// Next valid segment of the batch, `None` when the batch is used up.
-    pub(crate) fn next_segment(&mut self, bad_checksum: &mut u64) -> Option<Received> {
-        while self.next < self.count {
-            let slot = self.next;
-            self.next += 1;
-            let pkt = &self.data[slot * SLOT..][..self.lens[slot]];
-            let Some((src, dst_ip, tcp_at)) = self.addresses(slot, pkt) else {
-                continue;
-            };
-            let Some(tcp) = parse_tcp(&pkt[tcp_at..]) else {
-                continue;
-            };
-            if !checksum_ok(src.ip(), dst_ip, &pkt[tcp_at..]) {
-                *bad_checksum += 1;
-                continue;
-            }
-            let mut src = src;
-            src.set_port(tcp.src_port);
-            return Some(Received {
-                src,
-                dst_ip,
-                tcp,
-                slot,
-                payload: tcp_at + tcp.header_len..pkt.len(),
-            });
         }
-        None
+        src.set_port(tcp.src_port);
+        Some(Inbound {
+            src,
+            dst_ip,
+            payload: Bytes::copy_from_slice(&pkt[tcp_at + tcp.header_len..]),
+            tcp: Some(tcp),
+        })
     }
 
     fn addresses(&self, slot: usize, pkt: &[u8]) -> Option<(SocketAddr, IpAddr, usize)> {
@@ -567,20 +648,10 @@ impl RxBatch {
         );
         Some((src.into(), Ipv6Addr::from(info.ipi6_addr.s6_addr).into(), 0))
     }
-
-    pub(crate) fn payload(&self, seg: &Received) -> &[u8] {
-        &self.data[seg.slot * SLOT..][seg.payload.clone()]
-    }
-
-    /// Hand out the packets of `seg` next.
-    pub(super) fn deliver(&mut self, seg: &Received) {
-        let base = seg.slot * SLOT;
-        self.frames = Some((seg.src, base + seg.payload.start..base + seg.payload.end));
-    }
 }
 
 /// Destination used to find the default route's MTU for a server, which has no peer yet.
-pub(crate) fn default_route_probe(v6: bool) -> SocketAddr {
+fn default_route_probe(v6: bool) -> SocketAddr {
     let ip: IpAddr = if v6 {
         Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).into()
     } else {
@@ -591,6 +662,7 @@ pub(crate) fn default_route_probe(v6: bool) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::ftcp::segment::{ACK, Header};
     use super::*;
 
     /// Interpreter for the few instructions `port_filter` emits.
@@ -630,20 +702,18 @@ mod tests {
         ] {
             let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
             let v6 = src.is_ipv6();
-            let head = super::super::super::ftcp::segment::encode(
-                &super::super::super::ftcp::segment::Header {
-                    src,
-                    dst,
-                    seq: 1,
-                    ack: 1,
-                    flags: super::super::super::ftcp::segment::ACK,
-                    ip_id: 0,
-                    flow_label: 0,
-                    mss: 0,
-                    tfo: Default::default(),
-                },
-                b"",
-            );
+            let header = Header {
+                src,
+                dst,
+                seq: 1,
+                ack: 1,
+                flags: ACK,
+                ip_id: 0,
+                flow_label: 0,
+                mss: 0,
+                tfo: Default::default(),
+            };
+            let head = encode(&Outbound::packet(header, b""));
             let pkt = head.as_slice();
             let data = if v6 { &pkt[40..] } else { pkt };
             let hit = |port, peer| run(&port_filter(v6, port, peer), data, pkt);

@@ -1,5 +1,5 @@
 //! End-to-end Linux network-namespace tests for the in-kernel Fake-TCP carrier with `ftcp-mode: driver`
-//! (`MimicCarrier`, eBPF TCX + XDP).
+//! (`MimicDevice`, eBPF TCX + XDP).
 //!
 //! Run in CI's `netns` job via `sudo unshare --net` (`CAP_NET_ADMIN` + `CAP_BPF` in an isolated
 //! network namespace). Unlike unit tests that mock the `"MM"` socket framing, these tests load
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use calibox_adtp::carrier::mimic::MimicCarrier;
+use calibox_adtp::carrier::mimic::MimicDevice;
 use calibox_adtp::{
     AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CarrierOptions, CipherSuite, ClientConfig,
     ServerConfig,
@@ -441,14 +441,8 @@ fn mimic_ebpf_tcx_and_xdp_transfers_ipv4_and_ipv6_with_valid_tcp_checksums() {
             {
                 let mut opts = CarrierOptions::default();
                 opts.driver_iface = Some("eth0".to_owned());
-                let probe = MimicCarrier::bind_with_role(
-                    "0.0.0.0:4439".parse().unwrap(),
-                    true,
-                    None,
-                    &opts,
-                )
-                .await
-                .expect("bind MimicCarrier eBPF on eth0");
+                let probe = MimicDevice::open("0.0.0.0:4439".parse().unwrap(), None, &opts)
+                    .expect("bind MimicDevice eBPF on eth0");
                 assert_eq!(probe.interface_name(), "eth0");
                 assert!(
                     probe.is_tcx_attached(),
@@ -467,7 +461,7 @@ fn mimic_ebpf_tcx_and_xdp_transfers_ipv4_and_ipv6_with_valid_tcp_checksums() {
                 let link_after_drop = ip_out("-details link show dev eth0");
                 assert!(
                     !link_after_drop.contains("prog/xdp"),
-                    "expected XDP link detached after MimicCarrier Drop: {link_after_drop}"
+                    "expected XDP link detached after MimicDevice Drop: {link_after_drop}"
                 );
             }
 

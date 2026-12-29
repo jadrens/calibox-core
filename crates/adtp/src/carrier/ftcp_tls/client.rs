@@ -1,5 +1,4 @@
-//! Client-side `adtp-ftcp-tls` Fake-TCP carrier wrapping any raw TCP segment backend
-//! (`raw`, `driver` eBPF, `tun`, and Windows `driver`).
+//! Client-side `adtp-ftcp-tls` Fake-TCP carrier over any [`Device`].
 //!
 //! - Completes a real 3-way TCP handshake (`SYN` -> `SYN-ACK` -> `ACK`) with the server's
 //!   kernel `TcpListener`, clamping outgoing record sizes to `min(local_mtu, peer_mss) - 5`
@@ -27,7 +26,8 @@ use rand::RngCore;
 use super::handshake::{ClientHandshake, RxByteAssembler, TxHandshakeStream};
 use super::veil::{DecodedApp, PoppedRecord, RecordDeframer, TLS_RECORD_HDR_LEN, Veil};
 use crate::carrier::ftcp::canonical;
-use crate::carrier::ftcp::segment::{ACK, FIN, Header, PSH, RST, SYN, Tcp};
+use crate::carrier::ftcp::device::{Device, Inbound, Link, Outbound};
+use crate::carrier::ftcp::segment::{ACK, FIN, Header, PSH, RST, SYN};
 use crate::carrier::{CarrierFuture, PacketCarrier};
 use crate::config::CarrierOptions;
 use crate::engine_now_ms_fallback;
@@ -41,45 +41,6 @@ const MAX_RTO: Duration = Duration::from_millis(1_600);
 const MAX_SYN_RETRIES: u32 = 8;
 const MAX_EARLY_STREAM_BYTES: u32 = 48 * 1024;
 const CLOSING_DRAIN_WAIT: Duration = Duration::from_millis(250);
-
-/// One verified incoming raw TCP segment (without 2-byte Fake-TCP length framing).
-#[derive(Clone, Debug)]
-pub(crate) struct RawTcpSegment {
-    pub(crate) src: SocketAddr,
-    #[allow(dead_code)]
-    pub(crate) dst_ip: IpAddr,
-    pub(crate) tcp: Tcp,
-    pub(crate) payload: Bytes,
-}
-
-/// Low-level raw TCP segment transport implemented by `RawCarrier`, `MimicCarrier`,
-/// `TunCarrier`, and `WindowsCarrier` so `adtp-ftcp-tls` works across all 4 client backends
-/// while leaving `adtp-ftcp` untouched.
-pub(crate) trait RawTcpTransport: Send + Sync + 'static {
-    fn reported_local_addr(&self) -> io::Result<SocketAddr>;
-    fn tcp_local_port(&self) -> u16;
-    fn route_source_ip(&self, dst: SocketAddr) -> io::Result<IpAddr>;
-    /// Maximum TCP payload bytes (`MTU - IP(20/40) - TCP(20)`).
-    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize;
-
-    fn supports_batch(&self) -> bool {
-        false
-    }
-
-    fn try_send_raw_segments(&self, _segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
-        Err(io::Error::from(io::ErrorKind::WouldBlock))
-    }
-
-    fn send_raw_segment<'a>(
-        &'a self,
-        header: &'a Header,
-        window: u16,
-        payload: &'a [u8],
-    ) -> CarrierFuture<'a, ()>;
-
-    /// Cancel-safe receive of the next incoming TCP segment addressed to `tcp_local_port()`.
-    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, RawTcpSegment>;
-}
 
 enum FlowPhase {
     Idle,
@@ -189,8 +150,8 @@ impl ClientFlow {
 }
 
 /// Client-side `adtp-ftcp-tls` `PacketCarrier`.
-pub(crate) struct FtcpTlsClientCarrier<T: RawTcpTransport> {
-    inner: Arc<T>,
+pub(crate) struct FtcpTlsClientCarrier {
+    inner: Arc<Link>,
     server: SocketAddr,
     psk: [u8; 32],
     sni: String,
@@ -204,9 +165,9 @@ pub(crate) struct FtcpTlsClientCarrier<T: RawTcpTransport> {
     rx_gate: tokio::sync::Mutex<()>,
 }
 
-impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
+impl FtcpTlsClientCarrier {
     pub(crate) fn new(
-        inner: T,
+        device: Arc<dyn Device>,
         peer_hint: Option<SocketAddr>,
         opts: &CarrierOptions,
     ) -> Result<Self> {
@@ -221,9 +182,9 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             .sni
             .clone()
             .ok_or_else(|| AdtpError::InvalidConfig("adtp-ftcp-tls client requires sni".into()))?;
-        let local_port = inner.tcp_local_port();
+        let local_port = device.local_addr().port();
         Ok(Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(Link::new(device)),
             server,
             psk,
             sni,
@@ -240,7 +201,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
 
     fn effective_tcp_mss(&self, link_mtu: usize, is_ipv6: bool) -> usize {
         self.inner
-            .max_tcp_payload(link_mtu, is_ipv6)
+            .max_payload(link_mtu, is_ipv6)
             .min(self.peer_mss_cap.load(Ordering::Relaxed))
             .max(MIN_TCP_MSS)
     }
@@ -249,7 +210,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
         if let Some(ip) = flow.local_ip {
             return Ok(ip);
         }
-        let ip = self.inner.route_source_ip(self.server)?;
+        let ip = self.inner.source_to(self.server)?;
         flow.local_ip = Some(ip);
         Ok(ip)
     }
@@ -287,7 +248,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
                 let advertised_mss =
                     self.inner
-                        .max_tcp_payload(1500, dst.is_ipv6())
+                        .max_payload(1500, dst.is_ipv6())
                         .clamp(MIN_TCP_MSS, usize::from(u16::MAX)) as u16;
                 let mut tx_stream =
                     TxHandshakeStream::new(hs.client_hello_record(), advertised_mss);
@@ -490,11 +451,11 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
         Ok(out)
     }
 
-    fn on_incoming_segment(&self, seg: RawTcpSegment) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
+    fn on_incoming_segment(&self, seg: Inbound) -> io::Result<Vec<(Header, u16, Vec<u8>)>> {
         let src = canonical(seg.src);
-        if src != self.server {
+        let Some(tcp) = seg.tcp.filter(|_| src == self.server) else {
             return Ok(Vec::new());
-        }
+        };
         let mut flow_guard = self.flow.lock().unwrap();
         let flow = &mut *flow_guard;
         let local_ip = self.ensure_local_ip(flow)?;
@@ -504,16 +465,14 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
         match &mut flow.phase {
             FlowPhase::Idle | FlowPhase::Closed => {}
             FlowPhase::SynSent { .. } => {
-                if seg.tcp.flags & RST != 0 {
-                    if seg.tcp.ack == flow.isn.wrapping_add(1) {
+                if tcp.flags & RST != 0 {
+                    if tcp.ack == flow.isn.wrapping_add(1) {
                         flow.phase = FlowPhase::Closed;
                         return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
                     }
                     return Ok(out);
                 }
-                if seg.tcp.flags & (SYN | ACK) != (SYN | ACK)
-                    || seg.tcp.ack != flow.isn.wrapping_add(1)
-                {
+                if tcp.flags & (SYN | ACK) != (SYN | ACK) || tcp.ack != flow.isn.wrapping_add(1) {
                     return Ok(out);
                 }
 
@@ -528,11 +487,11 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     unreachable!()
                 };
 
-                flow.irs = seg.tcp.seq;
-                flow.rcv_nxt = seg.tcp.seq.wrapping_add(1);
+                flow.irs = tcp.seq;
+                flow.rcv_nxt = tcp.seq.wrapping_add(1);
                 flow.snd_una = flow.isn.wrapping_add(1);
 
-                if let Some(peer_mss) = seg.tcp.mss.filter(|&m| m > 0) {
+                if let Some(peer_mss) = tcp.mss.filter(|&m| m > 0) {
                     let clamped = usize::from(peer_mss).max(MIN_TCP_MSS);
                     let prev = self.peer_mss_cap.fetch_min(clamped, Ordering::Relaxed);
                     if clamped < prev {
@@ -584,8 +543,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 dup_acks,
                 ..
             } => {
-                if seg.tcp.flags & RST != 0 {
-                    if seq_in_window(seg.tcp.seq, flow.rcv_nxt, 65_536) {
+                if tcp.flags & RST != 0 {
+                    if seq_in_window(tcp.seq, flow.rcv_nxt, 65_536) {
                         flow.phase = FlowPhase::Closed;
                         return Err(io::Error::from(io::ErrorKind::ConnectionReset));
                     }
@@ -593,11 +552,11 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 }
 
                 let base_seq = flow.isn.wrapping_add(1);
-                if seg.tcp.flags & ACK != 0 {
-                    if seq_gt(seg.tcp.ack, flow.snd_una) && seq_le(seg.tcp.ack, flow.snd_nxt) {
-                        flow.snd_una = seg.tcp.ack;
+                if tcp.flags & ACK != 0 {
+                    if seq_gt(tcp.ack, flow.snd_una) && seq_le(tcp.ack, flow.snd_nxt) {
+                        flow.snd_una = tcp.ack;
                         *dup_acks = 0;
-                    } else if seg.tcp.ack == flow.snd_una
+                    } else if tcp.ack == flow.snd_una
                         && seg.payload.is_empty()
                         && seq_lt(flow.snd_una, flow.snd_nxt)
                     {
@@ -625,7 +584,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
 
                 if !seg.payload.is_empty() {
                     let irs_plus_1 = flow.irs.wrapping_add(1);
-                    let seq_off = seg.tcp.seq.wrapping_sub(irs_plus_1);
+                    let seq_off = tcp.seq.wrapping_sub(irs_plus_1);
                     let contiguous = rx_asm
                         .push(seq_off, &seg.payload)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -697,18 +656,18 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 local_closed,
                 peer_closed,
             } => {
-                if seg.tcp.flags & RST != 0 {
-                    if seq_in_window(seg.tcp.seq, flow.rcv_nxt, 1 << 20) {
+                if tcp.flags & RST != 0 {
+                    if seq_in_window(tcp.seq, flow.rcv_nxt, 1 << 20) {
                         flow.phase = FlowPhase::Closed;
                         return Err(io::Error::from(io::ErrorKind::ConnectionReset));
                     }
                     return Ok(out);
                 }
-                if seg.tcp.flags & ACK != 0 && seq_gt(seg.tcp.ack, flow.snd_una) {
-                    flow.snd_una = seg.tcp.ack;
+                if tcp.flags & ACK != 0 && seq_gt(tcp.ack, flow.snd_una) {
+                    flow.snd_una = tcp.ack;
                 }
 
-                let seg_end = seg.tcp.seq.wrapping_add(seg.payload.len() as u32);
+                let seg_end = tcp.seq.wrapping_add(seg.payload.len() as u32);
                 // If the server kernel retransmitted part of `ServerFlight` before takeover
                 // because our ACK + Flight 3 was lost, re-emit the exact Flight 3 at `flight3_seq`.
                 if !seg.payload.is_empty() && seq_le(seg_end, *handshake_end_rcv_nxt) {
@@ -723,8 +682,8 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                 let mut need_bare_ack = false;
                 if !seg.payload.is_empty() {
                     let mut slice = &seg.payload[..];
-                    if seq_lt(seg.tcp.seq, *handshake_end_rcv_nxt) {
-                        let trim = handshake_end_rcv_nxt.wrapping_sub(seg.tcp.seq) as usize;
+                    if seq_lt(tcp.seq, *handshake_end_rcv_nxt) {
+                        let trim = handshake_end_rcv_nxt.wrapping_sub(tcp.seq) as usize;
                         slice = &slice[trim.min(slice.len())..];
                     }
                     let eff_seq = seg_end.wrapping_sub(slice.len() as u32);
@@ -768,7 +727,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     }
                 }
 
-                if seg.tcp.flags & FIN != 0 {
+                if tcp.flags & FIN != 0 {
                     let fin_end = seg_end.wrapping_add(1);
                     if seq_gt(fin_end, flow.rcv_nxt) {
                         flow.rcv_nxt = fin_end;
@@ -802,25 +761,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
     }
 
     async fn transmit_list(&self, list: Vec<(Header, u16, Vec<u8>)>) -> io::Result<()> {
-        if list.is_empty() {
-            return Ok(());
-        }
-        if self.inner.supports_batch() && list.len() > 1 {
-            let refs: Vec<(Header, u16, &[u8])> = list
-                .iter()
-                .map(|(h, w, p)| (*h, *w, p.as_slice()))
-                .collect();
-            if let Ok(sent) = self.inner.try_send_raw_segments(&refs) {
-                for (h, w, p) in list.into_iter().skip(sent) {
-                    self.inner.send_raw_segment(&h, w, &p).await?;
-                }
-                return Ok(());
-            }
-        }
-        for (h, w, p) in list {
-            self.inner.send_raw_segment(&h, w, &p).await?;
-        }
-        Ok(())
+        self.inner.send(&outbound(&list)).await
     }
 
     fn initiate_close(&self) {
@@ -854,11 +795,7 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
 
         let mut sent = 0usize;
         if !segs.is_empty() {
-            let refs: Vec<(Header, u16, &[u8])> = segs
-                .iter()
-                .map(|(h, w, p)| (*h, *w, p.as_slice()))
-                .collect();
-            if let Ok(n) = self.inner.try_send_raw_segments(&refs) {
+            if let Ok(n) = self.inner.try_send(&outbound(&segs)) {
                 sent = n;
             }
         }
@@ -870,31 +807,28 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
             let inner = Arc::clone(&self.inner);
             let (local_ip, server, snd_nxt, mut rcv_nxt, mut hdr) = drain_ctx;
             handle.spawn(async move {
-                for (h, w, p) in remaining {
-                    let _ = inner.send_raw_segment(&h, w, &p).await;
-                }
+                let _ = inner.send(&outbound(&remaining)).await;
                 let deadline = tokio::time::Instant::now() + CLOSING_DRAIN_WAIT;
                 while tokio::time::Instant::now() < deadline {
-                    let Ok(res) = tokio::time::timeout_at(deadline, inner.recv_raw_segment()).await
-                    else {
+                    let Ok(res) = tokio::time::timeout_at(deadline, inner.recv()).await else {
                         break;
                     };
                     let Ok(seg) = res else {
                         break;
                     };
-                    if canonical(seg.src) != server {
+                    let Some(tcp) = seg.tcp.filter(|_| canonical(seg.src) == server) else {
                         continue;
-                    }
-                    if seg.tcp.flags & RST != 0 {
+                    };
+                    if tcp.flags & RST != 0 {
                         break;
                     }
-                    let seg_end = seg.tcp.seq.wrapping_add(seg.payload.len() as u32);
+                    let seg_end = tcp.seq.wrapping_add(seg.payload.len() as u32);
                     let mut need_ack = false;
                     if !seg.payload.is_empty() && seq_gt(seg_end, rcv_nxt) {
                         rcv_nxt = seg_end;
                         need_ack = true;
                     }
-                    if seg.tcp.flags & FIN != 0 {
+                    if tcp.flags & FIN != 0 {
                         let fin_end = seg_end.wrapping_add(1);
                         if seq_gt(fin_end, rcv_nxt) {
                             rcv_nxt = fin_end;
@@ -903,7 +837,9 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
                     }
                     if need_ack {
                         let ack_hdr = hdr.next(local_ip, server, snd_nxt, rcv_nxt, ACK, 0);
-                        let _ = inner.send_raw_segment(&ack_hdr, hdr.window, &[]).await;
+                        let _ = inner
+                            .send(&[Outbound::stream(ack_hdr, hdr.window, &[])])
+                            .await;
                     }
                 }
             });
@@ -911,13 +847,13 @@ impl<T: RawTcpTransport> FtcpTlsClientCarrier<T> {
     }
 }
 
-impl<T: RawTcpTransport> Drop for FtcpTlsClientCarrier<T> {
+impl Drop for FtcpTlsClientCarrier {
     fn drop(&mut self) {
         self.initiate_close();
     }
 }
 
-impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
+impl PacketCarrier for FtcpTlsClientCarrier {
     fn mtu_generation(&self) -> u64 {
         self.mtu_gen.load(Ordering::Relaxed)
     }
@@ -933,7 +869,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.reported_local_addr()
+        Ok(self.inner.local_addr())
     }
 
     fn handshake_secret(&self, _peer: SocketAddr) -> Option<[u8; 64]> {
@@ -945,7 +881,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
     }
 
     fn supports_segments(&self) -> bool {
-        self.inner.supports_batch()
+        true
     }
 
     fn try_send_segments_count(
@@ -994,11 +930,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
             }
             records
         };
-        let refs: Vec<(Header, u16, &[u8])> = built
-            .iter()
-            .map(|(h, w, p)| (*h, *w, p.as_slice()))
-            .collect();
-        match self.inner.try_send_raw_segments(&refs) {
+        match self.inner.try_send(&outbound(&built)) {
             Ok(sent) => {
                 if sent < count {
                     let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
@@ -1070,7 +1002,7 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
                 let timer = self.next_timer_deadline();
                 tokio::select! {
                     biased;
-                    seg_res = self.inner.recv_raw_segment() => {
+                    seg_res = self.inner.recv() => {
                         let seg = seg_res?;
                         let out = self.on_incoming_segment(seg)?;
                         self.transmit_list(out).await?;
@@ -1088,6 +1020,13 @@ impl<T: RawTcpTransport> PacketCarrier for FtcpTlsClientCarrier<T> {
             }
         })
     }
+}
+
+fn outbound(segments: &[(Header, u16, Vec<u8>)]) -> Vec<Outbound<'_>> {
+    let segments = segments.iter();
+    segments
+        .map(|(h, window, payload)| Outbound::stream(*h, *window, payload))
+        .collect()
 }
 
 #[inline]
@@ -1119,6 +1058,7 @@ const fn seq_in_window(seq: u32, base: u32, window: u32) -> bool {
 mod tests {
     use super::*;
     use crate::carrier::ftcp::fastopen::Tfo;
+    use crate::carrier::ftcp::segment::Tcp;
     use crate::carrier::ftcp_tls::handshake::{
         EchKeyRing, PeekVerdict, TlsReplayCache, build_server_flight,
     };
@@ -1126,52 +1066,37 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    struct MockRawTransport {
+    struct MockDevice {
         client_addr: SocketAddr,
-        max_payload: usize,
         tx: mpsc::UnboundedSender<(Header, u16, Vec<u8>)>,
-        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RawTcpSegment>>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Inbound>>,
     }
 
-    impl RawTcpTransport for Arc<MockRawTransport> {
-        fn reported_local_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.client_addr)
+    impl Device for MockDevice {
+        fn local_addr(&self) -> SocketAddr {
+            self.client_addr
         }
-        fn tcp_local_port(&self) -> u16 {
-            self.client_addr.port()
+        fn mtu(&self, _v6: bool) -> u16 {
+            1500
         }
-        fn route_source_ip(&self, _dst: SocketAddr) -> io::Result<IpAddr> {
+        fn source_to(&self, _dst: SocketAddr) -> io::Result<IpAddr> {
             Ok(self.client_addr.ip())
         }
-        fn max_tcp_payload(&self, _link_mtu: usize, _is_ipv6: bool) -> usize {
-            self.max_payload
-        }
-        fn supports_batch(&self) -> bool {
-            true
-        }
-        fn try_send_raw_segments(&self, segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
-            for (h, w, p) in segments {
-                let _ = self.tx.send((*h, *w, p.to_vec()));
+        fn try_send(&self, segments: &[Outbound<'_>]) -> io::Result<usize> {
+            for s in segments {
+                assert!(!s.framed);
+                let _ = self.tx.send((s.header, s.window, s.payload.to_vec()));
             }
             Ok(segments.len())
         }
-        fn send_raw_segment<'a>(
-            &'a self,
-            header: &'a Header,
-            window: u16,
-            payload: &'a [u8],
-        ) -> CarrierFuture<'a, ()> {
-            let _ = self.tx.send((*header, window, payload.to_vec()));
+        fn writable(&self, _dst: SocketAddr) -> CarrierFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, RawTcpSegment> {
+        fn recv<'a>(&'a self, queue: &'a mut VecDeque<Inbound>) -> CarrierFuture<'a, ()> {
             Box::pin(async move {
-                self.rx
-                    .lock()
-                    .await
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+                let next = self.rx.lock().await.recv().await;
+                queue.push_back(next.ok_or(io::ErrorKind::UnexpectedEof)?);
+                Ok(())
             })
         }
     }
@@ -1184,9 +1109,8 @@ mod tests {
 
         let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
         let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
-        let transport = Arc::new(MockRawTransport {
+        let transport = Arc::new(MockDevice {
             client_addr,
-            max_payload: 1460,
             tx: c2s_tx,
             rx: tokio::sync::Mutex::new(s2c_rx),
         });
@@ -1194,9 +1118,8 @@ mod tests {
         let mut opts = CarrierOptions::default();
         opts.sni = Some("www.example.com".into());
         opts.psks = vec![psk];
-        let carrier = Arc::new(
-            FtcpTlsClientCarrier::new(Arc::clone(&transport), Some(server_addr), &opts).unwrap(),
-        );
+        let carrier =
+            Arc::new(FtcpTlsClientCarrier::new(transport, Some(server_addr), &opts).unwrap());
         // 1460 TCP payload - 5B TLS record header = 1455B inner ADTP budget (+3B deduction over 1458B).
         assert_eq!(carrier.max_inner_payload(1500, false), 1455);
 
@@ -1215,10 +1138,10 @@ mod tests {
             let srv_isn = 0x5000_0000u32;
             // Advertise tighter peer MSS = 900 to verify client MSS clamping & segmentation.
             s2c_tx
-                .send(RawTcpSegment {
+                .send(Inbound {
                     src: server_addr,
                     dst_ip: client_addr.ip(),
-                    tcp: Tcp {
+                    tcp: Some(Tcp {
                         src_port: server_addr.port(),
                         dst_port: client_addr.port(),
                         seq: srv_isn,
@@ -1227,7 +1150,7 @@ mod tests {
                         header_len: 32,
                         mss: Some(900),
                         tfo: Tfo::None,
-                    },
+                    }),
                     payload: Bytes::new(),
                 })
                 .unwrap();
@@ -1283,10 +1206,10 @@ mod tests {
                 .collect();
             for (seq, bytes) in chunks.into_iter().rev() {
                 s2c_tx
-                    .send(RawTcpSegment {
+                    .send(Inbound {
                         src: server_addr,
                         dst_ip: client_addr.ip(),
-                        tcp: Tcp {
+                        tcp: Some(Tcp {
                             src_port: server_addr.port(),
                             dst_port: client_addr.port(),
                             seq,
@@ -1295,7 +1218,7 @@ mod tests {
                             header_len: 20,
                             mss: None,
                             tfo: Tfo::None,
-                        },
+                        }),
                         payload: Bytes::from(bytes),
                     })
                     .unwrap();
@@ -1339,10 +1262,10 @@ mod tests {
             let srv_steady_pkt = vec![0x77; 64];
             let rec = srv_veil.encode_record(&srv_steady_pkt).unwrap();
             s2c_tx
-                .send(RawTcpSegment {
+                .send(Inbound {
                     src: server_addr,
                     dst_ip: client_addr.ip(),
-                    tcp: Tcp {
+                    tcp: Some(Tcp {
                         src_port: server_addr.port(),
                         dst_port: client_addr.port(),
                         seq: srv_seq,
@@ -1351,7 +1274,7 @@ mod tests {
                         header_len: 20,
                         mss: None,
                         tfo: Tfo::None,
-                    },
+                    }),
                     payload: Bytes::from(rec.clone()),
                 })
                 .unwrap();
