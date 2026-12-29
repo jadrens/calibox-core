@@ -88,9 +88,11 @@ Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用
 - 需要 `auto-route: true`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、支持所有者绑定的 nftables 表、`nft_ct` 和 `nft_fib`．
 - 启动时自动开启 `net.ipv4.conf.all.forwarding`，TUN 配置了 IPv6 地址时也开启 `net.ipv6.conf.all.forwarding`，无法开启则启动失败．运行期间本机会像路由器一样转发其他设备的包，不需要时请用防火墙限制．内核在转发时默认忽略 IPv6 路由通告，因此还会把 `accept_ra` 为 `1` 的接口改为 `2`．
 - 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792．
-- 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．其他程序在此期间也需要转发时，请预先开启，否则退出时会关闭．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
+- 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
 - 防火墙会先在 `FORWARD` 链看到入站连接，再在 `INPUT` 链看到它来自 TUN 网卡．`FORWARD` 默认丢弃时要放行到 TUN 的流量，按物理接口限制端口的 `INPUT` 规则也要改为同时匹配 TUN 网卡，否则不再生效．
 - 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
+
+> 注意：同时使用 Docker、Podman 或虚拟机时，请在启动 `all-tun` 之前永久开启转发．如果转发是由 `all-tun` 开启的，之后启动的程序会以为它本来就开着，而 `all-tun` 退出或重载时会将它关闭，容器和虚拟机随即断网．可以在 `/etc/sysctl.d/` 中设置 `net.ipv4.ip_forward=1`，使用 IPv6 时再设置 `net.ipv6.conf.all.forwarding=1`．Docker 还可能将 `FORWARD` 链的默认策略设为丢弃，此时需要放行到 TUN 网卡的流量，否则外部无法访问本机服务．
 
 `white`、`contra-tun` 和 `all-tun` 会让公网来源的反向路由指向 TUN．物理接口的 `rp_filter` 为 `1`（严格）时，内核会丢弃公网发来的包，请改为 `2`．启动时会对这样的接口给出警告．
 
