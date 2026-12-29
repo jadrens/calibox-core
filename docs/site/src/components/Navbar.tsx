@@ -22,6 +22,7 @@ import MenuIcon from "@mui/icons-material/Menu";
 import CloseIcon from "@mui/icons-material/Close";
 import HomeIcon from "@mui/icons-material/Home";
 import HubIcon from "@mui/icons-material/Hub";
+import SchoolIcon from "@mui/icons-material/School";
 import TuneIcon from "@mui/icons-material/Tune";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
@@ -57,6 +58,12 @@ export default function Navbar() {
       href: withLocalePath("/", locale),
       icon: <HomeIcon />,
       match: (p) => p === "/",
+    },
+    {
+      label: s.guide,
+      href: withLocalePath("/docs/guide/choose/", locale),
+      icon: <SchoolIcon />,
+      match: (p) => p.startsWith("/docs/guide/"),
     },
     {
       label: s.config,

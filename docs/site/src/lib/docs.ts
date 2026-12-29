@@ -3,7 +3,7 @@ import path from "node:path";
 import matter from "gray-matter";
 import type { Locale } from "./i18n";
 
-export type DocCategory = "config" | "protocols" | "other";
+export type DocCategory = "guide" | "config" | "protocols" | "other";
 
 export interface CategoryInfo {
   id: DocCategory;
@@ -36,6 +36,12 @@ export interface Doc extends DocMeta {
 
 const DOC_CATEGORIES_ZH: readonly CategoryInfo[] = [
   {
+    id: "guide",
+    label: "教程",
+    description: "选择方案、部署服务端，以及分流和组网．",
+    order: 0,
+  },
+  {
     id: "config",
     label: "配置",
     description: "配置文件的 15 个顶级块．",
@@ -56,6 +62,12 @@ const DOC_CATEGORIES_ZH: readonly CategoryInfo[] = [
 ] as const;
 
 const DOC_CATEGORIES_EN: readonly CategoryInfo[] = [
+  {
+    id: "guide",
+    label: "Guides",
+    description: "Choose a setup, deploy a server, route traffic and join networks.",
+    order: 0,
+  },
   {
     id: "config",
     label: "Config",
@@ -527,6 +539,7 @@ function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
 }
 
 function inferCategory(slug: string): DocCategory {
+  if (slug.startsWith("guide/")) return "guide";
   if (slug.startsWith("protocols/")) return "protocols";
   if (slug.startsWith("other/")) return "other";
   return "config";

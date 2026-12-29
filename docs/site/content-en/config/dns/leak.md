@@ -34,7 +34,7 @@ dns:
   hijack-dns: true
 proxy:
   tun:
-    enable: true
+    inbound: local-mixed      # a name from inbounds
     auto-route: true
 ```
 

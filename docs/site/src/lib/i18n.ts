@@ -26,6 +26,7 @@ export function switchLocalePath(pathname: string, target: Locale): string {
 export interface UiStrings {
   nav: {
     home: string;
+    guide: string;
     protocols: string;
     config: string;
     other: string;
@@ -100,6 +101,7 @@ export interface UiStrings {
   };
   footer: {
     subtitle: string;
+    guide: string;
     config: string;
     protocols: string;
     other: string;
@@ -110,6 +112,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
   zh: {
     nav: {
       home: "首页",
+      guide: "教程",
       protocols: "协议",
       config: "配置",
       other: "其他",
@@ -150,7 +153,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
     },
     home: {
       subtitle: "用 Rust 编写的多平台网络代理内核．",
-      start: "配置概览",
+      start: "开始使用",
       browseAll: "全部文档",
       dashboardDemo: "面板演示",
     },
@@ -184,6 +187,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
     },
     footer: {
       subtitle: "Rust 网络代理内核文档",
+      guide: "教程",
       config: "配置",
       protocols: "协议",
       other: "其他",
@@ -192,6 +196,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
   en: {
     nav: {
       home: "Home",
+      guide: "Guides",
       protocols: "Protocols",
       config: "Config",
       other: "Other",
@@ -232,7 +237,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
     },
     home: {
       subtitle: "A cross-platform network proxy core written in Rust.",
-      start: "Configuration overview",
+      start: "Get started",
       browseAll: "All pages",
       dashboardDemo: "Dashboard demo",
     },
@@ -266,6 +271,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
     },
     footer: {
       subtitle: "Rust network proxy core",
+      guide: "Guides",
       config: "Config",
       protocols: "Protocols",
       other: "Other",

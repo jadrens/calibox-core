@@ -119,7 +119,8 @@ Set [`config.log-level`](/docs/config/config/) to `debug` on the client, open an
 
 | Client log | Meaning |
 | --- | --- |
-| `dirtls client splice negotiated` | DirTLS is in use |
+| `dirtls client splice negotiated` or `dirtls splice negotiated` | DirTLS is in use |
+| `dirtls upgraded in place to REALITY` | The target has no TLS 1.3, so this connection changed to REALITY without reconnecting |
 | `dirtls REALITY fallback negotiated` | This connection uses ordinary REALITY |
 
 Some connections with REALITY are normal, for example if the target does not support TLS 1.3, or if the [padding](#padding-looking-like-chrome-s-grease) calls for it. If the first message never appears, check this table:

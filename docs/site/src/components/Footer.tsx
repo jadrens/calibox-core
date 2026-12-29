@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Box, Chip, Typography } from "@mui/material";
 import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
+import SchoolIcon from "@mui/icons-material/School";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
 import { DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
@@ -55,6 +56,16 @@ export default function Footer({ locale = "zh" }: { locale?: Locale }) {
           {SITE_NAME} · {s.subtitle}
         </Typography>
         <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", justifyContent: "center" }}>
+          <Chip
+            icon={<SchoolIcon sx={{ fontSize: 14 }} />}
+            label={s.guide}
+            component={Link}
+            href={href("/docs/guide/choose/")}
+            clickable
+            size="small"
+            variant="outlined"
+            sx={{ px: 0.75, py: 1.5 }}
+          />
           <Chip
             icon={<TuneIcon sx={{ fontSize: 14 }} />}
             label={s.config}

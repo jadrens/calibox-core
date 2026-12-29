@@ -9,6 +9,14 @@ import { DASHBOARD_DEMO_HREF, DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib
 import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 const FEATURED_SLUGS = new Set([
+  "guide/choose",
+  "guide/dirtls",
+  "guide/relay",
+  "guide/lfp",
+  "guide/lossy",
+  "guide/tailscale",
+  "guide/routing",
+  "guide/lua",
   "config/inbounds",
   "config/outbounds",
   "config/route",
@@ -60,7 +68,7 @@ export default function HomeClient({ groups, locale = "zh" }: { groups: DocGroup
         </Box>
 
         <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1.5, mt: 3 }}>
-          <Button component={Link} href={withLocalePath("/docs/config/overview/", locale)} variant="contained" disableElevation>
+          <Button component={Link} href={withLocalePath("/docs/guide/choose/", locale)} variant="contained" disableElevation>
             {s.start}
           </Button>
           <Button component={Link} href={withLocalePath("/docs/", locale)} variant="outlined">
@@ -77,7 +85,7 @@ export default function HomeClient({ groups, locale = "zh" }: { groups: DocGroup
         <Box
           sx={{
             display: "grid",
-            gridTemplateColumns: { xs: "1fr", md: "repeat(3, 1fr)" },
+            gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)", md: "repeat(4, 1fr)" },
             gap: { xs: 4, md: 5 },
             mt: { xs: 5, sm: 7 },
           }}

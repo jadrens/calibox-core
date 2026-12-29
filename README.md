@@ -21,7 +21,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 - **[ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)**：用于丢包高，或对 UDP 限速的线路。
 - **[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)**：极其轻量的 L3 代理协议，避免因 TCP 和 TLS 握手延迟不一致而被识别为代理。
 
-**[文档](https://jadrens.github.io/calibox-core/zh/)** · [English docs](https://jadrens.github.io/calibox-core/en/) · [下载](https://github.com/jadrens/calibox-core/releases) · [在线面板](https://cbox.calico.moe) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/)
+**[文档](https://jadrens.github.io/calibox-core/zh/)** · [教程](https://jadrens.github.io/calibox-core/zh/docs/guide/choose/) · [English docs](https://jadrens.github.io/calibox-core/en/) · [下载](https://github.com/jadrens/calibox-core/releases) · [在线面板](https://cbox.calico.moe) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/)
 
 > [!NOTE]
 > 目前只有预发布版（alpha），配置格式和自研协议仍可能变化，升级时请同时更新客户端和服务端。
