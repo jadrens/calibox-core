@@ -489,13 +489,15 @@ fn plan_family_ops_for(
         ops.push(PlannedOp::Rule(marked));
 
         let lookup = RuleAction::Lookup(TABLE_ID);
-        if config.dns_hijack {
-            ops.push(local_dns(PRIORITY, lookup));
-        }
         let mut forwarded = base_rule(family, PRIORITY, lookup);
         forwarded.iifname = Some("lo".into());
         forwarded.invert = true;
         ops.push(PlannedOp::Rule(forwarded));
+        // Undo runs in reverse. RTM_DELRULE for "not iif lo" can also
+        // match "iif lo dport 53", so delete the specific rule first.
+        if config.dns_hijack {
+            ops.push(local_dns(PRIORITY, lookup));
+        }
         ops.push(local(PRIORITY, IpNet::from(IpAddr::from([0; 4])), lookup));
         for net in sources {
             ops.push(local(PRIORITY, net, lookup));
