@@ -104,7 +104,7 @@ sc.exe control calibox-core paramchange   # 热重载配置（等价 SIGHUP）
 
 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．本地测试可以用 `--profile release-fast`，它不做 LTO，编译更快．
 
-发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-v0.1.1`）会构建、测试并发布全部目标．每个目标都有两种包：不带后缀的不含 `tsubasa`，可以商用；带 `-noncommercial` 的包含它，不可商用．下面的命令用于手动构建．
+发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-v0.1.2`）会构建、测试并发布全部目标．每个目标都有两种包：不带后缀的不含 `tsubasa`，可以商用；带 `-noncommercial` 的包含它，不可商用．下面的命令用于手动构建．
 
 ```sh
 # 静态 Linux x86-64 musl，不依赖 glibc
