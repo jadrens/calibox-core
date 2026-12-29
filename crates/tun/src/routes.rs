@@ -114,7 +114,7 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         (1..=i32::MAX as u32).contains(&config.linux.routing_mark),
         "invalid TUN routing-mark"
     );
-    if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
+    if config.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
         ensure!(
             (1..=i32::MAX as u32).contains(&config.linux.auto_redirect_input_mark),
             "invalid TUN auto-redirect-input-mark"
@@ -326,7 +326,7 @@ fn plan_family_ops_for(
             RuleAction::Nop,
         )));
     }
-    if config.route_mode == crate::RouteMode::AllTun && has_family && !android {
+    if config.linux.route_mode == crate::RouteMode::AllTun && has_family && !android {
         // Only marked packets skip the local table, so ARP, neighbour discovery, multicast and
         // everything that the TUN writes back are delivered as before. There is always one rule
         // for the local table, even if this process dies halfway.
@@ -466,7 +466,7 @@ fn plan_family_ops_for(
     }
 
     // Keep Android's masked mark and strict-route's unreachable family intact.
-    let by_source = config.route_mode == crate::RouteMode::Black;
+    let by_source = config.linux.route_mode == crate::RouteMode::Black;
     if android || !has_family || !v4 || !by_source {
         let mut catch_all = base_rule(family, PRIORITY, RuleAction::Lookup(TABLE_ID));
         catch_all.invert = true;
@@ -760,7 +760,7 @@ impl Routes {
         #[cfg(target_os = "linux")]
         {
             use crate::{RouteMode, nft::ModeGuard};
-            routes.nft = match config.route_mode {
+            routes.nft = match config.linux.route_mode {
                 RouteMode::Black | RouteMode::White => None,
                 RouteMode::ContraTun => {
                     Some(ModeGuard::contra(config, &address_nets).context(
@@ -787,11 +787,11 @@ impl Routes {
             };
         }
         if address_nets.iter().any(|net| net.addr().is_ipv4()) {
-            if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
+            if config.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
                 relax_tun_rp_filter(&mut routes.restore, &config.device);
             }
             #[cfg(target_os = "linux")]
-            if config.route_mode != crate::RouteMode::Black {
+            if config.linux.route_mode != crate::RouteMode::Black {
                 warn_strict_rp_filter(&config.device);
             }
         }
@@ -1045,7 +1045,10 @@ mod tests {
     fn all_tun_always_keeps_a_rule_for_the_local_table() {
         let cfg = Config {
             auto_route: true,
-            route_mode: crate::RouteMode::AllTun,
+            linux: crate::LinuxOptions {
+                route_mode: crate::RouteMode::AllTun,
+                ..Default::default()
+            },
             ..Config::default()
         };
         for v4 in [true, false] {
@@ -1328,6 +1331,7 @@ mod tests {
             linux: crate::LinuxOptions {
                 routing_mark: 2026,
                 auto_redirect_input_mark: 0x2023,
+                ..Default::default()
             },
             route_exclude_address: vec!["198.51.100.1/32".into()],
             ..Config::default()

@@ -24,7 +24,6 @@ proxy:
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32', 'fdfe:dcba:9876::1/126']
     # auto-redirect: false                            # 用 nf_tables 接管 TCP 重定向、UDP/ICMP 打标与 DNS DNAT．默认：false
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
-    # route-mode: black                               # Linux 选源策略．可选 black、white、contra-tun 或 all-tun
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
     # exclude-interface: ['ap0']                      # 不经过 TUN 的网卡．默认：[]
@@ -36,6 +35,7 @@ proxy:
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
     # linux:                                          # 仅对 Linux 和 Android 有效
+    #   route-mode: black                             # Linux 选源策略．可选 black、white、contra-tun 或 all-tun
     #   routing-mark: 2026                            # 内核自身套接字的标记，1-2147483647．默认：2026
     #   auto-redirect-input-mark: 0x2023              # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
   # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
@@ -75,27 +75,6 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 **`auto-route`**: `boolean`
 
 是否安装路由，将本机流量导入 TUN．默认为 `false`．在 Linux 和 Android 上使用策略路由，见[下表](#xie-yi-zhan-yu-lu-you-biao-2026)，需要 `CAP_NET_ADMIN`．
-
-**`route-mode`**: `black` | `white` | `contra-tun` | `all-tun`
-
-Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用劫持的 DNS 查询除外．`contra-tun` 需要 `auto-route: true`、`CAP_NET_ADMIN`、支持所有者绑定的 nftables 路由链和 `nft_ct`．它可以独立于 `auto-redirect` 使用．
-
-`white` 需要 `auto-route: true`．除本机地址、局域网、显式排除和带 `routing-mark` 的流量外，其余流量都进入 TUN，绑定物理源地址的连接和本机服务的回包也不例外．它不依赖 nftables．外网主动访问本机服务时，回包不会从原路返回，连接通常会失败，因此只适合不对外提供服务的机器．
-
-`contra-tun` 保留本机地址、局域网和显式排除规则．其余本机连接即使绑定物理源地址也进入 TUN．对原本会进入 TUN 的本机服务回包，`output` 路由链在优先级 `-151` 读取内核缓存的连接方向，为回复方向设置 `routing-mark`，重新查主机路由．不修改连接标记，不重新建立代理连接．未跟踪、已过期或未命中反向元组的包按普通出站处理．启用前已建立但未被跟踪的连接可能需要重连．无法安装规则时启动失败．
-
-`all-tun` 在 `white` 的基础上，让外部主动访问本机的 TCP、UDP 和 ping 也先经过 TUN．Calibox 记住由对方发起的连接，把入站包原样交还内核，再把本机服务的回包从该地址所属的物理接口原样发出，双方仍是同一条 TCP 连接．这些连接不经过规则和出站．本机主动发起的连接照常匹配规则．
-
-- 需要 `auto-route: true`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、支持所有者绑定的 nftables 表、`nft_ct` 和 `nft_fib`．
-- 启动时自动开启 `net.ipv4.conf.all.forwarding`，TUN 配置了 IPv6 地址时也开启 `net.ipv6.conf.all.forwarding`，无法开启则启动失败．运行期间本机会像路由器一样转发其他设备的包，不需要时请用防火墙限制．内核在转发时默认忽略 IPv6 路由通告，因此还会把 `accept_ra` 为 `1` 的接口改为 `2`．
-- 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792．
-- 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
-- 防火墙会先在 `FORWARD` 链看到入站连接，再在 `INPUT` 链看到它来自 TUN 网卡．`FORWARD` 默认丢弃时要放行到 TUN 的流量，按物理接口限制端口的 `INPUT` 规则也要改为同时匹配 TUN 网卡，否则不再生效．
-- 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
-
-> 注意：同时使用 Docker、Podman 或虚拟机时，请在启动 `all-tun` 之前永久开启转发．如果转发是由 `all-tun` 开启的，之后启动的程序会以为它本来就开着，而 `all-tun` 退出或重载时会将它关闭，容器和虚拟机随即断网．可以在 `/etc/sysctl.d/` 中设置 `net.ipv4.ip_forward=1`，使用 IPv6 时再设置 `net.ipv6.conf.all.forwarding=1`．Docker 还可能将 `FORWARD` 链的默认策略设为丢弃，此时需要放行到 TUN 网卡的流量，否则外部无法访问本机服务．
-
-`white`、`contra-tun` 和 `all-tun` 会让公网来源的反向路由指向 TUN．物理接口的 `rp_filter` 为 `1`（严格）时，内核会丢弃公网发来的包，请改为 `2`．启动时会对这样的接口给出警告．
 
 **`auto-redirect`**: `boolean`
 
@@ -158,6 +137,27 @@ ping（ICMP Echo 请求）的处理方式．默认为 `blackhole`．
 **`linux`**: `object`
 
 仅对 Linux 和 Android 有效的选项，其他系统忽略．
+
+**`linux.route-mode`**: `black` | `white` | `contra-tun` | `all-tun`
+
+Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用劫持的 DNS 查询除外．`contra-tun` 需要 `auto-route: true`、`CAP_NET_ADMIN`、支持所有者绑定的 nftables 路由链和 `nft_ct`．它可以独立于 `auto-redirect` 使用．
+
+`white` 需要 `auto-route: true`．除本机地址、局域网、显式排除和带 `routing-mark` 的流量外，其余流量都进入 TUN，绑定物理源地址的连接和本机服务的回包也不例外．它不依赖 nftables．外网主动访问本机服务时，回包不会从原路返回，连接通常会失败，因此只适合不对外提供服务的机器．
+
+`contra-tun` 保留本机地址、局域网和显式排除规则．其余本机连接即使绑定物理源地址也进入 TUN．对原本会进入 TUN 的本机服务回包，`output` 路由链在优先级 `-151` 读取内核缓存的连接方向，为回复方向设置 `routing-mark`，重新查主机路由．不修改连接标记，不重新建立代理连接．未跟踪、已过期或未命中反向元组的包按普通出站处理．启用前已建立但未被跟踪的连接可能需要重连．无法安装规则时启动失败．
+
+`all-tun` 在 `white` 的基础上，让外部主动访问本机的 TCP、UDP 和 ping 也先经过 TUN．Calibox 记住由对方发起的连接，把入站包原样交还内核，再把本机服务的回包从该地址所属的物理接口原样发出，双方仍是同一条 TCP 连接．这些连接不经过规则和出站．本机主动发起的连接照常匹配规则．
+
+- 需要 `auto-route: true`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、支持所有者绑定的 nftables 表、`nft_ct` 和 `nft_fib`．
+- 启动时自动开启 `net.ipv4.conf.all.forwarding`，TUN 配置了 IPv6 地址时也开启 `net.ipv6.conf.all.forwarding`，无法开启则启动失败．运行期间本机会像路由器一样转发其他设备的包，不需要时请用防火墙限制．内核在转发时默认忽略 IPv6 路由通告，因此还会把 `accept_ra` 为 `1` 的接口改为 `2`．
+- 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792．
+- 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
+- 防火墙会先在 `FORWARD` 链看到入站连接，再在 `INPUT` 链看到它来自 TUN 网卡．`FORWARD` 默认丢弃时要放行到 TUN 的流量，按物理接口限制端口的 `INPUT` 规则也要改为同时匹配 TUN 网卡，否则不再生效．
+- 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
+
+> 注意：同时使用 Docker、Podman 或虚拟机时，请在启动 `all-tun` 之前永久开启转发．如果转发是由 `all-tun` 开启的，之后启动的程序会以为它本来就开着，而 `all-tun` 退出或重载时会将它关闭，容器和虚拟机随即断网．可以在 `/etc/sysctl.d/` 中设置 `net.ipv4.ip_forward=1`，使用 IPv6 时再设置 `net.ipv6.conf.all.forwarding=1`．Docker 还可能将 `FORWARD` 链的默认策略设为丢弃，此时需要放行到 TUN 网卡的流量，否则外部无法访问本机服务．
+
+`white`、`contra-tun` 和 `all-tun` 会让公网来源的反向路由指向 TUN．物理接口的 `rp_filter` 为 `1`（严格）时，内核会丢弃公网发来的包，请改为 `2`．启动时会对这样的接口给出警告．
 
 **`linux.routing-mark`**: `integer`
 

@@ -44,7 +44,7 @@ Returns the running configuration without secrets, users, nodes and rules.
     "include-interface": [],
     "exclude-uid": [],
     "exclude-uid-range": [],
-    "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 8227 },
+    "linux": { "route-mode": "black", "routing-mark": 2026, "auto-redirect-input-mark": 8227 },
     "endpoint-independent-nat": false,
     "forward-icmp": "blackhole",
     "max-tcp-sessions": 8192,

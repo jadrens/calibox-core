@@ -134,10 +134,6 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "auto-route-lan"
                 | "auto-redirect"
                 | "endpoint-independent-nat" => value.is_boolean(),
-                "route-mode" => matches!(
-                    value.as_str(),
-                    Some("black" | "white" | "contra-tun" | "all-tun")
-                ),
                 "device" | "stack" | "forward-icmp" => value.is_string(),
                 "dns-hijack"
                 | "addresses"
@@ -152,9 +148,13 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                     let Some(linux) = value.as_object_mut() else {
                         return false;
                     };
-                    linux.retain(|key, value| {
-                        matches!(key.as_str(), "routing-mark" | "auto-redirect-input-mark")
-                            && value.is_u64()
+                    linux.retain(|key, value| match key.as_str() {
+                        "route-mode" => matches!(
+                            value.as_str(),
+                            Some("black" | "white" | "contra-tun" | "all-tun")
+                        ),
+                        "routing-mark" | "auto-redirect-input-mark" => value.is_u64(),
+                        _ => false,
                     });
                     true
                 }

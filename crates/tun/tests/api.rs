@@ -29,7 +29,6 @@ fn public_contract() {
         addresses,
         stack,
         auto_route,
-        route_mode,
         auto_redirect,
         strict_route,
         auto_route_lan,
@@ -67,7 +66,7 @@ fn public_contract() {
     assert!(include_interface.is_empty());
     assert_eq!(mtu, 1420);
     assert!(!auto_route);
-    assert_eq!(route_mode, calibox_tun::RouteMode::Black);
+    assert_eq!(linux.route_mode, calibox_tun::RouteMode::Black);
     assert!(!auto_redirect);
     assert!(!strict_route);
     assert!(!auto_route_lan);
@@ -250,14 +249,20 @@ fn route_mode_requires_linux_auto_route() {
         ("contra-tun", RouteMode::ContraTun),
         ("all-tun", RouteMode::AllTun),
     ] {
-        let mut cfg: Config = serde_json::from_value(json!({"route-mode": name})).unwrap();
-        assert_eq!(cfg.route_mode, mode);
-        assert_eq!(serde_json::to_value(&cfg).unwrap()["route-mode"], name);
-        assert!(cfg.addresses().is_err());
+        let mut cfg: Config =
+            serde_json::from_value(json!({"linux": {"route-mode": name}})).unwrap();
+        assert_eq!(cfg.linux.route_mode, mode);
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["linux"]["route-mode"],
+            name
+        );
+        // Other systems ignore the Linux options.
+        let linux = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(cfg.addresses().is_err(), linux);
         cfg.auto_route = true;
-        assert_eq!(cfg.addresses().is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(cfg.addresses().is_ok(), !cfg!(target_os = "android"));
     }
-    assert!(serde_json::from_value::<Config>(json!({"route-mode":"unknown"})).is_err());
+    assert!(serde_json::from_value::<Config>(json!({"linux": {"route-mode": "unknown"}})).is_err());
 }
 
 #[test]
@@ -269,11 +274,15 @@ fn default_addresses_are_valid() {
 }
 
 #[test]
-fn marks_belong_to_the_linux_options() {
+fn linux_options_have_a_block() {
     let config: Config = serde_json::from_value(json!({ "linux": { "routing-mark": 7 } })).unwrap();
     assert_eq!(config.linux.routing_mark, 7);
     assert_eq!(config.linux.auto_redirect_input_mark, 0x2023);
-    for key in ["routing-mark", "auto-redirect-input-mark"] {
-        assert!(serde_json::from_value::<Config>(json!({ key: 7 })).is_err());
+    for old in [
+        json!({ "routing-mark": 7 }),
+        json!({ "auto-redirect-input-mark": 7 }),
+        json!({ "route-mode": "white" }),
+    ] {
+        assert!(serde_json::from_value::<Config>(old).is_err());
     }
 }

@@ -124,6 +124,8 @@ pub(crate) fn effective_auto_redirect_marks(
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct LinuxOptions {
+    /// Which packets enter the TUN.
+    pub route_mode: RouteMode,
     /// `SO_MARK` of the sockets of this program, which keeps them out of the TUN.
     pub routing_mark: u32,
     /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
@@ -134,6 +136,7 @@ pub struct LinuxOptions {
 impl Default for LinuxOptions {
     fn default() -> Self {
         Self {
+            route_mode: RouteMode::Black,
             routing_mark: 2026,
             auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
         }
@@ -151,7 +154,6 @@ pub struct Config {
     pub addresses: Vec<String>,
     #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
-    pub route_mode: RouteMode,
     /// Linux nf_tables TCP transparent redirect to a local listener.
     #[serde(rename(deserialize = "auto-redirect"))]
     pub auto_redirect: bool,
@@ -258,7 +260,10 @@ impl Config {
     }
 
     fn validate_route_mode(&self) -> Result<()> {
-        let mode = match self.route_mode {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return Ok(());
+        }
+        let mode = match self.linux.route_mode {
             RouteMode::Black => return Ok(()),
             RouteMode::White => "white",
             RouteMode::ContraTun => "contra-tun",
@@ -266,9 +271,12 @@ impl Config {
         };
         anyhow::ensure!(
             cfg!(target_os = "linux"),
-            "route-mode {mode} requires Linux"
+            "linux.route-mode {mode} requires Linux"
         );
-        anyhow::ensure!(self.auto_route, "route-mode {mode} requires auto-route");
+        anyhow::ensure!(
+            self.auto_route,
+            "linux.route-mode {mode} requires auto-route"
+        );
         Ok(())
     }
 
@@ -473,7 +481,6 @@ impl Default for Config {
             mtu: stack::DEFAULT_MTU,
             addresses: default_addresses(ipv6_available()),
             auto_route: false,
-            route_mode: RouteMode::Black,
             auto_redirect: false,
             strict_route: false,
             auto_route_lan: false,
@@ -528,7 +535,7 @@ fn prepare_linux_device(
     }
     #[cfg(target_os = "linux")]
     let device = {
-        let all = config.route_mode == RouteMode::AllTun;
+        let all = config.linux.route_mode == RouteMode::AllTun;
         alltun::Device {
             inner: device,
             forwarder: all.then(|| alltun::Forwarder::open(&config)).transpose()?,
@@ -542,7 +549,7 @@ fn prepare_linux_device(
         stack = ?config.stack,
         auto_route = config.auto_route,
         auto_redirect = redirect.is_some(),
-        route_mode = ?config.route_mode,
+        route_mode = ?config.linux.route_mode,
         strict_route = config.strict_route,
         auto_route_lan = config.auto_route_lan,
         endpoint_independent_nat = config.endpoint_independent_nat,

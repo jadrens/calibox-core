@@ -862,6 +862,7 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
             linux: calibox_tun::LinuxOptions {
                 routing_mark: 7001,
                 auto_redirect_input_mark: 0x2023,
+                ..Default::default()
             },
             forward_icmp: ForwardIcmp::Local,
             dns_hijack: true,
@@ -1079,8 +1080,8 @@ async fn white_captures_physical_sources_and_keeps_exclusions() -> Result<()> {
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
-        route_mode: calibox_tun::RouteMode::White,
         linux: calibox_tun::LinuxOptions {
+            route_mode: calibox_tun::RouteMode::White,
             routing_mark: 7001,
             ..Default::default()
         },
@@ -1378,10 +1379,10 @@ input()
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
-        route_mode: mode,
         stack,
         auto_redirect,
         linux: calibox_tun::LinuxOptions {
+            route_mode: mode,
             routing_mark: 7001,
             ..Default::default()
         },
