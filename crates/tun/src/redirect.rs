@@ -336,17 +336,24 @@ impl Redirect {
         let mark_v4 = addresses.iter().any(|ip| ip.is_ipv4());
         let mark_v6 = addresses.iter().any(|ip| ip.is_ipv6());
         let need_v4 = addresses.is_empty() || mark_v4;
-        let need_v6 = mark_v6;
         let v4 = if need_v4 {
             Some(bind_listener(false).context("bind IPv4 auto-redirect listener")?)
         } else {
             None
         };
-        let v6 = if need_v6 {
+        let v6 = if mark_v6 {
             Some(bind_listener(true).context("bind IPv6 auto-redirect listener")?)
+        } else if addresses.is_empty() {
+            // Nothing says that this host has IPv6.
+            bind_listener(true)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "IPv6 is unavailable; auto-redirect covers only IPv4");
+                })
+                .ok()
         } else {
             None
         };
+        let need_v6 = v6.is_some();
         let port_v4 = v4
             .as_ref()
             .map(|l| l.local_addr())

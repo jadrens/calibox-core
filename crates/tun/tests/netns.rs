@@ -887,6 +887,15 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         timeout(Duration::from_secs(3), tcp4.read_exact(&mut buf)).await??;
         assert_eq!(&buf, b"tcp4-redir");
         drop(tcp4);
+        let mut tcp6 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("[2001:db8::42]:443"),
+        )
+        .await??;
+        tcp6.write_all(b"tcp6-redir").await?;
+        timeout(Duration::from_secs(3), tcp6.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"tcp6-redir");
+        drop(tcp6);
 
         // 3. MarkMode UDP steering works without auto-route across Smoltcp, Mixed, AND System,
         // including sockets explicitly bound to the physical NIC IP!
@@ -899,7 +908,7 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(from, "198.51.100.42:8443".parse()?);
         assert_eq!(&ubuf[..n], b"udp4-mark-bound");
 
-        let udp6 = UdpSocket::bind("[::]:0").await?;
+        let udp6 = UdpSocket::bind("[fd25:a07c:6a30::2]:0").await?;
         udp6.send_to(b"udp6-mark", "[2001:db8::42]:8443").await?;
         let (n6, from6) = timeout(Duration::from_secs(3), udp6.recv_from(&mut ubuf)).await??;
         assert_eq!(from6, "[2001:db8::42]:8443".parse()?);
@@ -950,6 +959,16 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(&dtbuf, b"dns-tcp4");
         drop(dns_tcp4);
 
+        let mut dns_tcp6 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("[fd25:a07c:6a30::1]:53"),
+        )
+        .await??;
+        dns_tcp6.write_all(b"dns-tcp6").await?;
+        timeout(Duration::from_secs(3), dns_tcp6.read_exact(&mut dtbuf)).await??;
+        assert_eq!(&dtbuf, b"dns-tcp6");
+        drop(dns_tcp6);
+
         // 6. Live `NETLINK_ROUTE` topology change triggers atomic `nf_tables` table refresh across all chains!
         if stack == Stack::System {
             cmd_out("ip", &["route", "add", "10.77.0.0/16", "dev", "wan_mark0"]);
@@ -989,6 +1008,34 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(cmd_out("ip", &["-6", "rule", "show"]), rules_v6_before);
         assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
     }
+
+    // Without TUN addresses only TCP is redirected, but for both families.
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        addresses: Vec::new(),
+        auto_redirect: true,
+        routing_mark: 7001,
+        ..Config::default()
+    };
+    let task = tokio::spawn(prepare(config, "redir-tcp".into(), handler.clone()).await?);
+    for target in ["198.51.100.42:443", "[2001:db8::42]:443"] {
+        let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target)).await??;
+        tcp.write_all(b"tcp").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"tcp");
+    }
+    let hosts: Vec<_> = handler
+        .flows
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|flow| flow.target.host.clone())
+        .collect();
+    assert_eq!(hosts, ["198.51.100.42", "2001:db8::42"]);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
 
     cmd_out("ip", &["link", "del", "wan_mark0"]);
 

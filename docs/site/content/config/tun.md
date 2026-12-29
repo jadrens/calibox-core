@@ -83,7 +83,7 @@ Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用
 
 **`auto-redirect`**: `boolean`
 
-是否通过 `nf_tables` 在内核中透明重定向 TCP、通过防火墙打标（`output_udp_icmp` / `prerouting_udp_icmp`）将 UDP 与 ICMP Echo 导流进 TUN，并在启用 `dns.hijack-dns` 时对 53 端口 TCP/UDP 执行防火墙 `dnat`．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．启用后，经 `lfp` 和 `wireguard` 出站的连接不再保留[系统的 TCP 指纹](/docs/protocols/lfp/#tcp-zhi-wen)．
+是否通过 `nf_tables` 在内核中透明重定向 TCP、通过防火墙打标（`output_udp_icmp` / `prerouting_udp_icmp`）将 UDP 与 ICMP Echo 导流进 TUN，并在启用 `dns.hijack-dns` 时对 53 端口 TCP/UDP 执行防火墙 `dnat`．IPv4 和 IPv6 都支持，只处理 `addresses` 中已有的地址族．`addresses` 为空时只重定向 TCP，包括两种地址族．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．启用后，经 `lfp` 和 `wireguard` 出站的连接不再保留[系统的 TCP 指纹](/docs/protocols/lfp/#tcp-zhi-wen)．
 
 **`strict-route`**: `boolean`
 
