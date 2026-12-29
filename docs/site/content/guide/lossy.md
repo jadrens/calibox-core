@@ -17,7 +17,7 @@ description: 丢包高时仍然保持速度，以及怎样选择外层和调整�
 | 商业用途 | 可以 | **不可以** |
 | 怎样使用 | 作为 VLESS、Shadowsocks 或 LFP 的传输 | 独立的入站和出站 |
 
-两者的速度对比见[项目主页](https://github.com/jadrens/calibox-core#性能)．拿不准时先用 ADTP．
+两者的速度对比见[性能基准](/docs/other/benchmarks/#adtp-yu-tsubasa)．拿不准时先用 ADTP．
 
 ## 先选外层
 
