@@ -352,8 +352,10 @@ impl Routes {
         if has_v6 {
             let gw = default_v6.as_ref().and_then(|d| d.gateway.as_deref());
             for net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
+                // The TUN has an IPv6 address by default, even if the network has no IPv6.
                 let Some(gw) = gw else {
-                    bail!("route-exclude-address {net} requires an existing IPv6 default gateway");
+                    tracing::warn!(%net, "skipping route-exclude-address: the host has no IPv6 default gateway");
+                    continue;
                 };
                 let cidr = net.to_string();
                 routes.add(

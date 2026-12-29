@@ -421,7 +421,7 @@ fn apply_tun_override(
     }
     let inbound = select_default_tun_inbound(cfg)
         .context("enabling TUN requires a mixed, socks5, http, or tproxy inbound")?;
-    let addresses = if cfg.dns.ipv6 {
+    let addresses = if calibox_tun::ipv6_available() {
         vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()]
     } else {
         vec!["172.19.0.1/30".into()]

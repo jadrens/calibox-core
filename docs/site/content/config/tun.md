@@ -21,7 +21,7 @@ proxy:
     # file-descriptor: 3                              # 使用已打开的 TUN 设备．不能与路由选项同用．默认：无
     # stack: smoltcp                                  # smoltcp | mixed | system．默认：smoltcp
     # mtu: 1500                                       # 至少 576，使用 IPv6 时至少 1280．默认：1500
-    # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32']
+    # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32', 'fdfe:dcba:9876::1/126']
     # auto-redirect: false                            # 用 nf_tables 接管 TCP 重定向、UDP/ICMP 打标与 DNS DNAT．默认：false
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
     # route-mode: black                               # Linux 选源策略．可选 black 或 contra-tun
@@ -67,7 +67,7 @@ TUN 网卡的 MTU．默认为 `1500`．仅使用 IPv4 时必须 `>= 576`，包�
 
 **`addresses`**: `字符串列表`
 
-TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．不能落在 Fake-IP 池内．
+TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe:dcba:9876::1/126']`，本机系统禁用 IPv6 时只有前一个．网络暂时没有 IPv6 不影响默认值．只需要 IPv4，或 `mtu` 小于 `1280` 时，请只填 IPv4 地址．不能落在 Fake-IP 池内．
 
 使用 `auto-route`、`mixed` 或 `system` 时至少需要一个地址，其中 `mixed` 和 `system` 不接受回环地址．在 Windows 上只能设置一个 IPv4 地址．
 
