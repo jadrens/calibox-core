@@ -633,6 +633,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-cover-site"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "calibox-transport",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen 0.13.2",
+ "serde",
+ "shaped-rustls",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xray-h3",
+ "xray-h3-quinn",
+ "xray-quinn",
+]
+
+[[package]]
 name = "calibox-direct-lab"
 version = "0.1.0"
 dependencies = [
@@ -670,6 +694,7 @@ dependencies = [
  "blake3",
  "bytes",
  "calibox-adtp",
+ "calibox-cover-site",
  "calibox-link",
  "calibox-reality",
  "calibox-transport",
