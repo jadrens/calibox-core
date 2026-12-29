@@ -5,7 +5,7 @@ sidebar_position: 2
 
 # Benchmarks
 
-The results come from GitHub Actions and are medians of several rounds. CI uses shared virtual machines, so only compare values within one table. The ADTP results come from [a run on 2026-12-28](https://github.com/jadrens/calibox-core/actions/runs/52152219664), those of DirTLS from [a run on 2026-12-27](https://github.com/jadrens/calibox-core/actions/runs/52117089834). The other sections name their own.
+The results come from GitHub Actions and are medians of several rounds. CI uses shared virtual machines, so only compare values within one table. Unless noted otherwise, they were measured with alpha-v0.1.1 in [one run](https://github.com/jadrens/calibox-core/actions/runs/52501775420) on 2026-12-29.
 
 ## ADTP and tsubasa
 
@@ -15,44 +15,47 @@ Download speed of one connection (Mbit/s):
 
 | Loss in each direction | ADTP UDP | tsubasa UDP | ADTP QUIC look | tsubasa QUIC look | ADTP Fake-TCP | tsubasa Fake-TCP |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0% | 92.3 | **92.6** | 92.2 | **92.5** | 91.6 | **92.0** |
-| 1% | 90.8 | **91.3** | 90.7 | **91.4** | 90.1 | **90.9** |
-| 5% | 88.7 | 88.7 | **89.2** | 88.7 | 88.9 | **90.3** |
-| 10% | **88.1** | 85.8 | **88.6** | 85.7 | 85.7 | **89.5** |
-| 20% | **85.5** | 82.0 | **87.4** | 80.7 | 81.8 | **88.5** |
-| 30% | **78.7** | 74.7 | **80.4** | 75.8 | 83.1 | **85.1** |
+| 0% | 92.4 | **92.6** | 91.6 | **92.5** | 91.2 | **92.0** |
+| 1% | 89.5 | **91.8** | 90.5 | **91.2** | 90.1 | **90.9** |
+| 5% | 88.5 | **88.8** | **88.9** | 88.7 | 89.5 | **90.2** |
+| 10% | **87.0** | 85.4 | **87.6** | 86.7 | 87.4 | **89.3** |
+| 20% | **84.0** | 81.1 | **86.0** | 79.9 | 85.7 | **88.0** |
+| 30% | **82.3** | 75.5 | **83.2** | 76.3 | 82.7 | **85.0** |
 
-- Up to 5% loss, both are about equal. With more loss, ADTP is faster over UDP and with the QUIC look, and tsubasa is faster over Fake-TCP.
-- Over Fake-TCP, ADTP needs less than half the CPU time of tsubasa per GB.
-- ADTP varies more with high loss: at 20% loss over Fake-TCP, its rounds range from 77.1 to 86.8 Mbit/s and those of tsubasa from 87.9 to 89.0. In each of two earlier tests, one round of ADTP was below 35. At 30% loss, a 64 KiB file takes 315–396 ms with ADTP and 167–177 ms with tsubasa.
+- Up to 5% loss, the two are within 3% of each other. With more loss, ADTP is faster over UDP and with the QUIC look, and tsubasa is faster over Fake-TCP.
+- Over Fake-TCP, ADTP needs 40–50% of the CPU time of tsubasa per GB.
+- At 30% loss, the speed of ADTP varies more: 74–83 Mbit/s over UDP, against 73–77 for tsubasa, and 74–86 over Fake-TCP, against 83–86.
+- At 30% loss, the response time of a 64 KiB file varies less with ADTP: 143–156 ms over Fake-TCP, against 151–198 ms for tsubasa.
+
+Known issue: with 300 Mbit/s available and 10% loss or more, ADTP in alpha-v0.1.1 gets much slower in some rounds, down to less than 20 Mbit/s ([test](https://github.com/jadrens/calibox-core/actions/runs/52503806478)).
 
 Forwarded UDP data, 200 packets of 500 bytes per second, with tsubasa in its TUN mode:
 
 | Loss in each direction | ADTP 99th percentile latency | tsubasa 99th percentile latency | ADTP Data sent | tsubasa Data sent |
 | ---: | ---: | ---: | ---: | ---: |
-| 0% | 61 ms | 61 ms | **1.21×** | 1.28× |
-| 1% | 64 ms | **60 ms** | 1.97× | **1.87×** |
-| 5% | 63 ms | 63 ms | 2.64× | **2.44×** |
-| 10% | **64 ms** | 65 ms | **2.96×** | 2.98× |
-| 20% | 69 ms | **65 ms** | 3.70× | **3.62×** |
-| 30% | 93 ms | **65 ms** | **4.59×** | 4.80× |
+| 0% | 60 ms | 60 ms | 1.42× | **1.28×** |
+| 1% | **61 ms** | 65 ms | **1.56×** | 1.82× |
+| 5% | **60 ms** | 65 ms | 2.43× | **2.42×** |
+| 10% | 65 ms | 65 ms | **2.44×** | 2.99× |
+| 20% | 65 ms | 65 ms | 3.65× | **3.64×** |
+| 30% | 70 ms | **65 ms** | **3.68×** | 4.75× |
 
-Both restored every lost packet. The latency of the path itself is 60 ms. Up to 20% loss the latencies are similar, and at 30% tsubasa is lower. Both send about the same amount.
+The latency of the path itself is 60 ms. Both restored practically every lost packet; only at 20% loss, ADTP missed 0.12% in one round. At 30% loss, tsubasa has the lower latency and ADTP sends less.
 
 ## Comparison with Concord
 
-[Concord](https://github.com/concord-net/concord) is the Rust core of FlClash, here the official release `v0.1.1+3`. Both take turns on the same machine with 1 CPU for the core and 6 rounds per test. Direct and both SS ciphers were measured twice ([first](https://github.com/jadrens/calibox-core/actions/runs/52238444021), [second](https://github.com/jadrens/calibox-core/actions/runs/52244551954), 2026-12-28) on different machines. The table shows the change of calibox relative to Concord. Where the two runs differ, a slash separates them:
+[Concord](https://github.com/concord-net/concord) is the Rust core of FlClash, here the official release `v0.1.1+3`. Both take turns on the same machine with 1 CPU for the core and 6 rounds per test. The table shows the change of calibox relative to Concord:
 
 | | Direct | HTTP | SOCKS5 | HTTPS | SS AES-128 | SS2022 AES-128 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Download throughput, 1 connection | — | — | — | **+3%** | **+19%** / equal | — / −11% |
-| Download CPU (per GB) | equal | equal | equal | equal | **−17%** / equal | +6% / +15% |
-| Upload CPU (per GB) | equal | equal | equal | equal | **−29%** / equal | equal |
-| New connections per second | **+16%** | **+9%** | **+7%** | **+29%** | equal | equal / **+9%** |
-| CPU of new connections | equal / **−15%** | **−11%** | **−10%** | **−26%** | **−16%** / **−14%** | **−13%** / **−15%** |
-| CPU of 64-byte requests | equal / +5% | equal | +4% | equal | **−9%** / **−4%** | **−1%** / equal |
-| Peak memory while downloading | **−18%** | **−19%** | **−19%** | **−15%** | **−17%** / **−18%** | **−20%** |
-| Memory with 1000 connections | **−4%** / **−3%** | **−3%** | **−3%** | +10% | **−8%** | **−11%** |
+| Download throughput, 1 connection | — | — | — | equal | **+17%** | **+4%** |
+| Download CPU (per GB) | equal | equal | equal | +5% | **−16%** | **−4%** |
+| Upload CPU (per GB) | equal | equal | equal | **−12%** | **−29%** | **−29%** |
+| New connections per second | **+18%** | **+10%** | **+6%** | **+22%** | **+12%** | equal |
+| CPU of new connections | **−18%** | **−10%** | **−8%** | **−23%** | **−17%** | **−15%** |
+| CPU of 64-byte requests | equal | +5% | +4% | +1% | **−7%** | **−5%** |
+| Peak memory while downloading | **−17%** | **−17%** | **−17%** | **−15%** | **−14%** | **−15%** |
+| Memory with 1000 connections | **−3%** | equal | **−1%** | +10% | **−5%** | **−8%** |
 
 - "Equal" means that the 95% confidence interval of the difference contains 0.
 - The throughput and transfer CPU of SS depend on the processor. On another machine, the other core may lead.
@@ -60,26 +63,26 @@ Both restored every lost packet. The latency of the path itself is 60 ms. Up to 
 
 ## Throughput and memory
 
-Each core uses 1 CPU and connects as a client to the same sing-box server, with the median of 6 rounds. The protocols were measured on different machines ([one run](https://github.com/jadrens/calibox-core/actions/runs/52238444021), 2026-12-28), so only compare within a row:
+Each core uses 1 CPU and connects as a client to the same sing-box server, with the median of 6 rounds. The protocols were measured on different machines, so only compare within a row:
 
 | | calibox-core | Concord | mihomo | sing-box | Xray |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| HTTP download (Gbps)¹ | 24.4 | 24.6 | 24.3 | 26.9 | 14.1 |
-| SOCKS5 download (Gbps)¹ | 36.5 | 36.9 | 36.3 | 37.5 | 15.8 |
-| HTTPS download (Gbps) | **12.3** | 11.9 | 11.8 | 11.9 | 10.5 |
-| SS AES-128 download (Gbps) | **7.4** | 6.2 | 3.0 | 3.3 | 6.6 |
-| SS2022 AES-128 download (Gbps)² | 16.7 | 16.9 | 11.7 | 16.7 | 15.1 |
-| HTTP new connections per second | **8,110** | 7,420 | 4,960 | 4,970 | 4,260 |
-| SOCKS5 new connections per second | **7,340** | 6,870 | 5,160 | 5,370 | 5,640 |
-| HTTPS new connections per second | **3,860** | 2,990 | 1,850 | 1,520 | 1,180 |
-| SS AES-128 new connections per second | **4,140** | 3,730 | 3,030 | 3,220 | 2,720 |
-| SS2022 AES-128 new connections per second | **8,260** | 7,640 | 6,180 | 6,610 | 3,950 |
-| Idle memory (MiB) | **20–24** | 25–28 | 42–43 | 50–52 | 30–32 |
-| Memory with 1000 connections (MiB) | 32–44 | 33–40 | 66–108 | 67–123 | 76–134 |
+| HTTP download (Gbps)¹ | 30.9 | 30.5 | 30.4 | 32.3 | 10.9 |
+| SOCKS5 download (Gbps)¹ | 37.1 | 39.3 | 36.9 | 37.9 | 16.2 |
+| HTTPS download (Gbps) | 8.9 | 8.8 | 6.1 | 6.1 | 4.8 |
+| SS AES-128 download (Gbps) | **7.4** | 6.3 | 3.1 | 3.3 | 6.8 |
+| SS2022 AES-128 download (Gbps) | **10.0** | 9.7 | 5.9 | 7.9 | 7.4 |
+| HTTP new connections per second | **6,390** | 5,810 | 4,160 | 4,390 | 4,200 |
+| SOCKS5 new connections per second | **7,660** | 7,210 | 5,380 | 5,570 | 5,920 |
+| HTTPS new connections per second | **2,950** | 2,420 | 1,590 | 1,250 | 1,030 |
+| SS AES-128 new connections per second | **4,330** | 3,860 | 3,140 | 3,360 | 2,810 |
+| SS2022 AES-128 new connections per second² | 4,130 | 3,650 | 2,940 | 3,020 | 2,100 |
+| Idle memory (MiB) | **20–24** | 24–28 | 41–44 | 51–52 | 30–32 |
+| Memory with 1000 connections (MiB) | 32–44 | 33–40 | 63–108 | 67–122 | 72–130 |
 
 ¹ Except with Xray, the test tool used up its CPU before the core did. The differences are within the margin of error and only show that the speeds are similar.
 
-² The server limits this result of Concord. The differences between calibox-core, Concord and sing-box are within the margin of error.
+² The server limited calibox-core in two rounds, and the difference to Concord is within the margin of error. The same margin applies to HTTPS downloads.
 
 ## DirTLS
 
@@ -88,10 +91,10 @@ If the website uses TLS 1.3, DirTLS uses its TLS connection directly. A new conn
 | | DirTLS | REALITY + Vision | Xray REALITY + Vision |
 | --- | ---: | ---: | ---: |
 | First byte on a new connection (50 ms RTT, 154 ms direct) | **157 ms** | 208 ms | 209 ms |
-| Download throughput (4 connections) | 24.9 Gbps | 23.2 Gbps | 25.0 Gbps |
-| Upload throughput (4 connections) | **25.2 Gbps** | 22.5 Gbps | 20.8 Gbps |
-| Download CPU (per GiB) | 0.26 s | 0.50 s | **0.22 s** |
-| Upload CPU (per GiB) | **0.28 s** | 0.50 s | 0.68 s |
+| Download throughput (4 connections) | 16.8 Gbps | 15.5 Gbps | 16.6 Gbps |
+| Upload throughput (4 connections) | **16.7 Gbps** | 16.0 Gbps | 14.5 Gbps |
+| Download CPU (per GiB) | 0.48 s | 0.76 s | **0.39 s** |
+| Upload CPU (per GiB) | **0.48 s** | 0.75 s | 0.91 s |
 
 DirTLS needs calibox-core on both ends. Use REALITY + Vision with Xray. See [below](#dirtls-on-a-local-machine) for an earlier test on a local machine.
 
