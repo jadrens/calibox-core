@@ -1,4 +1,3 @@
-use super::super::proof::Ticks;
 use super::super::server::{Arrival, Server};
 use super::super::{QuicCarrier, UdpCarrier, tls};
 use super::*;
@@ -27,6 +26,7 @@ fn read(datagrams: &[Vec<u8>]) -> Sample {
 }
 
 /// A directory where the helper prints `output`, then stops with an error.
+#[cfg(unix)]
 fn installed(output: &[u8]) -> (tempfile::TempDir, Cronet) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(LIBRARY), output).unwrap();
@@ -82,6 +82,7 @@ async fn connect(samples: Arc<Samples>, sni: &str) -> Vec<Vec<u8>> {
 }
 
 /// `flight` differs from `sample` in the connection ID and the ML-KEM key only.
+#[cfg(unix)]
 fn assert_follows(flight: &[Vec<u8>], sample: &Sample) {
     let ours = read(flight);
     assert_eq!(ours.packets.len(), sample.packets.len());
@@ -132,6 +133,7 @@ fn damaged_flights_are_refused() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_opening_follows_the_sample() {
     let (_dir, cronet) = installed(RECORDED);
@@ -143,10 +145,15 @@ async fn an_opening_follows_the_sample() {
     // The first connection ID still proves who the client is.
     let dcid = &flight[0][parse_long(&flight[0]).unwrap().dcid];
     let proof = super::super::proof::Proof::new(&PSK);
-    assert!(proof.read(dcid, Ticks::now()).is_some());
+    assert!(
+        proof
+            .read(dcid, super::super::proof::Ticks::now())
+            .is_some()
+    );
 }
 
 /// Any datagram of the first flight may get lost. The repetition brings all of the ClientHello.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_lost_datagram_is_repeated() {
     use super::super::client::Client;
@@ -181,6 +188,7 @@ async fn a_lost_datagram_is_repeated() {
 }
 
 /// A new opening waits for a sample of its own and never repeats one.
+#[cfg(unix)]
 #[tokio::test]
 async fn starting_over_takes_a_new_sample() {
     use super::super::client::Client;
@@ -208,6 +216,7 @@ async fn starting_over_takes_a_new_sample() {
     assert_follows(&second, &read(&recorded()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_broken_helper_gives_a_clear_error() {
     let error = |cronet: Cronet, sni: &'static str, limit| async move {

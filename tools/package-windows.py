@@ -2,7 +2,8 @@
 """Packs a Windows release: calibox-core.exe with the files it needs, in one directory. These are
 wintun.dll for TUN, and on x86-64 WinDivert, which `adtp-ftcp` and `direct-lab` `syn-bait` need.
 
-  tools/package-windows.py [--arch x86_64|arm64] [--with tsubasa] <calibox-core.exe> <output.zip>
+  tools/package-windows.py [--arch x86_64|arm64] [--with tsubasa] [--cronet-helper <exe>]
+                           <calibox-core.exe> <output.zip>
   tools/package-windows.py --windivert <directory>    puts only the files of WinDivert there
 """
 
@@ -55,6 +56,7 @@ def main() -> None:
     parser.add_argument("--arch", choices=WINTUN_DIRECTORY, default="x86_64")
     parser.add_argument("--with", dest="feature", choices=["tsubasa"], help="add its licence")
     parser.add_argument("--windivert", type=Path, metavar="DIRECTORY")
+    parser.add_argument("--cronet-helper", type=Path, metavar="EXE")
     parser.add_argument("exe", type=Path, nargs="?")
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
@@ -69,8 +71,11 @@ def main() -> None:
     if args.arch == "x86_64":
         files |= windivert()
     files["calibox-core.exe"] = args.exe.read_bytes()
-    if b"vcruntime140" in files["calibox-core.exe"].lower():
-        sys.exit("calibox-core.exe needs the Visual C++ runtime, which Windows does not come with")
+    if args.cronet_helper:
+        files["calibox-cronet-helper.exe"] = args.cronet_helper.read_bytes()
+    for name in files:
+        if name.startswith("calibox-") and b"vcruntime140" in files[name].lower():
+            sys.exit(f"{name} needs the Visual C++ runtime, which Windows does not come with")
     files["windows.yaml"] = (root / "examples/windows.yaml").read_bytes()
     for name in ("LICENSE", "NOTICE"):
         files[f"{name}.txt"] = (root / name).read_bytes()

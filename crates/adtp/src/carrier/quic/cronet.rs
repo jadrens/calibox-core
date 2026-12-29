@@ -31,6 +31,9 @@ const LIBRARY: &str = if cfg!(windows) {
 } else {
     "libcronet.so"
 };
+/// `CREATE_NO_WINDOW` of the Windows API.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// A QUIC endpoint must be able to receive this much (RFC 9000 §14.1), and an Initial from a
 /// client is at least as long.
 const MIN_DATAGRAM: usize = 1200;
@@ -165,7 +168,11 @@ impl Cronet {
 
     /// Let libcronet open a connection to `sni`, which never leaves this computer.
     async fn sample(&self, sni: &str, limit: Duration) -> Result<Sample> {
-        let mut child = Command::new(&self.helper)
+        let mut command = Command::new(&self.helper);
+        // Otherwise a core without a console would show a window.
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command
             .arg(&self.library)
             .arg(sni)
             .stdin(Stdio::null())
@@ -279,5 +286,5 @@ impl Samples {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

@@ -661,7 +661,8 @@ fn fingerprint_cronet_is_for_full_handshakes_of_udp_quic_clients() {
 
     config("basic").unwrap().validate().unwrap();
     let cronet = config("cronet").unwrap();
-    assert_eq!(cronet.validate().is_ok(), cfg!(target_os = "linux"));
+    let supported = cfg!(any(target_os = "linux", windows));
+    assert_eq!(cronet.validate().is_ok(), supported);
     assert_eq!(cronet.carrier_options().fingerprint, Fingerprint::Cronet);
     for broken in [
         ClientConfig {

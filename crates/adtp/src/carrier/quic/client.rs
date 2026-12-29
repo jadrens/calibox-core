@@ -214,8 +214,9 @@ impl Client {
                 hidden = packet.to_vec();
             }
             let sealed = self.veil.hide(&dcid, &hidden);
-            match self.samples.as_ref().and_then(|samples| samples.take()) {
-                Some(mut sample) => {
+            match &self.samples {
+                Some(samples) => {
+                    let mut sample = samples.take().expect("the caller saw that it is ready");
                     tls::hide_in_client_hello(&mut OsRng, &mut sample.hello, &sealed);
                     layout = sample.packets;
                     sample.hello

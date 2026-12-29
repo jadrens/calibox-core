@@ -123,10 +123,12 @@ PY
     if cl=$(command -v cl.exe); then PATH=$(dirname "$cl"):$PATH; fi
     # Windows does not come with the runtime library of Visual C++, so it goes into the program.
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+    cargo build --release --locked --target "$triple" -p calibox-cronet-helper
     for edition in "${editions[@]}"; do
       edition "$edition"
       build
       python tools/package-windows.py --arch "$arch" "${features[@]/--features/--with}" \
+        --cronet-helper "$output/$triple/release/calibox-cronet-helper.exe" \
         "$output/$triple/release/calibox-core.exe" "dist/$name.zip"
     done
     ;;

@@ -311,8 +311,8 @@ impl CarrierOptions {
             } else if self.zero_rtt {
                 // libcronet has no session ticket of the disguise's website.
                 Some("does not work with send-earlydata")
-            } else if !cfg!(target_os = "linux") {
-                Some("is only supported on Linux")
+            } else if !cfg!(any(target_os = "linux", windows)) {
+                Some("is only supported on Linux and Windows")
             } else {
                 None
             };
