@@ -17,7 +17,7 @@ Below 1% loss there is little difference. Try [DirTLS](/docs/guide/dirtls/) firs
 | Commercial use | Allowed | **Not allowed** |
 | How to use it | As the transport of VLESS, Shadowsocks or LFP | Its own inbound and outbound |
 
-The [project page](https://github.com/jadrens/calibox-core) compares their speed. If you are not sure, start with ADTP.
+See the [benchmarks](/docs/other/benchmarks/#adtp-and-tsubasa) for their speed. If you are not sure, start with ADTP.
 
 ## Choose the outside first
 
