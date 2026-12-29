@@ -12,6 +12,8 @@ pub mod checksum;
 pub mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inherited;
+#[cfg(any(target_os = "windows", test))]
+mod lan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -172,7 +174,7 @@ pub struct Config {
     /// Enforce strict TUN routing (blocks unconfigured IP family so traffic cannot leak).
     #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
-    /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux only).
+    /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux and Windows).
     /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `linux.exclude-interface` first.
     #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,

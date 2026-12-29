@@ -31,14 +31,15 @@ use windows_sys::Win32::{
     },
     Networking::WinSock::{
         ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
-        MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
+        MIB_IPPROTO_LOCAL, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+        SOCKADDR_INET,
     },
     System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     },
 };
 
-use crate::{Config, Stack, outbound::OutboundInterfaces, stack::PacketDevice, windows_wfp};
+use crate::{Config, Stack, lan, outbound::OutboundInterfaces, stack::PacketDevice, windows_wfp};
 
 const WINTUN_RING_CAPACITY: u32 = 0x40_0000;
 const RX_POOL_BUFFERS: usize = 192;
@@ -380,12 +381,9 @@ impl PacketDevice for &Device {
 }
 
 pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
-    ensure!(
-        !config.auto_route_lan,
-        "auto-route-lan is supported only on Linux"
-    );
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
+        ensure!(!config.auto_route_lan, "auto-route-lan requires auto-route");
         ensure!(
             config.route_exclude_address.is_empty(),
             "route-exclude-address requires auto-route"
@@ -749,6 +747,33 @@ fn default_route(ipv6: bool, exclude_if_index: u32) -> Result<Option<DefaultRout
     Ok(best)
 }
 
+/// The routes of all interfaces, except for those of the TUN.
+fn routing_table(ipv6: bool, tun_if_index: u32) -> Vec<lan::Route> {
+    let family = if ipv6 { AF_INET6 } else { AF_INET };
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: allocates table on NO_ERROR, freed by MibTableGuard.
+    let rc = unsafe { GetIpForwardTable2(family, &mut table) };
+    if rc != NO_ERROR || table.is_null() {
+        return Vec::new();
+    }
+    let _guard = MibTableGuard(table);
+    // SAFETY: the table has `NumEntries` rows and lives until the end of this function.
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    rows.iter()
+        .filter(|row| row.InterfaceIndex != tun_if_index)
+        .filter_map(|row| {
+            Some(lan::Route {
+                net: row_prefix_to_ipnet(&row.DestinationPrefix)?,
+                if_index: row.InterfaceIndex,
+                gateway: sockaddr_inet_to_ip(&row.NextHop).filter(|ip| !ip.is_unspecified()),
+                system: row.Protocol == MIB_IPPROTO_LOCAL,
+            })
+        })
+        .collect()
+}
+
 fn is_split_default_prefix(net: IpNet) -> bool {
     matches!(
         net.to_string().as_str(),
@@ -963,6 +988,83 @@ pub(crate) struct Routes {
     bound_outbound: bool,
     /// Present with auto-route: what is needed to keep the binding current.
     outbound: Option<OutboundState>,
+    lan: Option<LanRoutes>,
+}
+
+/// The networks of the LAN in the TUN, with `auto-route-lan`.
+struct LanRoutes {
+    tun_if_index: u32,
+    families: Vec<bool>,
+    excluded: Vec<IpNet>,
+    installed: Mutex<Vec<(IpNet, MIB_IPFORWARD_ROW2)>>,
+}
+
+impl LanRoutes {
+    /// Makes the routes fit the network that the host is in now.
+    fn update(&self) {
+        let mut wanted = Vec::new();
+        for &ipv6 in &self.families {
+            let Ok(Some(outbound)) = default_route(ipv6, self.tun_if_index) else {
+                continue;
+            };
+            let table = routing_table(ipv6, self.tun_if_index);
+            wanted.extend(lan::networks(&table, outbound.if_index, &self.excluded));
+        }
+        let mut installed = self.installed.lock();
+        installed.retain(|(net, row)| {
+            let keep = wanted.contains(net);
+            if !keep {
+                delete_route(row);
+                tracing::info!(%net, "TUN no longer takes this LAN network");
+            }
+            keep
+        });
+        for net in wanted {
+            if installed.iter().any(|(other, _)| *other == net) {
+                continue;
+            }
+            let row = make_forward_row(self.tun_if_index, net, None);
+            // SAFETY: `row` is a complete route.
+            match unsafe { CreateIpForwardEntry2(&row) } {
+                NO_ERROR => {
+                    tracing::info!(%net, "TUN takes this LAN network");
+                    installed.push((net, row));
+                }
+                // The connected network of the TUN itself.
+                ERROR_OBJECT_ALREADY_EXISTS => {}
+                rc => tracing::warn!(%net, win32 = rc, "cannot route a LAN network into TUN"),
+            }
+        }
+    }
+
+    async fn follow(&self) {
+        let mut changes = calibox_transport::net::subscribe_network_changes();
+        loop {
+            // The timer is for changes that nobody has reported.
+            let recheck = tokio::time::sleep(std::time::Duration::from_secs(60));
+            tokio::select! {
+                Ok(()) = changes.changed() => {}
+                () = recheck => {}
+            }
+            self.update();
+        }
+    }
+}
+
+impl Drop for LanRoutes {
+    fn drop(&mut self) {
+        for (_, row) in self.installed.get_mut().drain(..) {
+            delete_route(&row);
+        }
+    }
+}
+
+fn delete_route(row: &MIB_IPFORWARD_ROW2) {
+    // SAFETY: `row` is a route that CreateIpForwardEntry2 has taken.
+    let rc = unsafe { DeleteIpForwardEntry2(row) };
+    if rc != NO_ERROR && rc != ERROR_NOT_FOUND {
+        tracing::warn!(win32 = rc, "Windows Wintun route cleanup failed");
+    }
 }
 
 struct OutboundState {
@@ -1064,13 +1166,25 @@ impl Routes {
             initial,
         });
 
+        if config.auto_route_lan {
+            let families = [has_v4.then_some(false), has_v6.then_some(true)];
+            let lan = LanRoutes {
+                tun_if_index: if_index,
+                families: families.into_iter().flatten().collect(),
+                excluded: excluded.clone(),
+                installed: Mutex::default(),
+            };
+            routes.lan = Some(lan);
+        }
+
         if has_v4 {
+            let table = routing_table(false, if_index);
             routes.set_tun_metric(AF_INET, if_index);
             for &net in excluded.iter().filter(|n| n.addr().is_ipv4()) {
                 let Some(gw) = default_v4.as_ref() else {
                     bail!("route-exclude-address {net} requires an existing IPv4 default gateway");
                 };
-                routes.add_route(gw.if_index, net, gw.gateway)?;
+                routes.add_route(gw.if_index, net, lan::gateway(&table, gw.if_index, net))?;
             }
             for split in ["0.0.0.0/1", "128.0.0.0/1"] {
                 routes.add_route(if_index, split.parse()?, None)?;
@@ -1082,13 +1196,14 @@ impl Routes {
         }
 
         if has_v6 {
+            let table = routing_table(true, if_index);
             routes.set_tun_metric(AF_INET6, if_index);
             for &net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
                 let Some(gw) = default_v6.as_ref() else {
                     tracing::warn!(%net, "skipping route-exclude-address: the host has no IPv6 default gateway");
                     continue;
                 };
-                routes.add_route(gw.if_index, net, gw.gateway)?;
+                routes.add_route(gw.if_index, net, lan::gateway(&table, gw.if_index, net))?;
             }
             for split in ["::/1", "8000::/1"] {
                 routes.add_route(if_index, split.parse()?, None)?;
@@ -1113,6 +1228,10 @@ impl Routes {
             }
         }
 
+        // Last, so that the exclusions are there before.
+        if let Some(lan) = &routes.lan {
+            lan.update();
+        }
         routes._dns_guard = configure_adapter_dns(config, if_index, &nets, &excluded);
         if should_install_dns_leak_guard(config) {
             routes._wfp_guard = windows_wfp::install_dns_leak_guard(if_index);
@@ -1127,15 +1246,21 @@ impl Routes {
             return std::future::pending().await;
         };
         let (tun_if_index, need_v4, need_v6) = (state.tun_if_index, state.need_v4, state.need_v6);
-        crate::outbound::follow_default_route(
+        let lan = async {
+            match &self.lan {
+                Some(lan) => lan.follow().await,
+                None => std::future::pending().await,
+            }
+        };
+        let outbound = crate::outbound::follow_default_route(
             state.initial,
             need_v4,
             need_v6,
             std::sync::Arc::new(move || resolve_outbound(tun_if_index, need_v4, need_v6)),
             |next| calibox_transport::net::set_outbound_interface(next.v4, next.v6),
             calibox_transport::net::subscribe_network_changes(),
-        )
-        .await
+        );
+        tokio::join!(outbound, lan);
     }
 }
 
@@ -1144,11 +1269,9 @@ impl Drop for Routes {
         if self.bound_outbound {
             calibox_transport::net::set_outbound_interface(None, None);
         }
+        self.lan = None;
         for row in self.undo_routes.drain(..).rev() {
-            let rc = unsafe { DeleteIpForwardEntry2(&row) };
-            if rc != NO_ERROR && rc != ERROR_NOT_FOUND {
-                tracing::warn!(win32 = rc, "Windows Wintun route cleanup failed");
-            }
+            delete_route(&row);
         }
         for (family, if_index, auto, metric) in self.saved_metrics.drain(..).rev() {
             set_interface_metric(family, if_index, auto, metric);
@@ -1254,6 +1377,25 @@ mod tests {
             };
             assert!(validate(&lo6).is_err(), "{stack:?} ipv6 loopback");
         }
+    }
+
+    #[test]
+    fn auto_route_lan_needs_auto_route() {
+        let mut config = Config {
+            auto_route: true,
+            auto_route_lan: true,
+            ..Config::default()
+        };
+        assert!(validate(&config).is_ok());
+        config.auto_route = false;
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn the_routing_table_is_readable() {
+        let table = routing_table(false, u32::MAX);
+        assert!(table.iter().any(|route| route.net.addr().is_loopback()));
+        assert!(routing_table(false, table[0].if_index).len() < table.len());
     }
 
     #[test]
