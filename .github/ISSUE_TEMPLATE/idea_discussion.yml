@@ -1,0 +1,25 @@
+name: 思路讨论 / Idea & design
+description: 协议与算法设计、架构重构、性能优化思路或尚未定型的技术方案。Protocol/algorithm ideas, architecture, performance trade-offs or open designs.
+labels: ["discussion"]
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: 背景与动机 / Context & motivation
+      description: 什么现象、瓶颈或设计问题促使你提出这个想法？（例如高丢包表现、握手延迟、CPU/内存开销、模块边界等。）What observation, bottleneck or design question prompted this?
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 初步思路 / Initial idea
+      description: 你的设想、协议或算法草图，或几种候选方案。Your sketch, hypothesis, or candidate approaches.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: 权衡与未决问题 / Trade-offs & open questions
+      description: 可能带来的代价（实现复杂度、协议线格式兼容性、权限要求、Linux / Windows / Android 差异）以及需要一起讨论的问题。Possible costs (complexity, wire compatibility, privileges, platform differences) and open questions.
