@@ -24,6 +24,7 @@ proxy:
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32']
     # auto-redirect: false                            # Redirect TCP, mark UDP/ICMP & DNAT DNS with nf_tables. Default: false
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
+    # route-mode: black                               # Linux source routing policy. Choose black or contra-tun.
     # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
     # exclude-interface: ['ap0']                      # Interfaces that bypass TUN. Default: []

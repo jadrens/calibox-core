@@ -998,6 +998,22 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
 async fn contra_tun_preserves_server_replies_and_captures_bound_clients() -> Result<()> {
+    check_contra_tun(Stack::Smoltcp, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_system_relay() -> Result<()> {
+    check_contra_tun(Stack::System, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_mixed_with_auto_redirect() -> Result<()> {
+    check_contra_tun(Stack::Mixed, true).await
+}
+
+async fn check_contra_tun(stack: Stack, auto_redirect: bool) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     use tokio::net::{TcpListener, TcpSocket, UdpSocket};
@@ -1087,6 +1103,8 @@ input()
     let config = Config {
         auto_route: true,
         route_mode: calibox_tun::RouteMode::ContraTun,
+        stack,
+        auto_redirect,
         routing_mark: 7001,
         addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
         ..Config::default()

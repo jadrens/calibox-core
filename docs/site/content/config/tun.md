@@ -24,6 +24,7 @@ proxy:
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # 默认：['172.19.0.1/32']
     # auto-redirect: false                            # 用 nf_tables 接管 TCP 重定向、UDP/ICMP 打标与 DNS DNAT．默认：false
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
+    # route-mode: black                               # Linux 选源策略．可选 black 或 contra-tun
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
     # exclude-interface: ['ap0']                      # 不经过 TUN 的网卡．默认：[]
