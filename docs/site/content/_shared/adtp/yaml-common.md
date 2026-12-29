@@ -2,20 +2,12 @@ mode: fec                             # fec | retransmit．默认：fec
 dial: 0                               # -100 减少丢包，100 提高速度，仅用于 fec．默认：0
 startup: normal                       # conservative | normal | aggressive | insane．默认：normal
 startup-overrides:                    # 单独覆盖档位中的参数，此处为 normal 的值
-  initial-cwnd-kib: 24                # 6-1024
+  initial-cwnd-kib: 64                # 6-1024
   initial-pacing-mib-s: 64            # 1-1024
-  ack-growth-percent: 175             # 1-800
-  warm-cap-kib: 512                   # 6-32768，不小于 initial-cwnd-kib
-  probe-limit-percent: 100            # 0-400，0 表示不限制
-  fec-warm-percent: 85                # 1-100．fec-* 仅用于 mode: fec
-  fec-reopen-percent: 115             # 100-400
-  fec-slow-percent: 70                # 1-100
-  fec-slow-delay-us: 2500             # 1-15000
-  fec-max-rounds: 10                  # 1-64
-  fec-validation-rounds: 2            # 1-8
-  fec-validation-growth-percent: 25   # 0-100
-  fec-validation-cap-percent: 115     # 100-200
-  # retx-warm-percent: 100            # 1-100．retx-* 仅用于 mode: retransmit
+  # ack-growth-percent: 175           # 1-800．以下仅用于 mode: retransmit
+  # warm-cap-kib: 512                 # 6-32768，不小于 initial-cwnd-kib
+  # probe-limit-percent: 100          # 0-400，0 表示不限制
+  # retx-warm-percent: 100            # 1-100
   # retx-warm-bdp-percent: 67         # 1-200
   # retx-warm-cap-mb-s: 64            # 1-1024
   # retx-pacing-gain-percent: 277     # 100-800
@@ -27,9 +19,6 @@ startup-overrides:                    # 单独覆盖档位中的参数，此处�
 fec:                                  # 仅用于 mode: fec
   policy: auto                        # auto | fixed | off．默认：auto
   max-window: 64                      # 1-64．默认：64
-  recovery: analytic                  # analytic | legacy | delay-model | online | neural．默认：analytic
-  overhead-price-milli: 250           # 越大冗余越少．默认：250
-  exogenous-delay-filter: true        # 忽略与发送无关的时延．默认：true
   fixed-redundancy-bps: 2000          # 用于 policy: fixed．0-10000，100 为 1%．默认：2000
 # congestion:                         # 仅用于 mode: retransmit
 #   algo: auto                        # auto | bbr3 | copa | brutal-guarded | brutal．默认：auto

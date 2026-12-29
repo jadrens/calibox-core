@@ -401,18 +401,7 @@ fn startup_overrides_validation_and_serde() {
         "startup": "normal",
         "startup-overrides": {
             "initial-cwnd-kib": 32,
-            "initial-pacing-mib-s": 80,
-            "ack-growth-percent": 150,
-            "warm-cap-kib": 1024,
-            "probe-limit-percent": 110,
-            "fec-warm-percent": 90,
-            "fec-reopen-percent": 120,
-            "fec-slow-percent": 65,
-            "fec-slow-delay-us": 3000,
-            "fec-max-rounds": 12,
-            "fec-validation-rounds": 3,
-            "fec-validation-growth-percent": 20,
-            "fec-validation-cap-percent": 120
+            "initial-pacing-mib-s": 80
         }
     });
     let fec_cfg: ClientConfig = serde_json::from_value(fec_json).unwrap();
@@ -426,6 +415,9 @@ fn startup_overrides_validation_and_serde() {
         "mode": "retransmit",
         "startup": "aggressive",
         "startup-overrides": {
+            "ack-growth-percent": 150,
+            "warm-cap-kib": 1024,
+            "probe-limit-percent": 110,
             "retx-warm-percent": 80,
             "retx-warm-bdp-percent": 90,
             "retx-warm-cap-mb-s": 100,
@@ -449,17 +441,15 @@ fn startup_overrides_validation_and_serde() {
 
     // Cross-mode fields rejected.
     for bad in [
-        r#"{"mode":"retransmit","startup-overrides":{"fec-warm-percent":80}}"#,
         r#"{"mode":"fec","startup-overrides":{"retx-warm-percent":80}}"#,
         r#"{"mode":"fec","startup-overrides":{"retx-early-brake":true}}"#,
         r#"{"mode":"retransmit","congestion":{"ml-startup":true},"startup-overrides":{"initial-cwnd-kib":32}}"#,
         r#"{"mode":"retransmit","congestion":{"algo":"copa"},"startup-overrides":{"initial-cwnd-kib":32}}"#,
         r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":5}}"#,
-        r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":0}}"#,
+        r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":150}}"#,
         r#"{"mode":"retransmit","startup-overrides":{"retx-progress-percent":100}}"#,
-        r#"{"mode":"fec","startup-overrides":{"fec-validation-rounds":9}}"#,
-        r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
-        r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
+        r#"{"mode":"retransmit","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
+        r#"{"mode":"retransmit","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
     ] {
         let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
         assert!(

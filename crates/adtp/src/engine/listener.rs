@@ -17,7 +17,7 @@ use crate::crypto::{
     derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
 };
 use crate::error::{AdtpError, Result};
-use crate::optimizer::PathProfileCache;
+use crate::path_cache::PathProfileCache;
 use crate::wire::{
     EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, FLAG_ENCRYPTED, PacketHeader, PacketType,
     RetryPacket, ServerHello, VersionNegotiation, find_ext, open_client_hello,

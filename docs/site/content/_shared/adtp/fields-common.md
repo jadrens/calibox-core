@@ -25,33 +25,24 @@ ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密�
 | `aggressive` | `48 KiB` | `128 MiB/s` | `250%` | `2 MiB` |
 | `insane` | `96 KiB` | `256 MiB/s` | `400%` | 传输上限 |
 
+上表用于纯重传模式．FEC 模式只用档位决定首批发送的数据量，四档依次为 `16 KiB`、`64 KiB`、`128 KiB` 和 `256 KiB`，之后按测得的带宽发送．
+
 **`startup-overrides`**: `object`
 
-逐项覆盖发送端的启动参数，共 22 项．可选．`congestion.algo` 必须为 `auto` 或 `bbr3`，并且 `ml-startup: false`．
+逐项覆盖发送端的启动参数，共 14 项．可选．`congestion.algo` 必须为 `auto` 或 `bbr3`，并且 `ml-startup: false`．
 
 省略的字段沿用 `startup` 档位，未知字段会报错．`warm-cap-kib` 不能小于最终的初始窗口．
 
-以下 5 项在 FEC 和 Retransmit 模式下都可以使用：
+以下 2 项在 FEC 和 Retransmit 模式下都可以使用：
 
-- `initial-cwnd-kib`：`6–1024`．
+- `initial-cwnd-kib`：`6–1024`．在 FEC 模式下为首批发送的数据量．
 - `initial-pacing-mib-s`：`1–1024`．
+
+以下 12 项仅用于 `mode: retransmit`：
+
 - `ack-growth-percent`：`1–800`．
 - `warm-cap-kib`：`6–32768`．
 - `probe-limit-percent`：`0–400`，`0` 表示关闭限速．
-
-以下 8 项仅用于 `mode: fec`：
-
-- `fec-warm-percent`：`1–100`．
-- `fec-reopen-percent`：`100–400`．
-- `fec-slow-percent`：`1–100`．
-- `fec-slow-delay-us`：`1–15000`．
-- `fec-max-rounds`：`1–64`．
-- `fec-validation-rounds`：`1–8`．
-- `fec-validation-growth-percent`：`0–100`．
-- `fec-validation-cap-percent`：`100–200`．
-
-以下 9 项仅用于 `mode: retransmit`：
-
 - `retx-warm-percent`：`1–100`．
 - `retx-warm-bdp-percent`：`1–200`．
 - `retx-warm-cap-mb-s`：`1–1024`．
@@ -69,14 +60,6 @@ FEC 参数．可选．仅用于 `fec` 模式．
 - `policy`：冗余策略．可选值为 `auto`、`fixed` 和 `off`．默认为 `auto`．
 - `max-window`：一个修复包最多覆盖的包数．默认为 `64`，取值范围为 `1–64`，同时受 `perf` 的 `fec-max-window` 限制．
 - `fixed-redundancy-bps`：`policy: fixed` 时的冗余率，单位为万分之一．取值范围为 `0–10000`．默认为 `2000`，即 20%．
-- `recovery`：`policy` 为 `auto` 时的冗余决策方式．默认为 `analytic`．可选值：
-  - `analytic`：发送端有积压时只用重传，其他情况下沿用 `legacy` 的规则．
-  - `legacy`：根据 `dial` 和实测丢包率计算冗余．
-  - `delay-model`：发送端有积压时只用重传，其他情况下按时延与开销的代价模型计算冗余．
-  - `online`：在 `delay-model` 的基础上，运行时自动调整冗余的价格．
-  - `neural`：在 `delay-model` 的基础上，用内置的神经网络修正冗余．
-- `overhead-price-milli`：代价模型中冗余的价格，单位为千分之一．值越大，冗余越少．默认为 `250`．用于 `delay-model`、`online` 和 `neural`．
-- `exogenous-delay-filter`：估计排队时延时，是否排除不随发送速率变化的时延，例如 Wi-Fi 抖动．默认为 `true`．
 
 **`congestion`**: `object`
 

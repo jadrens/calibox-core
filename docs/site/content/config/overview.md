@@ -342,22 +342,13 @@ inbounds:                                       # 入站监听器列表（至少
     #     dial: 0                               # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0，<0 压低残余丢包，>0 偏向吞吐）
     #     startup: normal                       # 发送端启动档位：conservative | normal（默认）| aggressive | insane（客户端控上传、服务端控下载）
     #     # startup-overrides:                  # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
-    #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+    #     #   # --- 通用（2 项，FEC / Retransmit 均可用）---
     #     #   initial-cwnd-kib: 32              # 首批拥塞窗口 KiB（6..=1024）
     #     #   initial-pacing-mib-s: 80          # 初始发送速率 MiB/s（1..=1024）
-    #     #   ack-growth-percent: 150           # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
-    #     #   warm-cap-kib: 1024                # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
-    #     #   probe-limit-percent: 110          # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
-    #     #   # --- 仅 mode: fec（8 项）---
-    #     #   fec-warm-percent: 90              # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
-    #     #   fec-reopen-percent: 120           # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
-    #     #   fec-slow-percent: 65              # 提前降速保护的慢交付比例阈值（1..=100）
-    #     #   fec-slow-delay-us: 3000           # 提前降速保护的排队增量阈值 μs（1..=15000）
-    #     #   fec-max-rounds: 12                # 冷启动最大轮数（1..=64）
-    #     #   fec-validation-rounds: 3          # 热启动验证轮数（1..=8）
-    #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
-    #     #   fec-validation-cap-percent: 120   # 热启动验证期 BDP 窗口上限百分比（100..=200）
-    #     #   # --- 仅 mode: retransmit（9 项）---
+    #     #   # --- 仅 mode: retransmit（12 项）---
+    #     #   # ack-growth-percent: 150         # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+    #     #   # warm-cap-kib: 1024              # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+    #     #   # probe-limit-percent: 110        # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
     #     #   # retx-warm-percent: 80           # 本端发送历史速率缩放百分比（1..=100）
     #     #   # retx-warm-bdp-percent: 90       # 本端发送历史 BDP 窗口百分比（1..=200）
     #     #   # retx-warm-cap-mb-s: 100         # 本端发送历史速率上限 MB/s（1..=1024）
@@ -370,9 +361,6 @@ inbounds:                                       # 入站监听器列表（至少
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
     #     #   max-window: 64                    # 最大编码窗口包数（1..=64，默认 64）
-    #     #   recovery: analytic                # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
-    #     #   overhead-price-milli: 250         # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
-    #     #   exogenous-delay-filter: true      # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
     #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
@@ -855,22 +843,13 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
   #   #     # startup-overrides:                # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
-  #   #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+  #   #     #   # --- 通用（2 项，FEC / Retransmit 均可用）---
   #   #     #   initial-cwnd-kib: 32            # 首批拥塞窗口 KiB（6..=1024）
   #   #     #   initial-pacing-mib-s: 80        # 初始发送速率 MiB/s（1..=1024）
-  #   #     #   ack-growth-percent: 150         # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
-  #   #     #   warm-cap-kib: 1024              # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
-  #   #     #   probe-limit-percent: 110        # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
-  #   #     #   # --- 仅 mode: fec（8 项）---
-  #   #     #   fec-warm-percent: 90            # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
-  #   #     #   fec-reopen-percent: 120         # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
-  #   #     #   fec-slow-percent: 65            # 提前降速保护的慢交付比例阈值（1..=100）
-  #   #     #   fec-slow-delay-us: 3000         # 提前降速保护的排队增量阈值 μs（1..=15000）
-  #   #     #   fec-max-rounds: 12              # 冷启动最大轮数（1..=64）
-  #   #     #   fec-validation-rounds: 3        # 热启动验证轮数（1..=8）
-  #   #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
-  #   #     #   fec-validation-cap-percent: 120 # 热启动验证期 BDP 窗口上限百分比（100..=200）
-  #   #     #   # --- 仅 mode: retransmit（9 项）---
+  #   #     #   # --- 仅 mode: retransmit（12 项）---
+  #   #     #   # ack-growth-percent: 150       # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+  #   #     #   # warm-cap-kib: 1024            # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+  #   #     #   # probe-limit-percent: 110      # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
   #   #     #   # retx-warm-percent: 80         # 本端发送历史速率缩放百分比（1..=100）
   #   #     #   # retx-warm-bdp-percent: 90     # 本端发送历史 BDP 窗口百分比（1..=200）
   #   #     #   # retx-warm-cap-mb-s: 100       # 本端发送历史速率上限 MB/s（1..=1024）
@@ -883,9 +862,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # fec:                              # [可选] FEC 细粒度配置
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
   #   #     #   max-window: 64                  # 最大编码窗口包数（1..=64，默认 64）
-  #   #     #   recovery: analytic              # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
-  #   #     #   overhead-price-milli: 250       # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
-  #   #     #   exogenous-delay-filter: true    # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
   #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal

@@ -10,8 +10,6 @@ use bytes::Bytes;
 
 use crate::arq::SentPacket;
 use crate::clock::Instant;
-use crate::config::FecPolicy;
-use crate::optimizer::MAX_DATAGRAM_REPAIRS;
 use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
@@ -20,6 +18,9 @@ use super::ConnDriver;
 
 /// What `Frame::StripeRepair` adds to the largest packet of its stripe. `Frame::Stripe` is shorter.
 pub(super) const STRIPE_OVERHEAD: usize = 1 + 8 + 1 + 1 + 2 + 2 + 2;
+
+/// Ethernet, IPv4 and UDP.
+const OUTER_HEADERS: u64 = 42;
 
 pub(super) enum RepairAction {
     None,
@@ -132,12 +133,9 @@ impl ConnDriver {
         }
 
         if has_data_frame && pacing_bps < 500_000_000 {
-            self.path
-                .pacer
-                .charge(wire_len as u64 + 42, pacing_bps, sent_at);
+            self.charge_pacer(wire_len as u64, pacing_bps, sent_at);
         }
 
-        let in_flight_before = self.path.arq.bytes_in_flight;
         if let ModeController::Retransmit { cc, .. } = &mut self.path.ctrl {
             let started = self.path.rx_sampler.as_ref().is_none_or(|rx| rx.tx_started);
             if has_new_data || (has_data_frame && started) {
@@ -172,8 +170,6 @@ impl ConnDriver {
         packet.sent_at = sent_at;
         self.path.arq.on_packet_sent(packet);
         let in_flight_after = self.path.arq.bytes_in_flight;
-        let min_rtt_us = self.path.arq.rtt.min_rtt_us;
-        let rtt_has_sample = self.path.arq.rtt.has_sample();
 
         match &mut self.path.ctrl {
             ModeController::Retransmit { cc, .. } => {
@@ -181,25 +177,10 @@ impl ConnDriver {
                     cc.note_cwnd_limited(sent_at);
                 }
             }
-            ModeController::Fec {
-                optimizer, window, ..
-            } => {
+            ModeController::Fec { rate, .. } => {
                 if has_data_frame {
-                    optimizer.on_resume_sent(wire_len as u64);
+                    rate.on_sent(wire_len as u64, sent_at);
                 }
-                let cwnd = optimizer.decision().cwnd_bytes as u64;
-                window.on_packet_sent(
-                    pn,
-                    wire_len,
-                    has_data_frame,
-                    has_new_data,
-                    in_flight_before,
-                    in_flight_after,
-                    cwnd,
-                    min_rtt_us,
-                    rtt_has_sample,
-                    sent_at,
-                );
             }
         }
     }
@@ -229,6 +210,17 @@ impl ConnDriver {
             && let Some(stripe) = stripe
         {
             stripes_tx.on_piece_unsent(stripe);
+        }
+    }
+
+    /// Retransmit mode paces with the headers around a packet. FEC mode measures the bandwidth
+    /// without them and must not count them here.
+    fn charge_pacer(&mut self, bytes: u64, pacing_bps: u64, now: Instant) {
+        let pacer = &mut self.path.pacer;
+        if self.mode.is_fec() {
+            pacer.charge_with_headers(bytes, OUTER_HEADERS, pacing_bps, now);
+        } else {
+            pacer.charge(bytes + OUTER_HEADERS, pacing_bps, now);
         }
     }
 
@@ -354,12 +346,9 @@ impl ConnDriver {
         now: Instant,
     ) {
         if pacing_bps < 500_000_000 {
-            self.path.pacer.charge(r_len as u64 + 42, pacing_bps, now);
+            self.charge_pacer(r_len as u64, pacing_bps, now);
         }
         self.packets_sent += 1;
-        if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
-            window.on_repair_sent(r_len);
-        }
         self.path.arq.on_packet_sent(SentPacket {
             pn: r_pn,
             sent_at: now,
@@ -527,10 +516,6 @@ impl ConnDriver {
                         frames.push(sf);
                     }
                 }
-            } else if (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold))
-                && let ModeController::Fec { window, .. } = &mut self.path.ctrl
-            {
-                window.note_hit_cwnd();
             }
         } else if allow_retx
             || repair_due
@@ -538,9 +523,6 @@ impl ConnDriver {
                 && (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold)))
         {
             self.path.pacer_deadline = Some(pacer_now + pacer_wait.min(Duration::from_millis(25)));
-            if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
-                window.note_hit_pacer();
-            }
         }
 
         if frames.is_empty() && piece.is_empty() && stripe.is_none() {
@@ -565,28 +547,8 @@ impl ConnDriver {
             }
             .encode(&mut self.tx_plain_buf);
         }
-        if has_datagram
-            && let ModeController::Fec {
-                optimizer,
-                fec_enc,
-                fec_policy: FecPolicy::Auto,
-                last_redundancy_bps,
-                ..
-            } = &mut self.path.ctrl
-        {
-            optimizer.note_datagram_sent(pacer_now);
-            if !fec_enc.active() {
-                optimizer.refresh_plan();
-                let bps = (optimizer.repair_share() * 10_000.0)
-                    .round()
-                    .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0) as u16;
-                if bps > 0 {
-                    *last_redundancy_bps = bps;
-                    fec_enc.set_redundancy(bps);
-                }
-            }
-        } else if has_datagram && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl {
-            optimizer.note_datagram_sent(pacer_now);
+        if has_datagram && !self.covers_datagrams() {
+            self.path.ctrl.update_redundancy();
         }
 
         let pn = self.path.arq.alloc_pn();
@@ -611,7 +573,7 @@ impl ConnDriver {
         let batch_limit = self
             .path
             .pacer
-            .ready_batch_packets(wire_len as u64 + 42, pacing_bps, pacer_now)
+            .ready_batch_packets(wire_len as u64 + OUTER_HEADERS, pacing_bps, pacer_now)
             .min(64 - burst_sent);
         let duplicate_arq_retx = !protected
             && !has_new_data
@@ -714,7 +676,7 @@ impl ConnDriver {
         segment
     }
 
-    /// Commit a transmitted packet to ARQ/pacer/optimizer state and feed the FEC encoder.
+    /// Commit a transmitted packet to ARQ and pacer state and feed the FEC encoder.
     /// Returns `true` if new FEC repair packets are queued and ready to be paced out.
     pub(super) fn commit_sent_packet_and_fec(&mut self, plan: PlannedTxPacket) -> bool {
         let pn = plan.packet.pn;

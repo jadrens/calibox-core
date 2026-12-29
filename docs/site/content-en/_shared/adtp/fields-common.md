@@ -26,15 +26,16 @@ The preset is not negotiated with the peer. The client setting controls upload a
 | `aggressive` | `48 KiB` | `128 MiB/s` | `250%` | `2 MiB` |
 | `insane` | `96 KiB` | `256 MiB/s` | `400%` | Transport cap |
 
+The table applies to retransmit mode. In FEC mode the preset only sets how much is sent at once at the start: `16 KiB`, `64 KiB`, `128 KiB` and `256 KiB`. After that the sender follows the measured bandwidth.
+
 **`startup-overrides`**: `object`
 
-Overrides individual startup parameters of the local sender. Optional. There are **22** fields in total. Omitted fields keep the value of the `startup` preset, and unknown keys cause an error.
+Overrides individual startup parameters of the local sender. Optional. There are **14** fields in total. Omitted fields keep the value of the `startup` preset, and unknown keys cause an error.
 
 This option requires `auto`/`bbr3` and `ml-startup: false`. `warm-cap-kib` must not be smaller than the final initial cwnd.
 
-- 5 fields for both FEC and Retransmit: `initial-cwnd-kib` (`6–1024`), `initial-pacing-mib-s` (`1–1024`), `ack-growth-percent` (`1–800`), `warm-cap-kib` (`6–32768`), `probe-limit-percent` (`0–400`, `0` disables it).
-- 8 fields for `mode: fec` only: `fec-warm-percent` (`1–100`), `fec-reopen-percent` (`100–400`), `fec-slow-percent` (`1–100`), `fec-slow-delay-us` (`1–15000`), `fec-max-rounds` (`1–64`), `fec-validation-rounds` (`1–8`), `fec-validation-growth-percent` (`0–100`), `fec-validation-cap-percent` (`100–200`).
-- 9 fields for `mode: retransmit` only: `retx-warm-percent` (`1–100`), `retx-warm-bdp-percent` (`1–200`), `retx-warm-cap-mb-s` (`1–1024`), `retx-pacing-gain-percent` (`100–800`), `retx-cwnd-gain-percent` (`100–800`), `retx-progress-percent` (`101–200`), `retx-stall-rounds` (`1–32`), `retx-flight-limit-percent` (`0–800`, `0` adds no cap), `retx-early-brake` (`bool`).
+- 2 fields for both FEC and Retransmit: `initial-cwnd-kib` (`6–1024`, in FEC mode what is sent at once at the start), `initial-pacing-mib-s` (`1–1024`).
+- 12 fields for `mode: retransmit` only: `ack-growth-percent` (`1–800`), `warm-cap-kib` (`6–32768`), `probe-limit-percent` (`0–400`, `0` disables it), `retx-warm-percent` (`1–100`), `retx-warm-bdp-percent` (`1–200`), `retx-warm-cap-mb-s` (`1–1024`), `retx-pacing-gain-percent` (`100–800`), `retx-cwnd-gain-percent` (`100–800`), `retx-progress-percent` (`101–200`), `retx-stall-rounds` (`1–32`), `retx-flight-limit-percent` (`0–800`, `0` adds no cap), `retx-early-brake` (`bool`).
 
 **`fec`**: `object`
 
@@ -43,14 +44,6 @@ The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 - `policy`: `auto`, `fixed` or `off`. Default value is `auto`.
 - `max-window`: the most packets one repair packet covers. The valid range is `1–64`. Default value is `64`. `fec-max-window` in `perf` also limits it.
 - `fixed-redundancy-bps`: the redundancy with `policy: fixed`, in hundredths of a percent. The valid range is `0–10000`. Default value is `2000`, which is 20%.
-- `recovery`: how redundancy is decided when `policy` is `auto`. Default value is `analytic`. Available values:
-  - `analytic`: retransmission only while the sender is backlogged, and the `legacy` rule otherwise.
-  - `legacy`: redundancy based on `dial` and the measured loss.
-  - `delay-model`: retransmission only while backlogged, and a delay and overhead cost model otherwise.
-  - `online`: `delay-model` with the redundancy price tuned at runtime.
-  - `neural`: `delay-model` adjusted by a built-in neural network.
-- `overhead-price-milli`: the price of redundancy in the cost model, in thousandths. Higher values send less redundancy. Default value is `250`. Used by `delay-model`, `online` and `neural`.
-- `exogenous-delay-filter`: whether to exclude delay that does not respond to rate changes, such as Wi-Fi jitter, from the queue estimate. Default value is `true`.
 
 **`congestion`**: `object`
 

@@ -56,8 +56,8 @@ jobs:
         run: |
           mkdir -p out bin
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REF"
-          cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab --example recovery_bench
-          cp target/release/examples/{adtp_bench,adtp_lab,recovery_bench} bin/
+          cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab
+          cp target/release/examples/{adtp_bench,adtp_lab} bin/
           (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab)
           for b in adtp_bench adtp_lab; do cp "$RUNNER_TEMP/base-target/release/examples/$b" "bin/${b}_base"; done
           echo "base $(git rev-parse "$BASE_REF^{commit}")  new $GITHUB_SHA" | tee out/revisions.txt
@@ -68,7 +68,6 @@ jobs:
       - name: Run alternating rounds
         run: |
           lscpu | tee out/cpu.txt
-          ./bin/recovery_bench | tee out/recovery_bench.txt
           for i in 1 2 3 4 5; do
             timeout 300 ./bin/adtp_bench_base > "out/base_$i.txt" 2>&1
             timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1

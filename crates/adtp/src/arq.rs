@@ -22,7 +22,7 @@ pub const PACKET_THRESHOLD: u64 = 3;
 pub const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(10);
 
 /// RTT estimator (RFC 9002 §5) updated ONLY from physically received (`Received`) packets,
-/// with zero-alloc sliding window `d_avg_us` and `d_p95_us` for `UtilityOptimizer` / `FEC_ACK`,
+/// with zero-alloc sliding window `d_avg_us` and `d_p95_us` for `FEC_ACK`,
 /// plus 10-second `min_rtt` expiration for route-shift resilience.
 #[derive(Debug)]
 pub struct RttEstimator {
@@ -243,10 +243,12 @@ pub struct AckOutcome {
     pub max_acked_wire_bytes: usize,
     /// Packets recovered via FEC (count).
     pub fec_recovered_packets: u64,
-    /// Packets newly declared lost (for ARQ retransmission & CC / optimizer loss signal).
+    /// Packets newly declared lost (for ARQ retransmission & the loss signal of the rate control).
     pub lost_packets: Vec<SentPacket>,
     /// Stripes of the packets that arrived, once for each.
     pub arrived_pieces: Vec<u64>,
+    /// When the packets were sent that arrived.
+    pub arrived_sent_at: Vec<Instant>,
     /// Packets previously declared lost or FEC-recovered that subsequently arrived physically
     /// (confirmed reordering / spurious loss, NOT physical drop).
     pub spurious_losses: u64,
@@ -514,6 +516,7 @@ impl ArqSender {
                     let pkt = entry.pkt;
                     outcome.arrived_pieces.extend(pkt.stripe);
                     if !pkt.is_pmtud_probe {
+                        outcome.arrived_sent_at.push(pkt.sent_at);
                         self.bytes_in_flight =
                             self.bytes_in_flight.saturating_sub(pkt.bytes as u64);
                         outcome.physical_acked_wire_bytes += pkt.bytes as u64;
@@ -1135,13 +1138,7 @@ impl AckReceiver {
     }
 
     /// Build a unified 3-in-1 `FEC_ACK` frame (FEC Mode: `recv_ranges` + `fec_ranges` + delay/rank).
-    pub fn build_fec_ack(
-        &mut self,
-        d_avg_us: u32,
-        d_p95_us: u32,
-        rank_deficit: u16,
-        now: Instant,
-    ) -> Option<Frame> {
+    pub fn build_fec_ack(&mut self, now: Instant) -> Option<Frame> {
         let largest_acked = self.largest_pn?;
         let ack_delay_us = self
             .largest_recv_at
@@ -1158,22 +1155,13 @@ impl AckReceiver {
             ack_delay_us,
             recv_ranges,
             fec_ranges,
-            d_avg_us,
-            d_p95_us,
-            rank_deficit,
             stripes: StripeReport::default(),
         })
     }
 
     /// Build a compact repeat ACK for early or post-idle flights that went quiet,
     /// protecting against reverse burst loss swallowing the sole ACK of a small flight.
-    pub fn build_echo_ack(
-        &mut self,
-        d_avg_us: u32,
-        d_p95_us: u32,
-        is_fec: bool,
-        now: Instant,
-    ) -> Option<Frame> {
+    pub fn build_echo_ack(&mut self, is_fec: bool, now: Instant) -> Option<Frame> {
         let largest_acked = self.largest_pn?;
         let ack_delay_us = self
             .largest_recv_at
@@ -1188,9 +1176,6 @@ impl AckReceiver {
                 ack_delay_us,
                 recv_ranges,
                 fec_ranges,
-                d_avg_us,
-                d_p95_us,
-                rank_deficit: 0,
                 stripes: StripeReport::default(),
             })
         } else {

@@ -35,13 +35,13 @@
 <rect x="0" y="376" width="3" height="104" rx="1.5" fill="#4f9e7d" stroke="none" stroke-width="1"/>
 <text x="16" y="391" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#86d0ad">fec · cid &amp; 1 = 0（默认）</text>
 <rect x="17" y="409" width="4" height="4" rx="2" fill="#7d828c" stroke="none" stroke-width="1"/>
-<text x="28" y="414" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">UtilityOptimizer(x, y, dial) 驱动</text>
+<text x="28" y="414" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">流按条带编码，丢包不重传</text>
 <rect x="17" y="429" width="4" height="4" rx="2" fill="#7d828c" stroke="none" stroke-width="1"/>
-<text x="28" y="434" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">GF(2⁸) RLC / RS-Block / XOR-Tail</text>
+<text x="28" y="434" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">数据报用 GF(2⁸) 滑动窗口修复</text>
 <rect x="17" y="449" width="4" height="4" rx="2" fill="#7d828c" stroke="none" stroke-width="1"/>
-<text x="28" y="454" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">FEC_ACK + 低频 ARQ 兜底</text>
+<text x="28" y="454" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">FEC_ACK 报告每个条带的缺口</text>
 <rect x="17" y="469" width="4" height="4" rx="2" fill="#7d828c" stroke="none" stroke-width="1"/>
-<text x="28" y="474" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">无丢包时冗余收敛至 ≈ 0%</text>
+<text x="28" y="474" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">无丢包时不发修复包</text>
 <rect x="387" y="366" width="373" height="124" rx="8" fill="#232323" stroke="#45474d" stroke-width="1"/>
 <rect x="387" y="376" width="3" height="104" rx="1.5" fill="#7d9cc6" stroke="none" stroke-width="1"/>
 <text x="403" y="391" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#a9c3e6">retransmit · cid &amp; 1 = 1</text>

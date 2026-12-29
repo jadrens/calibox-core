@@ -3,28 +3,25 @@ use std::time::Duration;
 use crate::cc::{CcStateSnapshot, CongestionController, build_cc};
 use crate::clock::Instant;
 use crate::config::{CcAlgo, FecPolicy};
-use crate::fec::{FecDecoder, FecEncoder};
-use crate::optimizer::UtilityOptimizer;
+use crate::fec::{FecDecoder, FecEncoder, datagram_redundancy};
+use crate::rate::RateController;
 use crate::stripe::{StripeReceiver, StripeSender};
-
-use super::fec_window::FecWindow;
 
 /// Mode-Dedicated Controller (Compile-Time Isolation of FEC vs Retransmit).
 pub(super) enum ModeController {
-    /// Default FEC Mode (`cid & 1 == 0`): zero BBR; driven purely by 2D `UtilityOptimizer`.
+    /// Default FEC Mode (`cid & 1 == 0`): lost packets are replaced by repairs.
     Fec {
-        optimizer: Box<UtilityOptimizer>,
+        rate: Box<RateController>,
+        /// See `config::ClientConfig::dial`.
+        dial: i8,
         fec_enc: Box<FecEncoder>,
         fec_dec: Box<FecDecoder>,
         /// Streams go in stripes, `fec_enc` and `fec_dec` are for datagrams.
         stripes_tx: Box<StripeSender>,
         stripes_rx: Box<StripeReceiver>,
-        window: FecWindow,
         fec_policy: FecPolicy,
         fec_max_window: u8,
-        fec_fixed_redundancy_bps: u16,
         last_redundancy_bps: u16,
-        last_unrec_count: u64,
     },
     /// Explicit Retransmit Mode (`cid & 1 == 1`): zero FEC memory allocation; RACK-TLP + BBRv3/Copa.
     Retransmit {
@@ -37,11 +34,9 @@ impl ModeController {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_fec(
         dial: i8,
-        mss: usize,
         fec_policy: FecPolicy,
         fec_max_window: u8,
         fec_fixed_redundancy_bps: u16,
-        recovery: (crate::config::RecoveryPolicy, f64, bool),
         simd: crate::config::SimdMode,
         rx_buffer: usize,
         now: Instant,
@@ -54,20 +49,16 @@ impl ModeController {
         let mut fec_enc = Box::new(FecEncoder::new(fec_max_window, init_bps, simd));
         fec_enc.set_span(Duration::from_millis(150));
         let fec_dec = Box::new(FecDecoder::new(simd));
-        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(48)));
-        optimizer.set_recovery(recovery.0, recovery.1, recovery.2);
         Self::Fec {
-            optimizer,
+            rate: Box::new(RateController::new(now)),
+            dial,
             fec_enc,
             fec_dec,
             stripes_tx: Box::new(StripeSender::new(simd)),
             stripes_rx: Box::new(StripeReceiver::new(simd, rx_buffer)),
-            window: FecWindow::new(now),
             fec_policy,
             fec_max_window,
-            fec_fixed_redundancy_bps,
             last_redundancy_bps: init_bps,
-            last_unrec_count: 0,
         }
     }
 
@@ -90,10 +81,32 @@ impl ModeController {
         }
     }
 
+    /// Adapt the repairs for datagrams to the loss and to how often they are sent.
+    pub(super) fn update_redundancy(&mut self) {
+        if let Self::Fec {
+            rate,
+            dial,
+            fec_enc,
+            fec_policy: FecPolicy::Auto,
+            fec_max_window,
+            last_redundancy_bps,
+            ..
+        } = self
+        {
+            // 1 % in the middle, a tenth or ten times that per 25 steps, as documented for `dial`.
+            let risk = 10f64.powf(f64::from(*dial) / 25.0 - 2.0).min(0.5);
+            let bps = datagram_redundancy(rate.loss(), fec_enc.gap(), risk, *fec_max_window);
+            if bps != *last_redundancy_bps {
+                *last_redundancy_bps = bps;
+                fec_enc.set_redundancy(bps);
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn cwnd_bytes(&self) -> u64 {
         match self {
-            ModeController::Fec { optimizer, .. } => optimizer.decision().cwnd_bytes as u64,
+            ModeController::Fec { rate, .. } => rate.cwnd(),
             ModeController::Retransmit { cc, .. } => cc.cwnd_bytes(),
         }
     }
@@ -101,7 +114,7 @@ impl ModeController {
     #[inline]
     pub(super) fn pacing_rate_bps(&self) -> u64 {
         match self {
-            ModeController::Fec { optimizer, .. } => optimizer.decision().pacing_rate_bps as u64,
+            ModeController::Fec { rate, .. } => rate.pacing_rate(),
             ModeController::Retransmit { cc, .. } => cc.pacing_rate_bps(),
         }
     }

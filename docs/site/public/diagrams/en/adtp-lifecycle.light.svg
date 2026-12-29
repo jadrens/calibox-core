@@ -35,13 +35,13 @@
 <rect x="0" y="376" width="3" height="104" rx="1.5" fill="#5fb894" stroke="none" stroke-width="1"/>
 <text x="16" y="391" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#2c7f5c">fec · cid &amp; 1 = 0 (default)</text>
 <rect x="17" y="409" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
-<text x="28" y="414" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">driven by UtilityOptimizer(x, y, dial)</text>
+<text x="28" y="414" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">streams in coded stripes, no resending</text>
 <rect x="17" y="429" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
-<text x="28" y="434" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">GF(2⁸) RLC / RS-Block / XOR-Tail</text>
+<text x="28" y="434" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">datagrams: GF(2⁸) sliding window</text>
 <rect x="17" y="449" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
-<text x="28" y="454" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">FEC_ACK + low-rate ARQ</text>
+<text x="28" y="454" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">FEC_ACK tells what each stripe lacks</text>
 <rect x="17" y="469" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
-<text x="28" y="474" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">redundancy → ≈ 0% on clean links</text>
+<text x="28" y="474" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">no repairs on clean links</text>
 <rect x="387" y="366" width="373" height="124" rx="8" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
 <rect x="387" y="376" width="3" height="104" rx="1.5" fill="#7ba4d9" stroke="none" stroke-width="1"/>
 <text x="403" y="391" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#3f6ea8">retransmit · cid &amp; 1 = 1</text>

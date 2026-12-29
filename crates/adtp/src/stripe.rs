@@ -12,6 +12,7 @@ use bytes::Bytes;
 use crate::config::SimdMode;
 use crate::fec::TinyMt32;
 use crate::gf256::{MulAddFn, gf_inv, mul_slice_in_place, select_mul_add_fn};
+use crate::rate::Loss;
 
 /// Most packets in a stripe. Their number has to fit a byte on the wire.
 pub const MAX_STRIPE: usize = 255;
@@ -88,30 +89,6 @@ fn short_of(needed: usize, sent: usize, loss: f64) -> f64 {
         term += ((sent - arrived) as f64 / (arrived + 1) as f64).ln() + ratio;
     }
     sum
-}
-
-/// Share of pieces that got lost lately.
-#[derive(Default)]
-struct Loss {
-    last: VecDeque<bool>,
-    lost: usize,
-}
-
-impl Loss {
-    const PIECES: usize = 512;
-
-    fn add(&mut self, lost: bool) {
-        self.last.push_back(lost);
-        self.lost += usize::from(lost);
-        if self.last.len() > Self::PIECES && self.last.pop_front() == Some(true) {
-            self.lost -= 1;
-        }
-    }
-
-    /// With the prior of Jeffreys, as a path without a loss yet is not one that never loses.
-    fn rate(&self) -> f64 {
-        (self.lost as f64 + 0.5) / (self.last.len() as f64 + 1.0)
-    }
 }
 
 struct Sending {
@@ -616,7 +593,7 @@ mod tests {
         let mut tx = StripeSender::new(SimdMode::Auto);
         let mut rx = StripeReceiver::new(SimdMode::Auto, 1 << 20);
         tx.set_size(size);
-        for n in 0..Loss::PIECES {
+        for n in 0..Loss::PACKETS {
             let lost = |n: usize| (n as f64 * loss) as usize;
             tx.loss.add(lost(n + 1) > lost(n));
         }

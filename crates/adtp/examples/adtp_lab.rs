@@ -1,6 +1,6 @@
 //! `adtp_lab` — deterministic evaluation harness for ADTP.
 //!
-//! Runs the REAL protocol stack (handshake, mux, ARQ, FEC, optimizer, congestion control) over an
+//! Runs the REAL protocol stack (handshake, mux, ARQ, FEC, congestion control) over an
 //! in-memory impaired link, on a paused tokio clock (virtual time). Every source of randomness in
 //! the link model is seeded, the runtime is single-threaded, and CPU time never leaks into the
 //! protocol's notion of time, so a given (scenario, variant, seed) triple yields the same numbers
@@ -1676,45 +1676,6 @@ fn apply_variant(name: &str, c: &mut ClientConfig, s: &mut ServerConfig) -> Resu
             c.fec.fixed_redundancy_bps = 2000;
             s.fec.fixed_redundancy_bps = 2000;
         }
-        "legacy" | "legacy+exo" | "analytic" | "analytic-noexo" | "delay-model" | "online"
-        | "neural" => {
-            use calibox_adtp::config::RecoveryPolicy as R;
-            let (r, exo) = match name {
-                "legacy" => (R::Legacy, false),
-                "legacy+exo" => (R::Legacy, true),
-                "analytic" => (R::Analytic, true),
-                "analytic-noexo" => (R::Analytic, false),
-                "delay-model" => (R::DelayModel, true),
-                "online" => (R::Online, true),
-                _ => (R::Neural, true),
-            };
-            for f in [&mut c.fec, &mut s.fec] {
-                f.recovery = r;
-                f.exogenous_delay_filter = exo;
-                if let Some(k) = std::env::var("ADTP_LAB_PRICE_MILLI")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                {
-                    f.overhead_price_milli = k;
-                }
-            }
-        }
-        v if v.starts_with("oracle:") || v.starts_with("oracle-ss:") => {
-            // oracle[-ss]:<pacing gain>:<fixed redundancy bps, 0 = FEC off>[:<block k>]
-            let parts: Vec<&str> = v.split(':').collect();
-            let y: u16 = parts[2].parse()?;
-            for f in [&mut c.fec, &mut s.fec] {
-                if y == 0 {
-                    f.policy = FecPolicy::Off;
-                } else {
-                    f.policy = FecPolicy::Fixed;
-                    f.fixed_redundancy_bps = y;
-                }
-                if let Some(k) = parts.get(3) {
-                    f.max_window = k.parse()?;
-                }
-            }
-        }
         "fec-off" => {
             c.fec.policy = FecPolicy::Off;
             s.fec.policy = FecPolicy::Off;
@@ -1736,13 +1697,6 @@ const VARIANTS: &[&str] = &[
     "fec-dial+50",
     "fec-fixed20",
     "fec-off",
-    "legacy",
-    "legacy+exo",
-    "analytic",
-    "analytic-noexo",
-    "delay-model",
-    "online",
-    "neural",
     "retx-bbr3",
     "retx-auto",
 ];
@@ -2106,38 +2060,6 @@ async fn run_conn(
         ..Default::default()
     };
     apply_variant(variant, &mut cli_cfg, &mut srv_cfg)?;
-    {
-        use calibox_adtp::optimizer::lab_oracle as lo;
-        let conv = |s: &Schedule, rev: &Schedule| -> Vec<(f64, f64, f64)> {
-            s.iter()
-                .map(|(t, l)| {
-                    (
-                        *t,
-                        l.rate_bps / 8.0,
-                        (l.delay_ms + phase_at(rev, *t).delay_ms) / 1e3,
-                    )
-                })
-                .collect()
-        };
-        let o = if let Some(v) = variant.strip_prefix("oracle-ss:") {
-            Some(lo::Oracle {
-                epoch,
-                up: conv(&sc.up, &sc.down),
-                down: conv(&sc.down, &sc.up),
-                gain: v.split(':').next().unwrap().parse().expect("oracle gain"),
-                slow_start: true,
-            })
-        } else {
-            variant.strip_prefix("oracle:").map(|v| lo::Oracle {
-                epoch,
-                up: conv(&sc.up, &sc.down),
-                down: conv(&sc.down, &sc.up),
-                gain: v.split(':').next().unwrap().parse().expect("oracle gain"),
-                slow_start: false,
-            })
-        };
-        lo::ORACLE.with(|c| *c.borrow_mut() = o);
-    }
 
     let samples: Vec<Samples> = sc.workloads.iter().map(|_| Samples::default()).collect();
     let listener = AdtpListener::with_carrier(srv_cfg, scar)?;
@@ -2227,10 +2149,11 @@ async fn run_conn(
                     .map(|s| s.lock().unwrap().iter().map(|x| x.2).sum::<usize>())
                     .sum();
                 eprintln!(
-                    "t={:6.2}s x={:.2} y={:.3} pacing={:7.2}Mbps cwnd={:7}B srtt={:5.1}ms minrtt={:5.1}ms d_avg={:5.1} d_p95={:5.1} retx={} sent={} delivered={:.2}MB up_lost={} up_qdrop={}",
+                    "t={:6.2}s {} loss-repairs={:.3} bw={:.1} pacing={:7.2}Mbps cwnd={:7}B srtt={:5.1}ms minrtt={:5.1}ms d_avg={:5.1} d_p95={:5.1} retx={} sent={} delivered={:.2}MB up_lost={} up_qdrop={}",
                     Instant::now().duration_since(epoch).as_secs_f64(),
-                    st.optimizer_x,
-                    st.optimizer_y,
+                    st.congestion_state,
+                    f64::from(st.fec_redundancy_bps) / 1e4,
+                    st.bandwidth_bps as f64 * 8.0 / 1e6,
                     st.pacing_rate_bps as f64 * 8.0 / 1e6,
                     st.cwnd_bytes,
                     st.srtt_us as f64 / 1e3,

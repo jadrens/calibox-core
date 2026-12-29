@@ -340,22 +340,13 @@ inbounds:                                       # Inbound listener list (at leas
     #     dial: 0                               # FEC utility dial (-100..=100, default 0; non-zero only with mode: fec; <0 lowers residual loss, >0 favors throughput)
     #     startup: normal                       # Per-sender startup preset: conservative | normal (default) | aggressive | insane (client controls upload, server controls download)
     #     # startup-overrides:                  # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
-    #     #   # --- Common (5 fields, FEC & Retransmit) ---
+    #     #   # --- Common (2 fields, FEC & Retransmit) ---
     #     #   initial-cwnd-kib: 32              # Initial congestion window KiB (6..=1024)
     #     #   initial-pacing-mib-s: 80          # Initial pacing rate MiB/s (1..=1024)
-    #     #   ack-growth-percent: 150           # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
-    #     #   warm-cap-kib: 1024                # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
-    #     #   probe-limit-percent: 110          # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
-    #     #   # --- mode: fec only (8 fields) ---
-    #     #   fec-warm-percent: 90              # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
-    #     #   fec-reopen-percent: 120           # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
-    #     #   fec-slow-percent: 65              # Slow-delivery threshold for early brake (1..=100)
-    #     #   fec-slow-delay-us: 3000           # Queueing-delay delta threshold for early brake in us (1..=15000)
-    #     #   fec-max-rounds: 12                # Max cold-start rounds (1..=64)
-    #     #   fec-validation-rounds: 3          # Warm-start validation rounds (1..=8)
-    #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
-    #     #   fec-validation-cap-percent: 120   # BDP window cap during warm validation (100..=200)
-    #     #   # --- mode: retransmit only (9 fields) ---
+    #     #   # --- mode: retransmit only (12 fields) ---
+    #     #   # ack-growth-percent: 150         # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+    #     #   # warm-cap-kib: 1024              # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+    #     #   # probe-limit-percent: 110        # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
     #     #   # retx-warm-percent: 80           # Local send-history rate scaling percent (1..=100)
     #     #   # retx-warm-bdp-percent: 90       # Local send-history BDP window percent (1..=200)
     #     #   # retx-warm-cap-mb-s: 100         # Local send-history rate cap MB/s (1..=1024)
@@ -368,9 +359,6 @@ inbounds:                                       # Inbound listener list (at leas
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
     #     #   max-window: 64                    # Max coding window in packets (1..=64, default 64)
-    #     #   recovery: analytic                # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
-    #     #   overhead-price-milli: 250         # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
-    #     #   exogenous-delay-filter: true      # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
     #     #   fixed-redundancy-bps: 2000        # Fixed redundancy in basis points when policy: fixed (0..=10000, default 2000 = 20%)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
@@ -853,22 +841,13 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
   #   #     # startup-overrides:                # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
-  #   #     #   # --- Common (5 fields, FEC & Retransmit) ---
+  #   #     #   # --- Common (2 fields, FEC & Retransmit) ---
   #   #     #   initial-cwnd-kib: 32            # Initial congestion window KiB (6..=1024)
   #   #     #   initial-pacing-mib-s: 80        # Initial pacing rate MiB/s (1..=1024)
-  #   #     #   ack-growth-percent: 150         # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
-  #   #     #   warm-cap-kib: 1024              # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
-  #   #     #   probe-limit-percent: 110        # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
-  #   #     #   # --- mode: fec only (8 fields) ---
-  #   #     #   fec-warm-percent: 90            # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
-  #   #     #   fec-reopen-percent: 120         # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
-  #   #     #   fec-slow-percent: 65            # Slow-delivery threshold for early brake (1..=100)
-  #   #     #   fec-slow-delay-us: 3000         # Queueing-delay delta threshold for early brake in us (1..=15000)
-  #   #     #   fec-max-rounds: 12              # Max cold-start rounds (1..=64)
-  #   #     #   fec-validation-rounds: 3        # Warm-start validation rounds (1..=8)
-  #   #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
-  #   #     #   fec-validation-cap-percent: 120 # BDP window cap during warm validation (100..=200)
-  #   #     #   # --- mode: retransmit only (9 fields) ---
+  #   #     #   # --- mode: retransmit only (12 fields) ---
+  #   #     #   # ack-growth-percent: 150       # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+  #   #     #   # warm-cap-kib: 1024            # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+  #   #     #   # probe-limit-percent: 110      # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
   #   #     #   # retx-warm-percent: 80         # Local send-history rate scaling percent (1..=100)
   #   #     #   # retx-warm-bdp-percent: 90     # Local send-history BDP window percent (1..=200)
   #   #     #   # retx-warm-cap-mb-s: 100       # Local send-history rate cap MB/s (1..=1024)
@@ -881,9 +860,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
   #   #     #   max-window: 64                  # Max coding window in packets (1..=64, default 64)
-  #   #     #   recovery: analytic              # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
-  #   #     #   overhead-price-milli: 250       # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
-  #   #     #   exogenous-delay-filter: true    # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
   #   #     #   fixed-redundancy-bps: 2000      # Fixed redundancy in basis points (0..=10000, default 2000 = 20%)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal

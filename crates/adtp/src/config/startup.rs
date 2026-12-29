@@ -25,6 +25,16 @@ impl Startup {
         }
     }
 
+    /// What FEC mode sends at once on an unknown path. Its repairs make a lost burst cheap.
+    pub(crate) const fn first_flight(self) -> u64 {
+        match self {
+            Self::Conservative => 16 * 1024,
+            Self::Normal => 64 * 1024,
+            Self::Aggressive => 128 * 1024,
+            Self::Insane => 256 * 1024,
+        }
+    }
+
     pub(crate) const fn initial_pacing(self) -> u64 {
         let mib_per_sec = match self {
             Self::Conservative => 32,
@@ -78,14 +88,6 @@ pub struct StartupOverrides {
     pub ack_growth_percent: Option<u16>,
     pub warm_cap_kib: Option<u16>,
     pub probe_limit_percent: Option<u16>,
-    pub fec_warm_percent: Option<u16>,
-    pub fec_reopen_percent: Option<u16>,
-    pub fec_slow_percent: Option<u16>,
-    pub fec_slow_delay_us: Option<u16>,
-    pub fec_max_rounds: Option<u16>,
-    pub fec_validation_rounds: Option<u16>,
-    pub fec_validation_growth_percent: Option<u16>,
-    pub fec_validation_cap_percent: Option<u16>,
     pub retx_warm_percent: Option<u16>,
     pub retx_warm_bdp_percent: Option<u16>,
     pub retx_warm_cap_mb_s: Option<u16>,
@@ -105,6 +107,11 @@ impl StartupOverrides {
     pub(crate) fn initial_cwnd(&self, tier: Startup) -> u64 {
         self.initial_cwnd_kib
             .map_or_else(|| tier.initial_cwnd(), |n| u64::from(n) * 1024)
+    }
+
+    pub(crate) fn first_flight(&self, tier: Startup) -> u64 {
+        self.initial_cwnd_kib
+            .map_or_else(|| tier.first_flight(), |n| u64::from(n) * 1024)
     }
 
     pub(crate) fn initial_pacing(&self, tier: Startup) -> u64 {
@@ -170,17 +177,9 @@ impl StartupOverrides {
         }
         check!(initial_cwnd_kib, 6..=1024);
         check!(initial_pacing_mib_s, 1..=1024);
-        check!(ack_growth_percent, 1..=800);
-        check!(warm_cap_kib, 6..=32768);
-        check!(probe_limit_percent, 0..=400);
-        check!(fec_warm_percent, 1..=100, Fec);
-        check!(fec_reopen_percent, 100..=400, Fec);
-        check!(fec_slow_percent, 1..=100, Fec);
-        check!(fec_slow_delay_us, 1..=15000, Fec);
-        check!(fec_max_rounds, 1..=64, Fec);
-        check!(fec_validation_rounds, 1..=8, Fec);
-        check!(fec_validation_growth_percent, 0..=100, Fec);
-        check!(fec_validation_cap_percent, 100..=200, Fec);
+        check!(ack_growth_percent, 1..=800, Retransmit);
+        check!(warm_cap_kib, 6..=32768, Retransmit);
+        check!(probe_limit_percent, 0..=400, Retransmit);
         check!(retx_warm_percent, 1..=100, Retransmit);
         check!(retx_warm_bdp_percent, 1..=200, Retransmit);
         check!(retx_warm_cap_mb_s, 1..=1024, Retransmit);
@@ -194,7 +193,7 @@ impl StartupOverrides {
                 "startup-overrides.retx-early-brake requires retransmit mode".into(),
             ));
         }
-        if self.warm_cap(tier) < self.initial_cwnd(tier) {
+        if mode == AdtpMode::Retransmit && self.warm_cap(tier) < self.initial_cwnd(tier) {
             return Err(AdtpError::InvalidConfig(
                 "startup-overrides.warm-cap-kib must cover the initial congestion window".into(),
             ));

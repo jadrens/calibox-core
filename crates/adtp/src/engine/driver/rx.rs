@@ -5,10 +5,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::clock::Instant;
-use crate::config::FecPolicy;
 use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq_of_wire_pn};
 use crate::mux::CONN_ERR_STREAM_LIMIT;
-use crate::optimizer::MAX_DATAGRAM_REPAIRS;
+use crate::rate::Ack;
 use crate::stripe::StripeReport;
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, PacketHeader, PacketType, decode_frames,
@@ -16,7 +15,6 @@ use crate::wire::{
 };
 
 use super::super::controller::ModeController;
-use super::super::fec_window::{FecAckAction, FecAckInput};
 use super::super::types::InboundPkt;
 use super::ConnDriver;
 use super::paths::Link;
@@ -140,14 +138,6 @@ impl ConnDriver {
         let owed = self.paths().any(|p| p.usable() && p.arq.awaits_ack());
         if let Some(live) = &mut self.liveness {
             live.heard(now, owed);
-        }
-        if self.path.packets_recv >= 20
-            && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
-        {
-            let rx_loss_hint = self.path.fec_recovered as f64 / self.path.packets_recv as f64;
-            if rx_loss_hint >= 0.015 {
-                optimizer.hint_asymmetric_rx_loss(rx_loss_hint);
-            }
         }
     }
 
@@ -278,28 +268,16 @@ impl ConnDriver {
                 ack_delay_us,
                 recv_ranges,
             } => {
-                self.on_ack(largest_acked, ack_delay_us, &recv_ranges, &[], 0, 0, 0, now);
+                self.on_ack(largest_acked, ack_delay_us, &recv_ranges, &[], now);
             }
             Frame::FecAck {
                 largest_acked,
                 ack_delay_us,
                 recv_ranges,
                 fec_ranges,
-                d_avg_us,
-                d_p95_us,
-                rank_deficit,
                 stripes,
             } => {
-                self.on_ack(
-                    largest_acked,
-                    ack_delay_us,
-                    &recv_ranges,
-                    &fec_ranges,
-                    d_avg_us,
-                    d_p95_us,
-                    rank_deficit,
-                    now,
-                );
+                self.on_ack(largest_acked, ack_delay_us, &recv_ranges, &fec_ranges, now);
                 self.on_stripe_report(largest_acked, &stripes);
             }
             Frame::Stripe {
@@ -339,32 +317,16 @@ impl ConnDriver {
                 len,
                 needed,
             } => {
-                if let ModeController::Fec {
-                    fec_enc, optimizer, ..
-                } = &mut self.path.ctrl
-                {
-                    let allow_fb = fec_enc.active()
-                        || optimizer.datagrams_recently_active(now)
-                        || !self.mux.has_sendable_data(self.path.hold)
-                        || self.path.arq.in_flight_count() <= 80;
-                    if allow_fb {
-                        let hold = Duration::from_micros(
-                            (self.path.arq.rtt.srtt_us.saturating_mul(5) / 4)
-                                .clamp(25_000, 600_000),
-                        );
-                        let repairs = fec_enc.on_feedback(
-                            first_sn,
-                            len,
-                            needed,
-                            optimizer.effective_loss(),
-                            hold,
-                            now,
-                        );
-                        if !repairs.is_empty() {
-                            self.path.repair_stagger_at = None;
-                            self.path.pending_repairs.extend(repairs);
-                            self.tx_notify.notify_one();
-                        }
+                if let ModeController::Fec { fec_enc, rate, .. } = &mut self.path.ctrl {
+                    let hold = Duration::from_micros(
+                        (self.path.arq.rtt.srtt_us.saturating_mul(5) / 4).clamp(25_000, 600_000),
+                    );
+                    let loss = rate.loss().rate();
+                    let repairs = fec_enc.on_feedback(first_sn, len, needed, loss, hold, now);
+                    if !repairs.is_empty() {
+                        self.path.repair_stagger_at = None;
+                        self.path.pending_repairs.extend(repairs);
+                        self.tx_notify.notify_one();
                     }
                 }
             }
@@ -430,9 +392,6 @@ impl ConnDriver {
         ack_delay_us: u64,
         recv_ranges: &[(u64, u64)],
         fec_ranges: &[(u64, u64)],
-        rx_d_avg_us: u32,
-        rx_d_p95_us: u32,
-        rank_deficit: u16,
         now: Instant,
     ) {
         let mut outcome = self.path.arq.on_ack_received(
@@ -481,10 +440,11 @@ impl ConnDriver {
         }
 
         let mut lost_bytes = 0u64;
-        let mut lost_pkts = 0u64;
         let lost_packets = std::mem::take(&mut outcome.lost_packets);
+        let mut lost_sent_at = Vec::with_capacity(lost_packets.len());
         for lost in &lost_packets {
             if !lost.is_pmtud_probe {
+                lost_sent_at.push(lost.sent_at);
                 self.note_large_packet_loss(lost.bytes, now);
             }
         }
@@ -504,29 +464,17 @@ impl ConnDriver {
                 continue;
             }
             lost_bytes += lost.bytes as u64;
-            lost_pkts += 1;
             rest_lost.push((lost.frames, lost.retx_gen.saturating_add(1)));
         }
         for (frames, next_gen) in rest_lost {
             self.recover_lost(frames, next_gen);
         }
 
-        let obs_rtt_us = self.path.arq.rtt.adjusted_rtt_us;
         let min_rtt_us = self.path.arq.rtt.min_rtt_us;
         let srtt_us = self.path.arq.rtt.srtt_us;
         let q_delay_us = self.path.arq.rtt.queueing_delay_us();
-        let rtt_has_sample = self.path.arq.rtt.has_sample();
-        let (sender_avg_us, sender_p95_us) = self.path.arq.rtt.window_avg_p95_us();
-        let reo_extra_grace = self.path.arq.reo_extra_grace();
         let frame_budget = self.max_frame_budget().max(512);
-        let has_tx_backlog = self.mux.has_sendable_data(self.path.hold)
-            || self.datagrams_waiting()
-            || self.retransmits_waiting();
-        let has_pending_repairs = !self.path.pending_repairs.is_empty();
-        let pacer_waiting = self.path.pacer_deadline.is_some();
         let in_flight_now = self.path.arq.bytes_in_flight;
-        let fc_blocked = self.mux.is_flow_control_blocked();
-        let capped_pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
         let before_data = self.multi()
             && self
                 .path
@@ -568,113 +516,32 @@ impl ConnDriver {
                 retx_post_action = Some((is_resuming, just_confirmed_decline, periodic_due));
             }
             ModeController::Fec {
-                optimizer,
+                rate,
                 fec_enc,
                 stripes_tx,
-                window,
-                fec_policy,
-                fec_max_window,
-                fec_fixed_redundancy_bps,
-                last_redundancy_bps,
                 ..
             } => {
-                let action = window.on_ack(
-                    optimizer,
-                    FecAckInput {
-                        outcome: &outcome,
-                        recv_ranges,
-                        ack_delay_us,
-                        lost_bytes,
-                        lost_pkts,
-                        obs_rtt_us,
-                        min_rtt_us,
-                        srtt_us,
-                        rtt_has_sample,
-                        sender_avg_us,
-                        sender_p95_us,
-                        rx_d_avg_us,
-                        rx_d_p95_us,
-                        rank_deficit,
-                        reo_extra_grace,
-                        frame_budget,
-                        in_flight_now,
-                        has_tx_backlog,
-                        has_pending_repairs,
-                        pacer_waiting,
-                        capped_pacing_bps,
-                        fc_blocked,
-                        now,
-                    },
-                );
-                match action {
-                    FecAckAction::StaleIdle | FecAckAction::None => {}
-                    FecAckAction::SyncEncoder { window_closed } => {
-                        if window_closed {
-                            let opt_rtts = optimizer.rtt_count();
-                            if !self.peer_ip_migrated
-                                && opt_rtts >= self.path.last_cache_save_rtt + 16
-                                && let Some(ref cache) = self.path.path_cache
-                            {
-                                cache.save_fec_with_delta(
-                                    self.peer_addr.ip(),
-                                    optimizer,
-                                    &mut self.path.last_saved_samples_rtts,
-                                );
-                                self.path.last_cache_save_rtt = opt_rtts;
-                            }
-                        }
-
-                        fec_enc.set_span(Duration::from_micros(
-                            (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
-                        ));
-                        let win_len = fec_enc.window_len();
-                        let covered = if win_len > 0 && win_len <= 40 {
-                            (win_len * 2 / 5).clamp(8, 24)
-                        } else {
-                            win_len.clamp(8, usize::from(*fec_max_window).max(8))
-                        };
-                        optimizer.set_window_k(covered as u8);
-                        // As many packets as a round trip holds, but not so few that the
-                        // number of losses in a stripe is mostly chance.
-                        let flight = optimizer.decision().cwnd_bytes as usize / frame_budget;
-                        stripes_tx.set_size(flight.max(64));
-
-                        let target_bps = match *fec_policy {
-                            FecPolicy::Off => 0,
-                            FecPolicy::Fixed => *fec_fixed_redundancy_bps,
-                            FecPolicy::Auto => (optimizer.repair_share() * 10_000.0)
-                                .round()
-                                .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0)
-                                as u16,
-                        };
-                        if target_bps.abs_diff(*last_redundancy_bps) >= 50
-                            || (target_bps == 0 && *last_redundancy_bps != 0)
-                            || (target_bps > 0 && *last_redundancy_bps == 0)
-                        {
-                            *last_redundancy_bps = target_bps;
-                            fec_enc.set_redundancy(target_bps);
-                        }
-                        let jitter_spread_us =
-                            u64::from(sender_p95_us.saturating_sub(sender_avg_us));
-                        let jitter_grace = if (*last_redundancy_bps > 0
-                            || !reo_extra_grace.is_zero())
-                            && optimizer.is_high_jitter()
-                            && jitter_spread_us > 5_000
-                        {
-                            Duration::from_micros(((jitter_spread_us * 12) / 10).min(45_000))
-                        } else {
-                            Duration::ZERO
-                        };
-                        let base_fec_grace = if *last_redundancy_bps > 500 {
-                            Duration::from_micros((srtt_us / 2).clamp(8_000, 25_000))
-                        } else if *last_redundancy_bps > 0 {
-                            Duration::from_micros((srtt_us / 5).clamp(4_000, 12_000))
-                        } else {
-                            Duration::ZERO
-                        };
-                        let grace = base_fec_grace.max(jitter_grace).max(reo_extra_grace);
-                        self.path.arq.set_fec_grace(grace);
-                    }
+                rate.on_ack(&Ack {
+                    now,
+                    largest_acked,
+                    next_pn: self.path.arq.next_pn(),
+                    sample: outcome.rate_sample,
+                    rtt: outcome
+                        .rtt_updated
+                        .then(|| Duration::from_micros(self.path.arq.rtt.latest_rtt_us)),
+                    min_rtt: Duration::from_micros(min_rtt_us),
+                    in_flight: in_flight_now,
+                    arrived: &outcome.arrived_sent_at,
+                    lost: &lost_sent_at,
+                });
+                // As many packets as a round trip holds, but not so few that the number of
+                // losses in a stripe is mostly chance.
+                stripes_tx.set_size((rate.cwnd() as usize / 2 / frame_budget).max(64));
+                fec_enc.set_span(Duration::from_micros(
+                    (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
+                ));
+                if fec_enc.window_len() > 0 {
+                    self.path.ctrl.update_redundancy();
                 }
             }
         }

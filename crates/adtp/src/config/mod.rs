@@ -18,7 +18,6 @@ pub use carrier::{CarrierKind, CarrierOptions, DriverType, EbpfObject, HopPorts,
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
-    RecoveryPolicy,
 };
 pub use startup::{Startup, StartupOverrides};
 
@@ -135,8 +134,8 @@ impl Default for ClientConfig {
             sockets: 1,
             hop_interval_sec: 0,
             hop_ports: None,
-            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
-            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
+            path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
             protocol_version: crate::crypto::ADTP_VERSION,
             supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
@@ -413,8 +412,8 @@ impl Default for ServerConfig {
             idle_timeout_sec: 120,
             algo_switch_caps: 0x07,
             max_paths: 8,
-            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
-            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
+            path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
             supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }

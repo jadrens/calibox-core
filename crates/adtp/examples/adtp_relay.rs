@@ -34,7 +34,7 @@ fn trace(conn: &AdtpConnection) {
                 s.cwnd_bytes,
                 s.srtt_us as f64 / 1e3,
                 s.min_rtt_us as f64 / 1e3,
-                s.optimizer_y,
+                f64::from(s.fec_redundancy_bps) / 1e4,
                 s.packets_sent,
                 s.retransmissions,
                 s.fec_recovered,

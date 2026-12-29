@@ -12,6 +12,8 @@ use bytes::{Bytes, BytesMut};
 use crate::clock::Instant;
 use crate::config::SimdMode;
 use crate::gf256::{MulAddFn, gf_inv, gf_mul, mul_slice_in_place, select_mul_add_fn};
+use crate::rate::Loss;
+use crate::stripe::pieces_to_send;
 
 /// Most packets one repair may cover.
 pub const MAX_FEC_WINDOW: usize = 64;
@@ -489,6 +491,21 @@ impl FecEncoder {
             .push_back((start, end_sn, credited, now + hold));
         out
     }
+}
+
+/// Repairs per 10000 packets with datagrams that are sent every `gap`, so that at most a share of
+/// `risk` of them comes neither by itself nor by a repair soon after.
+pub fn datagram_redundancy(loss: &Loss, gap: Duration, risk: f64, max_window: u8) -> u16 {
+    /// Half of the 20 ms between two packets of a call, so that a repair comes before the next one.
+    const SOON: Duration = Duration::from_millis(10);
+    const MAX: usize = 20_000;
+    if !loss.any() {
+        return 0;
+    }
+    let packets = (SOON.as_micros() / gap.as_micros().max(1)) as usize;
+    let packets = packets.clamp(1, usize::from(max_window));
+    let repairs = pieces_to_send(packets, 0, loss.rate(), risk) - packets;
+    (repairs * 10_000 / packets).min(MAX) as u16
 }
 
 const KNOWN_RING_LEN: usize = 256;

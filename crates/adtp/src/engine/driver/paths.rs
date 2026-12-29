@@ -16,12 +16,11 @@ use crate::carrier::PacketCarrier;
 use crate::cc::{CappedPacer, RateCap, RetxPath};
 use crate::clock::Instant;
 use crate::config::{
-    AdtpMode, AdtpPerf, CcAlgo, CongestionConfig, FecConfig, FecPolicy, MtuConfig, Startup,
-    StartupOverrides,
+    AdtpMode, AdtpPerf, CcAlgo, CongestionConfig, FecConfig, MtuConfig, Startup, StartupOverrides,
 };
-use crate::crypto::{BASE_HDR_LEN, PacketReplayWindow, path_pn, seq_of_wire_pn};
+use crate::crypto::{PacketReplayWindow, path_pn, seq_of_wire_pn};
 use crate::fec::FecRepair;
-use crate::optimizer::PathProfileCache;
+use crate::path_cache::PathProfileCache;
 use crate::wire::Frame;
 
 use super::super::controller::{ModeController, RxSampler};
@@ -77,12 +76,10 @@ struct Probe {
 /// Settings every path of a connection starts from.
 pub(super) struct PathConfig {
     pub(super) epoch: Instant,
-    pub(super) is_client: bool,
     /// Several paths were negotiated, so packet numbers name theirs.
     pub(super) multi: bool,
     pub(super) mode: AdtpMode,
     pub(super) dial: i8,
-    pub(super) tag_len: usize,
     pub(super) fec: FecConfig,
     pub(super) startup: Startup,
     pub(super) startup_overrides: StartupOverrides,
@@ -93,20 +90,13 @@ pub(super) struct PathConfig {
 }
 
 impl PathConfig {
-    fn controller(&self, mtu: u16, now: Instant) -> ModeController {
-        let max_payload = usize::from(mtu).saturating_sub(BASE_HDR_LEN + self.tag_len);
+    fn controller(&self, now: Instant) -> ModeController {
         let mut ctrl = match self.mode {
             AdtpMode::Fec => ModeController::new_fec(
                 self.dial,
-                max_payload,
                 self.fec.policy,
                 self.fec.max_window.min(self.perf.fec_max_window),
                 self.fec.fixed_redundancy_bps,
-                (
-                    self.fec.recovery,
-                    f64::from(self.fec.overhead_price_milli) / 1000.0,
-                    self.fec.exogenous_delay_filter,
-                ),
                 self.perf.gf256_fec,
                 self.perf.conn_window,
                 now,
@@ -120,9 +110,8 @@ impl PathConfig {
         };
         // Set the local policy before either controller consumes path history.
         match &mut ctrl {
-            ModeController::Fec { optimizer, .. } => {
-                optimizer.lab_is_client = self.is_client;
-                optimizer.configure_startup(self.startup, self.startup_overrides);
+            ModeController::Fec { rate, .. } => {
+                rate.configure(self.startup, self.startup_overrides);
             }
             ModeController::Retransmit { cc, .. } => {
                 cc.configure_startup(self.startup, self.startup_overrides);
@@ -209,8 +198,6 @@ pub(super) struct Path {
     pub(super) retx_rtt_window_start: Instant,
     pub(super) retx_rtt_count: u64,
     pub(super) last_retx_save_rtt: u64,
-    pub(super) last_cache_save_rtt: u64,
-    pub(super) last_saved_samples_rtts: u64,
 }
 
 impl Path {
@@ -223,7 +210,7 @@ impl Path {
     ) -> Box<Self> {
         let mtu_generation = link.carrier.mtu_generation();
         let (initial_mtu, max_mtu) = mtu_range(cfg, &link);
-        let mut ctrl = cfg.controller(initial_mtu, now);
+        let mut ctrl = cfg.controller(now);
         // Each mode uses its own history within the shared cache capacity.
         let mut path_cache_hit = false;
         let mut retx_generation = None;
@@ -252,24 +239,11 @@ impl Path {
                 retx_peak = Some(path);
             }
         }
-        if let ModeController::Fec {
-            ref mut optimizer,
-            ref mut fec_enc,
-            fec_policy,
-            ref mut last_redundancy_bps,
-            ..
-        } = ctrl
-            && let Some(ref cache) = path_cache
-            && cache.resume_fec(link.peer.ip(), optimizer)
+        if let ModeController::Fec { rate, .. } = &mut ctrl
+            && let Some(profile) = path_cache.as_ref().and_then(|c| c.get(link.peer.ip()))
         {
             path_cache_hit = true;
-            if fec_policy == FecPolicy::Auto && optimizer.y() > 0.0 {
-                let target_bps = (optimizer.y() * 10_000.0).round().clamp(0.0, 6500.0) as u16;
-                if target_bps > 0 {
-                    *last_redundancy_bps = target_bps;
-                    fec_enc.set_redundancy(target_bps);
-                }
-            }
+            rate.resume(profile);
         }
         Box::new(Self {
             id,
@@ -331,8 +305,6 @@ impl Path {
             retx_rtt_window_start: now,
             retx_rtt_count: 0,
             last_retx_save_rtt: 0,
-            last_cache_save_rtt: 0,
-            last_saved_samples_rtts: 0,
         })
     }
 
@@ -496,7 +468,7 @@ impl Path {
         self.max_mtu = max_mtu;
         self.mtu_blackhole_losses = 0;
         self.pmtud_probe_pn = None;
-        let mut fresh = cfg.controller(initial_mtu, now);
+        let mut fresh = cfg.controller(now);
         if let (
             ModeController::Fec {
                 fec_enc: new_enc,

@@ -104,7 +104,7 @@ impl AdtpConnection {
         Ok(mux.open_session(self.clone()))
     }
 
-    /// Dynamically update the FEC `UtilityOptimizer` dial (`-100..=100`) and notify peer via `DIAL_UPDATE`.
+    /// Dynamically update the `dial` of FEC mode (`-100..=100`) and notify peer via `DIAL_UPDATE`.
     pub fn set_dial(&self, dial: i8) -> Result<()> {
         if !(-100..=100).contains(&dial) {
             return Err(AdtpError::InvalidConfig(

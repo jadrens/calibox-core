@@ -65,8 +65,12 @@ async fn startup_is_sender_local_in_both_modes() {
         let pool = AdtpClientPool::new(client).unwrap();
         let local = pool.connect().await.unwrap();
         let remote = listener.accept().await.unwrap();
-        assert_eq!(local.stats().cwnd_bytes, 96 * 1024);
-        assert_eq!(remote.stats().cwnd_bytes, 12 * 1024);
+        let (insane, conservative) = match mode {
+            AdtpMode::Fec => (256, 16),
+            AdtpMode::Retransmit => (96, 12),
+        };
+        assert_eq!(local.stats().cwnd_bytes, insane * 1024);
+        assert_eq!(remote.stats().cwnd_bytes, conservative * 1024);
         local.close(0, "done");
     }
 }
@@ -321,6 +325,19 @@ impl PacketCarrier for SimEndpoint {
 }
 
 #[tokio::test]
+async fn a_peer_of_an_older_version_is_told_so() {
+    let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
+        .await
+        .expect("bind listener");
+    let mut cfg = base_client_config(listener.local_addr());
+    cfg.protocol_version = ADTP_VERSION - 1;
+    cfg.supported_versions = vec![ADTP_VERSION - 1];
+    let pool = AdtpClientPool::new(cfg).expect("client pool");
+    let error = pool.connect().await.err().expect("must be refused");
+    assert!(error.to_string().contains("version"), "{error}");
+}
+
+#[tokio::test]
 async fn e2e_version_negotiation_and_default_fec_mode() {
     let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
         .await
@@ -338,8 +355,8 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
     });
 
     let mut client_cfg = base_client_config(srv_addr);
-    client_cfg.protocol_version = 0x0003;
-    client_cfg.supported_versions = vec![ADTP_VERSION, 0x0003];
+    client_cfg.protocol_version = 0x00ff;
+    client_cfg.supported_versions = vec![ADTP_VERSION, 0x00ff];
 
     let pool = AdtpClientPool::new(client_cfg).expect("client pool");
     let conn = pool

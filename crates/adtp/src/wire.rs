@@ -1267,15 +1267,12 @@ pub enum Frame {
     },
 
     // --- FEC Mode Exclusive (`cid & 1 == 0`) ---
-    /// Unified 3-in-1 ACK + FEC recovery ranges + receiver delay/jitter telemetry.
+    /// Unified 3-in-1 ACK of packets that arrived or were recovered, and the state of the stripes.
     FecAck {
         largest_acked: u64,
         ack_delay_us: u64,
         recv_ranges: Vec<(u64, u64)>,
         fec_ranges: Vec<(u64, u64)>,
-        d_avg_us: u32,
-        d_p95_us: u32,
-        rank_deficit: u16,
         stripes: StripeReport,
     },
     /// Stream frames, as packet `index` of a stripe.
@@ -1414,9 +1411,6 @@ impl Frame {
                 ack_delay_us,
                 recv_ranges,
                 fec_ranges,
-                d_avg_us,
-                d_p95_us,
-                rank_deficit,
                 stripes,
             } => {
                 out.push(0x0A);
@@ -1432,9 +1426,6 @@ impl Frame {
                     encode_varint(start, out);
                     encode_varint(len, out);
                 }
-                out.extend_from_slice(&d_avg_us.to_be_bytes());
-                out.extend_from_slice(&d_p95_us.to_be_bytes());
-                out.extend_from_slice(&rank_deficit.to_be_bytes());
                 // Stripes as distances from the first incomplete one, which are short.
                 let first = stripes.complete_before;
                 encode_varint(first, out);
@@ -1612,9 +1603,6 @@ impl Frame {
                     let l = read_varint_at(buf, pos)?;
                     fec_ranges.push((s, l));
                 }
-                let d_avg_us = read_u32(buf, pos)?;
-                let d_p95_us = read_u32(buf, pos)?;
-                let rank_deficit = read_u16(buf, pos)?;
                 let mut stripes = StripeReport {
                     complete_before: read_varint_at(buf, pos)?,
                     ..StripeReport::default()
@@ -1645,9 +1633,6 @@ impl Frame {
                     ack_delay_us,
                     recv_ranges,
                     fec_ranges,
-                    d_avg_us,
-                    d_p95_us,
-                    rank_deficit,
                     stripes,
                 })
             }
@@ -1968,9 +1953,6 @@ mod tests {
                 ack_delay_us: 300,
                 recv_ranges: vec![(190, 8)],
                 fec_ranges: vec![(198, 3)],
-                d_avg_us: 22_000,
-                d_p95_us: 28_500,
-                rank_deficit: 1,
                 stripes: StripeReport {
                     complete_before: 7,
                     held: vec![(7, 3), (9, 255)],

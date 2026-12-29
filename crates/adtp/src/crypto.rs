@@ -20,7 +20,7 @@ use crate::config::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Protocol version in the long header. Peers with another one are refused.
-pub const ADTP_VERSION: u16 = 0x0002;
+pub const ADTP_VERSION: u16 = 0x0003;
 /// Reserved version for `VERSION_NEGOTIATION` packets.
 pub const ADTP_VERSION_NEGOTIATION: u16 = 0x0000;
 /// Protocol version in the short header.

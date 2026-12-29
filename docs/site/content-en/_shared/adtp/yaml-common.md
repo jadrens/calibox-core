@@ -2,20 +2,12 @@ mode: fec                             # fec | retransmit. Default: fec
 dial: 0                               # -100 less loss, 100 more speed, fec only. Default: 0
 startup: normal                       # conservative | normal | aggressive | insane. Default: normal
 startup-overrides:                    # Replaces single values of the preset, here those of normal
-  initial-cwnd-kib: 24                # 6-1024
+  initial-cwnd-kib: 64                # 6-1024
   initial-pacing-mib-s: 64            # 1-1024
-  ack-growth-percent: 175             # 1-800
-  warm-cap-kib: 512                   # 6-32768, at least initial-cwnd-kib
-  probe-limit-percent: 100            # 0-400, 0 is no limit
-  fec-warm-percent: 85                # 1-100. fec-* only with mode: fec
-  fec-reopen-percent: 115             # 100-400
-  fec-slow-percent: 70                # 1-100
-  fec-slow-delay-us: 2500             # 1-15000
-  fec-max-rounds: 10                  # 1-64
-  fec-validation-rounds: 2            # 1-8
-  fec-validation-growth-percent: 25   # 0-100
-  fec-validation-cap-percent: 115     # 100-200
-  # retx-warm-percent: 100            # 1-100. retx-* only with mode: retransmit
+  # ack-growth-percent: 175           # 1-800. This and the following only with mode: retransmit
+  # warm-cap-kib: 512                 # 6-32768, at least initial-cwnd-kib
+  # probe-limit-percent: 100          # 0-400, 0 is no limit
+  # retx-warm-percent: 100            # 1-100
   # retx-warm-bdp-percent: 67         # 1-200
   # retx-warm-cap-mb-s: 64            # 1-1024
   # retx-pacing-gain-percent: 277     # 100-800
@@ -27,9 +19,6 @@ startup-overrides:                    # Replaces single values of the preset, he
 fec:                                  # Only with mode: fec
   policy: auto                        # auto | fixed | off. Default: auto
   max-window: 64                      # 1-64. Default: 64
-  recovery: analytic                  # analytic | legacy | delay-model | online | neural. Default: analytic
-  overhead-price-milli: 250           # Higher sends less redundancy. Default: 250
-  exogenous-delay-filter: true        # Ignore delay that is not caused by sending. Default: true
   fixed-redundancy-bps: 2000          # For policy: fixed. 0-10000, 100 is 1%. Default: 2000
 # congestion:                         # Only with mode: retransmit
 #   algo: auto                        # auto | bbr3 | copa | brutal-guarded | brutal. Default: auto
