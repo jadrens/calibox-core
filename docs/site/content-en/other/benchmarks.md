@@ -5,42 +5,55 @@ sidebar_position: 2
 
 # Benchmarks
 
-The results come from GitHub Actions and are medians of several rounds. CI uses shared virtual machines, so only compare values within one table. Unless noted otherwise, they were measured with alpha-v0.1.1 in [one run](https://github.com/jadrens/calibox-core/actions/runs/52501775420) on 2026-12-29.
+The results are medians of several rounds. Only compare values within one table. Unless noted otherwise, they were measured with alpha-v0.1.1 on shared virtual machines of GitHub Actions, in [one run](https://github.com/jadrens/calibox-core/actions/runs/52501775420) on 2026-12-29.
 
 ## ADTP and tsubasa
 
-[tsubasa](https://github.com/AFK-in-RL/tsubasa) is a similar tunnel for paths with loss. The test follows its method, with both on the same machine: a round trip of 120 ms and random loss in each direction, **with 100 Mbit/s left after the loss**. ADTP uses the `fec` mode and AES-128, tsubasa its stream mode. Each level is measured in 6 rounds.
+[tsubasa](https://github.com/AFK-in-RL/tsubasa) is a similar tunnel for paths with loss. The test follows its method, with both taking turns on the same machine: a round trip of 120 ms and random loss in each direction, **with 100 or 300 Mbit/s left after the loss**. ADTP uses the `fec` mode and AES-128, tsubasa its stream mode. Each level is measured in 6 rounds.
 
-Download speed of one connection (Mbit/s):
+Measured with alpha-v0.1.2 on 2026-12-29 on a local computer: AMD Ryzen 7 4800U, Linux 7.3.6, a desktop with background load, three levels of loss at a time. A user-space program simulates the path between separate network namespaces.
+
+Download speed of one connection (Mbit/s) with 100 Mbit/s available:
 
 | Loss in each direction | ADTP UDP | tsubasa UDP | ADTP QUIC look | tsubasa QUIC look | ADTP Fake-TCP | tsubasa Fake-TCP |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0% | 92.4 | **92.6** | 91.6 | **92.5** | 91.2 | **92.0** |
-| 1% | 89.5 | **91.8** | 90.5 | **91.2** | 90.1 | **90.9** |
-| 5% | 88.5 | **88.8** | **88.9** | 88.7 | 89.5 | **90.2** |
-| 10% | **87.0** | 85.4 | **87.6** | 86.7 | 87.4 | **89.3** |
-| 20% | **84.0** | 81.1 | **86.0** | 79.9 | 85.7 | **88.0** |
-| 30% | **82.3** | 75.5 | **83.2** | 76.3 | 82.7 | **85.0** |
+| 0% | 92.1 | **92.8** | 91.4 | **92.7** | 91.3 | **92.0** |
+| 1% | 90.7 | **91.8** | 90.6 | **91.8** | 90.6 | **91.2** |
+| 5% | 90.4 | **91.1** | 89.9 | **91.0** | 89.3 | **90.2** |
+| 10% | 88.6 | **90.2** | 89.1 | **90.1** | 88.5 | **89.7** |
+| 20% | 88.0 | **88.3** | 88.2 | **88.8** | 86.6 | **87.9** |
+| 30% | **85.3** | 84.8 | **86.4** | 86.0 | 84.2 | **85.4** |
 
-- Up to 5% loss, the two are within 3% of each other. With more loss, ADTP is faster over UDP and with the QUIC look, and tsubasa is faster over Fake-TCP.
-- Over Fake-TCP, ADTP needs 40–50% of the CPU time of tsubasa per GB.
-- At 30% loss, the speed of ADTP varies more: 74–83 Mbit/s over UDP, against 73–77 for tsubasa, and 74–86 over Fake-TCP, against 83–86.
-- At 30% loss, the response time of a 64 KiB file varies less with ADTP: 143–156 ms over Fake-TCP, against 151–198 ms for tsubasa.
+With 300 Mbit/s available:
 
-Known issue: with 300 Mbit/s available and 10% loss or more, ADTP in alpha-v0.1.1 gets much slower in some rounds, down to less than 20 Mbit/s. alpha-v0.1.2 fixes it ([test](https://github.com/jadrens/calibox-core/actions/runs/52503806478)).
+| Loss in each direction | ADTP UDP | tsubasa UDP | ADTP QUIC look | tsubasa QUIC look | ADTP Fake-TCP | tsubasa Fake-TCP |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | 271 | **275** | 267 | **275** | 266 | **273** |
+| 1% | 264 | **272** | 269 | **272** | 266 | **269** |
+| 5% | 260 | **268** | 265 | **269** | 261 | **267** |
+| 10% | 260 | **268** | 262 | **266** | 257 | **265** |
+| 20% | 254 | **259** | 253 | **265** | 254 | **262** |
+| 30% | 249 | **252** | 242 | **255** | 248 | **252** |
+
+- The two are close: within 2% at 100 Mbit/s, while tsubasa is 1–5% faster at 300 Mbit/s.
+- ADTP needs less CPU time per GB: about a third to half less at 100 Mbit/s, and 5–32% less at 300 Mbit/s.
+- At 300 Mbit/s, the speed of ADTP varies more between rounds, for example 231–251 Mbit/s over UDP at 30% loss, against 248–256 for tsubasa.
+- Response time of a 64 KiB file: ADTP takes 10–15 ms longer at 5–10% loss, and 7–25 ms less at 30%.
+
+At 300 Mbit/s and 10% loss or more, ADTP in alpha-v0.1.1 dropped to a few dozen or even a few Mbit/s in some rounds. alpha-v0.1.2 fixes this.
 
 Forwarded UDP data, 200 packets of 500 bytes per second, with tsubasa in its TUN mode:
 
 | Loss in each direction | ADTP 99th percentile latency | tsubasa 99th percentile latency | ADTP Data sent | tsubasa Data sent |
 | ---: | ---: | ---: | ---: | ---: |
-| 0% | 60 ms | 60 ms | 1.42× | **1.28×** |
-| 1% | **61 ms** | 65 ms | **1.56×** | 1.82× |
-| 5% | **60 ms** | 65 ms | 2.43× | **2.42×** |
-| 10% | 65 ms | 65 ms | **2.44×** | 2.99× |
-| 20% | 65 ms | 65 ms | 3.65× | **3.64×** |
-| 30% | 70 ms | **65 ms** | **3.68×** | 4.75× |
+| 0% | 61 ms | 61 ms | 1.39× | **1.18×** |
+| 1% | 61 ms | 61 ms | **1.48×** | 1.74× |
+| 5% | **61 ms** | 63 ms | 2.37× | **2.27×** |
+| 10% | **65 ms** | 68 ms | **2.39×** | 2.85× |
+| 20% | **65 ms** | 71 ms | 3.58× | **3.46×** |
+| 30% | **66 ms** | 68 ms | **3.59×** | 4.62× |
 
-The latency of the path itself is 60 ms. Both restored practically every lost packet; only at 20% loss, ADTP missed 0.12% in one round. At 30% loss, tsubasa has the lower latency and ADTP sends less.
+The latency of the path itself is 60 ms. Both restored practically every lost packet; ADTP missed 0.06% in two rounds at 30% loss. From 5% loss on, ADTP has slightly lower latency.
 
 ## Comparison with Concord
 
