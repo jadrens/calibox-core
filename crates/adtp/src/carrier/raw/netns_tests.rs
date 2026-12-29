@@ -22,9 +22,10 @@ use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::super::ftcp::carrier::FtcpCarrier;
 use super::super::ftcp::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
-use super::RawCarrier;
+use super::RawDevice;
 use super::nft::{RstGuard, RstScope};
 use crate::config::{
     AdtpMode, CarrierKind, CarrierOptions, CipherSuite, ClientConfig, ServerConfig,
@@ -664,14 +665,11 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
     assert!(refused(PORT));
     rt.block_on(async {
         let bind = || {
-            RawCarrier::bind_with_role(
-                SocketAddr::from(([0, 0, 0, 0], PORT)),
-                true,
-                None,
-                &CarrierOptions::default(),
-            )
+            let addr = SocketAddr::from(([0, 0, 0, 0], PORT));
+            RawDevice::open(addr, true, None, &CarrierOptions::default()).map(Arc::new)
         };
-        let carrier = bind().unwrap();
+        let device = bind().unwrap();
+        let carrier = FtcpCarrier::new(device.clone(), true, &CarrierOptions::default());
         // The port is taken, for a second carrier and for ordinary programs.
         assert!(bind().is_err());
         assert!(std::net::TcpListener::bind(("127.0.0.1", PORT)).is_err());
@@ -710,7 +708,7 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
             );
             src = Some(from);
         }
-        assert_eq!(carrier.bad_checksums.load(Ordering::Relaxed), 0);
+        assert_eq!(device.sockets.bad_checksums.load(Ordering::Relaxed), 0);
         carrier.send_inner(src.unwrap(), b"pong").await.unwrap();
         let mss = tokio::task::spawn_blocking(move || peer.join().unwrap())
             .await
@@ -724,7 +722,7 @@ fn kernel_peer_gro_partial_checksums_and_cleanup() {
 
         // Only this port is quiet; the kernel still refuses connections elsewhere.
         assert!(refused(PORT + 1));
-        drop(carrier);
+        drop((carrier, device));
     });
     assert!(refused(PORT), "the RST rule outlived the carrier");
 

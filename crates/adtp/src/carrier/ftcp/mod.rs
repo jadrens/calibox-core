@@ -1,13 +1,17 @@
 //! Fake-TCP as every `ftcp-mode` speaks it.
 //!
-//! The state machine, the segment format and the timers are here and depend on no platform. A
-//! carrier only moves segments between this and the network.
+//! Everything but the way to the network is here and depends on no platform: the state machine, the
+//! segment format, the timers, and the carrier on top of them. Each `ftcp-mode` is a
+//! [`device::Device`], which only moves segments.
 
+pub(crate) mod carrier;
+pub(crate) mod device;
 mod dial;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod envelope;
 pub(crate) mod fastopen;
 pub(crate) mod flow;
+mod plain;
 pub(crate) mod segment;
 
 use std::io;
@@ -37,6 +41,21 @@ pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
         },
         v4 => v4,
     }
+}
+
+#[cfg(unix)]
+const EMSGSIZE: i32 = libc::EMSGSIZE;
+/// `WSAEMSGSIZE`
+#[cfg(not(unix))]
+const EMSGSIZE: i32 = 10040;
+
+/// The error of a packet that is larger than the MTU.
+pub(crate) fn too_big() -> io::Error {
+    io::Error::from_raw_os_error(EMSGSIZE)
+}
+
+pub(crate) fn is_too_big(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(EMSGSIZE)
 }
 
 /// Every Fake-TCP flow of one carrier.
@@ -130,31 +149,24 @@ impl Stack {
         }
     }
 
-    /// Account for packets to `dst`, see [`Flow::send`]. Without a flow a client opens one from `local_ip`; a server has to hear from the peer first.
-    pub(crate) fn send(&self, local_ip: IpAddr, dst: SocketAddr, packets: &[&[u8]]) -> Outgoing {
-        let now = Instant::now();
-        let mut peers = self.peers();
-        if self.endpoint.role == Role::Client && peers.get(&dst).is_none() {
-            peers.insert_trusted(dst, self.dial(local_ip, dst, now));
-        }
-        match peers.get(&dst) {
-            Some(flow) => self.send_on(flow, dst, packets, now),
-            None => Outgoing::Queued,
-        }
-    }
-
-    pub(crate) fn send_on(
+    /// Account for packets to `dst`, see [`Flow::send`] and [`Stack::flow`].
+    pub(crate) fn send(
         &self,
-        flow: &mut Flow,
         dst: SocketAddr,
         packets: &[&[u8]],
-        now: Instant,
-    ) -> Outgoing {
+        source_to: impl FnOnce(SocketAddr) -> io::Result<IpAddr>,
+    ) -> io::Result<Outgoing> {
+        let now = Instant::now();
+        let mut peers = self.peers();
+        let Some(flow) = self.flow(&mut peers, dst, now, source_to)? else {
+            // Reset or evicted; the peer's next segment brings the flow back.
+            return Ok(Outgoing::Queued);
+        };
         let outgoing = flow.send(&self.endpoint, dst, packets, now);
         if matches!(outgoing, Outgoing::Syn(..)) {
             self.dialing.notify_one();
         }
-        outgoing
+        Ok(outgoing)
     }
 
     /// Run one received segment through the state machine.

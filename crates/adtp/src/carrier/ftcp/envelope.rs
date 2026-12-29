@@ -1,28 +1,31 @@
 //! Segments as a kernel driver and `calibox` hand them to each other: UDP datagrams that begin with
 //! what the TCP header needs. Both headers together are as long as a TCP header.
 
+use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+
+use bytes::Bytes;
+use tokio::net::UdpSocket;
+
+use super::canonical;
+use super::device::{Inbound, Outbound, in_batches};
 use super::fastopen::{Tfo, parse_options};
-use super::segment::{Header, SYN, Tcp, handshake_options};
+use super::segment::{SYN, Tcp, handshake_options};
 
 /// Marks a datagram for the driver, in the byte with the header length. Without it, two
 /// ends whose drivers do nothing would understand each other, in plain sight as UDP.
 pub(crate) const TO_CONVERT: u8 = 0x80;
 
-/// The datagram that the driver turns into this segment. The payload of a SYN brings its
-/// own length prefixes.
-pub(crate) fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
-    datagram_inner(h, inner, true)
-}
+/// Datagrams taken from the socket in one go.
+const BATCH: usize = 32;
+const LARGEST: usize = 65_536;
 
-/// Like [`datagram`], without prepending a 2-byte length prefix (`raw_payload` already carries
-/// raw TCP stream / TLS record bytes).
-pub(crate) fn datagram_raw(h: &Header, raw_payload: &[u8]) -> Vec<u8> {
-    datagram_inner(h, raw_payload, false)
-}
-
-fn datagram_inner(h: &Header, inner: &[u8], with_len_prefix: bool) -> Vec<u8> {
-    let syn = h.flags & SYN != 0;
-    let (options, options_len) = if syn {
+/// The datagram that the driver turns into this segment.
+pub(crate) fn datagram(segment: &Outbound<'_>) -> Vec<u8> {
+    let (h, inner) = (&segment.header, segment.payload);
+    let (options, options_len) = if h.flags & SYN != 0 {
         handshake_options(h)
     } else {
         ([0; 24], 0)
@@ -32,7 +35,7 @@ fn datagram_inner(h: &Header, inner: &[u8], with_len_prefix: bool) -> Vec<u8> {
     out.extend_from_slice(&h.seq.to_be_bytes());
     out.extend_from_slice(&h.ack.to_be_bytes());
     out.extend_from_slice(&options[..options_len]);
-    if with_len_prefix && !inner.is_empty() && !syn {
+    if segment.framed {
         out.extend_from_slice(&(inner.len() as u16).to_be_bytes());
     }
     out.extend_from_slice(inner);
@@ -60,4 +63,89 @@ pub(crate) fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Optio
         tfo,
     };
     Some((tcp, data.get(header_len - 8..)?))
+}
+
+/// The socket whose datagrams a driver converts.
+pub(crate) struct Envelopes {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    buf: Mutex<Vec<u8>>,
+}
+
+impl Envelopes {
+    pub(crate) fn new(socket: UdpSocket) -> io::Result<Self> {
+        Ok(Self {
+            local_addr: socket.local_addr()?,
+            socket,
+            buf: Mutex::new(vec![0; LARGEST]),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// `dst` in the family of the socket, which may be IPv6 for peers of both.
+    fn name(&self, dst: SocketAddr) -> SocketAddr {
+        match dst {
+            SocketAddr::V4(v4) if self.local_addr.is_ipv6() => {
+                SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
+            }
+            dst => dst,
+        }
+    }
+
+    /// See [`super::device::Device::try_send`].
+    pub(crate) fn try_send(&self, segments: &[Outbound<'_>]) -> io::Result<usize> {
+        in_batches(segments, 1, |segment| {
+            self.try_send_plain(segment[0].header.dst, &datagram(&segment[0]))
+                .map(|()| 1)
+        })
+    }
+
+    pub(crate) fn try_send_plain(&self, dst: SocketAddr, packet: &[u8]) -> io::Result<()> {
+        self.socket.try_send_to(packet, self.name(dst)).map(drop)
+    }
+
+    pub(crate) async fn writable(&self) -> io::Result<()> {
+        self.socket.writable().await
+    }
+
+    /// See [`super::device::Device::recv`].
+    pub(crate) async fn recv(&self, queue: &mut VecDeque<Inbound>) -> io::Result<()> {
+        loop {
+            self.socket.readable().await?;
+            match self.try_recv(queue) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn try_recv(&self, queue: &mut VecDeque<Inbound>) -> io::Result<()> {
+        let mut buf = self.buf.lock().unwrap();
+        for taken in 0..BATCH {
+            let (n, src) = match self.socket.try_recv_from(&mut buf) {
+                Ok(got) => got,
+                Err(e) if taken == 0 => return Err(e),
+                // An error that is not over comes back with the next call.
+                Err(_) => break,
+            };
+            let (data, src) = (&buf[..n], canonical(src));
+            let (tcp, payload) = match parse_datagram(data, src.port(), self.local_addr.port()) {
+                Some((tcp, payload)) => (Some(tcp), payload),
+                // Too short, or marked for a driver that is missing here.
+                None if data.starts_with(b"MM") => continue,
+                None => (None, data),
+            };
+            queue.push_back(Inbound {
+                src,
+                dst_ip: self.local_addr.ip(),
+                tcp,
+                payload: Bytes::copy_from_slice(payload),
+            });
+        }
+        Ok(())
+    }
 }

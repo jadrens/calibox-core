@@ -5,20 +5,22 @@
 pub(crate) mod ftcp;
 #[allow(dead_code)]
 pub(crate) mod ftcp_tls;
+#[cfg(target_os = "linux")]
 pub mod mimic;
 pub mod obfs;
 pub mod quic;
 #[cfg(target_os = "linux")]
-pub mod raw;
+mod raw;
 mod select;
-pub mod tun;
 #[cfg(target_os = "linux")]
-pub mod tun_nft;
+mod tun;
+#[cfg(target_os = "linux")]
+mod tun_nft;
 #[cfg(target_os = "linux")]
 mod tun_route;
 pub mod udp;
 #[cfg(windows)]
-pub mod windows;
+mod windows;
 
 use std::future::Future;
 use std::io;
@@ -224,77 +226,61 @@ async fn bind_ftcp(
             "interface-name does not apply to ftcp-mode {mode}"
         )));
     }
-    if tls {
-        if is_server {
-            #[cfg(target_os = "linux")]
-            if mode == FtcpMode::Raw {
-                return Ok(Arc::new(
-                    ftcp_tls::server_linux::FtcpTlsServerCarrier::bind(bind_addr, opts)?,
-                ));
-            }
-            return Err(AdtpError::Unsupported(
-                "adtp-ftcp-tls server is only supported on Linux with ftcp-mode: raw".into(),
+    if tls && is_server {
+        #[cfg(target_os = "linux")]
+        if mode == FtcpMode::Raw {
+            return Ok(Arc::new(
+                ftcp_tls::server_linux::FtcpTlsServerCarrier::bind(bind_addr, opts)?,
             ));
         }
-        return match mode {
-            FtcpMode::Tun => {
-                let inner =
-                    tun::TunCarrier::bind_with_role(bind_addr, false, peer_hint, opts).await?;
-                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
-                    inner, peer_hint, opts,
-                )?))
-            }
-            #[cfg(windows)]
-            FtcpMode::Driver => {
-                let inner =
-                    windows::WindowsCarrier::bind_with_role(bind_addr, false, peer_hint, opts)?;
-                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
-                    inner, peer_hint, opts,
-                )?))
-            }
-            #[cfg(not(windows))]
-            FtcpMode::Driver => {
-                let inner =
-                    mimic::MimicCarrier::bind_with_role(bind_addr, false, peer_hint, opts).await?;
-                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
-                    inner, peer_hint, opts,
-                )?))
-            }
-            #[cfg(target_os = "linux")]
-            FtcpMode::Raw => {
-                let inner = raw::RawCarrier::bind_with_role(bind_addr, false, peer_hint, opts)?;
-                Ok(Arc::new(ftcp_tls::client::FtcpTlsClientCarrier::new(
-                    inner, peer_hint, opts,
-                )?))
-            }
-            #[cfg(not(target_os = "linux"))]
-            FtcpMode::Raw => Err(AdtpError::Unsupported(
-                "raw Fake-TCP is only supported on Linux".into(),
-            )),
-        };
+        return Err(AdtpError::Unsupported(
+            "adtp-ftcp-tls server is only supported on Linux with ftcp-mode: raw".into(),
+        ));
     }
+    let device = open_device(mode, bind_addr, is_server, peer_hint, opts)?;
+    if tls {
+        let carrier = ftcp_tls::client::FtcpTlsClientCarrier::new(device, peer_hint, opts)?;
+        return Ok(Arc::new(carrier));
+    }
+    let carrier = ftcp::carrier::FtcpCarrier::new(device, is_server, opts);
+    Ok(Arc::new(carrier))
+}
 
-    match mode {
-        FtcpMode::Tun => Ok(Arc::new(
-            tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
-        )),
-        #[cfg(windows)]
-        FtcpMode::Driver => Ok(Arc::new(windows::WindowsCarrier::bind_with_role(
-            bind_addr, is_server, peer_hint, opts,
-        )?)),
-        #[cfg(not(windows))]
-        FtcpMode::Driver => Ok(Arc::new(
-            mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
-        )),
-        #[cfg(target_os = "linux")]
-        FtcpMode::Raw => Ok(Arc::new(raw::RawCarrier::bind_with_role(
-            bind_addr, is_server, peer_hint, opts,
-        )?)),
-        #[cfg(not(target_os = "linux"))]
-        FtcpMode::Raw => Err(AdtpError::Unsupported(
-            "raw Fake-TCP is only supported on Linux".into(),
-        )),
+#[cfg(target_os = "linux")]
+fn open_device(
+    mode: FtcpMode,
+    bind_addr: SocketAddr,
+    is_server: bool,
+    peer_hint: Option<SocketAddr>,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn ftcp::device::Device>> {
+    Ok(match mode {
+        FtcpMode::Raw => Arc::new(
+            raw::RawDevice::open(bind_addr, is_server, peer_hint, opts).map_err(AdtpError::Io)?,
+        ),
+        FtcpMode::Driver => Arc::new(mimic::MimicDevice::open(bind_addr, peer_hint, opts)?),
+        FtcpMode::Tun => Arc::new(tun::TunDevice::open(bind_addr, is_server, peer_hint, opts)?),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_device(
+    mode: FtcpMode,
+    bind_addr: SocketAddr,
+    is_server: bool,
+    peer_hint: Option<SocketAddr>,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn ftcp::device::Device>> {
+    #[cfg(windows)]
+    if mode == FtcpMode::Driver {
+        let device = windows::WindowsDevice::open(bind_addr, is_server, peer_hint, opts)?;
+        return Ok(Arc::new(device));
     }
+    let _ = (bind_addr, is_server, peer_hint, opts);
+    Err(AdtpError::Unsupported(match mode {
+        FtcpMode::Driver => "ftcp-mode driver is only supported on Linux and Windows".into(),
+        _ => format!("ftcp-mode {mode} is only supported on Linux"),
+    }))
 }
 
 /// Bind a server-side carrier (`is_server = true`).

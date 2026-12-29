@@ -10,7 +10,6 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use bytes::Bytes;
 use calibox_transport::net::{BindOptions, udp_socket_with_bind};
@@ -23,16 +22,13 @@ use tokio::sync::mpsc;
 use crate::config::{CarrierOptions, DriverType};
 use crate::error::{AdtpError, Result};
 
-use super::ftcp::envelope::{datagram, parse_datagram};
-use super::ftcp::flow::{Endpoint, Outgoing, Role, Segment};
-use super::ftcp::segment::{
-    Header, Tcp, checksum_ok, next_frame, overhead, packet, parse_ip, parse_tcp,
-};
-use super::ftcp::{Stack, canonical};
+use super::CarrierFuture;
+use super::ftcp::canonical;
+use super::ftcp::device::{Device, Inbound, Outbound, in_batches};
+use super::ftcp::envelope::Envelopes;
+use super::ftcp::segment::{append_packet, checksum_ok, parse_ip, parse_tcp};
 use super::udp::UdpCarrier;
-use super::{CarrierFuture, PacketCarrier};
 
-const WSAEMSGSIZE: i32 = 10040;
 /// Room for a full batch of ordinary packets, and for the largest one.
 const DIVERT_BUF: usize = MAX_BATCH * 1600;
 /// Batches that wait for `calibox`. More of them wait in the driver.
@@ -40,18 +36,21 @@ const DIVERT_BATCHES: usize = 64;
 /// Attempts to find a port that is free for TCP and UDP.
 const PORT_ATTEMPTS: usize = 16;
 
+type Batches = mpsc::Receiver<Vec<Inbound>>;
+
 /// How segments get from here to the network and back.
-enum Link {
+enum Way {
     /// `ftcp-win.sys` converts the datagrams of this socket.
-    Driver { socket: UdpSocket, _claim: Claim },
+    Driver { envelopes: Envelopes, _claim: Claim },
     /// WinDivert sends segments, and a thread receives them.
     Divert {
         sender: Arc<Sender>,
         receiver: Arc<Receiver>,
+        batches: tokio::sync::Mutex<Batches>,
     },
 }
 
-impl Drop for Link {
+impl Drop for Way {
     fn drop(&mut self) {
         if let Self::Divert { receiver, .. } = self {
             receiver.shutdown();
@@ -59,39 +58,21 @@ impl Drop for Link {
     }
 }
 
-/// A segment from the network.
-struct Received {
-    src: SocketAddr,
-    dst: IpAddr,
-    tcp: Tcp,
-    payload: Bytes,
-}
-
-struct Rx {
-    segments: VecDeque<Received>,
-    /// Inner packets on their way up.
-    ready: VecDeque<(Bytes, SocketAddr)>,
-    /// From the thread of [`Link::Divert`].
-    batches: Option<mpsc::Receiver<Vec<Received>>>,
-    buf: Vec<u8>,
-}
-
-/// Fake-TCP `PacketCarrier` for Windows.
-pub struct WindowsCarrier {
-    link: Link,
+pub(crate) struct WindowsDevice {
+    way: Way,
     /// Keeps the TCP port reserved. Never listens or connects.
     _port: Socket,
     local_addr: SocketAddr,
-    stack: Stack,
+    mtu_v4: u16,
+    mtu_v6: u16,
     /// The only destination a client may use: the filter covers no other.
     server: Option<SocketAddr>,
     bind: BindOptions,
-    rx: tokio::sync::Mutex<Rx>,
     bad_checksums: Arc<AtomicU64>,
 }
 
-impl WindowsCarrier {
-    pub fn bind_with_role(
+impl WindowsDevice {
+    pub(crate) fn open(
         bind_addr: SocketAddr,
         is_server: bool,
         peer_hint: Option<SocketAddr>,
@@ -109,17 +90,17 @@ impl WindowsCarrier {
                 )));
             }
         }
-        Self::open(bind_addr, is_server, peer_hint, opts).map_err(AdtpError::Io)
+        Self::open_any(bind_addr, is_server, peer_hint, &opts.bind).map_err(AdtpError::Io)
     }
 
-    fn open(
+    fn open_any(
         bind_addr: SocketAddr,
         is_server: bool,
         peer_hint: Option<SocketAddr>,
-        opts: &CarrierOptions,
+        bind: &BindOptions,
     ) -> io::Result<Self> {
         let server = peer_hint.filter(|_| !is_server).map(canonical);
-        let mut bind = opts.bind.clone();
+        let mut bind = bind.clone();
         match bind_addr.ip().to_canonical() {
             ip if ip.is_unspecified() => {}
             IpAddr::V4(ip) => bind.ipv4 = Some(ip),
@@ -134,17 +115,16 @@ impl WindowsCarrier {
         };
 
         let bad_checksums = Arc::new(AtomicU64::new(0));
-        let (port, local_addr, link, batches) =
-            match Self::open_divert(listen, server, &bad_checksums) {
-                Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
-                    match Self::open_driver(listen, server, &bind) {
-                        Ok((port, local_addr, link)) => (port, local_addr, link, None),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(error),
-                        Err(e) => return Err(io::Error::new(e.kind(), format!("{error}; {e}"))),
-                    }
+        let (port, local_addr, way) = match Self::open_divert(listen, server, &bad_checksums) {
+            Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+                match Self::open_driver(listen, server, &bind) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(error),
+                    Err(e) => return Err(io::Error::new(e.kind(), format!("{error}; {e}"))),
+                    opened => opened?,
                 }
-                opened => opened?,
-            };
+            }
+            opened => opened?,
+        };
 
         // Without a route yet (a client started offline) the caller's assumption stands.
         let mtu = |v6: bool| {
@@ -154,52 +134,31 @@ impl WindowsCarrier {
                 .and_then(|(_, mtu)| mtu)
                 .unwrap_or(u16::MAX)
         };
-        let endpoint = Endpoint {
-            role: if is_server {
-                Role::Server
-            } else {
-                Role::Client
-            },
-            port: local_addr.port(),
-            mtu_v4: mtu(false),
-            mtu_v6: mtu(true),
-        };
         tracing::info!(
-            driver = match link {
-                Link::Driver { .. } => "ftcp-win.sys",
-                Link::Divert { .. } => "WinDivert",
+            driver = match way {
+                Way::Driver { .. } => "ftcp-win.sys",
+                Way::Divert { .. } => "WinDivert",
             },
             %local_addr,
-            "opened Windows Fake-TCP carrier"
+            "opened Windows Fake-TCP device"
         );
         Ok(Self {
-            link,
+            way,
             _port: port,
             local_addr,
-            stack: Stack::new(endpoint, opts.tfo),
+            mtu_v4: mtu(false),
+            mtu_v6: mtu(true),
             server,
             bind,
-            rx: tokio::sync::Mutex::new(Rx {
-                segments: VecDeque::new(),
-                ready: VecDeque::new(),
-                batches,
-                buf: vec![0; 65_536],
-            }),
             bad_checksums,
         })
     }
 
-    #[allow(clippy::type_complexity)]
     fn open_divert(
         listen: SocketAddr,
         server: Option<SocketAddr>,
         bad_checksums: &Arc<AtomicU64>,
-    ) -> io::Result<(
-        Socket,
-        SocketAddr,
-        Link,
-        Option<mpsc::Receiver<Vec<Received>>>,
-    )> {
+    ) -> io::Result<(Socket, SocketAddr, Way)> {
         let sender = Sender::shared()?;
         let (port, local_addr) = reserve_port(listen)?;
         let receiver = Arc::new(Receiver::open(&filter(local_addr, server))?);
@@ -211,8 +170,11 @@ impl WindowsCarrier {
         Ok((
             port,
             local_addr,
-            Link::Divert { sender, receiver },
-            Some(rx),
+            Way::Divert {
+                sender,
+                receiver,
+                batches: tokio::sync::Mutex::new(rx),
+            },
         ))
     }
 
@@ -221,7 +183,7 @@ impl WindowsCarrier {
         listen: SocketAddr,
         server: Option<SocketAddr>,
         bind: &BindOptions,
-    ) -> io::Result<(Socket, SocketAddr, Link)> {
+    ) -> io::Result<(Socket, SocketAddr, Way)> {
         let v4 = server.map_or(listen.is_ipv4() || listen.ip().is_unspecified(), |s| {
             s.is_ipv4()
         });
@@ -234,255 +196,82 @@ impl WindowsCarrier {
                 let address = SocketAddr::new(listen.ip(), number);
                 let socket = UdpCarrier::open_socket(address, bind)?;
                 calibox_windows::never_fragment(&socket, v6);
-                Ok(Link::Driver {
-                    socket: UdpSocket::from_std(socket.into())?,
+                Ok(Way::Driver {
+                    envelopes: Envelopes::new(UdpSocket::from_std(socket.into())?)?,
                     _claim: claim,
                 })
             });
             attempts -= 1;
             match opened {
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempts != 0 => {}
-                opened => return opened.map(|link| (port, local_addr, link)),
+                opened => return opened.map(|way| (port, local_addr, way)),
             }
         }
     }
+}
 
-    fn check_len(&self, dst: SocketAddr, len: usize) -> io::Result<()> {
-        if len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty Fake-TCP inner packet",
-            ));
-        }
-        if len + overhead(dst.is_ipv6()) > self.mtu(dst.is_ipv6()) {
-            return Err(io::Error::from_raw_os_error(WSAEMSGSIZE));
-        }
-        Ok(())
+impl Device for WindowsDevice {
+    fn local_addr(&self) -> SocketAddr {
+        self.local_addr
     }
 
-    fn mtu(&self, v6: bool) -> usize {
-        let ep = &self.stack.endpoint;
-        usize::from(if v6 { ep.mtu_v6 } else { ep.mtu_v4 })
-    }
-
-    /// Send segments without waiting. An error means that none was sent.
-    fn transmit(&self, segments: &[(Header, &[u8])]) -> io::Result<()> {
-        match &self.link {
-            Link::Driver { socket, .. } => {
-                for (i, (h, inner)) in segments.iter().enumerate() {
-                    match socket.try_send_to(&datagram(h, inner), h.dst) {
-                        Ok(_) => {}
-                        Err(e) if i == 0 => return Err(e),
-                        // Like a loss on the path, which ADTP repairs.
-                        Err(_) => break,
-                    }
-                }
-                Ok(())
-            }
-            Link::Divert { sender, .. } => {
-                for (i, chunk) in segments.chunks(MAX_BATCH).enumerate() {
-                    let sent = match chunk {
-                        [(h, inner)] => sender.send(&packet(h, inner), 1),
-                        _ => {
-                            let mut wire = Vec::with_capacity(
-                                chunk.iter().map(|(_, inner)| inner.len() + 84).sum(),
-                            );
-                            for (h, inner) in chunk {
-                                wire.extend_from_slice(&packet(h, inner));
-                            }
-                            sender.send(&wire, chunk.len())
-                        }
-                    };
-                    if i == 0 {
-                        sent?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Send a packet, or several that shall share the SYN of a new connection. An error of the
-    /// kind `WouldBlock` leaves the rest in `packets`.
-    fn send_packets(&self, dst: SocketAddr, packets: &mut &[&[u8]]) -> io::Result<()> {
-        for packet in *packets {
-            self.check_len(dst, packet.len())?;
-        }
-        while let [first, rest @ ..] = *packets {
-            let now = Instant::now();
-            let outgoing = {
-                let mut peers = self.stack.peers();
-                match self
-                    .stack
-                    .flow(&mut peers, dst, now, |dst| self.source_to(dst))?
-                {
-                    Some(flow) => self.stack.send_on(flow, dst, packets, now),
-                    // Reset or evicted; the peer's next segment brings the flow back.
-                    None => return Ok(()),
-                }
-            };
-            let sent = match &outgoing {
-                Outgoing::Data(h) => self.transmit(&[(*h, first)]),
-                Outgoing::Syn(h, payload) => self.transmit(&[(*h, payload)]),
-                Outgoing::Queued => return Ok(()),
-            };
-            if let Err(ref e) = sent
-                && e.raw_os_error() != Some(WSAEMSGSIZE)
-                && e.kind() != io::ErrorKind::WouldBlock
-            {
-                self.stack.recheck_route(dst, now);
-            }
-            sent?;
-            if matches!(outgoing, Outgoing::Syn(..)) {
-                break;
-            }
-            *packets = rest;
-        }
-        Ok(())
-    }
-
-    async fn send_all(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
-        let dst = canonical(dst);
-        loop {
-            match (self.send_packets(dst, &mut packets), &self.link) {
-                (Err(e), Link::Driver { socket, .. }) if e.kind() == io::ErrorKind::WouldBlock => {
-                    socket.writable().await?;
-                }
-                (done, _) => return done,
-            }
-        }
+    fn mtu(&self, v6: bool) -> u16 {
+        if v6 { self.mtu_v6 } else { self.mtu_v4 }
     }
 
     fn source_to(&self, dst: SocketAddr) -> io::Result<IpAddr> {
         if self.server.is_some_and(|s| s != dst) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "a Fake-TCP client carrier serves one server only",
+                "a Fake-TCP client serves one server only",
             ));
         }
         probe_route(dst, &self.bind).map(|(ip, _)| ip)
     }
 
-    fn send_segments(&self, dst: SocketAddr, data: &[u8], segment: usize) -> io::Result<()> {
-        // The engine turns batching off for good on any other error, and sends these packets
-        // one by one on this one, which reports the real problem.
-        let one_by_one = || io::Error::from(io::ErrorKind::WouldBlock);
-        let dst = canonical(dst);
-        if segment == 0 || self.check_len(dst, segment.min(data.len())).is_err() {
-            return Err(one_by_one());
-        }
-        let now = Instant::now();
-        let count = data.len().div_ceil(segment);
-        let segments: Vec<(Header, &[u8])> = {
-            let mut peers = self.stack.peers();
-            let flow = self
-                .stack
-                .flow(&mut peers, dst, now, |dst| self.source_to(dst));
-            let Ok(Some(flow)) = flow else {
-                return Err(one_by_one());
-            };
-            if !flow.is_established() {
-                return Err(one_by_one());
-            }
-            // PSH on the last one only, as a real stack does for one write.
-            let ep = &self.stack.endpoint;
-            let chunks = data.chunks(segment).enumerate();
-            chunks
-                .map(|(i, p)| (flow.data(ep, dst, p.len(), i + 1 == count, now), p))
-                .collect()
-        };
-        // On failure the skipped sequence numbers look like loss, which costs nothing.
-        self.transmit(&segments).map_err(|_| one_by_one())
-    }
-
-    /// Run one segment through the state machine, send whatever it calls for, and queue its
-    /// inner packets.
-    fn on_segment(&self, seg: &Received, ready: &mut VecDeque<(Bytes, SocketAddr)>) {
-        if seg.tcp.dst_port != self.local_addr.port() || self.server.is_some_and(|s| s != seg.src) {
-            return;
-        }
-        let reaction =
-            self.stack
-                .on_segment(&Segment::new(seg.src, seg.dst, &seg.tcp, &seg.payload));
-        if !reaction.segments.is_empty() {
-            let segments: Vec<(Header, &[u8])> = (reaction.segments.iter())
-                .map(|(h, inner)| (*h, &inner[..]))
-                .collect();
-            // Losing them here is like losing them on the path.
-            let _ = self.transmit(&segments);
-        }
-        let mut payload = &seg.payload[..];
-        while reaction.deliver
-            && let Some((inner, rest)) = next_frame(payload)
-        {
-            ready.push_back((seg.payload.slice_ref(inner), seg.src));
-            payload = rest;
-        }
-    }
-
-    /// Wait for segments. Can be cancelled at any time.
-    async fn fill(&self, rx: &mut Rx) -> io::Result<()> {
-        match (&self.link, &mut rx.batches) {
-            (Link::Divert { .. }, Some(batches)) => match batches.recv().await {
-                Some(batch) => rx.segments.extend(batch),
-                None => return Err(io::Error::other("WinDivert stopped receiving")),
-            },
-            (Link::Driver { socket, .. }, _) => {
-                let mut received = socket.recv_from(&mut rx.buf).await;
-                let port = self.local_addr.port();
-                for _ in 0..MAX_BATCH {
-                    let (n, src) = match received {
-                        Ok(got) => got,
-                        Err(e) if rx.segments.is_empty() => return Err(e),
-                        Err(_) => break,
-                    };
-                    let src = canonical(src);
-                    if let Some((tcp, payload)) = parse_datagram(&rx.buf[..n], src.port(), port) {
-                        rx.segments.push_back(Received {
-                            src,
-                            dst: self.local_addr.ip(),
-                            tcp,
-                            payload: Bytes::copy_from_slice(payload),
-                        });
+    fn try_send(&self, segments: &[Outbound<'_>]) -> io::Result<usize> {
+        match &self.way {
+            Way::Driver { envelopes, .. } => envelopes.try_send(segments),
+            Way::Divert { sender, .. } => {
+                let mut packets = Vec::new();
+                in_batches(segments, MAX_BATCH, |batch| {
+                    packets.clear();
+                    for segment in batch {
+                        append_packet(&mut packets, segment);
                     }
-                    received = socket.try_recv_from(&mut rx.buf);
-                }
+                    sender.send(&packets, batch.len()).map(|()| batch.len())
+                })
             }
-            (Link::Divert { .. }, None) => std::future::pending().await,
         }
-        Ok(())
     }
 
-    async fn recv_packet(&self) -> io::Result<(Bytes, SocketAddr)> {
-        // Everything pending lives in `Rx`, so a cancelled call loses nothing.
-        let mut rx = self.rx.lock().await;
-        loop {
-            if let Some(got) = self.next_ready(&mut rx) {
-                return Ok(got);
+    fn writable(&self, _dst: SocketAddr) -> CarrierFuture<'_, ()> {
+        Box::pin(async move {
+            match &self.way {
+                Way::Driver { envelopes, .. } => envelopes.writable().await,
+                // Its sending calls wait by themselves.
+                Way::Divert { .. } => Ok(()),
             }
-            tokio::select! {
-                filled = self.fill(&mut rx) => filled?,
-                due = self.stack.due_syns() => {
-                    for (h, payload) in &due {
-                        let _ = self.transmit(&[(*h, payload)]);
+        })
+    }
+
+    fn recv<'a>(&'a self, queue: &'a mut VecDeque<Inbound>) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            match &self.way {
+                Way::Driver { envelopes, .. } => envelopes.recv(queue).await,
+                Way::Divert { batches, .. } => match batches.lock().await.recv().await {
+                    Some(batch) => {
+                        queue.extend(batch);
+                        Ok(())
                     }
-                }
+                    None => Err(io::Error::other("WinDivert stopped receiving")),
+                },
             }
-        }
-    }
-
-    fn next_ready(&self, rx: &mut Rx) -> Option<(Bytes, SocketAddr)> {
-        loop {
-            if let Some(got) = rx.ready.pop_front() {
-                return Some(got);
-            }
-            let segment = rx.segments.pop_front()?;
-            self.on_segment(&segment, &mut rx.ready);
-        }
+        })
     }
 }
 
-impl Drop for WindowsCarrier {
+impl Drop for WindowsDevice {
     fn drop(&mut self) {
         let bad = self.bad_checksums.load(Ordering::Relaxed);
         if bad != 0 {
@@ -544,8 +333,8 @@ fn filter(local: SocketAddr, server: Option<SocketAddr>) -> String {
     filter
 }
 
-/// The thread of a [`Link::Divert`], until its carrier is dropped.
-fn receive(source: &Receiver, batches: &mpsc::Sender<Vec<Received>>, bad: &AtomicU64) {
+/// The thread of a [`Way::Divert`], until its device is dropped.
+fn receive(source: &Receiver, batches: &mpsc::Sender<Vec<Inbound>>, bad: &AtomicU64) {
     let mut buf = vec![0; DIVERT_BUF];
     let mut addresses = [Address::default(); MAX_BATCH];
     loop {
@@ -566,7 +355,7 @@ fn receive(source: &Receiver, batches: &mpsc::Sender<Vec<Received>>, bad: &Atomi
 }
 
 /// Splits the packets of one batch, which lie one behind the other.
-fn split(packets: &Bytes, addresses: &[Address], bad: &AtomicU64) -> Vec<Received> {
+fn split(packets: &Bytes, addresses: &[Address], bad: &AtomicU64) -> Vec<Inbound> {
     let mut batch = Vec::with_capacity(addresses.len());
     let mut rest = &packets[..];
     for address in addresses {
@@ -589,196 +378,22 @@ fn split(packets: &Bytes, addresses: &[Address], bad: &AtomicU64) -> Vec<Receive
             bad.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        batch.push(Received {
+        batch.push(Inbound {
             src: SocketAddr::new(src, tcp.src_port),
-            dst,
+            dst_ip: dst,
             payload: packets.slice_ref(&segment[tcp.header_len..]),
-            tcp,
+            tcp: Some(tcp),
         });
     }
     batch
 }
 
-impl PacketCarrier for WindowsCarrier {
-    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
-        link_mtu
-            .min(self.mtu(is_ipv6))
-            .saturating_sub(overhead(is_ipv6))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local_addr)
-    }
-
-    fn supports_segments(&self) -> bool {
-        true
-    }
-
-    fn try_send_segments(&self, dst: SocketAddr, data: &[u8], segment: u16) -> io::Result<()> {
-        self.send_segments(dst, data, usize::from(segment))
-    }
-
-    fn try_send_inner(&self, dst: SocketAddr, packet: &[u8]) -> Option<io::Result<()>> {
-        match self.send_packets(canonical(dst), &mut &[packet][..]) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
-            done => Some(done),
-        }
-    }
-
-    fn confirm_authenticated_peer(&self, peer: SocketAddr) {
-        self.stack.peers().trust(&canonical(peer));
-    }
-
-    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
-        Box::pin(async move { self.send_all(dst, &[packet]).await })
-    }
-
-    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
-        self.stack.syn_room(canonical(dst))
-    }
-
-    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
-        Box::pin(self.send_all(dst, packets))
-    }
-
-    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
-        Box::pin(async move {
-            let (inner, src) = self.recv_packet().await?;
-            let n = inner.len().min(buf.len());
-            buf[..n].copy_from_slice(&inner[..n]);
-            Ok((n, src))
-        })
-    }
-
-    fn try_recv_packet_bytes(&self) -> Option<(Bytes, SocketAddr)> {
-        self.next_ready(&mut *self.rx.try_lock().ok()?)
-    }
-
-    fn recv_packet_bytes<'a>(
-        &'a self,
-        _buf: &'a mut [u8],
-    ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
-        Box::pin(self.recv_packet())
-    }
-}
-
-impl super::ftcp_tls::client::RawTcpTransport for WindowsCarrier {
-    fn reported_local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local_addr)
-    }
-
-    fn tcp_local_port(&self) -> u16 {
-        self.local_addr.port()
-    }
-
-    fn route_source_ip(&self, dst: SocketAddr) -> io::Result<IpAddr> {
-        self.source_to(canonical(dst))
-    }
-
-    fn max_tcp_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
-        self.max_inner_payload(link_mtu, is_ipv6) + 2
-    }
-
-    fn supports_batch(&self) -> bool {
-        true
-    }
-
-    fn try_send_raw_segments(&self, segments: &[(Header, u16, &[u8])]) -> io::Result<usize> {
-        if segments.is_empty() {
-            return Ok(0);
-        }
-        match &self.link {
-            Link::Driver { socket, .. } => {
-                let mut sent = 0usize;
-                for (h, _w, payload) in segments {
-                    let wire = super::ftcp::envelope::datagram_raw(h, payload);
-                    match socket.try_send_to(&wire, h.dst) {
-                        Ok(_) => sent += 1,
-                        Err(e) if sent == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                }
-                Ok(sent)
-            }
-            Link::Divert { sender, .. } => {
-                let mut sent = 0usize;
-                for chunk in segments.chunks(MAX_BATCH) {
-                    let res = match chunk {
-                        [(h, w, inner)] => {
-                            sender.send(&super::ftcp::segment::packet_raw(h, *w, inner), 1)
-                        }
-                        _ => {
-                            let mut wire = Vec::with_capacity(
-                                chunk.iter().map(|(_, _, inner)| inner.len() + 84).sum(),
-                            );
-                            for (h, w, inner) in chunk {
-                                wire.extend_from_slice(&super::ftcp::segment::packet_raw(
-                                    h, *w, inner,
-                                ));
-                            }
-                            sender.send(&wire, chunk.len())
-                        }
-                    };
-                    match res {
-                        Ok(()) => sent += chunk.len(),
-                        Err(e) if sent == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                }
-                Ok(sent)
-            }
-        }
-    }
-
-    fn send_raw_segment<'a>(
-        &'a self,
-        header: &'a Header,
-        window: u16,
-        payload: &'a [u8],
-    ) -> CarrierFuture<'a, ()> {
-        Box::pin(async move {
-            loop {
-                match (
-                    self.try_send_raw_segments(&[(*header, window, payload)]),
-                    &self.link,
-                ) {
-                    (Err(e), Link::Driver { socket, .. })
-                        if e.kind() == io::ErrorKind::WouldBlock =>
-                    {
-                        socket.writable().await?;
-                    }
-                    (done, _) => return done.map(drop),
-                }
-            }
-        })
-    }
-
-    fn recv_raw_segment<'a>(&'a self) -> CarrierFuture<'a, super::ftcp_tls::client::RawTcpSegment> {
-        Box::pin(async move {
-            let mut rx = self.rx.lock().await;
-            let port = self.local_addr.port();
-            loop {
-                while let Some(seg) = rx.segments.pop_front() {
-                    if seg.tcp.dst_port != port || self.server.is_some_and(|s| s != seg.src) {
-                        continue;
-                    }
-                    return Ok(super::ftcp_tls::client::RawTcpSegment {
-                        src: seg.src,
-                        dst_ip: seg.dst,
-                        tcp: seg.tcp,
-                        payload: seg.payload,
-                    });
-                }
-                self.fill(&mut rx).await?;
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::PacketCarrier;
+    use super::super::ftcp::carrier::FtcpCarrier;
     use super::super::ftcp::fastopen::Tfo;
-    use super::super::ftcp::segment::{ACK, PSH};
+    use super::super::ftcp::segment::{ACK, Header, PSH, next_frame};
     use super::*;
 
     fn addr(s: &str) -> SocketAddr {
@@ -824,7 +439,9 @@ mod tests {
                 mss: 0,
                 tfo: Tfo::None,
             };
-            packet(&h, inner)
+            let mut packet = Vec::new();
+            append_packet(&mut packet, &Outbound::packet(h, inner));
+            packet
         };
         let mut wire = segment("192.0.2.1:443", "192.0.2.9:4433", b"one");
         wire.extend(segment("[2001:db8::1]:443", "[2001:db8::9]:4433", b"three"));
@@ -850,12 +467,16 @@ mod tests {
     async fn a_driver_carries_packets_between_two_ends() {
         for listen in ["127.0.0.1:0", "[::1]:0"] {
             let opts = CarrierOptions::default();
-            let server = WindowsCarrier::bind_with_role(addr(listen), true, None, &opts).unwrap();
+            let open = |at, server: Option<SocketAddr>| {
+                let device = WindowsDevice::open(at, server.is_none(), server, &opts).unwrap();
+                FtcpCarrier::new(Arc::new(device), server.is_none(), &opts)
+            };
+            let server = open(addr(listen), None);
             let to = server.local_addr().unwrap();
             let any = SocketAddr::new(to.ip(), 0);
-            let client = WindowsCarrier::bind_with_role(any, false, Some(to), &opts).unwrap();
+            let client = open(any, Some(to));
 
-            let mut buf = [0; 2048];
+            let (mut buf, mut unused) = ([0; 2048], [0; 2048]);
             for round in 0..50u8 {
                 let ask = vec![round; 1 + usize::from(round) * 20];
                 client.send_inner(to, &ask).await.unwrap();
@@ -863,14 +484,14 @@ mod tests {
                 // The client's receive loop also completes its handshake.
                 let received = async {
                     tokio::select! {
-                        got = server.recv_packet() => got.unwrap(),
-                        _ = client.recv_packet() => unreachable!("nothing was sent to the client"),
+                        got = server.recv_inner(&mut buf) => got.unwrap(),
+                        _ = client.recv_inner(&mut unused) => unreachable!("nothing was sent to the client"),
                     }
                 };
-                let (got, from) = tokio::time::timeout(wait, received).await.unwrap();
-                assert_eq!(got, ask);
+                let (n, from) = tokio::time::timeout(wait, received).await.unwrap();
+                assert_eq!(&buf[..n], ask);
                 server
-                    .send_segments(from, &[&ask[..], &ask[..]].concat(), ask.len())
+                    .try_send_segments_count(from, &[&ask[..], &ask[..]].concat(), ask.len() as u16)
                     .unwrap();
                 for _ in 0..2 {
                     let answer = client.recv_inner(&mut buf);
