@@ -48,6 +48,7 @@ build() {
 pack() {
   mkdir "$stage/$name"
   install -m 755 "$1" "$stage/$name/calibox-core"
+  if [ "$system" = linux ]; then install -m 755 "$helper" "$stage/$name/"; fi
   install -m 644 "${licenses[@]}" "${@:2}" "$stage/$name/"
   tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
 }
@@ -62,6 +63,10 @@ case $system in
       export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$(gcc -print-libgcc-file-name)"
     fi
     binary=$output/$triple/release/calibox-core
+    # It loads a shared library, which a static program cannot do.
+    cargo build --release --locked --target "$cpu-unknown-linux-gnu" -p calibox-cronet-helper
+    helper=$output/$cpu-unknown-linux-gnu/release/calibox-cronet-helper
+    install -m 755 "$helper" "$stage/calibox-cronet-helper"
     for edition in "${editions[@]}"; do
       edition "$edition"
       build
