@@ -1583,7 +1583,12 @@ outbounds:
 route: ['MATCH,node-mimic']
 "#,
         );
-        let err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
+        let linux_unpriv = Capabilities {
+            linux_kernel_ebpf: true,
+            linux_ftcp_tun: true,
+            ..Capabilities::unprivileged(false)
+        };
+        let err = apply_unprivileged_policy(&mut cfg.clone(), &linux_unpriv)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1591,6 +1596,14 @@ route: ['MATCH,node-mimic']
             "{err}"
         );
         assert!(err.contains("on-unprivileged"));
+
+        let host_err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            host_err.contains("adtp-ftcp") && host_err.contains("on-unprivileged"),
+            "{host_err}"
+        );
 
         // Full caps passes with zero warnings.
         assert!(
@@ -2138,8 +2151,10 @@ route: ['MATCH,DIRECT']
 
         // Wrong TUN options are reported even if TUN would be left out.
         for (options, valid) in [
-            ("stack: mixed", true),
+            ("stack: smoltcp", true),
+            ("stack: mixed", !cfg!(target_os = "macos")),
             ("stack: mixed, addresses: []", false),
+            ("auto-route: true, addresses: []", false),
         ] {
             let mut cfg = parse_cfg(&format!(
                 r#"

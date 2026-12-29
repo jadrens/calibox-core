@@ -1,5 +1,5 @@
-#![doc = include_str!("../README.md")]
 #![cfg(any(target_os = "linux", target_os = "android"))]
+#![doc = include_str!("../README.md")]
 
 mod process;
 #[cfg(target_os = "linux")]

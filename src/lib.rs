@@ -424,10 +424,14 @@ fn apply_tun_override(
     } else {
         vec!["172.19.0.1/30".into()]
     };
+    #[cfg(target_os = "macos")]
+    let stack = calibox_tun::Stack::Smoltcp;
+    #[cfg(not(target_os = "macos"))]
+    let stack = calibox_tun::Stack::Mixed;
     cfg.proxy.tun = Some(calibox_config::Tun {
         inbound,
         options: calibox_tun::Config {
-            stack: calibox_tun::Stack::Mixed,
+            stack,
             addresses,
             auto_route: true,
             endpoint_independent_nat: true,

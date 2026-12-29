@@ -351,6 +351,7 @@ mod tests {
         assert_eq!((&buf[..n], src), (&b"second"[..], tx.local_addr().unwrap()));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[tokio::test]
     async fn segments_arrive_as_separate_packets() {
         let (tx, rx) = (carrier(PASSWORD).await, carrier(PASSWORD).await);
@@ -370,6 +371,7 @@ mod tests {
     }
 
     /// A batch that is only too long with the overhead is sent in part, not refused.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[tokio::test]
     async fn oversized_batch_is_sent_in_part() {
         let (tx, rx) = (carrier(PASSWORD).await, carrier(PASSWORD).await);

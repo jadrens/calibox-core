@@ -345,8 +345,8 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
     for (stack, valid) in [
         ("", true),
         (", stack: smoltcp", true),
-        (", stack: mixed", true),
-        (", stack: system", true),
+        (", stack: mixed", !cfg!(target_os = "macos")),
+        (", stack: system", !cfg!(target_os = "macos")),
         (", stack: gvisor", false),
         (", stak: mixed", false),
         (", stack: system, addresses: []", false),
@@ -366,11 +366,11 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
         ),
         (
             ", file-descriptor: 3, stack: mixed, addresses: [172.19.0.1/30]",
-            true,
+            cfg!(any(target_os = "linux", target_os = "android")),
         ),
         (
             ", file-descriptor: 3, stack: system, addresses: [172.19.0.1/30]",
-            true,
+            cfg!(any(target_os = "linux", target_os = "android")),
         ),
         (", file-descriptor: 3, stack: mixed, addresses: []", false),
         (

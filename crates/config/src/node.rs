@@ -501,13 +501,6 @@ impl Node {
                 );
                 validate_http_target_value(http, "http-target")?;
             }
-            #[cfg(not(target_os = "linux"))]
-            ensure!(
-                transport == "udp",
-                "tsubasa inbound '{}' transport '{}' is only supported on Linux",
-                self.name,
-                transport
-            );
         } else {
             ensure!(
                 !has_http_target,
@@ -519,14 +512,7 @@ impl Node {
                 "tsubasa outbound '{}' does not support dialer-proxy",
                 self.name
             );
-            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
-            ensure!(
-                transport != "faketcp",
-                "tsubasa outbound '{}' transport 'faketcp' is only supported on Linux and Windows x86_64",
-                self.name
-            );
         }
-        let _ = transport;
         Ok(())
     }
 

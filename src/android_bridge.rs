@@ -2307,6 +2307,7 @@ route:
             mixed_tun.options.addresses,
             vec!["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
         );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(mixed_tun.options.addresses().is_ok());
 
         let vpn_sys_yaml = prepare_profile(

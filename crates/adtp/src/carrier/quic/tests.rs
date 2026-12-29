@@ -994,6 +994,7 @@ fn each_client_is_answered_under_its_own_key() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[tokio::test]
 async fn a_batch_keeps_its_packets_apart() {
     async fn udp() -> UdpCarrier {
@@ -1363,8 +1364,14 @@ async fn variable_server_cid_lengths_work_across_migration_restart_and_gso() {
         let packets: Vec<_> = [900, 900, 900, 81].map(|n| data(&mut rng, n)).into();
         let batch = packets.concat();
         for (tx, rx, dst) in [(&cli, &srv, to), (&srv, &cli, from)] {
-            tx.udp().inner_socket().writable().await.unwrap();
-            assert_eq!(tx.try_send_segments_count(dst, &batch, 900).unwrap(), 4);
+            if tx.supports_segments() {
+                tx.udp().inner_socket().writable().await.unwrap();
+                assert_eq!(tx.try_send_segments_count(dst, &batch, 900).unwrap(), 4);
+            } else {
+                for expected in &packets {
+                    tx.send_inner(dst, expected).await.unwrap();
+                }
+            }
             for expected in &packets {
                 let got = rx.recv_packet_bytes(&mut buf).await.unwrap().0;
                 assert_eq!(&got[..], &expected[..]);

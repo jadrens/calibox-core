@@ -85,7 +85,8 @@ fn supported_stacks_and_validation() {
     for stack in [Stack::Smoltcp, Stack::System, Stack::Mixed] {
         let cfg: Config = serde_json::from_value(json!({"stack": stack})).unwrap();
         assert_eq!(cfg.stack, stack);
-        assert!(cfg.addresses().is_ok());
+        let expected_ok = !cfg!(target_os = "macos") || stack == Stack::Smoltcp;
+        assert_eq!(cfg.addresses().is_ok(), expected_ok);
     }
     assert!(serde_json::from_value::<Config>(json!({"stack": "gvisor"})).is_err());
 
@@ -98,7 +99,8 @@ fn supported_stacks_and_validation() {
             "fullcone": true
         }))
         .unwrap();
-        assert!(cfg.addresses().is_ok());
+        let expected_ok = !cfg!(target_os = "macos") || stack == "smoltcp";
+        assert_eq!(cfg.addresses().is_ok(), expected_ok);
     }
     // MTU validation: 1420 ok, <1280 rejected with IPv6, <576 rejected with IPv4
     let mtu1420: Config = serde_json::from_value(json!({
@@ -136,6 +138,7 @@ fn supported_stacks_and_validation() {
     .unwrap();
     assert!(bad_lan.addresses().is_err());
 
+    let linux_only_ok = cfg!(any(target_os = "linux", target_os = "android"));
     let ok_lan_route: Config = serde_json::from_value(json!({
         "auto-route": true,
         "auto-route-lan": true,
@@ -144,7 +147,7 @@ fn supported_stacks_and_validation() {
     }))
     .unwrap();
     assert!(ok_lan_route.auto_route_lan);
-    assert!(ok_lan_route.addresses().is_ok());
+    assert_eq!(ok_lan_route.addresses().is_ok(), linux_only_ok);
 
     let ok_lan_redirect: Config = serde_json::from_value(json!({
         "linux": { "auto-redirect": true },
@@ -153,7 +156,7 @@ fn supported_stacks_and_validation() {
     }))
     .unwrap();
     assert!(ok_lan_redirect.auto_route_lan);
-    assert!(ok_lan_redirect.addresses().is_ok());
+    assert_eq!(ok_lan_redirect.addresses().is_ok(), linux_only_ok);
 
     // exclude-interface and exclude-uid require auto-route or auto-redirect
     let bad_excl: Config = serde_json::from_value(json!({
@@ -174,7 +177,7 @@ fn supported_stacks_and_validation() {
         }
     }))
     .unwrap();
-    assert!(ok_excl.addresses().is_ok());
+    assert_eq!(ok_excl.addresses().is_ok(), linux_only_ok);
 
     // include-interface requires auto-redirect and must not overlap exclude-interface
     let bad_incl_no_redir: Config = serde_json::from_value(json!({

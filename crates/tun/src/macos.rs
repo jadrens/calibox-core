@@ -41,6 +41,10 @@ impl PacketDevice for &AsyncDevice {
 
 pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     ensure!(
+        config.file_descriptor.is_none(),
+        "inherited TUN file descriptors are supported only on Linux and Android"
+    );
+    ensure!(
         config.stack == Stack::Smoltcp,
         "macOS utun currently supports only the smoltcp stack"
     );
@@ -87,14 +91,23 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
         "invalid TUN mtu {} (minimum is {min_mtu})",
         config.mtu
     );
+    let mut unique = std::collections::HashSet::new();
     for entry in &config.route_exclude_address {
         let net: IpNet = entry
             .parse()
             .context("invalid route-exclude-address CIDR")?;
         ensure!(
-            net.prefix_len() > 0 && net == net.trunc(),
-            "expected non-default network CIDRs in route-exclude-address"
+            net.prefix_len() > 0 && net == net.trunc() && unique.insert(net),
+            "expected unique non-default network CIDRs in route-exclude-address"
         );
+        if config.auto_route {
+            ensure!(
+                addresses
+                    .iter()
+                    .any(|a| a.addr().is_ipv4() == net.addr().is_ipv4()),
+                "excluded network has no matching TUN address family"
+            );
+        }
     }
     Ok(addresses)
 }
