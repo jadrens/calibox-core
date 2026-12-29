@@ -217,6 +217,9 @@ pub struct CarrierOptions {
     /// Who writes the first packets of an `adtp-udp-quic` client.
     #[serde(skip)]
     pub fingerprint: Fingerprint,
+    /// Whether an `adtp-ftcp-tls` client asks to send lost segments again.
+    #[serde(skip)]
+    pub fill_holes: bool,
     /// Keys of `adtp-udp-quic` or `adtp-ftcp-tls`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
@@ -261,6 +264,7 @@ impl Default for CarrierOptions {
             own_cover: false,
             zero_rtt: false,
             fingerprint: Fingerprint::Basic,
+            fill_holes: false,
             psks: Vec::new(),
             replay_window_ms: 30_000,
             replay_cache_capacity: 65_536,
@@ -321,6 +325,11 @@ impl CarrierOptions {
                     "fingerprint: cronet {problem}"
                 )));
             }
+        }
+        if self.fill_holes && carrier != CarrierKind::FtcpTls {
+            return Err(AdtpError::InvalidConfig(
+                "fill-holes is only valid on adtp-ftcp-tls transport".into(),
+            ));
         }
         if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(

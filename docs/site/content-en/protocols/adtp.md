@@ -265,7 +265,9 @@ Replay protection has these requirements:
 
 #### Limits and when to use DirTLS instead
 
-To avoid head-of-line blocking, Fake-TCP does not retransmit lost steady-state TCP sequence numbers at the outer TCP layer; loss is recovered inside ADTP by FEC or stream ARQ, leaving **unfilled TCP sequence-number holes** on the wire. First-packet inspection, stateless packet filters, and active probers see a normal Chrome TLS 1.3 session, **but stateful middleboxes that reassemble the entire TCP byte stream or audit sequence-hole and SACK consistency across a connection can detect it**. On paths with such middleboxes, use [DirTLS](/docs/protocols/dirtls/) instead.
+To avoid head-of-line blocking, Fake-TCP does not retransmit lost steady-state TCP sequence numbers at the outer TCP layer; loss is recovered inside ADTP by FEC or stream ARQ, leaving **unfilled TCP sequence-number holes** on the wire. First-packet inspection, stateless packet filters, and active probers see a normal Chrome TLS 1.3 session, **but stateful middleboxes that reassemble the entire TCP byte stream or audit sequence-hole and SACK consistency across a connection can detect it**. On paths with such middleboxes, use [DirTLS](/docs/protocols/dirtls/) instead, or set `fill-holes` on the client.
+
+With `fill-holes: true`, acknowledgments wait at a hole and carry SACK, and the sender repeats the segment after about one round trip, with the same sequence number and bytes. Both ends agree on this inside the encrypted part of the handshake, so it cannot be seen from outside. What still differs: holes that are open when the connection closes stay open, the window is constant with `driver`, and every TCP segment begins with a new TLS record.
 
 ### Windows Driver
 

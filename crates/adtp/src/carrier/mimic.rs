@@ -883,6 +883,7 @@ mod tests {
             flow_label: 0,
             mss: 1460,
             tfo: Tfo::None,
+            sack: Default::default(),
         };
         // Apart from this mark both directions have the same layout.
         let mut data = datagram(&Outbound::packet(header, inner));

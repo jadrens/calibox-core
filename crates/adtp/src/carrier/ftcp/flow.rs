@@ -169,6 +169,7 @@ impl Flow {
             flow_label: self.flow_label,
             mss,
             tfo: Tfo::None,
+            sack: Default::default(),
         }
     }
 
@@ -457,6 +458,7 @@ impl Peers {
             flow_label: (key >> 32) as u32,
             mss: ep.mss(seg.peer),
             tfo,
+            sack: Default::default(),
         };
         Verdict::SynAck { header, deliver }
     }

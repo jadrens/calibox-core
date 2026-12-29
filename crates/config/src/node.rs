@@ -730,6 +730,7 @@ impl Node {
                 "allow-udp-fallback",
                 "sni",
                 "fingerprint",
+                "fill-holes",
                 "target",
                 "http-target",
             ] {

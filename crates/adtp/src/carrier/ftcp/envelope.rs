@@ -11,8 +11,7 @@ use tokio::net::UdpSocket;
 
 use super::canonical;
 use super::device::{Inbound, Outbound, in_batches};
-use super::fastopen::{Tfo, parse_options};
-use super::segment::{SYN, Tcp, handshake_options};
+use super::segment::{Tcp, options, read_options};
 
 /// Marks a datagram for the driver, in the byte with the header length. Without it, two
 /// ends whose drivers do nothing would understand each other, in plain sight as UDP.
@@ -25,11 +24,7 @@ const LARGEST: usize = 65_536;
 /// The datagram that the driver turns into this segment.
 pub(crate) fn datagram(segment: &Outbound<'_>) -> Vec<u8> {
     let (h, inner) = (&segment.header, segment.payload);
-    let (options, options_len) = if h.flags & SYN != 0 {
-        handshake_options(h)
-    } else {
-        ([0; 24], 0)
-    };
+    let (options, options_len) = options(h);
     let mut out = Vec::with_capacity(12 + options_len + 2 + inner.len());
     out.extend_from_slice(&[b'M', b'M', TO_CONVERT | (20 + options_len as u8), h.flags]);
     out.extend_from_slice(&h.seq.to_be_bytes());
@@ -48,10 +43,7 @@ pub(crate) fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Optio
         .first_chunk::<12>()
         .filter(|h| h.starts_with(b"MM") && h[2] & TO_CONVERT == 0)?;
     let header_len = usize::from(h[2]).max(20);
-    let (mss, tfo) = match h[3] & SYN {
-        0 => (None, Tfo::None),
-        _ => parse_options(data.get(12..header_len - 8)?),
-    };
+    let (mss, tfo, sack) = read_options(h[3], data.get(12..header_len - 8)?);
     let tcp = Tcp {
         src_port,
         dst_port,
@@ -61,6 +53,7 @@ pub(crate) fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Optio
         header_len,
         mss,
         tfo,
+        sack,
     };
     Some((tcp, data.get(header_len - 8..)?))
 }

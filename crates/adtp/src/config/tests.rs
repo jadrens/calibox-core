@@ -680,6 +680,31 @@ fn fingerprint_cronet_is_for_full_handshakes_of_udp_quic_clients() {
 }
 
 #[test]
+fn fill_holes_is_for_clients_of_adtp_ftcp_tls() {
+    let parse = |value: serde_json::Value| serde_json::from_value::<ClientConfig>(value).unwrap();
+    assert!(!parse(serde_json::json!({})).fill_holes);
+    let config = ClientConfig {
+        carrier: CarrierKind::FtcpTls,
+        ..parse(serde_json::json!({
+            "fill-holes": true,
+            "psk": "11".repeat(32),
+            "cipher": "auto",
+            "sni": "www.example.com",
+        }))
+    };
+    config.validate().unwrap();
+    assert!(config.carrier_options().fill_holes);
+    let quic = ClientConfig {
+        carrier: CarrierKind::UdpQuic,
+        ..config
+    };
+    let error = quic.validate().unwrap_err().to_string();
+    assert!(error.contains("fill-holes"), "{error}");
+    let server = serde_json::json!({ "fill-holes": true });
+    assert!(serde_json::from_value::<ServerConfig>(server).is_err());
+}
+
+#[test]
 fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
     for (carrier, default) in [
         (CarrierKind::Udp, true),

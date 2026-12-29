@@ -712,6 +712,7 @@ mod tests {
                 flow_label: 0,
                 mss: 0,
                 tfo: Default::default(),
+                sack: Default::default(),
             };
             let head = encode(&Outbound::packet(header, b""));
             let pkt = head.as_slice();

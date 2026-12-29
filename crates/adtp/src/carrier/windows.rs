@@ -438,6 +438,7 @@ mod tests {
                 flow_label: 1,
                 mss: 0,
                 tfo: Tfo::None,
+                sack: Default::default(),
             };
             let mut packet = Vec::new();
             append_packet(&mut packet, &Outbound::packet(h, inner));

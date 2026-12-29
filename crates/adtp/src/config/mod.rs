@@ -43,6 +43,8 @@ pub struct ClientConfig {
     pub sni: Option<String>,
     /// Who writes the first packets of `adtp-udp-quic`.
     pub fingerprint: Fingerprint,
+    /// Send lost segments of `adtp-ftcp-tls` again, as TCP does. The server follows the client.
+    pub fill_holes: bool,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     /// The ways to make Fake-TCP that `adtp-ftcp` or `adtp-ftcp-tls` may use, tried in this order.
@@ -103,6 +105,7 @@ impl Default for ClientConfig {
             bind: calibox_transport::net::BindOptions::default(),
             sni: None,
             fingerprint: Fingerprint::Basic,
+            fill_holes: false,
             obfs_password: None,
             ftcp_mode: FtcpModes::Auto,
             driver_type: DriverType::Default,
@@ -158,6 +161,7 @@ impl ClientConfig {
             own_cover: false,
             zero_rtt: self.zero_rtt(),
             fingerprint: self.fingerprint,
+            fill_holes: self.fill_holes,
             psks: self.psk.into_iter().collect(),
             replay_window_ms: 30_000,
             replay_cache_capacity: 65_536,
@@ -421,6 +425,7 @@ impl ServerConfig {
             own_cover: self.http_target.is_some(),
             zero_rtt: false,
             fingerprint: Fingerprint::Basic,
+            fill_holes: false,
             psks: self.psks.clone(),
             replay_window_ms: self.replay_window_ms,
             replay_cache_capacity: self.replay_cache_capacity,

@@ -15,8 +15,10 @@ pub(crate) const RST: u8 = 0x04;
 pub(crate) const PSH: u8 = 0x08;
 pub(crate) const ACK: u8 = 0x10;
 
-/// Largest header: IPv6 (40) + TCP with SYN options (44).
-const MAX_HEADER: usize = 84;
+/// Largest header: IPv6 (40) + TCP with SACK options (56).
+const MAX_HEADER: usize = 40 + 20 + Sack::MAX_LEN;
+
+const OPTION_SACK: u8 = 5;
 
 pub(crate) const fn ip_header_len(v6: bool) -> usize {
     if v6 { 40 } else { 20 }
@@ -26,6 +28,70 @@ pub(crate) const fn ip_header_len(v6: bool) -> usize {
 #[cfg(target_os = "linux")]
 pub(crate) const fn overhead(v6: bool) -> usize {
     ip_header_len(v6) + 20 + 2
+}
+
+/// The blocks of a selective acknowledgment (RFC 2018), the latest first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sack {
+    blocks: [(u32, u32); Sack::MAX_BLOCKS],
+    count: usize,
+}
+
+impl Sack {
+    pub(crate) const MAX_BLOCKS: usize = 4;
+    /// Two NOPs, kind and length, and the blocks.
+    pub(crate) const MAX_LEN: usize = 4 + 8 * Self::MAX_BLOCKS;
+
+    pub(crate) fn blocks(&self) -> &[(u32, u32)] {
+        &self.blocks[..self.count]
+    }
+
+    /// Ignored when there are [`Self::MAX_BLOCKS`] already.
+    pub(crate) fn push(&mut self, start: u32, end: u32) {
+        if let Some(block) = self.blocks.get_mut(self.count) {
+            *block = (start, end);
+            self.count += 1;
+        }
+    }
+
+    fn encode(&self) -> ([u8; Self::MAX_LEN], usize) {
+        let mut out = [0; Self::MAX_LEN];
+        if self.count == 0 {
+            return (out, 0);
+        }
+        let len = 8 * self.count;
+        out[..4].copy_from_slice(&[1, 1, OPTION_SACK, 2 + len as u8]);
+        for (to, (start, end)) in out[4..].chunks_exact_mut(8).zip(self.blocks()) {
+            to[..4].copy_from_slice(&start.to_be_bytes());
+            to[4..].copy_from_slice(&end.to_be_bytes());
+        }
+        (out, 4 + len)
+    }
+
+    fn parse(mut options: &[u8]) -> Self {
+        let mut sack = Self::default();
+        while let [kind, rest @ ..] = options {
+            options = match (*kind, rest) {
+                (0, _) => break,
+                (1, _) => rest,
+                (_, [len, ..]) if (2..=options.len()).contains(&usize::from(*len)) => {
+                    let (option, rest) = options.split_at(usize::from(*len));
+                    if *kind == OPTION_SACK {
+                        for block in option[2..].chunks_exact(8) {
+                            let [a, b, c, d, e, f, g, h] = *block else {
+                                break;
+                            };
+                            let (start, end) = ([a, b, c, d], [e, f, g, h]);
+                            sack.push(u32::from_be_bytes(start), u32::from_be_bytes(end));
+                        }
+                    }
+                    rest
+                }
+                _ => break,
+            };
+        }
+        sack
+    }
 }
 
 /// Everything that varies between outgoing segments.
@@ -43,6 +109,8 @@ pub(crate) struct Header {
     /// Options, sent on SYN and SYN-ACK only.
     pub(crate) mss: u16,
     pub(crate) tfo: Tfo,
+    /// Sent on all other segments.
+    pub(crate) sack: Sack,
 }
 
 /// Encoded headers, to be sent in front of the inner packet.
@@ -95,13 +163,35 @@ fn pseudo_sum(src: IpAddr, dst: IpAddr, tcp_len: usize) -> u64 {
 
 /// Options of a SYN or SYN-ACK: MSS, SACK permitted, three NOPs, window scale and Fast Open.
 /// Without timestamps, because PAWS would drop reordered packets.
-pub(crate) fn handshake_options(h: &Header) -> ([u8; 12 + COOKIE_OPTION_LEN], usize) {
+fn handshake_options(h: &Header) -> ([u8; 12 + COOKIE_OPTION_LEN], usize) {
     let [hi, lo] = h.mss.to_be_bytes();
     let mut out = [0; 12 + COOKIE_OPTION_LEN];
     out[..12].copy_from_slice(&[2, 4, hi, lo, 4, 2, 1, 1, 1, 3, 3, WINDOW_SCALE]);
     let (tfo, len) = h.tfo.encode();
     out[12..].copy_from_slice(&tfo);
     (out, 12 + len)
+}
+
+/// The options of any segment.
+pub(crate) fn options(h: &Header) -> ([u8; Sack::MAX_LEN], usize) {
+    if h.flags & SYN == 0 {
+        return h.sack.encode();
+    }
+    let mut out = [0; Sack::MAX_LEN];
+    let (options, len) = handshake_options(h);
+    out[..len].copy_from_slice(&options[..len]);
+    (out, len)
+}
+
+/// MSS, Fast Open and selective acknowledgment in the options of a received segment.
+pub(crate) fn read_options(flags: u8, options: &[u8]) -> (Option<u16>, Tfo, Sack) {
+    match flags & SYN {
+        0 => (None, Tfo::None, Sack::parse(options)),
+        _ => {
+            let (mss, tfo) = parse_options(options);
+            (mss, tfo, Sack::default())
+        }
+    }
 }
 
 /// Encode the headers, including the length prefix and the full TCP checksum. The IPv4 header
@@ -111,11 +201,7 @@ pub(crate) fn encode(segment: &Outbound<'_>) -> Encoded {
     let (h, inner) = (&segment.header, segment.payload);
     let mut buf = [0u8; MAX_HEADER];
     let ip = ip_header_len(h.dst.is_ipv6());
-    let (options, options_len) = if h.flags & SYN != 0 {
-        handshake_options(h)
-    } else {
-        ([0; 24], 0)
-    };
+    let (options, options_len) = options(h);
     let tcp_header = 20 + options_len;
     let prefix = if segment.framed { 2 } else { 0 };
     let tcp_len = tcp_header + prefix + inner.len();
@@ -182,6 +268,7 @@ pub(crate) struct Tcp {
     pub(crate) header_len: usize,
     pub(crate) mss: Option<u16>,
     pub(crate) tfo: Tfo,
+    pub(crate) sack: Sack,
 }
 
 pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
@@ -190,10 +277,7 @@ pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
     if header_len < 20 || header_len > seg.len() {
         return None;
     }
-    let (mss, tfo) = match h[13] & SYN {
-        0 => (None, Tfo::None),
-        _ => parse_options(&seg[20..header_len]),
-    };
+    let (mss, tfo, sack) = read_options(h[13], &seg[20..header_len]);
     Some(Tcp {
         src_port: u16::from_be_bytes([h[0], h[1]]),
         dst_port: u16::from_be_bytes([h[2], h[3]]),
@@ -203,6 +287,7 @@ pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
         header_len,
         mss,
         tfo,
+        sack,
     })
 }
 
@@ -281,6 +366,7 @@ mod tests {
             flow_label: 0,
             mss: if v6 { 1440 } else { 1460 },
             tfo: Tfo::None,
+            sack: Sack::default(),
         }
     }
 
@@ -357,6 +443,37 @@ mod tests {
                 assert_eq!(first, b"one");
                 assert_eq!(next_frame(rest), Some((&b"three"[..], &b""[..])));
             }
+        }
+    }
+
+    #[test]
+    fn selective_acknowledgments_round_trip() {
+        for count in 0..=Sack::MAX_BLOCKS as u32 {
+            let mut h = header(true, ACK);
+            for i in 0..count {
+                h.sack.push((i * 200).wrapping_sub(10), i * 200 + 90);
+            }
+            let ours = packet(&h, b"");
+            let (options, len) = options(&h);
+            let mut expected =
+                PacketBuilder::ipv6(v6_octets(h.src.ip()), v6_octets(h.dst.ip()), 64)
+                    .tcp(h.src.port(), h.dst.port(), h.seq, u16::MAX)
+                    .ack(h.ack);
+            expected = expected.options_raw(&options[..len]).unwrap();
+            let mut reference = Vec::new();
+            expected.write(&mut reference, b"").unwrap();
+            assert_eq!(ours, reference);
+            let tcp = parse_tcp(&ours[40..]).unwrap();
+            assert_eq!((tcp.sack, tcp.header_len), (h.sack, 20 + len));
+        }
+        for broken in [
+            &[5][..],
+            &[5, 0],
+            &[5, 1],
+            &[5, 10, 1],
+            &[1, 1, 5, 9, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(Sack::parse(broken), Sack::default());
         }
     }
 
