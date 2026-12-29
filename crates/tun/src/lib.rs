@@ -29,6 +29,8 @@ mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod restore;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod routes;
 pub mod segments;
 mod stack;

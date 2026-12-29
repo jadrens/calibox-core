@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fs, io,
+    io,
     mem::size_of,
     net::{IpAddr, SocketAddr},
     os::fd::AsRawFd,
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use etherparse::{
     Icmpv4Type, Icmpv6Type, IpNumber, IpSlice, Ipv6ExtensionSlice, PacketBuilder,
     icmpv4::DestUnreachableHeader,
@@ -332,19 +332,6 @@ impl Forwarder {
     pub(crate) fn open(config: &Config) -> Result<Arc<Self>> {
         let addresses = config.validated_nets()?;
         let has = |v4| addresses.iter().any(|net| net.addr().is_ipv4() == v4);
-        for (family, active) in [("ipv4", has(true)), ("ipv6", has(false))] {
-            if !active {
-                continue;
-            }
-            // The kernel forwards the packets from the physical interface to the TUN. Turning this
-            // on makes the host a router and can drop IPv6 autoconfiguration, so the user decides.
-            let path = format!("/proc/sys/net/{family}/conf/all/forwarding");
-            let value = fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
-            ensure!(
-                value.trim() != "0",
-                "route-mode all-tun requires net.{family}.conf.all.forwarding=1"
-            );
-        }
         let raw = |v4: bool| -> Result<Option<Socket>> {
             if !has(v4) {
                 return Ok(None);

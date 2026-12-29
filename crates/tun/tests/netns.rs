@@ -1150,26 +1150,14 @@ async fn check_inbound(mode: RouteMode, stack: Stack, auto_redirect: bool) -> Re
     calibox_transport::net::set_routing_mark(7001)?;
     let before = cmd_out("nft", &["list", "tables"]);
     let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
-    let demux = "/proc/sys/net/ipv4/ip_early_demux";
-    let demux_before = std::fs::read_to_string(demux)?;
     let all = mode == RouteMode::AllTun;
     if all {
-        // Without forwarding, the mode refuses to start and changes nothing.
-        std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "0")?;
-        let config = Config {
-            auto_route: true,
-            route_mode: mode,
-            routing_mark: 7001,
-            ..Config::default()
-        };
-        let error = prepare(config, "tun-in".into(), Arc::new(EchoHandler::default()))
-            .await
-            .err()
-            .expect("forwarding is off");
-        assert!(error.to_string().contains("ipv4.conf.all.forwarding"));
         for family in ["ipv4", "ipv6"] {
-            std::fs::write(format!("/proc/sys/net/{family}/conf/all/forwarding"), "1")?;
+            std::fs::write(format!("/proc/sys/net/{family}/conf/all/forwarding"), "0")?;
         }
+        // Values that turning forwarding on and off would lose.
+        std::fs::write("/proc/sys/net/ipv4/conf/lo/forwarding", "1")?;
+        std::fs::write("/proc/sys/net/ipv4/conf/all/accept_redirects", "0")?;
         // What a killed process leaves behind. The next one has to put the rule back.
         for family in ["-4", "-6"] {
             let local = ["lookup", "local"];
@@ -1192,12 +1180,16 @@ async fn check_inbound(mode: RouteMode, stack: Stack, auto_redirect: bool) -> Re
             "python3",
             "-uc",
             r#"
-import socket, subprocess, sys, time
+import socket, subprocess, sys
 print('ready')
 input()
 def ip(args):
     subprocess.run(['ip'] + args.split(), check=True)
 ip('link set lo up')
+# The kernel cannot look for neighbours of 2001:db8::1 until the link-local address is ready.
+for name in ('all', 'peer0'):
+    with open(f'/proc/sys/net/ipv6/conf/{name}/accept_dad', 'w') as f:
+        f.write('0')
 ip('link set peer0 up')
 ip('addr add 192.0.2.1/24 dev peer0')
 ip('-6 addr add fd00:1::1/64 dev peer0 nodad')
@@ -1209,13 +1201,7 @@ for af, src, dst in [(socket.AF_INET,'198.51.100.1','192.0.2.2'),
         with socket.socket(af,kind) as s:
             s.settimeout(5)
             s.bind((src,0))
-            # Neighbour discovery can fail right after the link came up.
-            for attempt in range(5):
-                try:
-                    s.connect((dst,31001))
-                    break
-                except OSError as e:
-                    if e.errno != 113 or attempt == 4: raise
+            s.connect((dst,31001))
             for msg in (b'one', b'two'):
                 s.sendall(msg)
                 assert s.recv(3, socket.MSG_WAITALL) == msg
@@ -1305,6 +1291,23 @@ input()
         ],
     );
     std::fs::write("/proc/sys/net/ipv4/conf/wan0/rp_filter", "2")?;
+    std::fs::write("/proc/sys/net/ipv6/conf/wan0/accept_ra", "1")?;
+    let settings = || {
+        [
+            "ipv4/conf/all/forwarding",
+            "ipv4/conf/default/forwarding",
+            "ipv4/conf/lo/forwarding",
+            "ipv4/conf/wan0/forwarding",
+            "ipv4/conf/all/accept_redirects",
+            "ipv4/ip_early_demux",
+            "ipv6/conf/all/forwarding",
+            "ipv6/conf/default/forwarding",
+            "ipv6/conf/wan0/forwarding",
+            "ipv6/conf/wan0/accept_ra",
+        ]
+        .map(|name| std::fs::read_to_string(format!("/proc/sys/net/{name}")).unwrap())
+    };
+    let settings_before = settings();
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
@@ -1317,6 +1320,16 @@ input()
     };
     let service = prepare(config, "tun-in".into(), handler.clone()).await?;
     let task = tokio::spawn(service);
+    if all {
+        let [forward, _, _, _, _, demux, forward_v6, _, _, accept_ra] =
+            settings().map(|value| value.trim().to_owned());
+        assert_eq!(
+            [forward, demux, forward_v6, accept_ra],
+            ["1", "0", "1", "2"]
+        );
+    } else {
+        assert_eq!(settings(), settings_before);
+    }
     let servers = ["192.0.2.2:31001", "[fd00:1::2]:31001"];
     let mut listeners = Vec::new();
     for addr in servers {
@@ -1390,8 +1403,6 @@ input()
         assert_eq!(&buf, b"udp");
     }
     assert_eq!(handler.flows.lock().unwrap().len(), 4);
-    writeln!(peer.stdin.take().unwrap(), "done")?;
-    assert!(peer.wait()?.success());
     task.abort();
     let _ = task.await;
     assert_eq!(cmd_out("nft", &["list", "tables"]), before);
@@ -1399,6 +1410,9 @@ input()
         ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
         rules
     );
-    assert_eq!(std::fs::read_to_string(demux)?, demux_before);
+    assert_eq!(settings(), settings_before);
+    // The veth pair disappears with the peer.
+    writeln!(peer.stdin.take().unwrap(), "done")?;
+    assert!(peer.wait()?.success());
     Ok(())
 }

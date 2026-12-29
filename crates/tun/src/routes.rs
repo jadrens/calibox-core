@@ -1,5 +1,6 @@
 //! Pure-kernel Linux/Android policy routing via `NETLINK_ROUTE` and native D-Bus `systemd-resolved` integration.
 //! A partial installation unwinds deterministically in reverse order.
+use crate::restore::Restore;
 use crate::{
     Config,
     netlink::{
@@ -599,34 +600,8 @@ pub(crate) struct Routes {
     #[cfg(target_os = "linux")]
     nft: Option<crate::nft::ModeGuard>,
     // Dropped after `drop` has removed the rules.
-    sysctls: Vec<Sysctl>,
+    restore: Restore,
     undo: Vec<UndoOp>,
-}
-
-/// A changed kernel setting. Dropping it restores the old value.
-struct Sysctl {
-    path: String,
-    old: String,
-}
-
-impl Sysctl {
-    /// Returns `None` if the setting already has the value.
-    fn set(path: String, value: &str) -> io::Result<Option<Self>> {
-        let old = fs::read_to_string(&path)?.trim().to_owned();
-        if old == value {
-            return Ok(None);
-        }
-        fs::write(&path, value)?;
-        Ok(Some(Self { path, old }))
-    }
-}
-
-impl Drop for Sysctl {
-    fn drop(&mut self) {
-        if let Err(error) = fs::write(&self.path, &self.old) {
-            tracing::warn!(%error, path = self.path, "cannot restore kernel setting");
-        }
-    }
 }
 
 /// These interfaces drop packets from the internet when the route back goes through the TUN.
@@ -655,26 +630,26 @@ fn warn_strict_rp_filter(device: &str) {
     }
 }
 
-fn relax_tun_rp_filter(device: &str) -> Option<Sysctl> {
+fn relax_tun_rp_filter(restore: &mut Restore, device: &str) {
     if !valid_interface_name(device) {
-        return None;
+        return;
     }
-    let all_val = fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
-        .ok()
-        .map(|s| s.trim().to_owned())?;
+    let Ok(all_val) = fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter") else {
+        return;
+    };
     let dev_path = format!("/proc/sys/net/ipv4/conf/{device}/rp_filter");
     // Linux computes effective rp_filter as max(conf.all.rp_filter, conf.<dev>.rp_filter).
     // When conf.all.rp_filter == 1 (strict), setting conf.<dev>.rp_filter = 2 upgrades to
     // RFC 3704 loose mode without modifying global host sysctls; when conf.all.rp_filter == 0,
     // setting conf.<dev>.rp_filter = 0 disables reverse-path filtering on the TUN device.
-    let target = if all_val == "1" {
-        "2"
-    } else if all_val == "0" {
-        "0"
-    } else {
-        return None;
+    let target = match all_val.trim() {
+        "1" => "2",
+        "0" => "0",
+        _ => return,
     };
-    Sysctl::set(dev_path, target).ok()?
+    if let Err(error) = restore.sysctl(dev_path, target) {
+        tracing::debug!(%error, device, "cannot relax rp_filter");
+    }
 }
 
 impl Routes {
@@ -793,12 +768,17 @@ impl Routes {
                     )?)
                 }
                 RouteMode::AllTun => {
+                    for v4 in [true, false] {
+                        if address_nets.iter().any(|net| net.addr().is_ipv4() == v4) {
+                            routes.restore.forwarding(v4)?;
+                        }
+                    }
                     // Early demux attaches the socket of a service to its packets, and the kernel
                     // refuses to forward such packets to the TUN.
-                    let path = "/proc/sys/net/ipv4/ip_early_demux".to_owned();
                     routes
-                        .sysctls
-                        .extend(Sysctl::set(path, "0").context("turn off ip_early_demux")?);
+                        .restore
+                        .sysctl("/proc/sys/net/ipv4/ip_early_demux", "0")
+                        .context("turn off ip_early_demux")?;
                     Some(
                         ModeGuard::all(config, &address_nets, &excluded)
                             .context("route-mode all-tun requires nftables, nft_ct and nft_fib")?,
@@ -808,7 +788,7 @@ impl Routes {
         }
         if address_nets.iter().any(|net| net.addr().is_ipv4()) {
             if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
-                routes.sysctls.extend(relax_tun_rp_filter(&config.device));
+                relax_tun_rp_filter(&mut routes.restore, &config.device);
             }
             #[cfg(target_os = "linux")]
             if config.route_mode != crate::RouteMode::Black {

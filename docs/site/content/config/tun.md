@@ -86,8 +86,9 @@ Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用
 `all-tun` 在 `white` 的基础上，让外部主动访问本机的 TCP、UDP 和 ping 也先经过 TUN．Calibox 记住由对方发起的连接，把入站包原样交还内核，再把本机服务的回包从该地址所属的物理接口原样发出，双方仍是同一条 TCP 连接．这些连接不经过规则和出站．本机主动发起的连接照常匹配规则．
 
 - 需要 `auto-route: true`、`CAP_NET_ADMIN`、`CAP_NET_RAW`、支持所有者绑定的 nftables 表、`nft_ct` 和 `nft_fib`．
-- 需要自行开启 `net.ipv4.conf.all.forwarding=1`，配置了 IPv6 地址时还需要 `net.ipv6.conf.all.forwarding=1`，否则启动失败．开启 IPv6 转发后，内核默认不再接受路由通告，依赖它的接口要设置 `accept_ra=2`．
-- 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792，退出时恢复．被强制结束后，再次启动并开启 `auto-route` 时会恢复规则．
+- 启动时自动开启 `net.ipv4.conf.all.forwarding`，TUN 配置了 IPv6 地址时也开启 `net.ipv6.conf.all.forwarding`，无法开启则启动失败．运行期间本机会像路由器一样转发其他设备的包，不需要时请用防火墙限制．内核在转发时默认忽略 IPv6 路由通告，因此还会把 `accept_ra` 为 `1` 的接口改为 `2`．
+- 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792．
+- 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．其他程序在此期间也需要转发时，请预先开启，否则退出时会关闭．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
 - 防火墙会先在 `FORWARD` 链看到入站连接，再在 `INPUT` 链看到它来自 TUN 网卡．`FORWARD` 默认丢弃时要放行到 TUN 的流量，按物理接口限制端口的 `INPUT` 规则也要改为同时匹配 TUN 网卡，否则不再生效．
 - 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
 
