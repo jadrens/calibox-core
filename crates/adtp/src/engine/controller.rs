@@ -30,7 +30,21 @@ pub(super) enum ModeController {
     },
 }
 
+/// How often repairs may fail to do at once: 1 % in the middle, ten times that or a tenth per 25
+/// steps of `dial`.
+fn dial_risk(dial: i8) -> f64 {
+    10f64.powf(f64::from(dial) / 25.0 - 2.0).min(0.5)
+}
+
 impl ModeController {
+    /// The chance to need another round trip for the end of what is sent.
+    pub(super) fn tail_risk(&self) -> f64 {
+        match self {
+            Self::Fec { dial, .. } => dial_risk(*dial),
+            Self::Retransmit { .. } => 0.5,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_fec(
         dial: i8,
@@ -93,8 +107,7 @@ impl ModeController {
             ..
         } = self
         {
-            // 1 % in the middle, a tenth or ten times that per 25 steps, as documented for `dial`.
-            let risk = 10f64.powf(f64::from(*dial) / 25.0 - 2.0).min(0.5);
+            let risk = dial_risk(*dial);
             let bps = datagram_redundancy(rate.loss(), fec_enc.gap(), risk, *fec_max_window);
             if bps != *last_redundancy_bps {
                 *last_redundancy_bps = bps;

@@ -324,7 +324,6 @@ impl ConnDriver {
                     let loss = rate.loss().rate();
                     let repairs = fec_enc.on_feedback(first_sn, len, needed, loss, hold, now);
                     if !repairs.is_empty() {
-                        self.path.repair_stagger_at = None;
                         self.path.pending_repairs.extend(repairs);
                         self.tx_notify.notify_one();
                     }

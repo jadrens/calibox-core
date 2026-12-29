@@ -98,6 +98,8 @@ pub struct RateController {
     min_rtt: Duration,
     /// Most delivered per second, in the last and in this probing cycle.
     bw: [f64; 2],
+    /// Speed at which the last burst arrived, until more is known.
+    first_arrived: f64,
     /// Bound until the next probe, once more got lost than the path loses by itself.
     bw_now: f64,
 
@@ -138,6 +140,9 @@ struct Burst {
     from: Instant,
     until: Instant,
     bytes: u64,
+    packets: u32,
+    /// Packets that arrived after the first acknowledgement.
+    arrived: u32,
     /// Shorter ones say nothing.
     enough: u64,
 }
@@ -146,9 +151,19 @@ impl Burst {
     /// Growth while nothing shows how much the path takes, and after.
     const SEARCH: f64 = 3.0;
 
+    /// Bytes per second at which this one arrived, once half of it did.
+    fn arrived_at(&self) -> Option<f64> {
+        let (first, last) = (self.first?, self.last?);
+        // The first acknowledgement starts the clock, so what it covers does not count.
+        let share = self.arrived as f64 / self.packets as f64;
+        (self.bytes >= self.enough && share >= 0.5)
+            .then(|| share * self.bytes as f64 / (last.1 - first.1).as_secs_f64().max(1e-3))
+    }
+
     fn on_arrived(&mut self, sent: Instant, now: Instant) {
         if sent >= self.from && sent <= self.until {
-            self.first.get_or_insert((sent, now));
+            let first = self.first.get_or_insert((sent, now));
+            self.arrived += u32::from(now > first.1);
             self.last = Some((sent, now));
         }
     }
@@ -156,6 +171,7 @@ impl Burst {
     /// The next one begins.
     fn finish(&mut self, queue: Duration, now: Instant) {
         self.from = now;
+        (self.packets, self.arrived) = (0, 0);
         let (Some(first), Some(last)) = (self.first.take(), self.last.take()) else {
             return;
         };
@@ -188,6 +204,7 @@ impl RateController {
             since: now,
             min_rtt: Duration::from_micros(crate::arq::INITIAL_RTT_US),
             bw: [0.0; 2],
+            first_arrived: 0.0,
             bw_now: f64::INFINITY,
             round_end: 0,
             round_rate: 0.0,
@@ -212,6 +229,8 @@ impl RateController {
                 from: now,
                 until: now,
                 bytes: 0,
+                packets: 0,
+                arrived: 0,
                 enough: Startup::Normal.first_flight() / 2,
             },
         }
@@ -255,7 +274,8 @@ impl RateController {
 
     /// Bytes per second that the path delivers.
     pub fn bandwidth(&self) -> f64 {
-        self.bw[0].max(self.bw[1]).min(self.bw_now)
+        let measured = self.bw[0].max(self.bw[1]);
+        measured.max(self.first_arrived).min(self.bw_now)
     }
 
     /// Share of the packets that get lost however little is sent.
@@ -316,6 +336,7 @@ impl RateController {
         if self.sent < self.first_flight {
             self.burst.until = now;
             self.burst.bytes = self.sent;
+            self.burst.packets += 1;
         }
     }
 
@@ -338,6 +359,12 @@ impl RateController {
             self.bw[1] = self.bw[1].max(rate);
             self.round_rate = self.round_rate.max(rate);
         }
+        if self.state == State::Startup
+            && let Some(rate) = self.burst.arrived_at()
+        {
+            // The delivery rate counts the round trip in which nothing more could be sent.
+            self.first_arrived = rate;
+        }
         let queue = queue_delay(ack.min_rtt);
         if let Some(rtt) = ack.rtt {
             self.rtts.truncate(RTTS - 1);
@@ -347,7 +374,8 @@ impl RateController {
         let queued = self.rtts.len() == RTTS && self.rtts.iter().all(|&r| r > ack.min_rtt + queue);
         self.round_queued |= queued;
         if self.state == State::Startup && queued && !ack.sample.is_app_limited {
-            // What arrives now is what the path carries.
+            // What arrives now is what the path carries, and the burst was only part of it.
+            self.bw[1] = self.bw[1].max(self.first_arrived);
             self.enter(State::Drain, ack.now);
         }
         if ack.largest_acked >= self.round_end {
@@ -409,7 +437,8 @@ impl RateController {
                 self.bw_now = self.round_rate;
             }
             State::Cruise if busy => {
-                if self.too_much_lost() {
+                let settled = ack.now - self.since >= 2 * self.min_rtt;
+                if self.too_much_lost() || (settled && self.round_queued) {
                     self.bw_now = self.round_rate;
                 }
                 if ack.now - self.since >= PROBE_INTERVAL {
@@ -432,6 +461,7 @@ impl RateController {
     fn enter(&mut self, state: State, now: Instant) {
         self.state = state;
         self.since = now;
+        self.first_arrived = 0.0;
         match state {
             State::Drain | State::Down => {
                 self.below_from = Some(now);
@@ -583,6 +613,23 @@ mod tests {
         let rate = rc.burst_rate();
         // A short queue goes unnoticed.
         assert!((1e6..2e6).contains(&rate), "{rate}");
+    }
+
+    #[test]
+    fn packets_sent_in_one_batch_show_the_speed_of_the_path() {
+        let start = Instant::now();
+        let mut rc = RateController::new(start);
+        for _ in 0..52 {
+            rc.on_sent(PACKET, start);
+        }
+        // 10 packets per millisecond, two in every acknowledgement.
+        for n in 1..=26 {
+            let now = start + Duration::from_micros(50_000 + 200 * n);
+            rc.burst.on_arrived(start, now);
+            rc.burst.on_arrived(start, now);
+        }
+        let rate = rc.burst.arrived_at().unwrap() / PACKET as f64;
+        assert!((9_000.0..11_000.0).contains(&rate), "{rate}");
     }
 
     #[test]

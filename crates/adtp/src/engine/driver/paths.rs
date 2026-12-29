@@ -160,7 +160,6 @@ pub(super) struct Path {
     pub(super) last_report: u64,
     /// When a packet was last added to a stripe.
     pub(super) last_piece: Instant,
-    pub(super) repair_stagger_at: Option<Instant>,
     pub(super) batch_enabled: bool,
     pub(super) current_mtu: u16,
     pub(super) max_mtu: u16,
@@ -276,7 +275,6 @@ impl Path {
             pending_repairs: VecDeque::new(),
             last_report: 0,
             last_piece: now,
-            repair_stagger_at: None,
             current_mtu: initial_mtu,
             max_mtu,
             mtu_generation: Some(mtu_generation),
@@ -550,7 +548,6 @@ impl Path {
         self.ping_at = now;
         self.ping_wait = Duration::from_millis(200);
         self.pending_repairs.clear();
-        self.repair_stagger_at = None;
         self.pacer_deadline = None;
     }
 
@@ -559,13 +556,7 @@ impl Path {
             ModeController::Fec { fec_enc, .. } => fec_enc.tail_at(),
             ModeController::Retransmit { .. } => None,
         };
-        let stagger = (!self.pending_repairs.is_empty())
-            .then_some(self.repair_stagger_at)
-            .flatten();
-        [tail, stagger, self.stripe_closes_at()]
-            .into_iter()
-            .flatten()
-            .min()
+        [tail, self.stripe_closes_at()].into_iter().flatten().min()
     }
 
     /// When to stop waiting for more packets for the open stripe. This delays the repairs for its

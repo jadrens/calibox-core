@@ -36,7 +36,6 @@ pub(super) struct PlannedTxPacket {
     pub(super) batch_limit: usize,
     pub(super) has_data_frame: bool,
     pub(super) has_new_data: bool,
-    pub(super) has_datagram: bool,
     pub(super) protected: bool,
     /// Nothing but one stream frame, so that more like it can follow in one batch.
     pub(super) only_stream: bool,
@@ -281,7 +280,6 @@ impl ConnDriver {
         if let ModeController::Fec { fec_enc, .. } = &mut self.path.ctrl
             && let Some(repair) = fec_enc.tail_repair(now)
         {
-            self.path.repair_stagger_at = None;
             self.path.pending_repairs.push_back(repair);
             for _ in 0..fec_enc.extra_burst_tail_repairs() {
                 if let Some(extra) = fec_enc.repair() {
@@ -291,15 +289,9 @@ impl ConnDriver {
         }
     }
 
-    /// Decide whether a queued FEC repair can leave now under `repair_stagger_at` and `EdtPacer`,
+    /// Decide whether a queued FEC repair can leave now under the pacer,
     /// sealing it into `self.tx_wire_buf` if due.
     pub(super) fn plan_next_due_repair(&mut self, now: Instant) -> RepairAction {
-        if let Some(at) = self.path.repair_stagger_at {
-            if !self.path.pending_repairs.is_empty() && now < at {
-                return RepairAction::WaitUntil(at);
-            }
-            self.path.repair_stagger_at = None;
-        }
         let max_budget = self.max_frame_budget();
         while !self.path.pending_repairs.is_empty() {
             let pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
@@ -600,7 +592,6 @@ impl ConnDriver {
             batch_limit,
             has_data_frame,
             has_new_data,
-            has_datagram,
             protected,
             only_stream,
             duplicate_arq_retx,
@@ -692,18 +683,8 @@ impl ConnDriver {
             && let ModeController::Fec { fec_enc, .. } = &mut self.path.ctrl
         {
             fec_enc.push(pn, &self.tx_plain_buf, sent_at);
-            let mut pushed_proactive = false;
             while let Some(repair) = fec_enc.next_repair() {
                 self.path.pending_repairs.push_back(repair);
-                pushed_proactive = true;
-            }
-            if pushed_proactive
-                && plan.has_datagram
-                && fec_enc.gap() >= Duration::from_millis(2)
-                && self.path.pending_repairs.len() <= 2
-            {
-                let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
-                self.path.repair_stagger_at = Some(sent_at + stagger);
             }
             return !self.path.pending_repairs.is_empty();
         }

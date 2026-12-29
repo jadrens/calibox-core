@@ -486,7 +486,7 @@ impl ConnDriver {
         if self.retransmits_waiting() || self.mux.has_sendable_data(self.path.hold) {
             0.5
         } else {
-            0.01
+            self.path.ctrl.tail_risk()
         }
     }
 

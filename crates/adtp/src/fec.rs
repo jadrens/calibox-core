@@ -496,15 +496,19 @@ impl FecEncoder {
 /// Repairs per 10000 packets with datagrams that are sent every `gap`, so that at most a share of
 /// `risk` of them comes neither by itself nor by a repair soon after.
 pub fn datagram_redundancy(loss: &Loss, gap: Duration, risk: f64, max_window: u8) -> u16 {
-    /// Half of the 20 ms between two packets of a call, so that a repair comes before the next one.
-    const SOON: Duration = Duration::from_millis(10);
+    /// Little against the time any path takes, but enough for packets that follow each other
+    /// closely to share repairs.
+    const SOON: Duration = Duration::from_millis(5);
     const MAX: usize = 20_000;
-    if !loss.any() {
-        return 0;
-    }
-    let packets = (SOON.as_micros() / gap.as_micros().max(1)) as usize;
+    // Rounded, as `gap` is only about right.
+    let gap = gap.as_micros().max(1);
+    let packets = ((SOON.as_micros() + gap / 2) / gap) as usize;
     let packets = packets.clamp(1, usize::from(max_window));
-    let repairs = pieces_to_send(packets, 0, loss.rate(), risk) - packets;
+    let mut repairs = pieces_to_send(packets, 0, loss.rate(), risk) - packets;
+    if loss.any() {
+        // A loss that nothing covers takes another round trip.
+        repairs = repairs.max(1);
+    }
     (repairs * 10_000 / packets).min(MAX) as u16
 }
 
@@ -881,6 +885,20 @@ impl FecDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_for_datagrams_follow_loss_and_risk() {
+        let ms = Duration::from_millis;
+        let mut loss = Loss::default();
+        (0..Loss::PACKETS).for_each(|_| loss.add(false));
+        assert_eq!(datagram_redundancy(&loss, ms(20), 0.01, 32), 0);
+        assert_eq!(datagram_redundancy(&loss, ms(20), 1e-6, 32), 10_000);
+        loss.add(true);
+        assert_eq!(datagram_redundancy(&loss, ms(20), 0.01, 32), 10_000);
+        // Ten packets within 5 ms share one.
+        let gap = Duration::from_micros(500);
+        assert_eq!(datagram_redundancy(&loss, gap, 0.01, 32), 1_000);
+    }
 
     fn packet(sn: u64) -> Vec<u8> {
         (0..20 + sn * 7 % 90)
