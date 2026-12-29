@@ -1588,7 +1588,7 @@ route: ['MATCH,node-mimic']
             linux_ftcp_tun: true,
             ..Capabilities::unprivileged(false)
         };
-        let err = apply_unprivileged_policy(&mut cfg.clone(), &linux_unpriv)
+        let err = apply_unprivileged_policy(&mut cfg, &linux_unpriv)
             .unwrap_err()
             .to_string();
         assert!(
