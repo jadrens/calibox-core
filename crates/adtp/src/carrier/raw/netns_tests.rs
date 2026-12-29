@@ -221,8 +221,12 @@ impl Wire {
             first: tcp.seq,
             ..Default::default()
         };
-        (streams.entry(ports).or_insert_with(first)).segment(tcp, payload, passes);
+        let stream = streams.entry(ports).or_insert_with(first);
+        stream.segment(tcp, payload, passes);
+        // Whoever closes does not wait for holes any more.
+        let closed = stream.closed;
         if let Some(other) = streams.get(&(ports.1, ports.0))
+            && !closed
             && !other.closed
         {
             let acked = tcp.ack.wrapping_sub(other.first) as usize;
@@ -1564,6 +1568,7 @@ fn ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost() {
             echo_server(tls_server_cfg("0.0.0.0:4433", target), ready).await;
         },
         async move {
+            let mut checked = Vec::new();
             for (mode, seed) in [(AdtpMode::Fec, 51usize), (AdtpMode::Retransmit, 52)] {
                 let cfg = ClientConfig {
                     fill_holes: true,
@@ -1575,13 +1580,19 @@ fn ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost() {
 
                 let streams = wire.streams.as_ref().unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while (streams.lock().unwrap().values()).any(|s| s.whole < s.bytes.len()) {
+                // Those of the first connection stay as they were when it closed.
+                while (streams.lock().unwrap().iter())
+                    .any(|(ports, s)| !checked.contains(ports) && s.whole < s.bytes.len())
+                {
                     assert!(Instant::now() < deadline, "holes stay");
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                let streams = std::mem::take(&mut *streams.lock().unwrap());
-                assert_eq!(streams.len(), 2);
-                for (ports, stream) in streams {
+                let known = checked.len();
+                for (ports, stream) in streams.lock().unwrap().iter() {
+                    if checked.contains(ports) {
+                        continue;
+                    }
+                    checked.push(*ports);
                     let (len, sent) = (stream.whole, stream.sent);
                     note(&format!(
                         "{mode:?} {ports:?}: {len} bytes, {sent} sent, {} sacks",
@@ -1591,10 +1602,7 @@ fn ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost() {
                     // One in 20 is lost, and so is one in 20 of those that fill the holes.
                     assert!(sent * 10 < len * 11, "{sent} bytes sent for {len}");
                 }
-                drop(pool);
-                // The next connection starts with a clean slate.
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                wire.streams.as_ref().unwrap().lock().unwrap().clear();
+                assert_eq!(checked.len(), known + 2);
             }
             assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
         },

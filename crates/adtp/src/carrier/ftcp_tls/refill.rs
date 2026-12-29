@@ -59,6 +59,9 @@ pub(crate) struct Refill {
     received_to: u64,
     islands: BTreeMap<u64, Island>,
     touches: u64,
+    /// Value of `touches` in the last acknowledgment, and how many islands changed since.
+    told: u64,
+    untold: usize,
     ack_at: Option<Instant>,
 }
 
@@ -82,6 +85,8 @@ impl Refill {
             received_to: receive,
             islands: BTreeMap::new(),
             touches: 0,
+            told: 0,
+            untold: 0,
             ack_at: None,
         }
     }
@@ -216,16 +221,20 @@ impl Refill {
             self.received_to = end;
         } else if !known {
             let mut noticed = hole.unwrap_or(now);
+            let mut touched = 0;
             if let Some((&at, before)) = self.islands.range(..=start).next_back()
                 && before.end >= start
             {
                 (start, noticed) = (at, before.noticed);
+                touched = before.touched;
             }
             while let Some((&at, next)) = self.islands.range(start..=end).next() {
                 end = end.max(next.end);
+                touched = touched.max(next.touched);
                 self.islands.remove(&at);
             }
             self.touches += 1;
+            self.untold += usize::from(touched <= self.told);
             let island = Island {
                 end,
                 noticed,
@@ -261,6 +270,7 @@ impl Refill {
         }
         if self.islands.is_empty() || !sack.blocks().is_empty() {
             self.ack_at = None;
+            (self.told, self.untold) = (self.touches, 0);
         }
         (self.received_to as u32, sack)
     }
@@ -268,6 +278,12 @@ impl Refill {
     /// Whether an acknowledgment is due that no other segment has carried.
     pub(crate) fn ack_due(&self, now: Instant) -> bool {
         self.ack_at.is_some_and(|at| at <= now)
+    }
+
+    /// Whether an acknowledgment cannot wait until all segments that are here have been handled:
+    /// it would not have room for more, and the peer would send again what has arrived.
+    pub(crate) fn ack_full(&self) -> bool {
+        self.untold >= Sack::MAX_BLOCKS
     }
 
     /// When [`Self::due`] or [`Self::ack_due`] have something to say.
@@ -384,6 +400,17 @@ mod tests {
         let blocks = sack(&[(at(5), at(6)), (at(2), at(4))]);
         assert_eq!(refill.acknowledge(0), (at(1), blocks));
         assert!(!refill.ack_due(now));
+
+        // More islands than fit cannot wait for the segments behind them.
+        let mut busy = Refill::new(1, base, now);
+        for i in [2, 4, 6, 7, 6] {
+            assert!(!busy.ack_full());
+            busy.received(at(i), 100, now);
+        }
+        busy.received(at(9), 100, now);
+        assert!(busy.ack_full());
+        busy.acknowledge(0);
+        assert!(!busy.ack_full());
 
         // Overtaken on the way, so ADTP has not given it up.
         assert!(refill.received(at(4), 100, now + MS * 10));

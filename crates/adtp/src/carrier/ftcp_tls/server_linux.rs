@@ -393,8 +393,13 @@ impl ServerShared {
                                 let w = flow.window;
                                 replies.push((h, w, Vec::new()));
                             }
-                            flow.acknowledge(&mut replies);
                         }
+                        if replies.is_empty() && flow.refill.as_ref().is_some_and(Refill::ack_full)
+                        {
+                            let h = flow.next_header(flow.snd_nxt, 0, ACK);
+                            replies.push((h, flow.window, Vec::new()));
+                        }
+                        flow.acknowledge(&mut replies);
                     }
                     if drop_peer {
                         peers.remove(&src);

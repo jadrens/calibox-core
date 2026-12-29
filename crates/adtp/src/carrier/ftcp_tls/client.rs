@@ -827,7 +827,7 @@ impl FtcpTlsClientCarrier {
                     let h2 = flow.hdr.next(local_ip, src, fin_seq, ack, FIN | ACK, 0);
                     out.push((h1, flow.hdr.window, alert.to_vec()));
                     out.push((h2, flow.hdr.window, Vec::new()));
-                } else if need_bare_ack {
+                } else if need_bare_ack || flow.refill.as_ref().is_some_and(Refill::ack_full) {
                     let snd = flow.snd_nxt;
                     let ack = flow.rcv_nxt;
                     let h = flow.hdr.next(local_ip, src, snd, ack, ACK, 0);
