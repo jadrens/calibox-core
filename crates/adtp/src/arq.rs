@@ -1,10 +1,10 @@
 //! ADTP v1 ARQ & Loss Detection:
 //! - Monotonic Packet Numbers
 //! - Retransmit Mode (`cid & 1 == 1`): zero `T_fec_grace`, minimal `RETX_ACK`, RACK-TLP
-//! - FEC Mode (`cid & 1 == 0`): unified 3-in-1 `FEC_ACK` (RFC 9265 `recv_ranges` + `fec_ranges`
-//!   + receiver `d_avg_us`/`d_p95_us`/`rank_deficit`), conservative stream ARQ fallback
+//! - FEC Mode (`cid & 1 == 0`): `FEC_ACK` (RFC 9265 `recv_ranges` + `fec_ranges` + the state of
+//!   the stripes), conservative stream ARQ fallback
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -1005,8 +1005,8 @@ fn estimate_burst_len_from_pns(lost: &[SentPacket]) -> f64 {
 
 /// Receiver-side ACK tracker supporting both minimal `RETX_ACK` and unified `FEC_ACK`.
 pub struct AckReceiver {
-    phys_received: BTreeSet<u64>,
-    fec_recovered: BTreeSet<u64>,
+    phys_received: Ranges,
+    fec_recovered: Ranges,
     largest_pn: Option<u64>,
     largest_recv_at: Option<Instant>,
     ack_pending: bool,
@@ -1021,8 +1021,8 @@ pub struct AckReceiver {
 impl AckReceiver {
     pub fn new(max_tracked: usize) -> Self {
         Self {
-            phys_received: BTreeSet::new(),
-            fec_recovered: BTreeSet::new(),
+            phys_received: Ranges::default(),
+            fec_recovered: Ranges::default(),
             largest_pn: None,
             largest_recv_at: None,
             ack_pending: false,
@@ -1038,7 +1038,7 @@ impl AckReceiver {
     /// True if `pn` was recovered via FEC and has not yet been physically received.
     #[inline]
     pub fn is_fec_only_recovered(&self, pn: u64) -> bool {
-        self.fec_recovered.contains(&pn) && !self.phys_received.contains(&pn)
+        self.fec_recovered.contains(pn) && !self.phys_received.contains(pn)
     }
 
     /// Record a physically received packet (`is_fec_repair`: true for `FLAG_FEC_REPAIR` packets,
@@ -1050,7 +1050,7 @@ impl AckReceiver {
         is_fec_repair: bool,
         now: Instant,
     ) {
-        self.fec_recovered.remove(&pn);
+        self.fec_recovered.remove(pn);
         let inserted = self.phys_received.insert(pn);
         if inserted {
             self.total_phys_seen = self.total_phys_seen.saturating_add(1);
@@ -1077,7 +1077,7 @@ impl AckReceiver {
 
     /// Record a packet recovered solely via FEC (`FEC_RECOVERED`).
     pub fn on_fec_recovered(&mut self, pn: u64, now: Instant) {
-        if self.phys_received.contains(&pn) {
+        if self.phys_received.contains(pn) {
             return;
         }
         if self.fec_recovered.insert(pn) {
@@ -1125,7 +1125,7 @@ impl AckReceiver {
             .largest_recv_at
             .map(|t| now.saturating_duration_since(t).as_micros() as u64)
             .unwrap_or(0);
-        let recv_ranges = compress_ranges(&self.phys_received, 64);
+        let recv_ranges = self.phys_received.newest(64);
         self.ack_pending = false;
         self.ack_immediate = false;
         self.ack_eliciting_since_ack = 0;
@@ -1137,15 +1137,15 @@ impl AckReceiver {
         })
     }
 
-    /// Build a unified 3-in-1 `FEC_ACK` frame (FEC Mode: `recv_ranges` + `fec_ranges` + delay/rank).
+    /// Build a unified 3-in-1 `FEC_ACK` frame (FEC Mode: `recv_ranges` + `fec_ranges` + stripes).
     pub fn build_fec_ack(&mut self, now: Instant) -> Option<Frame> {
         let largest_acked = self.largest_pn?;
         let ack_delay_us = self
             .largest_recv_at
             .map(|t| now.saturating_duration_since(t).as_micros() as u64)
             .unwrap_or(0);
-        let recv_ranges = compress_ranges(&self.phys_received, 64);
-        let fec_ranges = compress_ranges(&self.fec_recovered, 32);
+        let recv_ranges = self.phys_received.newest(64);
+        let fec_ranges = self.fec_recovered.newest(32);
         self.ack_pending = false;
         self.ack_immediate = false;
         self.ack_eliciting_since_ack = 0;
@@ -1167,10 +1167,10 @@ impl AckReceiver {
             .largest_recv_at
             .map(|t| now.saturating_duration_since(t).as_micros() as u64)
             .unwrap_or(0);
-        let recv_ranges = compress_ranges(&self.phys_received, 16);
+        let recv_ranges = self.phys_received.newest(16);
         self.last_ack_at = Some(now);
         if is_fec {
-            let fec_ranges = compress_ranges(&self.fec_recovered, 16);
+            let fec_ranges = self.fec_recovered.newest(16);
             Some(Frame::FecAck {
                 largest_acked,
                 ack_delay_us,
@@ -1195,59 +1195,116 @@ impl AckReceiver {
         if cutoff == 0 {
             return;
         }
-        while let Some(&first) = self.phys_received.first() {
-            if first < cutoff {
-                self.phys_received.pop_first();
-            } else {
-                break;
-            }
-        }
-        while let Some(&first) = self.fec_recovered.first() {
-            if first < cutoff {
-                self.fec_recovered.pop_first();
-            } else {
-                break;
-            }
-        }
+        self.phys_received.forget_before(cutoff);
+        self.fec_recovered.forget_before(cutoff);
     }
 }
 
-/// Compress a sorted set of packet numbers into at most `max_ranges` descending `(start, len)` ranges.
-pub fn compress_ranges(set: &BTreeSet<u64>, max_ranges: usize) -> Vec<(u64, u64)> {
-    if set.is_empty() || max_ranges == 0 {
-        return Vec::new();
-    }
-    // O(1) fast path when all tracked packet numbers form a single contiguous range (clean links).
-    if let (Some(&min_pn), Some(&max_pn)) = (set.first(), set.last())
-        && max_pn.saturating_sub(min_pn).saturating_add(1) == set.len() as u64
-    {
-        return vec![(min_pn, set.len() as u64)];
-    }
-    let mut ranges = Vec::new();
-    let mut iter = set.iter().rev();
-    let first = *iter.next().unwrap();
-    let mut start = first;
-    let mut end = first;
+/// A set of packet numbers, as the first and last of each range without a gap, in order.
+#[derive(Default)]
+struct Ranges(VecDeque<(u64, u64)>);
 
-    for &pn in iter {
-        if pn + 1 == start {
-            start = pn;
-        } else {
-            ranges.push((start, end - start + 1));
-            if ranges.len() >= max_ranges {
-                return ranges;
+impl Ranges {
+    /// How many ranges start at `pn` or before. New numbers are near the end.
+    fn up_to(&self, pn: u64) -> usize {
+        self.0.partition_point(|&(first, _)| first <= pn)
+    }
+
+    fn contains(&self, pn: u64) -> bool {
+        let n = self.up_to(pn);
+        n > 0 && pn <= self.0[n - 1].1
+    }
+
+    /// False if it was there already.
+    fn insert(&mut self, pn: u64) -> bool {
+        let n = self.up_to(pn);
+        if n > 0 && pn <= self.0[n - 1].1 {
+            return false;
+        }
+        let after = n > 0 && self.0[n - 1].1 + 1 == pn;
+        let before = self.0.get(n).is_some_and(|&(first, _)| first == pn + 1);
+        match (after, before) {
+            (true, true) => {
+                self.0[n - 1].1 = self.0[n].1;
+                self.0.remove(n);
             }
-            start = pn;
-            end = pn;
+            (true, false) => self.0[n - 1].1 = pn,
+            (false, true) => self.0[n].0 = pn,
+            (false, false) => self.0.insert(n, (pn, pn)),
+        }
+        true
+    }
+
+    fn remove(&mut self, pn: u64) {
+        if !self.contains(pn) {
+            return;
+        }
+        let n = self.up_to(pn) - 1;
+        let (first, last) = self.0[n];
+        match (first == pn, last == pn) {
+            (true, true) => {
+                self.0.remove(n);
+            }
+            (true, false) => self.0[n].0 = pn + 1,
+            (false, true) => self.0[n].1 = pn - 1,
+            (false, false) => {
+                self.0[n].1 = pn - 1;
+                self.0.insert(n + 1, (pn + 1, last));
+            }
         }
     }
-    ranges.push((start, end - start + 1));
-    ranges
+
+    fn forget_before(&mut self, cutoff: u64) {
+        while let Some(range) = self.0.front_mut() {
+            if range.1 >= cutoff {
+                range.0 = range.0.max(cutoff);
+                break;
+            }
+            self.0.pop_front();
+        }
+    }
+
+    /// `(start, len)` of at most `max` ranges, the newest first.
+    fn newest(&self, max: usize) -> Vec<(u64, u64)> {
+        let newest = self.0.iter().rev().take(max);
+        newest
+            .map(|&(first, last)| (first, last - first + 1))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_are_the_same_as_a_set_of_numbers() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut ranges = Ranges::default();
+        let mut set = std::collections::BTreeSet::new();
+        for n in 0..20_000u64 {
+            let pn = n / 8 + rng.gen_range(0..60);
+            match rng.gen_range(0..10) {
+                0 => {
+                    ranges.remove(pn);
+                    set.remove(&pn);
+                }
+                1 => {
+                    let cutoff = pn.saturating_sub(80);
+                    ranges.forget_before(cutoff);
+                    set.retain(|&p| p >= cutoff);
+                }
+                _ => assert_eq!(ranges.insert(pn), set.insert(pn)),
+            }
+            assert_eq!(ranges.contains(pn), set.contains(&pn));
+            let listed = ranges.newest(usize::MAX);
+            assert!(listed.windows(2).all(|w| w[1].0 + w[1].1 < w[0].0));
+            let mut all: Vec<u64> = listed.iter().flat_map(|&(s, len)| s..s + len).collect();
+            all.sort_unstable();
+            assert!(all.iter().eq(set.iter()));
+        }
+    }
 
     #[test]
     fn a_path_is_silent_only_after_enough_packets_and_time() {

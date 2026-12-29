@@ -401,7 +401,12 @@ impl StripeReceiver {
         let Some(s) = self.get(before) else {
             return Vec::new();
         };
-        if length == 0 || s.len.is_some() || s.packets.keys().any(|&index| index >= length) {
+        if length == 0
+            || s.len.is_some()
+            || s.packets
+                .last_key_value()
+                .is_some_and(|(&i, _)| i >= length)
+        {
             return Vec::new();
         }
         s.len = Some(length);
@@ -439,7 +444,9 @@ impl StripeReceiver {
         let fits = repair.len > 0
             && repair.payload.len() >= 2 + longest
             && s.len.is_none_or(|len| len == repair.len)
-            && s.packets.keys().all(|&index| index < repair.len)
+            && s.packets
+                .last_key_value()
+                .is_none_or(|(&i, _)| i < repair.len)
             && s.repairs
                 .iter()
                 .all(|r| r.payload.len() == repair.payload.len())
@@ -466,12 +473,12 @@ impl StripeReceiver {
         let Some(len) = s.len.map(usize::from) else {
             return Vec::new();
         };
+        if s.packets.len() + s.repairs.len() < len {
+            return Vec::new();
+        }
         let missing: Vec<usize> = (0..len)
             .filter(|&i| !s.packets.contains_key(&(i as u8)))
             .collect();
-        if s.repairs.len() < missing.len() {
-            return Vec::new();
-        }
         // Gauss-Jordan elimination. Each row is a repair without the packets that are here, and
         // has a 1 for one missing packet that no other row has.
         let mut rows: Vec<Row> = Vec::with_capacity(missing.len());
