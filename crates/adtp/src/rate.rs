@@ -106,6 +106,8 @@ pub struct RateController {
     round_end: u64,
     round_rate: f64,
     round_queued: bool,
+    /// Least RTT in this round and in the one before.
+    round_rtt: [Option<Duration>; 2],
     /// The last RTTs.
     rtts: VecDeque<Duration>,
     round_arrived: usize,
@@ -209,6 +211,7 @@ impl RateController {
             round_end: 0,
             round_rate: 0.0,
             round_queued: false,
+            round_rtt: [None; 2],
             rtts: VecDeque::with_capacity(RTTS),
             round_arrived: 0,
             round_lost: 0,
@@ -270,6 +273,10 @@ impl RateController {
             State::Up => "Up",
             State::Down => "Down",
         }
+    }
+
+    pub fn min_rtt(&self) -> Duration {
+        self.min_rtt
     }
 
     /// Bytes per second that the path delivers.
@@ -369,6 +376,8 @@ impl RateController {
         if let Some(rtt) = ack.rtt {
             self.rtts.truncate(RTTS - 1);
             self.rtts.push_front(rtt);
+            let least = self.round_rtt[0].map_or(rtt, |r| r.min(rtt));
+            self.round_rtt[0] = Some(least);
         }
         // Chance and short bursts delay some packets, a queue delays all.
         let queued = self.rtts.len() == RTTS && self.rtts.iter().all(|&r| r > ack.min_rtt + queue);
@@ -383,11 +392,15 @@ impl RateController {
             self.round_end = ack.next_pn;
             self.round_rate = 0.0;
             self.round_queued = false;
+            self.round_rtt = [None, self.round_rtt[0]];
             self.round_arrived = 0;
             self.round_lost = 0;
         }
+        // What is sent at least may keep more than that in flight without a queue.
+        let empty = ack.now - self.since >= ack.min_rtt
+            && ack.rtt.is_some_and(|rtt| rtt <= ack.min_rtt + queue);
         if matches!(self.state, State::Drain | State::Down)
-            && ack.in_flight as f64 <= self.pipe().max(self.first_flight as f64)
+            && (empty || ack.in_flight as f64 <= self.pipe().max(self.first_flight as f64))
         {
             self.enter(State::Cruise, ack.now);
         }
@@ -432,13 +445,13 @@ impl RateController {
             }
             // The queue remains although less is sent than was delivered: it is no longer.
             State::Drain | State::Down
-                if busy && self.round_queued && ack.now - self.since >= 2 * self.min_rtt =>
+                if busy && self.queue_stays() && ack.now - self.since >= 2 * self.min_rtt =>
             {
                 self.bw_now = self.round_rate;
             }
             State::Cruise if busy => {
                 let settled = ack.now - self.since >= 2 * self.min_rtt;
-                if self.too_much_lost() || (settled && self.round_queued) {
+                if self.too_much_lost() || (settled && self.queue_stays()) {
                     self.bw_now = self.round_rate;
                 }
                 if ack.now - self.since >= PROBE_INTERVAL {
@@ -448,6 +461,18 @@ impl RateController {
             }
             _ => {}
         }
+    }
+
+    /// There was a queue for all of this round, and it did not get shorter by even half of what
+    /// is sent less than the path is thought to carry.
+    fn queue_stays(&self) -> bool {
+        let [Some(now), Some(before)] = self.round_rtt else {
+            return false;
+        };
+        let capacity = self.bandwidth() / (1.0 - self.path_loss());
+        let less = 1.0 - self.pacing_rate() as f64 / capacity.max(1.0);
+        now > self.min_rtt + queue_delay(self.min_rtt)
+            && now + before.mul_f64(less.max(0.0) / 2.0) >= before
     }
 
     /// More got lost in this round than the path loses by itself.
@@ -590,6 +615,27 @@ mod tests {
             assert!(rate > 0.93 * 5e6, "loss {loss}: {rate}");
             assert!(wait < 0.02, "loss {loss}: waited {wait}");
         }
+    }
+
+    #[test]
+    fn a_queue_that_gets_shorter_is_no_reason_to_slow_down() {
+        let ms = |n| Some(Duration::from_millis(n));
+        let mut rc = RateController::new(Instant::now());
+        rc.min_rtt = Duration::from_millis(30);
+        rc.sent = rc.first_flight;
+        for _ in 0..Loss::PACKETS {
+            rc.below.add(false);
+            rc.at.add(false);
+        }
+        rc.bw[1] = 1e7;
+        rc.state = State::Down;
+        // A quarter less is sent, so 80 ms should become 60.
+        rc.round_rtt = [ms(60), ms(80)];
+        assert!(!rc.queue_stays());
+        rc.round_rtt = [ms(78), ms(80)];
+        assert!(rc.queue_stays());
+        rc.round_rtt = [ms(31), ms(31)];
+        assert!(!rc.queue_stays());
     }
 
     #[test]
