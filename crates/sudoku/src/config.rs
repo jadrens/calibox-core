@@ -229,6 +229,11 @@ impl Proxy {
             "sudoku outbound conns must be in 1..=64"
         );
         self.happy_eyeballs.validate()?;
+        calibox_transport::tls::check_ca(
+            self.tls.ca_file.is_some(),
+            self.tls.ca.is_some(),
+            self.tls.disable_cert_verify,
+        )?;
         ClientHandshake::new(
             &self.server_key,
             &self.private_key,

@@ -95,13 +95,23 @@ fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(
     })
 }
 
+/// TUIC allows a user without a password, which is written by leaving it out.
+/// An empty value is more likely a mistake, and `users` rejects it as well.
+fn deserialize_password<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let password = String::deserialize(d)?;
+    if password.trim().is_empty() {
+        return Err(serde::de::Error::custom("tuic password is empty"));
+    }
+    Ok(password)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct User {
     #[serde(default)]
     pub name: Option<String>,
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_password")]
     pub password: String,
 }
 
@@ -118,7 +128,7 @@ pub struct Proxy {
     pub server: String,
     pub port: u16,
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_password")]
     pub password: String,
     #[serde(default)]
     pub tls: ClientTls,
@@ -252,6 +262,7 @@ impl Inbound {
             bail!("tuic inbound requires TLS certificate configuration");
         }
         let _ = build_server_tls(&self.tls, self.zero_rtt_handshake)?;
+        let _ = build_transport_config(&QuicTuning::from_inbound(self))?;
         Ok(())
     }
 
@@ -324,6 +335,10 @@ pub fn build_transport_config(tuning: &QuicTuning) -> Result<quinn::TransportCon
     let mut cfg = quinn::TransportConfig::default();
 
     let idle = tuning.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
+    ensure!(
+        idle >= Duration::from_secs(1),
+        "tuic idle-timeout must be at least 1s"
+    );
     let max_idle = quinn::IdleTimeout::try_from(idle)
         .with_context(|| format!("invalid tuic idle timeout: {idle:?}"))?;
     cfg.max_idle_timeout(Some(max_idle));
@@ -335,6 +350,10 @@ pub fn build_transport_config(tuning: &QuicTuning) -> Result<quinn::TransportCon
     let max_streams = tuning
         .max_concurrent_streams
         .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
+    ensure!(
+        max_streams != 0,
+        "tuic max-concurrent-streams must not be 0"
+    );
     cfg.max_concurrent_bidi_streams(max_streams.into());
     cfg.max_concurrent_uni_streams(max_streams.into());
 
@@ -344,6 +363,10 @@ pub fn build_transport_config(tuning: &QuicTuning) -> Result<quinn::TransportCon
     let conn_win = tuning
         .connection_receive_window
         .unwrap_or(DEFAULT_CONNECTION_RECEIVE_WINDOW);
+    ensure!(
+        stream_win != 0 && conn_win != 0,
+        "tuic receive windows must not be 0"
+    );
     cfg.stream_receive_window(stream_win.into());
     cfg.receive_window(conn_win.into());
     cfg.send_window(conn_win as u64);
@@ -508,6 +531,11 @@ pub fn build_client_tls(
     tls: &ClientTls,
     zero_rtt: bool,
 ) -> Result<quinn::crypto::rustls::QuicClientConfig> {
+    calibox_transport::tls::check_ca(
+        tls.ca_file.is_some(),
+        tls.ca.is_some(),
+        tls.disable_cert_verify,
+    )?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client_auth = load_optional_client_auth(tls)?;
 
@@ -686,6 +714,7 @@ pub fn build_server_tls(
     tls: &ServerTls,
     zero_rtt: bool,
 ) -> Result<quinn::crypto::rustls::QuicServerConfig> {
+    tls.check_client_ca()?;
     ensure!(
         !tls.certs.is_empty(),
         "tuic server tls requires at least one certificate"

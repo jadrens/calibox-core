@@ -66,6 +66,11 @@ fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(
 }
 
 pub fn build_client_config(tls: &ClientTls) -> Result<Arc<ClientConfig>> {
+    calibox_transport::tls::check_ca(
+        tls.ca_file.is_some(),
+        tls.ca.is_some(),
+        tls.disable_cert_verify,
+    )?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client_auth = load_optional_client_auth(tls)?;
 
@@ -240,6 +245,7 @@ pub fn build_server_config(tls: &ServerTls) -> Result<Arc<ServerConfig>> {
         !tls.certs.is_empty(),
         "anytls server tls requires at least one certificate"
     );
+    tls.check_client_ca()?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut default = None;
     let mut exact = HashMap::new();

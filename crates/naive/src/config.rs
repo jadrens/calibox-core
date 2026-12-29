@@ -320,6 +320,11 @@ impl Proxy {
             "naive outbound insecure-concurrency must be between 1 and 64"
         );
         let _ = self.resolved_auth()?;
+        calibox_transport::tls::check_ca(
+            self.tls.ca_file.is_some(),
+            self.tls.ca.is_some(),
+            self.tls.disable_cert_verify,
+        )?;
         let _ = self.validated_extra_headers()?;
         let uot_ver = self.uot_version();
         ensure!(
@@ -616,6 +621,7 @@ impl Inbound {
             crate::masquerade::DecoySite::validate(masquerade)?;
         }
         if let Some(tls) = &self.tls {
+            tls.check_client_ca()?;
             let _ = crate::tls::build_tcp_server_config(tls, self.fallback_for_alpn.as_ref())?;
             if use_udp {
                 let _ = crate::tls::build_quic_server_config(
