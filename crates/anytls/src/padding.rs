@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -41,6 +41,48 @@ pub struct PaddingFactory {
     rules: BTreeMap<u32, Vec<PaddingEntry>>,
 }
 
+/// Rejects what [`PaddingFactory::parse`] skips or reorders. A configured scheme
+/// with such lines would not do what it says.
+fn check_lines(scheme: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for (index, line) in scheme.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let Some((key, value)) = line.split_once('=') else {
+            bail!("anytls padding scheme line {number}: expected key=value");
+        };
+        let (key, value) = (key.trim(), value.trim());
+        // `None` is the key `stop`.
+        let packet = match key {
+            "stop" => None,
+            _ => match key.parse::<u32>() {
+                Ok(packet) => Some(packet),
+                Err(_) => bail!("anytls padding scheme line {number}: unknown key '{key}'"),
+            },
+        };
+        if !seen.insert(packet) {
+            bail!("anytls padding scheme line {number}: duplicate key '{key}'");
+        }
+        if packet.is_none() {
+            continue;
+        }
+        for size in value.split(',').map(str::trim) {
+            if size == "c" {
+                continue;
+            }
+            let (min, max) = size.split_once('-').unwrap_or((size, size));
+            match (min.trim().parse::<u32>(), max.trim().parse::<u32>()) {
+                (Ok(min), Ok(max)) if 0 < min && min <= max => {}
+                _ => bail!("anytls padding scheme line {number}: invalid size '{size}'"),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PaddingFactory {
     pub fn default_scheme() -> Self {
         Self::parse(DEFAULT_PADDING_SCHEME.as_bytes()).expect("default padding scheme is valid")
@@ -50,9 +92,12 @@ impl PaddingFactory {
         if lines.is_empty() {
             return Ok(Self::default_scheme());
         }
-        Self::parse(lines.join("\n").as_bytes())
+        let scheme = lines.join("\n");
+        check_lines(&scheme)?;
+        Self::parse(scheme.as_bytes())
     }
 
+    /// Lenient like `sing-anytls`, because servers send their scheme to clients.
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(raw)
             .map_err(|e| anyhow::anyhow!("anytls padding scheme must be valid utf-8: {e}"))?;
@@ -282,5 +327,31 @@ mod bounds_tests {
             .join(",");
         let scheme_total = format!("stop=2\n0={heavy}\n");
         assert!(PaddingFactory::parse(scheme_total.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn configured_scheme_is_strict_but_a_received_one_is_not() {
+        for bad in [
+            "0=400-100",
+            "x=10-20",
+            "0=",
+            "0=10,,20",
+            "0=0-10",
+            "0=a",
+            "text",
+            "stop=3",
+        ] {
+            let lines = ["stop=2".to_owned(), bad.to_owned()];
+            assert!(PaddingFactory::from_lines(&lines).is_err(), "{bad}");
+        }
+        for skipped in ["0=400-100", "x=10-20", "0=", "text"] {
+            let scheme = format!("stop=2\n{skipped}");
+            assert!(
+                PaddingFactory::parse(scheme.as_bytes()).is_ok(),
+                "{skipped}"
+            );
+        }
+        let default: Vec<String> = DEFAULT_PADDING_SCHEME.lines().map(str::to_owned).collect();
+        assert!(PaddingFactory::from_lines(&default).is_ok());
     }
 }

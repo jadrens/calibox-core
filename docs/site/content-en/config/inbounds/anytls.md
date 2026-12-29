@@ -90,7 +90,7 @@ The fallback address for each negotiated ALPN, written like `fallback`. Optional
 
 **`padding-scheme`**: `list of strings`
 
-The padding rules, which are sent to the clients automatically. Optional. If not specified, the rules of the AnyTLS protocol are used.
+The padding rules, which are sent to the clients automatically. Optional. If not specified, the rules of the AnyTLS protocol are used. See [AnyTLS](/docs/protocols/anytls/) for the syntax. A configuration with unknown, repeated or reversed rules is rejected.
 
 ## `tls`
 

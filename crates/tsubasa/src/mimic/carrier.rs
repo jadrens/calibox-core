@@ -1135,6 +1135,15 @@ impl ProbeFlowState {
 struct ProbeFlow {
     upstream: Arc<UdpSocket>,
     state: Mutex<ProbeFlowState>,
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for ProbeFlow {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+        }
+    }
 }
 
 /// Forwards non-mimic UDP datagrams to a real HTTP/3 `look_site` with a strict
@@ -1197,6 +1206,11 @@ impl ProbeRelay {
             flows: Arc::new(Mutex::new(HashMap::new())),
             dial_permits: Arc::new(tokio::sync::Semaphore::new(PROBE_MAX_INFLIGHT_DIALS)),
         }
+    }
+
+    /// Aborts all active upstream probe relay tasks and releases their sockets.
+    pub fn shutdown(&self) {
+        self.flows.lock().clear();
     }
 
     /// Reports whether `client_addr` currently has a non-expired active probe flow.
@@ -1438,6 +1452,7 @@ impl ProbeRelay {
                 let flow = Arc::new(ProbeFlow {
                     upstream: Arc::clone(&upstream),
                     state: Mutex::new(ProbeFlowState::new(now, is_short)),
+                    task: Mutex::new(None),
                 });
                 let mut inserted = false;
                 let chosen = {
@@ -1455,15 +1470,21 @@ impl ProbeRelay {
                 };
                 if inserted {
                     let flows_map = Arc::clone(&self.flows);
-                    let flow_ref = Arc::clone(&chosen);
-                    let reply_sock = Arc::clone(&reply_sock);
-                    tokio::spawn(async move {
+                    let flow_weak = Arc::downgrade(&chosen);
+                    let reply_weak = Arc::downgrade(&reply_sock);
+                    let handle = tokio::spawn(async move {
                         let mut buf = vec![0u8; 65535];
                         let mut read_errs = 0usize;
                         loop {
                             match tokio::time::timeout(PROBE_IDLE, upstream.recv(&mut buf)).await {
                                 Ok(Ok(n)) => {
                                     read_errs = 0;
+                                    let Some(flow_ref) = flow_weak.upgrade() else {
+                                        break;
+                                    };
+                                    let Some(reply_sock) = reply_weak.upgrade() else {
+                                        break;
+                                    };
                                     let send_now = {
                                         let mut st = flow_ref.state.lock();
                                         st.last = Instant::now();
@@ -1493,14 +1514,17 @@ impl ProbeRelay {
                                 Err(_) => break,
                             }
                         }
-                        let mut map = flows_map.lock();
-                        if map
-                            .get(&client_addr)
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &flow_ref))
-                        {
-                            map.remove(&client_addr);
+                        if let Some(flow_ref) = flow_weak.upgrade() {
+                            let mut map = flows_map.lock();
+                            if map
+                                .get(&client_addr)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &flow_ref))
+                            {
+                                map.remove(&client_addr);
+                            }
                         }
                     });
+                    *chosen.task.lock() = Some(handle.abort_handle());
                 }
                 chosen
             }

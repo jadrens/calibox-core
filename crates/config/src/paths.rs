@@ -67,6 +67,31 @@ pub(crate) fn reality(base: &Path, options: &mut Options) -> Result<()> {
     }
 }
 
+/// `transport.config.http-target` of any ADTP transport, whatever the protocol.
+pub(crate) fn adtp_http_target(base: &Path, options: &mut Options) -> Result<()> {
+    let Some((kind, Value::Object(config))) = transport(options) else {
+        return Ok(());
+    };
+    if !kind.starts_with("adtp-") {
+        return Ok(());
+    }
+    match config.get_mut("http-target").and_then(Value::as_object_mut) {
+        Some(http) => relative_paths(base, http, &["cert-file", "key-file"]),
+        None => Ok(()),
+    }
+}
+
+/// Top-level `http-target` of a `tsubasa` node.
+pub(crate) fn tsubasa(base: &Path, options: &mut Options) -> Result<()> {
+    match options
+        .get_mut("http-target")
+        .and_then(Value::as_object_mut)
+    {
+        Some(http) => relative_paths(base, http, &["cert-file", "key-file"]),
+        None => Ok(()),
+    }
+}
+
 fn driver(base: &Path, config: &mut Options) -> Result<()> {
     let object = config.get("ebpf-object").and_then(Value::as_str);
     if object.is_some_and(|o| o.trim() == "built-in") {

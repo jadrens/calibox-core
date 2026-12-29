@@ -172,16 +172,24 @@ pub(super) struct Relay(Arc<Shared>);
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        for flow in self.0.flows.lock().unwrap().by_client.values() {
-            flow.task.abort();
-        }
-        for task in self.0.measuring.lock().unwrap().iter() {
-            task.abort();
-        }
+        self.close();
     }
 }
 
 impl Relay {
+    pub(super) fn close(&self) {
+        let mut flows = self.0.flows.lock().unwrap();
+        for flow in flows.by_client.values() {
+            flow.task.abort();
+        }
+        flows.by_client.clear();
+        flows.unproven.clear();
+        let mut measuring = self.0.measuring.lock().unwrap();
+        for task in measuring.iter() {
+            task.abort();
+        }
+        measuring.clear();
+    }
     pub(super) fn new(udp: Arc<UdpCarrier>, target: &str, bind: BindOptions) -> Result<Self> {
         let target = Target::parse(target)
             .ok_or_else(|| AdtpError::InvalidConfig("invalid target".into()))?;

@@ -182,11 +182,52 @@ fn tuic(node: &Node) -> Result<Start> {
 
 #[cfg(feature = "tsubasa")]
 fn tsubasa(node: &Node) -> Result<Start> {
-    let config: calibox_tsubasa::Inbound = node.decode()?;
+    use anyhow::{Context, ensure};
+    let (config, http_target): (
+        calibox_tsubasa::Inbound,
+        Option<calibox_cover_site::HttpTargetConfig>,
+    ) = node.decode_with_option("http-target")?;
     config.check()?;
+    let cover_site = match http_target {
+        Some(http) => {
+            ensure!(
+                config.look_site.is_none(),
+                "tsubasa inbound look-site and http-target are mutually exclusive"
+            );
+            ensure!(
+                config.look != calibox_tsubasa::LookMode::None,
+                "tsubasa inbound http-target requires look: quic or look: tls"
+            );
+            Some(Arc::new(http.build_with_label(0, "http-target")?))
+        }
+        None => None,
+    };
     Ok(start(async move |bind: Bind, handler| {
+        let mut config = config;
+        let cover = match &cover_site {
+            Some(site) => {
+                let mode = match (config.transport.uses_udp(), config.transport.uses_faketcp()) {
+                    (true, true) => calibox_cover_site::ListenMode::Both,
+                    (false, true) => calibox_cover_site::ListenMode::Tls,
+                    (true, false) => calibox_cover_site::ListenMode::H3,
+                    (false, false) => unreachable!(),
+                };
+                let listener = site
+                    .listen(mode)
+                    .context("failed to start tsubasa http-target cover listener")?;
+                config.look_site = Some(listener.local_addr().to_string());
+                Some(listener)
+            }
+            None => None,
+        };
         let interface = bind.interface.as_deref();
-        calibox_tsubasa::prepare_with_interface(bind.addr, bind.name, config, interface, handler)
+        let serving = calibox_tsubasa::prepare_with_interface(
+            bind.addr, bind.name, config, interface, handler,
+        )?;
+        Ok(async move {
+            let _cover = cover;
+            serving.await
+        })
     }))
 }
 

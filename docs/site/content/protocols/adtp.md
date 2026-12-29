@@ -225,9 +225,10 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 客户端第一个数据报中的连接 ID 由 PSK 生成，在他人看来是随机数．服务端凭它立即分辨自己的客户端，其他流量都算陌生人，包括 PSK 错误的客户端和重放的开场．
 
 - 设置 [`target`](#fu-wu-duan-pei-zhi) 后，陌生人的数据报原样转给该网站，网站的回应也原样转回．探测者完成的是与真实网站的握手，看到的是它的证书．
-- 没有设置 `target` 时，陌生人得不到任何回应．
+- 设置 [`http-target`](#fu-wu-duan-pei-zhi) 后，服务端用自己的证书以 HTTP/3 回应陌生人，并把请求反向代理到指定的普通 HTTP 网站（两者互斥）．
+- 两者都没有设置时，陌生人得不到任何回应．
 
-设置 `target` 后，服务端还会以客户端的 `sni` 向该网站发起握手，每小时一次，记下 ServerHello 的形式、服务端连接 ID 长度（夹在 4–20 字节，没有 `target` 时为 8 字节）以及各数据报的数量和大小，并在自己的握手中照做．没有 `target` 时使用一个固定的常见形状．
+设置 `target` 或 `http-target` 后，服务端还会以客户端的 `sni` 发起握手，每小时一次，记下 ServerHello 的形式、服务端连接 ID 长度（夹在 4–20 字节，未配置时为 8 字节）以及各数据报的数量和大小，并在自己的握手中照做．未配置时使用一个固定的常见形状．
 
 转发有以下限制：最多同时 512 个陌生地址，每秒最多新增 256 个；闲置 60 秒后结束，地址未经验证时为 10 秒；地址未经验证时，回复不超过所收字节的 3 倍．`target` 不能指向监听端口自身．通向网站的套接字使用入站的 `routing-mark` 和 `interface-name`．网站在本机时不使用 `interface-name`，因为该接口不通向本机．自己的客户端从不经过该网站．
 
@@ -250,20 +251,20 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 ### `adtp-ftcp-tls` 的伪装
 
-`adtp-ftcp-tls` 让 Fake-TCP 连接在首包审查和主动探测看来是正常的 Chrome TLS 1.3 连接．服务端只支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，显式配置其他模式会报错）；客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．`cipher` 不能为 `none`，客户端必填 [`sni`](#ke-hu-duan-pei-zhi) 和 `psk`，服务端必填 [`target`](#fu-wu-duan-pei-zhi) 和 `psks`，且不支持 `tfo` 和 `allow-udp-fallback`．
+`adtp-ftcp-tls` 让 Fake-TCP 连接在首包审查和主动探测看来是正常的 Chrome TLS 1.3 连接．服务端只支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，显式配置其他模式会报错）；客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．`cipher` 不能为 `none`，客户端必填 [`sni`](#ke-hu-duan-pei-zhi) 和 `psk`，服务端必填 `psks` 且 [`target` 与 `http-target`](#fu-wu-duan-pei-zhi) 必须二选一，不支持 `tfo` 和 `allow-udp-fallback`．
 
 #### 握手、探测与内核接管
 
 1. **Chrome TLS 1.3 握手**：三次握手完成后，客户端用与 DirTLS 同一份 Chrome 指纹代码构造一条 TLS 1.3 `ClientHello` 记录．ADTP 的 `CLIENT_HELLO` 经 PSK 派生的密钥和 ChaCha20-Poly1305 加密后放入 GREASE ECH（`0xfe0d`）扩展负载，总长度和 ECH 负载长度（`144 / 176 / 208 / 240` 字节）都取自真实 Chrome 会出现的值；完整的 `ClientHello` 头与公钥扩展作为 AEAD 关联数据绑定．同时 `key_share` 中的 `X25519MLKEM768`（`0x11ec`）执行真正的混合后量子密钥交换，生成的 64 字节共享密钥与内层 ADTP 密钥一起混入会话密钥派生．握手段在客户端按对端通告的 MSS 固定切分，一旦丢段或乱序，重传严格复用原 TCP 序号与原字节．
-2. **零字节损失的陌生连接转发**：服务端的内核 TCP 监听器完成三次握手后，先以 `MSG_PEEK` 检查首条记录而不消费接收缓冲区字节．凡非 TLS、迟迟收不齐握手、AEAD 标签不匹配、时钟偏差超出 `replay-window-ms` 或命中防重放缓存的连接，都从第 0 字节起原样转发给服务端配置的 `target`（绝不由客户端的 `sni` 决定，且拒绝指向监听端口自身的循环）．主动探测者看到的是 `target` 网站的真实证书和回应．并发转发上限为 512 条，空闲超时 60 秒，最长存活 300 秒；满额时新陌生连接立即关闭，不会挂起或做昂贵密码学运算．
-3. **目标站记录长度探测与缓存**：服务端定期向 `target` 发起一次真实的 Chrome TLS 1.3 握手，实测 `ServerHello` 之后、等待客户端 `Finished` 之前服务端发出的 `0x17` 握手记录个数与各条长度，并缓存 15 分钟（探测失败时退避 30 秒）．在首次探测尚未完成或探测失败时，服务端不阻塞握手，回退为发送单条 `2048` 字节的 `0x17` 加密握手记录．
+2. **零字节损失的陌生连接转发**：服务端的内核 TCP 监听器完成三次握手后，先以 `MSG_PEEK` 检查首条记录而不消费接收缓冲区字节．凡非 TLS、迟迟收不齐握手、AEAD 标签不匹配、时钟偏差超出 `replay-window-ms` 或命中防重放缓存的连接，都从第 0 字节起交由服务端配置的 `target`（原样转发到该 TLS 1.3 网站）或 `http-target`（用自己的证书完成 TLS 握手并反向代理到普通 HTTP 网站；非 TLS 输入按明文 HTTP 处理），绝不由客户端的 `sni` 决定目标地址，且拒绝指向监听端口自身的循环．并发转发上限为 512 条，空闲超时 60 秒，最长存活 300 秒；满额时新陌生连接立即关闭，不会挂起或做昂贵密码学运算．
+3. **目标站记录长度探测与缓存**：服务端定期按客户端的 `sni` 向 `target` 或 `http-target` 发起一次真实的 Chrome TLS 1.3 握手，实测 `ServerHello` 之后、等待客户端 `Finished` 之前服务端发出的 `0x17` 握手记录个数与各条长度，并缓存 15 分钟（探测失败时退避 30 秒）．在首次探测尚未完成或探测失败时，服务端不阻塞握手，回退为发送单条 `2048` 字节的 `0x17` 加密握手记录．
 4. **内核到用户态 `raw` 接管**：认证通过后，服务端消费 `ClientHello`，按实测记录长度写回 `ServerHello`、`ChangeCipherSpec` 和包含 ADTP `SERVER_HELLO` 的 `0x17` 加密握手记录序列．待内核发送队列全部被对端确认（`TIOCOUTQ == 0`）后，服务端先挂载 `SO_ATTACH_FILTER` 冻结内核入站处理，排空在此期间已到达内核缓冲区的后续记录（如 0-RTT 数据），再开启 `TCP_REPAIR` 读取精确的 `snd_nxt`/`rcv_nxt` 转入用户态收发，并在连接存续期间保留该修复态文件描述符，使内核不再发出 `RST` 或重传．客户端收到服务端航次后回送 `ChangeCipherSpec` 与 `Finished` 记录．
 
 #### 数据面、关闭与无权限回落
 
 - **单层记录封装**：稳态数据阶段满足“一个 ADTP 包 = 一条 TLS 1.3 `0x17` 记录 ≤ 一个 TCP 段”．5 字节记录头 `0x17 0x03 0x03 || u16 len` 取代 `adtp-ftcp` 的 2 字节长度头，多出的 3 字节计入 MTU，一条记录不会跨两个 TCP 段．载荷只由 ADTP 加密一次，前 6 字节明文 ADTP 基础头用包尾 16 字节认证标签经 `AES-128-ECB` 派生的掩码遮盖．首包数据（0-RTT）默认关闭；显式设 `send-earlydata: true` 时沿用相同的 `EarlyGate` 与防重放规则．
 - **关闭外观**：连接关闭时，发送方先发一条 24 字节的加密 `close_notify` 告警记录（5 字节头加 19 字节密文），紧跟 `FIN|ACK`．
-- **无权限退回 UDP**：缺少所需权限且 [`config.on-unprivileged.adtp-ftcp`](/docs/config/config/#config-on-unprivileged) 设为 `fallback-udp`（或 `fallback-tcp`）时，`adtp-ftcp-tls` 节点会自动改写为 `adtp-udp`（或 `tcp`）并移除 `sni`、`target` 等专有字段以保证正常启动，打印警告，并**失去 TLS 1.3 线上伪装**（服务端同时失去向 `target` 的转发）．
+- **无权限退回 UDP**：缺少所需权限且 [`config.on-unprivileged.adtp-ftcp`](/docs/config/config/#config-on-unprivileged) 设为 `fallback-udp`（或 `fallback-tcp`）时，`adtp-ftcp-tls` 节点会自动改写为 `adtp-udp`（或 `tcp`）并移除 `sni`、`target`、`http-target` 等专有字段以保证正常启动，打印警告，并**失去 TLS 1.3 线上伪装**（服务端同时失去向 `target` 或 `http-target` 的伪装回应）．
 
 #### 限制与适用场景
 

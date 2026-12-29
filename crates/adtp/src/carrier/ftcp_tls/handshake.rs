@@ -37,6 +37,8 @@ pub(crate) const DEFAULT_TARGET_RECORD_LENS: [u16; 1] = [2048];
 
 const HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const HANDSHAKE_SERVER_HELLO: u8 = 0x02;
+const EXT_SERVER_NAME: u16 = 0x0000;
+const SNI_HOST_NAME_TYPE: u8 = 0x00;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_GREASE_ECH: u16 = 0xfe0d;
@@ -121,6 +123,7 @@ pub(crate) struct VerifiedClientHello {
     pub(crate) psk: [u8; 32],
     /// Total outer TLS record byte length (`5 + handshake_len`) to consume from the kernel socket.
     pub(crate) record_len: usize,
+    pub(crate) sni: Option<String>,
     pub(crate) client_random: [u8; 32],
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suite: u16,
@@ -304,6 +307,7 @@ impl EchKeyRing {
                 psk_index: idx,
                 psk: entry.psk,
                 record_len,
+                sni: parsed.sni.map(str::to_owned),
                 client_random: parsed.client_random,
                 session_id: parsed.session_id.to_vec(),
                 cipher_suite: parsed.cipher_suite,
@@ -318,6 +322,7 @@ impl EchKeyRing {
 }
 
 struct ParsedClientHello<'a> {
+    sni: Option<&'a str>,
     client_random: [u8; 32],
     session_id: &'a [u8],
     cipher_suite: u16,
@@ -392,6 +397,7 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
         return None;
     }
 
+    let mut sni: Option<&str> = None;
     let mut has_tls13 = false;
     let mut hybrid_share: Option<&[u8]> = None;
     let mut ech_slot: Option<Range<usize>> = None;
@@ -402,6 +408,21 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
         let ext_start = pos;
         let ext_body = take_slice(hello, &mut pos, ext_len)?;
         match kind {
+            EXT_SERVER_NAME => {
+                let mut p = 0;
+                let list_len = usize::from(take_u16(ext_body, &mut p)?);
+                if list_len + 2 != ext_body.len() {
+                    return None;
+                }
+                while p < ext_body.len() {
+                    let name_type = take_u8(ext_body, &mut p)?;
+                    let name_len = usize::from(take_u16(ext_body, &mut p)?);
+                    let name_bytes = take_slice(ext_body, &mut p, name_len)?;
+                    if name_type == SNI_HOST_NAME_TYPE && !name_bytes.is_empty() && sni.is_none() {
+                        sni = std::str::from_utf8(name_bytes).ok();
+                    }
+                }
+            }
             EXT_SUPPORTED_VERSIONS => {
                 let mut p = 0;
                 let list_len = usize::from(take_u8(ext_body, &mut p)?);
@@ -460,6 +481,7 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
     let (mlkem_ek, x25519_slice) = hybrid.split_at(MLKEM768_EK_LEN);
     let x25519_pk: [u8; 32] = x25519_slice.try_into().ok()?;
     Some(ParsedClientHello {
+        sni,
         client_random,
         session_id,
         cipher_suite,

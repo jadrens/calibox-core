@@ -1161,3 +1161,24 @@ async fn oversized_padding_scheme_from_server_closes_session_without_applying() 
         srv.abort();
     }
 }
+
+#[test]
+fn contradictory_settings_are_rejected() {
+    use serde_json::json;
+    let (mut server_tls, ca_pem) = generate_self_signed();
+    let ca: Vec<_> = ca_pem.lines().map(str::to_owned).collect();
+    let outbound = |password: &str, tls: serde_json::Value| {
+        let config = json!({"server": "127.0.0.1", "port": 443, "password": password, "tls": tls});
+        Outbound::new(serde_json::from_value(config).unwrap()).map(drop)
+    };
+    outbound("secret", json!({"ca": ca})).unwrap();
+    assert!(outbound("", json!({"ca": ca})).is_err());
+    assert!(outbound("secret", json!({"ca": ca, "ca-file": "ca.pem"})).is_err());
+    assert!(outbound("secret", json!({"ca": ca, "disable-cert-verify": true})).is_err());
+
+    server_tls.client_ca = Some(ca);
+    crate::tls::build_server_config(&server_tls).unwrap();
+    server_tls.client_ca_file = Some("ca.pem".into());
+    let error = crate::tls::build_server_config(&server_tls).unwrap_err();
+    assert!(error.to_string().contains("mutually exclusive"));
+}

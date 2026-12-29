@@ -998,6 +998,18 @@ async fn fixed_masquerade_serves_several_requests() -> Result<()> {
 }
 
 #[tokio::test]
+async fn fixed_masquerade_is_empty_without_content() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let masquerade = json!({"type": "masque", "config": {"type": "string"}});
+    let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
+    let browser = Browser::open(&fixture).await?;
+    let (response, body) = browser.fetch(get("/"), b"").await?;
+    assert_eq!(response.status(), 200);
+    assert!(body.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> Result<()> {
     use calibox_transport::udp::{Association, Datagram};
     use std::collections::HashMap;

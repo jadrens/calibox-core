@@ -1479,3 +1479,165 @@ fn ftcp_tls_survives_five_percent_packet_loss_without_rst_or_socket_leak() {
         },
     );
 }
+
+#[test]
+fn ftcp_tls_http_target_serves_own_cert_and_http_origin_and_releases_cover_port() {
+    if !namespaced("ftcp_tls_http_target_serves_own_cert_and_http_origin_and_releases_cover_port") {
+        return;
+    }
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["own-cover.example".to_owned()]).unwrap();
+    let trust_cert = certified.cert.der().clone();
+    let cert_lines: Vec<String> = certified.cert.pem().lines().map(str::to_owned).collect();
+    let key_lines: Vec<String> = certified
+        .signing_key
+        .serialize_pem()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+
+    let wire = Arc::new(Wire::default());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (released_tx, released_rx) = tokio::sync::oneshot::channel::<()>();
+
+    joined(
+        &wire.clone(),
+        move |ready| async move {
+            // Plain HTTP/1.1 origin server on 127.0.0.1 in the server netns.
+            let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let origin_task = tokio::spawn(async move {
+                while let Ok((mut s, _)) = origin.accept().await {
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        let mut b = [0u8; 1024];
+                        loop {
+                            let Ok(n) = s.read(&mut b).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            req.extend_from_slice(&b[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&req);
+                        let host = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("host: ").or(l.strip_prefix("Host: ")))
+                            .unwrap_or("")
+                            .trim();
+                        let body = format!("http-target-ok|{host}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let server_cfg = ServerConfig {
+                listen_addr: "0.0.0.0:4433".parse().unwrap(),
+                carrier: CarrierKind::FtcpTls,
+                ftcp_mode: FtcpMode::Raw.into(),
+                psks: vec![[0x5a; 32]],
+                cipher: CipherSuite::ChaCha20Poly1305,
+                http_target: Some(crate::config::HttpTargetConfig {
+                    dest: Some(origin_addr.to_string()),
+                    host: Some("plain-origin.local".into()),
+                    cert: Some(cert_lines),
+                    key: Some(key_lines),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let listener = AdtpListener::bind(server_cfg).await.unwrap();
+            let cover_addr = listener.cover_local_addr().expect("cover listener bound");
+            let _ = ready.send(());
+
+            let accept_loop = tokio::spawn(async move {
+                while let Ok(conn) = listener.accept().await {
+                    tokio::spawn(async move {
+                        while let Ok(stream) = conn.accept_stream().await {
+                            tokio::spawn(async move {
+                                let (mut r, mut w) = tokio::io::split(stream);
+                                let _ = tokio::io::copy(&mut r, &mut w).await;
+                                let _ = w.shutdown().await;
+                            });
+                        }
+                    });
+                }
+            });
+
+            done_rx.await.unwrap();
+            accept_loop.abort();
+            let _ = accept_loop.await;
+            origin_task.abort();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if std::net::TcpListener::bind(cover_addr).is_ok() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cover TCP port {cover_addr} was not released"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = released_tx.send(());
+        },
+        async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // 1. Stranger TLS 1.3 client verifies `own-cover.example` cert and gets HTTP origin reply.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(trust_cert).unwrap();
+                let tls_cli = Arc::new(
+                    rustls::ClientConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+                );
+                let sni = rustls::pki_types::ServerName::try_from("own-cover.example")
+                    .unwrap()
+                    .to_owned();
+                let tcp = TcpStream::connect("10.77.0.2:4433").unwrap();
+                let conn = rustls::ClientConnection::new(tls_cli, sni).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                stream
+                    .write_all(b"GET /hello HTTP/1.1\r\nHost: own-cover.example\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                let _ = tx.send(reply);
+            });
+            let reply = rx.await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+            assert!(
+                reply.ends_with("http-target-ok|plain-origin.local"),
+                "{reply}"
+            );
+
+            // 2. Genuine ADTP client transfers data on the exact same port without RSTs.
+            let mut cli = tls_client_cfg(FtcpMode::Raw, "10.77.0.2:4433", AdtpMode::Fec);
+            cli.sni = Some("own-cover.example".into());
+            let pool = AdtpClientPool::new(cli).unwrap();
+            let conn = pool.get_connection().await.unwrap();
+            echo(&pool, 256 * 1024, 77).await;
+            conn.close(0, "done");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(pool);
+            assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+
+            let _ = done_tx.send(());
+            released_rx.await.unwrap();
+        },
+    );
+}

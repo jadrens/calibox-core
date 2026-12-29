@@ -182,6 +182,16 @@ fn is_unix_endpoint(raw: &str) -> bool {
     t.starts_with('/') || t.to_ascii_lowercase().starts_with("unix:")
 }
 
+fn http_target_uses_local_files_or_sockets(http: &Map<String, Value>) -> bool {
+    let local_dest = get_canon(http, "dest")
+        .and_then(Value::as_str)
+        .is_some_and(is_unix_endpoint);
+    let files = ["cert-file", "key-file"]
+        .iter()
+        .any(|k| get_canon(http, k).is_some());
+    local_dest || files
+}
+
 fn extract_balanced_rule_group(input: &str) -> Option<(&str, &str)> {
     let input = input.trim_start();
     if !input.starts_with('(') {
@@ -429,6 +439,24 @@ fn sanitize_node_section(
             }
         }
 
+        if node_kind == "tsubasa" {
+            if is_inbound {
+                if get_canon(obj, "http-target")
+                    .and_then(Value::as_object)
+                    .is_some_and(http_target_uses_local_files_or_sockets)
+                {
+                    return drop_node(format!(
+                        "subscription: {section} {label:?}: dropped tsubasa inbound whose http-target uses local files or sockets"
+                    ));
+                }
+            } else {
+                for k in remove_canon_keys(obj, &["http-target"]) {
+                    warnings.push(format!("subscription: {section} {label:?}: removed {k}"));
+                    changed = true;
+                }
+            }
+        }
+
         let mut tls_depleted = false;
         for (k, v) in obj.iter_mut() {
             if canon_key(k) == "tls"
@@ -640,13 +668,7 @@ fn sanitize_node_section(
                                         .and_then(|ext| get_canon(ext, "http-target"))
                                         .and_then(Value::as_object)
                                     {
-                                        let local_dest = get_canon(http, "dest")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(is_unix_endpoint);
-                                        let files = ["cert-file", "key-file"]
-                                            .iter()
-                                            .any(|k| get_canon(http, k).is_some());
-                                        if local_dest || files {
+                                        if http_target_uses_local_files_or_sockets(http) {
                                             drop_reason = Some(format!(
                                                 "subscription: {section} {label:?}: dropped REALITY inbound whose http-target uses local files or sockets"
                                             ));
@@ -674,6 +696,25 @@ fn sanitize_node_section(
                                 }
                             }
                             _ => {
+                                if tr_type.starts_with("adtp-") {
+                                    if is_inbound {
+                                        if get_canon(cfg, "http-target")
+                                            .and_then(Value::as_object)
+                                            .is_some_and(http_target_uses_local_files_or_sockets)
+                                        {
+                                            drop_reason = Some(format!(
+                                                "subscription: {section} {label:?}: dropped ADTP inbound whose http-target uses local files or sockets"
+                                            ));
+                                        }
+                                    } else {
+                                        for hk in remove_canon_keys(cfg, &["http-target"]) {
+                                            warnings.push(format!(
+                                                "subscription: {section} {label:?}: removed transport.config.{hk}"
+                                            ));
+                                            changed = true;
+                                        }
+                                    }
+                                }
                                 for tk in remove_canon_keys(cfg, TLS_FILE_KEYS) {
                                     warnings.push(format!(
                                         "subscription: {section} {label:?}: removed transport.config.{tk}"
@@ -1525,6 +1566,54 @@ inbounds:
         private-key: "inline-x25519-private-key"
         ext:
           http_target: { dest: 127.0.0.1:8080, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
+  - name: adtp-http-target-files
+    type: vless
+    listen: 127.0.0.1:8446
+    users:
+      - uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-udp-quic
+      config:
+        cipher: auto
+        http-target: { dest: 127.0.0.1:8080, cert-file: /etc/ssl/c.crt, key-file: /etc/ssl/c.key }
+  - name: adtp-http-target-unix
+    type: vless
+    listen: 127.0.0.1:8447
+    users:
+      - uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        http-target: { dest: /var/run/site.sock, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
+  - name: adtp-http-target-inline
+    type: vless
+    listen: 127.0.0.1:8448
+    users:
+      - uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-udp-quic
+      config:
+        cipher: auto
+        http-target: { dest: 127.0.0.1:8080, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
+  - name: tsubasa-http-target-files
+    type: tsubasa
+    listen: 127.0.0.1:8449
+    password: secret
+    look: quic
+    http-target: { dest: 127.0.0.1:8080, cert-file: /etc/ssl/c.crt, key-file: /etc/ssl/c.key }
+  - name: tsubasa-http-target-unix
+    type: tsubasa
+    listen: 127.0.0.1:8450
+    password: secret
+    look: quic
+    http-target: { dest: unix:/var/run/site.sock, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
+  - name: tsubasa-http-target-inline
+    type: tsubasa
+    listen: 127.0.0.1:8451
+    password: secret
+    look: quic
+    http-target: { dest: 127.0.0.1:8080, cert: ["-----BEGIN CERTIFICATE-----"], key: ["-----BEGIN PRIVATE KEY-----"] }
 outbounds:
   - name: ext-sip003
     type: ss
@@ -1607,7 +1696,16 @@ route:
 
         let inbounds = root["inbounds"].as_array().unwrap();
         let names: Vec<&str> = inbounds.iter().filter_map(|i| i["name"].as_str()).collect();
-        assert_eq!(names, ["mixed-in", "reality-in", "http-target-inline"]);
+        assert_eq!(
+            names,
+            [
+                "mixed-in",
+                "reality-in",
+                "http-target-inline",
+                "adtp-http-target-inline",
+                "tsubasa-http-target-inline",
+            ]
+        );
         let reality_in = inbounds.iter().find(|i| i["name"] == "reality-in").unwrap();
         assert_eq!(
             reality_in["transport"]["config"]["private-key"],

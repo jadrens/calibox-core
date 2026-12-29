@@ -78,7 +78,7 @@ LFP 服务端．直连的 IP 数据包由内核转发，LFP 自己不终结 TCP 
 
 传输方式及其参数．必填．支持 `reality`、`tls`、`ws`、`wss`、`xhttp`、`tcp` 和所有 `adtp-*`，写法与 [VLESS 入站](/docs/config/inbounds/vless/#transport)相同．
 
-- `reality` 不能设置 `flow` 和 `ext`，它们只用于 VLESS．
+- `reality` 不能设置 `flow` 和 `ext`（它们只用于 VLESS）；`adtp-udp-quic` 和 `adtp-ftcp-tls` 支持 `transport.config.http-target`．
 - LFP 自身不加密．`tcp` 和 `ws` 只应放在可信网络或加密的反向代理之后．
 
 **`pool`**: `字符串列表`

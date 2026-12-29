@@ -42,6 +42,7 @@ pub enum Masquerade {
     NotFound,
     #[serde(rename = "string")]
     Text {
+        #[serde(default)]
         content: String,
         #[serde(default)]
         headers: BTreeMap<String, String>,

@@ -145,7 +145,7 @@ impl Inbound {
         }
         let mut seen = std::collections::HashSet::new();
         for (i, u) in self.users.iter().enumerate() {
-            if u.password.is_empty() {
+            if u.password.trim().is_empty() {
                 bail!("anytls inbound user {i} has empty password");
             }
             if !seen.insert(u.password.as_str()) {

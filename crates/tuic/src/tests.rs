@@ -819,3 +819,57 @@ async fn unknown_user_and_wrong_password_close_with_identical_code_and_reason() 
     server_task.abort();
     Ok(())
 }
+
+#[test]
+fn unusable_settings_are_rejected() {
+    use serde_json::json;
+    let (cert, key) = generate_self_signed();
+    let uuid = Uuid::new_v4().to_string();
+    let limits = [
+        json!({"idle-timeout": 0}),
+        json!({"max-concurrent-streams": 0}),
+        json!({"stream-receive-window": 0}),
+        json!({"connection-receive-window": 0}),
+    ];
+
+    let proxy = |extra: &serde_json::Value| {
+        let mut value = json!({"server": "127.0.0.1", "port": 443, "uuid": uuid});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        anyhow::Ok(crate::Outbound::new(serde_json::from_value(value)?).map(drop)?)
+    };
+    proxy(&json!({})).unwrap();
+    proxy(&json!({"tls": {"ca": cert}})).unwrap();
+    proxy(&json!({"tls": {"disable-cert-verify": true}})).unwrap();
+    for bad in limits.iter().chain(&[
+        json!({"password": ""}),
+        json!({"tls": {"ca": cert, "disable-cert-verify": true}}),
+        json!({"tls": {"ca": cert, "ca-file": "ca.pem"}}),
+    ]) {
+        assert!(proxy(bad).is_err(), "{bad}");
+    }
+
+    let inbound = |extra: &serde_json::Value| {
+        let mut value = json!({
+            "users": [{"uuid": uuid}],
+            "tls": {"certs": [{"cert": cert, "key": key}]},
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<Inbound>(value)?.check()
+    };
+    inbound(&json!({})).unwrap();
+    for bad in limits.iter().chain(&[
+        json!({"users": [{"uuid": uuid, "password": ""}]}),
+        json!({"tls": {
+            "certs": [{"cert": cert, "key": key}],
+            "client-ca": cert, "client-ca-file": "ca.pem",
+        }}),
+    ]) {
+        assert!(inbound(bad).is_err(), "{bad}");
+    }
+}

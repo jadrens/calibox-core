@@ -100,7 +100,7 @@ TUIC v5 出站，基于 QUIC．不支持使用 token 认证的 TUIC v4．协议�
 
 **`password`**: `string`
 
-用户的密码．可选，默认为空．
+用户的密码．可选，没有密码时省略此项，不能填写空字符串．
 
 **`user`**: `string` | `object`
 
@@ -143,7 +143,7 @@ QUIC 拥塞控制算法．可选值为 `cubic`、`bbr` 和 `new_reno`，默认�
 
 **`idle-timeout`**: `integer` | `string`
 
-连接空闲多久后关闭．默认为 `30s`．
+连接空闲多久后关闭．默认为 `30s`，不能小于 `1s`．
 
 **`keep-alive-period`**: `integer` | `string`
 
@@ -151,11 +151,11 @@ QUIC 传输层保活间隔．可选，省略或设为 `0` 时关闭．整数表�
 
 **`stream-receive-window` / `connection-receive-window`**: `integer` | `string`
 
-单个流和整个连接的接收窗口．默认为 `8MiB` 和 `20MiB`．可以填写字节数，也可以写成 `8MiB`．
+单个流和整个连接的接收窗口．默认为 `8MiB` 和 `20MiB`．可以填写字节数，也可以写成 `8MiB`．不能为 `0`．
 
 **`max-concurrent-streams`**: `integer`
 
-对端可以同时打开的流数．默认为 `1024`．
+对端可以同时打开的流数．默认为 `1024`，不能为 `0`．
 
 **`initial-packet-size`**: `integer`
 

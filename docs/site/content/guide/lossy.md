@@ -157,6 +157,45 @@ route:
 
 `transport: auto` 需要服务端同时放行 TCP 和 UDP `443`．全部参数见 [Tsubasa 出站](/docs/config/outbounds/tsubasa/)．
 
+## 用自己的域名和证书
+
+如果服务器有自己的域名和证书，后面跑着一个普通 HTTP 网站（例如本机的 `127.0.0.1:8080`），在服务端把 `target` 或 `look-site` 换成 `http-target`，陌生人访问 `443` 端口时就会看到你自己的证书和网站内容，网站本身不需要配置 TLS 或 HTTP/3．
+
+ADTP 服务端（`adtp-udp-quic` 或 `adtp-ftcp-tls`）：
+
+```yaml
+    transport:
+      type: adtp-udp-quic
+      config:
+        psks: ['<PSK>']
+        cipher: auto
+        http-target:
+          dest: '127.0.0.1:8080'
+          cert-file: /etc/ssl/site.crt
+          key-file: /etc/ssl/site.key
+        mode: fec
+```
+
+客户端只需把 `sni` 填成证书对应的域名（例如 `sni: site.example.org`）．
+
+tsubasa 服务端（`look: quic` 或 `look: tls`）：
+
+```yaml
+inbounds:
+  - name: tsubasa-in
+    type: tsubasa
+    listen: '0.0.0.0:443'
+    password: '<口令>'
+    transport: auto
+    look: quic
+    http-target:
+      dest: '127.0.0.1:8080'
+      cert-file: /etc/ssl/site.crt
+      key-file: /etc/ssl/site.key
+```
+
+客户端把 `look-name` 填成证书对应的域名（例如 `look-name: site.example.org`）．`transport: auto` 时，陌生人无论用 UDP（HTTP/3）还是 TCP（TLS）访问 `443` 端口都能打开该网站．
+
 ## 自动选择
 
 线路时好时坏时，把几个节点放进一个组，由 Calibox 使用延迟最低的：

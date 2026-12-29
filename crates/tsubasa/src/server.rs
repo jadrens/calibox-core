@@ -230,6 +230,7 @@ struct VisitorRelay {
     cache_ttl: Duration,
     visits: Arc<Semaphore>,
     idle_timeout: Duration,
+    shutdown: CancellationToken,
 }
 
 struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
@@ -385,6 +386,20 @@ impl VisitorRelay {
             cache_ttl,
             visits: Arc::new(Semaphore::new(MAX_VISITS)),
             idle_timeout,
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.cancel();
+        let relays: Vec<Arc<ProbeRelay>> = self
+            .probe_relays
+            .write()
+            .drain()
+            .map(|(_, pr)| pr)
+            .collect();
+        for pr in relays {
+            pr.shutdown();
         }
     }
 
@@ -536,6 +551,18 @@ impl VisitorRelay {
     }
 
     async fn handle_doubt(
+        self: Arc<Self>,
+        known: CancellationToken,
+        from: SocketAddr,
+        give: GiveFn,
+    ) {
+        let stop = self.shutdown.clone();
+        let _ = stop
+            .run_until_cancelled(self.handle_doubt_inner(known, from, give))
+            .await;
+    }
+
+    async fn handle_doubt_inner(
         self: Arc<Self>,
         known: CancellationToken,
         from: SocketAddr,
@@ -1113,11 +1140,14 @@ struct ServerState {
 
 struct ServerGuard {
     stream_conns: StreamMap,
+    doubt_cell: Arc<RwLock<Option<DoubtHandler>>>,
+    state: Option<Arc<ServerState>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        *self.doubt_cell.write() = None;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -1129,6 +1159,11 @@ impl Drop for ServerGuard {
             .collect();
         for conn in conns {
             conn.close();
+        }
+        if let Some(state) = self.state.take() {
+            state.visitor_relay.shutdown();
+            state.sessions.write().clear();
+            state.stream_conns.write().clear();
         }
     }
 }
@@ -1152,6 +1187,8 @@ async fn run(
     let stream_conns: StreamMap = Arc::new(RwLock::new(HashMap::new()));
     let mut guard = ServerGuard {
         stream_conns: Arc::clone(&stream_conns),
+        doubt_cell: Arc::clone(&doubt_cell),
+        state: None,
         tasks: Vec::new(),
     };
 
@@ -1246,6 +1283,7 @@ async fn run(
         declared_ports: ports,
         base_sizing,
     });
+    guard.state = Some(Arc::clone(&state));
 
     for sock in sockets {
         let st = Arc::clone(&state);

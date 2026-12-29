@@ -84,7 +84,7 @@ Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. A field that b
 
 ### `type: adtp-ftcp-tls`
 
-Fake-TCP that looks like a browser visiting a TLS 1.3 site, relaying unauthenticated or non-TLS connections unchanged from byte 0 to [`target`](#target). See [The disguise of `adtp-ftcp-tls`](/docs/protocols/adtp/#the-disguise-of-adtp-ftcp-tls) for how it works and its limits.
+Fake-TCP that looks like a browser visiting a TLS 1.3 site, handing unauthenticated or non-TLS connections to [`target`](#target) or [`http-target`](#http-target). See [The disguise of `adtp-ftcp-tls`](/docs/protocols/adtp/#the-disguise-of-adtp-ftcp-tls) for how it works and its limits.
 
 ```yaml typical
 transport:
@@ -96,4 +96,4 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-server -->
 ```
 
-Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`target`](#target) and [`ftcp-mode`](#ftcp-mode). `psks` and `target` are required, `cipher` must not be `none`, servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode is rejected), and neither `tfo` nor `allow-udp-fallback` is supported. Use a different PSK on every server.
+Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`target`](#target) (or [`http-target`](#http-target)) and [`ftcp-mode`](#ftcp-mode). `psks` is required, either `target` or `http-target` is required, `cipher` must not be `none`, servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode is rejected), and neither `tfo` nor `allow-udp-fallback` is supported. Use a different PSK on every server.

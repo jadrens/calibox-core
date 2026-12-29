@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Builds one target and puts its release files in dist/, in two editions: the normal one, and one
 # with tsubasa, which must not be used commercially and has -noncommercial in its name. See NOTICE.
-#   tools/release/build.sh <linux|windows|android>-<x86_64|arm64>
+#   tools/release/build.sh <linux|windows|android>-<x86_64|arm64> [standard|noncommercial]
+# Without an edition it builds both.
 # Linux and Windows build on a machine of the same system and processor, Android on Linux x86-64.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 target=${1:?target, such as linux-x86_64}
 system=${target%%-*} arch=${target#*-}
+editions=(standard noncommercial)
+case ${2:-} in
+  '') ;;
+  standard | noncommercial) editions=("$2") ;;
+  *) echo "unknown edition $2" >&2; exit 1 ;;
+esac
 case $arch in
   x86_64) cpu=x86_64 deb=amd64 ;;
   arm64) cpu=aarch64 deb=arm64 ;;
@@ -55,7 +62,7 @@ case $system in
       export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$(gcc -print-libgcc-file-name)"
     fi
     binary=$output/$triple/release/calibox-core
-    for edition in standard noncommercial; do
+    for edition in "${editions[@]}"; do
       edition "$edition"
       build
       if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
@@ -98,7 +105,7 @@ PY
     printf 'ifneq ($(findstring luajit-build/src,$(CURDIR)),)\n.DEFAULT_GOAL := libluajit.a\nendif\n' > "$stage/luajit.mk"
     export MAKEFILES=$stage/luajit.mk
     export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$("$clang" --print-libgcc-file-name)"
-    for edition in standard noncommercial; do
+    for edition in "${editions[@]}"; do
       edition "$edition"
       build
       "$bin/llvm-strip" -o "$stage/calibox-core" "$output/$triple/release/calibox-core"
@@ -111,7 +118,7 @@ PY
     if cl=$(command -v cl.exe); then PATH=$(dirname "$cl"):$PATH; fi
     # Windows does not come with the runtime library of Visual C++, so it goes into the program.
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
-    for edition in standard noncommercial; do
+    for edition in "${editions[@]}"; do
       edition "$edition"
       build
       python tools/package-windows.py --arch "$arch" "${features[@]/--features/--with}" \

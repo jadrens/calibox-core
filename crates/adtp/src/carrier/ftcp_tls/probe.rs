@@ -7,6 +7,7 @@
 //! [`PROBE_CACHE_TTL`]. Before the first probe completes (or while `target` is unreachable),
 //! [`DEFAULT_TARGET_RECORD_LENS`] (`[2048]`) is returned without blocking handshakes.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,11 +38,20 @@ const PROBE_OVERALL_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_FLIGHT_QUIET: Duration = Duration::from_millis(200);
 const MAX_PROBE_RECORDS: usize = 16;
 const MAX_PROBE_BUF: usize = 64 * 1024;
+/// Maximum distinct client SNI profiles cached per listener, matching `quic/shape.rs`.
+const MAX_CACHED_NAMES: usize = 32;
+/// Fallback SNI used only when probing an IP target without a client SNI hint.
+const FALLBACK_PROBE_SNI: &str = "www.example.com";
+
+struct SniEntry {
+    lens: Option<Arc<[u16]>>,
+    refresh_after: Option<Instant>,
+    in_flight: bool,
+}
 
 struct ProbeCache {
     lens: Arc<[u16]>,
-    refresh_after: Option<Instant>,
-    in_flight: bool,
+    by_sni: HashMap<String, SniEntry>,
 }
 
 /// Measures and caches `target`'s post-`ServerHello` TLS 1.3 encrypted record lengths.
@@ -60,8 +70,7 @@ impl TargetRecordProber {
             bind,
             cache: std::sync::Mutex::new(ProbeCache {
                 lens: Arc::from(DEFAULT_TARGET_RECORD_LENS.as_slice()),
-                refresh_after: None,
-                in_flight: false,
+                by_sni: HashMap::new(),
             }),
         })
     }
@@ -70,23 +79,57 @@ impl TargetRecordProber {
         &self.target
     }
 
-    /// Returns the currently cached record-length profile (falling back to `[2048]` before the
-    /// first probe succeeds) and triggers an asynchronous background refresh whenever expired.
+    fn effective_sni<'a>(&'a self, client_sni: Option<&'a str>) -> &'a str {
+        if let Some(sni) = client_sni.map(str::trim).filter(|s| !s.is_empty()) {
+            return sni;
+        }
+        if self.target.host().parse::<IpAddr>().is_ok() {
+            FALLBACK_PROBE_SNI
+        } else {
+            self.target.host()
+        }
+    }
+
+    /// Returns the cached record-length profile using the target's default SNI and triggers a
+    /// background refresh whenever expired.
     pub(crate) fn current_or_trigger(self: &Arc<Self>) -> Arc<[u16]> {
+        self.current_or_trigger_for(None)
+    }
+
+    /// Returns the cached record-length profile for `client_sni` (falling back to any already
+    /// measured profile or `[2048]` before completion) and triggers a background refresh using
+    /// `client_sni` whenever expired.
+    pub(crate) fn current_or_trigger_for(self: &Arc<Self>, client_sni: Option<&str>) -> Arc<[u16]> {
+        let sni = self.effective_sni(client_sni).to_owned();
         let now = Instant::now();
         let (lens, should_spawn) = {
             let mut guard = self.cache.lock().unwrap();
-            let due = guard.refresh_after.is_none_or(|at| now >= at);
-            let spawn = due && !guard.in_flight;
-            if spawn {
-                guard.in_flight = true;
+            let fallback = Arc::clone(&guard.lens);
+            if !guard.by_sni.contains_key(&sni) && guard.by_sni.len() >= MAX_CACHED_NAMES {
+                guard
+                    .by_sni
+                    .retain(|_, e| e.in_flight || e.refresh_after.is_some_and(|at| at > now));
+                if guard.by_sni.len() >= MAX_CACHED_NAMES {
+                    return fallback;
+                }
             }
-            (Arc::clone(&guard.lens), spawn)
+            let entry = guard.by_sni.entry(sni.clone()).or_insert(SniEntry {
+                lens: None,
+                refresh_after: None,
+                in_flight: false,
+            });
+            let due = entry.refresh_after.is_none_or(|at| now >= at);
+            let spawn = due && !entry.in_flight;
+            if spawn {
+                entry.in_flight = true;
+            }
+            let chosen = entry.lens.as_ref().map_or(fallback, Arc::clone);
+            (chosen, spawn)
         };
         if should_spawn {
             let this = Arc::clone(self);
             tokio::spawn(async move {
-                this.run_probe().await;
+                this.run_probe(&sni).await;
             });
         }
         lens
@@ -95,33 +138,54 @@ impl TargetRecordProber {
     /// Runs one probe immediately and updates the cache, returning the active profile.
     #[cfg(test)]
     pub(crate) async fn probe_now(&self) -> io::Result<Arc<[u16]>> {
-        let measured = probe_target_once(&self.target, self.listen_addr, &self.bind).await?;
+        let sni = self.effective_sni(None).to_owned();
+        self.probe_now_with_sni(&sni).await
+    }
+
+    /// Runs one probe immediately with an explicit client `sni` and updates the cache.
+    #[cfg(test)]
+    pub(crate) async fn probe_now_with_sni(&self, sni: &str) -> io::Result<Arc<[u16]>> {
+        let sni = self.effective_sni(Some(sni));
+        let measured = probe_target_once(&self.target, sni, self.listen_addr, &self.bind).await?;
         let arc: Arc<[u16]> = Arc::from(measured);
         let mut guard = self.cache.lock().unwrap();
         guard.lens = Arc::clone(&arc);
-        guard.refresh_after = Some(Instant::now() + PROBE_CACHE_TTL);
-        guard.in_flight = false;
+        guard.by_sni.insert(
+            sni.to_owned(),
+            SniEntry {
+                lens: Some(Arc::clone(&arc)),
+                refresh_after: Some(Instant::now() + PROBE_CACHE_TTL),
+                in_flight: false,
+            },
+        );
         Ok(arc)
     }
 
-    async fn run_probe(&self) {
-        match probe_target_once(&self.target, self.listen_addr, &self.bind).await {
+    async fn run_probe(&self, sni: &str) {
+        match probe_target_once(&self.target, sni, self.listen_addr, &self.bind).await {
             Ok(measured) => {
+                let arc: Arc<[u16]> = Arc::from(measured);
                 let mut guard = self.cache.lock().unwrap();
-                guard.lens = Arc::from(measured);
-                guard.refresh_after = Some(Instant::now() + PROBE_CACHE_TTL);
-                guard.in_flight = false;
+                guard.lens = Arc::clone(&arc);
+                if let Some(entry) = guard.by_sni.get_mut(sni) {
+                    entry.lens = Some(arc);
+                    entry.refresh_after = Some(Instant::now() + PROBE_CACHE_TTL);
+                    entry.in_flight = false;
+                }
             }
             Err(err) => {
                 tracing::debug!(
                     target_host = self.target.host(),
                     target_port = self.target.port(),
+                    sni,
                     error = %err,
                     "adtp-ftcp-tls target probe failed; keeping cached/fallback record profile"
                 );
                 let mut guard = self.cache.lock().unwrap();
-                guard.refresh_after = Some(Instant::now() + PROBE_RETRY_BACKOFF);
-                guard.in_flight = false;
+                if let Some(entry) = guard.by_sni.get_mut(sni) {
+                    entry.refresh_after = Some(Instant::now() + PROBE_RETRY_BACKOFF);
+                    entry.in_flight = false;
+                }
             }
         }
     }
@@ -194,7 +258,7 @@ async fn connect_one(
     Ok(stream)
 }
 
-fn build_probe_client_hello(target: &Target) -> io::Result<Vec<u8>> {
+fn build_probe_client_hello(sni: &str) -> io::Result<Vec<u8>> {
     let mut client_random = [0u8; 32];
     let mut session_id = [0u8; 32];
     let mut x25519_seed = [0u8; 32];
@@ -219,11 +283,6 @@ fn build_probe_client_hello(target: &Target) -> io::Result<Vec<u8>> {
         .and_then(|ek| ek.key_bytes())
         .map_err(|_| io::Error::other("ML-KEM-768 probe ek serialize failed"))?;
 
-    let sni = if target.host().parse::<IpAddr>().is_ok() {
-        "www.example.com"
-    } else {
-        target.host()
-    };
     let (mut hello, ech_slot) = chrome_client_hello_ech_slot(
         &client_random,
         &session_id,
@@ -248,12 +307,13 @@ fn build_probe_client_hello(target: &Target) -> io::Result<Vec<u8>> {
 
 async fn probe_target_once(
     target: &Target,
+    sni: &str,
     listen_addr: SocketAddr,
     bind: &BindOptions,
 ) -> io::Result<Vec<u16>> {
     let mut stream =
         connect_target_checked(target, listen_addr, bind, PROBE_CONNECT_TIMEOUT).await?;
-    let ch = build_probe_client_hello(target)?;
+    let ch = build_probe_client_hello(sni)?;
     tokio::time::timeout(PROBE_CONNECT_TIMEOUT, stream.write_all(&ch))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "target probe write timed out"))??;
@@ -407,5 +467,46 @@ mod tests {
         assert_eq!(&*measured, &[27u16, 1380, 92]);
         assert_eq!(&*prober.current_or_trigger(), &[27u16, 1380, 92]);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prober_measures_loopback_cover_site_with_client_sni_without_loopback_san() {
+        // Certificate only covers `own-cover.example` (no `127.0.0.1` SAN).
+        let mut names = vec!["own-cover.example".to_owned()];
+        names.extend((0..48).map(|i| format!("sub-{i}.own-cover.example")));
+        let certified = rcgen::generate_simple_self_signed(names).unwrap();
+        let cert_der_len = certified.cert.der().len();
+        let lines = |s: String| s.lines().map(str::to_owned).collect::<Vec<_>>();
+
+        let site = Arc::new(
+            calibox_cover_site::HttpTargetConfig {
+                dest: Some("127.0.0.1:9".into()),
+                cert: Some(lines(certified.cert.pem())),
+                key: Some(lines(certified.signing_key.serialize_pem())),
+                ..Default::default()
+            }
+            .build_with_label(0, "transport.config.http-target")
+            .unwrap(),
+        );
+        let cover = site.listen(calibox_cover_site::ListenMode::Tls).unwrap();
+        let cover_addr = cover.local_addr();
+        let target = Target::parse(&cover_addr.to_string()).unwrap();
+        let other_listen: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let prober = TargetRecordProber::new(target, other_listen, BindOptions::default());
+
+        for sni in ["own-cover.example", "unlisted.example"] {
+            let measured = prober.probe_now_with_sni(sni).await.unwrap();
+            assert!(!measured.is_empty());
+            let total: usize = measured.iter().map(|&n| usize::from(n)).sum();
+            assert!(
+                total > cert_der_len,
+                "measured encrypted handshake {total} smaller than cert {cert_der_len}"
+            );
+            assert_eq!(&*prober.current_or_trigger_for(Some(sni)), &*measured);
+        }
+
+        drop(cover);
+        tokio::task::yield_now().await;
+        assert!(std::net::TcpListener::bind(cover_addr).is_ok());
     }
 }

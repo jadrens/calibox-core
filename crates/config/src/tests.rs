@@ -2177,3 +2177,176 @@ route: ['MATCH,ftcp-tls-out']
         );
     }
 }
+
+#[test]
+fn adtp_and_tsubasa_http_target_paths_and_validation() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    let cfg = parse(
+        r#"
+inbounds:
+  - name: vless-quic
+    type: vless
+    listen: '0.0.0.0:18443'
+    users: [{ uuid: 00000000-0000-0000-0000-000000000001 }]
+    transport:
+      type: adtp-udp-quic
+      config:
+        cipher: auto
+        psks: ['1111111111111111111111111111111111111111111111111111111111111111']
+        http-target: { dest: '127.0.0.1:8080', cert-file: ./quic.crt, key-file: /abs/quic.key }
+  - name: ss-ftcp-tls
+    type: ss
+    listen: '0.0.0.0:18444'
+    cipher: 2022-blake3-aes-128-gcm
+    password: 'pass'
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        psks: ['1111111111111111111111111111111111111111111111111111111111111111']
+        http-target: { dest: 8081, host: site.example, cert-file: certs/tls.crt, key-file: certs/tls.key }
+  - name: tsubasa-quic
+    type: tsubasa
+    listen: '0.0.0.0:18445'
+    password: 'secret'
+    look: quic
+    http-target: { dest: '127.0.0.1:8082', cert-file: ./tsu.crt, key-file: ./tsu.key }
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .expect("valid adtp and tsubasa http-target configs");
+
+    let q_http = &cfg.inbounds[0].node.options["transport"]["config"]["http-target"];
+    assert_eq!(q_http["cert-file"], beside("/etc/calibox", "./quic.crt"));
+    assert_eq!(q_http["key-file"], "/abs/quic.key");
+
+    let s_http = &cfg.inbounds[1].node.options["transport"]["config"]["http-target"];
+    assert_eq!(s_http["cert-file"], beside("/etc/calibox", "certs/tls.crt"));
+    assert_eq!(s_http["key-file"], beside("/etc/calibox", "certs/tls.key"));
+
+    let t_http = &cfg.inbounds[2].node.options["http-target"];
+    assert_eq!(t_http["cert-file"], beside("/etc/calibox", "./tsu.crt"));
+    assert_eq!(t_http["key-file"], beside("/etc/calibox", "./tsu.key"));
+
+    // Mutual exclusion, missing fields, wrong carriers, `look: none`, and client misuse must fail.
+    let bad_yamls = [
+        // ADTP target + http-target mutually exclusive
+        r#"
+inbounds:
+  - name: a
+    type: vless
+    listen: '0.0.0.0:18443'
+    transport:
+      type: adtp-udp-quic
+      config:
+        cipher: auto
+        target: '127.0.0.1:8443'
+        http-target: { dest: '127.0.0.1:8080', cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        // ADTP wrong carrier (`adtp-udp` / `adtp-ftcp`)
+        r#"
+inbounds:
+  - name: a
+    type: vless
+    listen: '0.0.0.0:18443'
+    transport:
+      type: adtp-udp
+      config:
+        http-target: { dest: '127.0.0.1:8080', cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        // ADTP missing dest
+        r#"
+inbounds:
+  - name: a
+    type: vless
+    listen: '0.0.0.0:18443'
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        http-target: { cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        // ADTP missing key
+        r#"
+inbounds:
+  - name: a
+    type: vless
+    listen: '0.0.0.0:18443'
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        http-target: { dest: 8080, cert-file: c.crt }
+route: ['MATCH,DIRECT']
+"#,
+        // ADTP outbound misuse
+        r#"
+inbounds: [{ name: s, type: socks5, listen: '127.0.0.1:1080' }]
+outbounds:
+  - name: o
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-udp-quic
+      config:
+        cipher: auto
+        sni: example.com
+        http-target: { dest: 8080, cert-file: c.crt, key-file: c.key }
+route: ['MATCH,o']
+"#,
+        // tsubasa look-site + http-target mutually exclusive
+        r#"
+inbounds:
+  - name: t
+    type: tsubasa
+    listen: '0.0.0.0:18445'
+    password: pw
+    look: quic
+    look-site: '127.0.0.1:8443'
+    http-target: { dest: 8080, cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        // tsubasa look: none (and omitted look) with http-target
+        r#"
+inbounds:
+  - name: t
+    type: tsubasa
+    listen: '0.0.0.0:18445'
+    password: pw
+    look: none
+    http-target: { dest: 8080, cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        r#"
+inbounds:
+  - name: t
+    type: tsubasa
+    listen: '0.0.0.0:18445'
+    password: pw
+    http-target: { dest: 8080, cert-file: c.crt, key-file: c.key }
+route: ['MATCH,DIRECT']
+"#,
+        // tsubasa outbound misuse
+        r#"
+inbounds: [{ name: s, type: socks5, listen: '127.0.0.1:1080' }]
+outbounds:
+  - name: o
+    type: tsubasa
+    server: 198.51.100.1
+    port: 443
+    password: pw
+    look: quic
+    http-target: { dest: 8080, cert-file: c.crt, key-file: c.key }
+route: ['MATCH,o']
+"#,
+    ];
+    for yaml in bad_yamls {
+        assert!(parse(yaml).is_err(), "expected failure for:\n{yaml}");
+    }
+}

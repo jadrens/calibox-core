@@ -131,6 +131,116 @@ const FTCP_MODE_KEYS: &[(&str, FtcpMode)] = &[
     ("tun-ip", FtcpMode::Tun),
 ];
 
+const HTTP_TARGET_KEYS: &[&str] = &[
+    "dest",
+    "host",
+    "cert-file",
+    "key-file",
+    "cert",
+    "key",
+    "alpn",
+];
+
+fn validate_http_target_value(raw: &Value, label: &str) -> Result<()> {
+    let obj = raw
+        .as_object()
+        .with_context(|| format!("{label} must be a mapping"))?;
+    for key in obj.keys() {
+        ensure!(
+            HTTP_TARGET_KEYS.contains(&key.as_str()),
+            "unknown field '{key}' in {label}"
+        );
+    }
+    let dest_val = obj
+        .get("dest")
+        .filter(|v| !v.is_null())
+        .with_context(|| format!("{label} requires dest"))?;
+    let dest_owned;
+    let dest = match dest_val {
+        Value::String(s) => s.trim(),
+        Value::Number(n) => {
+            let port = n
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .with_context(|| format!("invalid {label}.dest port '{n}'"))?;
+            dest_owned = port.to_string();
+            dest_owned.as_str()
+        }
+        _ => anyhow::bail!("{label}.dest must be a string or port number"),
+    };
+    ensure!(!dest.is_empty(), "{label} requires dest");
+    let valid_dest = if cfg!(unix) && dest.starts_with('/') {
+        true
+    } else if let Ok(port) = dest.parse::<u16>() {
+        port > 0
+    } else if let Some((host, port)) = dest.rsplit_once(':') {
+        let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => !host.is_empty() && !host.contains([':', '[', ']', ' ']),
+        };
+        host_ok && port.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        false
+    };
+    ensure!(valid_dest, "invalid {label}.dest '{dest}'");
+
+    if let Some(host_val) = obj.get("host").filter(|v| !v.is_null()) {
+        let host = host_val
+            .as_str()
+            .with_context(|| format!("{label}.host must be a string"))?;
+        ensure!(!host.trim().is_empty(), "{label} host cannot be empty");
+    }
+
+    let check_pem_source = |file_key: &str, inline_key: &str, kind: &str| -> Result<()> {
+        let file = obj.get(file_key).filter(|v| !v.is_null());
+        let inline = obj.get(inline_key).filter(|v| !v.is_null());
+        match (file, inline) {
+            (Some(f), None) => {
+                let path = f
+                    .as_str()
+                    .with_context(|| format!("{label}.{file_key} must be a string"))?;
+                ensure!(
+                    !path.trim().is_empty(),
+                    "{label}.{file_key} cannot be empty"
+                );
+                Ok(())
+            }
+            (None, Some(lines)) => {
+                let arr = lines
+                    .as_array()
+                    .with_context(|| format!("{label}.{inline_key} must be a list of PEM lines"))?;
+                ensure!(
+                    !arr.is_empty() && arr.iter().all(|l| l.is_string()),
+                    "{label}.{inline_key} must be a non-empty list of PEM lines"
+                );
+                Ok(())
+            }
+            _ => anyhow::bail!(
+                "expected exactly one {label} {kind} source ({file_key} or {inline_key})"
+            ),
+        }
+    };
+    check_pem_source("cert-file", "cert", "certificate")?;
+    check_pem_source("key-file", "key", "private key")?;
+
+    if let Some(alpn_val) = obj.get("alpn").filter(|v| !v.is_null()) {
+        let list = alpn_val
+            .as_array()
+            .with_context(|| format!("{label}.alpn must be a list"))?;
+        ensure!(!list.is_empty(), "{label}.alpn cannot be empty");
+        for item in list {
+            let proto = item
+                .as_str()
+                .with_context(|| format!("{label}.alpn entries must be strings"))?;
+            ensure!(
+                matches!(proto, "h2" | "http/1.1"),
+                "http-target alpn supports only h2 and http/1.1"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Node {
     pub fn protocol(&self) -> Option<&'static Protocol> {
         Protocol::find(&self.kind)
@@ -348,7 +458,26 @@ impl Node {
                 );
             }
         }
+        let has_http_target = self
+            .options
+            .get("http-target")
+            .is_some_and(|v| !v.is_null());
         if inbound {
+            if let Some(http) = self.options.get("http-target").filter(|v| !v.is_null()) {
+                let has_look_site = self.options.get("look-site").is_some_and(|v| !v.is_null());
+                ensure!(
+                    !has_look_site,
+                    "tsubasa inbound '{}' look-site and http-target are mutually exclusive",
+                    self.name
+                );
+                let look = self.tsubasa_look().unwrap_or("none");
+                ensure!(
+                    matches!(look, "quic" | "tls"),
+                    "tsubasa inbound '{}' http-target requires look 'quic' or 'tls'",
+                    self.name
+                );
+                validate_http_target_value(http, "http-target")?;
+            }
             #[cfg(not(target_os = "linux"))]
             ensure!(
                 transport == "udp",
@@ -357,6 +486,11 @@ impl Node {
                 transport
             );
         } else {
+            ensure!(
+                !has_http_target,
+                "tsubasa outbound '{}' cannot set server-only field 'http-target'",
+                self.name
+            );
             ensure!(
                 self.dialer_proxy.is_none(),
                 "tsubasa outbound '{}' does not support dialer-proxy",
@@ -426,16 +560,46 @@ impl Node {
 
     /// Settings of a mode that will never be used are mistakes.
     pub(crate) fn validate_ftcp_modes(&self, inbound: bool) -> Result<()> {
-        if self.uses_adtp_transport()
-            && self
-                .transport_config()
-                .is_some_and(|c| c.contains_key("look"))
+        if let Some(adtp) = self.adtp_transport()
+            && let Some(config) = self.transport_config()
         {
-            anyhow::bail!(
-                "{} '{}' unknown field 'look' in transport.config; use transport.type 'adtp-ftcp-tls' instead",
-                self.transport_type().unwrap_or("adtp"),
-                self.name
-            );
+            if config.contains_key("look") {
+                anyhow::bail!(
+                    "{} '{}' unknown field 'look' in transport.config; use transport.type 'adtp-ftcp-tls' instead",
+                    adtp.name,
+                    self.name
+                );
+            }
+            let set = |key: &str| config.get(key).is_some_and(|v| !v.is_null());
+            if inbound {
+                if let Some(http) = config.get("http-target").filter(|v| !v.is_null()) {
+                    ensure!(
+                        matches!(adtp.name, "adtp-udp-quic" | "adtp-ftcp-tls"),
+                        "{} '{}' does not accept 'http-target' (use 'adtp-ftcp-tls' or 'adtp-udp-quic')",
+                        adtp.name,
+                        self.name
+                    );
+                    ensure!(
+                        !set("target"),
+                        "transport.config.target and transport.config.http-target are mutually exclusive"
+                    );
+                    validate_http_target_value(http, "transport.config.http-target")?;
+                }
+            } else {
+                ensure!(
+                    !set("http-target"),
+                    "{} outbound '{}' cannot set server-only field 'http-target'",
+                    adtp.name,
+                    self.name
+                );
+                if adtp.name == "adtp-udp-quic" {
+                    ensure!(
+                        !set("target"),
+                        "adtp-udp-quic outbound '{}' cannot set server-only field 'target'",
+                        self.name
+                    );
+                }
+            }
         }
         let Some(modes) = self.ftcp_modes()? else {
             return Ok(());
@@ -446,7 +610,11 @@ impl Node {
                 !is_tls,
                 "adtp-ftcp-tls '{}' requires encrypted cipher and {}",
                 self.name,
-                if inbound { "target" } else { "sni" }
+                if inbound {
+                    "target or http-target"
+                } else {
+                    "sni"
+                }
             );
             return Ok(());
         };
@@ -501,9 +669,10 @@ impl Node {
                     .get("target")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty());
+                let http_target_ok = set("http-target");
                 ensure!(
-                    target_ok,
-                    "adtp-ftcp-tls inbound '{}' requires 'target'",
+                    target_ok || http_target_ok,
+                    "adtp-ftcp-tls inbound '{}' requires 'target' or 'http-target'",
                     self.name
                 );
             } else {
@@ -555,7 +724,14 @@ impl Node {
             for (key, _) in FTCP_MODE_KEYS {
                 cfg.remove(*key);
             }
-            for key in ["ftcp-mode", "tfo", "allow-udp-fallback", "sni", "target"] {
+            for key in [
+                "ftcp-mode",
+                "tfo",
+                "allow-udp-fallback",
+                "sni",
+                "target",
+                "http-target",
+            ] {
                 cfg.remove(key);
             }
         }
@@ -832,6 +1008,29 @@ impl Node {
             let field = wrong_field(&error.to_string()).unwrap_or_default();
             anyhow::anyhow!("invalid {} settings for {}{field}", self.kind, self.name)
         })
+    }
+
+    /// Decodes and strips one top-level option before decoding the remaining node fields.
+    pub fn decode_with_option<T: DeserializeOwned, U: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<(T, Option<U>)> {
+        let mut copy = self.clone();
+        let extra = copy
+            .options
+            .remove(key)
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value::<U>)
+            .transpose()
+            .map_err(|error| {
+                let field = wrong_field(&error.to_string()).unwrap_or_default();
+                anyhow::anyhow!(
+                    "invalid {} {key} settings for {}{field}",
+                    self.kind,
+                    self.name
+                )
+            })?;
+        Ok((copy.decode()?, extra))
     }
 }
 

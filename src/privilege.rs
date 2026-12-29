@@ -521,6 +521,12 @@ pub(crate) fn apply_unprivileged_policy(
                 }
                 inbound.listen.set_port(target_port);
                 let lost_tls_disguise = inbound.node.is_adtp_ftcp_tls();
+                let had_http_target = inbound
+                    .node
+                    .option("transport")
+                    .and_then(|t| t.get("config"))
+                    .and_then(|c| c.get("http-target"))
+                    .is_some_and(|v| !v.is_null());
                 if is_tcp {
                     inbound.node.set_transport_tcp();
                 } else {
@@ -559,12 +565,21 @@ pub(crate) fn apply_unprivileged_policy(
                     ("priv.adtp_ftcp.fallback_udp", "fallback-udp", "adtp-udp")
                 };
                 let look_note = if lost_tls_disguise {
-                    tracing::warn!(
-                        inbound = %inbound.node.name,
-                        action,
-                        "adtp-ftcp-tls fallback stripped 'target': TLS 1.3 wire disguise and target fallback are lost"
-                    );
-                    " (TLS 1.3 wire disguise and 'target' fallback stripped)"
+                    if had_http_target {
+                        tracing::warn!(
+                            inbound = %inbound.node.name,
+                            action,
+                            "adtp-ftcp-tls fallback stripped 'http-target': TLS 1.3 wire disguise and cover fallback are lost"
+                        );
+                        " (TLS 1.3 wire disguise and 'http-target' fallback stripped)"
+                    } else {
+                        tracing::warn!(
+                            inbound = %inbound.node.name,
+                            action,
+                            "adtp-ftcp-tls fallback stripped 'target': TLS 1.3 wire disguise and target fallback are lost"
+                        );
+                        " (TLS 1.3 wire disguise and 'target' fallback stripped)"
+                    }
                 } else {
                     ""
                 };
@@ -2921,5 +2936,114 @@ route: ['MATCH,ftcp-tls-out']
         assert!(cfg_tun.outbounds[0].is_adtp_ftcp_tls());
         assert_eq!(warns_tun.len(), 1, "{warns_tun:?}");
         assert_eq!(warns_tun[0].target, "inbound:ftcp-tls-in");
+
+        // 3. `http-target` on `adtp-ftcp-tls` inbound is also stripped on both `fallback-udp` and
+        //    `fallback-tcp` without opening `cert-file` or starting any cover listener.
+        for action in ["fallback-udp", "fallback-tcp"] {
+            let http_yaml = format!(
+                r#"
+config:
+  on-unprivileged:
+    adtp-ftcp: {action}
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+  - name: ftcp-tls-own
+    type: vless
+    listen: 127.0.0.1:0
+    decryption: none
+    users: [{{ uuid: 11111111-1111-1111-1111-111111111111 }}]
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        psks: ['{psk}']
+        http-target:
+          dest: 127.0.0.1:8080
+          cert-file: /nonexistent/cover.crt
+          key-file: /nonexistent/cover.key
+outbounds:
+  - name: direct-out
+    type: direct
+route: ['MATCH,direct-out']
+"#
+            );
+            let mut cfg_http = calibox_config::Config::parse_unvalidated(
+                std::path::Path::new("priv_http_target.yaml"),
+                &http_yaml,
+            )
+            .unwrap();
+            // Assign a valid high port so `validate` and `Listener::new` succeed.
+            cfg_http.inbounds[1].listen.set_port(28443);
+            cfg_http.validate().unwrap();
+            let warns_http =
+                apply_unprivileged_policy(&mut cfg_http, &Capabilities::unprivileged(false))
+                    .unwrap();
+            if action == "fallback-udp" {
+                let ib_http = &cfg_http.inbounds[1].node;
+                assert_eq!(ib_http.transport_type(), Some("adtp-udp"));
+                assert!(
+                    ib_http
+                        .option("transport")
+                        .and_then(|t| t.get("config"))
+                        .and_then(|c| c.get("http-target"))
+                        .is_none()
+                );
+                assert!(
+                    warns_http
+                        .iter()
+                        .any(|w| w.message.contains("'http-target' fallback stripped")),
+                    "{warns_http:?}"
+                );
+                // If `http-target` had not been stripped, `Listener::new` would fail trying to open `/nonexistent/cover.crt`.
+                calibox_inbound::Listener::new(&cfg_http.inbounds[1]).unwrap();
+            } else {
+                // Plain VLESS (`encryption: none`) blocks `fallback-tcp` to avoid plaintext downgrade;
+                // test encrypted Shadowsocks over `adtp-ftcp-tls` for `fallback-tcp`.
+                let ss_yaml = format!(
+                    r#"
+config:
+  on-unprivileged:
+    adtp-ftcp: fallback-tcp
+inbounds:
+  - name: ss-own
+    type: ss2022
+    listen: 127.0.0.1:28444
+    cipher: 2022-blake3-aes-128-gcm
+    password: 'MTExMTExMTExMTExMTExMQ=='
+    transport:
+      type: adtp-ftcp-tls
+      config:
+        cipher: auto
+        psks: ['{psk}']
+        http-target:
+          dest: 127.0.0.1:8080
+          cert-file: /nonexistent/cover.crt
+          key-file: /nonexistent/cover.key
+route: ['MATCH,DIRECT']
+"#
+                );
+                let mut cfg_ss = parse_cfg(&ss_yaml);
+                let warns_ss =
+                    apply_unprivileged_policy(&mut cfg_ss, &Capabilities::unprivileged(false))
+                        .unwrap();
+                assert_eq!(cfg_ss.inbounds[0].node.transport_type(), Some("tcp"));
+                assert!(
+                    cfg_ss.inbounds[0]
+                        .node
+                        .option("transport")
+                        .and_then(|t| t.get("config"))
+                        .is_none()
+                );
+                assert!(
+                    warns_ss
+                        .iter()
+                        .any(|w| w.message.contains("'http-target' fallback stripped")),
+                    "{warns_ss:?}"
+                );
+                calibox_inbound::Listener::new(&cfg_ss.inbounds[0]).unwrap();
+            }
+        }
     }
 }

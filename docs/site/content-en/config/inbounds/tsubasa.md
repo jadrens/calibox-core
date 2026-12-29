@@ -37,7 +37,13 @@ inbounds:
     # obfs: false                               # Outer AES-256-CTR obfuscation. Default: false
     # obfs-prefix: auto                         # auto | none | tls. Default: auto
     # look: none                                # none | quic | tls. Default: none
-    # look-site: 'cover.example.org:443'        # Cover target for unauthenticated UDP/TCP probes
+    # look-site: 'cover.example.org:443'        # Cover target for unauthenticated UDP/TCP probes, or http-target
+    # http-target:                              # Instead of look-site: own certificate, HTTP site behind it (requires look: quic or tls)
+    #   dest: '127.0.0.1:8080'                  # The HTTP site: host:port, local port, or Unix socket. Required
+    #   cert-file: /etc/ssl/cover.crt           # Certificate chain PEM, or inline PEM lines in cert. Required
+    #   key-file: /etc/ssl/cover.key            # Private key PEM, or inline PEM lines in key. Required
+    #   host: www.example.org                   # Host of every request. Default: the visitor's
+    #   alpn: [h2, http/1.1]                    # ALPN for FakeTCP TLS, only h2 and http/1.1. Default: [h2, http/1.1]
     # mtu: 1320                                 # Max outer wire payload in bytes. Default: 1320
     # window: '300-600'                         # Drop-size window (lo-hi or none)
     # policy: auto                              # auto | pad-up | split | pad-only. Default: auto
@@ -109,7 +115,19 @@ Outer protocol mimicry mode: `none`, `quic`, or `tls`. Default is `none`. `look:
 
 **`look-site`**: `string`
 
-Cover target (`host:port`) for unauthenticated traffic. Over UDP, stranger QUIC long-header and short-header packets are relayed within a 3× amplification limit (late short-header packets belonging to an expired authenticated session are dropped locally and never forwarded to `look-site`); over FakeTCP, unauthenticated kernel TCP connections are handed off intact from byte 0 without exposing proxy identity. When configured as a domain name, it must resolve to a public internet IP (private, loopback, and special-purpose ranges are rejected); explicit IP literals configured directly by the administrator (including `127.0.0.1:8443` or `[::1]:8443` for a local web server) remain allowed. When omitted, the server falls back to `<client-SNI>:443` learned from authenticated client handshakes when it resolves to a public internet IP (cached with a TTL; stranger UDP short-header packets reuse only non-expired cached entries and never trigger DNS lookups on the receive path).
+Cover target (`host:port`) for unauthenticated traffic, mutually exclusive with `http-target`. Over UDP, stranger QUIC long-header and short-header packets are relayed within a 3× amplification limit (late short-header packets belonging to an expired authenticated session are dropped locally and never forwarded to `look-site`); over FakeTCP, unauthenticated kernel TCP connections are handed off intact from byte 0 without exposing proxy identity. When configured as a domain name, it must resolve to a public internet IP (private, loopback, and special-purpose ranges are rejected); explicit IP literals configured directly by the administrator (including `127.0.0.1:8443` or `[::1]:8443` for a local web server) remain allowed. When neither `look-site` nor `http-target` is set, the server falls back to `<client-SNI>:443` learned from authenticated client handshakes when it resolves to a public internet IP (cached with a TTL; stranger UDP short-header packets reuse only non-expired cached entries and never trigger DNS lookups on the receive path).
+
+**`http-target`**: `object`
+
+Answers unauthenticated traffic instead of `look-site`. Mutually exclusive with `look-site`, and requires `look: quic` or `look: tls` (`look: none` is rejected). The server answers strangers with its own certificate and private key (HTTP/3 over UDP; `h2` or `http/1.1` over TLS on FakeTCP, while connections that do not start with TLS are handled as plain HTTP; both UDP and TCP answer when `transport: auto`) and reverse-proxies their requests to an ordinary HTTP site:
+
+- `dest`: the HTTP site, as `host:port`, a local port, or a Unix socket. Required.
+- `cert-file` / `cert`: the certificate chain. `cert-file` is a PEM file path (resolved relative to the configuration file's directory), `cert` a list of inline PEM lines. Required; set exactly one.
+- `key-file` / `key`: the private key, written the same way. Required; set exactly one.
+- `host`: replaces the `Host` of every request. Optional. By default the visitor's `Host` (`:authority` on HTTP/2 and HTTP/3) is kept.
+- `alpn`: TLS ALPN offered on FakeTCP, only `h2` and `http/1.1`. Default value is `[h2, http/1.1]`. Requests to `dest` always use HTTP/1.1.
+
+Set the clients' `look-name` to a domain covered by the certificate. If `dest` cannot be reached, visitors receive `502`.
 
 **`mtu` / `window` / `policy`**: `integer` / `string` / `string`
 
