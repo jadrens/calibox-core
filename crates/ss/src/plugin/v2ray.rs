@@ -4,16 +4,13 @@ use std::collections::BTreeMap;
 use anyhow::{Result, anyhow};
 use calibox_link::{
     tls::{self, ClientTls, TlsAcceptorWrap, TlsConnectorWrap},
-    ws::{self, Shutdown, WsConfig, WsOptions},
+    ws::{self, WsConfig, WsOptions},
 };
 use calibox_transport::{
     Stream,
     tls::{Certificate, ServerTls},
 };
 use http::{Request, StatusCode};
-
-/// A response can still arrive after the request has ended.
-const SHUTDOWN: Shutdown = Shutdown::Flush;
 
 #[derive(Clone)]
 pub(crate) struct V2rayClient {
@@ -56,7 +53,7 @@ impl V2rayClient {
         if let Some(tls) = &self.tls {
             stream = Box::new(tls.connect(stream).await?);
         }
-        ws::connect_with(stream, self.request()?, SHUTDOWN).await
+        ws::connect_with(stream, self.request()?).await
     }
 
     fn request(&self) -> Result<Request<()>> {
@@ -114,7 +111,7 @@ impl V2rayServer {
             stream = Box::new(tls.accept(stream).await?);
         }
         let expected = strip_host_port(&self.host);
-        ws::accept_with(stream, SHUTDOWN, |request| {
+        ws::accept_with(stream, |request| {
             let host = request.headers().get(http::header::HOST);
             let host = host
                 .and_then(|v| v.to_str().ok())

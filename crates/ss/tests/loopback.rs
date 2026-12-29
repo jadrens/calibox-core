@@ -512,30 +512,49 @@ async fn obfs_http_and_tls() -> Result<()> {
     Ok(())
 }
 
-async fn tcp_bidirectional_roundtrip(client: &dyn Handler) -> Result<()> {
-    let dest = TcpListener::bind(LOCAL).await?;
-    let port = dest.local_addr()?.port();
-    let payload_len = 131073;
-    let server = async {
-        let (mut conn, _) = dest.accept().await?;
-        conn.write_all(b"hello").await?;
-        let mut buf = vec![0; payload_len];
-        conn.read_exact(&mut buf).await?;
-        conn.write_all(&buf).await?;
-        conn.flush().await?;
+async fn tcp_client_half_close_and_banner(client: &dyn Handler) -> Result<()> {
+    for payload_len in [3usize, 512 * 1024] {
+        let dest = TcpListener::bind(LOCAL).await?;
+        let port = dest.local_addr()?.port();
+        let expected: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let expected_server = expected.clone();
+        let server = async move {
+            let (mut conn, _) = dest.accept().await?;
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).await?;
+            ensure!(buf == expected_server);
+            let mut reply = b"EOF-ECHO:".to_vec();
+            reply.extend_from_slice(&buf);
+            conn.write_all(&reply).await?;
+            conn.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let request = async {
+            let mut conn = client.connect(flow("echo.test", port)).await?;
+            conn.write_all(&expected).await?;
+            conn.shutdown().await?;
+            let mut response = Vec::new();
+            conn.read_to_end(&mut response).await?;
+            ensure!(response.starts_with(b"EOF-ECHO:"));
+            ensure!(&response[9..] == expected.as_slice());
+            Ok(())
+        };
+        tokio::try_join!(server, request)?;
+    }
+
+    let banner_dest = TcpListener::bind(LOCAL).await?;
+    let banner_port = banner_dest.local_addr()?.port();
+    let server = async move {
+        let (mut conn, _) = banner_dest.accept().await?;
+        conn.write_all(b"server-banner-close\n").await?;
+        conn.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let request = async {
-        let mut conn = client.connect(flow("echo.test", port)).await?;
-        let mut greeting = [0; 5];
-        conn.read_exact(&mut greeting).await?;
-        assert_eq!(&greeting, b"hello");
-        let data = vec![23; payload_len];
-        conn.write_all(&data).await?;
-        conn.flush().await?;
-        let mut response = vec![0; payload_len];
-        conn.read_exact(&mut response).await?;
-        ensure!(response == data);
+        let mut conn = client.connect(flow("echo.test", banner_port)).await?;
+        let mut banner = Vec::new();
+        conn.read_to_end(&mut banner).await?;
+        ensure!(banner == b"server-banner-close\n");
         Ok(())
     };
     tokio::try_join!(server, request)?;
@@ -584,7 +603,8 @@ async fn v2ray_plugin_ws_and_wss() -> Result<()> {
         let (_, server) = bind_server("ss2022", inbound, &mut proxy).await?;
         let client = outbound("ss2022", proxy)?;
         let check = async {
-            tcp_bidirectional_roundtrip(client.as_ref()).await?;
+            tcp_roundtrip(client.as_ref()).await?;
+            tcp_client_half_close_and_banner(client.as_ref()).await?;
             uot_roundtrip(client.as_ref()).await
         };
         tokio::select! {
@@ -593,7 +613,7 @@ async fn v2ray_plugin_ws_and_wss() -> Result<()> {
                 result?;
                 bail!("unexpected server exit")
             }
-            result = timeout(Duration::from_secs(5), check) => {
+            result = timeout(Duration::from_secs(10), check) => {
                 result??;
             }
         }
