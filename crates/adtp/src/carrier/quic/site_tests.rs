@@ -625,3 +625,239 @@ async fn wire_datagrams_respect_site_mtu_and_cid_lengths_end_to_end() {
         assert_eq!(up_hs_lengths, vec![31 + cid_len, 65 + cid_len]);
     }
 }
+
+#[tokio::test]
+async fn http_target_serves_real_h3_strangers_matches_shape_and_releases_ports() {
+    use bytes::{Buf, Bytes};
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Plain HTTP/1.1 origin server (no TLS, no HTTP/3).
+    let origin_listener = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&origin_hits);
+    let large_body: Bytes = Bytes::from(
+        (0..(384 * 1024))
+            .map(|i| ((i * 53 + 7) & 0xff) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let large_for_origin = large_body.clone();
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = origin_listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            let large = large_for_origin.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    let large = large.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let method = req.method().clone();
+                        let path = req.uri().to_string();
+                        let host = req
+                            .headers()
+                            .get(http::header::HOST)
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let out = if method == Method::POST {
+                            let mut v = format!("POST {path}|{host}|{}|", body.len()).into_bytes();
+                            v.extend_from_slice(&body);
+                            Bytes::from(v)
+                        } else {
+                            let mut v = format!("GET {path}|{host}|").into_bytes();
+                            v.extend_from_slice(&large);
+                            Bytes::from(v)
+                        };
+                        Ok::<_, Infallible>(Response::new(Full::new(out)))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Self-signed certificate for `own-cover.example` ONLY (no `127.0.0.1`).
+    let mut names = vec!["own-cover.example".to_owned()];
+    names.extend((0..60).map(|i| format!("alt-{i}.own-cover.example")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let cert_der = shaped_rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+    let dir = tempfile::tempdir().unwrap();
+    let cert_file = dir.path().join("cover.crt");
+    let key_file = dir.path().join("cover.key");
+    std::fs::write(&cert_file, certified.cert.pem()).unwrap();
+    std::fs::write(&key_file, certified.signing_key.serialize_pem()).unwrap();
+
+    let server_cfg = ServerConfig {
+        listen_addr: LOCAL.parse().unwrap(),
+        psks: vec![PSK],
+        carrier: CarrierKind::UdpQuic,
+        cipher: CipherSuite::ChaCha20Poly1305,
+        http_target: Some(crate::config::HttpTargetConfig {
+            dest: Some(origin_addr.to_string()),
+            host: Some("origin.local".into()),
+            cert_file: Some(cert_file),
+            key_file: Some(key_file),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let listener = AdtpListener::bind(server_cfg).await.unwrap();
+    let listen_addr = listener.local_addr();
+    let cover_addr = listener.cover_local_addr().expect("cover listener started");
+    let echo_task = tokio::spawn(echo_all(listener));
+
+    // 1. Genuine ADTP client connects on `listen_addr` with SNI `own-cover.example`.
+    let client_cfg = ClientConfig {
+        server_addr: listen_addr,
+        psk: Some(PSK),
+        carrier: CarrierKind::UdpQuic,
+        cipher: CipherSuite::ChaCha20Poly1305,
+        sni: Some("own-cover.example".into()),
+        ..Default::default()
+    };
+    adtp_echo(client_cfg.clone()).await;
+
+    // 2. Verify `quic/shape.rs` successfully measured the local HTTP/3 cover site using client SNI.
+    let stranger_probe = opening(&[0x19; 32], "own-cover.example");
+    let stranger_shape = Shape::read(
+        &ask(listen_addr, &stranger_probe).await,
+        &dcid(&stranger_probe),
+    )
+    .expect("cover-site QUIC ServerHello + Handshake shape must parse");
+    assert!(stranger_shape.datagrams.len() >= 2);
+    assert!(stranger_shape.datagram() <= 1250);
+
+    // Stranger sending an unrelated SNI still receives the cover server's default certificate.
+    let other_probe = opening(&[0x19; 32], "unrelated-sni.invalid");
+    let other_shape = Shape::read(&ask(listen_addr, &other_probe).await, &dcid(&other_probe))
+        .expect("unrelated SNI must still receive default certificate flight");
+    assert_eq!(other_shape.datagrams.len(), stranger_shape.datagrams.len());
+
+    // 3. Real HTTP/3 client (`xray-quinn` + `xray-h3`) reaches the HTTP/1.1 origin through
+    //    `adtp-udp-quic` port, verifies our certificate, downloads large GET body, and uploads POST.
+    let mut roots = shaped_rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut h3_tls = shaped_rustls::ClientConfig::builder_with_provider(Arc::new(
+        shaped_rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&shaped_rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let h3_crypto = xray_quinn::crypto::rustls::QuicClientConfig::try_from(h3_tls).unwrap();
+    let mut h3_ep = xray_quinn::Endpoint::client(LOCAL.parse().unwrap()).unwrap();
+    h3_ep.set_default_client_config(xray_quinn::ClientConfig::new(Arc::new(h3_crypto)));
+
+    let qconn = timeout(
+        WAIT,
+        h3_ep.connect(listen_addr, "own-cover.example").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut h3_driver, mut h3_sender) =
+        xray_h3::client::new(xray_h3_quinn::Connection::new(qconn))
+            .await
+            .unwrap();
+    let h3_drv_task = tokio::spawn(async move {
+        let _ = h3_driver.wait_idle().await;
+    });
+
+    // Large GET response.
+    let mut get_stream = h3_sender
+        .send_request(
+            Request::get("https://own-cover.example/assets/big.bin?v=1")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    get_stream.finish().await.unwrap();
+    let get_resp = timeout(WAIT, get_stream.recv_response())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let mut get_bytes = Vec::new();
+    while let Some(mut chunk) = timeout(WAIT, get_stream.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        get_bytes.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    let expected_get_head = b"GET /assets/big.bin?v=1|origin.local|";
+    assert!(get_bytes.starts_with(expected_get_head));
+    assert_eq!(&get_bytes[expected_get_head.len()..], &large_body[..]);
+
+    // Streaming POST request.
+    let post_data: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 19) & 0xff) as u8).collect();
+    let mut post_stream = h3_sender
+        .send_request(
+            Request::post("https://own-cover.example/submit")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    for part in post_data.chunks(16 * 1024) {
+        post_stream
+            .send_data(Bytes::copy_from_slice(part))
+            .await
+            .unwrap();
+    }
+    post_stream.finish().await.unwrap();
+    let post_resp = timeout(WAIT, post_stream.recv_response())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let mut post_echo = Vec::new();
+    while let Some(mut chunk) = timeout(WAIT, post_stream.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        post_echo.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    let expected_post_head = format!("POST /submit|origin.local|{}|", post_data.len());
+    assert!(post_echo.starts_with(expected_post_head.as_bytes()));
+    assert_eq!(&post_echo[expected_post_head.len()..], &post_data[..]);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+    // Genuine ADTP client still works concurrently on the same port.
+    adtp_echo(client_cfg).await;
+
+    // 4. Stopping the inbound releases both the outer port and the loopback cover port.
+    drop(h3_sender);
+    h3_drv_task.abort();
+    drop(h3_ep);
+    echo_task.abort();
+    let _ = echo_task.await;
+    origin_task.abort();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if std::net::UdpSocket::bind(cover_addr).is_ok()
+            && std::net::UdpSocket::bind(listen_addr).is_ok()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ports were not released after stopping inbound ({listen_addr}, {cover_addr})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

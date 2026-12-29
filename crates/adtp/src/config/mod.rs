@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
 
+pub use calibox_cover_site::HttpTargetConfig;
 pub use carrier::{CarrierKind, CarrierOptions, DriverType, EbpfObject, HopPorts, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
@@ -149,6 +150,7 @@ impl ClientConfig {
         CarrierOptions {
             sni: self.sni.clone(),
             target: None,
+            own_cover: false,
             zero_rtt: self.zero_rtt(),
             psks: self.psk.into_iter().collect(),
             replay_window_ms: 30_000,
@@ -311,8 +313,11 @@ pub struct ServerConfig {
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
     /// Site that `adtp-udp-quic` or `adtp-ftcp-tls` shows to everyone who is not one of
-    /// our clients, as `host:port` or a local port. Required on `adtp-ftcp-tls`.
+    /// our clients, as `host:port` or a local port. Required on `adtp-ftcp-tls` unless `http-target` is set.
     pub target: Option<String>,
+    /// Serve strangers with our own certificate and an HTTP origin instead of `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_target: Option<HttpTargetConfig>,
     /// Password of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
     /// The ways to make Fake-TCP that `adtp-ftcp` or `adtp-ftcp-tls` may use, tried in this order.
@@ -364,6 +369,7 @@ impl Default for ServerConfig {
             carrier: CarrierKind::Udp,
             bind: calibox_transport::net::BindOptions::default(),
             target: None,
+            http_target: None,
             obfs_password: None,
             ftcp_mode: FtcpModes::Auto,
             driver_type: DriverType::Default,
@@ -406,6 +412,7 @@ impl ServerConfig {
         CarrierOptions {
             sni: None,
             target: self.target.clone(),
+            own_cover: self.http_target.is_some(),
             zero_rtt: false,
             psks: self.psks.clone(),
             replay_window_ms: self.replay_window_ms,
@@ -435,18 +442,35 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
         self.carrier_options().validate_for_carrier(self.carrier)?;
         validate_disguise_cipher(self.carrier, self.cipher)?;
+        if self.target.is_some() && self.http_target.is_some() {
+            return Err(AdtpError::InvalidConfig(
+                "transport.config.target and transport.config.http-target are mutually exclusive"
+                    .into(),
+            ));
+        }
+        if let Some(http) = &self.http_target {
+            if !matches!(self.carrier, CarrierKind::UdpQuic | CarrierKind::FtcpTls) {
+                return Err(AdtpError::InvalidConfig(
+                    "http-target is only valid on adtp-udp-quic or adtp-ftcp-tls transport".into(),
+                ));
+            }
+            http.clone()
+                .build_with_label(0, "transport.config.http-target")
+                .map_err(|e| AdtpError::InvalidConfig(format!("{e:#}")))?;
+        }
         if self.carrier == CarrierKind::FtcpTls {
             if !cfg!(target_os = "linux") {
                 return Err(AdtpError::InvalidConfig(
                     "adtp-ftcp-tls server is only supported on Linux".into(),
                 ));
             }
-            let Some(raw_target) = &self.target else {
+            if self.target.is_none() && self.http_target.is_none() {
                 return Err(AdtpError::InvalidConfig(
-                    "adtp-ftcp-tls server requires target".into(),
+                    "adtp-ftcp-tls server requires target or http-target".into(),
                 ));
-            };
-            if let Some(parsed) = crate::carrier::quic::Target::parse(raw_target)
+            }
+            if let Some(raw_target) = &self.target
+                && let Some(parsed) = crate::carrier::quic::Target::parse(raw_target)
                 && target_loops_to_listener(&parsed, self.listen_addr)
             {
                 return Err(AdtpError::InvalidConfig(

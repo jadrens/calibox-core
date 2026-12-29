@@ -380,7 +380,9 @@ impl FtcpTlsServerCarrier {
         let local_addr = listener.local_addr().map_err(AdtpError::Io)?;
         let device = RawDevice::beside_listener(local_addr, &opts.bind).map_err(AdtpError::Io)?;
         let prober = TargetRecordProber::new(target, local_addr, opts.bind.clone());
-        let _ = prober.current_or_trigger();
+        if opts.own_cover || prober.target().host().parse::<std::net::IpAddr>().is_err() {
+            let _ = prober.current_or_trigger();
+        }
 
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(ServerShared {
@@ -805,7 +807,9 @@ async fn handle_accepted_connection(
     let Ok(Ok(reply_pkt)) = tokio::time::timeout(handshake_timeout, reply_rx).await else {
         return;
     };
-    let target_lens = shared.prober.current_or_trigger();
+    let target_lens = shared
+        .prober
+        .current_or_trigger_for(verified.sni.as_deref());
     let Ok(flight) = build_prepared_server_flight(&prepared, &verified, &reply_pkt, &target_lens)
     else {
         return;
