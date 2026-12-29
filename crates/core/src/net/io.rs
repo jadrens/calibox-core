@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -200,17 +200,50 @@ pub fn listen_tfo(addr: std::net::SocketAddr) -> io::Result<tokio::net::TcpListe
     listen_tcp_with_interface(addr, true, None)
 }
 
+/// `[::]` stands for both families, so without IPv6 `0.0.0.0` is left of it.
+pub(super) fn wildcard(addr: SocketAddr, ipv6_supported: impl FnOnce() -> bool) -> SocketAddr {
+    if addr.ip() == Ipv6Addr::UNSPECIFIED && !ipv6_supported() {
+        return (Ipv4Addr::UNSPECIFIED, addr.port()).into();
+    }
+    addr
+}
+
+/// Whether the kernel has IPv6 at all. `disable_ipv6` still allows sockets on `[::]`.
+fn ipv6_supported() -> bool {
+    #[cfg(any(unix, windows))]
+    if let Err(error) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None) {
+        #[cfg(unix)]
+        let unsupported = libc::EAFNOSUPPORT;
+        #[cfg(windows)]
+        let unsupported = 10047; // WSAEAFNOSUPPORT
+        return error.raw_os_error() != Some(unsupported);
+    }
+    true
+}
+
+/// On Windows, and on Linux with `bindv6only`, `[::]` would take only IPv6.
+#[cfg(any(unix, windows))]
+fn accept_both_families(socket: &socket2::Socket, addr: SocketAddr) -> io::Result<()> {
+    if addr.ip() == Ipv6Addr::UNSPECIFIED {
+        socket.set_only_v6(false)?;
+    }
+    Ok(())
+}
+
 pub fn listen_tcp_with_interface(
     addr: std::net::SocketAddr,
     tfo: bool,
     interface: Option<&str>,
 ) -> io::Result<tokio::net::TcpListener> {
+    let addr = wildcard(addr, ipv6_supported);
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    #[cfg(any(unix, windows))]
+    accept_both_families(&socket2::SockRef::from(&socket), addr)?;
     apply_tcp_socket_buffers(&socket);
     if let Some(iface) = interface {
         bind_interface(&socket, iface)?;
@@ -577,6 +610,7 @@ pub fn std_udp_listener_with_interface(
     interface: Option<&str>,
 ) -> io::Result<std::net::UdpSocket> {
     check_capacity()?;
+    let address = wildcard(address, ipv6_supported);
     #[cfg(any(unix, windows))]
     {
         let domain = socket2::Domain::for_address(address);
@@ -585,6 +619,7 @@ pub fn std_udp_listener_with_interface(
             socket2::Type::DGRAM,
             Some(socket2::Protocol::UDP),
         ))?;
+        accept_both_families(&socket, address)?;
         if reuse_addr || interface.is_some() {
             socket.set_reuse_address(true)?;
         }

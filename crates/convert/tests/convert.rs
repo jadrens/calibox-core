@@ -1161,3 +1161,16 @@ route:
     );
     assert_eq!(c.config["route"], json!(["MATCH,MainSelect"]));
 }
+
+#[test]
+fn a_controller_without_a_host_listens_on_both_families() {
+    let listen = |yaml: &str| {
+        let c = run(&format!("{yaml}\nproxies: []\nrules: ['MATCH,DIRECT']\n"));
+        c.config["api"]["listen"].clone()
+    };
+    let open = "external-controller: ':9091'\nsecret: x";
+    assert_eq!(listen(open), "[::]:9091");
+    assert_eq!(listen("external-controller: ':9091'"), "127.0.0.1:9091");
+    let ipv4 = "external-controller: '0.0.0.0:9091'\nsecret: x";
+    assert_eq!(listen(ipv4), "0.0.0.0:9091");
+}

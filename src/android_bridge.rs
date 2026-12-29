@@ -3025,7 +3025,7 @@ append-rules:
 
         let cfg = Config::parse(Path::new("runtime.yaml"), &prepared).unwrap();
         assert!(cfg.api.enable);
-        assert_eq!(cfg.api.listen, "0.0.0.0:9090".parse().unwrap());
+        assert_eq!(cfg.api.listen, "[::]:9090".parse().unwrap());
         assert_eq!(cfg.api.secret.as_deref(), Some("test-secret"));
         assert_eq!(cfg.inbounds.len(), 1);
         assert_eq!(cfg.inbounds[0].node.kind, "mixed");
