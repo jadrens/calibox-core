@@ -282,7 +282,9 @@ async fn public_local_requests_and_browser_origin_guard() {
 async fn snapshots_follow_clash_envelopes_and_encoded_names() {
     let s = Server::start(true).await;
     let ver = s.get("/version").await;
-    assert!(ver["version"].is_string());
+    let release = include_str!("../../../VERSION").trim();
+    let number = release.rsplit('v').next().unwrap();
+    assert_eq!(ver["version"], json!(format!("calibox-core {number}")));
     assert_eq!(ver["meta"], json!(true));
 
     let preflight = s
