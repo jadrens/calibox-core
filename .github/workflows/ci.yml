@@ -1,6 +1,6 @@
 name: CI
 
-# main and dev run everything. Other branches run what they changed compared to main.
+# main and dev run everything. Other branches run what they changed compared to dev.
 # A push skips what already passed for the same commit, and what main is testing at that commit.
 # Only main saves build caches. The other branches start from them.
 # Run a test many times on a runner to look for random failures:
@@ -72,7 +72,7 @@ jobs:
           elif [ "$ALL" = true ]; then
             rust=true dashboard=true docs=true
           else
-            files=$(git diff --name-only origin/main...HEAD)
+            files=$(git diff --name-only origin/dev...HEAD)
             echo "$files"
             changed() { grep -qE "$1" <<< "$files"; }
             if changed '^\.github/workflows/ci\.yml$'; then rust=true dashboard=true docs=true; fi

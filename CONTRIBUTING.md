@@ -4,7 +4,7 @@
 
 发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
 
-1. 从 `main` 新建分支，一个 pull request 只做一件事。
+1. 从 `dev` 新建分支，pull request 也提交到 `dev`，一次只做一件事。`main` 只保存最近一次发布的代码和文档，只有修正这个版本的文档时才直接提交到 `main`。
 2. 提交 Rust 代码前运行 `cargo fmt --all`，CI 会拒绝未格式化的代码。
 3. 行为或配置有变化时，同步修改 `docs/site/` 中的中英文文档。
 4. 使用了他人的代码时，在 pull request 中写明来源和许可证。
@@ -35,7 +35,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 Report security vulnerabilities privately, as described in the [security policy](SECURITY.md), not in a public issue.
 
-1. Branch from `main`, and keep each pull request to one change.
+1. Branch from `dev`, open the pull request against `dev`, and keep it to one change. `main` only holds the code and docs of the latest release. Only corrections to the docs of that release go to `main` directly.
 2. Run `cargo fmt --all` before you commit Rust code. CI rejects unformatted code.
 3. If behaviour or configuration changes, update the Chinese and English docs in `docs/site/`.
 4. If you use code of others, name its source and licence in the pull request.

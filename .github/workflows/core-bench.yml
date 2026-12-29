@@ -1,7 +1,7 @@
 name: Core Benchmark
 
 # Compares the CPU time that two revisions of the core need for the same work, for each protocol.
-# Either push to a core-bench/** branch (base: main), or run it by hand:
+# Either push to a core-bench/** branch (base: dev), or run it by hand:
 #   gh workflow run core-bench.yml --ref <branch> -f base=main
 on:
   push:
@@ -11,7 +11,7 @@ on:
     inputs:
       base:
         description: Branch, tag or commit to compare against
-        default: main
+        default: dev
       rounds:
         description: Alternating rounds
         default: '9'
@@ -38,7 +38,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { name: base, ref: "${{ inputs.base || 'main' }}" }
+          - { name: base, ref: "${{ inputs.base || 'dev' }}" }
           - { name: new, ref: '' }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
