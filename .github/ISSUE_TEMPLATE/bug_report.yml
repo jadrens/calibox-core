@@ -1,0 +1,50 @@
+name: Bug 报告 / Bug report
+description: 程序崩溃、连接失败、行为与文档不符或性能异常。Crashes, broken connections, unexpected behaviour or performance regressions.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        - **安全漏洞请勿公开提交**，请通过 [安全公告](https://github.com/jadrens/calibox-core/security/advisories/new) 私下报告（详见 [SECURITY.md](https://github.com/jadrens/calibox-core/blob/main/SECURITY.md)）。
+        - 提交前请删去配置和日志中的**密码、UUID、私钥、DirTLS / API 密钥、令牌及真实服务器地址**。
+        - **Do not report security vulnerabilities here**; use [private reporting](https://github.com/jadrens/calibox-core/security/advisories/new) instead. Remove passwords, UUIDs, private keys, tokens and real server addresses before submitting.
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与构建方式 / Version & build
+      description: "`calibox-core -V` 的输出或提交哈希，并注明是否为 `-noncommercial` 包或源码编译参数；涉及 DirTLS、ADTP、LFP 时请同时写明对端版本。Output of `calibox-core -V` or commit hash (include both ends for DirTLS, ADTP or LFP)."
+      placeholder: "alpha-v0.1.2 (linux-x86_64) / dev @ 2bb2f893 (--features tsubasa)"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 系统与运行方式 / OS & run mode
+      description: 操作系统、架构、内核版本，以及流量接管或启动方式（如 TUN、TPROXY、mixed、systemd、Windows 服务、Android）。OS, architecture, kernel version, and how it runs.
+      placeholder: "Debian 13 x86_64, Linux 6.12, TUN + systemd"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象与复现步骤 / What happened & steps to reproduce
+      description: 实际发生了什么、预期应该怎样，以及如何复现。Describe actual vs. expected behaviour and how to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 最小复现配置 / Minimal config
+      description: 删去无关项和所有敏感信息后的配置；若需要客户端与服务端配合复现，请贴出两端。Sanitized minimal config (both client and server if relevant).
+      render: yaml
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或调用栈 / Logs or backtrace
+      description: 相关的错误输出；必要时可附上 `RUST_LOG=debug` 或 `RUST_BACKTRACE=1` 的脱敏日志。Relevant sanitized output (`RUST_LOG=debug` or `RUST_BACKTRACE=1` if helpful).
+      render: text
