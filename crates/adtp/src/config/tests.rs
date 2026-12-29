@@ -637,6 +637,48 @@ fn udp_quic_needs_a_name_a_key_and_encryption() {
 }
 
 #[test]
+fn fingerprint_cronet_is_for_full_handshakes_of_udp_quic_clients() {
+    let parse = |value: serde_json::Value| serde_json::from_value::<ClientConfig>(value);
+    let config = |fingerprint: &str| {
+        parse(serde_json::json!({
+            "fingerprint": fingerprint,
+            "psk": "11".repeat(32),
+            "cipher": "auto",
+            "sni": "www.example.com",
+        }))
+        .map(|config| ClientConfig {
+            carrier: CarrierKind::UdpQuic,
+            ..config
+        })
+    };
+    let default = parse(serde_json::json!({})).unwrap();
+    assert_eq!(default.fingerprint, Fingerprint::Basic);
+    assert!(config("chrome").is_err());
+    assert!(
+        serde_json::from_value::<ServerConfig>(serde_json::json!({ "fingerprint": "basic" }))
+            .is_err()
+    );
+
+    config("basic").unwrap().validate().unwrap();
+    let cronet = config("cronet").unwrap();
+    assert_eq!(cronet.validate().is_ok(), cfg!(target_os = "linux"));
+    assert_eq!(cronet.carrier_options().fingerprint, Fingerprint::Cronet);
+    for broken in [
+        ClientConfig {
+            send_earlydata: Some(true),
+            ..cronet.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::FtcpTls,
+            ..cronet.clone()
+        },
+    ] {
+        let error = broken.validate().unwrap_err().to_string();
+        assert!(error.contains("fingerprint"), "{error}");
+    }
+}
+
+#[test]
 fn zero_rtt_is_off_by_default_only_on_adtp_udp_quic() {
     for (carrier, default) in [
         (CarrierKind::Udp, true),

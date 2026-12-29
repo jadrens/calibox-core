@@ -25,6 +25,17 @@ impl CarrierKind {
     }
 }
 
+/// Who writes the first packets of an `adtp-udp-quic` client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fingerprint {
+    /// Our own imitation of Chrome.
+    #[default]
+    Basic,
+    /// libcronet, the network stack of Chromium.
+    Cronet,
+}
+
 /// Kernel driver of `ftcp-mode: driver`. `Default` picks the best one available, eBPF today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,6 +214,9 @@ pub struct CarrierOptions {
     /// Whether `adtp-udp-quic` or `adtp-ftcp-tls` clients send 0-RTT early data.
     #[serde(skip)]
     pub zero_rtt: bool,
+    /// Who writes the first packets of an `adtp-udp-quic` client.
+    #[serde(skip)]
+    pub fingerprint: Fingerprint,
     /// Keys of `adtp-udp-quic` or `adtp-ftcp-tls`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
@@ -212,7 +226,8 @@ pub struct CarrierOptions {
     /// Anti-replay cache capacity per bucket for `adtp-ftcp-tls` server handshakes.
     #[serde(skip)]
     pub replay_cache_capacity: usize,
-    /// Handshake timeout in milliseconds for `adtp-ftcp-tls`.
+    /// Handshake timeout in milliseconds for `adtp-ftcp-tls`, and for the helper of
+    /// `fingerprint: cronet`.
     #[serde(skip)]
     pub handshake_timeout_ms: u64,
     /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
@@ -245,6 +260,7 @@ impl Default for CarrierOptions {
             target: None,
             own_cover: false,
             zero_rtt: false,
+            fingerprint: Fingerprint::Basic,
             psks: Vec::new(),
             replay_window_ms: 30_000,
             replay_cache_capacity: 65_536,
@@ -287,6 +303,23 @@ impl CarrierOptions {
                 return Err(AdtpError::InvalidConfig(
                     "target must be host:port or a local port".into(),
                 ));
+            }
+        }
+        if self.fingerprint == Fingerprint::Cronet {
+            let problem = if carrier != CarrierKind::UdpQuic {
+                Some("is only valid on adtp-udp-quic transport")
+            } else if self.zero_rtt {
+                // libcronet has no session ticket of the disguise's website.
+                Some("does not work with send-earlydata")
+            } else if !cfg!(target_os = "linux") {
+                Some("is only supported on Linux")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "fingerprint: cronet {problem}"
+                )));
             }
         }
         if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {

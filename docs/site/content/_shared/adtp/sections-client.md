@@ -54,6 +54,8 @@ transport:
 
 <!-- quote: adtp/fields-sni -->
 
+<!-- quote: adtp/fields-fingerprint -->
+
 ### `type: adtp-ftcp`
 
 给报文加上 TCP 头，让网络以为这是 TCP 连接，这种做法称为 Fake-TCP．报文不经过系统的 TCP，因此丢一个包不会卡住后面的数据．它只支持 Linux，需要 root 或下表中的权限．服务器外部的防火墙（例如云服务商的安全组）要放行该端口的 TCP，而不是 UDP．使用 `raw` 时，服务器自身的防火墙也要放行．

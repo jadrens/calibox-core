@@ -676,6 +676,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-cronet-helper"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "calibox-direct-lab"
 version = "0.1.0"
 dependencies = [

@@ -3,12 +3,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use calibox_chrome_quic::{INITIAL_PACKET_SIZE, initial_payloads};
 use rand::rngs::OsRng;
 
+use super::cronet::{Packet, Samples};
 use super::packet::{
     HANDSHAKE, InitialKeys, ZERO_RTT, ack_frame, initial_overhead, opaque, opaque_overhead,
     parse_long,
@@ -43,6 +44,8 @@ pub(super) struct Initials {
     dcid: Cid,
     keys: InitialKeys,
     hello: Vec<u8>,
+    /// How libcronet laid out the first flight.
+    layout: Vec<Packet>,
     /// The last packet number, which starts at one as in Chrome.
     sent: u8,
 }
@@ -53,12 +56,16 @@ impl Initials {
             keys: InitialKeys::client(&dcid),
             dcid,
             hello,
+            layout: Vec::new(),
             sent: 0,
         }
     }
 
     /// The datagrams with the ClientHello, laid out anew each time.
     pub(super) fn flight(&mut self) -> Vec<Vec<u8>> {
+        if !self.layout.is_empty() {
+            return self.first_flight_of_cronet();
+        }
         let room = DATAGRAM - initial_overhead(self.dcid.len(), 0);
         let dcid = self.dcid;
         initial_payloads(&self.hello, room, &mut OsRng)
@@ -66,6 +73,25 @@ impl Initials {
             .map(|frames| {
                 let mut datagram = Vec::with_capacity(DATAGRAM);
                 self.seal(&mut datagram, &dcid, frames);
+                datagram
+            })
+            .collect()
+    }
+
+    fn first_flight_of_cronet(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.layout)
+            .iter()
+            .map(|packet| {
+                self.sent = self.sent.max(packet.number);
+                let mut datagram = Vec::with_capacity(DATAGRAM);
+                self.keys.seal(
+                    &mut datagram,
+                    &self.dcid,
+                    &[],
+                    u32::from(packet.number),
+                    packet.number_len,
+                    &packet.frames(&self.hello),
+                );
                 datagram
             })
             .collect()
@@ -102,6 +128,8 @@ pub(super) struct Client {
     sni: String,
     ticket_key: blake3::Hasher,
     zero_rtt: bool,
+    /// Openings of libcronet, for `fingerprint: cronet`.
+    samples: Option<Arc<Samples>>,
     /// Initial RTT (microseconds) if this path opens with a session ticket and 0-RTT packets.
     resumed_rtt: OnceLock<Option<u64>>,
     /// Server CID and original Initial DCID.
@@ -119,10 +147,15 @@ impl Client {
             sni: sni.to_owned(),
             ticket_key,
             zero_rtt,
+            samples: None,
             resumed_rtt: OnceLock::new(),
             server: OnceLock::new(),
             opening: Mutex::default(),
         }
+    }
+
+    pub(super) fn use_samples(&mut self, samples: Arc<Samples>) {
+        self.samples = Some(samples);
     }
 
     fn ticket(&self, server: IpAddr) -> [u8; 32] {
@@ -173,6 +206,7 @@ impl Client {
 
     fn start_with_dcid(&self, server: IpAddr, packet: &[u8], now: Instant, dcid: Cid) -> Opening {
         let mut hidden = Vec::new();
+        let mut layout = Vec::new();
         let hello = if let Some(rtt_us) = self.resumed_rtt_us(server) {
             tls::client_hello(&mut OsRng, &self.sni, tls::Form::Resumed(rtt_us))
         } else {
@@ -180,10 +214,19 @@ impl Client {
                 hidden = packet.to_vec();
             }
             let sealed = self.veil.hide(&dcid, &hidden);
-            tls::client_hello(&mut OsRng, &self.sni, tls::Form::Full(&sealed))
+            match self.samples.as_ref().and_then(|samples| samples.take()) {
+                Some(mut sample) => {
+                    tls::hide_in_client_hello(&mut OsRng, &mut sample.hello, &sealed);
+                    layout = sample.packets;
+                    sample.hello
+                }
+                None => tls::client_hello(&mut OsRng, &self.sni, tls::Form::Full(&sealed)),
+            }
         };
+        let mut initials = Initials::new(dcid, hello);
+        initials.layout = layout;
         Opening {
-            initials: Initials::new(dcid, hello),
+            initials,
             started: now,
             last: None,
             hidden,
@@ -254,7 +297,9 @@ impl Client {
         if self.frame(packet, &mut framed) {
             return Ok(vec![framed]);
         }
-        if guard.as_ref().is_none_or(|o| now >= o.started + START_OVER) {
+        let over = guard.as_ref().is_none_or(|o| now >= o.started + START_OVER);
+        // Without a sample the old opening goes on. ADTP repeats a packet that gets no answer.
+        if over && self.samples.as_ref().is_none_or(Samples::ready) {
             if guard.is_some() {
                 rebind()?;
             }
@@ -263,7 +308,9 @@ impl Client {
             new.waiting = old.map(|o| o.waiting).unwrap_or_default();
             *guard = Some(new);
         }
-        let opening = guard.as_mut().expect("just started");
+        let Some(opening) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
 
         let mut out = Vec::new();
         let due = opening.last.is_none_or(|at| now >= at + RETRANSMIT);

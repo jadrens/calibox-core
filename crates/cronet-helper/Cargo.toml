@@ -1,0 +1,9 @@
+[package]
+name = "calibox-cronet-helper"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+libloading = "0.9"

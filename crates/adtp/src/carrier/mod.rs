@@ -185,7 +185,9 @@ pub async fn bind_carrier_with_context(
         )),
         CarrierKind::UdpQuic => {
             let udp = udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?;
-            Ok(Arc::new(quic::QuicCarrier::new(udp, is_server, opts)?))
+            Ok(Arc::new(
+                quic::QuicCarrier::new(udp, is_server, opts).await?,
+            ))
         }
         CarrierKind::UdpObfs => Ok(Arc::new(obfs::ObfsCarrier::new(
             udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?,

@@ -239,14 +239,39 @@ fn take_type(rest: &mut &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes(*ty))
 }
 
+/// Put a new ML-KEM key that hides `hidden` into a ClientHello that [`read_client_hello`] accepts.
+/// Everything else stays.
+pub(super) fn hide_in_client_hello(rng: &mut impl RngCore, message: &mut [u8], hidden: &[u8]) {
+    let mut key = Vec::with_capacity(MLKEM_KEY);
+    mlkem768_share(rng, hidden, &mut key);
+    let at = fields_of(message).expect("a checked ClientHello").key;
+    message[at].copy_from_slice(&key);
+}
+
 /// The server name in a ClientHello, and what its ML-KEM key may hide.
 pub(super) fn read_client_hello(message: &[u8]) -> Option<(String, Vec<u8>)> {
+    let fields = fields_of(message)?;
+    Some((fields.name, hidden_in(&message[fields.key])))
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn key_in_client_hello(message: &[u8]) -> Option<Range<usize>> {
+    fields_of(message).map(|fields| fields.key)
+}
+
+struct Fields {
+    name: String,
+    /// Where the ML-KEM key is.
+    key: Range<usize>,
+}
+
+fn fields_of(message: &[u8]) -> Option<Fields> {
     let mut rest = message.strip_prefix(&[1])?.get(3 + 2 + 32..)?;
     take8(&mut rest)?;
     take16(&mut rest)?;
     take8(&mut rest)?;
     let mut extensions = take16(&mut rest)?;
-    let (mut name, mut hidden) = (None, None);
+    let (mut name, mut found) = (None, None);
     while !extensions.is_empty() {
         let ty = take_type(&mut extensions)?;
         let mut body = take16(&mut extensions)?;
@@ -261,14 +286,19 @@ pub(super) fn read_client_hello(message: &[u8]) -> Option<(String, Vec<u8>)> {
                     let group = take_type(&mut shares)?;
                     let key = take16(&mut shares)?;
                     if group == GROUP_X25519_MLKEM768 {
-                        hidden = Some(hidden_in(key.get(..MLKEM_KEY)?));
+                        let key = key.get(..MLKEM_KEY)?;
+                        let start = key.as_ptr().addr() - message.as_ptr().addr();
+                        found = Some(start..start + MLKEM_KEY);
                     }
                 }
             }
             _ => {}
         }
     }
-    Some((name?, hidden?))
+    Some(Fields {
+        name: name?,
+        key: found?,
+    })
 }
 
 /// The ServerHello of a site. Its random fields are drawn anew for every connection.
