@@ -1522,13 +1522,14 @@ fn insert_subscription_ca(
     skip_cert_verify: bool,
     warnings: &Warnings,
 ) {
+    // The core rejects a CA that is never used.
+    if skip_cert_verify {
+        return;
+    }
     let Some(ca) = find_canon_pem_or_str(src, &["ca-str", "ca", "ca-file", "certificate-path"])
     else {
         return;
     };
-    if skip_cert_verify && !ca.starts_with("-----BEGIN ") {
-        return;
-    }
     insert_inline_pem_or_warn(tls, proxy_name, &ca, "ca", "CA certificate", warnings);
 }
 

@@ -98,7 +98,7 @@ The UUID of the user. Required unless `user` is set.
 
 **`password`**: `string`
 
-The password of the user. Optional. Empty by default.
+The password of the user. Optional. Leave it out if there is no password; an empty string is rejected.
 
 **`user`**: `string` | `object`
 
@@ -141,7 +141,7 @@ The keep-alive interval. Default value is `10s`. A number means seconds. `500ms`
 
 **`idle-timeout`**: `integer` | `string`
 
-How long a connection may stay idle before it is closed. Default value is `30s`.
+How long a connection may stay idle before it is closed. Default value is `30s`, the minimum is `1s`.
 
 **`keep-alive-period`**: `integer` | `string`
 
@@ -149,11 +149,11 @@ QUIC transport keep-alive interval. Optional; disabled when omitted or `0`. A nu
 
 **`stream-receive-window` / `connection-receive-window`**: `integer` | `string`
 
-The receive windows of one stream and of the whole connection. Default values are `8MiB` and `20MiB`. Accepts bytes or a value such as `8MiB`.
+The receive windows of one stream and of the whole connection. Default values are `8MiB` and `20MiB`. Accepts bytes or a value such as `8MiB`. Must not be `0`.
 
 **`max-concurrent-streams`**: `integer`
 
-The number of streams the peer may open at the same time. Default value is `1024`.
+The number of streams the peer may open at the same time. Default value is `1024`. Must not be `0`.
 
 **`initial-packet-size`**: `integer`
 

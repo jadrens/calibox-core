@@ -52,6 +52,9 @@ impl Outbound {
         if config.server.is_empty() || config.port == 0 {
             bail!("anytls outbound requires non-empty server and non-zero port");
         }
+        if config.password.trim().is_empty() {
+            bail!("anytls outbound password is empty");
+        }
         config.happy_eyeballs.validate()?;
 
         let tls_cfg = build_client_config(&config.tls)?;
