@@ -7,18 +7,18 @@
 #![cfg(target_os = "linux")]
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use calibox_transport::nft::{
     NF_ACCEPT, NF_INET_FORWARD, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NFNL_MSG_BATCH_BEGIN,
-    NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFT_CMP_EQ, NFT_CMP_NEQ, NFT_META_IIFNAME, NFT_META_L4PROTO,
-    NFT_META_MARK, NFT_META_OIFNAME, NFT_MSG_NEWTABLE, NFT_PAYLOAD_NETWORK_HEADER,
-    NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_TABLE_F_OWNER, NFTA_TABLE_FLAGS, NFTA_TABLE_NAME,
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST, add_chain, add_rule, attr_str, attr_u32_be,
-    build_delete_batch, expr, expr_cmp, expr_fib_daddr_type, expr_immediate_bytes, expr_meta_load,
-    expr_meta_set, expr_payload_load, expr_verdict, ifname_padded, next_seq, push_batch_marker,
-    push_nlmsg, send_batch,
+    NFNL_MSG_BATCH_END, NFPROTO_IPV4, NFPROTO_IPV6, NFT_CMP_EQ, NFT_CMP_NEQ, NFT_META_IIFNAME,
+    NFT_META_L4PROTO, NFT_META_MARK, NFT_META_OIFNAME, NFT_MSG_NEWTABLE,
+    NFT_PAYLOAD_NETWORK_HEADER, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1, NFT_TABLE_F_OWNER,
+    NFTA_TABLE_FLAGS, NFTA_TABLE_NAME, NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST, add_chain, add_rule,
+    attr_str, attr_u32_be, build_delete_batch, expr, expr_cmp, expr_fib_daddr_type,
+    expr_immediate_bytes, expr_meta_load, expr_meta_set, expr_payload_load, expr_verdict,
+    ifname_padded, next_seq, push_batch_marker, push_nlmsg, send_batch,
 };
 
 const NFTA_NAT_TYPE: u16 = 1;
@@ -29,16 +29,54 @@ const NFT_NAT_DNAT: u32 = 1;
 
 pub enum TunNatMode {
     ClientMasquerade {
-        peer_ip: Ipv4Addr,
+        peer_ip: IpAddr,
         routing_mark: Option<u32>,
-        snat_fallback_ip: Option<Ipv4Addr>,
+        snat_fallback_ip: Option<IpAddr>,
     },
     ServerDnat {
-        peer_ip: Ipv4Addr,
-        listen_ip: Option<Ipv4Addr>,
+        peer_ip: IpAddr,
+        listen_ip: Option<IpAddr>,
         listen_port: u16,
         routing_mark: Option<u32>,
     },
+}
+
+impl TunNatMode {
+    fn peer_ip(&self) -> IpAddr {
+        match *self {
+            Self::ClientMasquerade { peer_ip, .. } | Self::ServerDnat { peer_ip, .. } => peer_ip,
+        }
+    }
+
+    /// The family of the table, which is that of the TUN subnet.
+    fn family(&self) -> u8 {
+        if self.peer_ip().is_ipv6() {
+            NFPROTO_IPV6
+        } else {
+            NFPROTO_IPV4
+        }
+    }
+}
+
+fn octets(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
+}
+
+/// Compares the source or the destination address in the IP header with `ip`.
+fn match_address(e: &mut Vec<u8>, ip: IpAddr, source: bool) {
+    let offset = match (ip.is_ipv6(), source) {
+        (false, true) => 12,
+        (false, false) => 16,
+        (true, true) => 8,
+        (true, false) => 24,
+    };
+    let ip = octets(ip);
+    let len = ip.len() as u32;
+    expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, offset, len);
+    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ip);
 }
 
 fn build_tun_nat_batch(
@@ -50,6 +88,7 @@ fn build_tun_nat_batch(
 ) -> Vec<u8> {
     let mut batch = Vec::with_capacity(4096);
     let ifpad = ifname_padded(tun_ifname);
+    let family = mode.family();
 
     push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
 
@@ -58,7 +97,7 @@ fn build_tun_nat_batch(
         NFT_MSG_NEWTABLE,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
         next_seq(),
-        NFPROTO_IPV4,
+        family,
         0,
         |b| {
             attr_str(b, NFTA_TABLE_NAME, table_name);
@@ -67,43 +106,28 @@ fn build_tun_nat_batch(
         },
     );
 
-    let (peer_ip, routing_mark) = match *mode {
-        TunNatMode::ClientMasquerade {
-            peer_ip,
-            routing_mark,
-            ..
-        }
-        | TunNatMode::ServerDnat {
-            peer_ip,
-            routing_mark,
-            ..
-        } => (peer_ip, routing_mark),
-    };
+    let peer_ip = mode.peer_ip();
+    let (TunNatMode::ClientMasquerade { routing_mark, .. }
+    | TunNatMode::ServerDnat { routing_mark, .. }) = *mode;
     if let Some(mark) = routing_mark {
         // Stamp Calibox bypass mark in PREROUTING (-150 mangle) so packets leaving the
         // Fake-TCP TUN bypass any active global Calibox auto-route / auto-redirect rules
         // for both client outbound and server reply traffic.
         add_chain(
             &mut batch,
-            NFPROTO_IPV4,
+            family,
             table_name,
             "prerouting_mark",
             "filter",
             NF_INET_PRE_ROUTING,
             -150,
         );
-        add_rule(
-            &mut batch,
-            NFPROTO_IPV4,
-            table_name,
-            "prerouting_mark",
-            |e| {
-                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
-                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
-                expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
-                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
-            },
-        );
+        add_rule(&mut batch, family, table_name, "prerouting_mark", |e| {
+            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+        });
 
         // Stamp bypass mark after PREROUTING NAT_DST (-100) and before route lookup so
         // reverse-NAT return packets (client) and DNATed inbound packets (server) destined
@@ -111,80 +135,68 @@ fn build_tun_nat_batch(
         // when `auto-route-lan` or DNS port-53 hijack is enabled.
         add_chain(
             &mut batch,
-            NFPROTO_IPV4,
+            family,
             table_name,
             "prerouting_dst",
             "filter",
             NF_INET_PRE_ROUTING,
             -50,
         );
-        add_rule(
-            &mut batch,
-            NFPROTO_IPV4,
-            table_name,
-            "prerouting_dst",
-            |e| {
-                expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
-                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
-                expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
-                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
-            },
-        );
+        add_rule(&mut batch, family, table_name, "prerouting_dst", |e| {
+            match_address(e, peer_ip, false);
+            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+        });
     }
 
     match *mode {
         TunNatMode::ClientMasquerade {
-            peer_ip,
-            snat_fallback_ip,
-            ..
+            snat_fallback_ip, ..
         } => {
             add_chain(
                 &mut batch,
-                NFPROTO_IPV4,
+                family,
                 table_name,
                 "postrouting",
                 "nat",
                 NF_INET_POST_ROUTING,
                 100,
             );
-            add_rule(&mut batch, NFPROTO_IPV4, table_name, "postrouting", |e| {
-                expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
-                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
+            add_rule(&mut batch, family, table_name, "postrouting", |e| {
+                match_address(e, peer_ip, true);
                 expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
                 if prefer_masq || snat_fallback_ip.is_none() {
                     expr(e, "masq", |_| {});
                 } else if let Some(snat_ip) = snat_fallback_ip {
-                    expr_immediate_bytes(e, NFT_REG_1, &snat_ip.octets());
+                    expr_immediate_bytes(e, NFT_REG_1, &octets(snat_ip));
                     expr(e, "nat", |d| {
                         attr_u32_be(d, NFTA_NAT_TYPE, NFT_NAT_SNAT);
-                        attr_u32_be(d, NFTA_NAT_FAMILY, NFPROTO_IPV4 as u32);
+                        attr_u32_be(d, NFTA_NAT_FAMILY, u32::from(family));
                         attr_u32_be(d, NFTA_NAT_REG_ADDR_MIN, NFT_REG_1);
                     });
                 }
             });
         }
         TunNatMode::ServerDnat {
-            peer_ip,
             listen_ip,
             listen_port,
             ..
         } => {
             add_chain(
                 &mut batch,
-                NFPROTO_IPV4,
+                family,
                 table_name,
                 "prerouting",
                 "nat",
                 NF_INET_PRE_ROUTING,
                 -100,
             );
-            add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting", |e| {
+            add_rule(&mut batch, family, table_name, "prerouting", |e| {
                 expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
                 if let Some(ip) = listen_ip {
-                    expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
-                    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ip.octets());
+                    match_address(e, ip, false);
                 } else {
                     expr_fib_daddr_type(e, NFT_REG_1);
                     expr_cmp(
@@ -198,10 +210,10 @@ fn build_tun_nat_batch(
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
                 expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &listen_port.to_be_bytes());
-                expr_immediate_bytes(e, NFT_REG_1, &peer_ip.octets());
+                expr_immediate_bytes(e, NFT_REG_1, &octets(peer_ip));
                 expr(e, "nat", |d| {
                     attr_u32_be(d, NFTA_NAT_TYPE, NFT_NAT_DNAT);
-                    attr_u32_be(d, NFTA_NAT_FAMILY, NFPROTO_IPV4 as u32);
+                    attr_u32_be(d, NFTA_NAT_FAMILY, u32::from(family));
                     attr_u32_be(d, NFTA_NAT_REG_ADDR_MIN, NFT_REG_1);
                 });
             });
@@ -212,19 +224,19 @@ fn build_tun_nat_batch(
     // Docker / UFW / firewalld sets default FORWARD policy to DROP.
     add_chain(
         &mut batch,
-        NFPROTO_IPV4,
+        family,
         table_name,
         "forward",
         "filter",
         NF_INET_FORWARD,
         -10,
     );
-    add_rule(&mut batch, NFPROTO_IPV4, table_name, "forward", |e| {
+    add_rule(&mut batch, family, table_name, "forward", |e| {
         expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
         expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
         expr_verdict(e, NF_ACCEPT as i32);
     });
-    add_rule(&mut batch, NFPROTO_IPV4, table_name, "forward", |e| {
+    add_rule(&mut batch, family, table_name, "forward", |e| {
         expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
         expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
         expr_verdict(e, NF_ACCEPT as i32);
@@ -236,6 +248,7 @@ fn build_tun_nat_batch(
 
 pub struct TunNftGuard {
     fd: OwnedFd,
+    family: u8,
     table_name: String,
 }
 
@@ -269,12 +282,14 @@ impl TunNftGuard {
 
     pub fn install(table_name: &str, tun_ifname: &str, mode: TunNatMode) -> io::Result<Self> {
         let fd = Self::open_socket()?;
+        let family = mode.family();
         // The first packet waits for these rules. The kernel loads its modules on its own
         // and removes the table with its owner, so usually this is all it takes.
         let batch = build_tun_nat_batch(table_name, tun_ifname, &mode, true, true);
         if send_batch(&fd, &batch).is_ok() {
             return Ok(Self {
                 fd,
+                family,
                 table_name: table_name.to_owned(),
             });
         }
@@ -289,19 +304,21 @@ impl TunNftGuard {
                 "nft_masq",
                 "nft_nat",
                 "nft_fib_ipv4",
+                "nft_fib_ipv6",
             ])
             .output();
 
         let mut last_err = None;
         for prefer_masq in [true, false] {
             for owner_bound in [true, false] {
-                let _ = send_batch(&fd, &build_delete_batch(NFPROTO_IPV4, table_name));
+                let _ = send_batch(&fd, &build_delete_batch(family, table_name));
                 let batch =
                     build_tun_nat_batch(table_name, tun_ifname, &mode, owner_bound, prefer_masq);
                 match send_batch(&fd, &batch) {
                     Ok(()) => {
                         return Ok(Self {
                             fd,
+                            family,
                             table_name: table_name.to_owned(),
                         });
                     }
@@ -327,10 +344,7 @@ impl Drop for TunNftGuard {
         // Always delete synchronously over the owning Netlink socket so rapid same-port
         // hot-reloads never race against the async NETLINK_URELEASE kernel workqueue,
         // while NFT_TABLE_F_OWNER still guarantees automatic cleanup on SIGKILL.
-        let _ = send_batch(
-            &self.fd,
-            &build_delete_batch(NFPROTO_IPV4, &self.table_name),
-        );
+        let _ = send_batch(&self.fd, &build_delete_batch(self.family, &self.table_name));
     }
 }
 
@@ -345,6 +359,7 @@ mod tests {
     };
 
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn extract_chain_specs(batch: &[u8]) -> Vec<(String, String, u32, i32)> {
         let mut chains = Vec::new();
@@ -414,7 +429,7 @@ mod tests {
 
     #[test]
     fn client_masquerade_installs_bypass_mark_chains_only_when_marked() {
-        let peer_ip = Ipv4Addr::new(100, 127, 40, 2);
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(100, 127, 40, 2));
         let marked = build_tun_nat_batch(
             "calibox_adtp_tun_c_test",
             "adtpc1_1",
@@ -472,7 +487,7 @@ mod tests {
 
     #[test]
     fn server_dnat_installs_bypass_mark_chains_only_when_marked() {
-        let peer_ip = Ipv4Addr::new(100, 127, 50, 2);
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(100, 127, 50, 2));
         let marked = build_tun_nat_batch(
             "calibox_adtp_tun_s_test",
             "adtps443",
@@ -612,10 +627,10 @@ mod tests {
 
     #[test]
     fn server_dnat_emits_ip_daddr_or_fib_local_match() {
-        let peer_ip = Ipv4Addr::new(100, 127, 50, 2);
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(100, 127, 50, 2));
 
         // 1) Specific bind IP -> emits IPv4 daddr payload load (offset=16, len=4) + cmp == ip.
-        let bind_ip = Ipv4Addr::new(203, 0, 113, 7);
+        let bind_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         let specific = build_tun_nat_batch(
             "calibox_adtp_tun_s_specific",
             "adtps1_1",
@@ -651,7 +666,7 @@ mod tests {
             .find(|(ty, _)| *ty == NFTA_CMP_DATA)
             .map(|(_, d)| parse_nlas(d))
             .unwrap();
-        assert!(cmp_data.contains(&(NFTA_DATA_VALUE, bind_ip.octets().to_vec())));
+        assert!(cmp_data.contains(&(NFTA_DATA_VALUE, octets(bind_ip))));
 
         // 2) Unspecified bind IP -> emits fib (daddr -> addrtype) + cmp == RTN_LOCAL.
         let any = build_tun_nat_batch(
@@ -693,5 +708,51 @@ mod tests {
             NFTA_DATA_VALUE,
             (libc::RTN_LOCAL as u32).to_ne_bytes().to_vec()
         )));
+    }
+
+    #[test]
+    fn ipv6_rules_match_the_addresses_of_the_ipv6_header() {
+        let peer_ip: IpAddr = "fd12:3456:789a::2".parse().unwrap();
+        let bind_ip: IpAddr = "2001:db8::7".parse().unwrap();
+        // Offset of the address in the header, and the address that it must equal.
+        let matched = |batch: &[u8], chain: &str| {
+            let exprs = extract_rule_exprs(batch, chain);
+            let at = exprs
+                .iter()
+                .position(|(name, data)| {
+                    name == "payload"
+                        && parse_nlas(data)
+                            .contains(&(NFTA_PAYLOAD_LEN, 16u32.to_be_bytes().to_vec()))
+                })
+                .unwrap();
+            let offset = parse_nlas(&exprs[at].1)
+                .into_iter()
+                .find(|(kind, _)| *kind == NFTA_PAYLOAD_OFFSET)
+                .unwrap();
+            let cmp = parse_nlas(&exprs[at + 1].1)
+                .into_iter()
+                .find(|(kind, _)| *kind == NFTA_CMP_DATA)
+                .unwrap();
+            let offset = u32::from_be_bytes(offset.1.try_into().unwrap());
+            (offset, parse_nlas(&cmp.1)[0].1.clone())
+        };
+        let client = TunNatMode::ClientMasquerade {
+            peer_ip,
+            routing_mark: Some(2026),
+            snat_fallback_ip: None,
+        };
+        assert_eq!(client.family(), NFPROTO_IPV6);
+        let batch = build_tun_nat_batch("t", "adtpc1_1", &client, true, true);
+        assert_eq!(matched(&batch, "postrouting"), (8, octets(peer_ip)));
+        assert_eq!(matched(&batch, "prerouting_dst"), (24, octets(peer_ip)));
+
+        let server = TunNatMode::ServerDnat {
+            peer_ip,
+            listen_ip: Some(bind_ip),
+            listen_port: 443,
+            routing_mark: None,
+        };
+        let batch = build_tun_nat_batch("t", "adtps1_1", &server, true, true);
+        assert_eq!(matched(&batch, "prerouting"), (24, octets(bind_ip)));
     }
 }

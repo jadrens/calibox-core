@@ -73,9 +73,9 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp-obfs` | UDP（`17`） | `40B / 60B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-ftcp`，`driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+；或 Windows 管理员 | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP．Windows 见 [Windows 驱动](#windows-qu-dong) |
-| `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
+| `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp`，`raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | 单条 `nf_tables` 规则，只丢弃从本端口发出的 `RST` |
-| `adtp-ftcp-tls` | Fake-TCP（`6`） | `45B / 65B`（`tun` 仅 IPv4 `45B`） | 服务端仅 Linux `raw`；客户端同 `adtp-ftcp` 各模式 | 服务端由内核完成三次握手并在认证后以 `SO_ATTACH_FILTER` + `TCP_REPAIR` 接管；客户端同所选 `ftcp-mode` |
+| `adtp-ftcp-tls` | Fake-TCP（`6`） | `45B / 65B` | 服务端仅 Linux `raw`；客户端同 `adtp-ftcp` 各模式 | 服务端由内核完成三次握手并在认证后以 `SO_ATTACH_FILTER` + `TCP_REPAIR` 接管；客户端同所选 `ftcp-mode` |
 
 ## 握手与连接生命周期
 
@@ -280,7 +280,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 ### `adtp-ftcp` 的 `tun`：隔离 NAT
 
-该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．
+该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．IPv6 的做法相同，使用随机的 `/126` 唯一本地地址和单独的 `ip6` 规则表．运行期间会开启对应地址族的转发，并把 `accept_ra` 为 `1` 的接口改为 `2`，以保留来自路由通告的 IPv6 默认路由．这些设置在退出时恢复．
 
 NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 `DNAT`，客户端使用 `MASQUERADE`，缺失相应内核模块时自动回退到 `SNAT`．同时设置 `nf_conntrack_tcp_be_liberal = 1`，防止乱序严重的数据包被判为 `INVALID`．
 

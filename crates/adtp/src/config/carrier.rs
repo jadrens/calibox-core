@@ -151,30 +151,36 @@ impl TunIpCidr {
                         "IPv6 tun-ip '{raw}' prefix length must be in 1..=126"
                     ));
                 }
+                if v6.to_ipv4_mapped().is_some() {
+                    return Err(format!("tun-ip '{raw}' must be written as an IPv4 address"));
+                }
+                if u128::from(v6) & ((1 << (128 - prefix_len)) - 1) == 0 {
+                    return Err(format!(
+                        "IPv6 tun-ip '{raw}' must not be the first address of the subnet, which means any router in it"
+                    ));
+                }
             }
         }
         Ok(Self { addr, prefix_len })
     }
 
-    /// Returns `(kernel_tun_host_ipv4, virtual_stack_peer_ipv4, prefix_len)` for IPv4 CIDR.
-    pub fn ipv4_pair(self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, u8)> {
-        let std::net::IpAddr::V4(host) = self.addr else {
-            return None;
-        };
-        let u = u32::from(host);
-        let host_mask = (1u32 << (32 - self.prefix_len)) - 1;
-        let net = u & !host_mask;
-        let host_part = u & host_mask;
-        let peer_part = if host_part + 1 < host_mask {
-            host_part + 1
-        } else {
-            host_part - 1
-        };
-        Some((
-            host,
-            std::net::Ipv4Addr::from(net | peer_part),
-            self.prefix_len,
-        ))
+    /// The address of the Fake-TCP stack: the next one in the subnet, or the one before the last.
+    pub fn peer(self) -> std::net::IpAddr {
+        match self.addr {
+            std::net::IpAddr::V4(host) => {
+                let mask = (1u32 << (32 - self.prefix_len)) - 1;
+                let host = u32::from(host);
+                // The last address is the broadcast address.
+                let last = host & mask == mask - 1;
+                std::net::Ipv4Addr::from(if last { host - 1 } else { host + 1 }).into()
+            }
+            std::net::IpAddr::V6(host) => {
+                let mask = (1u128 << (128 - self.prefix_len)) - 1;
+                let host = u128::from(host);
+                let last = host & mask == mask;
+                std::net::Ipv6Addr::from(if last { host - 1 } else { host + 1 }).into()
+            }
+        }
     }
 }
 

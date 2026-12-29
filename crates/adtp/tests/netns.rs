@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use calibox_adtp::carrier::mimic::MimicDevice;
 use calibox_adtp::{
     AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CarrierOptions, CipherSuite, ClientConfig,
-    ServerConfig,
+    ServerConfig, TunIpCidr,
 };
 use calibox_transport::ftcp::FtcpMode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -563,6 +563,87 @@ fn mimic_ebpf_interoperates_with_ftcp_raw_and_ftcp_tun_and_survives_syn_loss() {
     );
     // 6 connections + 2 retransmitted SYNs from initial drop_syn=1 & drop_syn_ack=1.
     assert!(wire.syn.load(Ordering::Relaxed) >= 8);
+}
+
+fn assert_clean_ftcp_of_both_families(wire: &Wire) {
+    assert!(wire.tcp_v4.load(Ordering::Relaxed) > 200);
+    assert!(wire.tcp_v6.load(Ordering::Relaxed) > 200);
+    assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+    assert_eq!(wire.bad_ip_csum.load(Ordering::Relaxed), 0);
+    assert_eq!(wire.bad_tcp_csum.load(Ordering::Relaxed), 0);
+}
+
+// Both ends are in one process, which changes a sysctl only once. So only one end has a TUN.
+#[test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+fn ftcp_tun_client_reaches_both_families_and_restores_forwarding() {
+    const FORWARDING: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
+    const ACCEPT_RA: &str = "/proc/sys/net/ipv6/conf/eth0/accept_ra";
+    let read = |path: &str| std::fs::read_to_string(path).unwrap().trim().to_owned();
+    let wire = Arc::new(Wire::default());
+    joined(
+        &wire,
+        |ready| echo_server(server_cfg(FtcpMode::Raw, "[::]:4433"), ready),
+        async {
+            std::fs::write(FORWARDING, "0").unwrap();
+            std::fs::write(ACCEPT_RA, "1").unwrap();
+            let mut pools = Vec::new();
+            for server in ["10.88.0.2:4433", "[fd88::2]:4433"] {
+                for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+                    let cfg = client_cfg(FtcpMode::Tun, server, mode);
+                    let pool = AdtpClientPool::new(cfg).unwrap();
+                    echo(&pool, 1 << 20, pools.len()).await;
+                    pools.push(pool);
+                }
+            }
+            assert_eq!(
+                (read(FORWARDING), read(ACCEPT_RA)),
+                ("1".into(), "2".into())
+            );
+            for pool in &pools {
+                let conn = pool.get_connection().await.unwrap();
+                conn.close(0, "done");
+                conn.closed().await;
+            }
+            drop(pools);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while (read(FORWARDING), read(ACCEPT_RA)) != ("0".into(), "1".into()) {
+                assert!(Instant::now() < deadline, "sysctls were not restored");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    );
+    assert_clean_ftcp_of_both_families(&wire);
+}
+
+#[test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+fn ftcp_tun_server_takes_both_families() {
+    let wire = Arc::new(Wire::default());
+    joined(
+        &wire,
+        |ready| async {
+            // One server takes both families, the other one has its own subnet.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(echo_server(server_cfg(FtcpMode::Tun, "[::]:4433"), tx));
+            rx.await.unwrap();
+            let mut fixed = server_cfg(FtcpMode::Tun, "[fd88::2]:4434");
+            fixed.tun_ip = Some(TunIpCidr::parse_str("fd12:3456:789a::1/126").unwrap());
+            echo_server(fixed, ready).await;
+        },
+        async {
+            let mut pools = Vec::new();
+            for server in ["10.88.0.2:4433", "[fd88::2]:4433", "[fd88::2]:4434"] {
+                for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+                    let cfg = client_cfg(FtcpMode::Raw, server, mode);
+                    let pool = AdtpClientPool::new(cfg).unwrap();
+                    echo(&pool, 1 << 20, pools.len()).await;
+                    pools.push(pool);
+                }
+            }
+        },
+    );
+    assert_clean_ftcp_of_both_families(&wire);
 }
 
 #[test]
