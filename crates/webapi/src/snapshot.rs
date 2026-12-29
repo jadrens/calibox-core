@@ -148,11 +148,17 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 "exclude-uid" => value
                     .as_array()
                     .is_some_and(|ids| ids.iter().all(Value::is_u64)),
-                "mtu"
-                | "routing-mark"
-                | "auto-redirect-input-mark"
-                | "max-tcp-sessions"
-                | "max-udp-sessions" => value.is_u64(),
+                "linux" => {
+                    let Some(linux) = value.as_object_mut() else {
+                        return false;
+                    };
+                    linux.retain(|key, value| {
+                        matches!(key.as_str(), "routing-mark" | "auto-redirect-input-mark")
+                            && value.is_u64()
+                    });
+                    true
+                }
+                "mtu" | "max-tcp-sessions" | "max-udp-sessions" => value.is_u64(),
                 _ => false,
             });
             true

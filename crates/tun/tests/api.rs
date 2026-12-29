@@ -38,8 +38,7 @@ fn public_contract() {
         include_interface,
         exclude_uid,
         exclude_uid_range,
-        routing_mark,
-        auto_redirect_input_mark,
+        linux,
         endpoint_independent_nat,
         forward_icmp,
         max_tcp_sessions,
@@ -76,8 +75,8 @@ fn public_contract() {
     assert!(exclude_interface.is_empty());
     assert!(exclude_uid.is_empty());
     assert!(exclude_uid_range.is_empty());
-    assert_eq!(routing_mark, 2026);
-    assert_eq!(auto_redirect_input_mark, 0x2023);
+    assert_eq!(linux.routing_mark, 2026);
+    assert_eq!(linux.auto_redirect_input_mark, 0x2023);
     assert!(!endpoint_independent_nat);
     assert_eq!(forward_icmp, ForwardIcmp::Blackhole);
     assert_eq!(max_tcp_sessions, 8192);
@@ -199,11 +198,10 @@ fn supported_stacks_and_validation() {
 
     let custom_mark_ok: Config = serde_json::from_value(json!({
         "auto-redirect": true,
-        "routing-mark": 2026,
-        "auto-redirect-input-mark": 8228
+        "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 8228 }
     }))
     .unwrap();
-    assert_eq!(custom_mark_ok.auto_redirect_input_mark, 8228);
+    assert_eq!(custom_mark_ok.linux.auto_redirect_input_mark, 8228);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(custom_mark_ok.addresses().is_ok());
 
@@ -211,8 +209,7 @@ fn supported_stacks_and_validation() {
     {
         let same_mark_bad: Config = serde_json::from_value(json!({
             "auto-redirect": true,
-            "routing-mark": 2026,
-            "auto-redirect-input-mark": 2026
+            "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 2026 }
         }))
         .unwrap();
         assert!(same_mark_bad.addresses().is_err());
@@ -269,4 +266,14 @@ fn default_addresses_are_valid() {
     let ipv6 = calibox_tun::ipv6_available();
     assert_eq!(config.addresses.len(), if ipv6 { 2 } else { 1 });
     assert_eq!(config.addresses().unwrap().len(), config.addresses.len());
+}
+
+#[test]
+fn marks_belong_to_the_linux_options() {
+    let config: Config = serde_json::from_value(json!({ "linux": { "routing-mark": 7 } })).unwrap();
+    assert_eq!(config.linux.routing_mark, 7);
+    assert_eq!(config.linux.auto_redirect_input_mark, 0x2023);
+    for key in ["routing-mark", "auto-redirect-input-mark"] {
+        assert!(serde_json::from_value::<Config>(json!({ key: 7 })).is_err());
+    }
 }

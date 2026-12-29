@@ -2122,7 +2122,7 @@ proxy:
     inbound: mixed-in
     auto-route: false
     auto-redirect: false
-    routing-mark: 1234
+    linux: { routing-mark: 1234 }
 route: ['MATCH,DIRECT']
 "#,
         );

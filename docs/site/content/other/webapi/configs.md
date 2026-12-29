@@ -44,7 +44,7 @@ tag: API
     "include-interface": [],
     "exclude-uid": [],
     "exclude-uid-range": [],
-    "routing-mark": 2026,
+    "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 8227 },
     "endpoint-independent-nat": false,
     "forward-icmp": "blackhole",
     "max-tcp-sessions": 8192,

@@ -43,7 +43,7 @@ export type ClashTunConfig = {
   'endpoint-independent-nat'?: boolean;
   addresses?: string[];
   mtu?: number;
-  'routing-mark'?: number;
+  linux?: { 'routing-mark'?: number; 'auto-redirect-input-mark'?: number };
   'max-tcp-sessions'?: number;
   'max-udp-sessions'?: number;
 };

@@ -1375,8 +1375,9 @@ route:                                          # 路由规则列表（从上到
 #     auto-redirect: false                      # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
 #     strict-route: false                       # 是否启用严格防泄漏路由（阻断未配置地址族流量，依赖 auto-route，默认 false） [需 root / CAP_NET_ADMIN]
 #     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
-#     routing-mark: 2026                        # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
-#     auto-redirect-input-mark: 0x2023          # auto-redirect UDP/ICMP 防火墙打标导流标记（默认 0x2023，1..=2147483647，不可与 routing-mark 相同） [需 root / CAP_NET_ADMIN]
+#     linux:                                    # 仅对 Linux 和 Android 有效，其他系统忽略
+#       routing-mark: 2026                      # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+#       auto-redirect-input-mark: 0x2023        # auto-redirect UDP/ICMP 防火墙打标导流标记（默认 0x2023，1..=2147483647，不可与 routing-mark 相同） [需 root / CAP_NET_ADMIN]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # 从自动路由/重定向中豁免的目标 CIDR 网段列表（依赖 auto-route 或 auto-redirect） [需 root / CAP_NET_ADMIN]
 #     exclude-interface: []                     # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #     include-interface: []                     # 未开启 allow-lan 时允许 auto-redirect prerouting 透明转发的网桥列表（如 ['docker0', 'virbr0']，依赖 auto-redirect） [需 root / CAP_NET_ADMIN]

@@ -385,8 +385,8 @@ impl Redirect {
             (None, None)
         };
         let (routing_mark, input_mark) = effective_auto_redirect_marks(
-            config.routing_mark,
-            config.auto_redirect_input_mark,
+            config.linux.routing_mark,
+            config.linux.auto_redirect_input_mark,
             cfg!(target_os = "android"),
         );
 

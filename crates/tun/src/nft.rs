@@ -821,7 +821,7 @@ fn all_rules(
                 }
                 expr_fib_daddr_type(e, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &RTN_LOCAL.to_ne_bytes());
-                let mark = config.auto_redirect_input_mark.to_ne_bytes();
+                let mark = config.linux.auto_redirect_input_mark.to_ne_bytes();
                 expr_immediate_bytes(e, NFT_REG_1, &mark);
                 expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
             });
@@ -869,7 +869,7 @@ fn contra_rules(batch: &mut Vec<u8>, table: &str, config: &crate::Config, addres
                     }
                 }
             }
-            expr_immediate_bytes(e, NFT_REG_1, &config.routing_mark.to_ne_bytes());
+            expr_immediate_bytes(e, NFT_REG_1, &config.linux.routing_mark.to_ne_bytes());
             expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
         });
     }

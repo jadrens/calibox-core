@@ -341,7 +341,7 @@ impl Forwarder {
             let socket = Socket::new(domain, Type::RAW, Some(protocol))
                 .context("route-mode all-tun requires CAP_NET_RAW")?;
             socket.set_nonblocking(true)?;
-            socket.set_mark(config.routing_mark)?;
+            socket.set_mark(config.linux.routing_mark)?;
             Ok(Some(socket))
         };
         let forwarder = Self {
@@ -349,7 +349,7 @@ impl Forwarder {
             flows: Default::default(),
             raw_v4: raw(true)?,
             raw_v6: raw(false)?,
-            mark: config.routing_mark,
+            mark: config.linux.routing_mark,
         };
         forwarder.refresh().context("read local addresses")?;
         Ok(Arc::new(forwarder))

@@ -31,12 +31,13 @@ proxy:
     # include-interface: ['docker0']                  # Bridges redirected when allow-lan is off. Default: []
     # exclude-uid: [1001]                             # Users that bypass TUN. Default: []
     # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
-    # routing-mark: 2026                              # Mark of the core's own sockets, 1-2147483647. Default: 2026
-    # auto-redirect-input-mark: 0x2023                # Packet mark for auto-redirect UDP/ICMP steering, 1-2147483647. Default: 0x2023 (8227)
     # fullcone: false                                 # Full cone NAT for UDP through DIRECT. Default: false
     # forward-icmp: blackhole                         # blackhole | local | route. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
     # max-udp-sessions: 2048                          # 0: unlimited. Default: 2048
+    # linux:                                          # Linux and Android only
+    #   routing-mark: 2026                            # Mark of the core's own sockets, 1-2147483647. Default: 2026
+    #   auto-redirect-input-mark: 0x2023              # Packet mark for auto-redirect UDP/ICMP steering, 1-2147483647. Default: 0x2023 (8227)
   # system-proxy:                                     # Linux (GNOME) and Windows (WinINET). Default: not set
   #   inbound: local-mixed                            # An http, socks5 or mixed inbound. Required
 ```
@@ -130,14 +131,6 @@ UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends
 
 `auto-route-lan`, `route-exclude-address` and the `exclude-*` options require `auto-route` or `auto-redirect`. On macOS and Windows, only `auto-route` and `route-exclude-address` are available.
 
-**`routing-mark`**: `integer`
-
-The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. It is only set with `auto-route` or `auto-redirect`. Default value is `2026`. The valid range is `1–2147483647`.
-
-**`auto-redirect-input-mark`**: `integer`
-
-The firewall packet mark stamped by `auto-redirect`'s `output_udp_icmp` and `prerouting_udp_icmp` chains on qualifying UDP and ICMP echo packets so policy routing steers them into table `2026`. Default value is `0x2023` (`8227`). The valid range is `1–2147483647`, and it must differ from `routing-mark`.
-
 **`fullcone`**: `boolean`
 
 Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `false`.
@@ -159,6 +152,18 @@ The maximum number of TCP sessions, shared with `auto-redirect`. Default value i
 **`max-udp-sessions`**: `integer`
 
 The maximum number of UDP sessions. Default value is `2048`. `0` means unlimited. [`perf.udp-session-idle-secs`](/docs/config/perf/) sets when an idle session is closed.
+
+**`linux`**: `object`
+
+Options for Linux and Android. Other systems ignore them.
+
+**`linux.routing-mark`**: `integer`
+
+The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. It is only set with `auto-route` or `auto-redirect`. Default value is `2026`. The valid range is `1–2147483647`.
+
+**`linux.auto-redirect-input-mark`**: `integer`
+
+The firewall packet mark stamped by `auto-redirect`'s `output_udp_icmp` and `prerouting_udp_icmp` chains on qualifying UDP and ICMP echo packets so policy routing steers them into table `2026`. Default value is `0x2023` (`8227`). The valid range is `1–2147483647`, and it must differ from `routing-mark`.
 
 ### `proxy.system-proxy`
 

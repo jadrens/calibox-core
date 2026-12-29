@@ -1321,7 +1321,7 @@ impl reload::Generation for Services {
                 .tun
                 .as_ref()
                 .filter(|tun| tun.options.auto_route || tun.options.auto_redirect)
-                .map_or(0, |tun| tun.options.routing_mark);
+                .map_or(0, |tun| tun.options.linux.routing_mark);
             calibox_transport::net::set_routing_mark(mark)?;
             mark_rollback = Some(RoutingMarkRollback::new(prev_mark, |prev| {
                 if let Err(err) = calibox_transport::net::set_routing_mark(prev) {
@@ -1783,7 +1783,7 @@ proxy:
   tun:
     inbound: mixed-in
     auto-route: true
-    routing-mark: 1234
+    linux: {{ routing-mark: 1234 }}
 route: ['MATCH,DIRECT']
 "#,
             dir.path().display()

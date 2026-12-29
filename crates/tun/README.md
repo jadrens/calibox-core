@@ -22,8 +22,9 @@ proxy:
     include-interface: []
     exclude-uid: []
     exclude-uid-range: []
-    routing-mark: 2026
-    auto-redirect-input-mark: 0x2023
+    linux: # 仅 Linux / Android
+      routing-mark: 2026
+      auto-redirect-input-mark: 0x2023
     fullcone: false
     forward-icmp: blackhole
     max-tcp-sessions: 8192

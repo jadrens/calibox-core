@@ -121,6 +121,25 @@ pub(crate) fn effective_auto_redirect_marks(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LinuxOptions {
+    /// `SO_MARK` of the sockets of this program, which keeps them out of the TUN.
+    pub routing_mark: u32,
+    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
+    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
+    pub auto_redirect_input_mark: u32,
+}
+
+impl Default for LinuxOptions {
+    fn default() -> Self {
+        Self {
+            routing_mark: 2026,
+            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -152,10 +171,8 @@ pub struct Config {
     pub exclude_uid: Vec<u32>,
     /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
     pub exclude_uid_range: Vec<String>,
-    pub routing_mark: u32,
-    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
-    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
-    pub auto_redirect_input_mark: u32,
+    /// Options that only Linux and Android have. Other systems ignore them.
+    pub linux: LinuxOptions,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_descriptor: Option<i32>,
@@ -465,8 +482,7 @@ impl Default for Config {
             include_interface: Vec::new(),
             exclude_uid: Vec::new(),
             exclude_uid_range: Vec::new(),
-            routing_mark: 2026,
-            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+            linux: LinuxOptions::default(),
             file_descriptor: None,
             endpoint_independent_nat: false,
             forward_icmp: ForwardIcmp::default(),
@@ -506,7 +522,7 @@ fn prepare_linux_device(
 ) -> Result<Service> {
     if config.auto_route || config.auto_redirect {
         anyhow::ensure!(
-            calibox_transport::net::routing_mark() == config.routing_mark,
+            calibox_transport::net::routing_mark() == config.linux.routing_mark,
             "missing egress routing mark"
         );
     }

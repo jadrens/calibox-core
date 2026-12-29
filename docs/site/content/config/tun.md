@@ -31,12 +31,13 @@ proxy:
     # include-interface: ['docker0']                  # 未开启 allow-lan 时允许透明转发的网桥．默认：[]
     # exclude-uid: [1001]                             # 不经过 TUN 的用户．默认：[]
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
-    # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
-    # auto-redirect-input-mark: 0x2023                # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
     # fullcone: false                                 # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
     # forward-icmp: blackhole                         # blackhole | local | route．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
+    # linux:                                          # 仅对 Linux 和 Android 有效
+    #   routing-mark: 2026                            # 内核自身套接字的标记，1-2147483647．默认：2026
+    #   auto-redirect-input-mark: 0x2023              # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
   # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
   #   inbound: local-mixed                            # http、socks5 或 mixed 入站．必填
 ```
@@ -132,14 +133,6 @@ Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用
 
 `auto-route-lan`、`route-exclude-address` 和 `exclude-*` 依赖 `auto-route` 或 `auto-redirect`．macOS 和 Windows 只支持 `auto-route` 和 `route-exclude-address`．
 
-**`routing-mark`**: `integer`
-
-为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．仅在启用 `auto-route` 或 `auto-redirect` 时设置．默认为 `2026`，取值范围为 `1–2147483647`．
-
-**`auto-redirect-input-mark`**: `integer`
-
-`auto-redirect` 的 `output_udp_icmp` 与 `prerouting_udp_icmp` 链为待接管 UDP 和 ICMP Echo 数据包打上的防火墙标记，策略路由据此将其送入表 `2026`．默认为 `0x2023`（`8227`），取值范围为 `1–2147483647`，且不能与 `routing-mark` 相同．
-
 **`fullcone`**: `boolean`
 
 是否为命中 `DIRECT` 的 TUN UDP 会话启用 Fullcone NAT．默认为 `false`．
@@ -161,6 +154,18 @@ ping（ICMP Echo 请求）的处理方式．默认为 `blackhole`．
 **`max-udp-sessions`**: `integer`
 
 并发 UDP 会话数上限．默认为 `2048`，`0` 表示不限制．空闲会话何时关闭由 [`perf.udp-session-idle-secs`](/docs/config/perf/) 决定．
+
+**`linux`**: `object`
+
+仅对 Linux 和 Android 有效的选项，其他系统忽略．
+
+**`linux.routing-mark`**: `integer`
+
+为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．仅在启用 `auto-route` 或 `auto-redirect` 时设置．默认为 `2026`，取值范围为 `1–2147483647`．
+
+**`linux.auto-redirect-input-mark`**: `integer`
+
+`auto-redirect` 的 `output_udp_icmp` 与 `prerouting_udp_icmp` 链为待接管 UDP 和 ICMP Echo 数据包打上的防火墙标记，策略路由据此将其送入表 `2026`．默认为 `0x2023`（`8227`），取值范围为 `1–2147483647`，且不能与 `routing-mark` 相同．
 
 ### `proxy.system-proxy`
 

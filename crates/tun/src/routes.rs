@@ -111,16 +111,16 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         ensure!(!addresses.is_empty(), "auto-route requires TUN addresses");
     }
     ensure!(
-        (1..=i32::MAX as u32).contains(&config.routing_mark),
+        (1..=i32::MAX as u32).contains(&config.linux.routing_mark),
         "invalid TUN routing-mark"
     );
     if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
         ensure!(
-            (1..=i32::MAX as u32).contains(&config.auto_redirect_input_mark),
+            (1..=i32::MAX as u32).contains(&config.linux.auto_redirect_input_mark),
             "invalid TUN auto-redirect-input-mark"
         );
         ensure!(
-            config.auto_redirect_input_mark != config.routing_mark,
+            config.linux.auto_redirect_input_mark != config.linux.routing_mark,
             "TUN auto-redirect-input-mark cannot equal routing-mark"
         );
     }
@@ -331,15 +331,15 @@ fn plan_family_ops_for(
         // everything that the TUN writes back are delivered as before. There is always one rule
         // for the local table, even if this process dies halfway.
         let mut intercept = base_rule(family, INTERCEPT_PRIORITY, RuleAction::Lookup(TABLE_ID));
-        intercept.fwmark = Some((config.auto_redirect_input_mark, None));
+        intercept.fwmark = Some((config.linux.auto_redirect_input_mark, None));
         ops.push(PlannedOp::Rule(intercept));
         ops.push(PlannedOp::Rule(local_rule(family, LOCAL_PRIORITY)));
         ops.push(PlannedOp::RemoveRule(local_rule(family, 0)));
     }
     if config.auto_redirect && has_family {
         let (fwmark_out, fwmark_in) = crate::effective_auto_redirect_marks(
-            config.routing_mark,
-            config.auto_redirect_input_mark,
+            config.linux.routing_mark,
+            config.linux.auto_redirect_input_mark,
             android,
         );
         if !android && !config.device.is_empty() {
@@ -425,10 +425,10 @@ fn plan_family_ops_for(
     }
 
     let fwmark = if android {
-        let (val, mask) = calibox_transport::net::android_fwmark(config.routing_mark);
+        let (val, mask) = calibox_transport::net::android_fwmark(config.linux.routing_mark);
         (val, Some(mask))
     } else {
-        (config.routing_mark, None)
+        (config.linux.routing_mark, None)
     };
 
     // Honor specific (non-default) routes in `main` (LAN, Docker bridges, local SSH subnets)
@@ -877,7 +877,10 @@ mod tests {
         let cfg = Config {
             auto_route: true,
             strict_route: false,
-            routing_mark: 2026,
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                ..Default::default()
+            },
             ..Config::default()
         };
         for v4 in [true, false] {
@@ -1049,7 +1052,7 @@ mod tests {
             let ops = plan_family_ops_for(&cfg, v4, &[], Some(7), &[], &[], false, None);
             let at = |wanted: &dyn Fn(&PlannedOp) -> bool| ops.iter().position(wanted).unwrap();
             let route = at(&|op| matches!(op, PlannedOp::Route(_)));
-            let mark = Some((cfg.auto_redirect_input_mark, None));
+            let mark = Some((cfg.linux.auto_redirect_input_mark, None));
             let intercept = at(&|op| {
                 matches!(op, PlannedOp::Rule(r)
                     if r.priority == INTERCEPT_PRIORITY && r.fwmark == mark)
@@ -1088,7 +1091,10 @@ mod tests {
     fn android_root_tun_uses_nop_goto_local_network_and_masked_fwmark() {
         let cfg = Config {
             auto_route: true,
-            routing_mark: 2026,
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                ..Default::default()
+            },
             exclude_interface: vec!["wlan0".into()],
             route_exclude_address: vec!["10.0.0.0/8".into()],
             ..Config::default()
@@ -1111,7 +1117,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let (val, mask) = calibox_transport::net::android_fwmark(cfg.routing_mark);
+        let (val, mask) = calibox_transport::net::android_fwmark(cfg.linux.routing_mark);
         assert!(
             rules
                 .iter()
@@ -1203,7 +1209,10 @@ mod tests {
             auto_route: true,
             auto_route_lan: true,
             dns_hijack: true,
-            routing_mark: 2026,
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                ..Default::default()
+            },
             exclude_interface: vec!["wlan0".into()],
             exclude_uid: vec![1000],
             route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
@@ -1316,8 +1325,10 @@ mod tests {
             auto_route: false,
             auto_redirect: true,
             dns_hijack: true,
-            routing_mark: 2026,
-            auto_redirect_input_mark: 0x2023,
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                auto_redirect_input_mark: 0x2023,
+            },
             route_exclude_address: vec!["198.51.100.1/32".into()],
             ..Config::default()
         };
@@ -1383,13 +1394,19 @@ mod tests {
         }
 
         let colliding = Config {
-            auto_redirect_input_mark: 2026,
+            linux: crate::LinuxOptions {
+                auto_redirect_input_mark: 2026,
+                ..Default::default()
+            },
             ..cfg.clone()
         };
         assert!(validate(&colliding, &addrs).is_err());
 
         let zero_mark = Config {
-            auto_redirect_input_mark: 0,
+            linux: crate::LinuxOptions {
+                auto_redirect_input_mark: 0,
+                ..Default::default()
+            },
             ..cfg
         };
         assert!(validate(&zero_mark, &addrs).is_err());
