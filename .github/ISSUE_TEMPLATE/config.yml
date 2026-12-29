@@ -3,3 +3,6 @@ contact_links:
   - name: 安全漏洞 / Security vulnerability
     url: https://github.com/jadrens/calibox-core/security/advisories/new
     about: 请私下报告，不要在公开 Issue 中贴出崩溃报文或 PoC。Please report privately, and do not post crashes or proofs of concept in public issues.
+  - name: Calibox 图形客户端 / Calibox GUI client
+    url: https://github.com/jadrens/calibox/issues
+    about: Android、Windows、Linux 图形客户端界面相关的问题请提交到客户端仓库。Report GUI app issues in the client repository.

@@ -1,0 +1,25 @@
+name: 功能请求 / Feature request
+description: 希望支持的新协议、配置项、路由能力、命令行或面板改进。New protocols, config options, routing rules, CLI or dashboard improvements.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题或使用场景 / Problem or use case
+      description: 你遇到了什么限制，或在什么网络与部署场景下需要这项功能？What limitation did you hit, or what scenario needs this?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为或配置写法 / Proposed behaviour or config
+      description: 你希望它如何工作？如果涉及 `config.yaml`、Web API，或与其他内核（Xray、sing-box、mihomo）互通，请给出示例或规范链接。How should it work? Include config/API examples or upstream spec links if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案与补充 / Alternatives & notes
+      description: 目前的变通做法、参考实现，或跨平台（Linux / Windows / Android）与许可证方面的考虑。Current workarounds, reference implementations, or platform/licensing notes.
