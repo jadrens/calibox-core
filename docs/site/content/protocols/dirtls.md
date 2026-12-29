@@ -161,7 +161,7 @@ REALITY（`calibox-reality`）不需要自己的域名和证书．服务端指�
 
 ## DirTLS
 
-DirTLS（`calibox-dirtls`）的配置方法见[启用 DirTLS](#qi-yong-dirtls)．它消除了 TLS 1.3 的双层加密和多余的 TCP 往返．
+DirTLS（`calibox-dirtls`）的配置方法见[启用 DirTLS](#qi-yong-dirtls)．它消除了 TLS 1.3 的双层加密和多余的 TCP 往返．为什么这样设计，见 [DirTLS 的设计与伪装思路](/docs/protocols/dirtls-design/)．
 
 ### 三条握手路径
 
