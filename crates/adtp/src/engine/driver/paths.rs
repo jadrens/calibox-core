@@ -98,7 +98,8 @@ impl PathConfig {
                 self.fec.max_window.min(self.perf.fec_max_window),
                 self.fec.fixed_redundancy_bps,
                 self.perf.gf256_fec,
-                self.perf.conn_window,
+                // All that flow control lets the peer send may wait in unfinished stripes.
+                crate::mux::max_conn_window(self.perf.conn_window as u64) as usize,
                 now,
             ),
             AdtpMode::Retransmit => ModeController::new_retransmit(
