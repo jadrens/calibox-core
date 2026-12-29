@@ -833,6 +833,16 @@ pub(crate) struct MuxTraceSnapshot {
     pub(crate) rx_hol_blocked: bool,
 }
 
+/// How far the receive window of a connection may grow from `conn_window`.
+pub(crate) fn max_conn_window(conn_window: u64) -> u64 {
+    if conn_window >= 4 * 1024 * 1024 {
+        conn_window.saturating_mul(16).min(64 * 1024 * 1024)
+    } else {
+        conn_window.saturating_mul(4).min(16 * 1024 * 1024)
+    }
+    .max(conn_window)
+}
+
 impl StreamMuxer {
     pub fn new(
         is_client: bool,
@@ -844,12 +854,7 @@ impl StreamMuxer {
         accept_tx: mpsc::UnboundedSender<AdtpStream>,
     ) -> Self {
         let conn_win = local_conn_window.max(64 * 1024);
-        let max_conn_win = if conn_win >= 4 * 1024 * 1024 {
-            conn_win.saturating_mul(16).min(64 * 1024 * 1024)
-        } else {
-            conn_win.saturating_mul(4).min(16 * 1024 * 1024)
-        }
-        .max(conn_win);
+        let max_conn_win = max_conn_window(conn_win);
         let init_threshold = conn_win / 4;
         Self {
             is_client,
