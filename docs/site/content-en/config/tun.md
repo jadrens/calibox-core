@@ -81,7 +81,7 @@ The Linux default, `black`, preserves host routing for physical source addresses
 
 **`auto-redirect`**: `boolean`
 
-Whether to use `nf_tables` to redirect TCP transparently, steer UDP and ICMP echo requests into TUN by packet mark (`output_udp_icmp` / `prerouting_udp_icmp`), and DNAT port-53 TCP/UDP queries when `dns.hijack-dns` is enabled. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`. When it is on, connections through `lfp` and `wireguard` outbounds do not keep [the TCP fingerprint of the system](/docs/protocols/lfp/#tcp-fingerprint).
+Whether to use `nf_tables` to redirect TCP transparently, steer UDP and ICMP echo requests into TUN by packet mark (`output_udp_icmp` / `prerouting_udp_icmp`), and DNAT port-53 TCP/UDP queries when `dns.hijack-dns` is enabled. It supports IPv4 and IPv6, and handles only the families in `addresses`. If `addresses` is empty, it redirects only TCP, for both families. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`. When it is on, connections through `lfp` and `wireguard` outbounds do not keep [the TCP fingerprint of the system](/docs/protocols/lfp/#tcp-fingerprint).
 
 **`strict-route`**: `boolean`
 
