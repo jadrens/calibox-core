@@ -2,7 +2,10 @@ name: Auto Merge
 
 # Merges the pull requests of the owner into main once CI and Fuzz Parsers have passed.
 # Drafts wait until they are marked as ready. Pull requests that change workflows are merged by hand,
-# because the token of a workflow must not change workflows.
+# because that needs a token that may change them.
+# The secret MERGE_TOKEN is a fine-grained token of the owner for this repository only, with read and
+# write access to contents and pull requests. So the merge is a commit of the owner, not of a bot, and
+# the push starts the workflows on main.
 # The auto-merge of GitHub is no replacement: it counts skipped checks as passed, and the checks of
 # pull requests from this repository are skipped, because the branches already run on push.
 on:
@@ -15,10 +18,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write # starts the workflows on main
+  actions: read
   checks: read
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: auto-merge
@@ -31,6 +34,7 @@ jobs:
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
           GH_REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
         run: |
@@ -39,7 +43,6 @@ jobs:
             gh api --method GET "repos/$GH_REPO/actions/workflows/$1/runs" -f event=push -f branch="$2" -f head_sha="$3" \
               --jq '.workflow_runs[0] | .conclusion // .status // "missing"'
           }
-          merged=false
           prs=$(gh pr list --author "$OWNER" --base main --limit 100 --json number,headRefName,headRefOid,isDraft,isCrossRepository \
             --jq '.[] | select((.isDraft or .isCrossRepository) | not) | [.number, .headRefOid, .headRefName] | @tsv')
           while IFS=$'\t' read -r number sha branch; do
@@ -55,13 +58,10 @@ jobs:
             if [ "$ci" != success ] || [ "$fuzz" != success ] || [ -n "$others" ]; then continue; fi
             if [ -n "$workflows" ]; then
               echo "::notice::#$number changes workflows, merge it by hand"
-            elif gh pr merge "$number" --merge --match-head-commit "$sha"; then
-              merged=true
-            else
+            elif [ -z "$MERGE_TOKEN" ]; then
+              echo "::error::the secret MERGE_TOKEN is missing, #$number was not merged"
+              exit 1
+            elif ! GH_TOKEN=$MERGE_TOKEN gh pr merge "$number" --merge --match-head-commit "$sha"; then
               echo "::warning::#$number could not be merged"
             fi
           done <<< "$prs"
-          # A push with the token of a workflow starts no other workflows.
-          if [ "$merged" = true ]; then
-            for workflow in ci.yml fuzz.yml deploy-docs.yml; do gh workflow run "$workflow" --ref main; done
-          fi
