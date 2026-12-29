@@ -160,7 +160,7 @@ It only switches to direct forwarding if the inner connection is TLS 1.3, its ci
 
 ## DirTLS
 
-[Turn on DirTLS](#turn-on-dirtls) shows how to configure DirTLS (`calibox-dirtls`). It avoids double TLS 1.3 encryption and extra TCP round trips.
+[Turn on DirTLS](#turn-on-dirtls) shows how to configure DirTLS (`calibox-dirtls`). It avoids double TLS 1.3 encryption and extra TCP round trips. [How DirTLS Was Designed](/docs/protocols/dirtls-design/) explains the reasons behind it.
 
 ### Three handshake paths
 
