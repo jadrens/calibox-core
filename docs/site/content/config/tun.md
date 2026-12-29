@@ -185,6 +185,7 @@ proxy:
 
 - Linux 仅对已配置的地址族安装 8799．IPv4 在 8800 依次匹配 `not iif lo`、`from 0.0.0.0/32 iif lo` 和 `from <TUN 网段> iif lo`．IPv6 在 8799 先将本机 TUN 网段源地址送往 8800，再用 `::/1` 和 `8000::/1` 将其他已选源的本机流量送往 8801．未选源的 IPv6 查路会跳过源前缀匹配．
 - 源网段来自 `addresses`，同网段只安装一次，`/0` 仅取接口地址．请避免与物理接口网段重叠．源地址在这些网段外的本机回包及显式绑定该地址的出站流量沿用主机路由．独立的 nftables 重定向仍然生效．
+- 启用 `auto-route` 和 `hijack-dns` 后，本机发往端口 53 的查询优先于物理源地址旁路．IPv4 在 8800 查表，IPv6 在 8799 跳至 8800 检查标记．即使该地址族没有可用的 DNS DNAT 对端，已绑定物理源地址的查询也能进入 TUN．显式排除和上游绕行标记仍生效．
 - `auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时由系统删除．表中包含 `output` / `prerouting`（`nat`：TCP 透明重定向与 `hijack-dns` 下的 53 端口 TCP/UDP `dnat`）、`output_udp_icmp` / `prerouting_udp_icmp`（`route`/`filter`：为非豁免 UDP 与 ICMP Echo 打上 `auto-redirect-input-mark` 并经优先级 `8794` 导入 TUN，即使未开启 `auto-route` 也能接管 UDP/ICMP）以及转发启用时的 `forward` 放行链．未开启 `allow-lan` 时，`output` 系列链处理本机发出的流量，`prerouting` 系列链只处理来自 `include-interface`（及 `device`）的流量；开启 `allow-lan` 后才会接管其余非豁免网卡的转发流量．`dns.fake-ip` 网段始终不会被排除．
 - `auto-route-lan: true` 时，不安装优先级为 `8798` 的规则．
 - 正常退出时会删除规则和路由．进程被强制终止时会残留，直到下次以 `auto-route` 启动．可以用 `ip rule` 和 `ip route show table 2026` 查看．

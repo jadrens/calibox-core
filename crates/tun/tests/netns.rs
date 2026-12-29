@@ -493,6 +493,28 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         }
     }
 
+    // systemd-resolved can select a physical address before the lookup.
+    // No nftables DNAT or resolved link configuration is needed here.
+    for (gateway, physical) in [
+        ("172.31.0.1", "172.31.1.2"),
+        ("fd25:a07c:6a30::1", "fd25:a07c:6a30::2"),
+    ] {
+        for proto in ["udp", "tcp"] {
+            for (port, mark, dev) in [
+                ("53", "0", "calibox0"),
+                ("53", "7001", "lan_dns0"),
+                ("443", "0", "lan_dns0"),
+            ] {
+                let query = [
+                    "route", "get", gateway, "from", physical, "mark", mark, "ipproto", proto,
+                    "dport", port,
+                ];
+                let route = cmd_out("ip", &query);
+                assert!(route.contains(&format!("dev {dev}")), "{query:?}: {route}");
+            }
+        }
+    }
+
     let v4_udp53 = cmd_out(
         "ip",
         &[

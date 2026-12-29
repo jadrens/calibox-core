@@ -467,6 +467,16 @@ fn plan_family_ops_for(
         PlannedOp::Rule(rule)
     };
 
+    // A resolver can bind a physical source even when the TUN owns DNS.
+    // Match local queries before the host-reply bypass. IPv4 has already
+    // checked the mark at 8799, IPv6 must still check it at 8800.
+    let local_dns = |priority, action| {
+        let mut dns = base_rule(family, priority, action);
+        dns.iifname = Some("lo".into());
+        dns.dport_range = Some((53, 53));
+        PlannedOp::Rule(dns)
+    };
+
     if v4 {
         // Inversion applies to a whole FIB rule. Check the mark separately
         // before selecting forwarded, unbound and TUN-sourced packets.
@@ -479,6 +489,9 @@ fn plan_family_ops_for(
         ops.push(PlannedOp::Rule(marked));
 
         let lookup = RuleAction::Lookup(TABLE_ID);
+        if config.dns_hijack {
+            ops.push(local_dns(PRIORITY, lookup));
+        }
         let mut forwarded = base_rule(family, PRIORITY, lookup);
         forwarded.iifname = Some("lo".into());
         forwarded.invert = true;
@@ -488,6 +501,9 @@ fn plan_family_ops_for(
             ops.push(local(PRIORITY, net, lookup));
         }
     } else {
+        if config.dns_hijack {
+            ops.push(local_dns(TUN_GUARD_PRIORITY, RuleAction::Goto(PRIORITY)));
+        }
         // fib6 skips source prefixes until HAS_SADDR is set. Initial lookups
         // reach 8800 directly. Match TUN sources before the two bypass halves.
         for &net in &sources {
@@ -607,6 +623,7 @@ impl Routes {
         Self::check_free(nl, family)?;
         let ops = plan_family_ops(config, v4, addresses, dev_ifindex, excluded, uid_ranges)
             .map_err(io::Error::other)?;
+        let mut port_rules_supported = true;
         for op in ops {
             match op {
                 PlannedOp::Route(spec) => {
@@ -614,6 +631,9 @@ impl Routes {
                     self.undo.push(UndoOp::Route(spec));
                 }
                 PlannedOp::Rule(spec) => {
+                    if !port_rules_supported && spec.dport_range.is_some() {
+                        continue;
+                    }
                     nl.add_rule(&spec)?;
                     self.undo.push(UndoOp::Rule(spec));
                 }
@@ -625,6 +645,7 @@ impl Routes {
                             ?primary,
                             "kernel rejected port-based DNS FIB rule; falling back to plain suppress_prefixlength"
                         );
+                        port_rules_supported = false;
                         nl.add_rule(&fallback)?;
                         self.undo.push(UndoOp::Rule(fallback));
                     }
