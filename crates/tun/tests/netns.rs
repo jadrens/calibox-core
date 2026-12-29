@@ -1170,3 +1170,34 @@ input()
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn default_addresses_take_ipv6_along_if_the_host_has_it() -> Result<()> {
+    let _ = calibox_transport::net::set_routing_mark(7001);
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+    let disable = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+    for (value, count) in [("1", 1), ("0", 2)] {
+        std::fs::write(disable, value)?;
+        let config = Config {
+            auto_route: true,
+            routing_mark: 7001,
+            ..Config::default()
+        };
+        assert_eq!(config.addresses.len(), count);
+        let handler = Arc::new(EchoHandler::default());
+        let task = tokio::spawn(prepare(config, "tun".into(), handler).await?);
+        // The host has no default route, so only the TUN can take these.
+        for target in &["198.51.100.42:443", "[2001:db8::42]:443"][..count] {
+            let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(*target)).await??;
+            tcp.write_all(b"tcp").await?;
+            let mut buf = [0; 3];
+            timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+            assert_eq!(&buf, b"tcp");
+        }
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    Ok(())
+}

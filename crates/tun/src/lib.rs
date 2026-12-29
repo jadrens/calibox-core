@@ -414,6 +414,24 @@ pub fn tun_dns_peers(
     out
 }
 
+fn default_addresses(ipv6: bool) -> Vec<String> {
+    let mut addresses = vec!["172.19.0.1/32".into()];
+    if ipv6 {
+        addresses.push("fdfe:dcba:9876::1/126".into());
+    }
+    addresses
+}
+
+/// Whether a new interface of this host can have an IPv6 address. It does not matter whether
+/// the network has IPv6 now, as that can change while the TUN is up.
+pub fn ipv6_available() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(disabled) = std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6") {
+        return disabled.trim() != "1";
+    }
+    std::net::UdpSocket::bind("[::1]:0").is_ok()
+}
+
 impl Default for Config {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
@@ -424,7 +442,7 @@ impl Default for Config {
             device,
             stack: Stack::default(),
             mtu: stack::DEFAULT_MTU,
-            addresses: vec!["172.19.0.1/32".into()],
+            addresses: default_addresses(ipv6_available()),
             auto_route: false,
             route_mode: RouteMode::Black,
             auto_redirect: false,

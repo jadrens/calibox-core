@@ -258,3 +258,11 @@ fn route_mode_requires_linux_auto_route() {
     assert_eq!(cfg.addresses().is_ok(), cfg!(target_os = "linux"));
     assert!(serde_json::from_value::<Config>(json!({"route-mode":"unknown"})).is_err());
 }
+
+#[test]
+fn default_addresses_are_valid() {
+    let config = Config::default();
+    let ipv6 = calibox_tun::ipv6_available();
+    assert_eq!(config.addresses.len(), if ipv6 { 2 } else { 1 });
+    assert_eq!(config.addresses().unwrap().len(), config.addresses.len());
+}

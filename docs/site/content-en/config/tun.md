@@ -21,7 +21,7 @@ proxy:
     # file-descriptor: 3                              # Use an open TUN device. Not with the route options. Default: none
     # stack: smoltcp                                  # smoltcp | mixed | system. Default: smoltcp
     # mtu: 1500                                       # At least 576, with IPv6 1280. Default: 1500
-    # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32']
+    # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32', 'fdfe:dcba:9876::1/126']
     # auto-redirect: false                            # Redirect TCP, mark UDP/ICMP & DNAT DNS with nf_tables. Default: false
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
     # route-mode: black                               # Linux source routing policy. Choose black or contra-tun.
@@ -67,7 +67,7 @@ The MTU of the interface. Default value is `1500`. The minimum is `576` with IPv
 
 **`addresses`**: `list of strings`
 
-The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32']`. `auto-route`, `mixed` and `system` need at least one address, and `mixed` and `system` do not accept loopback addresses. On Windows, only one IPv4 address is possible.
+The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32', 'fdfe:dcba:9876::1/126']`, or only the first one if IPv6 is disabled on this system. It does not matter whether the network has IPv6 at the moment. Set only an IPv4 address if you need no IPv6, or if `mtu` is below `1280`. `auto-route`, `mixed` and `system` need at least one address, and `mixed` and `system` do not accept loopback addresses. On Windows, only one IPv4 address is possible.
 
 **`auto-route`**: `boolean`
 
