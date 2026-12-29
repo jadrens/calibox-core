@@ -1,3 +1,4 @@
+use crate::crypto::ADTP_VERSION;
 use thiserror::Error;
 
 /// Unified error type for `calibox-adtp`.
@@ -12,7 +13,9 @@ pub enum AdtpError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
-    #[error("version negotiation required; server supports {0:?}")]
+    #[error(
+        "the server speaks ADTP version {0:?} and this end {ADTP_VERSION}; update the older one"
+    )]
     VersionNegotiation(Vec<u16>),
 
     #[error("0-RTT rejected by peer, retry required")]

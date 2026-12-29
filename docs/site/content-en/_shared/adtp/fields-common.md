@@ -86,10 +86,6 @@ The capacity and TTL of the path profile cache, which is keyed by peer IP. The T
 
 The capability bitmask for dynamic algorithm negotiation. Default value is `7`.
 
-**`supported-versions`**: `list of integers`
-
-The ADTP protocol versions accepted during negotiation. Default value is `[2]`.
-
 **`perf`**: `object`
 
 Window and memory settings for this node only. Optional. Omitted keys follow the global [`perf`](/docs/config/perf/).

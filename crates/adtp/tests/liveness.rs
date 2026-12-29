@@ -267,7 +267,6 @@ fn question(cid: u32, psk: [u8; 32]) -> Vec<u8> {
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: generate_x25519_keypair().1,
         client_version: ADTP_VERSION,
-        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities::default(),
         retry_token: Vec::new(),

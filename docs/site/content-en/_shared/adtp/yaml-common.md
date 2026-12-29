@@ -39,7 +39,6 @@ idle-timeout-sec: 120                 # At least keepalive-interval-sec. Default
 path-cache-capacity: 256              # Remembered peers, 0 turns it off. Default: 256
 path-cache-ttl-secs: 1800             # Default: 1800
 algo-switch-caps: 7                   # Bit mask of algorithms to negotiate. Default: 7
-supported-versions: [2]               # Default: [2]
 # perf:                               # Memory of this node. Default: the global perf
 #   profile: balanced                 # low-memory | balanced | max-throughput
 #   conn-window: 4194304              # Bytes, at least 65536

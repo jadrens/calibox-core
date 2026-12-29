@@ -388,7 +388,6 @@ inbounds:                                       # Inbound listener list (at leas
     #     algo-switch-caps: 7                   # Dynamic algorithm negotiation capability bitmask (default 7)
     #     path-cache-capacity: 256              # Capacity of the per-peer-IP path history profile cache (0 disables, default 256)
     #     path-cache-ttl-secs: 1800             # Path history profile cache TTL in seconds (default 1800)
-    #     supported-versions: [2]               # List of negotiable ADTP protocol versions (default [2])
 
   # - name: local-ss2022                        # [optional] Shadowsocks 2022 inbound
   #   type: ss2022                              # Inbound type: ss2022 (SIP022 anti-replay AEAD plus Calibox proprietary fast variants)
@@ -724,7 +723,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
   #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp [requires root]
-  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions)
+  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
@@ -884,8 +883,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     algo-switch-caps: 7                 # Bitmask of dynamic algorithm negotiation capabilities (default 7)
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
-  #   #     protocol-version: 2                 # ADTP protocol version proposed by the client (default 2)
-  #   #     supported-versions: [2]             # List of ADTP protocol versions supported by the client (default [2])
 
   # - name: upstream-ss2022                     # [optional] Shadowsocks 2022 outbound
   #   type: ss2022                              # Outbound type: ss2022

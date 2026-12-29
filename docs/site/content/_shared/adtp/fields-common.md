@@ -102,10 +102,6 @@ ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`i
 
 动态算法协商的能力位掩码．默认为 `7`．
 
-**`supported-versions`**: `整数列表`
-
-允许协商的 ADTP 协议版本号列表．默认为 `[2]`．
-
 **`perf`**: `object`
 
 为该节点单独设置窗口与内存池．可选，省略的项沿用全局 [`perf`](/docs/config/perf/)．

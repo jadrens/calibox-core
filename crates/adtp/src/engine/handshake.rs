@@ -14,7 +14,7 @@ use crate::carrier::PacketCarrier;
 use crate::clock::Instant;
 use crate::config::{CipherSuite, HopPorts};
 use crate::crypto::{
-    BASE_HDR_LEN, DirectionKeys, EarlyKeys, SessionKeys, compute_transcript_hash,
+    ADTP_VERSION, BASE_HDR_LEN, DirectionKeys, EarlyKeys, SessionKeys, compute_transcript_hash,
     derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
 };
 use crate::error::{AdtpError, Result};
@@ -128,12 +128,11 @@ impl PoolInner {
         let (stop_tx, stop_rx) = watch::channel(false);
         spawn_client_rx_loop(Arc::clone(&carrier), 0, cid, inbound_tx.clone(), stop_rx);
 
-        let mut version = config.protocol_version;
         let mut retry_token = Vec::new();
-        let mut clock_offset_ms = 0i64;
+        let mut clock_offset_ms;
         let deadline = Instant::now() + config.handshake_timeout();
         // The same packet is sent again if no answer comes, so that the server recognizes it.
-        let mut attempts = vec![self.hello(cid, opening.is_none(), version, 0, &[])?];
+        let mut attempts = vec![self.hello(cid, opening.is_none(), 0, &[])?];
         let mut too_early = Vec::new();
         let mut syn_room = carrier.syn_room(target);
 
@@ -189,20 +188,10 @@ impl PoolInner {
                         let Ok((_, offer)) = open_version_negotiation(pkt) else {
                             continue;
                         };
-                        let common = config
-                            .supported_versions
-                            .iter()
-                            .find(|v| offer.supported_versions.contains(v));
-                        match common {
-                            // The answer to an earlier packet.
-                            Some(v) if *v == version => continue,
-                            Some(v) => version = *v,
-                            None => {
-                                return Err(AdtpError::VersionNegotiation(
-                                    offer.supported_versions,
-                                ));
-                            }
+                        if offer.supported_versions.contains(&ADTP_VERSION) {
+                            continue;
                         }
+                        return Err(AdtpError::VersionNegotiation(offer.supported_versions));
                     }
                     PacketType::Retry if retry_token.is_empty() => {
                         let Ok((_, retry)) = open_retry_packet(pkt) else {
@@ -246,8 +235,7 @@ impl PoolInner {
                 }
                 // The server wants another CLIENT_HELLO.
                 let check_only = opening.is_none();
-                let attempt =
-                    self.hello(cid, check_only, version, clock_offset_ms, &retry_token)?;
+                let attempt = self.hello(cid, check_only, clock_offset_ms, &retry_token)?;
                 if let Some(o) = &mut opening {
                     o.rekey(&attempt)?;
                 }
@@ -262,7 +250,6 @@ impl PoolInner {
         &self,
         cid: u32,
         check_only: bool,
-        version: u16,
         clock_offset_ms: i64,
         retry_token: &[u8],
     ) -> Result<Attempt> {
@@ -275,8 +262,7 @@ impl PoolInner {
             client_nonce,
             timestamp_ms: (now_ms() as i64 + clock_offset_ms).max(0) as u64,
             client_ephemeral_pk: c_pk,
-            client_version: version,
-            supported_versions: config.supported_versions.clone(),
+            client_version: ADTP_VERSION,
             mode: config.mode,
             capabilities: client_capabilities(config),
             retry_token: retry_token.to_vec(),
@@ -287,11 +273,11 @@ impl PoolInner {
         let early_keys = config
             .psk
             .filter(|_| !plain)
-            .map(|p| EarlyKeys::derive(&p, &client_nonce, version));
+            .map(|p| EarlyKeys::derive(&p, &client_nonce, ADTP_VERSION));
         let mac_keys = config
             .psk
             .filter(|_| plain)
-            .map(|p| derive_handshake_mac_keys(&p, &client_nonce, version));
+            .map(|p| derive_handshake_mac_keys(&p, &client_nonce, ADTP_VERSION));
         let pkt = seal_client_hello(
             cid,
             &hello,

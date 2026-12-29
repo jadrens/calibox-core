@@ -1151,7 +1151,7 @@ mod tests {
             assert_eq!(c_keys.master_secret, s_keys.master_secret);
 
             let mut hdr = [0u8; BASE_HDR_LEN];
-            hdr[0] = ADTP_SHORT_VER << 4; // ver=1, Short, ext=0
+            hdr[0] = ADTP_SHORT_VER << 4; // Short, ext=0
             hdr[1] = 0x30; // flags + chk2
             hdr[2..6].copy_from_slice(&0x1122_3344u32.to_be_bytes());
             hdr[6..10].copy_from_slice(&42u32.to_be_bytes());

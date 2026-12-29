@@ -390,7 +390,6 @@ inbounds:                                       # 入站监听器列表（至少
     #     algo-switch-caps: 7                   # 动态算法协商能力位掩码（默认 7）
     #     path-cache-capacity: 256              # 按对端 IP 缓存路径历史画像的容量（0 禁用，默认 256）
     #     path-cache-ttl-secs: 1800             # 路径历史画像缓存过期秒数（默认 1800）
-    #     supported-versions: [2]               # 允许协商的 ADTP 协议版本号列表（默认 [2]）
 
   # - name: local-ss2022                        # [可选] Shadowsocks 2022 入站
   #   type: ss2022                              # 入站协议类型：ss2022（SIP022 抗重放 AEAD 及 Calibox 专有高速变体）
@@ -726,7 +725,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
   #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp [需 root]
-  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
+  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
@@ -886,8 +885,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     algo-switch-caps: 7                 # 动态算法协商能力位掩码（默认 7）
   #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
   #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
-  #   #     protocol-version: 2                 # 客户端提议的 ADTP 协议版本（默认 2）
-  #   #     supported-versions: [2]             # 客户端支持的 ADTP 协议版本列表（默认 [2]）
 
   # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站
   #   type: ss2022                              # 出站类型：ss2022

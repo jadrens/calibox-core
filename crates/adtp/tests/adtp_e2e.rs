@@ -13,8 +13,8 @@ use calibox_adtp::crypto::{
 };
 use calibox_adtp::gf256::select_mul_add_fn;
 use calibox_adtp::wire::{
-    Capabilities, ClientHello, Frame, PacketHeader, PacketType, seal_client_hello,
-    seal_short_packet,
+    Capabilities, ClientHello, Frame, PacketHeader, PacketType, VersionNegotiation,
+    open_version_negotiation, seal_client_hello, seal_short_packet, seal_version_negotiation,
 };
 use calibox_adtp::{
     AdtpClientPool, AdtpListener, AdtpMode, CarrierKind, CcAlgo, CipherSuite, ClientConfig,
@@ -325,20 +325,64 @@ impl PacketCarrier for SimEndpoint {
 }
 
 #[tokio::test]
-async fn a_peer_of_an_older_version_is_told_so() {
+async fn a_client_of_an_older_version_is_told_so() {
     let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
         .await
         .expect("bind listener");
-    let mut cfg = base_client_config(listener.local_addr());
-    cfg.protocol_version = ADTP_VERSION - 1;
-    cfg.supported_versions = vec![ADTP_VERSION - 1];
-    let pool = AdtpClientPool::new(cfg).expect("client pool");
-    let error = pool.connect().await.err().expect("must be refused");
-    assert!(error.to_string().contains("version"), "{error}");
+    let old = ADTP_VERSION - 1;
+    let client_nonce = [0xA1; 16];
+    let keys = EarlyKeys::derive(&TEST_PSK, &client_nonce, old);
+    let hello = ClientHello {
+        psk_id: derive_psk_id(&TEST_PSK),
+        client_nonce,
+        timestamp_ms: now_unix_ms(),
+        client_ephemeral_pk: generate_x25519_keypair().1,
+        client_version: old,
+        mode: AdtpMode::Fec,
+        capabilities: Capabilities::default(),
+        retry_token: Vec::new(),
+        check_only: false,
+        early_frames: vec![],
+    };
+    let pkt = seal_client_hello(0x2000, &hello, Some(&keys.c2s_early), None).unwrap();
+    let sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    sock.send_inner(listener.local_addr(), &pkt).await.unwrap();
+    let mut buf = vec![0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_inner(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, answer) = open_version_negotiation(&buf[..n]).unwrap();
+    assert_eq!(answer.echoed_version, old);
+    assert_eq!(answer.supported_versions, [ADTP_VERSION]);
 }
 
 #[tokio::test]
-async fn e2e_version_negotiation_and_default_fec_mode() {
+async fn a_server_of_an_older_version_is_reported() {
+    let server = UdpCarrier::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let pool = AdtpClientPool::new(base_client_config(server.local_addr().unwrap())).unwrap();
+    let answer = async {
+        let mut buf = vec![0u8; 2048];
+        let (n, src) = server.recv_inner(&mut buf).await.unwrap();
+        let offer = VersionNegotiation {
+            echoed_version: ADTP_VERSION,
+            supported_versions: vec![ADTP_VERSION - 1],
+        };
+        let cid = PacketHeader::decode(&buf[..n]).unwrap().cid;
+        let pkt = seal_version_negotiation(cid, &offer).unwrap();
+        server.send_inner(src, &pkt).await.unwrap();
+    };
+    let (connected, ()) = tokio::join!(pool.connect(), answer);
+    let error = connected.err().expect("must fail").to_string();
+    assert!(error.contains("ADTP version [2]"), "{error}");
+}
+
+#[tokio::test]
+async fn e2e_default_fec_mode() {
     let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
         .await
         .expect("bind listener");
@@ -354,15 +398,8 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
         conn.stats()
     });
 
-    let mut client_cfg = base_client_config(srv_addr);
-    client_cfg.protocol_version = 0x00ff;
-    client_cfg.supported_versions = vec![ADTP_VERSION, 0x00ff];
-
-    let pool = AdtpClientPool::new(client_cfg).expect("client pool");
-    let conn = pool
-        .connect()
-        .await
-        .expect("connect via version negotiation");
+    let pool = AdtpClientPool::new(base_client_config(srv_addr)).expect("client pool");
+    let conn = pool.connect().await.expect("connect");
     let st = conn.stats();
     assert_eq!(st.negotiated_version, ADTP_VERSION);
     assert_eq!(st.mode, AdtpMode::Fec);
@@ -371,14 +408,11 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
     assert!(st.cc_algo.is_none(), "FEC mode must completely drop BBR");
 
     let mut stream = conn.open_stream().await.unwrap();
-    stream
-        .write_all(b"hello-version-negotiation")
-        .await
-        .unwrap();
+    stream.write_all(b"hello").await.unwrap();
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
-    assert_eq!(echoed, b"hello-version-negotiation");
+    assert_eq!(echoed, b"hello");
 
     let srv_stats = tokio::time::timeout(Duration::from_secs(5), server_task)
         .await
@@ -582,7 +616,6 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: pk,
         client_version: ADTP_VERSION,
-        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities {
             cipher_suites: CipherSuite::ChaCha20Poly1305.preferred_list(),
@@ -642,7 +675,6 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: [0u8; 32],
         client_version: ADTP_VERSION,
-        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities::default(),
         retry_token: Vec::new(),

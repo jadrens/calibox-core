@@ -90,10 +90,6 @@ pub struct ClientConfig {
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
-    /// Protocol version to propose in `CLIENT_HELLO` (defaults to `0x0001`).
-    pub protocol_version: u16,
-    /// Supported versions advertised in `CLIENT_HELLO`.
-    pub supported_versions: Vec<u16>,
 }
 
 impl Default for ClientConfig {
@@ -136,8 +132,6 @@ impl Default for ClientConfig {
             hop_ports: None,
             path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
-            protocol_version: crate::crypto::ADTP_VERSION,
-            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }
@@ -290,11 +284,6 @@ impl ClientConfig {
                 ));
             }
         }
-        if self.supported_versions.is_empty() {
-            return Err(AdtpError::InvalidConfig(
-                "supported_versions must not be empty".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -373,7 +362,6 @@ pub struct ServerConfig {
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
-    pub supported_versions: Vec<u16>,
 }
 
 impl Default for ServerConfig {
@@ -414,7 +402,6 @@ impl Default for ServerConfig {
             max_paths: 8,
             path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
-            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }
@@ -555,11 +542,6 @@ impl ServerConfig {
         if !(1..=8).contains(&self.max_paths) {
             return Err(AdtpError::InvalidConfig(
                 "max_paths must be in 1..=8".into(),
-            ));
-        }
-        if self.supported_versions.is_empty() {
-            return Err(AdtpError::InvalidConfig(
-                "supported_versions must not be empty".into(),
             ));
         }
         Ok(())

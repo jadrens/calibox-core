@@ -19,13 +19,13 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ## 报文与封装结构
 
-![ADTP v1 线缆格式与三种传输载体](/diagrams/adtp-wire.svg)
+![ADTP 线缆格式与三种传输载体](/diagrams/adtp-wire.svg)
 
 ### 10B 统一基础头（Big-Endian）
 
 | 字段 | 位宽 | 说明 |
 | --- | :---: | --- |
-| `ver` | `4b` | 协议版本，当前为 `1` |
+| `ver` | `4b` | 数据头格式的版本，当前为 `2` |
 | `pkt_type` | `3b` | 包类型 |
 | `ext` | `1b` | 为 `1` 时后接 `ext_len(2B)` 与 `[len(2B) \| type(2B) \| data]` TLV 列表；数据面为 `0` |
 | `flags` | `6b` | 包标志位 |

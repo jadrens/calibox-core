@@ -502,7 +502,6 @@ pub struct ClientHello {
     pub timestamp_ms: u64,
     pub client_ephemeral_pk: [u8; 32],
     pub client_version: u16,
-    pub supported_versions: Vec<u16>,
     pub mode: AdtpMode,
     pub capabilities: Capabilities,
     pub retry_token: Vec<u8>,
@@ -562,11 +561,6 @@ fn build_client_hello_tlvs(ch: &ClientHello) -> Vec<ExtTlv> {
         EXT_CLIENT_VERSION,
         ch.client_version.to_be_bytes().to_vec(),
     ));
-    let mut vers = Vec::with_capacity(ch.supported_versions.len() * 2);
-    for &v in &ch.supported_versions {
-        vers.extend_from_slice(&v.to_be_bytes());
-    }
-    tlvs.push(ExtTlv::new(EXT_SUPPORTED_VERSIONS, vers));
     let mut cap_bytes = Vec::new();
     ch.capabilities.encode(&mut cap_bytes);
     tlvs.push(ExtTlv::new(EXT_CAPABILITIES, cap_bytes));
@@ -704,15 +698,6 @@ pub fn open_client_hello(
     let client_version = find_ext(&tlvs, EXT_CLIENT_VERSION)
         .and_then(|b| b.try_into().ok().map(u16::from_be_bytes))
         .unwrap_or(u16::from(hdr.ver));
-    let mut supported_versions = Vec::new();
-    if let Some(vs) = find_ext(&tlvs, EXT_SUPPORTED_VERSIONS) {
-        if vs.len() % 2 != 0 {
-            return Err(AdtpError::Wire("odd EXT_SUPPORTED_VERSIONS length".into()));
-        }
-        for chunk in vs.chunks_exact(2) {
-            supported_versions.push(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
-    }
     let mode = find_ext(&tlvs, EXT_MODE)
         .and_then(|b| b.first().copied().and_then(AdtpMode::from_u8))
         .unwrap_or(AdtpMode::Fec);
@@ -736,7 +721,6 @@ pub fn open_client_hello(
             timestamp_ms,
             client_ephemeral_pk,
             client_version,
-            supported_versions,
             mode,
             capabilities,
             retry_token,
@@ -1878,7 +1862,6 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             client_ephemeral_pk: c_pk,
             client_version: ADTP_VERSION,
-            supported_versions: vec![ADTP_VERSION],
             mode: AdtpMode::Fec,
             capabilities: Capabilities::default(),
             retry_token: Vec::new(),

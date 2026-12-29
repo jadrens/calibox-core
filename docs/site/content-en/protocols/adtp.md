@@ -17,11 +17,11 @@ ADTP (Adaptive Datagram Transport Protocol, `calibox-adtp`) is a low-latency mul
 
 ## Wire Format & Encapsulation
 
-![ADTP v1 wire format and carriers](/diagrams/en/adtp-wire.svg)
+![ADTP wire format and carriers](/diagrams/en/adtp-wire.svg)
 
 | Field | Width | Description |
 | --- | :---: | --- |
-| `ver` | `4b` | Protocol version (`1`) |
+| `ver` | `4b` | Version of this header, currently `2` |
 | `pkt_type` | `3b` | Packet type |
 | `ext` | `1b` | `1` appends `ext_len(2B)` + `[len(2B) \| type(2B) \| data]` TLVs. `0` on the data path |
 | `flags` | `6b` | Header flags |
