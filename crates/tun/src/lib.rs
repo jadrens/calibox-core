@@ -6,6 +6,8 @@ use anyhow::Result;
 use calibox_transport::Handler;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+mod alltun;
 pub mod checksum;
 pub mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -26,6 +28,8 @@ pub mod passage;
 mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod restore;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod routes;
 pub mod segments;
@@ -73,8 +77,12 @@ pub enum RouteMode {
     /// Preserve the host route for physical source addresses.
     #[default]
     Black,
+    /// Send everything to TUN except LAN routes and explicit exclusions.
+    White,
     /// Keep only tracked replies on the host route.
     ContraTun,
+    /// Also pass connections from other hosts through TUN on their way to local services.
+    AllTun,
 }
 
 /// Selects how packets delivered by the TUN device become Handler calls.
@@ -233,13 +241,17 @@ impl Config {
     }
 
     fn validate_route_mode(&self) -> Result<()> {
-        if self.route_mode == RouteMode::ContraTun {
-            anyhow::ensure!(
-                cfg!(target_os = "linux"),
-                "route-mode contra-tun requires Linux"
-            );
-            anyhow::ensure!(self.auto_route, "route-mode contra-tun requires auto-route");
-        }
+        let mode = match self.route_mode {
+            RouteMode::Black => return Ok(()),
+            RouteMode::White => "white",
+            RouteMode::ContraTun => "contra-tun",
+            RouteMode::AllTun => "all-tun",
+        };
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "route-mode {mode} requires Linux"
+        );
+        anyhow::ensure!(self.auto_route, "route-mode {mode} requires auto-route");
         Ok(())
     }
 
@@ -498,6 +510,14 @@ fn prepare_linux_device(
             "missing egress routing mark"
         );
     }
+    #[cfg(target_os = "linux")]
+    let device = {
+        let all = config.route_mode == RouteMode::AllTun;
+        alltun::Device {
+            inner: device,
+            forwarder: all.then(|| alltun::Forwarder::open(&config)).transpose()?,
+        }
+    };
     let routes = routes::Routes::install(&config)?;
     let redirect = redirect::Redirect::install(&config)?;
     tracing::info!(
@@ -515,14 +535,26 @@ fn prepare_linux_device(
     let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
     Ok(Box::pin(async move {
         let _routes_guard = routes;
-        if let Some(redirect) = redirect {
-            tokio::select! {
-                r = stack::run_tun(device, config, dispatcher.clone(), false, None) => r,
-                r = redirect.serve(dispatcher) => r,
+        #[cfg(target_os = "linux")]
+        let forwarder = device.forwarder.clone();
+        let run = async {
+            if let Some(redirect) = redirect {
+                tokio::select! {
+                    r = stack::run_tun(device, config, dispatcher.clone(), false, None) => r,
+                    r = redirect.serve(dispatcher) => r,
+                }
+            } else {
+                stack::run_tun(device, config, dispatcher, false, None).await
             }
-        } else {
-            stack::run_tun(device, config, dispatcher, false, None).await
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(forwarder) = forwarder {
+            return tokio::select! {
+                r = run => r,
+                r = forwarder.follow() => r,
+            };
         }
+        run.await
     }))
 }
 
