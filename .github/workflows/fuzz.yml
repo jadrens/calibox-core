@@ -53,7 +53,7 @@ jobs:
           if [ "$ALL" = true ]; then
             fuzz=true
           else
-            files=$(git diff --name-only origin/main...HEAD)
+            files=$(git diff --name-only origin/dev...HEAD)
             echo "$files"
             if grep -qE '^(crates/|fuzz/|Cargo\.(toml|lock)$|\.github/workflows/fuzz\.yml$)' <<< "$files"; then
               fuzz=true
@@ -69,6 +69,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # The nightly run starts on main, but tests the development.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
           persist-credentials: false
       - name: Install Rustfmt
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt && rustup default "$RUST_VERSION"
@@ -110,6 +112,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.filter.outputs.run == 'true'
         with:
+          # The nightly run starts on main, but tests the development.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
           persist-credentials: false
       - name: Install Rust nightly & cargo-fuzz
         if: steps.filter.outputs.run == 'true'

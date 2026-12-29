@@ -25,6 +25,8 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 
 > [!NOTE]
 > 目前只有预发布版（alpha），配置格式和自研协议仍可能变化，升级时请同时更新客户端和服务端。
+>
+> `main` 分支和[在线文档](https://jadrens.github.io/calibox-core/zh/)对应最近一次发布的版本。新功能在 [`dev`](https://github.com/jadrens/calibox-core/tree/dev) 分支开发，下次发布时才合入 `main`。
 
 ## 功能
 
@@ -308,7 +310,7 @@ Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/c
 
 ## 参与贡献
 
-开发环境和提交要求见[参与贡献](CONTRIBUTING.md)，代码结构见[架构与构建](https://jadrens.github.io/calibox-core/zh/docs/other/architecture/)。发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
+请从 `dev` 分支开始，并向 `dev` 提交 pull request。开发环境和提交要求见[参与贡献](CONTRIBUTING.md)，代码结构见[架构与构建](https://jadrens.github.io/calibox-core/zh/docs/other/architecture/)。发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://jadrens.github.io/calibox-core/code-lines-dark.svg">

@@ -1,8 +1,8 @@
 name: ADTP Benchmark
 
-# Compares two revisions of ADTP. Either push to a bench/** branch (base: main), or run it by
+# Compares two revisions of ADTP. Either push to a bench/** branch (base: dev), or run it by
 # hand on any branch and choose the base:
-#   gh workflow run adtp-bench.yml --ref dev -f base=origin/main -f seeds=30
+#   gh workflow run adtp-bench.yml --ref <branch> -f base=origin/main -f seeds=30
 on:
   push:
     branches:
@@ -11,7 +11,7 @@ on:
     inputs:
       base:
         description: Revision to compare against (branch as origin/<name>, tag or commit)
-        default: origin/main
+        default: origin/dev
       seeds:
         description: Lab seeds per scenario
         default: '30'
@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BASE_REF: ${{ inputs.base || 'origin/main' }}
+  BASE_REF: ${{ inputs.base || 'origin/dev' }}
   SEEDS: ${{ inputs.seeds || '30' }}
   CARGO_TERM_COLOR: never
 
@@ -139,7 +139,7 @@ jobs:
           - name: new
             ref: ''
           - name: base
-            ref: ${{ inputs.base || 'origin/main' }}
+            ref: ${{ inputs.base || 'origin/dev' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
