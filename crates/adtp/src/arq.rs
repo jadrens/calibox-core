@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
+use crate::stripe::StripeReport;
 use crate::wire::Frame;
 
 /// Initial RTT estimate before first physical ACK sample (100ms).
@@ -207,6 +208,8 @@ pub struct SentPacket {
     pub is_fec_repair: bool,
     /// Retransmission generation (`0` = original transmission, incremented on each recovery).
     pub retx_gen: u8,
+    /// The stripe this is a piece of. Its stream frames are there and not in `frames`.
+    pub stripe: Option<u64>,
     /// Retransmittable frames carried in this packet.
     pub frames: Vec<Frame>,
 }
@@ -242,6 +245,8 @@ pub struct AckOutcome {
     pub fec_recovered_packets: u64,
     /// Packets newly declared lost (for ARQ retransmission & CC / optimizer loss signal).
     pub lost_packets: Vec<SentPacket>,
+    /// Stripes of the packets that arrived, once for each.
+    pub arrived_pieces: Vec<u64>,
     /// Packets previously declared lost or FEC-recovered that subsequently arrived physically
     /// (confirmed reordering / spurious loss, NOT physical drop).
     pub spurious_losses: u64,
@@ -507,6 +512,7 @@ impl ArqSender {
                 if let Some(entry) = self.in_flight.remove(&pn) {
                     newly_acked = true;
                     let pkt = entry.pkt;
+                    outcome.arrived_pieces.extend(pkt.stripe);
                     if !pkt.is_pmtud_probe {
                         self.bytes_in_flight =
                             self.bytes_in_flight.saturating_sub(pkt.bytes as u64);
@@ -693,6 +699,7 @@ impl ArqSender {
                 if let Some(entry) = self.in_flight.remove(&pn) {
                     newly_acked = true;
                     let pkt = entry.pkt;
+                    outcome.arrived_pieces.extend(pkt.stripe);
                     if !pkt.is_pmtud_probe {
                         self.on_inflight_bytes_lost(pkt.bytes as u64, pn);
                     }
@@ -1154,6 +1161,7 @@ impl AckReceiver {
             d_avg_us,
             d_p95_us,
             rank_deficit,
+            stripes: StripeReport::default(),
         })
     }
 
@@ -1183,6 +1191,7 @@ impl AckReceiver {
                 d_avg_us,
                 d_p95_us,
                 rank_deficit: 0,
+                stripes: StripeReport::default(),
             })
         } else {
             Some(Frame::RetxAck {
@@ -1271,6 +1280,7 @@ mod tests {
                     is_pmtud_probe: false,
                     is_fec_repair: false,
                     retx_gen: 0,
+                    stripe: None,
                     frames: vec![Frame::Ping],
                 });
             }
@@ -1303,6 +1313,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1336,6 +1347,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1388,6 +1400,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1424,6 +1437,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1441,6 +1455,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1470,6 +1485,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: vec![Frame::Ping],
         });
         sender.mark_app_limited();
@@ -1486,6 +1502,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1518,6 +1535,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: vec![Frame::Ping],
             });
         }

@@ -30,6 +30,7 @@ pub mod mux;
 pub mod optimizer;
 pub mod recovery_model;
 mod retx_ml;
+pub mod stripe;
 pub mod wire;
 
 pub use carrier::{PacketCarrier, bind_carrier};

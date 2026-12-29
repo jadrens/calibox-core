@@ -13,6 +13,7 @@ use crate::crypto::{
 };
 use crate::error::{AdtpError, Result};
 use crate::fec::{FecRepair, MAX_FEC_WINDOW};
+use crate::stripe::{StripeRepair, StripeReport};
 
 // ---------------------------------------------------------------------------
 // QUIC-style VarInt (RFC 9000 §16): 1 / 2 / 4 / 8 bytes
@@ -1275,6 +1276,19 @@ pub enum Frame {
         d_avg_us: u32,
         d_p95_us: u32,
         rank_deficit: u16,
+        stripes: StripeReport,
+    },
+    /// Stream frames, as packet `index` of a stripe.
+    Stripe {
+        stripe: u64,
+        index: u8,
+        length_before: u8,
+        data: Bytes,
+    },
+    StripeRepair(StripeRepair),
+    /// Stripes before this one will not be finished.
+    StripeSkip {
+        before: u64,
     },
     /// Combination of the protected packets `first_sn .. first_sn + len`.
     FecRepair(FecRepair),
@@ -1312,6 +1326,9 @@ impl Frame {
         matches!(
             self,
             Frame::FecAck { .. }
+                | Frame::Stripe { .. }
+                | Frame::StripeRepair(_)
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecFeedback { .. }
                 | Frame::DialUpdate { .. }
@@ -1400,6 +1417,7 @@ impl Frame {
                 d_avg_us,
                 d_p95_us,
                 rank_deficit,
+                stripes,
             } => {
                 out.push(0x0A);
                 encode_varint(*largest_acked, out);
@@ -1417,6 +1435,42 @@ impl Frame {
                 out.extend_from_slice(&d_avg_us.to_be_bytes());
                 out.extend_from_slice(&d_p95_us.to_be_bytes());
                 out.extend_from_slice(&rank_deficit.to_be_bytes());
+                // Stripes as distances from the first incomplete one, which are short.
+                let first = stripes.complete_before;
+                encode_varint(first, out);
+                encode_varint(stripes.held.len() as u64, out);
+                for &(stripe, held) in &stripes.held {
+                    encode_varint(stripe - first, out);
+                    out.push(held);
+                }
+                encode_varint(stripes.complete.len() as u64, out);
+                for &stripe in &stripes.complete {
+                    encode_varint(stripe - first, out);
+                }
+            }
+            Frame::Stripe {
+                stripe,
+                index,
+                length_before,
+                data,
+            } => {
+                out.push(0x12);
+                encode_varint(*stripe, out);
+                out.extend_from_slice(&[*index, *length_before]);
+                encode_varint(data.len() as u64, out);
+                out.extend_from_slice(data);
+            }
+            Frame::StripeRepair(repair) => {
+                out.push(0x13);
+                encode_varint(repair.stripe, out);
+                out.extend_from_slice(&[repair.len, repair.length_before]);
+                out.extend_from_slice(&repair.seed.to_be_bytes());
+                encode_varint(repair.payload.len() as u64, out);
+                out.extend_from_slice(&repair.payload);
+            }
+            Frame::StripeSkip { before } => {
+                out.push(0x14);
+                encode_varint(*before, out);
             }
             Frame::FecRepair(repair) => {
                 out.push(0x0B);
@@ -1561,6 +1615,31 @@ impl Frame {
                 let d_avg_us = read_u32(buf, pos)?;
                 let d_p95_us = read_u32(buf, pos)?;
                 let rank_deficit = read_u16(buf, pos)?;
+                let mut stripes = StripeReport {
+                    complete_before: read_varint_at(buf, pos)?,
+                    ..StripeReport::default()
+                };
+                let first = stripes.complete_before;
+                let stripe = |ahead: u64| {
+                    let at = first.checked_add(ahead);
+                    at.ok_or_else(|| AdtpError::Wire("invalid stripe in FecAck".into()))
+                };
+                let n_h = read_len_varint_at(buf, pos)?;
+                if n_h > 256 {
+                    return Err(AdtpError::Wire("too many stripes in FecAck".into()));
+                }
+                for _ in 0..n_h {
+                    let at = stripe(read_varint_at(buf, pos)?)?;
+                    stripes.held.push((at, read_u8(buf, pos)?));
+                }
+                let n_c = read_len_varint_at(buf, pos)?;
+                if n_c > 256 {
+                    return Err(AdtpError::Wire("too many stripes in FecAck".into()));
+                }
+                for _ in 0..n_c {
+                    let at = stripe(read_varint_at(buf, pos)?)?;
+                    stripes.complete.push(at);
+                }
                 Ok(Frame::FecAck {
                     largest_acked,
                     ack_delay_us,
@@ -1569,6 +1648,7 @@ impl Frame {
                     d_avg_us,
                     d_p95_us,
                     rank_deficit,
+                    stripes,
                 })
             }
             0x0B => {
@@ -1587,6 +1667,40 @@ impl Frame {
                     payload,
                 }))
             }
+            0x12 => {
+                let stripe = read_varint_at(buf, pos)?;
+                let index = read_u8(buf, pos)?;
+                let length_before = read_u8(buf, pos)?;
+                let size = read_len_varint_at(buf, pos)?;
+                let data = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
+                Ok(Frame::Stripe {
+                    stripe,
+                    index,
+                    length_before,
+                    data,
+                })
+            }
+            0x13 => {
+                let stripe = read_varint_at(buf, pos)?;
+                let len = read_u8(buf, pos)?;
+                let length_before = read_u8(buf, pos)?;
+                let seed = read_u16(buf, pos)?;
+                let size = read_len_varint_at(buf, pos)?;
+                if len == 0 || size < 2 {
+                    return Err(AdtpError::Wire("invalid StripeRepair".into()));
+                }
+                let payload = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
+                Ok(Frame::StripeRepair(StripeRepair {
+                    stripe,
+                    len,
+                    length_before,
+                    seed,
+                    payload,
+                }))
+            }
+            0x14 => Ok(Frame::StripeSkip {
+                before: read_varint_at(buf, pos)?,
+            }),
             0x11 => Ok(Frame::FecSource {
                 sn: read_varint_at(buf, pos)?,
             }),
@@ -1857,7 +1971,26 @@ mod tests {
                 d_avg_us: 22_000,
                 d_p95_us: 28_500,
                 rank_deficit: 1,
+                stripes: StripeReport {
+                    complete_before: 7,
+                    held: vec![(7, 3), (9, 255)],
+                    complete: vec![8],
+                },
             },
+            Frame::Stripe {
+                stripe: 300,
+                index: 254,
+                length_before: 64,
+                data: Bytes::from_static(b"frames"),
+            },
+            Frame::StripeRepair(StripeRepair {
+                stripe: 300,
+                len: 255,
+                length_before: 64,
+                seed: 9,
+                payload: vec![7; 20].into(),
+            }),
+            Frame::StripeSkip { before: 1 << 40 },
             Frame::FecRepair(FecRepair {
                 first_sn: 190,
                 len: 10,

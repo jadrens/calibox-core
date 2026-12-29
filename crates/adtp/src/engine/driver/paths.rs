@@ -108,6 +108,7 @@ impl PathConfig {
                     self.fec.exogenous_delay_filter,
                 ),
                 self.perf.gf256_fec,
+                self.perf.conn_window,
                 now,
             ),
             AdtpMode::Retransmit => ModeController::new_retransmit(
@@ -166,6 +167,10 @@ pub(super) struct Path {
     pub(super) ctrl: ModeController,
     pub(super) ctrl_queue: VecDeque<Frame>,
     pub(super) pending_repairs: VecDeque<FecRepair>,
+    /// Largest packet number acknowledged together with a report on stripes.
+    pub(super) last_report: u64,
+    /// When a packet was last added to a stripe.
+    pub(super) last_piece: Instant,
     pub(super) repair_stagger_at: Option<Instant>,
     pub(super) batch_enabled: bool,
     pub(super) current_mtu: u16,
@@ -295,6 +300,8 @@ impl Path {
             ctrl,
             ctrl_queue: VecDeque::new(),
             pending_repairs: VecDeque::new(),
+            last_report: 0,
+            last_piece: now,
             repair_stagger_at: None,
             current_mtu: initial_mtu,
             max_mtu,
@@ -583,9 +590,20 @@ impl Path {
         let stagger = (!self.pending_repairs.is_empty())
             .then_some(self.repair_stagger_at)
             .flatten();
-        match (tail, stagger) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        [tail, stagger, self.stripe_closes_at()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// When to stop waiting for more packets for the open stripe. This delays the repairs for its
+    /// last ones by a small part of the time an answer to them would take.
+    pub(super) fn stripe_closes_at(&self) -> Option<Instant> {
+        match &self.ctrl {
+            ModeController::Fec { stripes_tx, .. } if stripes_tx.is_open() => {
+                Some(self.last_piece + Duration::from_micros(self.arq.rtt.srtt_us / 8))
+            }
+            _ => None,
         }
     }
 

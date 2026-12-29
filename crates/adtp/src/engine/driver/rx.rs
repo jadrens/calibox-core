@@ -2,11 +2,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use crate::clock::Instant;
 use crate::config::FecPolicy;
 use crate::crypto::{decode_pn_u32, path_of_wire_pn, path_pn, seq_of_path_pn, seq_of_wire_pn};
 use crate::mux::CONN_ERR_STREAM_LIMIT;
 use crate::optimizer::MAX_DATAGRAM_REPAIRS;
+use crate::stripe::StripeReport;
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, PacketHeader, PacketType, decode_frames,
     decode_frames_bytes, open_data_packet_bytes,
@@ -285,6 +288,7 @@ impl ConnDriver {
                 d_avg_us,
                 d_p95_us,
                 rank_deficit,
+                stripes,
             } => {
                 self.on_ack(
                     largest_acked,
@@ -296,6 +300,38 @@ impl ConnDriver {
                     rank_deficit,
                     now,
                 );
+                self.on_stripe_report(largest_acked, &stripes);
+            }
+            Frame::Stripe {
+                stripe,
+                index,
+                length_before,
+                data,
+            } => {
+                if let ModeController::Fec { stripes_rx, .. } = &mut self.path.ctrl {
+                    let (new, rebuilt) =
+                        stripes_rx.on_packet(stripe, index, length_before, data.clone());
+                    if new {
+                        self.on_piece(&data, now);
+                    }
+                    for piece in rebuilt {
+                        self.path.fec_recovered += 1;
+                        self.on_piece(&piece, now);
+                    }
+                }
+            }
+            Frame::StripeRepair(repair) => {
+                if let ModeController::Fec { stripes_rx, .. } = &mut self.path.ctrl {
+                    for piece in stripes_rx.on_repair(repair) {
+                        self.path.fec_recovered += 1;
+                        self.on_piece(&piece, now);
+                    }
+                }
+            }
+            Frame::StripeSkip { before } => {
+                if let ModeController::Fec { stripes_rx, .. } = &mut self.path.ctrl {
+                    stripes_rx.skip_to(before);
+                }
             }
             Frame::FecSource { .. } => {}
             Frame::FecFeedback {
@@ -356,6 +392,37 @@ impl ConnDriver {
         }
     }
 
+    /// Handle the stream frames in a packet of a stripe. Nothing else belongs there.
+    fn on_piece(&mut self, piece: &Bytes, now: Instant) {
+        for frame in decode_frames_bytes(piece).unwrap_or_default() {
+            if matches!(frame, Frame::Stream { .. }) {
+                self.handle_frame(frame, now);
+            }
+        }
+    }
+
+    /// Call after `on_ack` for the same acknowledgement.
+    fn on_stripe_report(&mut self, largest_acked: u64, report: &StripeReport) {
+        let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl else {
+            return;
+        };
+        // An acknowledgement that was overtaken knows less than its successor.
+        if largest_acked < self.path.last_report {
+            return;
+        }
+        self.path.last_report = largest_acked;
+        stripes_tx.on_report(report);
+        if let Some(before) = stripes_tx.skip_for(report)
+            && !self
+                .path
+                .ctrl_queue
+                .iter()
+                .any(|f| matches!(f, Frame::StripeSkip { .. }))
+        {
+            self.path.ctrl_queue.push_back(Frame::StripeSkip { before });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_ack(
         &mut self,
@@ -375,6 +442,16 @@ impl ConnDriver {
             fec_ranges,
             now,
         );
+        if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl {
+            for &stripe in &outcome.arrived_pieces {
+                stripes_tx.on_piece_settled(stripe, true);
+            }
+            for lost in &outcome.lost_packets {
+                if let Some(stripe) = lost.stripe {
+                    stripes_tx.on_piece_settled(stripe, false);
+                }
+            }
+        }
 
         if outcome.physical_acked_packets > 0 {
             self.path.stalled = None;
@@ -493,6 +570,7 @@ impl ConnDriver {
             ModeController::Fec {
                 optimizer,
                 fec_enc,
+                stripes_tx,
                 window,
                 fec_policy,
                 fec_max_window,
@@ -556,6 +634,10 @@ impl ConnDriver {
                             win_len.clamp(8, usize::from(*fec_max_window).max(8))
                         };
                         optimizer.set_window_k(covered as u8);
+                        // As many packets as a round trip holds, but not so few that the
+                        // number of losses in a stripe is mostly chance.
+                        let flight = optimizer.decision().cwnd_bytes as usize / frame_budget;
+                        stripes_tx.set_size(flight.max(64));
 
                         let target_bps = match *fec_policy {
                             FecPolicy::Off => 0,

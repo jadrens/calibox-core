@@ -7,8 +7,9 @@ use crate::arq::SentPacket;
 use crate::clock::Instant;
 use crate::wire::Frame;
 
+use super::super::controller::ModeController;
 use super::paths::{Link, schedule};
-use super::tx_plan::RepairAction;
+use super::tx_plan::{RepairAction, STRIPE_OVERHEAD};
 use super::{ConnDriver, send_carrier_packet};
 
 impl ConnDriver {
@@ -84,8 +85,10 @@ impl ConnDriver {
                 {
                     self.on_send_error(&e, Instant::now());
                     for unsent in remaining.rev() {
+                        self.piece_unsent(unsent.stripe);
                         self.requeue_unsent(unsent.frames, unsent.retx_gen);
                     }
+                    self.piece_unsent(packet.stripe);
                     self.requeue_unsent(packet.frames, packet.retx_gen);
                     break;
                 }
@@ -159,12 +162,18 @@ impl ConnDriver {
         self.stage_control_and_tail_repairs(now);
         let repair_pacer_deadline = self.send_due_repairs().await;
 
-        let budget =
-            if self.protects() || (!self.datagram_queue.is_empty() && self.auto_fec_enabled()) {
-                self.protected_budget()
-            } else {
-                self.max_frame_budget()
-            };
+        // Repairs are as large as the packets, which may not fit any more.
+        if let ModeController::Fec { stripes_tx, .. } = &self.path.ctrl
+            && stripes_tx.largest() + STRIPE_OVERHEAD > self.max_frame_budget()
+        {
+            self.give_up_stripes();
+        }
+
+        let budget = if !self.datagram_queue.is_empty() && self.mode.is_fec() {
+            self.protected_budget()
+        } else {
+            self.max_frame_budget()
+        };
         let mut burst_sent = 0usize;
         self.path.pacer_deadline = repair_pacer_deadline;
 
@@ -179,7 +188,7 @@ impl ConnDriver {
             if self.path.batch_enabled
                 && link.carrier.supports_segments()
                 && plan.batch_limit >= 2
-                && matches!(plan.packet.frames.as_slice(), [Frame::Stream { .. }])
+                && plan.only_stream
                 && self.retransmit_queue.is_empty()
                 && self.path.ctrl_queue.is_empty()
                 && self.datagram_queue.is_empty()
@@ -213,6 +222,7 @@ impl ConnDriver {
                 } else {
                     plan.packet.frames
                 };
+                self.piece_unsent(plan.packet.stripe);
                 self.requeue_unsent(frames, plan.packet.retx_gen);
                 break;
             }
@@ -252,6 +262,7 @@ impl ConnDriver {
                 || self.retransmits_waiting()
                 || self.datagrams_waiting()
                 || !self.path.pending_repairs.is_empty()
+                || self.owes_stripe_repair()
                 || self.mux.has_sendable_data(self.path.hold);
             if burst_sent >= 64 && self.path.arq.bytes_in_flight < cwnd && has_more_tx {
                 self.tx_notify.notify_one();

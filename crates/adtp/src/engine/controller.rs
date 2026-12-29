@@ -5,6 +5,7 @@ use crate::clock::Instant;
 use crate::config::{CcAlgo, FecPolicy};
 use crate::fec::{FecDecoder, FecEncoder};
 use crate::optimizer::UtilityOptimizer;
+use crate::stripe::{StripeReceiver, StripeSender};
 
 use super::fec_window::FecWindow;
 
@@ -15,13 +16,15 @@ pub(super) enum ModeController {
         optimizer: Box<UtilityOptimizer>,
         fec_enc: Box<FecEncoder>,
         fec_dec: Box<FecDecoder>,
+        /// Streams go in stripes, `fec_enc` and `fec_dec` are for datagrams.
+        stripes_tx: Box<StripeSender>,
+        stripes_rx: Box<StripeReceiver>,
         window: FecWindow,
         fec_policy: FecPolicy,
         fec_max_window: u8,
         fec_fixed_redundancy_bps: u16,
         last_redundancy_bps: u16,
         last_unrec_count: u64,
-        selective_fec_budget_bytes: i64,
     },
     /// Explicit Retransmit Mode (`cid & 1 == 1`): zero FEC memory allocation; RACK-TLP + BBRv3/Copa.
     Retransmit {
@@ -40,6 +43,7 @@ impl ModeController {
         fec_fixed_redundancy_bps: u16,
         recovery: (crate::config::RecoveryPolicy, f64, bool),
         simd: crate::config::SimdMode,
+        rx_buffer: usize,
         now: Instant,
     ) -> Self {
         let init_bps = if fec_policy == FecPolicy::Fixed {
@@ -56,13 +60,14 @@ impl ModeController {
             optimizer,
             fec_enc,
             fec_dec,
+            stripes_tx: Box::new(StripeSender::new(simd)),
+            stripes_rx: Box::new(StripeReceiver::new(simd, rx_buffer)),
             window: FecWindow::new(now),
             fec_policy,
             fec_max_window,
             fec_fixed_redundancy_bps,
             last_redundancy_bps: init_bps,
             last_unrec_count: 0,
-            selective_fec_budget_bytes: 3_000,
         }
     }
 

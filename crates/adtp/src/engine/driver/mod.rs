@@ -23,6 +23,7 @@ use crate::crypto::{BASE_HDR_LEN, DirectionKeys};
 use crate::error::AdtpError;
 use crate::mux::{AdtpStream, StreamMuxer};
 use crate::optimizer::PathProfileCache;
+use crate::wire::decode_frames_bytes;
 use crate::wire::{
     Capabilities, FLAG_ACK_ELICITING, FLAG_SPIN, Frame, encode_pmtud_ping_padding,
     seal_short_packet_into,
@@ -165,6 +166,9 @@ pub(super) struct ConnDriver {
     pub(super) batch: Vec<SentPacket>,
     pub(super) batch_wire: Vec<u8>,
 }
+
+/// Stripes listed in an acknowledgement. It has to fit a packet.
+const MAX_REPORTED_STRIPES: usize = 64;
 
 impl ConnDriver {
     pub(super) fn new(p: ConnInitParams) -> Self {
@@ -478,8 +482,25 @@ impl ConnDriver {
         self.max_frame_budget() - NUMBER - REPAIR
     }
 
-    /// Whether every packet with data gets covered by repairs.
-    pub(super) fn protects(&self) -> bool {
+    /// How likely the repairs of a stripe may turn out to be too few. While there is more to send
+    /// a second round of them costs no time, but nothing hides it at the end.
+    pub(super) fn stripe_risk(&self) -> f64 {
+        if self.retransmits_waiting() || self.mux.has_sendable_data(self.path.hold) {
+            0.5
+        } else {
+            0.01
+        }
+    }
+
+    pub(super) fn owes_stripe_repair(&mut self) -> bool {
+        let risk = self.stripe_risk();
+        match &mut self.path.ctrl {
+            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
+            ModeController::Retransmit { .. } => false,
+        }
+    }
+
+    fn covers_datagrams(&self) -> bool {
         matches!(&self.path.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
     }
 
@@ -519,6 +540,7 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
@@ -526,6 +548,18 @@ impl ConnDriver {
                     self.retransmit_queue.push_back((f, rgen));
                     self.retransmissions += 1;
                 }
+            }
+        }
+    }
+
+    /// Send what the stripes of this path still hold as if it were lost, on whatever path.
+    pub(super) fn give_up_stripes(&mut self) {
+        let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl else {
+            return;
+        };
+        for piece in stripes_tx.take_unfinished() {
+            if let Ok(frames) = decode_frames_bytes(&piece) {
+                self.recover_lost(frames, 1);
             }
         }
     }
@@ -637,6 +671,7 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
@@ -843,6 +878,7 @@ impl ConnDriver {
                     c.recover_lost(pkt.frames, pkt.retx_gen.saturating_add(1));
                 }
                 c.recover_lost(queued.into(), 1);
+                c.give_up_stripes();
             }
             c.path.on_probe_timer(now);
             if c.path.wants_ping(in_use, keepalive, now) {
@@ -916,7 +952,8 @@ impl ConnDriver {
         let floor = (budget * 4) as u64;
         let cwnd = self.path.ctrl.cwnd_bytes().max(floor);
         let fc_blocked = self.mux.is_flow_control_blocked();
-        let has_sendable = self.retransmits_waiting()
+        let has_sendable = self.owes_stripe_repair()
+            || self.retransmits_waiting()
             || self.datagrams_waiting()
             || self.mux.has_sendable_data(self.path.hold);
         let pacer_waiting = self.path.pacer_deadline.is_some();
@@ -960,6 +997,11 @@ impl ConnDriver {
                 self.path.ctrl_queue.push_back(Frame::Ping);
             }
             for pkt in probes {
+                if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
+                    && let Some(stripe) = pkt.stripe
+                {
+                    stripes_tx.on_piece_settled(stripe, false);
+                }
                 if !pkt.is_pmtud_probe {
                     self.note_large_packet_loss(pkt.bytes, now);
                 }
@@ -981,11 +1023,16 @@ impl ConnDriver {
             self.path.ack_echo_left -= 1;
             self.path.last_rx_ack_eliciting_at = Some(now);
             let (d_avg, d_p95) = self.path.arq.rtt.measured_avg_p95_us();
-            if let Some(ack) =
-                self.path
-                    .ack_rx
-                    .build_echo_ack(d_avg, d_p95, self.mode.is_fec(), now)
-            {
+            let ack = self
+                .path
+                .ack_rx
+                .build_echo_ack(d_avg, d_p95, self.mode.is_fec(), now);
+            if let Some(mut ack) = ack {
+                if let Frame::FecAck { stripes, .. } = &mut ack
+                    && let ModeController::Fec { stripes_rx, .. } = &self.path.ctrl
+                {
+                    *stripes = stripes_rx.report(MAX_REPORTED_STRIPES);
+                }
                 self.path.ctrl_queue.push_back(ack);
             }
         }
@@ -1048,6 +1095,7 @@ impl ConnDriver {
                             is_pmtud_probe: true,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: vec![Frame::Ping],
                         });
                         self.path.pmtud_probe_pn = Some((pn, probe_mtu));
@@ -1074,6 +1122,7 @@ impl ConnDriver {
             ModeController::Retransmit { .. } => self.path.ack_rx.build_retx_ack(now),
             ModeController::Fec {
                 fec_dec,
+                stripes_rx,
                 last_unrec_count,
                 ..
             } => {
@@ -1081,7 +1130,11 @@ impl ConnDriver {
                 let unrec = fec_dec.unrecoverable_count;
                 let deficit = unrec.saturating_sub(*last_unrec_count).min(u16::MAX as u64) as u16;
                 *last_unrec_count = unrec;
-                self.path.ack_rx.build_fec_ack(d_avg, d_p95, deficit, now)
+                let mut ack = self.path.ack_rx.build_fec_ack(d_avg, d_p95, deficit, now);
+                if let Some(Frame::FecAck { stripes, .. }) = &mut ack {
+                    *stripes = stripes_rx.report(MAX_REPORTED_STRIPES);
+                }
+                ack
             }
         }
     }
@@ -1437,6 +1490,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             };
             drv.record_sent_at(packet, data, data, u64::MAX, sent_at);
@@ -1522,6 +1576,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
         // Establish 100ms min_rtt and trigger Resume revert via loss (or delay).
@@ -1537,6 +1592,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
         drv.on_ack(
@@ -1581,6 +1637,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
         drv.on_ack(
@@ -1615,6 +1672,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, true, has_new_data, u64::MAX);
@@ -1698,6 +1756,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, data, data, u64::MAX);
@@ -1742,6 +1801,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             });
             drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, ack_at);
@@ -1878,6 +1938,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: vec![Frame::Ping],
         });
         drv.send_batch_errors = 2;
@@ -1926,6 +1987,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             },
             false,
@@ -1965,6 +2027,7 @@ mod tests {
                             is_pmtud_probe: false,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: Vec::new(),
                         },
                         true,
@@ -2074,6 +2137,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             },
             false,
@@ -2121,6 +2185,7 @@ mod tests {
                             is_pmtud_probe: false,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: Vec::new(),
                         },
                         true,
@@ -2264,6 +2329,7 @@ mod tests {
                         is_pmtud_probe: false,
                         is_fec_repair: false,
                         retx_gen: 0,
+                        stripe: None,
                         frames: Vec::new(),
                     },
                     true,
@@ -2532,6 +2598,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             },
             false,
@@ -2572,6 +2639,7 @@ mod tests {
                             is_pmtud_probe: false,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: Vec::new(),
                         },
                         true,
@@ -2607,6 +2675,7 @@ mod tests {
                     is_pmtud_probe: false,
                     is_fec_repair: false,
                     retx_gen: 0,
+                    stripe: None,
                     frames: Vec::new(),
                 },
                 true,
@@ -2650,6 +2719,7 @@ mod tests {
                         is_pmtud_probe: false,
                         is_fec_repair: false,
                         retx_gen: 0,
+                        stripe: None,
                         frames: Vec::new(),
                     },
                     true,
