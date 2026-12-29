@@ -249,7 +249,7 @@ fn compute_exclusion_sets(
 
 /// Drains pending route events. Returns true when a refresh is due: either an
 /// event arrived or the kernel reports that it dropped some (`ENOBUFS`).
-fn drain_netlink_events(fd: RawFd) -> bool {
+pub(crate) fn drain_netlink_events(fd: RawFd) -> bool {
     let mut buf = [0u8; 8192];
     let mut any = false;
     loop {

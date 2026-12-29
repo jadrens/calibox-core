@@ -12,7 +12,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
-use calibox_tun::{Config, Stack, prepare};
+use calibox_tun::{Config, RouteMode, Stack, prepare};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, duplex, split},
     net::TcpStream,
@@ -1091,22 +1091,58 @@ async fn white_captures_physical_sources_and_keeps_exclusions() -> Result<()> {
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
 async fn contra_tun_preserves_server_replies_and_captures_bound_clients() -> Result<()> {
-    check_contra_tun(Stack::Smoltcp, false).await
+    check_inbound(RouteMode::ContraTun, Stack::Smoltcp, false).await
 }
 
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
 async fn contra_tun_system_relay() -> Result<()> {
-    check_contra_tun(Stack::System, false).await
+    check_inbound(RouteMode::ContraTun, Stack::System, false).await
 }
 
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
 async fn contra_tun_mixed_with_auto_redirect() -> Result<()> {
-    check_contra_tun(Stack::Mixed, true).await
+    check_inbound(RouteMode::ContraTun, Stack::Mixed, true).await
 }
 
-async fn check_contra_tun(stack: Stack, auto_redirect: bool) -> Result<()> {
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_passes_inbound_connections_through_the_device() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::Smoltcp, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_system_relay() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::System, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_mixed_with_auto_redirect() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::Mixed, true).await
+}
+
+/// More that `all-tun` has to carry: a long answer and a fragmented datagram.
+fn serve_bulk(address: &str) -> Result<()> {
+    use std::io::Write;
+    let tcp = std::net::TcpListener::bind(address)?;
+    let udp = std::net::UdpSocket::bind(address)?;
+    std::thread::spawn(move || {
+        let (mut client, _) = tcp.accept().unwrap();
+        client.write_all(&[7; 300_000]).unwrap();
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let (n, from) = udp.recv_from(&mut buf).unwrap();
+        udp.send_to(&buf[..n], from).unwrap();
+    });
+    Ok(())
+}
+
+/// Another host connects to services here, and this host connects back to the same address.
+async fn check_inbound(mode: RouteMode, stack: Stack, auto_redirect: bool) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     use tokio::net::{TcpListener, TcpSocket, UdpSocket};
@@ -1114,6 +1150,39 @@ async fn check_contra_tun(stack: Stack, auto_redirect: bool) -> Result<()> {
     calibox_transport::net::set_routing_mark(7001)?;
     let before = cmd_out("nft", &["list", "tables"]);
     let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
+    let demux = "/proc/sys/net/ipv4/ip_early_demux";
+    let demux_before = std::fs::read_to_string(demux)?;
+    let all = mode == RouteMode::AllTun;
+    if all {
+        // Without forwarding, the mode refuses to start and changes nothing.
+        std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "0")?;
+        let config = Config {
+            auto_route: true,
+            route_mode: mode,
+            routing_mark: 7001,
+            ..Config::default()
+        };
+        let error = prepare(config, "tun-in".into(), Arc::new(EchoHandler::default()))
+            .await
+            .err()
+            .expect("forwarding is off");
+        assert!(error.to_string().contains("ipv4.conf.all.forwarding"));
+        for family in ["ipv4", "ipv6"] {
+            std::fs::write(format!("/proc/sys/net/{family}/conf/all/forwarding"), "1")?;
+        }
+        // What a killed process leaves behind. The next one has to put the rule back.
+        for family in ["-4", "-6"] {
+            let local = ["lookup", "local"];
+            cmd_out(
+                "ip",
+                &[&[family, "rule", "add", "pref", "8792"], &local[..]].concat(),
+            );
+            cmd_out(
+                "ip",
+                &[&[family, "rule", "del", "pref", "0"], &local[..]].concat(),
+            );
+        }
+    }
     // A separate network namespace sends both TCP and UDP to local listeners.
     // Use a source behind the gateway so main's connected prefix cannot hide
     // a broken reply path. No named namespaces survive a failed assertion.
@@ -1123,7 +1192,7 @@ async fn check_contra_tun(stack: Stack, auto_redirect: bool) -> Result<()> {
             "python3",
             "-uc",
             r#"
-import socket, subprocess
+import socket, subprocess, sys, time
 print('ready')
 input()
 def ip(args):
@@ -1140,18 +1209,62 @@ for af, src, dst in [(socket.AF_INET,'198.51.100.1','192.0.2.2'),
         with socket.socket(af,kind) as s:
             s.settimeout(5)
             s.bind((src,0))
-            s.connect((dst,31001))
+            # Neighbour discovery can fail right after the link came up.
+            for attempt in range(5):
+                try:
+                    s.connect((dst,31001))
+                    break
+                except OSError as e:
+                    if e.errno != 113 or attempt == 4: raise
             for msg in (b'one', b'two'):
                 s.sendall(msg)
                 assert s.recv(3, socket.MSG_WAITALL) == msg
+    if sys.argv[1] == 'true':
+        subprocess.run(['ping','-c1','-W3','-I',src,dst], check=True, stdout=subprocess.DEVNULL)
+        with socket.socket(af,socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            try:
+                s.connect((dst,31009))
+                raise SystemExit('closed port accepted')
+            except ConnectionRefusedError:
+                pass
+        with socket.socket(af,socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31009))
+            s.send(b'x')
+            try:
+                s.recv(1)
+                raise SystemExit('closed UDP port answered')
+            except ConnectionRefusedError:
+                pass
+        with socket.socket(af,socket.SOCK_STREAM) as s:
+            s.settimeout(10)
+            s.bind((src,0))
+            s.connect((dst,31003))
+            with s.makefile('rb') as f:
+                assert len(f.read()) == 300000
+        with socket.socket(af,socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31003))
+            # A veth drops frames above the MTU of the other end.
+            ip('link set peer0 mtu 1400')
+            s.send(b'z' * 3000)
+            assert s.recv(4096) == b'z' * 3000
+            ip('link set peer0 mtu 1500')
+print('passed')
 input()
 "#,
+            &all.to_string(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut ready = String::new();
-    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut ready)?;
+    let mut peer_out = BufReader::new(peer.stdout.take().unwrap());
+    peer_out.read_line(&mut ready)?;
     assert_eq!(ready.trim(), "ready");
     cmd_out(
         "ip",
@@ -1195,7 +1308,7 @@ input()
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
-        route_mode: calibox_tun::RouteMode::ContraTun,
+        route_mode: mode,
         stack,
         auto_redirect,
         routing_mark: 7001,
@@ -1208,6 +1321,13 @@ input()
     let mut listeners = Vec::new();
     for addr in servers {
         listeners.push((TcpListener::bind(addr).await?, UdpSocket::bind(addr).await?));
+        if all {
+            serve_bulk(&addr.replace("31001", "31003"))?;
+        }
+    }
+    if all {
+        // The peer still offers the larger segments of its own link.
+        cmd_out("ip", &["link", "set", "wan0", "mtu", "1400"]);
     }
     writeln!(peer.stdin.as_mut().unwrap(), "go")?;
     timeout(Duration::from_secs(15), async {
@@ -1226,7 +1346,25 @@ input()
         Ok::<_, std::io::Error>(())
     })
     .await??;
+    let passed = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        peer_out.read_line(&mut line).map(|_| line)
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(40), passed).await???.trim(),
+        "passed"
+    );
     assert!(handler.flows.lock().unwrap().is_empty());
+    // Unlike /sys, this belongs to the current network namespace.
+    let devices = std::fs::read_to_string("/proc/net/dev")?;
+    let through: u64 = devices
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("calibox0:"))
+        .and_then(|line| line.split_whitespace().nth(9))
+        .unwrap()
+        .parse()?;
+    // Both directions of 600 KB, or nothing at all.
+    assert_eq!(through > 400, all, "{through} packets entered the TUN");
     // A bound client using the very same address pair is a new connection.
     for (src, dst) in [
         ("192.0.2.2:0", "198.51.100.1:31002"),
@@ -1261,5 +1399,6 @@ input()
         ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
         rules
     );
+    assert_eq!(std::fs::read_to_string(demux)?, demux_before);
     Ok(())
 }

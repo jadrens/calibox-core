@@ -251,6 +251,7 @@ fn route_mode_requires_linux_auto_route() {
     for (name, mode) in [
         ("white", RouteMode::White),
         ("contra-tun", RouteMode::ContraTun),
+        ("all-tun", RouteMode::AllTun),
     ] {
         let mut cfg: Config = serde_json::from_value(json!({"route-mode": name})).unwrap();
         assert_eq!(cfg.route_mode, mode);

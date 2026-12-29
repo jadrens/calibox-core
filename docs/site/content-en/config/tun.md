@@ -24,7 +24,7 @@ proxy:
     # addresses: ['172.19.0.1/30', 'fd00:19::1/126']  # Default: ['172.19.0.1/32']
     # auto-redirect: false                            # Redirect TCP, mark UDP/ICMP & DNAT DNS with nf_tables. Default: false
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
-    # route-mode: black                               # Linux source routing policy. Choose black, white or contra-tun.
+    # route-mode: black                               # Linux source routing policy. Choose black, white, contra-tun or all-tun.
     # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
     # exclude-interface: ['ap0']                      # Interfaces that bypass TUN. Default: []
@@ -73,13 +73,23 @@ The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Defa
 
 Whether to install the routes that send the traffic of this machine to TUN. Default value is `false`. On Linux and Android these are policy rules, see [the table](#stacks-table-2026), and need `CAP_NET_ADMIN`.
 
-**`route-mode`**: `black` | `white` | `contra-tun`
+**`route-mode`**: `black` | `white` | `contra-tun` | `all-tun`
 
 The Linux default, `black`, preserves host routing for physical source addresses except for intercepted DNS queries. `contra-tun` requires `auto-route: true`, `CAP_NET_ADMIN`, nftables route chains with owner-bound tables and `nft_ct`. It works with or without `auto-redirect`.
 
 `white` requires `auto-route: true`. Everything enters TUN except local addresses, the LAN, explicit exclusions and traffic with the `routing-mark`. That includes connections bound to a physical source address and the replies of local services. It does not need nftables. When a host on the internet connects to a service on this machine, the replies do not go back the way they came and the connection usually fails, so use it only on machines that serve nothing to the internet.
 
 `contra-tun` keeps local delivery, LAN policy and explicit exclusions. Other local connections enter TUN even when bound to a physical source address. For local service replies that would enter TUN, the output route chain at priority `-151` reads the cached conntrack direction and sets the packet's `routing-mark` for a new host route lookup. It preserves the connection mark and the original transport connection. Untracked, expired or unmatched tuples follow normal outbound routing. Existing untracked sessions may need to reconnect. Startup fails if rule installation fails.
+
+`all-tun` does what `white` does and also passes the TCP connections, UDP packets and pings that other hosts send to this machine through TUN. Calibox remembers the connections that the other side opened, hands the inbound packets back to the kernel unchanged, and sends the replies of the local services out unchanged through the physical interface that the address belongs to. Both ends keep the same TCP connection. The rules and outbounds do not apply to these connections. Connections that this machine opens go through the rules as usual.
+
+- It needs `auto-route: true`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, nftables with owner-bound tables, `nft_ct` and `nft_fib`.
+- You have to set `net.ipv4.conf.all.forwarding=1` yourself, and `net.ipv6.conf.all.forwarding=1` if TUN has an IPv6 address. Startup fails otherwise. With IPv6 forwarding on, the kernel ignores router advertisements by default, so set `accept_ra=2` on interfaces that need them.
+- While it runs, `net.ipv4.ip_early_demux` is off and the rule for the `local` table is at priority 8792 instead of 0. Both are restored on exit. If the process was killed, the next start with `auto-route` restores the rule.
+- The firewall sees an inbound connection in the `FORWARD` chain first, and then in the `INPUT` chain as coming from the TUN interface. If `FORWARD` drops by default, allow traffic to TUN. `INPUT` rules that restrict ports by physical interface no longer match, so make them cover the TUN interface too.
+- Inbound packets from the LAN pass through TUN, and the replies use the LAN route directly. Connections from `route-exclude-address` and `exclude-interface`, connections rewritten by DNAT, link-local addresses, multicast and broadcast stay out of TUN. A service bound to a physical interface (`SO_BINDTODEVICE`) does not receive packets that come back from TUN, so exclude that interface.
+
+In `white`, `contra-tun` and `all-tun`, the route back to a host on the internet points to TUN. If `rp_filter` of a physical interface is `1` (strict), the kernel drops what the internet sends, so set it to `2`. Calibox warns about such interfaces when it starts.
 
 **`auto-redirect`**: `boolean`
 
@@ -190,7 +200,8 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 | `8800` | IPv4 selects forwarded, unbound and TUN-sourced traffic for table 2026. IPv6 looks up 2026 with `not fwmark <routing-mark>`. | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | `nop` | `nop` |
 
-- The source selectors at 8799 and 8800 apply to `black`. In `white` and `contra-tun`, 8799 skips TUN reinjection and 8800 uses `not fwmark <routing-mark> lookup 2026` for both families.
+- The source selectors at 8799 and 8800 apply to `black`. In `white`, `contra-tun` and `all-tun`, 8799 skips TUN reinjection and 8800 uses `not fwmark <routing-mark> lookup 2026` for both families.
+- `all-tun` also looks up table 2026 at 8791 for inbound packets with the `auto-redirect-input-mark`, and the `local` table at 8792 instead of priority 0.
 - Linux installs 8799 only for configured address families. IPv4 matches `not iif lo`, `from 0.0.0.0/32 iif lo` and `from <TUN prefix> iif lo` at 8800. IPv6 sends local TUN sources to 8800 first, then skips to 8801 for other local sources matching `::/1` or `8000::/1`. Initial IPv6 lookups without a source skip those prefix tests.
 - Linux derives unique TUN prefixes from `addresses` and uses only the interface address for a `/0`. Avoid overlap with physical networks. Local replies and sockets bound to sources outside these prefixes follow host routing. The separate nftables redirect policy still applies.
 - With `auto-route` and `hijack-dns`, local port 53 queries take precedence over the physical source bypass. IPv4 looks up table 2026 at 8800. IPv6 jumps from 8799 to 8800 for the mark check. This covers resolvers bound to a physical source even without a DNS DNAT peer for that family. Explicit exclusions and upstream bypass marks still apply.

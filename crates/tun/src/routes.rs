@@ -3,8 +3,8 @@
 use crate::{
     Config,
     netlink::{
-        NetlinkRoute, RT_TABLE_MAIN, RouteKind, RouteSpec, RuleAction, RuleSpec, if_index,
-        resolve_table_id,
+        NetlinkRoute, RT_TABLE_LOCAL, RT_TABLE_MAIN, RouteKind, RouteSpec, RuleAction, RuleSpec,
+        if_index, resolve_table_id,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +12,10 @@ use ipnet::IpNet;
 use std::{fs, io, net::IpAddr};
 
 const TABLE_ID: u32 = 2026;
+/// `all-tun` picks connections from other hosts before the local table does.
+const INTERCEPT_PRIORITY: u32 = 8791;
+/// `all-tun` moves the local table here from priority 0.
+const LOCAL_PRIORITY: u32 = 8792;
 const AUTO_REDIRECT_GUARD_PRIORITY: u32 = 8793;
 const AUTO_REDIRECT_PRIORITY: u32 = 8794;
 const EXCLUDE_ADDR_PRIORITY: u32 = 8795;
@@ -23,6 +27,8 @@ const PRIORITY: u32 = 8800;
 const BYPASS_PRIORITY: u32 = 8801;
 
 const RESERVED_PRIORITIES: &[u32] = &[
+    INTERCEPT_PRIORITY,
+    LOCAL_PRIORITY,
     AUTO_REDIRECT_GUARD_PRIORITY,
     AUTO_REDIRECT_PRIORITY,
     EXCLUDE_ADDR_PRIORITY,
@@ -107,7 +113,7 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         (1..=i32::MAX as u32).contains(&config.routing_mark),
         "invalid TUN routing-mark"
     );
-    if config.auto_redirect {
+    if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
         ensure!(
             (1..=i32::MAX as u32).contains(&config.auto_redirect_input_mark),
             "invalid TUN auto-redirect-input-mark"
@@ -187,12 +193,33 @@ enum PlannedOp {
     Route(RouteSpec),
     Rule(RuleSpec),
     RuleWithFallback(RuleSpec, RuleSpec),
+    /// Remove a rule of the system. The undo adds it again.
+    RemoveRule(RuleSpec),
 }
 
 #[derive(Clone, Debug)]
 enum UndoOp {
     Route(RouteSpec),
     Rule(RuleSpec),
+    RestoreRule(RuleSpec),
+}
+
+impl UndoOp {
+    fn apply(&self, nl: &NetlinkRoute) -> io::Result<()> {
+        let (result, done) = match self {
+            Self::Route(spec) => return nl.del_route(spec),
+            Self::Rule(spec) => (nl.del_rule(spec), libc::ENOENT),
+            Self::RestoreRule(spec) => (nl.add_rule(spec), libc::EEXIST),
+        };
+        match result {
+            Err(error) if error.raw_os_error() == Some(done) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+fn local_rule(family: u8, priority: u32) -> RuleSpec {
+    base_rule(family, priority, RuleAction::Lookup(RT_TABLE_LOCAL))
 }
 
 fn base_rule(family: u8, priority: u32, action: RuleAction) -> RuleSpec {
@@ -297,6 +324,16 @@ fn plan_family_ops_for(
             BYPASS_PRIORITY,
             RuleAction::Nop,
         )));
+    }
+    if config.route_mode == crate::RouteMode::AllTun && has_family && !android {
+        // Only marked packets skip the local table, so ARP, neighbour discovery, multicast and
+        // everything that the TUN writes back are delivered as before. There is always one rule
+        // for the local table, even if this process dies halfway.
+        let mut intercept = base_rule(family, INTERCEPT_PRIORITY, RuleAction::Lookup(TABLE_ID));
+        intercept.fwmark = Some((config.auto_redirect_input_mark, None));
+        ops.push(PlannedOp::Rule(intercept));
+        ops.push(PlannedOp::Rule(local_rule(family, LOCAL_PRIORITY)));
+        ops.push(PlannedOp::RemoveRule(local_rule(family, 0)));
     }
     if config.auto_redirect && has_family {
         let (fwmark_out, fwmark_in) = crate::effective_auto_redirect_marks(
@@ -560,12 +597,65 @@ pub(crate) struct Routes {
     #[cfg(target_os = "linux")]
     resolved: Option<crate::resolved::ResolvedGuard>,
     #[cfg(target_os = "linux")]
-    contra: Option<crate::nft::ContraGuard>,
-    rp_filter_restore: Option<(String, String)>,
+    nft: Option<crate::nft::ModeGuard>,
+    // Dropped after `drop` has removed the rules.
+    sysctls: Vec<Sysctl>,
     undo: Vec<UndoOp>,
 }
 
-fn relax_tun_rp_filter(device: &str) -> Option<(String, String)> {
+/// A changed kernel setting. Dropping it restores the old value.
+struct Sysctl {
+    path: String,
+    old: String,
+}
+
+impl Sysctl {
+    /// Returns `None` if the setting already has the value.
+    fn set(path: String, value: &str) -> io::Result<Option<Self>> {
+        let old = fs::read_to_string(&path)?.trim().to_owned();
+        if old == value {
+            return Ok(None);
+        }
+        fs::write(&path, value)?;
+        Ok(Some(Self { path, old }))
+    }
+}
+
+impl Drop for Sysctl {
+    fn drop(&mut self) {
+        if let Err(error) = fs::write(&self.path, &self.old) {
+            tracing::warn!(%error, path = self.path, "cannot restore kernel setting");
+        }
+    }
+}
+
+/// These interfaces drop packets from the internet when the route back goes through the TUN.
+#[cfg(target_os = "linux")]
+fn warn_strict_rp_filter(device: &str) {
+    let read = |name: &str| {
+        fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    };
+    let all = read("all");
+    let strict: Vec<_> = fs::read_dir("/proc/sys/net/ipv4/conf")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !["all", "default", "lo", device].contains(&name.as_str()))
+        .filter(|name| all.max(read(name)) == 1)
+        .collect();
+    if !strict.is_empty() {
+        tracing::warn!(
+            interfaces = ?strict,
+            "strict rp_filter drops packets from the internet in this route-mode; set it to 2"
+        );
+    }
+}
+
+fn relax_tun_rp_filter(device: &str) -> Option<Sysctl> {
     if !valid_interface_name(device) {
         return None;
     }
@@ -573,9 +663,6 @@ fn relax_tun_rp_filter(device: &str) -> Option<(String, String)> {
         .ok()
         .map(|s| s.trim().to_owned())?;
     let dev_path = format!("/proc/sys/net/ipv4/conf/{device}/rp_filter");
-    let dev_val = fs::read_to_string(&dev_path)
-        .ok()
-        .map(|s| s.trim().to_owned())?;
     // Linux computes effective rp_filter as max(conf.all.rp_filter, conf.<dev>.rp_filter).
     // When conf.all.rp_filter == 1 (strict), setting conf.<dev>.rp_filter = 2 upgrades to
     // RFC 3704 loose mode without modifying global host sysctls; when conf.all.rp_filter == 0,
@@ -587,15 +674,16 @@ fn relax_tun_rp_filter(device: &str) -> Option<(String, String)> {
     } else {
         return None;
     };
-    if dev_val == target {
-        return None;
-    }
-    fs::write(&dev_path, target).ok()?;
-    Some((dev_path, dev_val))
+    Sysctl::set(dev_path, target).ok()?
 }
 
 impl Routes {
     fn check_free(nl: &NetlinkRoute, family: u8) -> io::Result<()> {
+        // An all-tun process that was killed left the local table at its own priority.
+        let priorities = nl.rule_priorities(family)?;
+        if priorities.contains(&LOCAL_PRIORITY) && !priorities.contains(&0) {
+            nl.add_rule(&local_rule(family, 0))?;
+        }
         let removed_rules = nl.purge_rules_by_priorities(family, RESERVED_PRIORITIES)?;
         if removed_rules > 0 {
             tracing::warn!(
@@ -649,6 +737,12 @@ impl Routes {
                     nl.add_rule(&spec)?;
                     self.undo.push(UndoOp::Rule(spec));
                 }
+                PlannedOp::RemoveRule(spec) => match nl.del_rule(&spec) {
+                    Ok(()) => self.undo.push(UndoOp::RestoreRule(spec)),
+                    // The user moved the rule. Theirs comes after ours.
+                    Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                    Err(err) => return Err(err),
+                },
                 PlannedOp::RuleWithFallback(primary, fallback) => match nl.add_rule(&primary) {
                     Ok(()) => self.undo.push(UndoOp::Rule(primary)),
                     Err(err) => {
@@ -689,14 +783,37 @@ impl Routes {
         // Install before changing the RPDB, and keep the hook until after
         // rollback. Never fall back to capturing all replies without conntrack.
         #[cfg(target_os = "linux")]
-        if config.route_mode == crate::RouteMode::ContraTun {
-            routes.contra = Some(
-                crate::nft::ContraGuard::install(config, &address_nets)
-                    .context("route-mode contra-tun requires an nftables route hook and nft_ct")?,
-            );
+        {
+            use crate::{RouteMode, nft::ModeGuard};
+            routes.nft = match config.route_mode {
+                RouteMode::Black | RouteMode::White => None,
+                RouteMode::ContraTun => {
+                    Some(ModeGuard::contra(config, &address_nets).context(
+                        "route-mode contra-tun requires an nftables route hook and nft_ct",
+                    )?)
+                }
+                RouteMode::AllTun => {
+                    // Early demux attaches the socket of a service to its packets, and the kernel
+                    // refuses to forward such packets to the TUN.
+                    let path = "/proc/sys/net/ipv4/ip_early_demux".to_owned();
+                    routes
+                        .sysctls
+                        .extend(Sysctl::set(path, "0").context("turn off ip_early_demux")?);
+                    Some(
+                        ModeGuard::all(config, &address_nets, &excluded)
+                            .context("route-mode all-tun requires nftables, nft_ct and nft_fib")?,
+                    )
+                }
+            };
         }
-        if config.auto_redirect && address_nets.iter().any(|net| net.addr().is_ipv4()) {
-            routes.rp_filter_restore = relax_tun_rp_filter(&config.device);
+        if address_nets.iter().any(|net| net.addr().is_ipv4()) {
+            if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
+                routes.sysctls.extend(relax_tun_rp_filter(&config.device));
+            }
+            #[cfg(target_os = "linux")]
+            if config.route_mode != crate::RouteMode::Black {
+                warn_strict_rp_filter(&config.device);
+            }
         }
 
         for v4 in [true, false] {
@@ -720,14 +837,7 @@ impl Routes {
             ) {
                 if !has_family && !v4 && is_ipv6_unsupported_io_error(&err) {
                     for op in routes.undo.drain(undo_len..).rev() {
-                        match op {
-                            UndoOp::Route(r) => {
-                                let _ = nl.del_route(&r);
-                            }
-                            UndoOp::Rule(r) => {
-                                let _ = nl.del_rule(&r);
-                            }
-                        }
+                        let _ = op.apply(&nl);
                     }
                     tracing::warn!(
                         %err,
@@ -760,24 +870,13 @@ impl Drop for Routes {
         {
             let _ = self.resolved.take();
         }
-        if let Some((path, prev)) = self.rp_filter_restore.take() {
-            let _ = fs::write(path, prev);
-        }
         if self.undo.is_empty() {
             return;
         }
         match NetlinkRoute::open() {
             Ok(nl) => {
                 for op in self.undo.iter().rev() {
-                    let res = match op {
-                        UndoOp::Route(spec) => nl.del_route(spec),
-                        UndoOp::Rule(spec) => match nl.del_rule(spec) {
-                            Ok(()) => Ok(()),
-                            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-                            Err(err) => Err(err),
-                        },
-                    };
-                    if let Err(error) = res {
+                    if let Err(error) = op.apply(&nl) {
                         tracing::warn!(%error, ?op, "TUN netlink policy cleanup failed");
                     }
                 }
@@ -807,7 +906,7 @@ mod tests {
                 .iter()
                 .filter_map(|op| match op {
                     PlannedOp::Rule(r) | PlannedOp::RuleWithFallback(r, _) => Some(r),
-                    PlannedOp::Route(_) => None,
+                    PlannedOp::Route(_) | PlannedOp::RemoveRule(_) => None,
                 })
                 .collect();
             let suppress_idx = rules
@@ -957,6 +1056,34 @@ mod tests {
                 ..
             })
         )));
+    }
+
+    #[test]
+    fn all_tun_always_keeps_a_rule_for_the_local_table() {
+        let cfg = Config {
+            auto_route: true,
+            route_mode: crate::RouteMode::AllTun,
+            ..Config::default()
+        };
+        for v4 in [true, false] {
+            let ops = plan_family_ops_for(&cfg, v4, &[], Some(7), &[], &[], false, None);
+            let at = |wanted: &dyn Fn(&PlannedOp) -> bool| ops.iter().position(wanted).unwrap();
+            let route = at(&|op| matches!(op, PlannedOp::Route(_)));
+            let mark = Some((cfg.auto_redirect_input_mark, None));
+            let intercept = at(&|op| {
+                matches!(op, PlannedOp::Rule(r)
+                    if r.priority == INTERCEPT_PRIORITY && r.fwmark == mark)
+            });
+            let local = at(&|op| {
+                matches!(op, PlannedOp::Rule(r) if r.priority == LOCAL_PRIORITY
+                    && r.fwmark.is_none()
+                    && r.action == RuleAction::Lookup(RT_TABLE_LOCAL))
+            });
+            let removed = at(&|op| matches!(op, PlannedOp::RemoveRule(r) if r.priority == 0));
+            assert!(route < intercept && intercept < local && local < removed);
+        }
+        const { assert!(INTERCEPT_PRIORITY < LOCAL_PRIORITY) };
+        const { assert!(LOCAL_PRIORITY < AUTO_REDIRECT_GUARD_PRIORITY) };
     }
 
     #[test]
@@ -1124,7 +1251,7 @@ mod tests {
                     .filter_map(|op| match op {
                         PlannedOp::Rule(r) => Some(r),
                         PlannedOp::RuleWithFallback(r, _) => Some(r),
-                        PlannedOp::Route(_) => None,
+                        PlannedOp::Route(_) | PlannedOp::RemoveRule(_) => None,
                     })
                     .collect();
                 assert!(
