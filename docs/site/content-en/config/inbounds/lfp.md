@@ -78,7 +78,7 @@ The users. Required, not empty. Each has a `uuid`, or a `user` that refers to th
 
 The transport and its settings. Required. It can be `reality`, `tls`, `ws`, `wss`, `xhttp`, `tcp` or any `adtp-*`, written as in the [VLESS inbound](/docs/config/inbounds/vless/#transport).
 
-- `reality` cannot have `flow` and `ext`, which are only for VLESS.
+- `reality` cannot have `flow` and `ext`, which are only for VLESS; `adtp-udp-quic` and `adtp-ftcp-tls` support `transport.config.http-target`.
 - LFP does not encrypt by itself. Use `tcp` and `ws` only in trusted networks or behind a reverse proxy that encrypts.
 
 **`pool`**: `list of strings`

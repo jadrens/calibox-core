@@ -157,6 +157,45 @@ route:
 
 `transport: auto` needs both TCP and UDP `443` allowed on the server. See the [Tsubasa outbound](/docs/config/outbounds/tsubasa/) for every option.
 
+## Use your own domain and certificate
+
+If your server has its own domain and certificate and runs an ordinary HTTP site (for example on `127.0.0.1:8080`), replace `target` or `look-site` with `http-target`. Visitors on port `443` see your certificate and website without configuring TLS or HTTP/3 on the web server itself.
+
+ADTP server (`adtp-udp-quic` or `adtp-ftcp-tls`):
+
+```yaml
+    transport:
+      type: adtp-udp-quic
+      config:
+        psks: ['<PSK>']
+        cipher: auto
+        http-target:
+          dest: '127.0.0.1:8080'
+          cert-file: /etc/ssl/site.crt
+          key-file: /etc/ssl/site.key
+        mode: fec
+```
+
+On the client, set `sni` to your certificate's domain (for example `sni: site.example.org`).
+
+tsubasa server (`look: quic` or `look: tls`):
+
+```yaml
+inbounds:
+  - name: tsubasa-in
+    type: tsubasa
+    listen: '0.0.0.0:443'
+    password: '<password>'
+    transport: auto
+    look: quic
+    http-target:
+      dest: '127.0.0.1:8080'
+      cert-file: /etc/ssl/site.crt
+      key-file: /etc/ssl/site.key
+```
+
+On the client, set `look-name` to your certificate's domain (for example `look-name: site.example.org`). With `transport: auto`, strangers reach the website over both UDP (HTTP/3) and TCP (TLS) on port `443`.
+
 ## Choose automatically
 
 If the path changes, put several outbounds in a group, and Calibox uses the one with the lowest latency:
