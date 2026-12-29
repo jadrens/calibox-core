@@ -14,7 +14,7 @@ use crate::cc::RateCap;
 use crate::config::ClientConfig;
 use crate::error::{AdtpError, Result};
 use crate::mux::{AdtpStream, Lease, StreamMuxer};
-use crate::optimizer::PathProfileCache;
+use crate::path_cache::PathProfileCache;
 
 use super::connection::AdtpConnection;
 use super::driver::{ConnDriver, ConnInitParams};

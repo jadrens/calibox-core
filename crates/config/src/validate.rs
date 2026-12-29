@@ -382,16 +382,13 @@ struct AdtpPerfWire {
     stream_window: Option<usize>,
     fec_max_window: Option<u8>,
     replay_window_packets: Option<usize>,
-    slab_pool_bytes: Option<usize>,
 }
 
-fn adtp_profile_defaults(profile: AdtpNodePerfProfile) -> (usize, usize, u8, usize, usize) {
+fn adtp_profile_defaults(profile: AdtpNodePerfProfile) -> (usize, usize, u8, usize) {
     match profile {
-        AdtpNodePerfProfile::LowMemory => (1024 * 1024, 256 * 1024, 16, 512, 512 * 1024),
-        AdtpNodePerfProfile::Balanced => (4 * 1024 * 1024, 1024 * 1024, 32, 2048, 2 * 1024 * 1024),
-        AdtpNodePerfProfile::MaxThroughput => {
-            (16 * 1024 * 1024, 4 * 1024 * 1024, 64, 4096, 8 * 1024 * 1024)
-        }
+        AdtpNodePerfProfile::LowMemory => (1024 * 1024, 256 * 1024, 16, 512),
+        AdtpNodePerfProfile::Balanced => (4 * 1024 * 1024, 1024 * 1024, 32, 2048),
+        AdtpNodePerfProfile::MaxThroughput => (16 * 1024 * 1024, 4 * 1024 * 1024, 64, 4096),
     }
 }
 
@@ -436,21 +433,19 @@ fn validate_adtp_node_perf(
         // Ensure `gf256_fec` and `checksum` are kept validated by serde deserialization.
         let _ = (wire.gf256_fec, wire.checksum);
 
-        let (base_conn, base_stream, base_fec, base_replay, base_slab) = match wire.profile {
+        let (base_conn, base_stream, base_fec, base_replay) = match wire.profile {
             Some(profile) => adtp_profile_defaults(profile),
             None => (
                 global_perf.adtp_conn_window_bytes,
                 global_perf.adtp_stream_window_bytes,
                 global_perf.adtp_fec_max_window,
                 global_perf.adtp_replay_window,
-                global_perf.adtp_slab_pool_bytes,
             ),
         };
         let conn_window = wire.conn_window.unwrap_or(base_conn);
         let stream_window = wire.stream_window.unwrap_or(base_stream);
         let fec_max_window = wire.fec_max_window.unwrap_or(base_fec);
         let replay_window_packets = wire.replay_window_packets.unwrap_or(base_replay);
-        let slab_pool_bytes = wire.slab_pool_bytes.unwrap_or(base_slab);
 
         ensure!(
             conn_window >= 64 * 1024,
@@ -475,11 +470,6 @@ fn validate_adtp_node_perf(
         ensure!(
             replay_window_packets >= 64,
             "{role} {}: transport.config.perf.replay-window-packets must be at least 64",
-            node.name
-        );
-        ensure!(
-            slab_pool_bytes > 0,
-            "{role} {}: transport.config.perf.slab-pool-bytes must be greater than 0",
             node.name
         );
     }

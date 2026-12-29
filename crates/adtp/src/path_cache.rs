@@ -5,44 +5,24 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use crate::config::Startup;
-
-use super::UtilityOptimizer;
-
 /// Default maximum number of peer IPs retained in `PathProfileCache`.
 pub const DEFAULT_PATH_CACHE_CAPACITY: usize = 128;
 /// Default TTL for cached per-IP path profiles (10 minutes).
 pub const DEFAULT_PATH_CACHE_TTL_SECS: u64 = 600;
 
-/// Learned historical path characteristics for a remote peer IP, used to warm-start
-/// subsequent connections (Careful Resume) instead of probing from scratch.
-#[derive(Clone, Debug)]
+/// What a connection in FEC mode learned about the path to a peer, for the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PathProfile {
-    /// Base propagation RTT `D0` in microseconds.
-    pub d0_us: f64,
-    /// Estimated bottleneck bandwidth in bytes/sec.
-    pub bw_est_bps: f64,
-    /// Learned normalized maximum inflight `W_max / BDP` before policer/buffer cliff (if observed).
-    pub w_max_ratio: Option<f64>,
-    /// Empirical overload loss slope above `w_max_ratio`.
-    pub overload_slope: f64,
-    /// Learned baseline non-congestive physical loss rate.
-    pub p_base: f64,
-    /// Learned Gilbert-Elliott burst length.
-    pub l_burst: f64,
-    /// Self-learned probe aggressiveness multiplier.
-    pub probe_aggressiveness: f64,
-    /// Number of RTT intervals observed when this profile was exported.
-    pub samples_rtts: u64,
-    /// Monotonic timestamp of the most recent update.
-    pub updated_at: Instant,
+    /// Bytes per second.
+    pub bandwidth: u64,
+    pub min_rtt: Duration,
+    /// The bandwidth is what the path carries, not only what the application needed.
+    pub full: bool,
 }
 
-#[derive(Clone, Debug)]
 struct PathCacheEntry {
-    // Only one normal-mode dial may take the full-rate trial per fresh snapshot.
-    full_trial: bool,
     profile: PathProfile,
+    updated_at: Instant,
     last_access: u64,
 }
 
@@ -61,7 +41,7 @@ struct PathCacheInner {
 ///
 /// 1. If `capacity == 0`, return immediately.
 /// 2. When `entries.len() + retx.len() >= capacity`, purge expired **FEC `entries`** ONLY
-///    (`now.saturating_duration_since(e.profile.updated_at) > ttl`). Retransmit peaks are
+///    (`now.saturating_duration_since(e.updated_at) > ttl`). Retransmit peaks are
 ///    intentionally NOT expired by the short FEC TTL.
 /// 3. While still at or above `capacity`, compare oldest `last_access` in `entries` against
 ///    oldest evictable `last_access` in `retx` (prefer `Arc::strong_count == 1`, fallback to
@@ -73,7 +53,7 @@ fn evict_for_insert(inner: &mut PathCacheInner, capacity: usize, ttl: Duration, 
     if inner.entries.len() + inner.retx.len() >= capacity {
         inner
             .entries
-            .retain(|_, e| now.saturating_duration_since(e.profile.updated_at) <= ttl);
+            .retain(|_, e| now.saturating_duration_since(e.updated_at) <= ttl);
     }
     while inner.entries.len() + inner.retx.len() >= capacity {
         let oldest_fec = inner
@@ -264,169 +244,79 @@ impl PathProfileCache {
 
     /// Look up a fresh cached profile for `ip`, updating its LRU recency.
     pub fn get(&self, ip: IpAddr) -> Option<PathProfile> {
-        self.get_at(ip, Instant::now())
-    }
-
-    pub(crate) fn get_at(&self, ip: IpAddr, now: Instant) -> Option<PathProfile> {
-        self.lookup(ip, now, false).map(|(profile, _)| profile)
-    }
-
-    pub(crate) fn resume_fec(&self, ip: IpAddr, optimizer: &mut UtilityOptimizer) -> bool {
-        let normal = optimizer.pacing.startup == Startup::Normal;
-        self.lookup(ip, Instant::now(), normal)
-            .is_some_and(|(profile, full)| optimizer.seed_trial(&profile, full))
-    }
-
-    pub(super) fn lookup(
-        &self,
-        ip: IpAddr,
-        now: Instant,
-        normal: bool,
-    ) -> Option<(PathProfile, bool)> {
-        if self.capacity == 0 {
-            return None;
-        }
         let mut inner = self.inner.lock().unwrap();
-        let expired = match inner.entries.get(&ip) {
-            Some(e) => now.saturating_duration_since(e.profile.updated_at) > self.ttl,
-            None => return None,
-        };
-        if expired {
-            inner.entries.remove(&ip);
-            return None;
-        }
         inner.tick = inner.tick.wrapping_add(1);
         let tick = inner.tick;
         let entry = inner.entries.get_mut(&ip)?;
+        if entry.updated_at.elapsed() > self.ttl {
+            inner.entries.remove(&ip);
+            return None;
+        }
         entry.last_access = tick;
-        let full = normal
-            && entry.full_trial
-            && now.saturating_duration_since(entry.profile.updated_at) <= Duration::from_secs(60);
-        if full {
-            entry.full_trial = false;
-        }
-        Some((entry.profile.clone(), full))
+        Some(entry.profile)
     }
 
-    /// Insert or EWMA-merge a peer IP's learned path profile, enforcing the LRU capacity cap.
     pub fn put(&self, ip: IpAddr, profile: PathProfile) {
-        self.put_at(ip, profile, Instant::now());
-    }
-
-    pub(crate) fn put_at(&self, ip: IpAddr, profile: PathProfile, now: Instant) {
-        self.store_inner(ip, profile, now, false, None);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn save_fec(&self, ip: IpAddr, optimizer: &UtilityOptimizer) {
-        if let Some(profile) = optimizer.export_path_profile() {
-            self.store_inner(
-                ip,
-                profile,
-                Instant::now(),
-                optimizer.bw.stable_rtts >= 3,
-                None,
-            );
-        }
-    }
-
-    /// Save an FEC `UtilityOptimizer` snapshot while tracking `last_saved_samples_rtts`
-    /// so periodic saves (e.g. every 16 RTTs + close) never double-count `samples_rtts`.
-    pub(crate) fn save_fec_with_delta(
-        &self,
-        ip: IpAddr,
-        optimizer: &UtilityOptimizer,
-        last_saved_samples_rtts: &mut u64,
-    ) {
-        if let Some(profile) = optimizer.export_path_profile() {
-            let total_rtts = profile.samples_rtts;
-            let delta = total_rtts.saturating_sub(*last_saved_samples_rtts);
-            if *last_saved_samples_rtts > 0 && delta == 0 {
-                return;
-            }
-            *last_saved_samples_rtts = total_rtts;
-            self.store_inner(
-                ip,
-                profile,
-                Instant::now(),
-                optimizer.bw.stable_rtts >= 3,
-                Some(delta),
-            );
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn store(&self, ip: IpAddr, profile: PathProfile, now: Instant, full_trial: bool) {
-        self.store_inner(ip, profile, now, full_trial, None);
-    }
-
-    fn store_inner(
-        &self,
-        ip: IpAddr,
-        mut profile: PathProfile,
-        now: Instant,
-        mut full_trial: bool,
-        delta_samples_rtts: Option<u64>,
-    ) {
         if self.capacity == 0 {
             return;
         }
-        if !profile.d0_us.is_finite()
-            || !profile.bw_est_bps.is_finite()
-            || profile.d0_us < 200.0
-            || profile.bw_est_bps < 16_000.0
-        {
-            return;
-        }
-        profile.updated_at = now;
-
+        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         inner.tick = inner.tick.wrapping_add(1);
-        let tick = inner.tick;
-
-        if let Some(existing) = inner.entries.get_mut(&ip) {
-            if now.saturating_duration_since(existing.profile.updated_at) <= self.ttl {
-                // Smooth EWMA merge (70% latest session, 30% prior fresh record)
-                let old = &existing.profile;
-                // Never boost a stale EWMA when the latest session lost capacity.
-                full_trial &= profile.bw_est_bps >= old.bw_est_bps * 0.90
-                    && (profile.d0_us - old.d0_us).abs() <= old.d0_us * 0.15;
-                profile.d0_us = (0.30 * old.d0_us + 0.70 * profile.d0_us).min(profile.d0_us * 1.15);
-                profile.bw_est_bps = 0.30 * old.bw_est_bps + 0.70 * profile.bw_est_bps;
-                profile.p_base = 0.30 * old.p_base + 0.70 * profile.p_base;
-                profile.l_burst = (0.30 * old.l_burst + 0.70 * profile.l_burst).clamp(1.0, 8.0);
-                profile.probe_aggressiveness = (0.30 * old.probe_aggressiveness
-                    + 0.70 * profile.probe_aggressiveness)
-                    .clamp(0.45, 2.50);
-                profile.w_max_ratio = match (old.w_max_ratio, profile.w_max_ratio) {
-                    (Some(a), Some(b)) => Some(0.30 * a + 0.70 * b),
-                    (None, Some(b)) => Some(b),
-                    (Some(a), None) => Some(a),
-                    (None, None) => None,
-                };
-                profile.overload_slope = if profile.overload_slope > 0.0 {
-                    0.30 * old.overload_slope + 0.70 * profile.overload_slope
-                } else {
-                    old.overload_slope
-                };
-                let add_rtts = delta_samples_rtts.unwrap_or(profile.samples_rtts);
-                profile.samples_rtts = old.samples_rtts.saturating_add(add_rtts);
+        let last_access = inner.tick;
+        if let Some(old) = inner.entries.get(&ip) {
+            let fresh = now.saturating_duration_since(old.updated_at) <= self.ttl;
+            if fresh && !profile.full && profile.bandwidth < old.profile.bandwidth {
+                return;
             }
-            existing.full_trial = full_trial;
-            existing.profile = profile;
-            existing.last_access = tick;
-            return;
+        } else {
+            evict_for_insert(&mut inner, self.capacity, self.ttl, now);
         }
+        let entry = PathCacheEntry {
+            profile,
+            updated_at: now,
+            last_access,
+        };
+        inner.entries.insert(ip, entry);
+    }
+}
 
-        // Enforce strict unified capacity ceiling across FEC entries and Retx entries.
-        evict_for_insert(&mut inner, self.capacity, self.ttl, now);
-        inner.entries.insert(
-            ip,
-            PathCacheEntry {
-                full_trial,
-                profile,
-                last_access: tick,
-            },
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(bandwidth: u64, full: bool) -> PathProfile {
+        PathProfile {
+            bandwidth,
+            min_rtt: Duration::from_millis(50),
+            full,
+        }
+    }
+
+    #[test]
+    fn little_traffic_does_not_replace_a_measured_bandwidth() {
+        let cache = PathProfileCache::default();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        cache.put(ip, profile(1000, true));
+        cache.put(ip, profile(10, false));
+        assert_eq!(cache.get(ip), Some(profile(1000, true)));
+        cache.put(ip, profile(500, true));
+        assert_eq!(cache.get(ip), Some(profile(500, true)));
+    }
+
+    #[test]
+    fn it_forgets_the_peer_not_used_for_longest() {
+        let cache = PathProfileCache::new(2, Duration::from_secs(60));
+        let ip = |n| IpAddr::from([192, 0, 2, n]);
+        cache.put(ip(1), profile(1, true));
+        cache.put(ip(2), profile(2, true));
+        cache.get(ip(1));
+        cache.put(ip(3), profile(3, true));
+        assert_eq!((cache.len(), cache.get(ip(2))), (2, None));
+        assert!(cache.get(ip(1)).is_some());
+        let none = PathProfileCache::new(2, Duration::ZERO);
+        none.put(ip(1), profile(1, true));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(none.get(ip(1)), None);
     }
 }

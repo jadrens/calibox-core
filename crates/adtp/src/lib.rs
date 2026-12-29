@@ -4,9 +4,8 @@
 //! - Unified 10-byte Base Header (`ver:u4 | pkt_type:u3 | ext:u1`, `flags:u6 | chk2:u2`, `cid:u32`, `pn:u32`)
 //!   with 2-bit ingress checksum (`chk2`) and optional `len:u16 | type:u16 | data[len]` extension TLVs
 //! - `cid & 1` dual dedicated modes:
-//!   - **FEC Mode (`cid & 1 == 0`, default)**: drops BBR completely, driven by 2D `UtilityOptimizer`
-//!     with continuous `dial ∈ [-100, 100]` (with mandatory zero-loss suppression), unified 3-in-1
-//!     `FEC_ACK`, `FEC_REPAIR`, `DIAL_UPDATE`, and conservative stream ARQ fallback
+//!   - **FEC Mode (`cid & 1 == 0`, default)**: streams in coded stripes ([`stripe`]), datagrams with
+//!     repairs over a sliding window ([`fec`]), and a rate that does not mind random loss ([`rate`])
 //!   - **Retransmit Mode (`cid & 1 == 1`, explicit)**: zero FEC memory allocation, minimal `RETX_ACK`,
 //!     zero `T_fec_grace`, driven by RACK-TLP + `BBRv3` / `Copa`
 //! - Default `cipher: none` (0B tag) with optional PSK BLAKE3 MAC handshake auth, plus explicit AEAD options
@@ -25,11 +24,11 @@ pub mod engine;
 pub mod error;
 pub mod fec;
 pub mod gf256;
-pub mod ml_residual;
 pub mod mux;
-pub mod optimizer;
-pub mod recovery_model;
+pub mod path_cache;
+pub mod rate;
 mod retx_ml;
+pub mod stripe;
 pub mod wire;
 
 pub use carrier::{PacketCarrier, bind_carrier};
@@ -46,10 +45,8 @@ pub use engine::{
 };
 pub use error::{AdtpError, Result};
 pub use mux::AdtpStream;
-pub use optimizer::{
-    DEFAULT_PATH_CACHE_CAPACITY, DEFAULT_PATH_CACHE_TTL_SECS, OptimizerDecision, PathProfile,
-    PathProfileCache, UtilityObservation, UtilityOptimizer, UtilityWeights, analytic_redundancy,
-    evaluate_utility, target_failure_prob,
+pub use path_cache::{
+    DEFAULT_PATH_CACHE_CAPACITY, DEFAULT_PATH_CACHE_TTL_SECS, PathProfile, PathProfileCache,
 };
 
 pub(crate) fn engine_now_ms_fallback() -> u64 {

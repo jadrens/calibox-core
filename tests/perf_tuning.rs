@@ -87,7 +87,6 @@ perf:
   adtp-stream-window-kb: 512
   adtp-fec-max-window: 24
   adtp-replay-window: 1024
-  adtp-slab-pool-kb: 1024
 api:
   enable: true
   listen: {api_addr}
@@ -168,7 +167,6 @@ route:
     assert_eq!(perf["adtp-stream-window-bytes"], 512 * 1024);
     assert_eq!(perf["adtp-fec-max-window"], 24);
     assert_eq!(perf["adtp-replay-window"], 1024);
-    assert_eq!(perf["adtp-slab-pool-bytes"], 1024 * 1024);
 
     // Connect through SOCKS5 -> DIRECT -> echo server and verify user-space relay works without splice(2).
     let mut app = TcpStream::connect(socks_addr).await?;
@@ -251,7 +249,6 @@ perf:
   adtp-stream-window-kb: 1024
   adtp-fec-max-window: 32
   adtp-replay-window: 2048
-  adtp-slab-pool-kb: 2048
 inbounds:
   - name: local
     type: socks5

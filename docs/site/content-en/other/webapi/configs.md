@@ -123,8 +123,7 @@ Returns the running configuration without secrets, users, nodes and rules.
     "adtp-conn-window-bytes": 4194304,
     "adtp-stream-window-bytes": 1048576,
     "adtp-fec-max-window": 32,
-    "adtp-replay-window": 2048,
-    "adtp-slab-pool-bytes": 2097152
+    "adtp-replay-window": 2048
   }
 }
 ```

@@ -93,10 +93,9 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
             r.adtp_conn_window_bytes,
             r.adtp_stream_window_bytes,
             r.adtp_fec_max_window,
-            r.adtp_replay_window,
-            r.adtp_slab_pool_bytes
+            r.adtp_replay_window
         ),
-        (4096 * 1024, 1024 * 1024, 32, 2048, 2048 * 1024)
+        (4096 * 1024, 1024 * 1024, 32, 2048)
     );
 
     let low = parse_with_perf("perf:\n  profile: low-mem\n").unwrap();
@@ -199,10 +198,9 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
             rm.adtp_conn_window_bytes,
             rm.adtp_stream_window_bytes,
             rm.adtp_fec_max_window,
-            rm.adtp_replay_window,
-            rm.adtp_slab_pool_bytes
+            rm.adtp_replay_window
         ),
-        (16384 * 1024, 4096 * 1024, 64, 4096, 8192 * 1024)
+        (16384 * 1024, 4096 * 1024, 64, 4096)
     );
 }
 
@@ -555,7 +553,6 @@ perf:
   adtp-stream-window-kb: 2048
   adtp-fec-max-window: 48
   adtp-replay-window: 4096
-  adtp-slab-pool-kb: 4096
 "#,
     )
     .unwrap();
@@ -649,10 +646,9 @@ perf:
             rc.adtp_conn_window_bytes,
             rc.adtp_stream_window_bytes,
             rc.adtp_fec_max_window,
-            rc.adtp_replay_window,
-            rc.adtp_slab_pool_bytes
+            rc.adtp_replay_window
         ),
-        (8192 * 1024, 2048 * 1024, 48, 4096, 4096 * 1024)
+        (8192 * 1024, 2048 * 1024, 48, 4096)
     );
 
     // Lowering only adtp-conn-window-kb automatically clamps implicit adtp-stream-window-kb.
@@ -724,7 +720,6 @@ perf:
         "perf:\n  adtp-fec-max-window: 0",
         "perf:\n  adtp-fec-max-window: 65",
         "perf:\n  adtp-replay-window: 63",
-        "perf:\n  adtp-slab-pool-kb: 65537",
         "perf:\n  unknown-field: true",
         "perf:\n  tcp-splice: true",
         "perf:\n  linux: { relay-buffer-kb: 64 }",

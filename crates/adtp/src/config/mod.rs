@@ -18,7 +18,6 @@ pub use carrier::{CarrierKind, CarrierOptions, DriverType, EbpfObject, HopPorts,
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
-    RecoveryPolicy,
 };
 pub use startup::{Startup, StartupOverrides};
 
@@ -55,10 +54,8 @@ pub struct ClientConfig {
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
     pub mode: AdtpMode,
-    /// Continuous FEC utility dial in `[-100, 100]` (default `0`: delay knee).
-    /// - `dial == 0`: delay knee (maximize goodput near minimum delay)
-    /// - `dial > 0`: shift toward higher goodput with congestion guardrail
-    /// - `dial < 0`: exponential reduction of recovery failure rate δ(s) = 10^(-2 + s/25)
+    /// How often repairs may fail to do at once, in FEC mode: 1 % at 0, a tenth of that at -25
+    /// and ten times that at 25. For datagrams and for the end of what streams send.
     pub dial: i8,
     /// Local startup policy for new connections.
     pub startup: Startup,
@@ -71,11 +68,9 @@ pub struct ClientConfig {
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
-    pub max_datagram_size: u16,
     pub keepalive_interval_sec: u16,
     pub idle_timeout_sec: u16,
     pub handshake_timeout_ms: u64,
-    pub algo_switch_caps: u8,
     pub max_pool_connections: usize,
     /// Concurrent local carrier sockets per connection (`1..=8`, default `1`).
     /// Supported on both `adtp-udp` and `adtp-ftcp` carriers.
@@ -91,10 +86,6 @@ pub struct ClientConfig {
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
-    /// Protocol version to propose in `CLIENT_HELLO` (defaults to `0x0001`).
-    pub protocol_version: u16,
-    /// Supported versions advertised in `CLIENT_HELLO`.
-    pub supported_versions: Vec<u16>,
 }
 
 impl Default for ClientConfig {
@@ -126,19 +117,15 @@ impl Default for ClientConfig {
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
-            max_datagram_size: 1200,
             keepalive_interval_sec: 15,
             idle_timeout_sec: 120,
             handshake_timeout_ms: 5_000,
-            algo_switch_caps: 0x07,
             max_pool_connections: 1,
             sockets: 1,
             hop_interval_sec: 0,
             hop_ports: None,
-            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
-            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            protocol_version: crate::crypto::ADTP_VERSION,
-            supported_versions: vec![crate::crypto::ADTP_VERSION],
+            path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
         }
     }
 }
@@ -234,7 +221,7 @@ impl ClientConfig {
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
         self.startup_overrides
-            .validate(self.startup, self.mode, self.congestion)?;
+            .validate(self.startup, Some(self.mode), self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -291,11 +278,6 @@ impl ClientConfig {
                 ));
             }
         }
-        if self.supported_versions.is_empty() {
-            return Err(AdtpError::InvalidConfig(
-                "supported_versions must not be empty".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -349,9 +331,9 @@ pub struct ServerConfig {
     pub replay_window_ms: u64,
     pub replay_cache_capacity: usize,
     pub cipher: CipherSuite,
-    /// Default transport mode for accepted connections (`fec` default; client may request `retransmit`).
+    /// The client decides on `mode` and `dial`. These are accepted so that both ends can have
+    /// the same options.
     pub mode: AdtpMode,
-    /// Default FEC utility dial in `[-100, 100]` (default `0`).
     pub dial: i8,
     /// Local startup policy for new connections.
     pub startup: Startup,
@@ -364,17 +346,14 @@ pub struct ServerConfig {
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
-    pub max_datagram_size: u16,
     pub keepalive_interval_sec: u16,
     pub idle_timeout_sec: u16,
-    pub algo_switch_caps: u8,
     /// Maximum concurrent validated paths allowed per client connection (`1..=8`, default `8`).
     pub max_paths: u8,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
     /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
-    pub supported_versions: Vec<u16>,
 }
 
 impl Default for ServerConfig {
@@ -408,14 +387,11 @@ impl Default for ServerConfig {
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
-            max_datagram_size: 1200,
             keepalive_interval_sec: 15,
             idle_timeout_sec: 120,
-            algo_switch_caps: 0x07,
             max_paths: 8,
-            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
-            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            supported_versions: vec![crate::crypto::ADTP_VERSION],
+            path_cache_capacity: crate::path_cache::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::path_cache::DEFAULT_PATH_CACHE_TTL_SECS,
         }
     }
 }
@@ -525,17 +501,12 @@ impl ServerConfig {
                 "dial is only supported in fec mode".into(),
             ));
         }
-        if self.mode == AdtpMode::Fec && self.congestion != CongestionConfig::default() {
-            return Err(AdtpError::InvalidConfig(
-                "congestion is only supported in retransmit mode".into(),
-            ));
-        }
         self.fec.validate()?;
         self.congestion.validate()?;
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
         self.startup_overrides
-            .validate(self.startup, self.mode, self.congestion)?;
+            .validate(self.startup, None, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -556,11 +527,6 @@ impl ServerConfig {
         if !(1..=8).contains(&self.max_paths) {
             return Err(AdtpError::InvalidConfig(
                 "max_paths must be in 1..=8".into(),
-            ));
-        }
-        if self.supported_versions.is_empty() {
-            return Err(AdtpError::InvalidConfig(
-                "supported_versions must not be empty".into(),
             ));
         }
         Ok(())

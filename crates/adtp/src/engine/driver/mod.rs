@@ -22,7 +22,8 @@ use crate::config::{AdtpMode, FecPolicy, HopPorts};
 use crate::crypto::{BASE_HDR_LEN, DirectionKeys};
 use crate::error::AdtpError;
 use crate::mux::{AdtpStream, StreamMuxer};
-use crate::optimizer::PathProfileCache;
+use crate::path_cache::PathProfileCache;
+use crate::wire::decode_frames_bytes;
 use crate::wire::{
     Capabilities, FLAG_ACK_ELICITING, FLAG_SPIN, Frame, encode_pmtud_ping_padding,
     seal_short_packet_into,
@@ -166,6 +167,9 @@ pub(super) struct ConnDriver {
     pub(super) batch_wire: Vec<u8>,
 }
 
+/// Stripes listed in an acknowledgement. It has to fit a packet.
+const MAX_REPORTED_STRIPES: usize = 64;
+
 impl ConnDriver {
     pub(super) fn new(p: ConnInitParams) -> Self {
         let now = Instant::now();
@@ -207,11 +211,9 @@ impl ConnDriver {
         };
         let path_cfg = PathConfig {
             epoch: now,
-            is_client: p.is_client,
             multi: max_paths > 1,
             mode: p.mode,
             dial: p.dial,
-            tag_len: p.tx_keys.suite.tag_len(),
             fec: p.fec_cfg,
             startup: p.startup,
             startup_overrides: p.startup_overrides,
@@ -478,8 +480,25 @@ impl ConnDriver {
         self.max_frame_budget() - NUMBER - REPAIR
     }
 
-    /// Whether every packet with data gets covered by repairs.
-    pub(super) fn protects(&self) -> bool {
+    /// How likely the repairs of a stripe may turn out to be too few. While there is more to send
+    /// a second round of them costs no time, but nothing hides it at the end.
+    pub(super) fn stripe_risk(&self) -> f64 {
+        if self.retransmits_waiting() || self.mux.has_sendable_data(self.path.hold) {
+            0.5
+        } else {
+            self.path.ctrl.tail_risk()
+        }
+    }
+
+    pub(super) fn owes_stripe_repair(&mut self) -> bool {
+        let risk = self.stripe_risk();
+        match &mut self.path.ctrl {
+            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
+            ModeController::Retransmit { .. } => false,
+        }
+    }
+
+    fn covers_datagrams(&self) -> bool {
         matches!(&self.path.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
     }
 
@@ -519,6 +538,7 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
@@ -530,12 +550,24 @@ impl ConnDriver {
         }
     }
 
+    /// Send what the stripes of this path still hold as if it were lost, on whatever path.
+    pub(super) fn give_up_stripes(&mut self) {
+        let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl else {
+            return;
+        };
+        for piece in stripes_tx.take_unfinished() {
+            if let Ok(frames) = decode_frames_bytes(&piece) {
+                self.recover_lost(frames, 1);
+            }
+        }
+    }
+
     /// Persist the current learned path profile to `path_cache` for `ip` if valid.
     pub(super) fn save_path_profile(&mut self, ip: std::net::IpAddr) {
-        if let ModeController::Fec { ref optimizer, .. } = self.path.ctrl
-            && let Some(ref cache) = self.path.path_cache
-        {
-            cache.save_fec_with_delta(ip, optimizer, &mut self.path.last_saved_samples_rtts);
+        if let ModeController::Fec { rate, .. } = &self.path.ctrl {
+            if let (Some(cache), Some(profile)) = (&self.path.path_cache, rate.profile()) {
+                cache.put(ip, profile);
+            }
         } else if let ModeController::Retransmit { cc, .. } = &self.path.ctrl
             && let Some(generation) = self.path.retx_generation
             && let Some(cache) = &self.path.path_cache
@@ -637,6 +669,7 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
@@ -788,8 +821,8 @@ impl ConnDriver {
     pub(super) fn set_dial(&mut self, dial: i8) {
         self.path_cfg.dial = dial;
         for path in self.paths_mut() {
-            if let ModeController::Fec { optimizer, .. } = &mut path.ctrl {
-                optimizer.set_dial(dial);
+            if let ModeController::Fec { dial: d, .. } = &mut path.ctrl {
+                *d = dial;
             }
         }
     }
@@ -843,6 +876,7 @@ impl ConnDriver {
                     c.recover_lost(pkt.frames, pkt.retx_gen.saturating_add(1));
                 }
                 c.recover_lost(queued.into(), 1);
+                c.give_up_stripes();
             }
             c.path.on_probe_timer(now);
             if c.path.wants_ping(in_use, keepalive, now) {
@@ -916,22 +950,12 @@ impl ConnDriver {
         let floor = (budget * 4) as u64;
         let cwnd = self.path.ctrl.cwnd_bytes().max(floor);
         let fc_blocked = self.mux.is_flow_control_blocked();
-        let has_sendable = self.retransmits_waiting()
+        let has_sendable = self.owes_stripe_repair()
+            || self.retransmits_waiting()
             || self.datagrams_waiting()
             || self.mux.has_sendable_data(self.path.hold);
         let pacer_waiting = self.path.pacer_deadline.is_some();
         let in_flight = self.path.arq.bytes_in_flight;
-
-        if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
-            window.note_limits(
-                in_flight,
-                cwnd,
-                has_sendable,
-                !self.path.pending_repairs.is_empty(),
-                pacer_waiting,
-                fc_blocked,
-            );
-        }
 
         let clearly_below_cwnd = in_flight.saturating_mul(4) < cwnd.saturating_mul(3);
         if clearly_below_cwnd
@@ -960,6 +984,11 @@ impl ConnDriver {
                 self.path.ctrl_queue.push_back(Frame::Ping);
             }
             for pkt in probes {
+                if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
+                    && let Some(stripe) = pkt.stripe
+                {
+                    stripes_tx.on_piece_settled(stripe, false);
+                }
                 if !pkt.is_pmtud_probe {
                     self.note_large_packet_loss(pkt.bytes, now);
                 }
@@ -980,12 +1009,13 @@ impl ConnDriver {
         {
             self.path.ack_echo_left -= 1;
             self.path.last_rx_ack_eliciting_at = Some(now);
-            let (d_avg, d_p95) = self.path.arq.rtt.measured_avg_p95_us();
-            if let Some(ack) =
-                self.path
-                    .ack_rx
-                    .build_echo_ack(d_avg, d_p95, self.mode.is_fec(), now)
-            {
+            let ack = self.path.ack_rx.build_echo_ack(self.mode.is_fec(), now);
+            if let Some(mut ack) = ack {
+                if let Frame::FecAck { stripes, .. } = &mut ack
+                    && let ModeController::Fec { stripes_rx, .. } = &self.path.ctrl
+                {
+                    *stripes = stripes_rx.report(MAX_REPORTED_STRIPES);
+                }
                 self.path.ctrl_queue.push_back(ack);
             }
         }
@@ -1048,6 +1078,7 @@ impl ConnDriver {
                             is_pmtud_probe: true,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: vec![Frame::Ping],
                         });
                         self.path.pmtud_probe_pn = Some((pn, probe_mtu));
@@ -1072,16 +1103,12 @@ impl ConnDriver {
     pub(super) fn build_ack_frame(&mut self, now: Instant) -> Option<Frame> {
         match &mut self.path.ctrl {
             ModeController::Retransmit { .. } => self.path.ack_rx.build_retx_ack(now),
-            ModeController::Fec {
-                fec_dec,
-                last_unrec_count,
-                ..
-            } => {
-                let (d_avg, d_p95) = self.path.arq.rtt.measured_avg_p95_us();
-                let unrec = fec_dec.unrecoverable_count;
-                let deficit = unrec.saturating_sub(*last_unrec_count).min(u16::MAX as u64) as u16;
-                *last_unrec_count = unrec;
-                self.path.ack_rx.build_fec_ack(d_avg, d_p95, deficit, now)
+            ModeController::Fec { stripes_rx, .. } => {
+                let mut ack = self.path.ack_rx.build_fec_ack(now);
+                if let Some(Frame::FecAck { stripes, .. }) = &mut ack {
+                    *stripes = stripes_rx.report(MAX_REPORTED_STRIPES);
+                }
+                ack
             }
         }
     }
@@ -1146,29 +1173,24 @@ impl ConnDriver {
         st.path_switches = self.path_switches;
         match &path.ctrl {
             ModeController::Fec {
-                optimizer,
+                rate,
+                dial,
                 last_redundancy_bps,
                 ..
             } => {
-                let d = optimizer.decision();
-                st.dial = optimizer.dial();
+                st.dial = *dial;
                 st.fec_allocated = true;
                 st.fec_redundancy_bps = *last_redundancy_bps;
-                if optimizer.resumed_full_rate {
-                    st.startup_profile = "fec-full";
-                }
-                st.optimizer_x = d.x;
-                st.optimizer_y = d.y;
-                st.optimizer_utility = d.utility;
+                st.bandwidth_bps = rate.bandwidth() as u64;
+                st.congestion_state = rate.state();
                 st.cc_algo = None;
             }
             ModeController::Retransmit { cc_algo, cc } => {
                 st.startup_profile = cc.startup_profile();
                 st.fec_allocated = false;
                 st.fec_redundancy_bps = 0;
-                st.optimizer_x = 0.0;
-                st.optimizer_y = 0.0;
-                st.optimizer_utility = 0.0;
+                st.bandwidth_bps = cc.est_bw_bps();
+                st.congestion_state = cc.state_name();
                 st.cc_algo = Some(*cc_algo);
             }
         }
@@ -1206,31 +1228,17 @@ impl ConnDriver {
 
         let cwnd_bytes = path.ctrl.cwnd_bytes();
         let pacing_bps = path.pacer.rate(path.ctrl.pacing_rate_bps());
-        let (
-            bw_est_bps,
-            state,
-            loss_est,
-            repair_ratio,
-            p_fast,
-            p_base,
-            policer_capped,
-            wmax_capped,
-            train_capped,
-        ) = match &path.ctrl {
+        let (bw_est_bps, state, loss_est, repair_ratio, path_loss) = match &path.ctrl {
             ModeController::Fec {
-                optimizer,
+                rate,
                 last_redundancy_bps,
                 ..
             } => (
-                optimizer.bw_est_bps().round().max(0.0) as u64,
-                optimizer.trace_state(),
-                optimizer.effective_loss(),
+                rate.bandwidth() as u64,
+                rate.state(),
+                rate.loss().rate(),
                 f64::from(*last_redundancy_bps) / 10_000.0,
-                optimizer.p_fast_loss(),
-                optimizer.p_base_loss(),
-                optimizer.has_policer_cap(),
-                optimizer.has_wmax_cap(),
-                optimizer.has_train_cap(),
+                rate.path_loss(),
             ),
             ModeController::Retransmit { cc, .. } => {
                 let total =
@@ -1241,17 +1249,7 @@ impl ConnDriver {
                     0.0
                 };
                 let est = cc.est_loss_rate().unwrap_or(arq_loss);
-                (
-                    cc.est_bw_bps(),
-                    cc.state_name(),
-                    est,
-                    0.0,
-                    est,
-                    arq_loss,
-                    false,
-                    false,
-                    false,
-                )
+                (cc.est_bw_bps(), cc.state_name(), est, 0.0, arq_loss)
             }
         };
 
@@ -1289,9 +1287,6 @@ impl ConnDriver {
                 path_stalled,
                 path_doubt,
                 app_limited,
-                policer_capped,
-                wmax_capped,
-                train_capped,
             },
         );
         sink.write_row(
@@ -1313,8 +1308,7 @@ impl ConnDriver {
                 path_id,
                 srtt_us,
                 min_rtt_us,
-                p_fast,
-                p_base,
+                path_loss,
                 packets_sent,
                 packets_recv,
                 packets_lost,
@@ -1419,62 +1413,6 @@ mod tests {
     }
 
     #[test]
-    fn fec_observes_slow_datagrams_but_not_idle_control_traffic() {
-        let (mut drv, _streams, _datagrams) = make_driver(
-            "198.51.100.30:443".parse().unwrap(),
-            Arc::new(PathProfileCache::default()),
-            AdtpMode::Fec,
-        );
-        let start = Instant::now();
-        let exchange = |drv: &mut ConnDriver, ms, data| {
-            let sent_at = start + Duration::from_millis(ms);
-            let pn = drv.path.arq.alloc_pn();
-            let packet = SentPacket {
-                pn,
-                sent_at,
-                bytes: 512,
-                ack_eliciting: true,
-                is_pmtud_probe: false,
-                is_fec_repair: false,
-                retx_gen: 0,
-                frames: Vec::new(),
-            };
-            drv.record_sent_at(packet, data, data, u64::MAX, sent_at);
-            drv.on_ack(
-                pn,
-                0,
-                &[(pn, 1)],
-                &[],
-                0,
-                0,
-                0,
-                sent_at + Duration::from_millis(120),
-            );
-        };
-        let observations = |drv: &ConnDriver| {
-            let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
-                unreachable!()
-            };
-            optimizer.rtt_count()
-        };
-        // A request followed by a download. Window updates are acknowledged
-        // but cannot teach the pacer that the uplink carries only 4 KiB/s.
-        exchange(&mut drv, 0, true);
-        for n in 1..=10 {
-            exchange(&mut drv, n * 130, false);
-        }
-        assert_eq!(observations(&drv), 0);
-        assert_eq!(drv.path.arq.bytes_in_flight, 0);
-
-        // Delivery every 130 ms is continuous, even though the accumulated
-        // bytes never reach 6 KiB. The 260 ms span closes the observation.
-        for n in 0..3 {
-            exchange(&mut drv, 2_000 + n * 130, true);
-        }
-        assert_eq!(observations(&drv), 1);
-    }
-
-    #[test]
     fn retx_lease_releases_after_resume_while_peak_probe_still_downgrades_via_weak() {
         let peer: SocketAddr = "198.51.100.20:443".parse().unwrap();
         let ip = peer.ip();
@@ -1522,6 +1460,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
         // Establish 100ms min_rtt and trigger Resume revert via loss (or delay).
@@ -1537,18 +1476,10 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
-        drv.on_ack(
-            p1,
-            0,
-            &[(p1, 1)],
-            &[],
-            0,
-            0,
-            0,
-            start + Duration::from_millis(140),
-        );
+        drv.on_ack(p1, 0, &[(p1, 1)], &[], start + Duration::from_millis(140));
 
         // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!
         assert!(
@@ -1581,18 +1512,10 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
-        drv.on_ack(
-            p2,
-            0,
-            &[(p2, 1)],
-            &[],
-            0,
-            0,
-            0,
-            start + Duration::from_millis(275),
-        );
+        drv.on_ack(p2, 0, &[(p2, 1)], &[], start + Duration::from_millis(275));
 
         let downgraded = cache.borrow_retx(ip, generation).unwrap();
         assert!(
@@ -1615,6 +1538,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, true, has_new_data, u64::MAX);
@@ -1698,6 +1622,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, data, data, u64::MAX);
@@ -1707,7 +1632,7 @@ mod tests {
         for (pn, data) in sent {
             let before = drv.path.ctrl.cwnd_bytes();
             let now = Instant::now() + Duration::from_millis(64);
-            drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, now);
+            drv.on_ack(pn, 0, &[(pn, 1)], &[], now);
             assert_eq!(drv.path.ctrl.cwnd_bytes() != before, data);
         }
     }
@@ -1742,9 +1667,10 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             });
-            drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, ack_at);
+            drv.on_ack(pn, 0, &[(pn, 1)], &[], ack_at);
         }
 
         // Even before connection close, 16-RTT periodic save must have published the learned path!
@@ -1829,6 +1755,13 @@ mod tests {
         drv.carrier = carrier.clone();
         drv.path.link.carrier = carrier.clone();
         drv.path.batch_enabled = true;
+        if let ModeController::Fec { rate, .. } = &mut drv.path.ctrl {
+            let fast = crate::config::StartupOverrides {
+                initial_pacing_mib_s: Some(256),
+                ..Default::default()
+            };
+            rate.configure(Default::default(), fast);
+        }
 
         let mut stream = drv.mux.open_stream();
         stream.write_all(&vec![0xAB; 6_000]).await.unwrap();
@@ -1878,6 +1811,7 @@ mod tests {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: vec![Frame::Ping],
         });
         drv.send_batch_errors = 2;
@@ -1895,618 +1829,11 @@ mod tests {
         let cols: Vec<&str> = lines[2].split('\t').collect();
         assert!(cols.len() >= 12);
         assert_eq!(cols[0], "55");
-        assert!(cols[4].starts_with("FEC:"));
+        assert!(cols[4] == "Startup");
         assert_eq!(cols[5], "1200");
         assert!(cols[10].contains("pto1@15ms"));
         assert!(cols[10].contains("batch_partial"));
         assert_eq!(cols[11], "2");
-    }
-
-    #[tokio::test]
-    async fn small_64k_responses_with_delayed_acks_do_not_lower_bw_or_exit_startup() {
-        use tokio::io::AsyncWriteExt;
-
-        let (mut drv, _s_rx, _d_rx) = make_driver(
-            "198.51.100.42:443".parse().unwrap(),
-            Arc::new(PathProfileCache::default()),
-            AdtpMode::Fec,
-        );
-        let budget = drv.max_frame_budget();
-        let start = Instant::now();
-        let mut t = start;
-
-        // Baseline 120 ms control RTT before small responses begin.
-        let hs_pn = drv.path.arq.alloc_pn();
-        drv.record_sent_at(
-            SentPacket {
-                pn: hs_pn,
-                sent_at: t,
-                bytes: 120,
-                ack_eliciting: true,
-                is_pmtud_probe: false,
-                is_fec_repair: false,
-                retx_gen: 0,
-                frames: Vec::new(),
-            },
-            false,
-            false,
-            u64::MAX,
-            t,
-        );
-        t += Duration::from_millis(120);
-        drv.on_ack(hs_pn, 0, &[(hs_pn, 1)], &[], 0, 0, 0, t);
-        t += Duration::from_millis(30);
-        drv.note_app_limited(budget);
-
-        let mut stream = drv.mux.open_stream();
-        let payload = vec![0x42; 65_536];
-        for _ in 0..10 {
-            stream.write_all(&payload).await.unwrap();
-            while drv.mux.has_sendable_data(0) {
-                let flight_start = t;
-                let cwnd = drv.path.ctrl.cwnd_bytes();
-                let pacing_bps = drv.path.ctrl.pacing_rate_bps().max(100_000);
-                let mut flight_pns = Vec::new();
-                while drv.path.arq.bytes_in_flight < cwnd {
-                    let Some(frame) = drv.mux.pop_next_stream_frame(budget - 16, 0) else {
-                        break;
-                    };
-                    let bytes = match &frame {
-                        Frame::Stream { data, .. } => data.len() + 24,
-                        _ => 64,
-                    };
-                    let pn = drv.path.arq.alloc_pn();
-                    drv.record_sent_at(
-                        SentPacket {
-                            pn,
-                            sent_at: t,
-                            bytes,
-                            ack_eliciting: true,
-                            is_pmtud_probe: false,
-                            is_fec_repair: false,
-                            retx_gen: 0,
-                            frames: Vec::new(),
-                        },
-                        true,
-                        true,
-                        pacing_bps,
-                        t,
-                    );
-                    flight_pns.push(pn);
-                    let step_us = ((bytes as u64 + 42) * 1_000_000 / pacing_bps).max(10);
-                    t += Duration::from_micros(step_us);
-                }
-                drv.note_app_limited(budget);
-
-                let mut recv_ranges = Vec::with_capacity(flight_pns.len());
-                let mut fec_ranges = Vec::new();
-                for (idx, &pn) in flight_pns.iter().enumerate() {
-                    if idx + 1 < flight_pns.len() && idx % 5 == 1 {
-                        fec_ranges.push((pn, 1));
-                    } else {
-                        recv_ranges.push((pn, 1));
-                    }
-                }
-                let ack_at =
-                    (flight_start + Duration::from_millis(135)).max(t + Duration::from_millis(1));
-                drv.on_ack(
-                    *flight_pns.last().unwrap(),
-                    15_000,
-                    &recv_ranges,
-                    &fec_ranges,
-                    0,
-                    0,
-                    0,
-                    ack_at,
-                );
-                t = ack_at;
-            }
-            t += Duration::from_millis(200);
-        }
-
-        let pacing = drv.path.ctrl.pacing_rate_bps();
-        let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
-            unreachable!()
-        };
-        assert!(
-            optimizer.trace_state().starts_with("FEC:ColdStart"),
-            "10 x 64 KiB app-limited responses must not exit ColdStart, got {}",
-            optimizer.trace_state()
-        );
-        assert!(
-            optimizer.bw_est_bps() >= 15_000_000.0,
-            "app-limited responses must not drag bw_est_bps down, got {}",
-            optimizer.bw_est_bps()
-        );
-        assert!(
-            pacing >= 15_000_000,
-            "app-limited responses must not collapse startup pacer, got {pacing}"
-        );
-        assert!(!optimizer.has_policer_cap() && !optimizer.has_wmax_cap());
-    }
-
-    struct BulkSimResult {
-        exited_cold_start_at: Option<Duration>,
-        max_srtt_over_2x_dur: Duration,
-        max_cwnd_bytes: u64,
-        reached_80pct_at: Option<Duration>,
-        final_bw_est_bps: f64,
-        min_sampled_bw_est_bps: f64,
-        min_steady_in_flight_bytes: u64,
-        bottleneck_util: f64,
-        saw_policer_or_wmax: bool,
-    }
-
-    async fn simulate_small_then_chunked_bulk(loss_pct: u64) -> BulkSimResult {
-        simulate_small_then_chunked_bulk_for(loss_pct, Duration::from_secs(4)).await
-    }
-
-    async fn simulate_small_then_chunked_bulk_for(
-        loss_pct: u64,
-        bulk_dur: Duration,
-    ) -> BulkSimResult {
-        use std::collections::VecDeque;
-        use tokio::io::AsyncWriteExt;
-
-        const BASE_RTT_US: u64 = 120_000;
-        const BOTTLENECK_BPS: u64 = 12_500_000;
-        const SMALL_BYTES: usize = 65_536;
-        const CHUNK_BYTES: usize = 256 * 1024;
-
-        let (mut drv, _s_rx, _d_rx) = make_driver(
-            "198.51.100.43:443".parse().unwrap(),
-            Arc::new(PathProfileCache::default()),
-            AdtpMode::Fec,
-        );
-        let budget = drv.max_frame_budget();
-        let start = Instant::now();
-        let mut t = start;
-        let mut q_free = start;
-
-        // Baseline 120 ms RTT handshake sample.
-        let hs_pn = drv.path.arq.alloc_pn();
-        drv.record_sent_at(
-            SentPacket {
-                pn: hs_pn,
-                sent_at: t,
-                bytes: 120,
-                ack_eliciting: true,
-                is_pmtud_probe: false,
-                is_fec_repair: false,
-                retx_gen: 0,
-                frames: Vec::new(),
-            },
-            false,
-            false,
-            u64::MAX,
-            t,
-        );
-        t += Duration::from_micros(BASE_RTT_US);
-        drv.on_ack(hs_pn, 0, &[(hs_pn, 1)], &[], 0, 0, 0, t);
-        t += Duration::from_millis(30);
-        drv.note_app_limited(budget);
-
-        let mut stream = drv.mux.open_stream();
-        let stream_id = stream.stream_id();
-        let small_payload = vec![0x42; SMALL_BYTES];
-        let mut pkt_seq = 0u64;
-        let loss_mod = if loss_pct > 0 {
-            (100 / loss_pct).max(2)
-        } else {
-            0
-        };
-
-        // Phase 1: 10 x 64 KiB small responses with 15 ms delayed ACKs.
-        for _ in 0..10 {
-            stream.write_all(&small_payload).await.unwrap();
-            while drv.mux.has_sendable_data(0) {
-                let cwnd = drv.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
-                let pacing_bps = drv.path.ctrl.pacing_rate_bps().max(100_000);
-                let mut flight = Vec::new();
-                while drv.path.arq.bytes_in_flight < cwnd {
-                    let Some(frame) = drv.mux.pop_next_stream_frame(budget - 16, 0) else {
-                        break;
-                    };
-                    let bytes = match &frame {
-                        Frame::Stream { data, .. } => data.len() + 24,
-                        _ => 64,
-                    };
-                    let pn = drv.path.arq.alloc_pn();
-                    drv.record_sent_at(
-                        SentPacket {
-                            pn,
-                            sent_at: t,
-                            bytes,
-                            ack_eliciting: true,
-                            is_pmtud_probe: false,
-                            is_fec_repair: false,
-                            retx_gen: 0,
-                            frames: Vec::new(),
-                        },
-                        true,
-                        true,
-                        pacing_bps,
-                        t,
-                    );
-                    let tx_us = (bytes as u64 * 1_000_000 / BOTTLENECK_BPS).max(1);
-                    q_free = q_free.max(t) + Duration::from_micros(tx_us);
-                    pkt_seq += 1;
-                    let is_lost = loss_mod > 0 && pkt_seq % loss_mod == 1;
-                    flight.push((
-                        pn,
-                        q_free + Duration::from_micros(BASE_RTT_US + 15_000),
-                        is_lost,
-                    ));
-                    let step_us = ((bytes as u64 + 42) * 1_000_000 / pacing_bps).max(10);
-                    t += Duration::from_micros(step_us);
-                }
-                drv.note_app_limited(budget);
-
-                let mut recv_ranges = Vec::with_capacity(flight.len());
-                let mut fec_ranges = Vec::new();
-                let last_idx = flight.len() - 1;
-                for (idx, &(pn, _, is_lost)) in flight.iter().enumerate() {
-                    if is_lost && idx < last_idx {
-                        fec_ranges.push((pn, 1));
-                    } else {
-                        recv_ranges.push((pn, 1));
-                    }
-                }
-                let ack_at = flight[last_idx].1.max(t + Duration::from_millis(1));
-                drv.on_ack(
-                    flight[last_idx].0,
-                    15_000,
-                    &recv_ranges,
-                    &fec_ranges,
-                    0,
-                    0,
-                    0,
-                    ack_at,
-                );
-                t = ack_at;
-            }
-            t += Duration::from_millis(200);
-        }
-
-        // Verify small responses kept ColdStart, high bw_est_bps, and bounded cwnd.
-        let cwnd_after_small = drv.path.ctrl.cwnd_bytes();
-        {
-            let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
-                unreachable!()
-            };
-            assert!(
-                optimizer.trace_state().starts_with("FEC:ColdStart"),
-                "loss={loss_pct}%: 10 x 64 KiB must stay in ColdStart, got {}",
-                optimizer.trace_state()
-            );
-            assert!(
-                optimizer.bw_est_bps() >= 15_000_000.0,
-                "loss={loss_pct}%: 10 x 64 KiB must not lower bw_est_bps, got {}",
-                optimizer.bw_est_bps()
-            );
-            assert!(
-                cwnd_after_small <= 256 * 1024,
-                "loss={loss_pct}%: app-limited small responses must not bloat cwnd, got {cwnd_after_small}"
-            );
-        }
-
-        // Phase 2: Continuous bulk transfer writing 256 KiB chunks with periodic empty tx_queue.
-        let t_big0 = t;
-        let sim_end = t_big0 + bulk_dur;
-        q_free = q_free.max(t_big0);
-        let chunk = vec![0x55; CHUNK_BYTES];
-        let mut fc_credit = 64 * 1024 * 1024u64;
-        drv.mux.on_window_update(0, fc_credit);
-        drv.mux.on_window_update(stream_id, fc_credit);
-        let mut total_written = 10 * SMALL_BYTES as u64;
-        let mut wire_queue: VecDeque<(Instant, u64, bool)> = VecDeque::new();
-        let mut sent_hist: VecDeque<(Instant, u64)> = VecDeque::new();
-        let mut pacer_next = t;
-
-        let mut exited_cold_start_at = None;
-        let mut srtt_over_2x_since: Option<Instant> = None;
-        let mut max_srtt_over_2x_dur = Duration::ZERO;
-        let mut max_cwnd_bytes = cwnd_after_small;
-        let mut reached_80pct_at = None;
-        let mut min_sampled_bw_est_bps = f64::MAX;
-        let mut min_steady_in_flight_bytes = u64::MAX;
-        let mut bottleneck_idle = Duration::ZERO;
-        let mut saw_policer_or_wmax = false;
-
-        while t < sim_end {
-            // Transmit packets up to cwnd and pacing rate; periodically drain 256 KiB chunks.
-            loop {
-                let cwnd = drv.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
-                max_cwnd_bytes = max_cwnd_bytes.max(cwnd);
-                if drv.path.arq.bytes_in_flight >= cwnd {
-                    drv.path.pacer_deadline = None;
-                    drv.note_app_limited(budget);
-                    break;
-                }
-                if !drv.mux.has_sendable_data(0) {
-                    // Reproduce flush_path calling note_app_limited when a 256 KiB chunk drains.
-                    drv.path.pacer_deadline = None;
-                    drv.note_app_limited(budget);
-                    if total_written + (CHUNK_BYTES as u64) * 2 >= fc_credit {
-                        fc_credit += 64 * 1024 * 1024;
-                        drv.mux.on_window_update(0, fc_credit);
-                        drv.mux.on_window_update(stream_id, fc_credit);
-                    }
-                    stream.write_all(&chunk).await.unwrap();
-                    total_written += CHUNK_BYTES as u64;
-                    t += Duration::from_micros(50);
-                }
-                let pacing_bps = drv.path.ctrl.pacing_rate_bps().max(100_000);
-                let send_at = t.max(pacer_next);
-                if let Some(&(next_ack_at, _, _)) = wire_queue.front()
-                    && send_at > next_ack_at
-                {
-                    drv.path.pacer_deadline = Some(send_at);
-                    drv.note_app_limited(budget);
-                    break;
-                }
-                drv.path.pacer_deadline = None;
-                t = send_at;
-                let Some(frame) = drv.mux.pop_next_stream_frame(budget - 16, 0) else {
-                    break;
-                };
-                let bytes = match &frame {
-                    Frame::Stream { data, .. } => data.len() + 24,
-                    _ => 64,
-                };
-                let pn = drv.path.arq.alloc_pn();
-                drv.record_sent_at(
-                    SentPacket {
-                        pn,
-                        sent_at: t,
-                        bytes,
-                        ack_eliciting: true,
-                        is_pmtud_probe: false,
-                        is_fec_repair: false,
-                        retx_gen: 0,
-                        frames: Vec::new(),
-                    },
-                    true,
-                    true,
-                    pacing_bps,
-                    t,
-                );
-                sent_hist.push_back((t, bytes as u64));
-                if t < sim_end {
-                    bottleneck_idle += t.min(sim_end).saturating_duration_since(q_free);
-                }
-                let tx_us = (bytes as u64 * 1_000_000 / BOTTLENECK_BPS).max(1);
-                q_free = q_free.max(t) + Duration::from_micros(tx_us);
-                pkt_seq += 1;
-                let is_lost = loss_mod > 0 && pkt_seq % loss_mod == 1;
-                wire_queue.push_back((q_free + Duration::from_micros(BASE_RTT_US), pn, is_lost));
-                let step_us = ((bytes as u64 + 42) * 1_000_000 / pacing_bps).max(1);
-                pacer_next = t + Duration::from_micros(step_us);
-            }
-
-            let Some(&(batch_ack_at, _, _)) = wire_queue.front() else {
-                break;
-            };
-            t = t.max(batch_ack_at);
-            let mut batch = Vec::new();
-            while let Some(&(ack_at, _, _)) = wire_queue.front() {
-                if ack_at <= batch_ack_at + Duration::from_millis(2) {
-                    batch.push(wire_queue.pop_front().unwrap());
-                } else {
-                    break;
-                }
-            }
-            let mut recv_ranges = Vec::with_capacity(batch.len());
-            let mut fec_ranges = Vec::new();
-            let last_idx = batch.len() - 1;
-            for (idx, &(_, pn, is_lost)) in batch.iter().enumerate() {
-                if is_lost && idx < last_idx {
-                    fec_ranges.push((pn, 1));
-                } else {
-                    recv_ranges.push((pn, 1));
-                }
-            }
-            let largest_pn = batch[last_idx].1;
-            let pre_ack_in_flight = drv.path.arq.bytes_in_flight;
-            drv.on_ack(largest_pn, 0, &recv_ranges, &fec_ranges, 0, 0, 0, t);
-
-            let srtt_us = drv.path.arq.rtt.srtt_us;
-            if srtt_us > BASE_RTT_US * 2 {
-                let since = *srtt_over_2x_since.get_or_insert(t);
-                max_srtt_over_2x_dur = max_srtt_over_2x_dur.max(t.saturating_duration_since(since));
-            } else {
-                srtt_over_2x_since = None;
-            }
-
-            let win_cut = t.checked_sub(Duration::from_millis(200)).unwrap_or(t_big0);
-            while let Some(&(st, _)) = sent_hist.front() {
-                if st < win_cut {
-                    sent_hist.pop_front();
-                } else {
-                    break;
-                }
-            }
-            let elapsed_big = t.saturating_duration_since(t_big0);
-            if reached_80pct_at.is_none() && elapsed_big >= Duration::from_millis(120) {
-                let span_s = elapsed_big.min(Duration::from_millis(200)).as_secs_f64();
-                let sent_bytes: u64 = sent_hist.iter().map(|&(_, b)| b).sum();
-                if (sent_bytes as f64 / span_s) >= (BOTTLENECK_BPS as f64) * 0.80 {
-                    reached_80pct_at = Some(elapsed_big);
-                }
-            }
-
-            max_cwnd_bytes = max_cwnd_bytes.max(drv.path.ctrl.cwnd_bytes());
-            let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
-                unreachable!()
-            };
-            if optimizer.has_bw_sample() {
-                min_sampled_bw_est_bps = min_sampled_bw_est_bps.min(optimizer.bw_est_bps());
-            }
-            if elapsed_big >= Duration::from_secs(2) && !optimizer.in_cold_start() {
-                min_steady_in_flight_bytes = min_steady_in_flight_bytes.min(pre_ack_in_flight);
-            }
-            if exited_cold_start_at.is_none()
-                && !optimizer.trace_state().starts_with("FEC:ColdStart")
-            {
-                exited_cold_start_at = Some(elapsed_big);
-            }
-            if optimizer.has_policer_cap() || optimizer.has_wmax_cap() {
-                saw_policer_or_wmax = true;
-            }
-        }
-
-        if q_free < sim_end {
-            bottleneck_idle += sim_end.saturating_duration_since(q_free);
-        }
-        let bottleneck_util = 1.0
-            - (bottleneck_idle.as_secs_f64() / bulk_dur.as_secs_f64().max(0.001)).clamp(0.0, 1.0);
-
-        let ModeController::Fec { optimizer, .. } = &drv.path.ctrl else {
-            unreachable!()
-        };
-        BulkSimResult {
-            exited_cold_start_at,
-            max_srtt_over_2x_dur,
-            max_cwnd_bytes,
-            reached_80pct_at,
-            final_bw_est_bps: optimizer.bw_est_bps(),
-            min_sampled_bw_est_bps,
-            min_steady_in_flight_bytes,
-            bottleneck_util,
-            saw_policer_or_wmax,
-        }
-    }
-
-    #[tokio::test]
-    async fn chunked_256k_bulk_after_small_responses_1pct_loss_exits_cold_start() {
-        let res = simulate_small_then_chunked_bulk(1).await;
-        let bdp_bytes = 1_500_000u64;
-        assert!(
-            res.exited_cold_start_at
-                .is_some_and(|d| d <= Duration::from_millis(1500)),
-            "1% loss chunked bulk must exit ColdStart within 1.5s, got {:?}",
-            res.exited_cold_start_at
-        );
-        assert!(
-            res.max_srtt_over_2x_dur < Duration::from_millis(360),
-            "1% loss srtt must not stay > 2x baseline for 3 RTTs, got {:?}",
-            res.max_srtt_over_2x_dur
-        );
-        assert!(
-            res.max_cwnd_bytes <= bdp_bytes * 4,
-            "1% loss cwnd must stay <= 4*BDP ({}), got {}",
-            bdp_bytes * 4,
-            res.max_cwnd_bytes
-        );
-        assert!(!res.saw_policer_or_wmax);
-    }
-
-    #[tokio::test]
-    async fn chunked_256k_bulk_after_small_responses_0pct_loss_exits_cold_start() {
-        let res = simulate_small_then_chunked_bulk(0).await;
-        let bdp_bytes = 1_500_000u64;
-        assert!(
-            res.exited_cold_start_at
-                .is_some_and(|d| d <= Duration::from_millis(1500)),
-            "0% loss chunked bulk must exit ColdStart within 1.5s, got {:?}",
-            res.exited_cold_start_at
-        );
-        assert!(
-            res.max_srtt_over_2x_dur < Duration::from_millis(360),
-            "0% loss srtt must not stay > 2x baseline for 3 RTTs, got {:?}",
-            res.max_srtt_over_2x_dur
-        );
-        assert!(
-            res.max_cwnd_bytes <= bdp_bytes * 4,
-            "0% loss cwnd must stay <= 4*BDP ({}), got {}",
-            bdp_bytes * 4,
-            res.max_cwnd_bytes
-        );
-        assert!(!res.saw_policer_or_wmax);
-    }
-
-    #[tokio::test]
-    async fn chunked_256k_bulk_after_small_responses_20pct_loss_ramps_without_policer() {
-        let res = simulate_small_then_chunked_bulk(20).await;
-        let bdp_bytes = 1_500_000u64;
-        assert!(
-            res.reached_80pct_at
-                .is_some_and(|d| d <= Duration::from_millis(800)),
-            "20% loss must reach 80% bottleneck promptly, got {:?}",
-            res.reached_80pct_at
-        );
-        assert!(
-            res.exited_cold_start_at
-                .is_some_and(|d| d <= Duration::from_millis(1500)),
-            "20% loss must exit ColdStart within 1.5s, got {:?}",
-            res.exited_cold_start_at
-        );
-        assert!(
-            res.max_cwnd_bytes <= bdp_bytes * 4,
-            "20% loss cwnd must stay <= 4*BDP ({}), got {}",
-            bdp_bytes * 4,
-            res.max_cwnd_bytes
-        );
-        assert!(
-            res.final_bw_est_bps >= 10_000_000.0,
-            "20% loss bw_est_bps must reach >= 80% capacity, got {}",
-            res.final_bw_est_bps
-        );
-        assert!(!res.saw_policer_or_wmax);
-    }
-
-    #[tokio::test]
-    async fn bulk_15s_after_small_responses_recovers_low_loss_rate_and_preserves_20pct() {
-        // Round 4 (f1ac78a) lost ~3% on 15s 0%/1% downloads after 10 x 64 KiB responses:
-        // 1) Sub-BDP cwnd-limited ColdStart bursts hit `real_queue = true` on serialization
-        //    delay, discarding `*interval_max_sampler_bps` (~12.5 MB/s) for `cwnd / RTT`
-        //    (`bw_est_bps` collapsed to ~1.3-3.6 MB/s and clamped ColdStart_Queued pacing).
-        // 2) Steady FEC:Drain compounded `x` to 0.65 with 1.5x cwnd_gain across wire + med3
-        //    lag, dropping `in_flight` below 0.75 BDP and underfeeding the bottleneck.
-        for loss_pct in [0u64, 1] {
-            let res = simulate_small_then_chunked_bulk_for(loss_pct, Duration::from_secs(15)).await;
-            assert!(
-                res.min_sampled_bw_est_bps >= 10_500_000.0,
-                "loss={loss_pct}%: ColdStart bw_est_bps must not collapse to cwnd/RTT, got {}",
-                res.min_sampled_bw_est_bps
-            );
-            assert!(
-                res.reached_80pct_at
-                    .is_some_and(|d| d <= Duration::from_millis(500)),
-                "loss={loss_pct}%: bulk after small responses must saturate within 500ms, got {:?}",
-                res.reached_80pct_at
-            );
-            assert!(
-                res.min_steady_in_flight_bytes >= 1_200_000,
-                "loss={loss_pct}%: steady drain must not underflow in_flight below 0.8 BDP, got {}",
-                res.min_steady_in_flight_bytes
-            );
-            assert!(
-                res.bottleneck_util >= 0.96,
-                "loss={loss_pct}%: 15s bottleneck utilization must stay >= 96%, got {:.4}",
-                res.bottleneck_util
-            );
-            assert!(!res.saw_policer_or_wmax);
-        }
-
-        let hi = simulate_small_then_chunked_bulk_for(20, Duration::from_secs(15)).await;
-        assert!(
-            hi.min_sampled_bw_est_bps >= 8_500_000.0,
-            "20% loss ColdStart bw_est_bps must not collapse to cwnd/RTT, got {}",
-            hi.min_sampled_bw_est_bps
-        );
-        assert!(
-            hi.reached_80pct_at
-                .is_some_and(|d| d <= Duration::from_millis(650)),
-            "20% loss must reach 80% bottleneck within 650ms, got {:?}",
-            hi.reached_80pct_at
-        );
-        assert!(
-            hi.final_bw_est_bps >= 10_500_000.0,
-            "20% loss steady bw_est_bps must stay compensated, got {}",
-            hi.final_bw_est_bps
-        );
-        assert!(!hi.saw_policer_or_wmax);
     }
 
     #[tokio::test]
@@ -2532,6 +1859,7 @@ mod tests {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames: Vec::new(),
             },
             false,
@@ -2540,7 +1868,7 @@ mod tests {
             t,
         );
         t += Duration::from_millis(120);
-        drv.on_ack(hs_pn, 0, &[(hs_pn, 1)], &[], 0, 0, 0, t);
+        drv.on_ack(hs_pn, 0, &[(hs_pn, 1)], &[], t);
 
         let mut stream = drv.mux.open_stream();
         let stream_id = stream.stream_id();
@@ -2572,6 +1900,7 @@ mod tests {
                             is_pmtud_probe: false,
                             is_fec_repair: false,
                             retx_gen: 0,
+                            stripe: None,
                             frames: Vec::new(),
                         },
                         true,
@@ -2583,7 +1912,7 @@ mod tests {
                 }
                 t += Duration::from_millis(120);
                 let recv: Vec<(u64, u64)> = pns.iter().map(|&pn| (pn, 1)).collect();
-                drv.on_ack(*pns.last().unwrap(), 0, &recv, &[], 0, 0, 0, t);
+                drv.on_ack(*pns.last().unwrap(), 0, &recv, &[], t);
                 pns.clear();
             }
         }
@@ -2607,6 +1936,7 @@ mod tests {
                     is_pmtud_probe: false,
                     is_fec_repair: false,
                     retx_gen: 0,
+                    stripe: None,
                     frames: Vec::new(),
                 },
                 true,
@@ -2620,7 +1950,7 @@ mod tests {
         drv.note_app_limited(budget);
         t += Duration::from_millis(120);
         let init_recv: Vec<(u64, u64)> = init_pns.iter().map(|&pn| (pn, 1)).collect();
-        drv.on_ack(*init_pns.last().unwrap(), 0, &init_recv, &[], 0, 0, 0, t);
+        drv.on_ack(*init_pns.last().unwrap(), 0, &init_recv, &[], t);
 
         let cwnd_before = drv.path.ctrl.cwnd_bytes();
         assert!(
@@ -2650,6 +1980,7 @@ mod tests {
                         is_pmtud_probe: false,
                         is_fec_repair: false,
                         retx_gen: 0,
+                        stripe: None,
                         frames: Vec::new(),
                     },
                     true,
@@ -2671,7 +2002,7 @@ mod tests {
 
             t += Duration::from_millis(120);
             let recv: Vec<(u64, u64)> = pns.iter().map(|&pn| (pn, 1)).collect();
-            drv.on_ack(*pns.last().unwrap(), 0, &recv, &[], 0, 0, 0, t);
+            drv.on_ack(*pns.last().unwrap(), 0, &recv, &[], t);
             stream.write_all(&chunk_64k).await.unwrap();
 
             let cwnd_now = drv.path.ctrl.cwnd_bytes();

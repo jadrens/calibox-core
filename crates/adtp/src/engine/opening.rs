@@ -242,6 +242,7 @@ impl Opening {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
+                stripe: None,
                 frames,
             },
             wire,

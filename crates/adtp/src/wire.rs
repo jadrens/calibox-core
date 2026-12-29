@@ -6,13 +6,14 @@
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, FecPolicy};
+use crate::config::{AdtpMode, CipherSuite};
 use crate::crypto::{
     ADTP_SHORT_VER, AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, blake3_mac16,
     decode_pn_u32,
 };
 use crate::error::{AdtpError, Result};
 use crate::fec::{FecRepair, MAX_FEC_WINDOW};
+use crate::stripe::{StripeRepair, StripeReport};
 
 // ---------------------------------------------------------------------------
 // QUIC-style VarInt (RFC 9000 §16): 1 / 2 / 4 / 8 bytes
@@ -369,15 +370,9 @@ pub fn find_ext(tlvs: &[ExtTlv], ty: u16) -> Option<&[u8]> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    pub fec_policy: FecPolicy,
-    pub fec_max_window: u8,
-    pub cc_algos: Vec<CcAlgo>,
-    pub max_datagram_size: u16,
     pub max_streams: u64,
     pub max_data: u64,
     pub max_stream_data: u64,
-    pub idle_timeout_sec: u16,
-    pub algo_switch_caps: u8,
     pub cipher_suites: Vec<u8>,
     pub mode: AdtpMode,
     pub dial: i8,
@@ -390,15 +385,9 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            fec_policy: FecPolicy::Auto,
-            fec_max_window: 32,
-            cc_algos: vec![CcAlgo::Bbr3, CcAlgo::Copa],
-            max_datagram_size: 1200,
             max_streams: 256,
             max_data: 4 * 1024 * 1024,
             max_stream_data: 1024 * 1024,
-            idle_timeout_sec: 120,
-            algo_switch_caps: 0x07,
             cipher_suites: vec![0x00],
             mode: AdtpMode::Fec,
             dial: 0,
@@ -410,18 +399,9 @@ impl Default for Capabilities {
 
 impl Capabilities {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.fec_policy.as_u8());
-        out.push(self.fec_max_window);
-        out.push(self.cc_algos.len() as u8);
-        for a in &self.cc_algos {
-            out.push(a.as_u8());
-        }
-        out.extend_from_slice(&self.max_datagram_size.to_be_bytes());
         encode_varint(self.max_streams, out);
         encode_varint(self.max_data, out);
         encode_varint(self.max_stream_data, out);
-        out.extend_from_slice(&self.idle_timeout_sec.to_be_bytes());
-        out.push(self.algo_switch_caps);
         out.push(self.cipher_suites.len() as u8);
         out.extend_from_slice(&self.cipher_suites);
         out.push(self.mode.as_u8());
@@ -435,23 +415,9 @@ impl Capabilities {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut pos = 0;
-        let fec_policy = FecPolicy::from_u8(read_u8(buf, &mut pos)?)
-            .ok_or_else(|| AdtpError::Wire("invalid fec_policy".into()))?;
-        let fec_max_window = read_u8(buf, &mut pos)?;
-        let n_cc = read_u8(buf, &mut pos)? as usize;
-        let mut cc_algos = Vec::with_capacity(n_cc);
-        for _ in 0..n_cc {
-            let b = read_u8(buf, &mut pos)?;
-            if let Some(a) = CcAlgo::from_u8(b) {
-                cc_algos.push(a);
-            }
-        }
-        let max_datagram_size = read_u16(buf, &mut pos)?;
         let max_streams = read_varint_at(buf, &mut pos)?;
         let max_data = read_varint_at(buf, &mut pos)?;
         let max_stream_data = read_varint_at(buf, &mut pos)?;
-        let idle_timeout_sec = read_u16(buf, &mut pos)?;
-        let algo_switch_caps = read_u8(buf, &mut pos)?;
         let n_cs = read_u8(buf, &mut pos)? as usize;
         let cipher_suites = read_bytes(buf, &mut pos, n_cs)?.to_vec();
         let mode = if pos < buf.len() {
@@ -475,15 +441,9 @@ impl Capabilities {
             (1, 1)
         };
         Ok(Self {
-            fec_policy,
-            fec_max_window,
-            cc_algos,
-            max_datagram_size,
             max_streams,
             max_data,
             max_stream_data,
-            idle_timeout_sec,
-            algo_switch_caps,
             cipher_suites,
             mode,
             dial,
@@ -501,7 +461,6 @@ pub struct ClientHello {
     pub timestamp_ms: u64,
     pub client_ephemeral_pk: [u8; 32],
     pub client_version: u16,
-    pub supported_versions: Vec<u16>,
     pub mode: AdtpMode,
     pub capabilities: Capabilities,
     pub retry_token: Vec<u8>,
@@ -561,11 +520,6 @@ fn build_client_hello_tlvs(ch: &ClientHello) -> Vec<ExtTlv> {
         EXT_CLIENT_VERSION,
         ch.client_version.to_be_bytes().to_vec(),
     ));
-    let mut vers = Vec::with_capacity(ch.supported_versions.len() * 2);
-    for &v in &ch.supported_versions {
-        vers.extend_from_slice(&v.to_be_bytes());
-    }
-    tlvs.push(ExtTlv::new(EXT_SUPPORTED_VERSIONS, vers));
     let mut cap_bytes = Vec::new();
     ch.capabilities.encode(&mut cap_bytes);
     tlvs.push(ExtTlv::new(EXT_CAPABILITIES, cap_bytes));
@@ -703,15 +657,6 @@ pub fn open_client_hello(
     let client_version = find_ext(&tlvs, EXT_CLIENT_VERSION)
         .and_then(|b| b.try_into().ok().map(u16::from_be_bytes))
         .unwrap_or(u16::from(hdr.ver));
-    let mut supported_versions = Vec::new();
-    if let Some(vs) = find_ext(&tlvs, EXT_SUPPORTED_VERSIONS) {
-        if vs.len() % 2 != 0 {
-            return Err(AdtpError::Wire("odd EXT_SUPPORTED_VERSIONS length".into()));
-        }
-        for chunk in vs.chunks_exact(2) {
-            supported_versions.push(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
-    }
     let mode = find_ext(&tlvs, EXT_MODE)
         .and_then(|b| b.first().copied().and_then(AdtpMode::from_u8))
         .unwrap_or(AdtpMode::Fec);
@@ -735,7 +680,6 @@ pub fn open_client_hello(
             timestamp_ms,
             client_ephemeral_pk,
             client_version,
-            supported_versions,
             mode,
             capabilities,
             retry_token,
@@ -1266,15 +1210,25 @@ pub enum Frame {
     },
 
     // --- FEC Mode Exclusive (`cid & 1 == 0`) ---
-    /// Unified 3-in-1 ACK + FEC recovery ranges + receiver delay/jitter telemetry.
+    /// Unified 3-in-1 ACK of packets that arrived or were recovered, and the state of the stripes.
     FecAck {
         largest_acked: u64,
         ack_delay_us: u64,
         recv_ranges: Vec<(u64, u64)>,
         fec_ranges: Vec<(u64, u64)>,
-        d_avg_us: u32,
-        d_p95_us: u32,
-        rank_deficit: u16,
+        stripes: StripeReport,
+    },
+    /// Stream frames, as packet `index` of a stripe.
+    Stripe {
+        stripe: u64,
+        index: u8,
+        length_before: u8,
+        data: Bytes,
+    },
+    StripeRepair(StripeRepair),
+    /// Stripes before this one will not be finished.
+    StripeSkip {
+        before: u64,
     },
     /// Combination of the protected packets `first_sn .. first_sn + len`.
     FecRepair(FecRepair),
@@ -1312,6 +1266,9 @@ impl Frame {
         matches!(
             self,
             Frame::FecAck { .. }
+                | Frame::Stripe { .. }
+                | Frame::StripeRepair(_)
+                | Frame::StripeSkip { .. }
                 | Frame::FecRepair(_)
                 | Frame::FecFeedback { .. }
                 | Frame::DialUpdate { .. }
@@ -1397,9 +1354,7 @@ impl Frame {
                 ack_delay_us,
                 recv_ranges,
                 fec_ranges,
-                d_avg_us,
-                d_p95_us,
-                rank_deficit,
+                stripes,
             } => {
                 out.push(0x0A);
                 encode_varint(*largest_acked, out);
@@ -1414,9 +1369,42 @@ impl Frame {
                     encode_varint(start, out);
                     encode_varint(len, out);
                 }
-                out.extend_from_slice(&d_avg_us.to_be_bytes());
-                out.extend_from_slice(&d_p95_us.to_be_bytes());
-                out.extend_from_slice(&rank_deficit.to_be_bytes());
+                // Stripes as distances from the first incomplete one, which are short.
+                let first = stripes.complete_before;
+                encode_varint(first, out);
+                encode_varint(stripes.held.len() as u64, out);
+                for &(stripe, held) in &stripes.held {
+                    encode_varint(stripe - first, out);
+                    out.push(held);
+                }
+                encode_varint(stripes.complete.len() as u64, out);
+                for &stripe in &stripes.complete {
+                    encode_varint(stripe - first, out);
+                }
+            }
+            Frame::Stripe {
+                stripe,
+                index,
+                length_before,
+                data,
+            } => {
+                out.push(0x12);
+                encode_varint(*stripe, out);
+                out.extend_from_slice(&[*index, *length_before]);
+                encode_varint(data.len() as u64, out);
+                out.extend_from_slice(data);
+            }
+            Frame::StripeRepair(repair) => {
+                out.push(0x13);
+                encode_varint(repair.stripe, out);
+                out.extend_from_slice(&[repair.len, repair.length_before]);
+                out.extend_from_slice(&repair.seed.to_be_bytes());
+                encode_varint(repair.payload.len() as u64, out);
+                out.extend_from_slice(&repair.payload);
+            }
+            Frame::StripeSkip { before } => {
+                out.push(0x14);
+                encode_varint(*before, out);
             }
             Frame::FecRepair(repair) => {
                 out.push(0x0B);
@@ -1558,17 +1546,37 @@ impl Frame {
                     let l = read_varint_at(buf, pos)?;
                     fec_ranges.push((s, l));
                 }
-                let d_avg_us = read_u32(buf, pos)?;
-                let d_p95_us = read_u32(buf, pos)?;
-                let rank_deficit = read_u16(buf, pos)?;
+                let mut stripes = StripeReport {
+                    complete_before: read_varint_at(buf, pos)?,
+                    ..StripeReport::default()
+                };
+                let first = stripes.complete_before;
+                let stripe = |ahead: u64| {
+                    let at = first.checked_add(ahead);
+                    at.ok_or_else(|| AdtpError::Wire("invalid stripe in FecAck".into()))
+                };
+                let n_h = read_len_varint_at(buf, pos)?;
+                if n_h > 256 {
+                    return Err(AdtpError::Wire("too many stripes in FecAck".into()));
+                }
+                for _ in 0..n_h {
+                    let at = stripe(read_varint_at(buf, pos)?)?;
+                    stripes.held.push((at, read_u8(buf, pos)?));
+                }
+                let n_c = read_len_varint_at(buf, pos)?;
+                if n_c > 256 {
+                    return Err(AdtpError::Wire("too many stripes in FecAck".into()));
+                }
+                for _ in 0..n_c {
+                    let at = stripe(read_varint_at(buf, pos)?)?;
+                    stripes.complete.push(at);
+                }
                 Ok(Frame::FecAck {
                     largest_acked,
                     ack_delay_us,
                     recv_ranges,
                     fec_ranges,
-                    d_avg_us,
-                    d_p95_us,
-                    rank_deficit,
+                    stripes,
                 })
             }
             0x0B => {
@@ -1587,6 +1595,40 @@ impl Frame {
                     payload,
                 }))
             }
+            0x12 => {
+                let stripe = read_varint_at(buf, pos)?;
+                let index = read_u8(buf, pos)?;
+                let length_before = read_u8(buf, pos)?;
+                let size = read_len_varint_at(buf, pos)?;
+                let data = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
+                Ok(Frame::Stripe {
+                    stripe,
+                    index,
+                    length_before,
+                    data,
+                })
+            }
+            0x13 => {
+                let stripe = read_varint_at(buf, pos)?;
+                let len = read_u8(buf, pos)?;
+                let length_before = read_u8(buf, pos)?;
+                let seed = read_u16(buf, pos)?;
+                let size = read_len_varint_at(buf, pos)?;
+                if len == 0 || size < 2 {
+                    return Err(AdtpError::Wire("invalid StripeRepair".into()));
+                }
+                let payload = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
+                Ok(Frame::StripeRepair(StripeRepair {
+                    stripe,
+                    len,
+                    length_before,
+                    seed,
+                    payload,
+                }))
+            }
+            0x14 => Ok(Frame::StripeSkip {
+                before: read_varint_at(buf, pos)?,
+            }),
             0x11 => Ok(Frame::FecSource {
                 sn: read_varint_at(buf, pos)?,
             }),
@@ -1779,7 +1821,6 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             client_ephemeral_pk: c_pk,
             client_version: ADTP_VERSION,
-            supported_versions: vec![ADTP_VERSION],
             mode: AdtpMode::Fec,
             capabilities: Capabilities::default(),
             retry_token: Vec::new(),
@@ -1854,10 +1895,26 @@ mod tests {
                 ack_delay_us: 300,
                 recv_ranges: vec![(190, 8)],
                 fec_ranges: vec![(198, 3)],
-                d_avg_us: 22_000,
-                d_p95_us: 28_500,
-                rank_deficit: 1,
+                stripes: StripeReport {
+                    complete_before: 7,
+                    held: vec![(7, 3), (9, 255)],
+                    complete: vec![8],
+                },
             },
+            Frame::Stripe {
+                stripe: 300,
+                index: 254,
+                length_before: 64,
+                data: Bytes::from_static(b"frames"),
+            },
+            Frame::StripeRepair(StripeRepair {
+                stripe: 300,
+                len: 255,
+                length_before: 64,
+                seed: 9,
+                payload: vec![7; 20].into(),
+            }),
+            Frame::StripeSkip { before: 1 << 40 },
             Frame::FecRepair(FecRepair {
                 first_sn: 190,
                 len: 10,

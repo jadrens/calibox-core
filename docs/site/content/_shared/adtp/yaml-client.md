@@ -5,4 +5,3 @@ sockets: 1                            # 单连接并行套接字数（1-8，支�
 hop-interval-sec: 0                   # 端口跳跃间隔秒数（0 关闭，或 5-3600）．默认：0
 # hop-ports: '8443,20000-20100'       # 可选目的端口集合（需 hop-interval-sec >= 5 或 sockets > 1）
 handshake-timeout-ms: 5000            # 至少 100．默认：5000
-protocol-version: 2                   # 默认：2

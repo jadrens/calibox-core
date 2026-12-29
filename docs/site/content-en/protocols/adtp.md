@@ -17,11 +17,11 @@ ADTP (Adaptive Datagram Transport Protocol, `calibox-adtp`) is a low-latency mul
 
 ## Wire Format & Encapsulation
 
-![ADTP v1 wire format and carriers](/diagrams/en/adtp-wire.svg)
+![ADTP wire format and carriers](/diagrams/en/adtp-wire.svg)
 
 | Field | Width | Description |
 | --- | :---: | --- |
-| `ver` | `4b` | Protocol version (`1`) |
+| `ver` | `4b` | Version of this header, currently `2` |
 | `pkt_type` | `3b` | Packet type |
 | `ext` | `1b` | `1` appends `ext_len(2B)` + `[len(2B) \| type(2B) \| data]` TLVs. `0` on the data path |
 | `flags` | `6b` | Header flags |
@@ -43,12 +43,15 @@ A packet payload carries one or more back-to-back frames using QUIC-style 1/2/4/
 | `0x07` | `PATH_RESPONSE` | Both | Echoes the 8-byte `PATH_CHALLENGE` payload to complete bidirectional path validation |
 | `0x08` | `CLOSE` | Both | Closes the connection with `error_code` and a UTF-8 `reason` |
 | `0x09` | `RETX_ACK` | `retransmit` only | Retransmit-mode acknowledgement (`largest_acked`, `ack_delay_us`, `recv_ranges`). Non-ACK-eliciting |
-| `0x0A` | `FEC_ACK` | `fec` only | 3-in-1 acknowledgement reporting physical `recv_ranges`, recovered `fec_ranges`, and receiver delay/jitter/rank-deficit telemetry (`d_avg_us`, `d_p95_us`, `rank_deficit`). Non-ACK-eliciting |
+| `0x0A` | `FEC_ACK` | `fec` only | Reports physical `recv_ranges`, recovered `fec_ranges`, and how many useful pieces of each unfinished stripe have arrived. Non-ACK-eliciting |
 | `0x0B` | `FEC_REPAIR` | `fec` only | GF(2⁸) random linear combination repair packet over `first_sn .. first_sn + len` (`seed` and encoded payload) |
 | `0x0C` | `DIAL_UPDATE` | `fec` only | Runtime `dial` update (`seq: u32`, `dial: i8` in `-100..=100`) |
 | `0x0D` | `STOP_SENDING` | Both | Tells the peer that `stream_id` is no longer read (for example after dropping a stream handle or refusing streams past `max-streams`, carrying `error_code`); the peer aborts its send side and answers with `STREAM_RESET` (`0x03`) carrying `final_size` so connection-level flow-control credit is not leaked |
 | `0x0E` | `FEC_FEEDBACK` | `fec` only | Requests `needed` fresh repair combinations over `first_sn .. first_sn + len` when burst or tail loss exceeds proactive repairs. Non-ACK-eliciting |
 | `0x11` | `FEC_SOURCE` | `fec` only | Marks an FEC-protected source packet and carries its per-direction source symbol number `sn` (counting from `0`) |
+| `0x12` | `STRIPE` | `fec` only | One piece of stream data: `stripe`, its `index` within the stripe, the length of the previous stripe `length_before`, and the frames themselves |
+| `0x13` | `STRIPE_REPAIR` | `fec` only | A random linear combination over GF(2⁸) of all pieces of one stripe |
+| `0x14` | `STRIPE_SKIP` | `fec` only | The sender gives up on stripes, and the receiver stops waiting for them |
 
 Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP Timestamp option. `adtp-ftcp` prefixes each packet with `[u16 be_len]` to withstand NAPI GRO coalescing; [`adtp-ftcp-tls`](#the-disguise-of-adtp-ftcp-tls) uses a 5B TLS 1.3 application-data record header `0x17 0x03 0x03 || u16 be_len` (3 extra bytes deducted from MTU).
 
@@ -129,9 +132,21 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 ## Core Mechanisms
 
-**FEC mode** (`cid & 1 == 0`) is driven by `UtilityOptimizer(x, y, dial)` and uses a sliding window of random linear codes over GF(2⁸). `FEC_ACK` reports physically received ranges and FEC-recovered ranges separately. Streams also use low-rate ARQ, while `DATAGRAM` is never retransmitted. On links that stay clean, redundancy converges to `~0%`, even at `dial: -100`.
+**FEC mode** (`cid & 1 == 0`, default) sends streams in coded stripes. A lost packet is not sent again; a new repair takes its place. `DATAGRAM` is protected by repairs over a sliding window and is not resent either. Acknowledgements use `FEC_ACK`. This mode has its own rate control and does not use the algorithms of `congestion`. It sends no repairs while nothing is lost.
 
-Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
+**Coded stripes.** The sender groups consecutive packets with stream data into a stripe of about half a round trip, between 64 and 255 packets. A repair is a random linear combination of all packets of the stripe, and any repair can stand in for any lost packet.
+
+- `FEC_ACK` tells how many useful pieces of each stripe have arrived. From this the sender knows how many are missing, without having to know which.
+- The number of repairs follows from the loss rate and the binomial distribution. While more data is waiting, the sender adds the average number, and the next round fills what is still missing. At the end of the data it adds more, so that the chance of falling short is below 1%.
+- When no data comes for about an eighth of a round trip, an unfinished stripe ends early and its repairs are sent.
+
+**Rate control of FEC mode.** The sender measures the bandwidth that arrives, sends at that rate, and keeps about two round trips of data in flight at most. Random loss does not lower the rate.
+
+1. Start: the rate grows about 2.8 times per round trip until the bandwidth stops growing or a queue builds up.
+2. Steady: the sender follows the measured bandwidth. Every 2.5 seconds it tries 25% more for a short time, then slows down to drain the queue.
+3. If a higher rate causes more loss, the extra loss counts as congestion and is not made up for with more packets. When the last 8 round-trip samples all show a queue, the sender slows down.
+
+**Repairs for datagrams.** Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
 
 **Retransmit mode** (`cid & 1 == 1`) allocates no FEC state. It uses `RETX_ACK` and RACK-TLP. Available congestion controllers: `bbr3`, `copa`, `brutal-guarded`, `brutal`.
 
@@ -272,35 +287,20 @@ Windows does not let programs send TCP packets of their own. Only `ftcp-mode: dr
 
 The startup policy applies only to the local sender and is not negotiated on the wire. The client controls upload and the server controls download.
 
-- `startup` sets the initial `cwnd`, the initial `pacing`, the ACK growth rate, and the send warm-start cap. Available values: `conservative`, `normal` (default), `aggressive`, `insane`.
-- `congestion.warm-start: true` starts from the local send history. `congestion.rx-warm-start: true` uses the reverse receive history as a hint. Both are enabled by default.
+- In retransmit mode, `startup` sets the initial `cwnd`, the initial `pacing`, the ACK growth rate, and the send warm-start cap. In FEC mode it only sets how much is sent at once at the start; see [Configuration](#configuration). Available values: `conservative`, `normal` (default), `aggressive`, `insane`.
+- FEC mode remembers the bandwidth to a server. A new connection starts from half of it once the round-trip time fits.
+- In retransmit mode, `congestion.warm-start: true` starts from the local send history. `congestion.rx-warm-start: true` uses the reverse receive history as a hint. Both are enabled by default.
 - `congestion.ml-startup` defaults to `false`. When enabled, `ml-startup` requires `auto`/`bbr3`.
-- `startup-overrides` accepts 22 keys: 5 common, 8 FEC-only, and 9 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
+- `startup-overrides` accepts 14 keys: 2 common and 12 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
 - `max-rate-bps` limits the sending rate in both modes. All connections of the node share it. There is no limit by default.
 
-When packets are lost during startup, the sender checks for a queue and whether delivery still grows with the sending rate. If there is no queue and delivery keeps growing, the loss belongs to the path, so the sender keeps accelerating and repairs the loss. Otherwise it slows down.
+When packets are lost during startup in retransmit mode, the sender checks for a queue and whether delivery still grows with the sending rate. If there is no queue and delivery keeps growing, the loss belongs to the path, so the sender keeps accelerating and repairs the loss. Otherwise it slows down.
 
 After startup, `bbr3` slows down slightly at regular intervals. Loss that remains during that time belongs to the path. The sender raises its rate to make up for it instead of slowing down every round.
 
 See [Configuration](#configuration) for all keys and bounds.
 
-`fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](#server-configuration) for the available values.
-
-Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender targets at least 22% redundancy for sparse bursts after loss, subject to spare bandwidth. It keeps higher estimates and skips the increase when it detects queuing or policing. When a burst or tail loss exceeds the proactive repairs, the receiver reports the window deficit with `FecFeedback` (`0x0E`) so the sender emits targeted repair combinations from its recent history.
-
-Sparse UDP datagrams, such as those of games and calls, are sent for low delay. After loss, the sender adds enough repairs for 99% of the datagrams to be complete before the next one is due. At 200 packets per second, this takes about 1 repair per packet at 5% loss and 2.7 at 30%. These repairs take at most 10% of the capacity or 500 KB/s, whichever is more. They start lower and grow, and give way as soon as the round-trip time rises. A `dial` below `0` adds more of them, and one above `0` fewer, with none from `50`. Bulk transfers and the `legacy` policy are not affected.
-
-By default, FEC startup uses the spacing of the first ACKs to limit pacing. After two loss-free observation windows without a decoding deficit, the sender can retire that limit if it sees no significant queue, jitter or policing. When the first queued window delivers at least the initial flight size, its delivery rate can limit startup pacing. Conservative startup, an explicit `probe-limit-percent` and `legacy` retain their existing behavior.
-
-After a series of loss-free short requests, a non-legacy FEC sender may still lack a bandwidth estimate. If the first large window loses at least half its packets in long bursts with little queuing or jitter, the sender temporarily limits pacing to the measured delivery rate to keep extra repair packets from worsening the overload.
-
-With the default `analytic` policy, a backlogged reliable stream can stop proactive repairs after four retransmission cycles estimated from the base RTT. This requires at least two FEC windows of data per cycle and either near-capacity traffic or a standing queue. Saturated streams with less than 3% loss can also switch early based on the measured RTT. Recent datagrams, thin traffic and bursts of loss prevent an early switch.
-
-On paths with loss throughout startup and a recent loss baseline of at least 15%, the sender slows down to drain a queue without repeatedly cutting its rate solely because loss exceeds 15%. Loss more than five percentage points above baseline or a detected policer retains the original backoff behavior.
-
-Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
-
-A window counts as application-limited only when bytes in flight stay clearly below `cwnd` and the window hits neither `cwnd`, pacing, flow control, nor real queueing (after subtracting `ack_delay`). Application-limited and flow-control-limited windows do not grow `cwnd`, and `cwnd` stops growing once `srtt` reaches 2x baseline. Application-limited windows do not lower the bandwidth estimate, while sustained real queueing still ends startup regardless of application-limited markers. After startup ends, if there is no queue and bandwidth samples keep rising, the sender probes upward by multiples. Policing is detected only when raising the sending rate drives loss up sharply while physical delivery stops growing. Any policing cap expires after a bounded number of round trips and releases early when there is no queue and loss does not vary with the sending rate.
+The redundancy of datagrams follows from `dial`, the loss rate and the time between packets. Several datagrams share a repair. The more get lost, the fewer share one and the sooner it comes. With `dial: 0`, about 1% of them still cannot be restored. Each step of 25 below that divides this share by ten, and each step above multiplies it by ten, up to 50%. The repairs at the end of stream data follow the same share. While nothing is lost, there is still about one repair per quarter of a round trip, so that the first loss need not be sent again. There are at most 2 repairs per packet. When burst or tail loss exceeds the repairs, the receiver reports what is missing with `FEC_FEEDBACK` (`0x0E`) and the sender adds it.
 
 ### Optional Multi-Socket & Port Hopping
 

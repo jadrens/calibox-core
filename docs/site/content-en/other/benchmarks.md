@@ -5,10 +5,10 @@ sidebar_position: 2
 
 # Benchmarks
 
-Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `eef5c1b`, now in `main`. The methods are SIMD microbenchmarks, real loopback, CPU time of decisions, and simulation with a virtual clock. Results from different sources or methods cannot be compared directly.
+Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `eef5c1b`, now in `main`. The FEC results predate stripe coding and the new rate control and do not describe the current version. The methods are SIMD microbenchmarks and real loopback. Results from different sources or methods cannot be compared directly.
 
 - **Before v2**: measured before that commit.
-- **Recovery v2**: results of `adtp_lab` v2 and `recovery_bench`.
+- **Recovery v2**: results of that commit.
 
 ## DirTLS
 
@@ -70,46 +70,9 @@ python3 tests/interop/dirtls_bench.py --calibox target/release/calibox-core \
   - 3% loss, 2 MiB: `12.78` vs `21.40 Mbps`.
   - 8% GE, 1 MiB: `6.56` vs `9.78 Mbps`.
 
-## 3. CPU Decision Latency (`recovery_bench`)
-
-| Step | Naive DP | Single-Pass Forward DP | Amortized / pkt @ 20 Mbps, 40 ms |
-| --- | :---: | :---: | :---: |
-| `delay-model plan` | `11,055 ns` | `1,096 ns` (`10.1x`) | `13.16 ns` |
-| `online: bandit + plan` | `11,063 ns` | `1,104 ns` | `13.24 ns` |
-| `neural: MLP + plan` | `11,671 ns` | `1,706 ns` | `20.47 ns` |
-| MLP inference | `616 ns` | `609 ns` | `7.31 ns` |
-
-## 4. Virtual-Clock Sim (`adtp_lab` v2, 108 scenarios × 30 seeds)
-
-| Metric | `legacy` (30s) | `f53_default` (10s ref) | `v2 analytic-noexo` (30s) | `v2 default` (30s) | `v2 delay-model` (30s) |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Completion rate | `3185/3240` | `1079/1080` | `3185/3240` | `3240/3240` | `3240/3240` |
-| Bulk mean % of bound | `75.5%` | `83.2%` | `80.0%` | `83.2%` | `82.8%` |
-| Non-bulk mean p99 / overhead | `676.7 ms / 1.313` | `510.9 ms / 1.294` | `521.3 ms / 1.311` | `520.2 ms / 1.312` | `512.5 ms / 1.400` |
-| Shared mean `q_mean` | `25.9 ms` | `58.5 ms` | `29.2 ms` | `32.0 ms` | `41.4 ms` |
-| Shared mean `qdrop` | `141` | `1970` | `280` | `314` | `1128` |
-| Shared mean Jain | `0.949` | `0.964` | `0.972` | `0.969` | `0.969` |
-
-Before v2, `adtp_sim` has a mean efficiency of `94.85%` and a minimum of `87.72%` on a grid of 42 points (`C = 50 Mbps, D_0 = 40 ms, K = 16`).
-
-## 5. Known Gaps
-
-- `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows. These results predate commit `8125d27`, which fixes a slow FEC start, and have not been measured again.
-- `delay-model` adds `+0.088` overhead and is not the default.
-- The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. For the short flow `x-flows-20k-rtt300-rand3`, p99 is `877 ms`, against `163 ms` for the oracle.
-- The results have not been checked against `tc netem` on a real kernel.
-
-## 6. Reproducing
+## 3. Reproducing
 
 ```sh
-# To test the version before v2, run git checkout eef5c1b^ first
-cargo run --release -p calibox-adtp --example adtp_sim --offline
-cargo run --release -p calibox-adtp --example adtp_bench --offline
-
-# Recovery v2
-systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
-  cargo build --release -p calibox-adtp --example adtp_lab --example recovery_bench --example adtp_bench -j 12
-./target/release/examples/recovery_bench
-./target/release/examples/adtp_bench
-./target/release/examples/adtp_lab --seeds 30 --variant default --json default_30.json
+cargo run --release -p calibox-adtp --example adtp_bench
+cargo run --release -p calibox-adtp --example adtp_lab -- --seeds 30 --variant default --json default_30.json
 ```

@@ -140,15 +140,20 @@ fn client_and_server_config_validation() {
     retx_server.congestion.algo = CcAlgo::Bbr3;
     assert!(retx_server.validate().is_ok());
 
+    // The client chooses the mode, so a server may have the options for both.
     let fec_server = ServerConfig {
         mode: AdtpMode::Fec,
+        startup_overrides: StartupOverrides {
+            retx_stall_rounds: Some(5),
+            ..Default::default()
+        },
         congestion: CongestionConfig {
             algo: CcAlgo::Bbr3,
             ..Default::default()
         },
         ..Default::default()
     };
-    assert!(fec_server.validate().is_err());
+    assert!(fec_server.validate().is_ok());
 }
 
 #[test]
@@ -317,21 +322,6 @@ fn obfs_password_belongs_to_adtp_udp_obfs() {
 }
 
 #[test]
-fn perf_rejects_zero_slab_pool_bytes() {
-    let mut perf = AdtpPerf::default();
-    perf.slab_pool_bytes = 0;
-    assert!(perf.validate().is_err());
-
-    let mut client = ClientConfig::default();
-    client.perf.slab_pool_bytes = 0;
-    assert!(client.validate().is_err());
-
-    let mut server = ServerConfig::default();
-    server.perf.slab_pool_bytes = 0;
-    assert!(server.validate().is_err());
-}
-
-#[test]
 fn client_and_server_forward_bind_options_into_carrier_options() {
     let bind = calibox_transport::net::BindOptions::default()
         .with_interface(Some("eth0"))
@@ -401,18 +391,7 @@ fn startup_overrides_validation_and_serde() {
         "startup": "normal",
         "startup-overrides": {
             "initial-cwnd-kib": 32,
-            "initial-pacing-mib-s": 80,
-            "ack-growth-percent": 150,
-            "warm-cap-kib": 1024,
-            "probe-limit-percent": 110,
-            "fec-warm-percent": 90,
-            "fec-reopen-percent": 120,
-            "fec-slow-percent": 65,
-            "fec-slow-delay-us": 3000,
-            "fec-max-rounds": 12,
-            "fec-validation-rounds": 3,
-            "fec-validation-growth-percent": 20,
-            "fec-validation-cap-percent": 120
+            "initial-pacing-mib-s": 80
         }
     });
     let fec_cfg: ClientConfig = serde_json::from_value(fec_json).unwrap();
@@ -426,6 +405,9 @@ fn startup_overrides_validation_and_serde() {
         "mode": "retransmit",
         "startup": "aggressive",
         "startup-overrides": {
+            "ack-growth-percent": 150,
+            "warm-cap-kib": 1024,
+            "probe-limit-percent": 110,
             "retx-warm-percent": 80,
             "retx-warm-bdp-percent": 90,
             "retx-warm-cap-mb-s": 100,
@@ -449,17 +431,15 @@ fn startup_overrides_validation_and_serde() {
 
     // Cross-mode fields rejected.
     for bad in [
-        r#"{"mode":"retransmit","startup-overrides":{"fec-warm-percent":80}}"#,
         r#"{"mode":"fec","startup-overrides":{"retx-warm-percent":80}}"#,
         r#"{"mode":"fec","startup-overrides":{"retx-early-brake":true}}"#,
         r#"{"mode":"retransmit","congestion":{"ml-startup":true},"startup-overrides":{"initial-cwnd-kib":32}}"#,
         r#"{"mode":"retransmit","congestion":{"algo":"copa"},"startup-overrides":{"initial-cwnd-kib":32}}"#,
         r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":5}}"#,
-        r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":0}}"#,
+        r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":150}}"#,
         r#"{"mode":"retransmit","startup-overrides":{"retx-progress-percent":100}}"#,
-        r#"{"mode":"fec","startup-overrides":{"fec-validation-rounds":9}}"#,
-        r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
-        r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
+        r#"{"mode":"retransmit","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
+        r#"{"mode":"retransmit","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
     ] {
         let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
         assert!(

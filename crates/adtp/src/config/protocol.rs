@@ -7,8 +7,8 @@ use crate::error::{AdtpError, Result};
 #[serde(rename_all = "kebab-case")]
 #[repr(u8)]
 pub enum AdtpMode {
-    /// Default FEC mode (`cid & 1 == 0`): driven by 2D `UtilityOptimizer` (no BBR),
-    /// unified `FEC_ACK`, `FEC_REPAIR`, `DIAL_UPDATE`, and conservative stream ARQ fallback.
+    /// Default FEC mode (`cid & 1 == 0`): lost packets are replaced by
+    /// repairs and never sent again.
     #[default]
     Fec = 0,
     /// Explicit Retransmit mode (`cid & 1 == 1`): zero FEC memory allocation,
@@ -248,24 +248,6 @@ fn cpu_has_aes_hw() -> bool {
     }
 }
 
-/// How the sender decides forward redundancy in `FecPolicy::Auto` (see `recovery_model`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RecoveryPolicy {
-    /// Pre-existing dial-anchored heuristic (`analytic_redundancy` + SPSA + residual MLP).
-    Legacy,
-    /// ARQ only while the sender is backlogged (capacity-optimal with feedback); the
-    /// `Legacy` rule while it is application-limited.
-    #[default]
-    Analytic,
-    /// ARQ only while backlogged; closed-form delay/overhead plan `(s, r)` otherwise.
-    DelayModel,
-    /// `DelayModel` with the overhead price tuned online by a discounted-UCB bandit.
-    Online,
-    /// `DelayModel` with the redundancy adjusted by the embedded residual MLP.
-    Neural,
-}
-
 /// FEC configuration block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -275,15 +257,6 @@ pub struct FecConfig {
     pub max_window: u8,
     /// Fixed redundancy in basis points (1000 = 10.0%) when `policy == Fixed`.
     pub fixed_redundancy_bps: u16,
-    /// Redundancy decision rule under `policy = auto`.
-    pub recovery: RecoveryPolicy,
-    /// Price of redundancy in the recovery cost model, in thousandths: sending `y` extra
-    /// wire bytes per source byte costs as much as `y * price / 1000` ARQ recovery times
-    /// of delay on every packet.
-    pub overhead_price_milli: u16,
-    /// Learn the part of the standing delay that does not respond to rate backoff and
-    /// exclude it from the queue estimate (ablation switch).
-    pub exogenous_delay_filter: bool,
 }
 
 impl Default for FecConfig {
@@ -292,9 +265,6 @@ impl Default for FecConfig {
             policy: FecPolicy::Auto,
             max_window: 64,
             fixed_redundancy_bps: 2000,
-            recovery: RecoveryPolicy::default(),
-            overhead_price_milli: 250,
-            exogenous_delay_filter: true,
         }
     }
 }
@@ -326,10 +296,8 @@ pub struct CongestionConfig {
     pub warm_start: bool,
     /// Allow a conservative reverse-direction hint when no send history exists.
     pub rx_warm_start: bool,
-    /// Target uplink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
+    /// Rate at which this end sends with `brutal` / `brutal-guarded`, in bytes/sec.
     pub up_bps: u64,
-    /// Target downlink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
-    pub down_bps: u64,
     /// Queueing delay guardrail threshold in ms for `brutal-guarded`.
     pub guard_delay_ms: u16,
 }
@@ -341,8 +309,7 @@ impl Default for CongestionConfig {
             ml_startup: false,
             warm_start: true,
             rx_warm_start: true,
-            up_bps: 100 * 131_072,   // 100 Mbps (1024-based)
-            down_bps: 200 * 131_072, // 200 Mbps
+            up_bps: 100 * 131_072, // 100 Mbps (1024-based)
             guard_delay_ms: 45,
         }
     }
@@ -355,11 +322,9 @@ impl CongestionConfig {
                 "ml-startup requires auto or bbr3".into(),
             ));
         }
-        if matches!(self.algo, CcAlgo::Brutal | CcAlgo::BrutalGuarded)
-            && (self.up_bps == 0 || self.down_bps == 0)
-        {
+        if matches!(self.algo, CcAlgo::Brutal | CcAlgo::BrutalGuarded) && self.up_bps == 0 {
             return Err(AdtpError::InvalidConfig(
-                "brutal / brutal-guarded requires non-zero up_bps and down_bps".into(),
+                "brutal / brutal-guarded requires a non-zero up_bps".into(),
             ));
         }
         if self.guard_delay_ms == 0 || self.guard_delay_ms > 5_000 {

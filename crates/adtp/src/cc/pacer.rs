@@ -178,9 +178,21 @@ impl CappedPacer {
 
     #[inline]
     pub fn charge(&mut self, bytes: u64, pacing_rate_bps: u64, now: Instant) {
+        self.charge_with_headers(bytes, 0, pacing_rate_bps, now);
+    }
+
+    /// The ceiling is for all that goes over the wire, `pacing_rate_bps` for `bytes` only.
+    #[inline]
+    pub fn charge_with_headers(
+        &mut self,
+        bytes: u64,
+        headers: u64,
+        pacing_rate_bps: u64,
+        now: Instant,
+    ) {
         self.own.charge(bytes, pacing_rate_bps, now);
         if let Some(c) = &self.cap {
-            c.clock.lock().unwrap().charge(bytes, c.rate, now);
+            c.clock.lock().unwrap().charge(bytes + headers, c.rate, now);
         }
     }
 }

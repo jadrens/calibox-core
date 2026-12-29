@@ -181,7 +181,6 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   adtp-stream-window-kb: profile              # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window)
 #   adtp-fec-max-window: profile                # Default ADTP FEC data shard window cap (1..=64)
 #   adtp-replay-window: profile                 # Default ADTP anti-replay sliding window (packets, 64..=65536)
-#   adtp-slab-pool-kb: profile                  # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables)
 
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases; resolved relative to this file (default .)
@@ -337,25 +336,16 @@ inbounds:                                       # Inbound listener list (at leas
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
     #     mode: fec                             # Default transport mode: fec (default, forward error correction) | retransmit (retransmission only, zero FEC overhead)
-    #     dial: 0                               # FEC utility dial (-100..=100, default 0; non-zero only with mode: fec; <0 lowers residual loss, >0 favors throughput)
+    #     dial: 0                               # Amount of repairs (-100..=100, default 0; negative sends more and waits less, positive sends fewer; only with mode: fec; the client decides)
     #     startup: normal                       # Per-sender startup preset: conservative | normal (default) | aggressive | insane (client controls upload, server controls download)
     #     # startup-overrides:                  # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
-    #     #   # --- Common (5 fields, FEC & Retransmit) ---
+    #     #   # --- Common (2 fields, FEC & Retransmit) ---
     #     #   initial-cwnd-kib: 32              # Initial congestion window KiB (6..=1024)
     #     #   initial-pacing-mib-s: 80          # Initial pacing rate MiB/s (1..=1024)
-    #     #   ack-growth-percent: 150           # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
-    #     #   warm-cap-kib: 1024                # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
-    #     #   probe-limit-percent: 110          # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
-    #     #   # --- mode: fec only (8 fields) ---
-    #     #   fec-warm-percent: 90              # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
-    #     #   fec-reopen-percent: 120           # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
-    #     #   fec-slow-percent: 65              # Slow-delivery threshold for early brake (1..=100)
-    #     #   fec-slow-delay-us: 3000           # Queueing-delay delta threshold for early brake in us (1..=15000)
-    #     #   fec-max-rounds: 12                # Max cold-start rounds (1..=64)
-    #     #   fec-validation-rounds: 3          # Warm-start validation rounds (1..=8)
-    #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
-    #     #   fec-validation-cap-percent: 120   # BDP window cap during warm validation (100..=200)
-    #     #   # --- mode: retransmit only (9 fields) ---
+    #     #   # --- mode: retransmit only (12 fields) ---
+    #     #   # ack-growth-percent: 150         # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+    #     #   # warm-cap-kib: 1024              # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+    #     #   # probe-limit-percent: 110        # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
     #     #   # retx-warm-percent: 80           # Local send-history rate scaling percent (1..=100)
     #     #   # retx-warm-bdp-percent: 90       # Local send-history BDP window percent (1..=200)
     #     #   # retx-warm-cap-mb-s: 100         # Local send-history rate cap MB/s (1..=1024)
@@ -368,9 +358,6 @@ inbounds:                                       # Inbound listener list (at leas
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
     #     #   max-window: 64                    # Max coding window in packets (1..=64, default 64)
-    #     #   recovery: analytic                # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
-    #     #   overhead-price-milli: 250         # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
-    #     #   exogenous-delay-filter: true      # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
     #     #   fixed-redundancy-bps: 2000        # Fixed redundancy in basis points when policy: fixed (0..=10000, default 2000 = 20%)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
@@ -378,7 +365,6 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   rx-warm-start: true               # Enable reverse receive-history warm-start hint (default true)
     #     #   ml-startup: false                 # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
     #     #   up-bps: 13107200                  # brutal / brutal-guarded target send rate (bytes/s, default 13107200, about 100 Mbps)
-    #     #   down-bps: 26214400                # brutal / brutal-guarded target receive rate (bytes/s, default 26214400, about 200 Mbps)
     #     #   guard-delay-ms: 45                # brutal-guarded queuing-delay guard in ms (1..=5000, default 45)
     #     max-rate-bps: 0                       # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
     #     mtu:                                  # ADTP packet MTU budget
@@ -392,15 +378,11 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   stream-window: 1048576            # Per-stream receive window in bytes (>= 16384 and <= conn-window, balanced default 1048576)
     #     #   fec-max-window: 32                # FEC window upper bound (1..=64, balanced default 32)
     #     #   replay-window-packets: 2048       # Data packet anti-replay sliding window in packets (>= 64, balanced default 2048)
-    #     #   slab-pool-bytes: 2097152          # Packet buffer pool size cap in bytes (balanced default 2097152)
     #     max-streams: 256                      # Max concurrent multiplexed streams per connection (>= 1, default 256)
-    #     max-datagram-size: 1200               # Max payload bytes per datagram (default 1200)
     #     keepalive-interval-sec: 15            # Keepalive probe interval in seconds (5..=120, default 15)
     #     idle-timeout-sec: 120                 # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)
-    #     algo-switch-caps: 7                   # Dynamic algorithm negotiation capability bitmask (default 7)
     #     path-cache-capacity: 256              # Capacity of the per-peer-IP path history profile cache (0 disables, default 256)
     #     path-cache-ttl-secs: 1800             # Path history profile cache TTL in seconds (default 1800)
-    #     supported-versions: [2]               # List of negotiable ADTP protocol versions (default [2])
 
   # - name: local-ss2022                        # [optional] Shadowsocks 2022 inbound
   #   type: ss2022                              # Inbound type: ss2022 (SIP022 anti-replay AEAD plus Calibox proprietary fast variants)
@@ -736,7 +718,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
   #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp [requires root]
-  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions)
+  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
@@ -850,25 +832,16 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
   #   #     send-earlydata: true                # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
-  #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
+  #   #     dial: 0                             # Amount of repairs (-100..=100, default 0; negative sends more and waits less, positive sends fewer; only with mode: fec; the client decides)
   #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
   #   #     # startup-overrides:                # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
-  #   #     #   # --- Common (5 fields, FEC & Retransmit) ---
+  #   #     #   # --- Common (2 fields, FEC & Retransmit) ---
   #   #     #   initial-cwnd-kib: 32            # Initial congestion window KiB (6..=1024)
   #   #     #   initial-pacing-mib-s: 80        # Initial pacing rate MiB/s (1..=1024)
-  #   #     #   ack-growth-percent: 150         # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
-  #   #     #   warm-cap-kib: 1024              # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
-  #   #     #   probe-limit-percent: 110        # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
-  #   #     #   # --- mode: fec only (8 fields) ---
-  #   #     #   fec-warm-percent: 90            # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
-  #   #     #   fec-reopen-percent: 120         # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
-  #   #     #   fec-slow-percent: 65            # Slow-delivery threshold for early brake (1..=100)
-  #   #     #   fec-slow-delay-us: 3000         # Queueing-delay delta threshold for early brake in us (1..=15000)
-  #   #     #   fec-max-rounds: 12              # Max cold-start rounds (1..=64)
-  #   #     #   fec-validation-rounds: 3        # Warm-start validation rounds (1..=8)
-  #   #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
-  #   #     #   fec-validation-cap-percent: 120 # BDP window cap during warm validation (100..=200)
-  #   #     #   # --- mode: retransmit only (9 fields) ---
+  #   #     #   # --- mode: retransmit only (12 fields) ---
+  #   #     #   # ack-growth-percent: 150       # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+  #   #     #   # warm-cap-kib: 1024            # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+  #   #     #   # probe-limit-percent: 110      # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
   #   #     #   # retx-warm-percent: 80         # Local send-history rate scaling percent (1..=100)
   #   #     #   # retx-warm-bdp-percent: 90     # Local send-history BDP window percent (1..=200)
   #   #     #   # retx-warm-cap-mb-s: 100       # Local send-history rate cap MB/s (1..=1024)
@@ -881,9 +854,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
   #   #     #   max-window: 64                  # Max coding window in packets (1..=64, default 64)
-  #   #     #   recovery: analytic              # Redundancy rule when policy: auto: analytic (default) | legacy | delay-model | online | neural
-  #   #     #   overhead-price-milli: 250       # Price of redundancy in the cost model in thousandths (higher sends less redundancy, default 250)
-  #   #     #   exogenous-delay-filter: true    # Exclude rate-independent exogenous jitter from queue delay estimates (default true)
   #   #     #   fixed-redundancy-bps: 2000      # Fixed redundancy in basis points (0..=10000, default 2000 = 20%)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
@@ -891,25 +861,20 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   rx-warm-start: true             # Enable reverse receive-history warm-start hint (default true)
   #   #     #   ml-startup: false               # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded send rate (B/s, default 13107200)
-  #   #     #   down-bps: 26214400              # brutal / brutal-guarded receive rate (B/s, default 26214400)
   #   #     #   guard-delay-ms: 45              # brutal-guarded latency guard in ms (1..=5000, default 45)
   #   #     max-rate-bps: 0                     # Ceiling of the local sending rate in bytes/s (0 = unlimited, or 16384..=400000000, default 0)
   #   #     mtu: { initial: 1380, max: 1460 }   # Initial MTU (default 1380) and max MTU (default 1460, range 1200..=9000)
-  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [optional] Per-node, per-field override of global perf
+  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048 } # [optional] Per-node, per-field override of global perf
   #   #     max-streams: 256                    # Max concurrent streams per ADTP connection (>= 1, default 256)
   #   #     max-pool-connections: 1             # Concurrent connections in the client's underlying ADTP connection pool (>= 1, default 1)
   #   #     sockets: 1                          # Concurrent local carrier sockets per connection (1..=8, udp and ftcp, default 1)
   #   #     hop-interval-sec: 0                 # Port-hopping interval in seconds (0 off, or 5..=3600, default 0; udp and ftcp)
   #   #     # hop-ports: '8443,20000-20100'     # [optional] Destination port set (requires hop-interval-sec >= 5 or sockets > 1)
-  #   #     max-datagram-size: 1200             # Max payload bytes per datagram (default 1200)
   #   #     keepalive-interval-sec: 15          # Keepalive interval in seconds (5..=120, default 15)
   #   #     idle-timeout-sec: 120               # Idle disconnect timeout in seconds (>= keepalive-interval-sec, default 120)
   #   #     handshake-timeout-ms: 5000          # Handshake timeout in ms (>= 100, default 5000)
-  #   #     algo-switch-caps: 7                 # Bitmask of dynamic algorithm negotiation capabilities (default 7)
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
-  #   #     protocol-version: 2                 # ADTP protocol version proposed by the client (default 2)
-  #   #     supported-versions: [2]             # List of ADTP protocol versions supported by the client (default [2])
 
   # - name: upstream-ss2022                     # [optional] Shadowsocks 2022 outbound
   #   type: ss2022                              # Outbound type: ss2022

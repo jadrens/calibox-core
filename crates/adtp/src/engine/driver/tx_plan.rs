@@ -6,15 +6,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use crate::arq::SentPacket;
 use crate::clock::Instant;
-use crate::config::FecPolicy;
-use crate::optimizer::MAX_DATAGRAM_REPAIRS;
 use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
 use super::super::types::split_stream_frame;
 use super::ConnDriver;
+
+/// What `Frame::StripeRepair` adds to the largest packet of its stripe. `Frame::Stripe` is shorter.
+pub(super) const STRIPE_OVERHEAD: usize = 1 + 8 + 1 + 1 + 2 + 2 + 2;
+
+/// Ethernet, IPv4 and UDP.
+const OUTER_HEADERS: u64 = 42;
 
 pub(super) enum RepairAction {
     None,
@@ -30,9 +36,9 @@ pub(super) struct PlannedTxPacket {
     pub(super) batch_limit: usize,
     pub(super) has_data_frame: bool,
     pub(super) has_new_data: bool,
-    pub(super) has_datagram: bool,
     pub(super) protected: bool,
-    pub(super) selective_repairs: usize,
+    /// Nothing but one stream frame, so that more like it can follow in one batch.
+    pub(super) only_stream: bool,
     pub(super) duplicate_arq_retx: bool,
 }
 
@@ -126,12 +132,9 @@ impl ConnDriver {
         }
 
         if has_data_frame && pacing_bps < 500_000_000 {
-            self.path
-                .pacer
-                .charge(wire_len as u64 + 42, pacing_bps, sent_at);
+            self.charge_pacer(wire_len as u64, pacing_bps, sent_at);
         }
 
-        let in_flight_before = self.path.arq.bytes_in_flight;
         if let ModeController::Retransmit { cc, .. } = &mut self.path.ctrl {
             let started = self.path.rx_sampler.as_ref().is_none_or(|rx| rx.tx_started);
             if has_new_data || (has_data_frame && started) {
@@ -166,8 +169,6 @@ impl ConnDriver {
         packet.sent_at = sent_at;
         self.path.arq.on_packet_sent(packet);
         let in_flight_after = self.path.arq.bytes_in_flight;
-        let min_rtt_us = self.path.arq.rtt.min_rtt_us;
-        let rtt_has_sample = self.path.arq.rtt.has_sample();
 
         match &mut self.path.ctrl {
             ModeController::Retransmit { cc, .. } => {
@@ -175,33 +176,50 @@ impl ConnDriver {
                     cc.note_cwnd_limited(sent_at);
                 }
             }
-            ModeController::Fec {
-                optimizer,
-                window,
-                selective_fec_budget_bytes,
-                ..
-            } => {
+            ModeController::Fec { rate, .. } => {
                 if has_data_frame {
-                    optimizer.on_resume_sent(wire_len as u64);
+                    rate.on_sent(wire_len as u64, sent_at);
                 }
-                if has_new_data {
-                    *selective_fec_budget_bytes =
-                        (*selective_fec_budget_bytes + (wire_len as i64 * 3) / 100).min(6_000);
-                }
-                let cwnd = optimizer.decision().cwnd_bytes as u64;
-                window.on_packet_sent(
-                    pn,
-                    wire_len,
-                    has_data_frame,
-                    has_new_data,
-                    in_flight_before,
-                    in_flight_after,
-                    cwnd,
-                    min_rtt_us,
-                    rtt_has_sample,
-                    sent_at,
-                );
             }
+        }
+    }
+
+    /// Encode a packet's stream frames as the next one of the current stripe.
+    fn add_to_stripe(&mut self, piece: Vec<u8>, now: Instant) -> Option<u64> {
+        let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl else {
+            return None;
+        };
+        let (stripe, index, length_before) = stripes_tx.next();
+        let data = Bytes::from(piece);
+        stripes_tx.push(data.clone());
+        self.path.last_piece = now;
+        Frame::Stripe {
+            stripe,
+            index,
+            length_before,
+            data,
+        }
+        .encode(&mut self.tx_plain_buf);
+        Some(stripe)
+    }
+
+    /// The packet with this piece did not leave.
+    pub(super) fn piece_unsent(&mut self, stripe: Option<u64>) {
+        if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
+            && let Some(stripe) = stripe
+        {
+            stripes_tx.on_piece_unsent(stripe);
+        }
+    }
+
+    /// Retransmit mode paces with the headers around a packet. FEC mode measures the bandwidth
+    /// without them and must not count them here.
+    fn charge_pacer(&mut self, bytes: u64, pacing_bps: u64, now: Instant) {
+        let pacer = &mut self.path.pacer;
+        if self.mode.is_fec() {
+            pacer.charge_with_headers(bytes, OUTER_HEADERS, pacing_bps, now);
+        } else {
+            pacer.charge(bytes + OUTER_HEADERS, pacing_bps, now);
         }
     }
 
@@ -235,6 +253,11 @@ impl ConnDriver {
     /// Stage flow-control updates, due ACKs / `FEC_FEEDBACK`, and expired FEC tail repairs
     /// before packet scheduling begins so control feedback is never head-of-line starved.
     pub(super) fn stage_control_and_tail_repairs(&mut self, now: Instant) {
+        if self.path.stripe_closes_at().is_some_and(|at| at <= now)
+            && let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
+        {
+            stripes_tx.close();
+        }
         for wu in self.mux.take_window_updates() {
             self.path.ctrl_queue.push_back(wu);
         }
@@ -257,7 +280,6 @@ impl ConnDriver {
         if let ModeController::Fec { fec_enc, .. } = &mut self.path.ctrl
             && let Some(repair) = fec_enc.tail_repair(now)
         {
-            self.path.repair_stagger_at = None;
             self.path.pending_repairs.push_back(repair);
             for _ in 0..fec_enc.extra_burst_tail_repairs() {
                 if let Some(extra) = fec_enc.repair() {
@@ -267,15 +289,9 @@ impl ConnDriver {
         }
     }
 
-    /// Decide whether a queued FEC repair can leave now under `repair_stagger_at` and `EdtPacer`,
+    /// Decide whether a queued FEC repair can leave now under the pacer,
     /// sealing it into `self.tx_wire_buf` if due.
     pub(super) fn plan_next_due_repair(&mut self, now: Instant) -> RepairAction {
-        if let Some(at) = self.path.repair_stagger_at {
-            if !self.path.pending_repairs.is_empty() && now < at {
-                return RepairAction::WaitUntil(at);
-            }
-            self.path.repair_stagger_at = None;
-        }
         let max_budget = self.max_frame_budget();
         while !self.path.pending_repairs.is_empty() {
             let pacing_bps = self.path.pacer.rate(self.path.ctrl.pacing_rate_bps());
@@ -322,12 +338,9 @@ impl ConnDriver {
         now: Instant,
     ) {
         if pacing_bps < 500_000_000 {
-            self.path.pacer.charge(r_len as u64 + 42, pacing_bps, now);
+            self.charge_pacer(r_len as u64, pacing_bps, now);
         }
         self.packets_sent += 1;
-        if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
-            window.on_repair_sent(r_len);
-        }
         self.path.arq.on_packet_sent(SentPacket {
             pn: r_pn,
             sent_at: now,
@@ -336,6 +349,7 @@ impl ConnDriver {
             is_pmtud_probe: false,
             is_fec_repair: true,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         });
     }
@@ -384,22 +398,46 @@ impl ConnDriver {
         let cwnd = self.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
         let can_send_data = self.path.arq.bytes_in_flight < cwnd;
         let allow_retx = (can_send_data || burst_sent < 4) && self.retransmits_waiting();
+        let repair_due = (can_send_data || burst_sent < 4) && self.owes_stripe_repair();
 
-        if pacer_ready {
-            if allow_retx {
+        // In FEC mode stream frames go into `piece`, and that into a stripe.
+        let (striping, stripes_full) = match &self.path.ctrl {
+            ModeController::Fec { stripes_tx, .. } => (true, stripes_tx.is_full()),
+            ModeController::Retransmit { .. } => (false, false),
+        };
+        let mut piece: Vec<u8> = Vec::new();
+        let limit = if striping {
+            budget.min(self.max_frame_budget() - STRIPE_OVERHEAD)
+        } else {
+            budget
+        };
+        let mut stripe = None;
+
+        if pacer_ready && repair_due && frames.is_empty() {
+            let risk = self.stripe_risk();
+            if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
+                && let Some(repair) = stripes_tx.next_repair(risk)
+            {
+                stripe = Some(repair.stripe);
+                Frame::StripeRepair(repair).encode(&mut self.tx_plain_buf);
+                ack_eliciting = true;
+                has_data_frame = true;
+            }
+        } else if pacer_ready {
+            if allow_retx && !stripes_full {
                 while let Some((f, _)) = self.retransmit_queue.front() {
                     self.tx_tmp_buf.clear();
                     f.encode(&mut self.tx_tmp_buf);
-                    if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget
-                        && !frames.is_empty()
+                    if self.tx_plain_buf.len() + piece.len() + self.tx_tmp_buf.len() > limit
+                        && !(frames.is_empty() && piece.is_empty())
                     {
                         break;
                     }
-                    if self.tx_tmp_buf.len() > budget
+                    if self.tx_tmp_buf.len() > limit
                         && let Frame::Stream { data, .. } = f
                     {
                         let overhead = self.tx_tmp_buf.len() - data.len();
-                        let max_data = budget.saturating_sub(overhead + 8);
+                        let max_data = limit.saturating_sub(overhead + 8);
                         if max_data > 0 && max_data < data.len() {
                             let (whole, rgen) = self.retransmit_queue.pop_front().unwrap();
                             let (head, tail) = split_stream_frame(whole, max_data);
@@ -414,6 +452,10 @@ impl ConnDriver {
                     pkt_retx_gen = pkt_retx_gen.max(rgen);
                     ack_eliciting |= f.is_ack_eliciting();
                     has_data_frame = true;
+                    if striping && matches!(f, Frame::Stream { .. }) {
+                        piece.extend_from_slice(&self.tx_tmp_buf);
+                        continue;
+                    }
                     self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
                     frames.push(f);
                 }
@@ -429,7 +471,14 @@ impl ConnDriver {
                         self.datagram_queue.pop_front();
                         continue;
                     }
-                    if self.tx_plain_buf.len() + need > budget && !frames.is_empty() {
+                    let piece_len = if piece.is_empty() {
+                        0
+                    } else {
+                        piece.len() + STRIPE_OVERHEAD
+                    };
+                    if self.tx_plain_buf.len() + piece_len + need > budget
+                        && !(frames.is_empty() && piece.is_empty())
+                    {
                         break;
                     }
                     let dg = self.datagram_queue.pop_front().unwrap();
@@ -442,91 +491,56 @@ impl ConnDriver {
                     frames.push(df);
                 }
 
-                if self.tx_plain_buf.len() + 24 < budget
-                    && let Some(sf) = self.mux.pop_next_stream_frame(
-                        budget - self.tx_plain_buf.len() - 16,
-                        self.path.hold,
-                    )
+                let used = self.tx_plain_buf.len() + piece.len();
+                if used + 24 < limit
+                    && !stripes_full
+                    && let Some(sf) = self
+                        .mux
+                        .pop_next_stream_frame(limit - used - 16, self.path.hold)
                 {
                     ack_eliciting = true;
                     has_data_frame = true;
                     has_new_data = true;
-                    sf.encode(&mut self.tx_plain_buf);
-                    frames.push(sf);
-                    if self.tx_plain_buf.len() * 2 < budget
-                        && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl
-                    {
-                        optimizer.on_short_data_packet();
+                    if striping {
+                        sf.encode(&mut piece);
+                    } else {
+                        sf.encode(&mut self.tx_plain_buf);
+                        frames.push(sf);
                     }
                 }
-            } else if (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold))
-                && let ModeController::Fec { window, .. } = &mut self.path.ctrl
-            {
-                window.note_hit_cwnd();
             }
         } else if allow_retx
+            || repair_due
             || (can_send_data
                 && (self.datagrams_waiting() || self.mux.has_sendable_data(self.path.hold)))
         {
             self.path.pacer_deadline = Some(pacer_now + pacer_wait.min(Duration::from_millis(25)));
-            if let ModeController::Fec { window, .. } = &mut self.path.ctrl {
-                window.note_hit_pacer();
-            }
         }
 
-        if frames.is_empty() {
+        if frames.is_empty() && piece.is_empty() && stripe.is_none() {
             return None;
         }
+        let only_stream = has_new_data
+            && match frames.as_slice() {
+                [] => stripe.is_none(),
+                [Frame::Stream { .. }] => true,
+                _ => false,
+            };
+        if !piece.is_empty() {
+            stripe = self.add_to_stripe(piece, pacer_now);
+        }
 
-        let selective_repairs = if has_new_data
-            && !self.protects()
-            && self.tx_plain_buf.len() * 2 < budget
-            && let ModeController::Fec {
-                fec_policy: FecPolicy::Auto,
-                optimizer,
-                selective_fec_budget_bytes,
-                ..
-            } = &self.path.ctrl
-        {
-            let affordable = *selective_fec_budget_bytes / (self.tx_plain_buf.len() as i64 + 64);
-            optimizer
-                .selective_short_fec_repairs()
-                .min(affordable.max(0) as usize)
-        } else {
-            0
-        };
-        let protected = selective_repairs > 0
-            || (ack_eliciting
-                && (self.protects() || (has_datagram && self.auto_fec_enabled()))
-                && self.tx_plain_buf.len() <= self.protected_budget());
+        let protected = has_datagram
+            && (self.auto_fec_enabled() || self.covers_datagrams())
+            && self.tx_plain_buf.len() <= self.protected_budget();
         if protected && let ModeController::Fec { fec_enc, .. } = &self.path.ctrl {
             Frame::FecSource {
                 sn: fec_enc.next_sn(),
             }
             .encode(&mut self.tx_plain_buf);
         }
-        if has_datagram
-            && let ModeController::Fec {
-                optimizer,
-                fec_enc,
-                fec_policy: FecPolicy::Auto,
-                last_redundancy_bps,
-                ..
-            } = &mut self.path.ctrl
-        {
-            optimizer.note_datagram_sent(pacer_now);
-            if !fec_enc.active() {
-                optimizer.refresh_plan();
-                let bps = (optimizer.repair_share() * 10_000.0)
-                    .round()
-                    .clamp(0.0, MAX_DATAGRAM_REPAIRS * 10_000.0) as u16;
-                if bps > 0 {
-                    *last_redundancy_bps = bps;
-                    fec_enc.set_redundancy(bps);
-                }
-            }
-        } else if has_datagram && let ModeController::Fec { optimizer, .. } = &mut self.path.ctrl {
-            optimizer.note_datagram_sent(pacer_now);
+        if has_datagram && !self.covers_datagrams() {
+            self.path.ctrl.update_redundancy();
         }
 
         let pn = self.path.arq.alloc_pn();
@@ -543,6 +557,7 @@ impl ConnDriver {
             &mut self.tx_wire_buf,
         ) {
             tracing::debug!(cid = self.cid, error = %e, "adtp packet seal failed");
+            self.piece_unsent(stripe);
             self.requeue_unsent(frames, pkt_retx_gen);
             return None;
         }
@@ -550,7 +565,7 @@ impl ConnDriver {
         let batch_limit = self
             .path
             .pacer
-            .ready_batch_packets(wire_len as u64 + 42, pacing_bps, pacer_now)
+            .ready_batch_packets(wire_len as u64 + OUTER_HEADERS, pacing_bps, pacer_now)
             .min(64 - burst_sent);
         let duplicate_arq_retx = !protected
             && !has_new_data
@@ -568,6 +583,7 @@ impl ConnDriver {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: pkt_retx_gen,
+                stripe,
                 frames,
             },
             flags,
@@ -576,9 +592,8 @@ impl ConnDriver {
             batch_limit,
             has_data_frame,
             has_new_data,
-            has_datagram,
             protected,
-            selective_repairs,
+            only_stream,
             duplicate_arq_retx,
         })
     }
@@ -590,7 +605,11 @@ impl ConnDriver {
         limit: usize,
     ) -> usize {
         let segment = first.bytes;
-        let budget = self.max_frame_budget();
+        let striping = first.stripe.is_some();
+        let mut budget = self.max_frame_budget();
+        if striping {
+            budget -= STRIPE_OVERHEAD;
+        }
         self.batch_wire.clear();
         self.batch_wire.extend_from_slice(&self.tx_wire_buf);
         self.batch.clear();
@@ -604,7 +623,16 @@ impl ConnDriver {
             };
             let pn = self.path.arq.alloc_pn();
             self.tx_plain_buf.clear();
-            frame.encode(&mut self.tx_plain_buf);
+            let mut frames = Vec::new();
+            let mut stripe = None;
+            if striping {
+                let mut piece = Vec::with_capacity(budget);
+                frame.encode(&mut piece);
+                stripe = self.add_to_stripe(piece, self.batch[0].sent_at);
+            } else {
+                frame.encode(&mut self.tx_plain_buf);
+                frames.push(frame);
+            }
             let flags = FLAG_ACK_ELICITING | if self.path.spin_bit { FLAG_SPIN } else { 0 };
             if let Err(e) = seal_short_packet_into(
                 &self.tx_keys,
@@ -615,7 +643,8 @@ impl ConnDriver {
                 &mut self.tx_wire_buf,
             ) {
                 tracing::debug!(cid = self.cid, error = %e, "adtp batch seal failed");
-                self.requeue_unsent(vec![frame], 0);
+                self.piece_unsent(stripe);
+                self.requeue_unsent(frames, 0);
                 break;
             }
             let bytes = self.tx_wire_buf.len();
@@ -628,7 +657,8 @@ impl ConnDriver {
                 is_pmtud_probe: false,
                 is_fec_repair: false,
                 retx_gen: 0,
-                frames: vec![frame],
+                stripe,
+                frames,
             });
             if bytes != segment {
                 break;
@@ -637,7 +667,7 @@ impl ConnDriver {
         segment
     }
 
-    /// Commit a transmitted packet to ARQ/pacer/optimizer state and feed the FEC encoder.
+    /// Commit a transmitted packet to ARQ and pacer state and feed the FEC encoder.
     /// Returns `true` if new FEC repair packets are queued and ready to be paced out.
     pub(super) fn commit_sent_packet_and_fec(&mut self, plan: PlannedTxPacket) -> bool {
         let pn = plan.packet.pn;
@@ -650,31 +680,11 @@ impl ConnDriver {
             sent_at,
         );
         if plan.protected
-            && let ModeController::Fec {
-                fec_enc,
-                selective_fec_budget_bytes,
-                ..
-            } = &mut self.path.ctrl
+            && let ModeController::Fec { fec_enc, .. } = &mut self.path.ctrl
         {
             fec_enc.push(pn, &self.tx_plain_buf, sent_at);
-            let mut pushed_proactive = false;
             while let Some(repair) = fec_enc.next_repair() {
                 self.path.pending_repairs.push_back(repair);
-                pushed_proactive = true;
-            }
-            if pushed_proactive
-                && plan.has_datagram
-                && fec_enc.gap() >= Duration::from_millis(2)
-                && self.path.pending_repairs.len() <= 2
-            {
-                let stagger = (fec_enc.gap() / 2).min(Duration::from_millis(4));
-                self.path.repair_stagger_at = Some(sent_at + stagger);
-            }
-            for _ in 0..plan.selective_repairs {
-                if let Some(repair) = fec_enc.repair() {
-                    *selective_fec_budget_bytes -= repair.payload.len() as i64;
-                    self.path.pending_repairs.push_back(repair);
-                }
             }
             return !self.path.pending_repairs.is_empty();
         }
@@ -705,6 +715,7 @@ impl ConnDriver {
             is_pmtud_probe: false,
             is_fec_repair: false,
             retx_gen: 0,
+            stripe: None,
             frames: Vec::new(),
         })
     }

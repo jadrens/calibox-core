@@ -181,7 +181,6 @@ pub struct PerfConfig {
     pub adtp_stream_window_kb: ProfileOr<usize>,
     pub adtp_fec_max_window: ProfileOr<u8>,
     pub adtp_replay_window: ProfileOr<usize>,
-    pub adtp_slab_pool_kb: ProfileOr<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -260,7 +259,6 @@ pub struct ResolvedPerf {
     pub adtp_stream_window_bytes: usize,
     pub adtp_fec_max_window: u8,
     pub adtp_replay_window: usize,
-    pub adtp_slab_pool_bytes: usize,
 }
 
 fn cache_bounds(
@@ -528,12 +526,6 @@ impl PerfConfig {
                 "perf.adtp-replay-window must be between 64 and 65536"
             );
         }
-        if let Set(kb) = self.adtp_slab_pool_kb {
-            ensure!(
-                kb <= 65536,
-                "perf.adtp-slab-pool-kb must be between 0 and 65536"
-            );
-        }
         Ok(())
     }
 
@@ -590,7 +582,6 @@ impl PerfConfig {
         let adtp_stream_window_kb = self
             .adtp_stream_window_kb
             .unwrap_or(d.adtp_stream_window_kb.min(adtp_conn_window_kb));
-        let adtp_slab_pool_kb = self.adtp_slab_pool_kb.unwrap_or(d.adtp_slab_pool_kb);
         ResolvedPerf {
             profile: self.profile,
             route: self.route,
@@ -658,7 +649,6 @@ impl PerfConfig {
             adtp_stream_window_bytes: adtp_stream_window_kb * 1024,
             adtp_fec_max_window: self.adtp_fec_max_window.unwrap_or(d.adtp_fec_max_window),
             adtp_replay_window: self.adtp_replay_window.unwrap_or(d.adtp_replay_window),
-            adtp_slab_pool_bytes: adtp_slab_pool_kb * 1024,
         }
     }
 }

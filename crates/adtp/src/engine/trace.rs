@@ -15,7 +15,7 @@ use crate::mux::MuxTraceSnapshot;
 
 pub(super) const TRACE_INTERVAL: Duration = Duration::from_millis(50);
 
-const HEADER: &str = "# t_ms\tcwnd\tpacing_bps\tbw_est_bps\tstate\tin_flight\tloss_est\trepair_ratio\tfc_headroom\ttx_queue\tstall_reason\tbatch_errors\tcid\trole\tpath\tsrtt_us\tmin_rtt_us\tp_fast\tp_base\tpkts_sent\tpkts_recv\tpkts_lost\tretx\tfec_recov\n";
+const HEADER: &str = "# t_ms\tcwnd\tpacing_bps\tbw_est_bps\tstate\tin_flight\tloss_est\trepair_ratio\tfc_headroom\ttx_queue\tstall_reason\tbatch_errors\tcid\trole\tpath\tsrtt_us\tmin_rtt_us\tpath_loss\tpkts_sent\tpkts_recv\tpkts_lost\tretx\tfec_recov\n";
 
 struct TraceFile {
     file: File,
@@ -67,7 +67,7 @@ impl TraceSink {
         guard.buf.clear();
         let _ = writeln!(
             guard.buf,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}",
             t_ms,
             row.cwnd_bytes,
             row.pacing_bps,
@@ -85,8 +85,7 @@ impl TraceSink {
             row.path_id,
             row.srtt_us,
             row.min_rtt_us,
-            row.p_fast,
-            row.p_base,
+            row.path_loss,
             row.packets_sent,
             row.packets_recv,
             row.packets_lost,
@@ -115,8 +114,7 @@ pub(super) struct TraceRow<'a> {
     pub(super) path_id: u8,
     pub(super) srtt_us: u64,
     pub(super) min_rtt_us: u64,
-    pub(super) p_fast: f64,
-    pub(super) p_base: f64,
+    pub(super) path_loss: f64,
     pub(super) packets_sent: u64,
     pub(super) packets_recv: u64,
     pub(super) packets_lost: u64,
@@ -133,9 +131,6 @@ pub(super) struct StallInputs {
     pub(super) path_stalled: bool,
     pub(super) path_doubt: bool,
     pub(super) app_limited: bool,
-    pub(super) policer_capped: bool,
-    pub(super) wmax_capped: bool,
-    pub(super) train_capped: bool,
 }
 
 pub(super) struct ConnTrace {
@@ -233,15 +228,6 @@ impl ConnTrace {
         }
         if s.tx_queue_bytes > 0 && s.pacer_waiting {
             push(&mut self.reason_buf, "pacer");
-        }
-        if s.policer_capped {
-            push(&mut self.reason_buf, "policer_cap");
-        }
-        if s.wmax_capped {
-            push(&mut self.reason_buf, "wmax_cap");
-        }
-        if s.train_capped {
-            push(&mut self.reason_buf, "train_cap");
         }
         if s.mux.rx_hol_blocked {
             push(&mut self.reason_buf, "rx_hol");

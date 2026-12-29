@@ -12,6 +12,8 @@ use bytes::{Bytes, BytesMut};
 use crate::clock::Instant;
 use crate::config::SimdMode;
 use crate::gf256::{MulAddFn, gf_inv, gf_mul, mul_slice_in_place, select_mul_add_fn};
+use crate::rate::Loss;
+use crate::stripe::pieces_to_send;
 
 /// Most packets one repair may cover.
 pub const MAX_FEC_WINDOW: usize = 64;
@@ -491,6 +493,28 @@ impl FecEncoder {
     }
 }
 
+/// Repairs per 10000 packets with datagrams that are sent every `gap`, so that at most a share of
+/// `risk` of them comes neither by itself nor by a repair soon after.
+pub fn datagram_redundancy(
+    loss: &Loss,
+    gap: Duration,
+    risk: f64,
+    rtt: Duration,
+    max_window: u8,
+) -> u16 {
+    /// Wait for a repair if as many get lost as may fail. The rarer the loss, the longer the
+    /// wait may be, and the more packets share a repair.
+    const WAIT: f64 = 0.01;
+    const MAX: usize = 20_000;
+    // Far less than it takes to send it again.
+    let wait = (WAIT * risk / loss.rate()).min(rtt.as_secs_f64() / 4.0);
+    let packets = (wait / gap.as_secs_f64().max(1e-6)).round() as usize;
+    let packets = packets.clamp(1, usize::from(max_window));
+    // Even without a loss so far, the first one should not take another round trip.
+    let repairs = (pieces_to_send(packets, 0, loss.rate(), risk) - packets).max(1);
+    (repairs * 10_000 / packets).min(MAX) as u16
+}
+
 const KNOWN_RING_LEN: usize = 256;
 /// Received packets kept to work out repairs.
 const HISTORY: u64 = KNOWN_RING_LEN as u64 - 1;
@@ -864,6 +888,23 @@ impl FecDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_for_datagrams_follow_loss_and_risk() {
+        let ms = Duration::from_millis;
+        let share = |lost: usize, gap, risk| {
+            let mut loss = Loss::default();
+            (0..Loss::PACKETS).for_each(|n| loss.add(n < lost));
+            datagram_redundancy(&loss, gap, risk, ms(120), 32)
+        };
+        // Six packets within a quarter of the round trip share one, just in case.
+        assert_eq!(share(0, ms(5), 0.01), 1_666);
+        // The more get lost, the sooner a repair comes.
+        assert_eq!(share(5, ms(5), 0.01), 5_000);
+        assert_eq!(share(25, ms(5), 0.01), 10_000);
+        assert_eq!(share(102, ms(5), 0.01), 20_000);
+        assert!(share(5, ms(5), 0.1) < share(5, ms(5), 0.001));
+    }
 
     fn packet(sn: u64) -> Vec<u8> {
         (0..20 + sn * 7 % 90)

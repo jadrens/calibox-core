@@ -53,10 +53,10 @@ const adtpLifecycle: Diagram = {
         title: { zh: "fec · cid & 1 = 0（默认）", en: "fec · cid & 1 = 0 (default)" },
         tone: "green",
         lines: [
-          { zh: "UtilityOptimizer(x, y, dial) 驱动", en: "driven by UtilityOptimizer(x, y, dial)" },
-          { zh: "GF(2⁸) RLC / RS-Block / XOR-Tail", en: "GF(2⁸) RLC / RS-Block / XOR-Tail" },
-          { zh: "FEC_ACK + 低频 ARQ 兜底", en: "FEC_ACK + low-rate ARQ" },
-          { zh: "无丢包时冗余收敛至 ≈ 0%", en: "redundancy → ≈ 0% on clean links" },
+          { zh: "流按条带编码，丢包不重传", en: "streams in coded stripes, no resending" },
+          { zh: "数据报用 GF(2⁸) 滑动窗口修复", en: "datagrams: GF(2⁸) sliding window" },
+          { zh: "FEC_ACK 报告每个条带的缺口", en: "FEC_ACK tells what each stripe lacks" },
+          { zh: "无丢包时不发修复包", en: "no repairs on clean links" },
         ],
       },
       {

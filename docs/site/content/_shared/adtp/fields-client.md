@@ -33,7 +33,3 @@
 **`handshake-timeout-ms`**: `integer`
 
 握手超时，单位为毫秒．默认为 `5000`，必须 `>= 100`．
-
-**`protocol-version`**: `integer`
-
-ADTP 协议版本号．默认为 `2`．两端必须使用相同的版本，版本 1 已不再支持．

@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig};
+use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, ServerConfig};
 use crate::crypto::ADTP_VERSION;
 use crate::error::Result;
 use crate::mux::AdtpStream;
@@ -26,10 +26,10 @@ pub struct ConnectionStats {
     pub cipher_suite: CipherSuite,
     pub fec_allocated: bool,
     pub fec_redundancy_bps: u16,
-    pub optimizer_x: f64,
-    pub optimizer_y: f64,
-    pub optimizer_utility: f64,
-    /// `None` in FEC Mode (BBR completely dropped); `Some(algo)` in Retransmit Mode.
+    /// What the path is estimated to deliver, in bytes/sec.
+    pub bandwidth_bps: u64,
+    pub congestion_state: &'static str,
+    /// `None` in FEC Mode; `Some(algo)` in Retransmit Mode.
     pub cc_algo: Option<CcAlgo>,
     pub srtt_us: u64,
     pub min_rtt_us: u64,
@@ -50,7 +50,7 @@ pub struct ConnectionStats {
     pub warm_start_peak_bps: u64,
     /// The trial was based on reverse traffic, not a measured send peak.
     pub rx_warm_started: bool,
-    /// Selected BBR startup profile, or fec-full after validated FEC peak reuse.
+    /// Selected BBR startup profile.
     pub startup_profile: &'static str,
     pub active_streams: usize,
     pub peer_addr: SocketAddr,
@@ -87,9 +87,8 @@ impl Default for ConnectionStats {
             cipher_suite: CipherSuite::None,
             fec_allocated: true,
             fec_redundancy_bps: 0,
-            optimizer_x: 1.0,
-            optimizer_y: 0.0,
-            optimizer_utility: 0.0,
+            bandwidth_bps: 0,
+            congestion_state: "",
             cc_algo: None,
             srtt_us: 100_000,
             min_rtt_us: 100_000,
@@ -233,19 +232,9 @@ pub(super) enum ConnCommand {
 
 pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
     Capabilities {
-        fec_policy: if cfg.mode.is_retransmit() {
-            FecPolicy::Off
-        } else {
-            cfg.fec.policy
-        },
-        fec_max_window: cfg.fec.max_window.min(cfg.perf.fec_max_window),
-        cc_algos: vec![cfg.congestion.algo, CcAlgo::Bbr3, CcAlgo::Copa],
-        max_datagram_size: cfg.max_datagram_size,
         max_streams: cfg.max_streams,
         max_data: cfg.perf.conn_window as u64,
         max_stream_data: cfg.perf.stream_window as u64,
-        idle_timeout_sec: cfg.idle_timeout_sec,
-        algo_switch_caps: cfg.algo_switch_caps,
         cipher_suites: cfg.cipher.preferred_list(),
         mode: cfg.mode,
         dial: cfg.dial,
@@ -259,19 +248,9 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
 
 pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) -> Capabilities {
     Capabilities {
-        fec_policy: if mode.is_retransmit() {
-            FecPolicy::Off
-        } else {
-            cfg.fec.policy
-        },
-        fec_max_window: cfg.fec.max_window.min(cfg.perf.fec_max_window),
-        cc_algos: vec![cfg.congestion.algo, CcAlgo::Bbr3, CcAlgo::Copa],
-        max_datagram_size: cfg.max_datagram_size,
         max_streams: cfg.max_streams,
         max_data: cfg.perf.conn_window as u64,
         max_stream_data: cfg.perf.stream_window as u64,
-        idle_timeout_sec: cfg.idle_timeout_sec,
-        algo_switch_caps: cfg.algo_switch_caps,
         cipher_suites: cfg.cipher.preferred_list(),
         mode,
         dial,

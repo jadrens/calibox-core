@@ -13,11 +13,11 @@ use crate::carrier::{PacketCarrier, bind_carrier_for_server};
 use crate::cc::RateCap;
 use crate::config::ServerConfig;
 use crate::crypto::{
-    BASE_HDR_LEN, DirectionKeys, EarlyKeys, EarlyReplayGuard, SessionKeys, compute_transcript_hash,
-    derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
+    ADTP_VERSION, BASE_HDR_LEN, DirectionKeys, EarlyKeys, EarlyReplayGuard, SessionKeys,
+    compute_transcript_hash, derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
 };
 use crate::error::{AdtpError, Result};
-use crate::optimizer::PathProfileCache;
+use crate::path_cache::PathProfileCache;
 use crate::wire::{
     EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, FLAG_ENCRYPTED, PacketHeader, PacketType,
     RetryPacket, ServerHello, VersionNegotiation, find_ext, open_client_hello,
@@ -251,10 +251,10 @@ async fn run_server_demux(
             .unwrap_or(u16::from(hdr.ver));
 
         // 1) Version check
-        if !config.supported_versions.contains(&proposed_ver) {
+        if proposed_ver != ADTP_VERSION {
             let vn = VersionNegotiation {
                 echoed_version: proposed_ver,
-                supported_versions: config.supported_versions.clone(),
+                supported_versions: vec![ADTP_VERSION],
             };
             if let Ok(vn_pkt) = seal_version_negotiation(hdr.cid, &vn) {
                 let _ = carrier.send_inner(src, &vn_pkt).await;
@@ -281,8 +281,8 @@ async fn run_server_demux(
             continue;
         }
 
-        let early_keys = psk_opt.map(|p| EarlyKeys::derive(&p, &client_nonce, proposed_ver));
-        let mac_keys = psk_opt.map(|p| derive_handshake_mac_keys(&p, &client_nonce, proposed_ver));
+        let early_keys = psk_opt.map(|p| EarlyKeys::derive(&p, &client_nonce, ADTP_VERSION));
+        let mac_keys = psk_opt.map(|p| derive_handshake_mac_keys(&p, &client_nonce, ADTP_VERSION));
 
         let Ok((ch_hdr, ch)) = open_client_hello(
             pkt,
@@ -368,7 +368,7 @@ async fn run_server_demux(
         let sh = ServerHello {
             psk_id: ch.psk_id,
             server_ephemeral_pk: s_pk,
-            selected_version: proposed_ver,
+            selected_version: ADTP_VERSION,
             selected_cipher,
             selected_mode,
             selected_dial,
@@ -444,7 +444,7 @@ async fn run_server_demux(
             cid,
             mode: selected_mode,
             dial: selected_dial,
-            negotiated_version: proposed_ver,
+            negotiated_version: ADTP_VERSION,
             cipher_suite: selected_cipher,
             fec_allocated: selected_mode.is_fec(),
             zero_rtt_accepted: sh.zero_rtt_accepted,

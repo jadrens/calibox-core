@@ -33,7 +33,3 @@ Optional destination port list or ranges (e.g. `'8443,20000-20100'`) on the same
 **`handshake-timeout-ms`**: `integer`
 
 The handshake timeout, in milliseconds. Default value is `5000`. Must be `>= 100`.
-
-**`protocol-version`**: `integer`
-
-The ADTP protocol version. Default value is `2`. Both ends must use the same version. Version 1 is no longer supported.

@@ -909,10 +909,10 @@ async fn run_b3_stress() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(90)).await;
         let st = conn.stats();
         println!(
-            "  [B3.2] After dial={:>4}: y={:>5.1}% x={:.2} fec_rec={} retx={}",
+            "  [B3.2] After dial={:>4}: y={:>5.1}% state={} fec_rec={} retx={}",
             st.dial,
             f64::from(st.fec_redundancy_bps) / 100.0,
-            st.optimizer_x,
+            st.congestion_state,
             st.fec_recovered + st.fec_recovered_peer,
             st.retransmissions
         );

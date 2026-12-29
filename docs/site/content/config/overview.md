@@ -183,7 +183,6 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   adtp-stream-window-kb: profile              # ADTP 默认单流接收窗口（KiB，16..=65536 且 <= conn-window）
 #   adtp-fec-max-window: profile                # ADTP 默认 FEC 分片窗口上限（1..=64）
 #   adtp-replay-window: profile                 # ADTP 默认抗重放滑动窗口（包，64..=65536）
-#   adtp-slab-pool-kb: profile                  # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用）
 
 config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库目录（相对本配置文件解析，默认 .）
@@ -339,25 +338,16 @@ inbounds:                                       # 入站监听器列表（至少
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
     #     mode: fec                             # 默认传输模式：fec（默认，前向纠错）| retransmit（纯重传零 FEC 开销）
-    #     dial: 0                               # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0，<0 压低残余丢包，>0 偏向吞吐）
+    #     dial: 0                               # 修复包多少（-100..=100，默认 0；负值多发、少等待，正值少发；仅 mode: fec 允许非 0；由客户端决定）
     #     startup: normal                       # 发送端启动档位：conservative | normal（默认）| aggressive | insane（客户端控上传、服务端控下载）
     #     # startup-overrides:                  # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
-    #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+    #     #   # --- 通用（2 项，FEC / Retransmit 均可用）---
     #     #   initial-cwnd-kib: 32              # 首批拥塞窗口 KiB（6..=1024）
     #     #   initial-pacing-mib-s: 80          # 初始发送速率 MiB/s（1..=1024）
-    #     #   ack-growth-percent: 150           # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
-    #     #   warm-cap-kib: 1024                # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
-    #     #   probe-limit-percent: 110          # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
-    #     #   # --- 仅 mode: fec（8 项）---
-    #     #   fec-warm-percent: 90              # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
-    #     #   fec-reopen-percent: 120           # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
-    #     #   fec-slow-percent: 65              # 提前降速保护的慢交付比例阈值（1..=100）
-    #     #   fec-slow-delay-us: 3000           # 提前降速保护的排队增量阈值 μs（1..=15000）
-    #     #   fec-max-rounds: 12                # 冷启动最大轮数（1..=64）
-    #     #   fec-validation-rounds: 3          # 热启动验证轮数（1..=8）
-    #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
-    #     #   fec-validation-cap-percent: 120   # 热启动验证期 BDP 窗口上限百分比（100..=200）
-    #     #   # --- 仅 mode: retransmit（9 项）---
+    #     #   # --- 仅 mode: retransmit（12 项）---
+    #     #   # ack-growth-percent: 150         # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+    #     #   # warm-cap-kib: 1024              # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+    #     #   # probe-limit-percent: 110        # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
     #     #   # retx-warm-percent: 80           # 本端发送历史速率缩放百分比（1..=100）
     #     #   # retx-warm-bdp-percent: 90       # 本端发送历史 BDP 窗口百分比（1..=200）
     #     #   # retx-warm-cap-mb-s: 100         # 本端发送历史速率上限 MB/s（1..=1024）
@@ -370,9 +360,6 @@ inbounds:                                       # 入站监听器列表（至少
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
     #     #   max-window: 64                    # 最大编码窗口包数（1..=64，默认 64）
-    #     #   recovery: analytic                # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
-    #     #   overhead-price-milli: 250         # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
-    #     #   exogenous-delay-filter: true      # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
     #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
@@ -380,7 +367,6 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   rx-warm-start: true               # 是否启用反向接收历史热启动提示（默认 true）
     #     #   ml-startup: false                 # 是否启用 ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
     #     #   up-bps: 13107200                  # brutal / brutal-guarded 目标发送速率（字节/秒，默认 13107200 约 100 Mbps）
-    #     #   down-bps: 26214400                # brutal / brutal-guarded 目标接收速率（字节/秒，默认 26214400 约 200 Mbps）
     #     #   guard-delay-ms: 45                # brutal-guarded 排队时延护栏毫秒数（1..=5000，默认 45）
     #     max-rate-bps: 0                       # 本端发送速率上限（字节/秒，0 表示不限制，非零范围 16384..=400000000，默认 0）
     #     mtu:                                  # ADTP 报文 MTU 预算
@@ -394,15 +380,11 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   stream-window: 1048576            # 单流接收窗口字节数（>= 16384 且 <= conn-window，balanced 默认 1048576）
     #     #   fec-max-window: 32                # FEC 窗口上限（1..=64，balanced 默认 32）
     #     #   replay-window-packets: 2048       # 数据包防重放滑动窗口包数（>= 64，balanced 默认 2048）
-    #     #   slab-pool-bytes: 2097152          # 数据包缓冲池字节上限（balanced 默认 2097152）
     #     max-streams: 256                      # 单连接最大并发复用流数（>= 1，默认 256）
-    #     max-datagram-size: 1200               # 单报文最大有效载荷字节数（默认 1200）
     #     keepalive-interval-sec: 15            # 保活探测间隔秒数（5..=120，默认 15）
     #     idle-timeout-sec: 120                 # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
-    #     algo-switch-caps: 7                   # 动态算法协商能力位掩码（默认 7）
     #     path-cache-capacity: 256              # 按对端 IP 缓存路径历史画像的容量（0 禁用，默认 256）
     #     path-cache-ttl-secs: 1800             # 路径历史画像缓存过期秒数（默认 1800）
-    #     supported-versions: [2]               # 允许协商的 ADTP 协议版本号列表（默认 [2]）
 
   # - name: local-ss2022                        # [可选] Shadowsocks 2022 入站
   #   type: ss2022                              # 入站协议类型：ss2022（SIP022 抗重放 AEAD 及 Calibox 专有高速变体）
@@ -738,7 +720,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
   #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-udp-obfs | adtp-udp-quic | adtp-ftcp [需 root]
-  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
+  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
@@ -852,25 +834,16 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
   #   #     send-earlydata: true                # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
-  #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
+  #   #     dial: 0                             # 修复包多少（-100..=100，默认 0；负值多发、少等待，正值少发；仅 mode: fec 允许非 0；由客户端决定）
   #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
   #   #     # startup-overrides:                # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
-  #   #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+  #   #     #   # --- 通用（2 项，FEC / Retransmit 均可用）---
   #   #     #   initial-cwnd-kib: 32            # 首批拥塞窗口 KiB（6..=1024）
   #   #     #   initial-pacing-mib-s: 80        # 初始发送速率 MiB/s（1..=1024）
-  #   #     #   ack-growth-percent: 150         # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
-  #   #     #   warm-cap-kib: 1024              # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
-  #   #     #   probe-limit-percent: 110        # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
-  #   #     #   # --- 仅 mode: fec（8 项）---
-  #   #     #   fec-warm-percent: 90            # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
-  #   #     #   fec-reopen-percent: 120         # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
-  #   #     #   fec-slow-percent: 65            # 提前降速保护的慢交付比例阈值（1..=100）
-  #   #     #   fec-slow-delay-us: 3000         # 提前降速保护的排队增量阈值 μs（1..=15000）
-  #   #     #   fec-max-rounds: 12              # 冷启动最大轮数（1..=64）
-  #   #     #   fec-validation-rounds: 3        # 热启动验证轮数（1..=8）
-  #   #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
-  #   #     #   fec-validation-cap-percent: 120 # 热启动验证期 BDP 窗口上限百分比（100..=200）
-  #   #     #   # --- 仅 mode: retransmit（9 项）---
+  #   #     #   # --- 仅 mode: retransmit（12 项）---
+  #   #     #   # ack-growth-percent: 150       # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+  #   #     #   # warm-cap-kib: 1024            # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+  #   #     #   # probe-limit-percent: 110      # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
   #   #     #   # retx-warm-percent: 80         # 本端发送历史速率缩放百分比（1..=100）
   #   #     #   # retx-warm-bdp-percent: 90     # 本端发送历史 BDP 窗口百分比（1..=200）
   #   #     #   # retx-warm-cap-mb-s: 100       # 本端发送历史速率上限 MB/s（1..=1024）
@@ -883,9 +856,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # fec:                              # [可选] FEC 细粒度配置
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
   #   #     #   max-window: 64                  # 最大编码窗口包数（1..=64，默认 64）
-  #   #     #   recovery: analytic              # policy: auto 下的冗余决策：analytic（默认）| legacy | delay-model | online | neural
-  #   #     #   overhead-price-milli: 250       # 代价模型中的冗余价格（千分之一，越大冗余越少，默认 250）
-  #   #     #   exogenous-delay-filter: true    # 估计排队时延时是否排除不随速率变化的外生抖动（默认 true）
   #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
@@ -893,25 +863,20 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   rx-warm-start: true             # 是否启用反向接收历史热启动提示（默认 true）
   #   #     #   ml-startup: false               # 是否启用 ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded 发送速率（B/s，默认 13107200）
-  #   #     #   down-bps: 26214400              # brutal / brutal-guarded 接收速率（B/s，默认 26214400）
   #   #     #   guard-delay-ms: 45              # brutal-guarded 时延护栏毫秒数（1..=5000，默认 45）
   #   #     max-rate-bps: 0                     # 本端发送速率上限（字节/秒，0 表示不限制，非零范围 16384..=400000000，默认 0）
   #   #     mtu: { initial: 1380, max: 1460 }   # 初始（默认 1380）与最大 MTU（默认 1460，范围 1200..=9000）
-  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [可选] 单节点按字段覆盖全局 perf
+  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048 } # [可选] 单节点按字段覆盖全局 perf
   #   #     max-streams: 256                    # 单 ADTP 连接并发流上限（>= 1，默认 256）
   #   #     max-pool-connections: 1             # 客户端底层 ADTP 连接池并发连接数（>= 1，默认 1）
   #   #     sockets: 1                          # 单连接并行本地套接字数（1..=8，支持所有 adtp-* 载体，默认 1）
   #   #     hop-interval-sec: 0                 # 端口跳跃间隔秒数（0 关闭，或 5..=3600，默认 0；支持 udp 与 ftcp）
   #   #     # hop-ports: '8443,20000-20100'     # [可选] 目的端口集合（需 hop-interval-sec >= 5 或 sockets > 1）
-  #   #     max-datagram-size: 1200             # 单数据报最大有效载荷字节数（默认 1200）
   #   #     keepalive-interval-sec: 15          # 保活间隔秒数（5..=120，默认 15）
   #   #     idle-timeout-sec: 120               # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
   #   #     handshake-timeout-ms: 5000          # 握手超时毫秒数（>= 100，默认 5000）
-  #   #     algo-switch-caps: 7                 # 动态算法协商能力位掩码（默认 7）
   #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
   #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
-  #   #     protocol-version: 2                 # 客户端提议的 ADTP 协议版本（默认 2）
-  #   #     supported-versions: [2]             # 客户端支持的 ADTP 协议版本列表（默认 [2]）
 
   # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站
   #   type: ss2022                              # 出站类型：ss2022
