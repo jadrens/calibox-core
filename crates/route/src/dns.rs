@@ -22,12 +22,14 @@ use crate::{
 /// `domain_only`, one address of its answer. Without an address, only rules that match the name
 /// whatever its address count, so `NOT,((DST-GEOIP,CN))` does not match. Conditions on the
 /// connection, such as ports or processes, are errors: a lookup has none.
+pub type DnsMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>;
+
 pub fn dns_matcher(
     rules: &[String],
     data_dir: &Path,
     domain_only: bool,
     perf: RoutePerf,
-) -> Result<Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>> {
+) -> Result<DnsMatcher> {
     let mut parser = Parser::new(data_dir, dns_perf(perf));
     let rules = rules
         .iter()

@@ -776,18 +776,18 @@ pub(crate) fn apply_unprivileged_policy(
                 mutated = true;
                 let rewrote_look = inbound.node.tsubasa_look() == Some("tls");
                 inbound.node.set_tsubasa_transport_udp();
-                if caps.net_bind_service || inbound.listen.port() >= 1024 {
-                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
-                        match on_conflict {
-                            PortConflictPolicy::Error => {
-                                bail!(
-                                    "degraded inbound '{}' listen {} conflicts with another listener",
-                                    inbound.node.name,
-                                    inbound.listen
-                                );
-                            }
-                            PortConflictPolicy::Skip => continue,
+                if (caps.net_bind_service || inbound.listen.port() >= 1024)
+                    && occupied_ports.try_reserve_inbound(&inbound)?.is_err()
+                {
+                    match on_conflict {
+                        PortConflictPolicy::Error => {
+                            bail!(
+                                "degraded inbound '{}' listen {} conflicts with another listener",
+                                inbound.node.name,
+                                inbound.listen
+                            );
                         }
+                        PortConflictPolicy::Skip => continue,
                     }
                 }
                 let look_note = if rewrote_look {

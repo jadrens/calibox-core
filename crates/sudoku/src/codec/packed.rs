@@ -136,7 +136,7 @@ impl PackedEncoder {
 
     fn append_with_tail(&mut self, dst: &mut Vec<u8>, mut p: &[u8], tail: usize) {
         let est = p.len() + tail + (((p.len() as i64) * self.pd.rate) >> 16) as usize + 6;
-        dst.reserve((est + 3) / 4 * 5);
+        dst.reserve(est.div_ceil(4) * 5);
 
         while self.pd.rate == 0 && p.len() >= 4 {
             let k = p.len().min(self.left) & !3;
@@ -162,8 +162,8 @@ impl PackedEncoder {
             loop {
                 n = p.len().min(limit - m);
                 let k = at + self.pd.gap().min(n - at);
-                let align_or_tail =
-                    n == p.len() && (((n + m) % 4 != 0) || (tail_rem > 0 && (n + m) < limit));
+                let align_or_tail = n == p.len()
+                    && (!(n + m).is_multiple_of(4) || (tail_rem > 0 && (n + m) < limit));
                 if k >= n && !align_or_tail {
                     break;
                 }
@@ -230,7 +230,10 @@ impl PackedDecoder {
     /// Decodes whole 5-byte groups from `src` (`src.len()` must be a multiple of 5)
     /// into `dst` (which must have capacity `>= src.len() / 5 * 4`).
     pub fn decode(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
-        ensure!(src.len() % 5 == 0, "sudoku: non-group-aligned packed input");
+        ensure!(
+            src.len().is_multiple_of(5),
+            "sudoku: non-group-aligned packed input"
+        );
         ensure!(
             dst.len() >= (src.len() / 5) * 4,
             "sudoku: destination buffer too small"

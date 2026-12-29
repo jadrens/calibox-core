@@ -113,6 +113,7 @@ pub(super) struct ConnDriver {
     pub(super) carrier: Arc<dyn PacketCarrier>,
     /// The path being worked on. The others wait in `parked`, see [`Self::select`].
     path: Box<Path>,
+    #[allow(clippy::vec_box)]
     parked: Vec<Box<Path>>,
     /// The 5-tuple of the packet being processed.
     rx_link: Link,

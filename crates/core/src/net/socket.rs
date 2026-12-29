@@ -283,7 +283,10 @@ pub fn mark(socket: &impl std::os::fd::AsFd) -> io::Result<()> {
 pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     vpn::protect(socket.as_fd().as_raw_fd())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let effective = bind.routing_mark.unwrap_or_else(routing_mark);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = bind;
     #[cfg(target_os = "linux")]
     if effective != 0 {
         socket2::SockRef::from(socket).set_mark(effective)?;

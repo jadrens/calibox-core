@@ -218,6 +218,7 @@ impl PathProfileCache {
             // An older probe cannot lower a newer concurrent measurement.
             // Any qualified local send estimate supersedes a reverse hint.
             // Never replace a measured send peak with incoming traffic.
+            #[allow(clippy::if_same_then_else)]
             if entry.peak.reverse && !path.reverse {
                 entry.peak = Arc::new(path);
             } else if path.reverse == entry.peak.reverse

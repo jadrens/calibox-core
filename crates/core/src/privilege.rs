@@ -217,6 +217,7 @@ impl Capabilities {
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         {
             // SAFETY: geteuid is thread-safe and infallible.
+            #[allow(clippy::unnecessary_cast)]
             let euid = unsafe { libc::geteuid() } as u32;
             let icmp_dgram = probe_unix_icmp_dgram();
             Self::from_unix_euid(euid, icmp_dgram, inherited_tun_fd)

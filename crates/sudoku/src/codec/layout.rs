@@ -72,7 +72,7 @@ const fn build_alphabet() -> ([u8; 93], [u8; 256], [u16; 93 * 93]) {
 const ALPHA_TABLES: ([u8; 93], [u8; 256], [u16; 93 * 93]) = build_alphabet();
 pub const ALPHABET: [u8; 93] = ALPHA_TABLES.0;
 const DIGIT: [u8; 256] = ALPHA_TABLES.1;
-const PAIRS: [u16; 93 * 93] = ALPHA_TABLES.2;
+static PAIRS: [u16; 93 * 93] = ALPHA_TABLES.2;
 
 const INV_93_P3: u64 = u64::MAX / (93 * 93 * 93) + 1;
 const INV_288_P3: u64 = u64::MAX / (288 * 288 * 288) + 1;
@@ -97,9 +97,9 @@ pub fn template_tables() -> &'static TemplateTables {
             rank_of: [[0u16; GRID_COUNT]; 32],
             ranked: [[GRID_COUNT as u16; 1024]; 32],
         });
-        for ti in 0..32 {
+        for (ti, tmpl) in TEMPLATES.iter().enumerate() {
             for (gi, g) in gs.iter().enumerate() {
-                let w = project(g, &TEMPLATES[ti]);
+                let w = project(g, tmpl);
                 t.projected[ti][gi] = w;
                 t.grid_of[ti][w as usize] = gi as u16;
             }

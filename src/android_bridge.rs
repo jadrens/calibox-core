@@ -897,10 +897,12 @@ fn sync_runtime_config_db(root_cfg: &Path, vpn_cfg: &Path, to_vpn: bool) -> Resu
         (vpn_cfg, root_cfg)
     };
     if !src.is_file() || !is_sqlite_file(src) {
-        if dst.is_file() && is_sqlite_file(dst) && to_vpn {
-            if let Ok(dst_file) = fs::OpenOptions::new().write(true).open(dst) {
-                let _ = apply_staged_permissions(&dst_file, dst, true);
-            }
+        if dst.is_file()
+            && is_sqlite_file(dst)
+            && to_vpn
+            && let Ok(dst_file) = fs::OpenOptions::new().write(true).open(dst)
+        {
+            let _ = apply_staged_permissions(&dst_file, dst, true);
         }
         return Ok(());
     }

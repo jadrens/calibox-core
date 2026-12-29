@@ -250,6 +250,7 @@ fn is_data(packet: &[u8]) -> bool {
     packet.len() >= veil::MIN_DATA && packet[0] & 0x0f == 0
 }
 
+#[allow(clippy::large_enum_variant)]
 enum End {
     Client {
         state: client::Client,

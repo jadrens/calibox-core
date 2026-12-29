@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(any(target_os = "linux", windows))]
+use std::net::IpAddr;
 use std::{
     io as stdio,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 

@@ -1,4 +1,5 @@
 //! One bounded decision after the first ACK train. No per-packet neural inference.
+#![allow(clippy::excessive_precision)]
 
 use crate::cc::INITIAL_CWND_BYTES;
 

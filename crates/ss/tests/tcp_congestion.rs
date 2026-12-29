@@ -1,21 +1,25 @@
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc};
+#[cfg(target_os = "linux")]
+use std::{sync::Mutex, time::Duration};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use anyhow::{bail, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use calibox_ss::{Inbound, Proxy, outbound, prepare, validate};
 use calibox_transport::{
-    Flow, Handler, Origin, Stream, Target,
+    Flow, Handler, Stream,
     net::{BbrProfile, CcImpl, TcpCongestion},
     udp::Association,
 };
+#[cfg(target_os = "linux")]
+use calibox_transport::{Origin, Target};
 use serde_json::{Value, json};
+use tokio::io::{copy, duplex, split};
+#[cfg(target_os = "linux")]
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy, duplex, split},
+    io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
 
@@ -220,8 +224,11 @@ async fn ss_tcp_congestion_rejects_sip003_and_adtp() -> Result<()> {
 
 #[derive(Default)]
 struct LoopbackHandler {
+    #[cfg(target_os = "linux")]
     ss_addr: Option<SocketAddr>,
+    #[cfg(target_os = "linux")]
     observed_tcp: Mutex<Vec<(Option<String>, Option<String>)>>,
+    #[cfg(target_os = "linux")]
     observed_uot: Mutex<Vec<(Option<String>, Option<String>)>>,
 }
 

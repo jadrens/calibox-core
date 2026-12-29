@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+#[allow(clippy::module_inception)]
 mod monitor {
     use std::{
         collections::HashSet,
@@ -149,20 +150,22 @@ mod monitor {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             if let Some((ips, fp)) = linux_watch::snapshot_kernel_state() {
-                return (ips, Some(hash(&fp)));
+                (ips, Some(hash(&fp)))
+            } else {
+                (collect_ifaddrs_ips(), None)
             }
-            return (collect_ifaddrs_ips(), None);
         }
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         {
-            return (collect_ifaddrs_ips(), None);
+            (collect_ifaddrs_ips(), None)
         }
         #[cfg(windows)]
         {
             if let Some((ips, fp)) = windows_watch::snapshot_windows_state() {
-                return (ips, Some(hash(&fp)));
+                (ips, Some(hash(&fp)))
+            } else {
+                (base_loopback_ips(), None)
             }
-            return (base_loopback_ips(), None);
         }
         #[cfg(not(any(unix, windows)))]
         {

@@ -218,6 +218,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Self { io, buf }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn into_parts(self) -> (R, BytesMut) {
         (self.io, self.buf)
     }

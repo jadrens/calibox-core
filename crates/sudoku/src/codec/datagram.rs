@@ -55,7 +55,7 @@ impl Datagrams {
     }
 
     pub fn decode(&self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
-        if src.is_empty() || src.len() % 5 != 0 {
+        if src.is_empty() || !src.len().is_multiple_of(5) {
             bail!("sudoku: bad datagram");
         }
         ensure!(
@@ -148,7 +148,7 @@ impl DatagramEncoder {
         let pads = l.non_grid(t);
 
         let est = 7 + p.len() + (((p.len() as i64) * self.pd.rate) >> 16) as usize;
-        dst.reserve((est + 3) / 4 * 5);
+        dst.reserve(est.div_ceil(4) * 5);
 
         let mut acc = l.symbols(d.base)[grid[sel_byte] as usize] as u64;
         let mut m = 1usize;

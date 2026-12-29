@@ -567,7 +567,7 @@ async fn b3_slow_target_and_concurrent_syns_preserve_session_while_dead_link_swi
             let bh = Arc::clone(&blackhole_c);
             Box::pin(async move {
                 let (c_io, mut s_raw) = tokio::io::duplex(65536);
-                let (mut proxy_s, server_io) = tokio::io::duplex(65536);
+                let (proxy_s, server_io) = tokio::io::duplex(65536);
                 // Strip client auth header `[32B hash || u16 pad0_len || pad0]` before `run_server`.
                 tokio::spawn(async move {
                     let mut auth = [0u8; 34];

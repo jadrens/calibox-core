@@ -35,6 +35,7 @@ const DEFAULT_INITIAL_RTT_US: u64 = 100_000;
 const HANDSHAKE_ACK_BODY: usize = 1 + 5 + 16;
 
 /// Sites that a browser would hold a session ticket for: `(saved_at, initial_rtt_us)`.
+#[allow(clippy::type_complexity)]
 static TICKETS: LazyLock<Mutex<HashMap<[u8; 32], (Instant, u64)>>> = LazyLock::new(Mutex::default);
 const TICKET_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 const MAX_TICKETS: usize = 256;
@@ -342,6 +343,7 @@ impl Client {
     /// Find the ADTP packet in a datagram from the server. The first answer also yields the
     /// datagrams to send now: separate Initial ACK(s), Handshake ACK, Handshake Finished, and
     /// those with the packets that had to wait.
+    #[allow(clippy::type_complexity)]
     pub(super) fn accept(
         &self,
         buf: &mut [u8],

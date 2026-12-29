@@ -166,10 +166,10 @@ impl Inbound {
         if let Some(tls) = &self.tls {
             crate::tls::build_server_config(tls)?;
         }
-        if let Some(fb) = &self.fallback {
-            if fb.server.is_empty() || fb.port == 0 {
-                bail!("anytls inbound fallback must have non-empty server and non-zero port");
-            }
+        if let Some(fb) = &self.fallback
+            && (fb.server.is_empty() || fb.port == 0)
+        {
+            bail!("anytls inbound fallback must have non-empty server and non-zero port");
         }
         if let Some(map) = &self.fallback_for_alpn {
             for (alpn, fb) in map {
