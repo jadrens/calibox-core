@@ -61,9 +61,9 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+; or a Windows administrator | `XDP`/`TCX` rewrites packets back to UDP before the stack. For Windows see [Windows driver](#windows-driver) |
-| `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
+| `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated subnet + `nf_tables` NAT |
 | `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | One `nf_tables` rule drops kernel RSTs from the port |
-| `adtp-ftcp-tls` | Fake-TCP (`6`) | `45B / 65B` (`45B` IPv4 on `tun`) | Servers: Linux `raw` only; clients: same modes as `adtp-ftcp` | Servers complete the 3-way handshake in the kernel and take over with `SO_ATTACH_FILTER` + `TCP_REPAIR`; clients match their chosen `ftcp-mode` |
+| `adtp-ftcp-tls` | Fake-TCP (`6`) | `45B / 65B` | Servers: Linux `raw` only; clients: same modes as `adtp-ftcp` | Servers complete the 3-way handshake in the kernel and take over with `SO_ATTACH_FILTER` + `TCP_REPAIR`; clients match their chosen `ftcp-mode` |
 
 ## Handshake & Lifecycle
 
@@ -170,7 +170,7 @@ The format is not compatible with Salamander of Hysteria 2. Salamander repeats a
 
 **`adtp-ftcp` with `driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
-**`adtp-ftcp` with `tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
+**`adtp-ftcp` with `tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. IPv6 works the same way, with a random unique local `/126` and an `ip6` table of its own. While it runs, forwarding is on for the families in use, and interfaces with `accept_ra` set to `1` have it at `2`, which keeps IPv6 default routes from router advertisements. These settings are restored on exit. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
 
 **`adtp-ftcp` with `raw`** sends and receives complete TCP packets in userspace. It loads no eBPF program, creates no interface and changes no sysctl.
 

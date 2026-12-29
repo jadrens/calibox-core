@@ -203,13 +203,31 @@ fn perf_profiles_match_spec() {
 
     let cidr: TunIpCidr = serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
     assert_eq!(
-        cidr.ipv4_pair(),
-        Some((
-            std::net::Ipv4Addr::new(100, 127, 250, 1),
-            std::net::Ipv4Addr::new(100, 127, 250, 2),
-            30
-        ))
+        (cidr.addr, cidr.prefix_len),
+        ("100.127.250.1".parse().unwrap(), 30)
     );
+    for (host, peer) in [
+        ("100.127.250.1/30", "100.127.250.2"),
+        ("100.127.250.2/30", "100.127.250.1"),
+        ("fd12::1/126", "fd12::2"),
+        ("fd12::3/126", "fd12::2"),
+        ("fd12::ffff/64", "fd12::1:0"),
+    ] {
+        let cidr = TunIpCidr::parse_str(host).unwrap();
+        assert_eq!(
+            cidr.peer(),
+            peer.parse::<std::net::IpAddr>().unwrap(),
+            "{host}"
+        );
+    }
+    for wrong in [
+        "::/126",
+        "fd12::/126",
+        "fd12::1/127",
+        "::ffff:100.127.250.1/126",
+    ] {
+        assert!(TunIpCidr::parse_str(wrong).is_err(), "{wrong}");
+    }
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("0.0.0.0/24")).is_err());
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.1")).is_err());
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.0/24")).is_err());
