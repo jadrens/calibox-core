@@ -760,32 +760,15 @@ pub(crate) struct UpstreamPool {
 }
 
 impl UpstreamPool {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new(nameservers: &[String], default_nameservers: &[String]) -> Result<Self> {
-        Self::new_with_policy(
+        Self::new_with_health(
             nameservers,
             default_nameservers,
             None,
             QueryPolicy::default(),
             DnsLabConfig::default(),
-        )
-    }
-
-    pub(crate) fn new_with_policy(
-        nameservers: &[String],
-        default_nameservers: &[String],
-        interface: Option<&str>,
-        policy: QueryPolicy,
-        lab: DnsLabConfig,
-    ) -> Result<Self> {
-        let mut health = ServerHealthMap::default();
-        Self::new_with_health(
-            nameservers,
-            default_nameservers,
-            interface,
-            policy,
-            lab,
-            &mut health,
+            &mut ServerHealthMap::default(),
         )
     }
 

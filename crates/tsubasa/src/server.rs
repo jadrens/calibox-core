@@ -113,10 +113,6 @@ fn is_joined_shaper(shaper: &WireShaper) -> bool {
     }
 }
 
-fn joined_for_session(shaper: &WireShaper, sess: &Session) -> bool {
-    is_joined_shaper(shaper) && sess.peer_announced(CAP_312)
-}
-
 pub fn is_public_internet_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
         IpAddr::V4(v4) => {
@@ -186,17 +182,6 @@ fn select_public_target_addr(
         }
     }
     best
-}
-
-fn select_configured_look_site(
-    site: &str,
-    resolved: impl IntoIterator<Item = SocketAddr>,
-) -> Option<SocketAddr> {
-    let (host, port) = crate::link::parse_host_port(site).ok()?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(SocketAddr::new(canonical_ip(ip), port));
-    }
-    select_public_target_addr(resolved, port)
 }
 
 async fn resolve_configured_look_site(site: &str) -> Option<SocketAddr> {
@@ -1677,9 +1662,8 @@ async fn carry_recv_loop(
     }
 }
 
-fn session_allows_joined_faketcp(shaper: &WireShaper, sess: &crate::crypto::Session) -> bool {
-    (matches!(shaper, WireShaper::TlsRecord(_)) || is_joined_shaper(shaper))
-        && sess.peer_announced(crate::crypto::CAP_312)
+fn session_allows_joined_faketcp(shaper: &WireShaper, sess: &Session) -> bool {
+    is_joined_shaper(shaper) && sess.peer_announced(CAP_312)
 }
 
 /// Auto-detects existing session packets or plain/obfs handshakes across all configured users.
@@ -2571,8 +2555,8 @@ mod tests {
         let _ = site_hold.await;
     }
 
-    #[test]
-    fn look_site_domain_ssrf_ipv6_ranges_and_cache_ttl() {
+    #[tokio::test]
+    async fn look_site_domain_ssrf_ipv6_ranges_and_cache_ttl() {
         // 1. IPv6 public check excludes 2002::/16, 2001::/23, and 3fff::/20 while keeping real GUA.
         assert!(!is_public_internet_ip("2002:7f00:1::1".parse().unwrap()));
         assert!(!is_public_internet_ip("2002:c000:201::1".parse().unwrap()));
@@ -2593,32 +2577,32 @@ mod tests {
 
         // 2. Domain `look-site` must resolve to a public IP; explicit IP literals (incl. 127.0.0.1) remain allowed.
         assert_eq!(
-            select_configured_look_site(
-                "cover.example.org:8443",
+            select_public_target_addr(
                 [
                     "127.0.0.1:8443".parse().unwrap(),
                     "10.0.0.8:8443".parse().unwrap(),
                     "[2002:7f00:1::1]:8443".parse().unwrap(),
                 ],
+                8443
             ),
             None
         );
         assert_eq!(
-            select_configured_look_site(
-                "cover.example.org:8443",
+            select_public_target_addr(
                 [
                     "127.0.0.1:8443".parse().unwrap(),
                     "93.184.216.34:8443".parse().unwrap(),
                 ],
+                8443
             ),
             Some("93.184.216.34:8443".parse().unwrap())
         );
         assert_eq!(
-            select_configured_look_site("127.0.0.1:8443", []),
+            resolve_configured_look_site("127.0.0.1:8443").await,
             Some("127.0.0.1:8443".parse().unwrap())
         );
         assert_eq!(
-            select_configured_look_site("[::1]:8443", []),
+            resolve_configured_look_site("[::1]:8443").await,
             Some("[::1]:8443".parse().unwrap())
         );
 
