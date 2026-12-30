@@ -18,6 +18,7 @@ calibox-convert = { path = "../crates/convert" }
 calibox-dirtls = { path = "../crates/dirtls" }
 calibox-dns = { path = "../crates/dns" }
 calibox-hy2 = { path = "../crates/hy2" }
+calibox-lfp = { path = "../crates/lfp" }
 calibox-link = { path = "../crates/link" }
 calibox-naive = { path = "../crates/naive" }
 calibox-proxy = { path = "../crates/proxy" }
@@ -26,6 +27,8 @@ calibox-route = { path = "../crates/route" }
 calibox-sniffer = { path = "../crates/sniffer" }
 calibox-ss = { path = "../crates/ss" }
 calibox-sudoku = { path = "../crates/sudoku" }
+calibox-tsubasa = { path = "../crates/tsubasa" }
+calibox-tuic = { path = "../crates/tuic" }
 calibox-tun = { path = "../crates/tun" }
 
 [[bin]]
@@ -101,6 +104,27 @@ bench = false
 [[bin]]
 name = "naive_wire"
 path = "fuzz_targets/naive_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tsubasa_wire"
+path = "fuzz_targets/tsubasa_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tuic_wire"
+path = "fuzz_targets/tuic_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lfp_wire"
+path = "fuzz_targets/lfp_wire.rs"
 test = false
 doc = false
 bench = false
