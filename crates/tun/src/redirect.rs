@@ -314,15 +314,15 @@ impl Redirect {
             mark_v6: self.mark_v6,
             tun_device: &self.config.device,
             allow_lan: self.config.allow_lan,
-            include_interfaces: &self.config.include_interface,
-            exclude_interfaces: &self.config.exclude_interface,
+            include_interfaces: &self.config.linux.include_interface,
+            exclude_interfaces: &self.config.linux.exclude_interface,
             explicit_excluded_nets: &self.explicit_excluded_nets,
             uid_ranges: &self.uid_ranges,
         }
     }
 
     pub(crate) fn install(config: &Config) -> Result<Option<Self>> {
-        if !config.auto_redirect {
+        if !config.linux.auto_redirect {
             return Ok(None);
         }
         let address_nets = config.validated_nets()?;
@@ -385,8 +385,8 @@ impl Redirect {
             (None, None)
         };
         let (routing_mark, input_mark) = effective_auto_redirect_marks(
-            config.routing_mark,
-            config.auto_redirect_input_mark,
+            config.linux.routing_mark,
+            config.linux.auto_redirect_input_mark,
             cfg!(target_os = "android"),
         );
 
@@ -410,8 +410,8 @@ impl Redirect {
             mark_v6,
             tun_device: &config.device,
             allow_lan: config.allow_lan,
-            include_interfaces: &config.include_interface,
-            exclude_interfaces: &config.exclude_interface,
+            include_interfaces: &config.linux.include_interface,
+            exclude_interfaces: &config.linux.exclude_interface,
             explicit_excluded_nets: &explicit_excluded_nets,
             uid_ranges: &uid_ranges,
         };

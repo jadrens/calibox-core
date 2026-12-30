@@ -142,7 +142,7 @@ Different destinations are never mixed up. In `hy2`, the client also sends a ses
 
 ### What never reaches `route`
 
-- Traffic that bypasses TUN, such as `route-exclude-address`, `exclude-uid` and, by default, the local network.
+- Traffic that bypasses TUN, such as `route-exclude-address`, `linux.exclude-uid` and, by default, the local network.
 - DNS queries that the core answers itself, see [`hijack-dns`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
 - Connections of the core itself, such as those to proxy servers.
 
@@ -226,7 +226,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 | --- | --- | --- | --- |
 | `http`, `https`, `socks5`, `mixed`, and TCP of `ss` and `vless` | Yes | Yes | See below |
 | `tproxy` | Yes | Yes | UDP: yes, Linux 5.19 or later. TCP: see below |
-| TUN | The TUN device, or the real interface with `auto-redirect` | Yes | See below |
+| TUN | The TUN device, or the real interface with `linux.auto-redirect` | Yes | See below |
 | `wireguard` | No | Yes, of the packet in the tunnel | No |
 | `hy2`, UDP of `ss`, ADTP transports | No | No | No |
 

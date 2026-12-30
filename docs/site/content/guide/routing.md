@@ -146,7 +146,7 @@ proxy:
 - 保持 `dns.enable: true`．默认的 Fake-IP 模式让规则能看到域名，而不只是 IP．
 - 局域网流量默认不经过 TUN．
 
-Linux 作为路由器时，再加上 `auto-redirect: true` 可以提高速度，见 [tun](/docs/config/tun/)．
+Linux 作为路由器时，再加上 `linux.auto-redirect: true` 可以提高速度，见 [tun](/docs/config/tun/)．
 
 ## 查看命中了哪条规则
 

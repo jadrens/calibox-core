@@ -61,7 +61,7 @@ impl Restore {
         self.enable_forwarding(Path::new("/proc/sys/net").join(family).join("conf"), ipv4)
             .with_context(|| {
                 format!(
-                    "cannot set net.{family}.conf.all.forwarding=1, which route-mode all-tun needs"
+                    "cannot set net.{family}.conf.all.forwarding=1, which linux.route-mode all-tun needs"
                 )
             })
     }

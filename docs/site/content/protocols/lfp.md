@@ -31,7 +31,7 @@ LFP 的服务端只转发 IP 数据包．TCP 连接的两端是网站和客户�
 以下情况由 Calibox 自带的协议栈重新建立连接，网站看到的 TCP 指纹与常见操作系统不同，延迟仍然一致：
 
 - 流量来自 `http`、`socks5` 或 `mixed` 等代理入站．
-- 启用了 `auto-redirect`，TCP 不经过 TUN．
+- 启用了 `linux.auto-redirect`，TCP 不经过 TUN．
 - 需要读取连接内容，例如启用了 MITM，或选择出站需要嗅探域名．
 - 用户有流量配额，或命中负载均衡组．
 

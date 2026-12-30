@@ -829,12 +829,12 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   <ToggleItem
                     label={t('tun_auto_redirect')}
                     name="tun-auto-redirect"
-                    checked={Boolean(tun['auto-redirect'])}
+                    checked={Boolean(tun.linux?.['auto-redirect'])}
                     disabled={isPatchingTun || isTogglingTun}
-                    overrideKey="tun.auto-redirect"
+                    overrideKey="tun.linux.auto-redirect"
                     overriddenMap={overriddenMap}
                     onResetOverride={(k) => void handleResetOverride(k)}
-                    onChange={(value) => void handlePatchTun({ 'auto-redirect': value })}
+                    onChange={(value) => void handlePatchTun({ linux: { 'auto-redirect': value } })}
                   />
                   <ToggleItem
                     label={t('tun_strict_route')}

@@ -895,7 +895,7 @@ impl Engine {
             "tun.mtu" => Some(json!(base_tun.mtu)),
             "tun.forward-icmp" => serde_json::to_value(base_tun.forward_icmp).ok(),
             "tun.auto-route" => Some(json!(base_tun.auto_route)),
-            "tun.auto-redirect" => Some(json!(base_tun.auto_redirect)),
+            "tun.linux.auto-redirect" => Some(json!(base_tun.linux.auto_redirect)),
             "tun.strict-route" => Some(json!(base_tun.strict_route)),
             "tun.endpoint-independent-nat" => Some(json!(base_tun.endpoint_independent_nat)),
             "dns.enable" => Some(json!(cfg.dns.enable)),

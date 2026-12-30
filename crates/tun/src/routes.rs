@@ -52,23 +52,24 @@ pub(crate) fn valid_interface_name(name: &str) -> bool {
 }
 
 pub(crate) fn parse_uid_ranges(config: &Config) -> Result<Vec<(u32, u32)>> {
-    let mut ranges = Vec::with_capacity(config.exclude_uid.len() + config.exclude_uid_range.len());
-    for &uid in &config.exclude_uid {
+    let mut ranges =
+        Vec::with_capacity(config.linux.exclude_uid.len() + config.linux.exclude_uid_range.len());
+    for &uid in &config.linux.exclude_uid {
         ranges.push((uid, uid));
     }
-    for entry in &config.exclude_uid_range {
+    for entry in &config.linux.exclude_uid_range {
         let Some((start, end)) = entry.split_once(':').or_else(|| entry.split_once('-')) else {
-            bail!("invalid exclude-uid-range {entry:?} (expected start:end or start-end)");
+            bail!("invalid linux.exclude-uid-range {entry:?} (expected start:end or start-end)");
         };
         let start: u32 = start
             .parse()
-            .with_context(|| format!("invalid exclude-uid-range start in {entry:?}"))?;
+            .with_context(|| format!("invalid linux.exclude-uid-range start in {entry:?}"))?;
         let end: u32 = end
             .parse()
-            .with_context(|| format!("invalid exclude-uid-range end in {entry:?}"))?;
+            .with_context(|| format!("invalid linux.exclude-uid-range end in {entry:?}"))?;
         ensure!(
             start <= end,
-            "exclude-uid-range start must be <= end in {entry:?}"
+            "linux.exclude-uid-range start must be <= end in {entry:?}"
         );
         ranges.push((start, end));
     }
@@ -78,32 +79,32 @@ pub(crate) fn parse_uid_ranges(config: &Config) -> Result<Vec<(u32, u32)>> {
 }
 
 pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
-    let policy_enabled = config.auto_route || config.auto_redirect;
+    let policy_enabled = config.auto_route || config.linux.auto_redirect;
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
     }
-    if !config.auto_redirect {
+    if !config.linux.auto_redirect {
         ensure!(
-            config.include_interface.is_empty(),
-            "include-interface requires auto-redirect"
+            config.linux.include_interface.is_empty(),
+            "linux.include-interface requires linux.auto-redirect"
         );
     }
     if !policy_enabled {
         ensure!(
             !config.auto_route_lan,
-            "auto-route-lan requires auto-route or auto-redirect"
+            "auto-route-lan requires auto-route or linux.auto-redirect"
         );
         ensure!(
             config.route_exclude_address.is_empty(),
-            "route-exclude-address requires auto-route or auto-redirect"
+            "route-exclude-address requires auto-route or linux.auto-redirect"
         );
         ensure!(
-            config.exclude_interface.is_empty(),
-            "exclude-interface requires auto-route or auto-redirect"
+            config.linux.exclude_interface.is_empty(),
+            "linux.exclude-interface requires auto-route or linux.auto-redirect"
         );
         ensure!(
-            config.exclude_uid.is_empty() && config.exclude_uid_range.is_empty(),
-            "exclude-uid requires auto-route or auto-redirect"
+            config.linux.exclude_uid.is_empty() && config.linux.exclude_uid_range.is_empty(),
+            "linux.exclude-uid requires auto-route or linux.auto-redirect"
         );
         return Ok(());
     }
@@ -111,16 +112,16 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         ensure!(!addresses.is_empty(), "auto-route requires TUN addresses");
     }
     ensure!(
-        (1..=i32::MAX as u32).contains(&config.routing_mark),
+        (1..=i32::MAX as u32).contains(&config.linux.routing_mark),
         "invalid TUN routing-mark"
     );
-    if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
+    if config.linux.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
         ensure!(
-            (1..=i32::MAX as u32).contains(&config.auto_redirect_input_mark),
+            (1..=i32::MAX as u32).contains(&config.linux.auto_redirect_input_mark),
             "invalid TUN auto-redirect-input-mark"
         );
         ensure!(
-            config.auto_redirect_input_mark != config.routing_mark,
+            config.linux.auto_redirect_input_mark != config.linux.routing_mark,
             "TUN auto-redirect-input-mark cannot equal routing-mark"
         );
     }
@@ -143,29 +144,29 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         }
     }
     let mut unique_ifaces = std::collections::HashSet::new();
-    for iface in &config.exclude_interface {
+    for iface in &config.linux.exclude_interface {
         ensure!(
             valid_interface_name(iface),
-            "invalid exclude-interface name {iface:?}"
+            "invalid linux.exclude-interface name {iface:?}"
         );
         ensure!(
             unique_ifaces.insert(iface.as_str()),
-            "duplicate exclude-interface {iface:?}"
+            "duplicate linux.exclude-interface {iface:?}"
         );
     }
     let mut unique_included = std::collections::HashSet::new();
-    for iface in &config.include_interface {
+    for iface in &config.linux.include_interface {
         ensure!(
             valid_interface_name(iface),
-            "invalid include-interface name {iface:?}"
+            "invalid linux.include-interface name {iface:?}"
         );
         ensure!(
             unique_included.insert(iface.as_str()),
-            "duplicate include-interface {iface:?}"
+            "duplicate linux.include-interface {iface:?}"
         );
         ensure!(
             !unique_ifaces.contains(iface.as_str()),
-            "interface {iface:?} cannot be in both include-interface and exclude-interface"
+            "interface {iface:?} cannot be in both linux.include-interface and linux.exclude-interface"
         );
     }
     parse_uid_ranges(config)?;
@@ -326,20 +327,20 @@ fn plan_family_ops_for(
             RuleAction::Nop,
         )));
     }
-    if config.route_mode == crate::RouteMode::AllTun && has_family && !android {
+    if config.linux.route_mode == crate::RouteMode::AllTun && has_family && !android {
         // Only marked packets skip the local table, so ARP, neighbour discovery, multicast and
         // everything that the TUN writes back are delivered as before. There is always one rule
         // for the local table, even if this process dies halfway.
         let mut intercept = base_rule(family, INTERCEPT_PRIORITY, RuleAction::Lookup(TABLE_ID));
-        intercept.fwmark = Some((config.auto_redirect_input_mark, None));
+        intercept.fwmark = Some((config.linux.auto_redirect_input_mark, None));
         ops.push(PlannedOp::Rule(intercept));
         ops.push(PlannedOp::Rule(local_rule(family, LOCAL_PRIORITY)));
         ops.push(PlannedOp::RemoveRule(local_rule(family, 0)));
     }
-    if config.auto_redirect && has_family {
+    if config.linux.auto_redirect && has_family {
         let (fwmark_out, fwmark_in) = crate::effective_auto_redirect_marks(
-            config.routing_mark,
-            config.auto_redirect_input_mark,
+            config.linux.routing_mark,
+            config.linux.auto_redirect_input_mark,
             android,
         );
         if !android && !config.device.is_empty() {
@@ -408,7 +409,7 @@ fn plan_family_ops_for(
         }
     }
 
-    for iface in &config.exclude_interface {
+    for iface in &config.linux.exclude_interface {
         let mut iif_rule = base_rule(family, EXCLUDE_IFACE_PRIORITY, exclude_action);
         iif_rule.iifname = Some(iface.clone());
         ops.push(PlannedOp::Rule(iif_rule));
@@ -425,10 +426,10 @@ fn plan_family_ops_for(
     }
 
     let fwmark = if android {
-        let (val, mask) = calibox_transport::net::android_fwmark(config.routing_mark);
+        let (val, mask) = calibox_transport::net::android_fwmark(config.linux.routing_mark);
         (val, Some(mask))
     } else {
-        (config.routing_mark, None)
+        (config.linux.routing_mark, None)
     };
 
     // Honor specific (non-default) routes in `main` (LAN, Docker bridges, local SSH subnets)
@@ -466,7 +467,7 @@ fn plan_family_ops_for(
     }
 
     // Keep Android's masked mark and strict-route's unreachable family intact.
-    let by_source = config.route_mode == crate::RouteMode::Black;
+    let by_source = config.linux.route_mode == crate::RouteMode::Black;
     if android || !has_family || !v4 || !by_source {
         let mut catch_all = base_rule(family, PRIORITY, RuleAction::Lookup(TABLE_ID));
         catch_all.invert = true;
@@ -738,7 +739,7 @@ impl Routes {
 
     pub(crate) fn install(config: &Config) -> Result<Self> {
         let mut routes = Self::default();
-        if !config.auto_route && !config.auto_redirect {
+        if !config.auto_route && !config.linux.auto_redirect {
             return Ok(routes);
         }
         let address_nets = config.validated_nets()?;
@@ -760,7 +761,7 @@ impl Routes {
         #[cfg(target_os = "linux")]
         {
             use crate::{RouteMode, nft::ModeGuard};
-            routes.nft = match config.route_mode {
+            routes.nft = match config.linux.route_mode {
                 RouteMode::Black | RouteMode::White => None,
                 RouteMode::ContraTun => {
                     Some(ModeGuard::contra(config, &address_nets).context(
@@ -787,11 +788,11 @@ impl Routes {
             };
         }
         if address_nets.iter().any(|net| net.addr().is_ipv4()) {
-            if config.auto_redirect || config.route_mode == crate::RouteMode::AllTun {
+            if config.linux.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
                 relax_tun_rp_filter(&mut routes.restore, &config.device);
             }
             #[cfg(target_os = "linux")]
-            if config.route_mode != crate::RouteMode::Black {
+            if config.linux.route_mode != crate::RouteMode::Black {
                 warn_strict_rp_filter(&config.device);
             }
         }
@@ -832,7 +833,7 @@ impl Routes {
         {
             routes.resolved = crate::resolved::ResolvedGuard::install(
                 &config.device,
-                config.auto_route || config.auto_redirect,
+                config.auto_route || config.linux.auto_redirect,
                 should_take_over_resolved(config),
                 &address_nets,
                 &excluded,
@@ -877,7 +878,10 @@ mod tests {
         let cfg = Config {
             auto_route: true,
             strict_route: false,
-            routing_mark: 2026,
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                ..Default::default()
+            },
             ..Config::default()
         };
         for v4 in [true, false] {
@@ -1042,14 +1046,17 @@ mod tests {
     fn all_tun_always_keeps_a_rule_for_the_local_table() {
         let cfg = Config {
             auto_route: true,
-            route_mode: crate::RouteMode::AllTun,
+            linux: crate::LinuxOptions {
+                route_mode: crate::RouteMode::AllTun,
+                ..Default::default()
+            },
             ..Config::default()
         };
         for v4 in [true, false] {
             let ops = plan_family_ops_for(&cfg, v4, &[], Some(7), &[], &[], false, None);
             let at = |wanted: &dyn Fn(&PlannedOp) -> bool| ops.iter().position(wanted).unwrap();
             let route = at(&|op| matches!(op, PlannedOp::Route(_)));
-            let mark = Some((cfg.auto_redirect_input_mark, None));
+            let mark = Some((cfg.linux.auto_redirect_input_mark, None));
             let intercept = at(&|op| {
                 matches!(op, PlannedOp::Rule(r)
                     if r.priority == INTERCEPT_PRIORITY && r.fwmark == mark)
@@ -1069,8 +1076,11 @@ mod tests {
     #[test]
     fn parses_uid_and_uid_ranges() {
         let cfg = Config {
-            exclude_uid: vec![1000, 0],
-            exclude_uid_range: vec!["2000:2010".into(), "3000-3005".into(), "0-0".into()],
+            linux: crate::LinuxOptions {
+                exclude_uid: vec![1000, 0],
+                exclude_uid_range: vec!["2000:2010".into(), "3000-3005".into(), "0-0".into()],
+                ..Default::default()
+            },
             ..Config::default()
         };
         assert_eq!(
@@ -1078,7 +1088,10 @@ mod tests {
             vec![(0, 0), (1000, 1000), (2000, 2010), (3000, 3005)]
         );
         let bad = Config {
-            exclude_uid_range: vec!["200:100".into()],
+            linux: crate::LinuxOptions {
+                exclude_uid_range: vec!["200:100".into()],
+                ..Default::default()
+            },
             ..Config::default()
         };
         assert!(parse_uid_ranges(&bad).is_err());
@@ -1088,8 +1101,11 @@ mod tests {
     fn android_root_tun_uses_nop_goto_local_network_and_masked_fwmark() {
         let cfg = Config {
             auto_route: true,
-            routing_mark: 2026,
-            exclude_interface: vec!["wlan0".into()],
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                exclude_interface: vec!["wlan0".into()],
+                ..Default::default()
+            },
             route_exclude_address: vec!["10.0.0.0/8".into()],
             ..Config::default()
         };
@@ -1111,7 +1127,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let (val, mask) = calibox_transport::net::android_fwmark(cfg.routing_mark);
+        let (val, mask) = calibox_transport::net::android_fwmark(cfg.linux.routing_mark);
         assert!(
             rules
                 .iter()
@@ -1203,9 +1219,12 @@ mod tests {
             auto_route: true,
             auto_route_lan: true,
             dns_hijack: true,
-            routing_mark: 2026,
-            exclude_interface: vec!["wlan0".into()],
-            exclude_uid: vec![1000],
+            linux: crate::LinuxOptions {
+                routing_mark: 2026,
+                exclude_uid: vec![1000],
+                exclude_interface: vec!["wlan0".into()],
+                ..Default::default()
+            },
             route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
             ..Config::default()
         };
@@ -1296,7 +1315,10 @@ mod tests {
         assert!(validate(&with_auto_route, &addrs).is_ok());
 
         let with_auto_redirect = Config {
-            auto_redirect: true,
+            linux: crate::LinuxOptions {
+                auto_redirect: true,
+                ..Default::default()
+            },
             auto_route_lan: true,
             route_exclude_address: vec!["172.31.0.1/32".into()],
             ..Config::default()
@@ -1314,10 +1336,13 @@ mod tests {
         let cfg = Config {
             device: "calibox0".into(),
             auto_route: false,
-            auto_redirect: true,
             dns_hijack: true,
-            routing_mark: 2026,
-            auto_redirect_input_mark: 0x2023,
+            linux: crate::LinuxOptions {
+                auto_redirect: true,
+                routing_mark: 2026,
+                auto_redirect_input_mark: 0x2023,
+                ..Default::default()
+            },
             route_exclude_address: vec!["198.51.100.1/32".into()],
             ..Config::default()
         };
@@ -1383,13 +1408,19 @@ mod tests {
         }
 
         let colliding = Config {
-            auto_redirect_input_mark: 2026,
+            linux: crate::LinuxOptions {
+                auto_redirect_input_mark: 2026,
+                ..Default::default()
+            },
             ..cfg.clone()
         };
         assert!(validate(&colliding, &addrs).is_err());
 
         let zero_mark = Config {
-            auto_redirect_input_mark: 0,
+            linux: crate::LinuxOptions {
+                auto_redirect_input_mark: 0,
+                ..Default::default()
+            },
             ..cfg
         };
         assert!(validate(&zero_mark, &addrs).is_err());

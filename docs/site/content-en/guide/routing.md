@@ -146,7 +146,7 @@ proxy:
 - Keep `dns.enable: true`. With Fake-IP, the default, rules see the domain and not only the address.
 - Traffic in the local network does not enter TUN by default.
 
-On a Linux router, `auto-redirect: true` makes it faster. See [tun](/docs/config/tun/).
+On a Linux router, `linux.auto-redirect: true` makes it faster. See [tun](/docs/config/tun/).
 
 ## See which rule matched
 

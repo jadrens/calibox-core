@@ -90,14 +90,14 @@ pub fn prepare_fd(
 ) -> Result<super::Service> {
     ensure!(
         !config.auto_route
-            && !config.auto_redirect
+            && !config.linux.auto_redirect
             && !config.strict_route
             && !config.auto_route_lan
             && config.route_exclude_address.is_empty()
-            && config.exclude_interface.is_empty()
-            && config.include_interface.is_empty()
-            && config.exclude_uid.is_empty()
-            && config.exclude_uid_range.is_empty(),
+            && config.linux.exclude_interface.is_empty()
+            && config.linux.include_interface.is_empty()
+            && config.linux.exclude_uid.is_empty()
+            && config.linux.exclude_uid_range.is_empty(),
         "VpnService requires host-managed routing"
     );
     config.validated_nets()?;
@@ -174,7 +174,10 @@ mod tests {
                 ..Config::default()
             },
             Config {
-                auto_redirect: true,
+                linux: crate::LinuxOptions {
+                    auto_redirect: true,
+                    ..Default::default()
+                },
                 ..Config::default()
             },
             Config {
@@ -190,19 +193,31 @@ mod tests {
                 ..Config::default()
             },
             Config {
-                exclude_interface: vec!["ap0".into()],
+                linux: crate::LinuxOptions {
+                    exclude_interface: vec!["ap0".into()],
+                    ..Default::default()
+                },
                 ..Config::default()
             },
             Config {
-                include_interface: vec!["docker0".into()],
+                linux: crate::LinuxOptions {
+                    include_interface: vec!["docker0".into()],
+                    ..Default::default()
+                },
                 ..Config::default()
             },
             Config {
-                exclude_uid: vec![1000],
+                linux: crate::LinuxOptions {
+                    exclude_uid: vec![1000],
+                    ..Default::default()
+                },
                 ..Config::default()
             },
             Config {
-                exclude_uid_range: vec!["1000:1001".into()],
+                linux: crate::LinuxOptions {
+                    exclude_uid_range: vec!["1000:1001".into()],
+                    ..Default::default()
+                },
                 ..Config::default()
             },
         ];

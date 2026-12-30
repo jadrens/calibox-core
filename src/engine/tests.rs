@@ -448,7 +448,7 @@ mod patch_tests {
         assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
 
         let (next, saved, tun) = parse_config_patch(
-            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "route", "mtu": 1400}}),
+            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "route", "mtu": 1400, "linux": {"auto-redirect": true}}}),
             base,
         )
         .unwrap();
@@ -459,6 +459,7 @@ mod patch_tests {
         assert_eq!(tp.stack, Some(calibox_tun::Stack::Mixed));
         assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Route));
         assert_eq!(tp.mtu, Some(1400));
+        assert_eq!(tp.auto_redirect, Some(true));
 
         let (_, saved, _) = parse_config_patch(
             &json!({

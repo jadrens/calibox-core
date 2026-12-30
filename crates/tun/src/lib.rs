@@ -121,6 +121,43 @@ pub(crate) fn effective_auto_redirect_marks(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LinuxOptions {
+    /// Which packets enter the TUN.
+    pub route_mode: RouteMode,
+    /// Linux nf_tables TCP transparent redirect to a local listener.
+    pub auto_redirect: bool,
+    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
+    pub include_interface: Vec<String>,
+    /// Interfaces whose traffic stays out of the TUN.
+    pub exclude_interface: Vec<String>,
+    /// UIDs excluded from auto-route and auto-redirect.
+    pub exclude_uid: Vec<u32>,
+    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
+    pub exclude_uid_range: Vec<String>,
+    /// `SO_MARK` of the sockets of this program, which keeps them out of the TUN.
+    pub routing_mark: u32,
+    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
+    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
+    pub auto_redirect_input_mark: u32,
+}
+
+impl Default for LinuxOptions {
+    fn default() -> Self {
+        Self {
+            route_mode: RouteMode::Black,
+            auto_redirect: false,
+            include_interface: Vec::new(),
+            exclude_interface: Vec::new(),
+            exclude_uid: Vec::new(),
+            exclude_uid_range: Vec::new(),
+            routing_mark: 2026,
+            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -132,30 +169,16 @@ pub struct Config {
     pub addresses: Vec<String>,
     #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
-    pub route_mode: RouteMode,
-    /// Linux nf_tables TCP transparent redirect to a local listener.
-    #[serde(rename(deserialize = "auto-redirect"))]
-    pub auto_redirect: bool,
     /// Enforce strict TUN routing (blocks unconfigured IP family so traffic cannot leak).
     #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
     /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux only).
-    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `exclude-interface` first.
+    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `linux.exclude-interface` first.
     #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,
     pub route_exclude_address: Vec<String>,
-    /// Interfaces excluded from auto-route and auto-redirect (e.g. hotspot/tethering interfaces).
-    pub exclude_interface: Vec<String>,
-    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
-    pub include_interface: Vec<String>,
-    /// UIDs excluded from auto-route and auto-redirect.
-    pub exclude_uid: Vec<u32>,
-    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
-    pub exclude_uid_range: Vec<String>,
-    pub routing_mark: u32,
-    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
-    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
-    pub auto_redirect_input_mark: u32,
+    /// Options that only Linux and Android have. Other systems ignore them.
+    pub linux: LinuxOptions,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_descriptor: Option<i32>,
@@ -236,12 +259,15 @@ impl Config {
     }
 
     pub fn with_include_interface(mut self, interfaces: Vec<String>) -> Self {
-        self.include_interface = interfaces;
+        self.linux.include_interface = interfaces;
         self
     }
 
     fn validate_route_mode(&self) -> Result<()> {
-        let mode = match self.route_mode {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return Ok(());
+        }
+        let mode = match self.linux.route_mode {
             RouteMode::Black => return Ok(()),
             RouteMode::White => "white",
             RouteMode::ContraTun => "contra-tun",
@@ -249,9 +275,12 @@ impl Config {
         };
         anyhow::ensure!(
             cfg!(target_os = "linux"),
-            "route-mode {mode} requires Linux"
+            "linux.route-mode {mode} requires Linux"
         );
-        anyhow::ensure!(self.auto_route, "route-mode {mode} requires auto-route");
+        anyhow::ensure!(
+            self.auto_route,
+            "linux.route-mode {mode} requires auto-route"
+        );
         Ok(())
     }
 
@@ -456,17 +485,10 @@ impl Default for Config {
             mtu: stack::DEFAULT_MTU,
             addresses: default_addresses(ipv6_available()),
             auto_route: false,
-            route_mode: RouteMode::Black,
-            auto_redirect: false,
             strict_route: false,
             auto_route_lan: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
-            include_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
-            routing_mark: 2026,
-            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+            linux: LinuxOptions::default(),
             file_descriptor: None,
             endpoint_independent_nat: false,
             forward_icmp: ForwardIcmp::default(),
@@ -504,15 +526,15 @@ fn prepare_linux_device(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
-    if config.auto_route || config.auto_redirect {
+    if config.auto_route || config.linux.auto_redirect {
         anyhow::ensure!(
-            calibox_transport::net::routing_mark() == config.routing_mark,
+            calibox_transport::net::routing_mark() == config.linux.routing_mark,
             "missing egress routing mark"
         );
     }
     #[cfg(target_os = "linux")]
     let device = {
-        let all = config.route_mode == RouteMode::AllTun;
+        let all = config.linux.route_mode == RouteMode::AllTun;
         alltun::Device {
             inner: device,
             forwarder: all.then(|| alltun::Forwarder::open(&config)).transpose()?,
@@ -526,7 +548,7 @@ fn prepare_linux_device(
         stack = ?config.stack,
         auto_route = config.auto_route,
         auto_redirect = redirect.is_some(),
-        route_mode = ?config.route_mode,
+        route_mode = ?config.linux.route_mode,
         strict_route = config.strict_route,
         auto_route_lan = config.auto_route_lan,
         endpoint_independent_nat = config.endpoint_independent_nat,

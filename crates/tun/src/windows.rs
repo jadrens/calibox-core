@@ -381,19 +381,8 @@ impl PacketDevice for &Device {
 
 pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     ensure!(
-        !config.auto_redirect,
-        "auto-redirect is supported only on Linux"
-    );
-    ensure!(
         !config.auto_route_lan,
         "auto-route-lan is supported only on Linux"
-    );
-    ensure!(
-        config.exclude_interface.is_empty()
-            && config.include_interface.is_empty()
-            && config.exclude_uid.is_empty()
-            && config.exclude_uid_range.is_empty(),
-        "exclude-interface, include-interface and exclude-uid are supported only on Linux"
     );
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
@@ -1241,13 +1230,6 @@ mod tests {
                 ..Config::default()
             };
             assert!(validate(&host_cfg).is_ok(), "{stack:?} host prefix");
-
-            let redirect_cfg = Config {
-                stack,
-                auto_redirect: true,
-                ..Config::default()
-            };
-            assert!(validate(&redirect_cfg).is_err(), "{stack:?} auto-redirect");
         }
 
         for stack in [Stack::Mixed, Stack::System] {

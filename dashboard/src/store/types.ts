@@ -38,12 +38,20 @@ export type ClashTunConfig = {
   'auto-route'?: boolean;
   'auto-detect-interface'?: boolean;
   'strict-route'?: boolean;
-  'auto-redirect'?: boolean;
   'forward-icmp'?: string;
   'endpoint-independent-nat'?: boolean;
   addresses?: string[];
   mtu?: number;
-  'routing-mark'?: number;
+  linux?: {
+    'route-mode'?: 'black' | 'white' | 'contra-tun' | 'all-tun';
+    'auto-redirect'?: boolean;
+    'include-interface'?: string[];
+    'exclude-interface'?: string[];
+    'exclude-uid'?: number[];
+    'exclude-uid-range'?: string[];
+    'routing-mark'?: number;
+    'auto-redirect-input-mark'?: number;
+  };
   'max-tcp-sessions'?: number;
   'max-udp-sessions'?: number;
 };

@@ -25,7 +25,7 @@ The runtime follows these rules:
 - `dialer-proxy` chains have at most `16` nodes. They are read from snapshots, without a lock. A reload only reuses nodes whose chain did not change.
 - On Unix, `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` (`WSAEMFILE`/`WSAENOBUFS` on Windows) pause new inbound and outbound connections for 250 ms. Existing connections keep running.
 - On Linux, plain `DIRECT` TCP and suitable DirTLS connections are forwarded with `splice(2)`, without copying the data.
-- With TUN `auto-route` or `auto-redirect`, Linux/Android sockets carry mark `2026` (`routing-mark`), and Windows sockets bind to the physical default egress interface (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`), so core traffic does not enter the TUN again.
+- With TUN `auto-route` or `linux.auto-redirect`, Linux/Android sockets carry mark `2026` (`routing-mark`), and Windows sockets bind to the physical default egress interface (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`), so core traffic does not enter the TUN again.
 
 ## Adding a Protocol
 
@@ -47,7 +47,7 @@ A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARR
 | Ports `< 1024` | `CAP_NET_BIND_SERVICE` |
 | `interface-name` (`SO_BINDTODEVICE`) | `CAP_NET_RAW` |
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
-| `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp` in `tun` mode | `CAP_NET_ADMIN` |
+| `proxy.tun` device / `auto-route` / `linux.auto-redirect` / `tproxy` / `adtp-ftcp` in `tun` mode | `CAP_NET_ADMIN` |
 | `adtp-ftcp` in `driver` mode (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
 | `adtp-ftcp` in `raw` mode (raw sockets + `nf_tables`) | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
@@ -90,7 +90,7 @@ WantedBy=multi-user.target
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-driver) | Administrator, plus WinDivert or `ftcp-win.sys` in the directory of `calibox-core.exe` |
 | [`syn-bait`](/docs/config/outbounds/direct-lab/#syn-bait) of `direct-lab` | Administrator, plus WinDivert in the directory of `calibox-core.exe` |
 | [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) of outbounds | Administrator, plus `tcp-cc-win.sys` in the directory of `calibox-core.exe` |
-| `tcp-congestion` of inbounds, `tproxy`, `auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` |
+| `tcp-congestion` of inbounds, `tproxy`, `linux.auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` |
 
 Windows Service (SCM) example:
 

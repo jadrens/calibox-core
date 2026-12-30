@@ -21,7 +21,6 @@ const MAX_PROFILE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_VPN_IPV4: &str = "172.19.0.1/30";
 const DEFAULT_VPN_IPV6: &str = "fdfe:dcba:9876::1/126";
 const DEFAULT_MTU: u16 = 1500;
-const DEFAULT_ROUTING_MARK: u32 = 2026;
 const DEFAULT_CONTROLLER: &str = "127.0.0.1:9090";
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -2070,7 +2069,6 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
         tun.insert("mtu".to_owned(), json!(DEFAULT_MTU));
         tun.insert("addresses".to_owned(), Value::Array(addresses));
         tun.insert("auto-route".to_owned(), json!(false));
-        tun.insert("auto-redirect".to_owned(), json!(false));
         tun.insert("strict-route".to_owned(), json!(false));
         tun.insert("auto-route-lan".to_owned(), json!(false));
         for key in [
@@ -2121,7 +2119,6 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
         insert_missing(&mut tun, "stack", json!("mixed"));
     }
     insert_missing(&mut tun, "auto-route", json!(true));
-    insert_missing(&mut tun, "routing-mark", json!(DEFAULT_ROUTING_MARK));
     if !opts.ipv6 {
         if let Some(Value::Array(addrs)) = tun.get_mut("addresses") {
             addrs.retain(|v| v.as_str().is_some_and(|s| !is_ipv6_cidr(s)));
@@ -2413,7 +2410,7 @@ route:
         let root_tun = root_cfg.proxy.tun.as_ref().unwrap();
         assert_eq!(root_tun.options.stack, calibox_tun::Stack::Mixed);
         assert!(root_tun.options.auto_route);
-        assert_eq!(root_tun.options.routing_mark, 2026);
+        assert_eq!(root_tun.options.linux.routing_mark, 2026);
         assert_eq!(root_tun.options.file_descriptor, None);
 
         // Root mode explicit stack overrides default "mixed".
@@ -2629,7 +2626,7 @@ proxy:
     forward-icmp: route
     max-tcp-sessions: 4096
     max-udp-sessions: 1024
-    routing-mark: 6354
+    linux: { routing-mark: 6354 }
     addresses:
       - '172.17.20.101/24'
       - 'fd7a:3c91:8b42:1:5e83:a1ff:fe2b:90c4/64'

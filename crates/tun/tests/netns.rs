@@ -77,13 +77,15 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.1/32".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: true,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["dummy0".into()],
-        exclude_uid: vec![0],
-        exclude_uid_range: Vec::new(),
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            exclude_interface: vec!["dummy0".into()],
+            exclude_uid: vec![0],
+            routing_mark: 7001,
+            ..Default::default()
+        },
         endpoint_independent_nat: true,
         forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 4096,
@@ -149,13 +151,14 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.2/32".into()],
         auto_route: false,
-        auto_redirect: true,
         strict_route: false,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["ap0".into()],
-        exclude_uid: Vec::new(),
-        exclude_uid_range: Vec::new(),
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            exclude_interface: vec!["ap0".into()],
+            routing_mark: 7001,
+            ..Default::default()
+        },
         endpoint_independent_nat: false,
         forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 0,
@@ -289,12 +292,8 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
             mtu: 1420,
             addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
             auto_route: false,
-            auto_redirect: false,
             strict_route: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
             ..Config::default()
         };
 
@@ -439,9 +438,11 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: false,
         strict_route: false,
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            routing_mark: 7001,
+            ..Default::default()
+        },
         dns_hijack: true,
         ..Config::default()
     };
@@ -671,11 +672,14 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: false,
         auto_route_lan: true,
         route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            routing_mark: 7001,
+            ..Default::default()
+        },
         ..Config::default()
     };
 
@@ -846,9 +850,12 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
             mtu: 1420,
             addresses: vec!["172.19.0.1/32".into(), "fd00:19::1/128".into()],
             auto_route: false,
-            auto_redirect: true,
-            routing_mark: 7001,
-            auto_redirect_input_mark: 0x2023,
+            linux: calibox_tun::LinuxOptions {
+                auto_redirect: true,
+                routing_mark: 7001,
+                auto_redirect_input_mark: 0x2023,
+                ..Default::default()
+            },
             forward_icmp: ForwardIcmp::Local,
             dns_hijack: true,
             allow_lan: true,
@@ -1013,8 +1020,11 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         addresses: Vec::new(),
-        auto_redirect: true,
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            routing_mark: 7001,
+            ..Default::default()
+        },
         ..Config::default()
     };
     let task = tokio::spawn(prepare(config, "redir-tcp".into(), handler.clone()).await?);
@@ -1062,8 +1072,11 @@ async fn white_captures_physical_sources_and_keeps_exclusions() -> Result<()> {
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
-        route_mode: calibox_tun::RouteMode::White,
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            route_mode: calibox_tun::RouteMode::White,
+            routing_mark: 7001,
+            ..Default::default()
+        },
         addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
         route_exclude_address: vec!["203.0.113.0/24".into(), "2001:db8:1::/48".into()],
         ..Config::default()
@@ -1358,10 +1371,13 @@ input()
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         auto_route: true,
-        route_mode: mode,
         stack,
-        auto_redirect,
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect,
+            route_mode: mode,
+            routing_mark: 7001,
+            ..Default::default()
+        },
         addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
         ..Config::default()
     };
@@ -1474,7 +1490,10 @@ async fn default_addresses_take_ipv6_along_if_the_host_has_it() -> Result<()> {
         std::fs::write(disable, value)?;
         let config = Config {
             auto_route: true,
-            routing_mark: 7001,
+            linux: calibox_tun::LinuxOptions {
+                routing_mark: 7001,
+                ..Default::default()
+            },
             ..Config::default()
         };
         assert_eq!(config.addresses.len(), count);
