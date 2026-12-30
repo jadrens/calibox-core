@@ -493,6 +493,8 @@ impl FecEncoder {
     }
 }
 
+const MAX_REDUNDANCY: u16 = 20_000;
+
 /// Repairs per 10000 packets with datagrams that are sent every `gap`, so that at most a share of
 /// `risk` of them comes neither by itself nor by a repair soon after.
 pub fn datagram_redundancy(
@@ -505,14 +507,169 @@ pub fn datagram_redundancy(
     /// Wait for a repair if as many get lost as may fail. The rarer the loss, the longer the
     /// wait may be, and the more packets share a repair.
     const WAIT: f64 = 0.01;
-    const MAX: usize = 20_000;
     // Far less than it takes to send it again.
     let wait = (WAIT * risk / loss.rate()).min(rtt.as_secs_f64() / 4.0);
     let packets = (wait / gap.as_secs_f64().max(1e-6)).round() as usize;
     let packets = packets.clamp(1, usize::from(max_window));
     // Even without a loss so far, the first one should not take another round trip.
     let repairs = (pieces_to_send(packets, 0, loss.rate(), risk) - packets).max(1);
-    (repairs * 10_000 / packets).min(MAX) as u16
+    (repairs * 10_000 / packets).min(usize::from(MAX_REDUNDANCY)) as u16
+}
+
+/// Packets that arrived or got lost.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tally {
+    arrived: u32,
+    lost: u32,
+}
+
+impl Tally {
+    fn add(&mut self, lost: bool) {
+        self.arrived += u32::from(!lost);
+        self.lost += u32::from(lost);
+    }
+
+    fn packets(self) -> f64 {
+        f64::from(self.arrived + self.lost)
+    }
+
+    fn share_lost(self) -> f64 {
+        f64::from(self.lost) / self.packets().max(1.0)
+    }
+}
+
+/// Keeps the repairs for datagrams from filling the path. When packets get lost while there is a
+/// queue, it tries with hardly any repairs. If that does not help, the path loses them by itself.
+/// If it does, repairs only get as much room as they leave without a queue.
+#[derive(Debug)]
+pub struct RepairLimit {
+    state: LimitState,
+    limit: u16,
+    /// When the state was entered or the limit last cut.
+    since: Instant,
+    /// Packets sent since then.
+    now: Tally,
+    /// Packets that were under way when the trial began, with all their repairs.
+    before: Tally,
+    /// When the limit may change again, or the next trial may start.
+    next: Instant,
+    /// Pause after a trial that did not help.
+    pause: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitState {
+    Open,
+    Trial,
+    Limited,
+}
+
+impl RepairLimit {
+    const LEAST: u16 = 100;
+    const STEP: u16 = 100;
+    /// Fewer losses do no harm.
+    const LOSS: f64 = 0.02;
+    /// A full queue may take that long to have room for a burst again, or ten round trips.
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            state: LimitState::Open,
+            limit: u16::MAX,
+            since: now,
+            now: Tally::default(),
+            before: Tally::default(),
+            next: now,
+            pause: Duration::from_secs(10),
+        }
+    }
+
+    pub fn get(&self) -> u16 {
+        self.limit
+    }
+
+    fn enter(&mut self, state: LimitState, limit: u16, now: Instant) {
+        self.state = state;
+        self.limit = limit;
+        self.since = now;
+        self.now = Tally::default();
+    }
+
+    fn open(&mut self, now: Instant) {
+        self.enter(LimitState::Open, u16::MAX, now);
+        self.next = now + self.pause;
+        self.pause = (self.pause * 2).min(Duration::from_secs(60));
+    }
+
+    /// `arrived` and `lost` tell when these packets were sent. With a `backlog`, datagrams wait
+    /// here because no more can be sent, and would take the place of any repair.
+    pub fn on_ack(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        queued: bool,
+        backlog: bool,
+        arrived: &[Instant],
+        lost: &[Instant],
+    ) {
+        for (sent, lost) in [(arrived, false), (lost, true)] {
+            for at in sent {
+                if *at >= self.since {
+                    self.now.add(lost);
+                } else if self.state == LimitState::Trial {
+                    self.before.add(lost);
+                }
+            }
+        }
+        let before = self.before.share_lost();
+        // Enough to tell whether as many get lost as before.
+        let settled = self.now.packets() >= (6.0 / before.max(Self::LOSS)).max(32.0);
+        let patience = Self::PATIENCE.max(rtt * 10);
+        let helped = self.now.share_lost() < before / 2.0;
+        match self.state {
+            LimitState::Open => {
+                let share = self.now.share_lost();
+                if queued && self.now.packets() >= 16.0 && share >= Self::LOSS && now >= self.next {
+                    self.before = Tally::default();
+                    self.enter(LimitState::Trial, Self::LEAST, now);
+                } else if self.now.packets() >= 256.0 {
+                    self.now.arrived /= 2;
+                    self.now.lost /= 2;
+                }
+            }
+            LimitState::Trial if settled => {
+                if helped || backlog {
+                    self.next = now;
+                    self.enter(LimitState::Limited, Self::LEAST, now);
+                } else if now - self.since >= patience {
+                    self.open(now);
+                } else {
+                    self.now = Tally::default();
+                }
+            }
+            LimitState::Trial => {}
+            LimitState::Limited if now >= self.next => {
+                self.next = now + rtt.max(Duration::from_millis(20));
+                let too_much = queued || backlog || (settled && !helped);
+                if too_much && self.limit > Self::LEAST {
+                    let limit = (self.limit / 2).max(Self::LEAST);
+                    self.enter(LimitState::Limited, limit, now);
+                } else if too_much {
+                    if settled && !helped && !backlog && now - self.since >= patience {
+                        self.open(now);
+                    }
+                } else if self.limit + Self::STEP >= MAX_REDUNDANCY {
+                    self.enter(LimitState::Open, u16::MAX, now);
+                } else {
+                    self.limit += Self::STEP;
+                }
+                if settled {
+                    self.now = Tally::default();
+                }
+            }
+            LimitState::Limited => {}
+        }
+    }
 }
 
 const KNOWN_RING_LEN: usize = 256;

@@ -19,6 +19,9 @@ use super::super::types::InboundPkt;
 use super::ConnDriver;
 use super::paths::Link;
 
+/// Datagrams that wait longer are not just held up between two packets.
+const MIN_BACKLOG: Duration = Duration::from_millis(50);
+
 impl ConnDriver {
     pub(super) async fn on_raw_packet(&mut self, inbound: InboundPkt) {
         let InboundPkt { local_id, src, pkt } = inbound;
@@ -521,6 +524,7 @@ impl ConnDriver {
                 rate,
                 fec_enc,
                 stripes_tx,
+                repair_limit,
                 ..
             } => {
                 rate.on_ack(&Ack {
@@ -542,6 +546,16 @@ impl ConnDriver {
                 fec_enc.set_span(Duration::from_micros(
                     (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
                 ));
+                // A stream fills the path by itself, and slows down for the repairs.
+                let queued = rate.queued() && !self.mux.has_sendable_data(0);
+                repair_limit.on_ack(
+                    now,
+                    rate.min_rtt(),
+                    queued,
+                    self.datagram_queue.waiting(now) > rate.min_rtt().max(MIN_BACKLOG),
+                    &outcome.arrived_sent_at,
+                    &lost_sent_at,
+                );
                 if fec_enc.window_len() > 0 {
                     self.path.ctrl.update_redundancy();
                 }

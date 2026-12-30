@@ -285,6 +285,12 @@ impl RateController {
         measured.max(self.first_arrived).min(self.bw_now)
     }
 
+    /// Chance and short bursts delay some packets, a queue delays all.
+    pub fn queued(&self) -> bool {
+        let empty = self.min_rtt + queue_delay(self.min_rtt);
+        self.rtts.len() == RTTS && self.rtts.iter().all(|&r| r > empty)
+    }
+
     /// Share of the packets that get lost however little is sent.
     pub fn path_loss(&self) -> f64 {
         // More than half of it lost is no path to push harder.
@@ -379,8 +385,7 @@ impl RateController {
             let least = self.round_rtt[0].map_or(rtt, |r| r.min(rtt));
             self.round_rtt[0] = Some(least);
         }
-        // Chance and short bursts delay some packets, a queue delays all.
-        let queued = self.rtts.len() == RTTS && self.rtts.iter().all(|&r| r > ack.min_rtt + queue);
+        let queued = self.queued();
         self.round_queued |= queued;
         if self.state == State::Startup && queued && !ack.sample.is_app_limited {
             // What arrives now is what the path carries, and the burst was only part of it.
