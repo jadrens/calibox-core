@@ -472,17 +472,26 @@ impl Path {
             ModeController::Fec {
                 fec_enc: new_enc,
                 fec_dec: new_dec,
+                stripes_tx: new_tx,
+                stripes_rx: new_rx,
                 last_redundancy_bps,
                 ..
             },
             ModeController::Fec {
-                fec_enc, fec_dec, ..
+                fec_enc,
+                fec_dec,
+                stripes_tx,
+                stripes_rx,
+                ..
             },
         ) = (&mut fresh, &mut self.ctrl)
         {
             std::mem::swap(new_enc, fec_enc);
             std::mem::swap(new_dec, fec_dec);
+            std::mem::swap(new_tx, stripes_tx);
+            std::mem::swap(new_rx, stripes_rx);
             new_enc.set_redundancy(*last_redundancy_bps);
+            new_tx.reset_route();
         }
         self.ctrl = fresh;
         self.arq.reset_route();

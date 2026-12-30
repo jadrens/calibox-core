@@ -153,6 +153,15 @@ impl StripeSender {
         self.size = packets.clamp(1, MAX_STRIPE);
     }
 
+    /// Forget the loss and stripe size learned on a route that died. Stripe numbers go on.
+    pub fn reset_route(&mut self) {
+        self.size = MAX_STRIPE;
+        self.loss = Loss::default();
+        for stripe in self.stripes.iter_mut().flatten() {
+            stripe.owed = None;
+        }
+    }
+
     fn get(&mut self, stripe: u64) -> Option<&mut Sending> {
         let index = usize::try_from(stripe.checked_sub(self.first)?).ok()?;
         self.stripes.get_mut(index)?.as_mut()
