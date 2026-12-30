@@ -13,7 +13,10 @@ use hickory_proto::{
 use serde_json::{Value, json};
 use std::{
     net::{SocketAddr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -199,13 +202,23 @@ fn serve(addr: SocketAddr, config: &Value, internet: Arc<Internet>) -> JoinHandl
     tokio::spawn(service.unwrap())
 }
 
+/// The server binds this address later, and some tests bind it twice. The system never gives a
+/// port from this range to another socket on its own.
+async fn server_addr() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = std::process::id() as u16 % 10_000;
+    loop {
+        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if UdpSocket::bind(addr).await.is_ok() {
+            return addr;
+        }
+    }
+}
+
 impl Setup {
     async fn new() -> Self {
-        let addr = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let addr = server_addr().await;
         let ((server_key, server_public), (client_key, client_public)) = (key_pair(), key_pair());
         let shared = STANDARD.encode(rand::random::<[u8; 32]>());
         let server = json!({
