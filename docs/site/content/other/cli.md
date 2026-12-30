@@ -8,10 +8,11 @@ sidebar_position: 1
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
+calibox-core add-nodes [options] <config> [links]
 calibox-core keygen [sudoku|reality|wireguard] [options]
 ```
 
-不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．`convert` 见[转换配置](#zhuan-huan-pei-zhi)，`keygen` 见[生成密钥](#sheng-cheng-mi-yao)．
+不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．`convert` 见[转换配置](#zhuan-huan-pei-zhi)，`add-nodes` 见[添加节点](#tian-jia-jie-dian)，`keygen` 见[生成密钥](#sheng-cheng-mi-yao)．
 
 ## 选项
 
@@ -83,7 +84,7 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
+转换 Clash（Mihomo）、Xray 或 sing-box 配置，或每行一个的[分享链接](#tian-jia-jie-dian)，自动识别格式．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
 
 | 选项 | 说明 |
 | --- | --- |
@@ -118,6 +119,26 @@ calibox-core convert --in-place config.yaml
 内联 PEM 证书与私钥（`ca`、`client-cert`、`client-key`、`certs[].cert` / `key`、`ws-plug-v2ray` 中的内联 PEM）、WireGuard 与 REALITY 的内联 `private-key` / `public-key`、`dns.hosts.entries` 内联映射以及 `ebpf-object: built-in` 均保留不变．直接使用 `-c` 运行或 `--check` 校验本地配置文件不会执行上述转换清理；不含上述条目的原生 YAML 通过 `convert` 更新版本时仍原样保留注释．
 
 略过或去除的内容在 stderr 中以 `warning:` 行列出．没有剩下任何支持的节点时，不会写出结果，退出码为 `1`．
+
+## 添加节点
+
+```sh
+calibox-core add-nodes config.yaml links.txt
+```
+
+把分享链接中的节点加入 calibox-core 或 Clash 配置．链接每行一个，省略第二个文件或写 `-` 时读取标准输入．支持 `vless://`、`hysteria2://`、`hy2://`、`tuic://`、`anytls://`、`ss://`、`naive+https://`、`naive+quic://`、`sudoku://` 和 `tsubasa://`．
+
+节点会加到最后一条规则所指的 `select` 组末尾；该规则指向的不是 `select` 组时，加到第一个 `select` 组．组的默认选择不变．重名的节点会加上编号，例如 `edge 2`．
+
+> 注意：文件会整个重写，**其中的注释会丢失**．各项的顺序和值不变．旧版本的 calibox-core 配置会同时更新到当前[版本](/docs/config/overview/)．Xray 和 sing-box 配置会变为 Clash 配置．
+
+| 选项 | 说明 |
+| --- | --- |
+| `-o`、`--output <path>` | 写入另一个文件，原配置不变． |
+| `--json` | 以 JSON 格式输出节点名、所在组和告警． |
+| `-h`、`--help` | 输出用法后退出． |
+
+无法使用的链接会略过，并在 stderr 中以 `warning:` 行列出．没有可用的节点，或节点未通过校验时，不改动文件，退出码为 `1`．
 
 ## 生成密钥
 

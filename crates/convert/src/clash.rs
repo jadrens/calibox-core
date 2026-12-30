@@ -758,6 +758,22 @@ fn convert_proxies(
     (out, meta)
 }
 
+/// Converts Clash proxies to calibox-core outbounds and leaves out what is not supported.
+pub fn convert_outbounds(proxies: &Value, warnings: &Warnings) -> Vec<Value> {
+    convert_proxies(Some(proxies), warnings).0
+}
+
+pub(crate) fn proxy_is_usable(proxy: &Map<String, Value>, warnings: &Warnings) -> bool {
+    let text = |key: &str| proxy.get(key).and_then(Value::as_str).unwrap_or_default();
+    let before = warnings.0.borrow().len();
+    let usable = !matches!(text("name"), "DIRECT" | "REJECT")
+        && convert_one_proxy(text("name"), text("type"), proxy, warnings).is_some();
+    if !usable && warnings.0.borrow().len() == before {
+        warnings.push(format!("proxy {:?} skipped: incomplete", text("name")));
+    }
+    usable
+}
+
 fn normalize_proxy_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hy2" => "hysteria2".to_owned(),
@@ -854,6 +870,7 @@ fn convert_one_proxy(
         "anytls" => convert_anytls_proxy(name, src, warnings),
         "naive" => convert_naive_proxy(name, src, warnings),
         "sudoku" => convert_sudoku_proxy(name, src, warnings),
+        "tsubasa" => convert_tsubasa_proxy(name, src),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
         _ => {
@@ -863,6 +880,36 @@ fn convert_one_proxy(
             None
         }
     }
+}
+
+/// Clash has no such type, so the options are those of calibox-core.
+fn convert_tsubasa_proxy(name: &str, src: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut dst = Map::new();
+    for key in [
+        "server",
+        "port",
+        "password",
+        "transport",
+        "obfs",
+        "obfs-prefix",
+        "look",
+        "look-name",
+        "hello",
+        "pq",
+        "mtu",
+        "window",
+        "policy",
+    ] {
+        if let Some(value) = src.get(key) {
+            dst.insert(key.to_owned(), value.clone());
+        }
+    }
+    let complete = ["server", "port", "password"]
+        .iter()
+        .all(|key| dst.contains_key(*key));
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("tsubasa"));
+    complete.then_some(dst)
 }
 
 fn convert_vless_proxy(

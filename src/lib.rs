@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod accounting;
+pub mod add_nodes_cli;
 #[cfg(unix)]
 mod android_bridge;
 mod capture;
