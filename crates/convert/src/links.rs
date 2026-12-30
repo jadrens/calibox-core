@@ -200,6 +200,27 @@ fn port_number(text: &str) -> Result<u16> {
     }
 }
 
+/// The ports of a list such as `443,8443-8445`, each once; 64 at most, as the
+/// core allows.
+fn port_list(text: &str) -> Result<Vec<u16>> {
+    let mut ports = Vec::new();
+    for item in text.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        for port in port_number(first.trim())?..=port_number(last.trim())? {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+            if ports.len() > 64 {
+                bail!("more than 64 ports");
+            }
+        }
+    }
+    if ports.is_empty() {
+        bail!("missing or invalid port");
+    }
+    Ok(ports)
+}
+
 fn parse_link(scheme: &str, rest: &str, label: &str) -> Result<Object> {
     if UNSUPPORTED.contains(&scheme) {
         bail!("calibox-core does not support {scheme}");
@@ -458,6 +479,20 @@ fn tsubasa(link: &Link, proxy: &mut Object) -> Result<()> {
     }
     if let Some(mtu) = link.get(&["mtu"]).and_then(|v| v.parse::<u64>().ok()) {
         proxy.insert("mtu".to_owned(), json!(mtu));
+    }
+    // The server's UDP ports that the session goes to, whichever the link names.
+    if let Some(ports) = link.get(&["ports"]) {
+        let ports = port_list(ports)?;
+        let host = if link.host.contains(':') {
+            format!("[{}]", link.host.trim_matches(['[', ']']))
+        } else {
+            link.host.clone()
+        };
+        let others: Vec<_> = ports[1..].iter().map(|p| format!("{host}:{p}")).collect();
+        proxy.insert("port".to_owned(), json!(ports[0]));
+        if !others.is_empty() {
+            proxy.insert("servers".to_owned(), json!(others));
+        }
     }
     Ok(())
 }

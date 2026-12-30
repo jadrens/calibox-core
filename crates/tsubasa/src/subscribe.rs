@@ -180,11 +180,6 @@ pub fn parse_link(uri: &str) -> Result<LinkConfig> {
 
     if !cfg.look.is_empty() {
         ensure!(
-            !cfg.look_name.is_empty(),
-            "subscribe: look={} needs sni/look-name",
-            cfg.look
-        );
-        ensure!(
             !cfg.obfs,
             "subscribe: look={} takes the obfuscation's place; link has both",
             cfg.look
@@ -454,7 +449,9 @@ mod tests {
         assert!(
             parse_link("tsubasa://pw@1.2.3.4:443?obfs=tls&look=quic&sni=cdn.example.com").is_err()
         );
-        // look=quic without sni/look-name is rejected.
-        assert!(parse_link("tsubasa://pw@1.2.3.4:443?look=quic").is_err());
+        // Without a name in the link the client picks a site itself.
+        let unnamed = parse_link("tsubasa://pw@1.2.3.4:443?look=quic").unwrap();
+        assert_eq!(unnamed.look, "quic");
+        assert!(unnamed.look_name.is_empty());
     }
 }

@@ -49,6 +49,9 @@ const PACING_QUANTUM: Duration = Duration::from_millis(1);
 const MIN_PACKET_BYTES: usize = 256;
 const NO_PACKET_POLL: Duration = Duration::from_millis(20);
 const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+/// The least of the send buffer that a stream with something to send may use.
+const LEAST_SEND_SHARE: usize = 32 << 10;
+const KEPT_GONE: usize = 1024;
 const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_STREAMS: usize = 1024;
 const ACCEPT_QUEUE_CAP: usize = 64;
@@ -152,6 +155,8 @@ struct SharedState {
     snap: Stats,
     conn_consumed_base: u64,
     forgotten: HashMap<u64, GoneStream>,
+    /// The numbers in `forgotten`, the oldest first.
+    gone_order: VecDeque<u64>,
 }
 
 struct Inbox {
@@ -220,6 +225,8 @@ pub struct StreamConn {
     inbox_notify: Notify,
     wake_notify: Notify,
     ping_flag: AtomicBool,
+    /// What is on its way will not arrive (`astray`).
+    astray_flag: AtomicBool,
     closed_flag: AtomicBool,
     closed_notify: Notify,
     dg_wait: AtomicBool,
@@ -248,11 +255,13 @@ impl StreamConn {
                 snap: Stats::default(),
                 conn_consumed_base: 0,
                 forgotten: HashMap::new(),
+                gone_order: VecDeque::new(),
             }),
             inbox: Mutex::new(Inbox::new(spare_limit.max(64))),
             inbox_notify: Notify::new(),
             wake_notify: Notify::new(),
             ping_flag: AtomicBool::new(false),
+            astray_flag: AtomicBool::new(false),
             closed_flag: AtomicBool::new(false),
             closed_notify: Notify::new(),
             dg_wait: AtomicBool::new(false),
@@ -370,6 +379,13 @@ impl StreamConn {
         self.wake_notify.notify_one();
     }
 
+    /// Is `ping` where what this end has on its way will not arrive, as the path that it
+    /// went by is gone: it is sent again at once.
+    pub fn astray(&self) {
+        self.astray_flag.store(true, Ordering::Release);
+        self.ping();
+    }
+
     /// Returns the maximum payload size allowed for a single datagram.
     pub fn max_datagram(&self) -> usize {
         (self.cfg.max_packet)().saturating_sub(DATAGRAM_OVERHEAD)
@@ -410,6 +426,8 @@ struct Driver {
     pn: u64,
     unacked: VecDeque<SentPacket>,
     listed: usize,
+    /// Nothing numbered below this is on its way any more (`flight_gone`).
+    gone_below: u64,
 
     path: Arc<cc::Estimator>,
     pv: cc::View,
@@ -433,6 +451,8 @@ struct Driver {
     ack_now: bool,
 
     conn_peer_max: u64,
+    /// What each stream may hold unsent now.
+    send_share: usize,
     peer_window: u64,
     conn_told: bool,
     windows_due: bool,
@@ -546,6 +566,9 @@ async fn run_driver(conn: Arc<StreamConn>) {
         }
         let now = Instant::now();
         driver.look();
+        if conn.astray_flag.swap(false, Ordering::AcqRel) {
+            driver.flight_gone(now);
+        }
         driver.on_timers(now);
         if conn.closed_flag.load(Ordering::Acquire) {
             break;
@@ -581,11 +604,13 @@ impl Driver {
         let spare_limit = ((conn.cfg.conn_window / (8 * 1400)) as usize).max(64);
         let ack_delay = conn.cfg.max_ack_delay;
         let conn_recv_max = conn.cfg.conn_window;
+        let send_share = conn.cfg.send_buffer;
         Self {
             conn,
             pn: 0,
             unacked: VecDeque::new(),
             listed: 0,
+            gone_below: 0,
             path,
             pv,
             fated,
@@ -606,6 +631,7 @@ impl Driver {
             ack_due: None,
             ack_now: false,
             conn_peer_max: DEFAULT_CONN_WINDOW,
+            send_share,
             peer_window: DEFAULT_STREAM_WINDOW,
             conn_told: false,
             windows_due,
@@ -1184,6 +1210,30 @@ impl Driver {
         }
     }
 
+    /// Gives up what is on its way: it is made good on the path that there is now.
+    fn flight_gone(&mut self, now: Instant) {
+        self.gone_below = self.pn + 1;
+        self.pto_count = 0;
+        if let Some(open) = self.open {
+            self.stripe_close(open, now, 0.0);
+        }
+        let mut firsts = Vec::new();
+        for s in self.stripes.iter_mut().filter(|s| !s.done) {
+            s.fly = 0;
+            s.rep_fly = 0;
+            firsts.push(s.first);
+        }
+        for first in firsts {
+            self.touch(first);
+        }
+        self.stripes_review(now);
+    }
+
+    /// The number below which the far end waits for nothing more.
+    fn passed(&self) -> u64 {
+        self.far.settled.max(self.gone_below)
+    }
+
     // ---- tally handling ----
 
     fn recv_next(&mut self) -> u64 {
@@ -1257,9 +1307,10 @@ impl Driver {
     }
 
     fn settle_unacked(&mut self, t: &Tally) {
+        let below = self.passed().max(t.next); // below next all has arrived
         let mut sent = 0usize;
         while let Some(p) = self.unacked.front() {
-            if p.pn >= t.settled {
+            if p.pn >= below {
                 break;
             }
             sent += p.size;
@@ -1271,7 +1322,8 @@ impl Driver {
     fn stripes_held(&mut self, t: &Tally, now: Instant) {
         let mut named_idx = 0usize;
         let last = t.stripes.last().map_or(0, |s| s.first);
-        let limit = t.settled.max(t.next);
+        let passed = self.passed();
+        let limit = passed.max(t.next);
 
         let mut acked_frames = Vec::new();
         let mut touched_firsts = Vec::new();
@@ -1329,11 +1381,11 @@ impl Driver {
                             }
                         }
                     }
-                    s.fly = s.members.len() - s.members.partition_point(|m| m.pn < t.settled);
-                    s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < t.settled);
+                    s.fly = s.members.len() - s.members.partition_point(|m| m.pn < passed);
+                    s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < passed);
                     touched_firsts.push(s.first);
                 }
-            } else if s.first < t.settled && (!t.more || s.first < last) {
+            } else if s.first < passed && (!t.more || s.first < last) {
                 let below = s.members.partition_point(|m| m.pn < t.next);
                 s.got = below.min(s.k);
                 s.rep_got = 0;
@@ -1345,8 +1397,8 @@ impl Driver {
                         }
                     }
                 }
-                s.fly = s.members.len() - s.members.partition_point(|m| m.pn < t.settled);
-                s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < t.settled);
+                s.fly = s.members.len() - s.members.partition_point(|m| m.pn < passed);
+                s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < passed);
                 touched_firsts.push(s.first);
             }
         }
@@ -2181,14 +2233,18 @@ impl Driver {
             { self.conn.shared.lock().streams.values().cloned().collect() };
         let mut consumed = 0u64;
         let mut resets = Vec::new();
+        let mut filling = 0usize;
+        let share = self.send_share;
         for s in &streams {
             let mut st = s.state.lock();
+            st.send_buffer = share;
             if st.want_reset && !st.reset_sent {
                 resets.push((Arc::clone(s), st.reset_code));
             }
             consumed += st.consumed;
             if !st.reset_sent && !st.reset_recv {
                 self.backlog += st.fin_off().saturating_sub(st.send_next);
+                filling += usize::from(!st.send_q.is_empty());
             }
             st.reader_pace(now, rtt);
             st.step = renew;
@@ -2211,6 +2267,7 @@ impl Driver {
                 });
             }
         }
+        self.send_share = share_of(self.conn.cfg.send_buffer, filling);
         for (s, code) in resets {
             self.reset_stream(&s, code);
         }
@@ -2727,10 +2784,21 @@ impl Driver {
             sh.conn_consumed_base += consumed;
             sh.streams.remove(&id);
             sh.forgotten.insert(id, GoneStream { at: now, high });
+            sh.gone_order.push_back(id);
         }
-        if sh.forgotten.len() > 1024 {
-            sh.forgotten
-                .retain(|_, g| now.saturating_duration_since(g.at) < Duration::from_secs(60));
+        // The last ones stay however long: what opens one of them can still be
+        // rebuilt when a line that was cut for minutes is back.
+        while sh.gone_order.len() > KEPT_GONE {
+            let id = sh.gone_order[0];
+            if sh
+                .forgotten
+                .get(&id)
+                .is_some_and(|g| now.saturating_duration_since(g.at) < Duration::from_secs(60))
+            {
+                break;
+            }
+            sh.forgotten.remove(&id);
+            sh.gone_order.pop_front();
         }
     }
 
@@ -2750,6 +2818,12 @@ impl Driver {
             self.conn_recvd += delta;
         }
     }
+}
+
+/// What each of `filling` streams may hold unsent of the connection's `buffer`. By
+/// stream alone, many downloads of one client would take many times the buffer.
+fn share_of(buffer: usize, filling: usize) -> usize {
+    (buffer / filling.max(1)).max(LEAST_SEND_SHARE.min(buffer))
 }
 
 fn member_of(pn: u64, frames: &[Frame<'_>]) -> (u64, usize) {

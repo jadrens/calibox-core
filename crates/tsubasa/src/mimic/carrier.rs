@@ -28,7 +28,7 @@ use crate::mimic::quic::{
     append_ack_ranges, append_crypto_frame, assemble_client_initial_with_front, conn_id_for,
     derive_initial_secrets, draw_front, handshake_header_len, handshake_hp,
     initial_header_overhead, initial_packet, long_header_cids, open_handshake_packet, parse_frames,
-    parse_handshake_header, parse_initial_header, seal_handshake_packet,
+    parse_handshake_header, parse_initial_header, read_varint, seal_handshake_packet,
 };
 use crate::pq::{self, HybridAccept, HybridInit, HybridInitiator, HybridReply, PathJoin};
 
@@ -44,6 +44,9 @@ const HELLO_TAIL_LEN: usize = 64;
 const ACCEPTOR_MAX_FLIGHTS: usize = 1024;
 const ACCEPTOR_MAX_FLIGHTS_PER_IP: usize = 16;
 const ACCEPTOR_MAX_PACKETS: usize = 8;
+/// A client's datagrams are of 1250 bytes; longer ones than any path takes whole are
+/// not kept.
+const ACCEPTOR_MAX_DATAGRAM: usize = 1500;
 const ACCEPTOR_REMEMBER: Duration = Duration::from_secs(10);
 const ACCEPTOR_RESEND_GAP: Duration = Duration::from_millis(100);
 
@@ -70,12 +73,15 @@ fn hello_tail_mask(psk: &Psk, eph_c: &[u8; 32]) -> Result<[u8; HELLO_TAIL_LEN]> 
 
 const AMPLIFICATION_FACTOR: u64 = 3;
 const PROBE_IDLE: Duration = Duration::from_secs(30);
-const PROBE_MAX_FLOWS: usize = 1024;
+/// Flows of strangers that a server carries at once, to all sites together.
+pub const PROBE_MAX_FLOWS: usize = 1024;
 const PROBE_MAX_SHORT_FLOWS: usize = 128;
 const PROBE_MAX_FLOWS_PER_IP: usize = 16;
 const PROBE_MAX_SHORT_FLOWS_PER_IP: usize = 4;
 const PROBE_MAX_INFLIGHT_DIALS: usize = 64;
 const PROBE_MAX_HELD: usize = 64 * 1024;
+/// Room for one datagram of the site's, which has come over a path of some 1500 bytes.
+const PROBE_MAX_DATAGRAM: usize = 2048;
 const PROBE_MAX_READ_ERRORS: usize = 16;
 const MIN_VALIDATING_CID: usize = 8;
 const PROBE_MAX_CIDS: usize = 4;
@@ -733,7 +739,7 @@ impl MimicAcceptor {
             }
             f.packets_seen += 1;
             f.held.push(pkt.to_vec());
-            if f.packets_seen > ACCEPTOR_MAX_PACKETS {
+            if f.packets_seen > ACCEPTOR_MAX_PACKETS || pkt.len() > ACCEPTOR_MAX_DATAGRAM {
                 f.not_ours = true;
                 let held = std::mem::take(&mut f.held);
                 return Err(MimicError::NotOurs(held));
@@ -1020,6 +1026,8 @@ struct ProbeFlowState {
     held_bytes: usize,
     last: Instant,
     validated: bool,
+    /// The site has gone past the limit of a server that does not know the address.
+    over: bool,
     short_only: bool,
     site_cids: Vec<Vec<u8>>,
     own_cids: Vec<Vec<u8>>,
@@ -1035,6 +1043,7 @@ impl ProbeFlowState {
             held_bytes: 0,
             last: now,
             validated: false,
+            over: false,
             short_only,
             site_cids: Vec::new(),
             own_cids: Vec::new(),
@@ -1051,6 +1060,7 @@ impl ProbeFlowState {
             self.sent += n as u64;
             return true;
         }
+        self.over |= self.sent + self.held_bytes as u64 >= AMPLIFICATION_FACTOR * self.received;
         if (n as u64) <= self.room() {
             self.sent += n as u64;
             true
@@ -1062,6 +1072,12 @@ impl ProbeFlowState {
     fn on_prober_packet(&mut self, b: &[u8]) -> bool {
         if b.is_empty() {
             return false;
+        }
+        // The relay cannot tell a real Handshake packet from another. The site can, and
+        // keeps to the limit until it has one: if it has kept to it so far, its word is
+        // enough. Its connection IDs are no help where they are short.
+        if self.sent > 0 && !self.over && has_handshake(b) {
+            return true;
         }
         if (b[0] & 0x80) == 0 {
             return self
@@ -1133,6 +1149,7 @@ impl ProbeFlowState {
 }
 
 struct ProbeFlow {
+    _slot: tokio::sync::OwnedSemaphorePermit,
     upstream: Arc<UdpSocket>,
     state: Mutex<ProbeFlowState>,
     task: Mutex<Option<tokio::task::AbortHandle>>,
@@ -1146,12 +1163,45 @@ impl Drop for ProbeFlow {
     }
 }
 
+/// Reports whether a Handshake packet is among those of a datagram.
+fn has_handshake(mut b: &[u8]) -> bool {
+    loop {
+        let Some((dcid, scid)) = long_header_cids(b) else {
+            return false;
+        };
+        let kind = match u32::from_be_bytes([b[1], b[2], b[3], b[4]]) {
+            1 => (b[0] >> 4) & 3,
+            // Version 2 has the types one further on (RFC 9369).
+            0x6b33_43cf => ((b[0] >> 4) + 3) & 3,
+            _ => return false,
+        };
+        b = &b[7 + dcid.len() + scid.len()..];
+        // An Initial has a token before the length; a Retry has no length.
+        let fields = match kind {
+            2 => return true,
+            3 => return false,
+            0 => 2,
+            _ => 1,
+        };
+        for _ in 0..fields {
+            let Some((n, w)) = read_varint(b) else {
+                return false;
+            };
+            let Some(rest) = usize::try_from(n).ok().and_then(|n| b[w..].get(n..)) else {
+                return false;
+            };
+            b = rest;
+        }
+    }
+}
+
 /// Forwards non-mimic UDP datagrams to a real HTTP/3 `look_site` with a strict
 /// 3× RFC 9000 §8.1 anti-amplification budget per unvalidated client address.
 pub struct ProbeRelay {
     look_site: SocketAddr,
     flows: Arc<Mutex<HashMap<SocketAddr, Arc<ProbeFlow>>>>,
     dial_permits: Arc<tokio::sync::Semaphore>,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Extracts the TLS ClientHello SNI from one or more unauthenticated QUIC Initial datagrams,
@@ -1201,8 +1251,16 @@ pub fn peek_initial_sni(packets: &[Vec<u8>]) -> String {
 impl ProbeRelay {
     /// Creates a relay forwarding unknown QUIC traffic to `look_site`.
     pub fn new(look_site: SocketAddr) -> Self {
+        let slots = Arc::new(tokio::sync::Semaphore::new(PROBE_MAX_FLOWS));
+        Self::with_slots(look_site, slots)
+    }
+
+    /// Like [`ProbeRelay::new`], taking a permit of `slots` for each flow, which the
+    /// relays of a server to several sites share.
+    pub fn with_slots(look_site: SocketAddr, slots: Arc<tokio::sync::Semaphore>) -> Self {
         Self {
             look_site,
+            slots,
             flows: Arc::new(Mutex::new(HashMap::new())),
             dial_permits: Arc::new(tokio::sync::Semaphore::new(PROBE_MAX_INFLIGHT_DIALS)),
         }
@@ -1292,6 +1350,26 @@ impl ProbeRelay {
             let _permit = permit;
             pr.forward(client_addr, &owned, sock).await;
         });
+    }
+
+    /// A place for one more flow, that of this relay's oldest stranger whose address is
+    /// not known to be its own if all are taken.
+    fn take_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() {
+            return Some(slot);
+        }
+        let mut map = self.flows.lock();
+        let victim = map
+            .iter()
+            .filter_map(|(a, f)| {
+                let st = f.state.lock();
+                (!st.validated).then_some((*a, st.last))
+            })
+            .min_by_key(|(_, last)| *last)
+            .map(|(a, _)| a)?;
+        map.remove(&victim);
+        drop(map);
+        Arc::clone(&self.slots).try_acquire_owned().ok()
     }
 
     fn can_admit_locked(
@@ -1437,6 +1515,9 @@ impl ProbeRelay {
         let flow = match existing {
             Some(f) => f,
             None => {
+                let Some(slot) = self.take_slot() else {
+                    return;
+                };
                 let bind_addr = if self.look_site.is_ipv6() {
                     "[::]:0"
                 } else {
@@ -1450,6 +1531,7 @@ impl ProbeRelay {
                 }
                 let upstream = Arc::new(upstream);
                 let flow = Arc::new(ProbeFlow {
+                    _slot: slot,
                     upstream: Arc::clone(&upstream),
                     state: Mutex::new(ProbeFlowState::new(now, is_short)),
                     task: Mutex::new(None),
@@ -1473,7 +1555,7 @@ impl ProbeRelay {
                     let flow_weak = Arc::downgrade(&chosen);
                     let reply_weak = Arc::downgrade(&reply_sock);
                     let handle = tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65535];
+                        let mut buf = vec![0u8; PROBE_MAX_DATAGRAM];
                         let mut read_errs = 0usize;
                         loop {
                             match tokio::time::timeout(PROBE_IDLE, upstream.recv(&mut buf)).await {
@@ -1974,5 +2056,87 @@ mod tests {
         assert_eq!(&rbuf[..ln], long_pkt.as_slice());
 
         site_task.abort();
+    }
+
+    #[test]
+    fn a_handshake_packet_validates_a_stranger_whatever_the_ids_of_the_site() {
+        let long = |kind: u8, dcid: &[u8], body: usize| {
+            let mut b = vec![0xc0 | kind << 4, 0, 0, 0, 1, dcid.len() as u8];
+            b.extend_from_slice(dcid);
+            b.push(0);
+            if kind == 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(&[0x40, body as u8]);
+            b.resize(b.len() + body, 0);
+            b
+        };
+        let initial = long(0, &[9; 8], 60);
+        let handshake = long(2, &[1; 4], 40);
+        let mut both = initial.clone();
+        both.extend_from_slice(&handshake);
+        assert!(!has_handshake(&initial));
+        assert!(has_handshake(&handshake) && has_handshake(&both));
+        assert!((0..both.len()).all(|n| !has_handshake(&both[..n.min(initial.len())])));
+
+        // The site has a connection ID of 4 bytes, and keeps to the limit.
+        let now = Instant::now();
+        let mut flow = ProbeFlowState::new(now, false);
+        flow.record_incoming(&initial, now);
+        assert!(!flow.validated);
+        assert!(flow.can_send(100));
+        flow.record_incoming(&both, now);
+        assert!(flow.validated);
+
+        // One that has gone past it is not taken at its word.
+        let mut flow = ProbeFlowState::new(now, false);
+        flow.record_incoming(&initial, now);
+        while flow.can_send(50) {}
+        assert!(!flow.can_send(50));
+        flow.over |= flow.sent + 50 >= AMPLIFICATION_FACTOR * flow.received;
+        flow.record_incoming(&both, now);
+        assert!(!flow.validated);
+    }
+
+    #[test]
+    fn halves_of_hellos_are_not_kept_with_long_datagrams() {
+        let psk = Psk::from_raw([0x33; 32]);
+        let shape = Shape {
+            datagram: 4000,
+            filler: 0,
+        };
+        let mut dialer = MimicDialer::new(&psk, CAPABILITIES, "a.test", shape).unwrap();
+        let acceptor = MimicAcceptor::new(vec![psk], CAPABILITIES, Shape::default());
+        let flight = dialer.initial_datagrams().unwrap();
+        assert!(flight[0].len() > ACCEPTOR_MAX_DATAGRAM);
+        let peer: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        assert!(matches!(
+            acceptor.on_datagram(peer, &flight[0]),
+            Err(MimicError::NotOurs(held)) if held.len() == 1
+        ));
+        let st = acceptor.state.lock();
+        assert!(st.flights.values().all(|f| f.held.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn relays_to_several_sites_share_one_limit() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = site.local_addr().unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let one = ProbeRelay::with_slots(at, Arc::clone(&slots));
+        let two = ProbeRelay::with_slots(at, Arc::clone(&slots));
+        let from = |n: u8| SocketAddr::from(([192, 0, 2, n], 4000));
+        let long = [0xc0u8, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        for n in 1..=2 {
+            one.forward(from(n), &long, Arc::clone(&sock)).await;
+        }
+        two.forward(from(3), &long, Arc::clone(&sock)).await;
+        assert_eq!((one.flow_count(), two.flow_count()), (2, 0));
+        one.forward(from(4), &long, Arc::clone(&sock)).await;
+        assert_eq!(one.flow_count(), 2);
+        assert!(one.has_flow(from(4)) && !one.has_flow(from(1)));
+        one.shutdown();
+        assert_eq!(slots.available_permits(), 2);
     }
 }

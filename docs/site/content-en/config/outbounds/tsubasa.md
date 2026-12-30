@@ -35,7 +35,7 @@ outbounds:
     # obfs-prefix: auto                         # auto | none | tls. Default: auto
     # autotune: 0                               # UDP obfs prefix autotune period in seconds (0 = off)
     # look: none                                # none | quic | tls. Default: none
-    # look-name: cover.example.org              # SNI sent in mimic handshakes. Default: server
+    # look-name: cover.example.org              # SNI sent in mimic handshakes, several by commas. Default: a site the core picks
     # hello: browser                            # Send two-key browser ClientHello on first contact (server >= 313)
     # paths: 1                                  # Concurrent multi-path sockets (1..=16). Default: 1
     # hop: 0                                    # Seamless session rotation interval in seconds (0 = off)
@@ -47,7 +47,7 @@ outbounds:
     # tail-repair: true                         # Proactive stripe tail repair. Default: true
     # stream-window: 8388608                    # Per-stream receive window in bytes (0 = 8 MiB)
     # conn-window: 33554432                     # Connection receive window in bytes (0 = 32 MiB)
-    # send-buffer: 8388608                      # Per-stream send buffer in bytes (0 = 8 MiB)
+    # send-buffer: 8388608                      # Send buffer in bytes, shared by all streams of a connection (0 = 8 MiB)
     # max-streams: 1024                         # Max concurrent streams (0 = 1024)
     # max-rate: '500Mbps'                       # Outbound stream pacing cap
     # idle-timeout: 120                         # Idle timeout in seconds. Default: 120
@@ -108,12 +108,15 @@ Browser handshake mimicry:
 
 - `look: quic`: Chrome QUIC Initial / Handshake mimicry over UDP (multi-range ACKs, post-handshake completion flight, and zeroed `ShortHeader` spin bit), and browser TLS 1.3 segment mimicry on FakeTCP paths.
 - `look: tls`: browser TLS 1.3 handshake and ApplicationData record mimicry, only for `transport: faketcp` (rewritten to `look: quic` with a warning when falling back to `udp` under unprivileged policy). Use `look: quic` with `transport: auto`.
-- `look-name`: SNI domain sent in the ClientHello; defaults to `server`.
+- `look-name`: SNI domain sent in the ClientHello. Several can be given, separated by commas (`a.example.com,b.example.com`). When omitted, the core picks one from a built-in list of common sites, always the same one first for a given password and server; a name that the network seems to block is replaced by the next for a while. If the server uses `http-target`, set this to a domain its certificate covers.
+- With `look: quic`, the handshake and the first packets of a connection are at most 1250 bytes, as in a browser's QUIC connection.
 - `hello: browser`: optional. Sends two distinct X25519 key shares on the very first handshake instead of probing first contact in 310/312 one-key compatibility mode (once a server announces `CAP_TWO_KEYS`, two-key mode is remembered automatically).
 
 **`paths` / `hop`**: `integer` / `integer`
 
 Concurrent paths per session (`1..=16`, default `1`) and seamless make-before-break session rotation period in seconds (default off; jitters by `± hop/3`).
+
+When streams are open and the server stops answering over UDP (a lost port mapping, a flow cut by the network), the core moves to a new session and source port after about 2 seconds. Open streams go on; `hop` is not needed for this.
 
 **`calibrate` / `pmtu` / `mtu` / `window` / `policy`**: `boolean` / `boolean` / `integer` / `string` / `string`
 

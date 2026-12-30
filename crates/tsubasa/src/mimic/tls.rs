@@ -337,6 +337,9 @@ struct SegFlight {
 
 impl SegFlight {
     fn gather(&mut self, at: isize, seg: &[u8]) -> (Option<Vec<u8>>, bool) {
+        if seg.len() > HELLO_MOST {
+            return (None, false);
+        }
         if is_hello_head(seg) {
             if self.head.b.is_empty()
                 || at < 0

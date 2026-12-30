@@ -9,7 +9,7 @@ pub mod tls;
 
 pub use carrier::{
     AcceptOutcome, DEFAULT_DATAGRAM_SIZE, MimicAcceptor, MimicDialer, MimicError, MimicOutcome,
-    ProbeRelay, Shape, peek_initial_sni,
+    PROBE_MAX_FLOWS, ProbeRelay, Shape, peek_initial_sni,
 };
 pub use quic::ShortHeader;
 pub use tls::{

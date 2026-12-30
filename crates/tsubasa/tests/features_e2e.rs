@@ -2,6 +2,8 @@
 
 //! End-to-end tests covering every user-space `tsubasa` setting in `calibox-tsubasa`.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -542,6 +544,148 @@ async fn carry_relay_chain_e2e() {
     tcp_task.abort();
 }
 
+/// A path to `server` on which every flow that is there can be cut for good, as some
+/// networks do; new flows go through.
+struct Path {
+    addr: SocketAddr,
+    cut: Arc<parking_lot::Mutex<HashSet<SocketAddr>>>,
+    seen: Arc<parking_lot::Mutex<HashSet<SocketAddr>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Path {
+    async fn to(server: SocketAddr) -> Self {
+        type Flows = HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>;
+        let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let cut = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        let seen = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        let (is_cut, saw) = (Arc::clone(&cut), Arc::clone(&seen));
+        let task = tokio::spawn(async move {
+            let mut flows = Flows::new();
+            let mut back = tokio::task::JoinSet::new();
+            let mut buf = vec![0u8; 65_536];
+            while let Ok((n, client)) = front.recv_from(&mut buf).await {
+                if is_cut.lock().contains(&client) {
+                    continue;
+                }
+                if let Entry::Vacant(place) = flows.entry(client) {
+                    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    sock.connect(server).await.unwrap();
+                    saw.lock().insert(client);
+                    place.insert(Arc::clone(&sock));
+                    let (front, is_cut) = (Arc::clone(&front), Arc::clone(&is_cut));
+                    back.spawn(async move {
+                        let mut buf = vec![0u8; 65_536];
+                        loop {
+                            match sock.recv(&mut buf).await {
+                                Ok(n) if !is_cut.lock().contains(&client) => {
+                                    let _ = front.send_to(&buf[..n], client).await;
+                                }
+                                Ok(_) => {}
+                                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                            }
+                        }
+                    });
+                }
+                let _ = flows[&client].send(&buf[..n]).await;
+            }
+        });
+        Self {
+            addr,
+            cut,
+            seen,
+            task,
+        }
+    }
+
+    fn cut_all(&self) {
+        let seen = self.seen.lock();
+        self.cut.lock().extend(seen.iter().copied());
+    }
+}
+
+/// An open stream goes on, with nothing lost, though its flow is cut: once while it is
+/// idle and once in the middle of a transfer.
+async fn goes_on_after_cuts(server: SocketAddr, look: LookMode, password: &str) {
+    let (tcp_addr, tcp_task) = spawn_tcp_echo().await;
+    let path = Path::to(server).await;
+    let outbound = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port: path.addr.port(),
+        password: password.into(),
+        look,
+        idle_timeout: Some(30),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut s = outbound.connect(make_flow(tcp_addr)).await.unwrap();
+    let mut buf = vec![0u8; 4];
+    s.write_all(b"ping").await.unwrap();
+    s.read_exact(&mut buf).await.unwrap();
+
+    path.cut_all();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        s.write_all(b"pong").await.unwrap();
+        s.read_exact(&mut buf).await.unwrap();
+    })
+    .await
+    .expect("an idle stream did not go on after the cut");
+    assert_eq!(&buf, b"pong");
+    println!("idle stream went on after {:?}", began.elapsed());
+
+    let payload: Vec<u8> = (0..8 << 20)
+        .map(|i: usize| (i * 97 + i / 13) as u8)
+        .collect();
+    let (mut r, mut w) = tokio::io::split(s);
+    let sent = payload.clone();
+    let writer = tokio::spawn(async move {
+        w.write_all(&sent).await.unwrap();
+        w.shutdown().await.unwrap();
+    });
+    let mut got = vec![0u8; 1 << 20];
+    r.read_exact(&mut got).await.unwrap();
+    path.cut_all();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), r.read_to_end(&mut got))
+        .await
+        .expect("a transfer did not go on after the cut")
+        .unwrap();
+    println!("transfer went on and ended after {:?}", began.elapsed());
+    writer.await.unwrap();
+    assert!(got == payload, "payload mismatch");
+    assert!(path.seen.lock().len() >= 3, "each cut takes a new flow");
+    path.task.abort();
+    tcp_task.abort();
+}
+
+#[tokio::test]
+async fn open_streams_go_on_after_their_flow_is_cut_e2e() {
+    let one = |look: LookMode| async move {
+        let listen = pick_udp_port();
+        let inbound = Inbound {
+            password: Some("cut-test-pw".into()),
+            look,
+            idle_timeout: Some(30),
+            ..Default::default()
+        };
+        let server = tokio::spawn(
+            prepare_with_interface(
+                listen,
+                "cut-in".into(),
+                inbound,
+                None,
+                Arc::new(EchoHandler { udp_echo: None }),
+            )
+            .unwrap(),
+        );
+        goes_on_after_cuts(listen, look, "cut-test-pw").await;
+        server.abort();
+    };
+    tokio::join!(one(LookMode::None), one(LookMode::Quic));
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
@@ -763,6 +907,9 @@ async fn go_interop_all_modes() {
         let outbound = Outbound::new(proxy).unwrap();
         println!("INTEROP [{}] Go server <-> Rust client ...", c.name);
         echo_check(&outbound, tcp_addr, size).await;
+        if c.transport == Transport::Udp && !c.obfs {
+            goes_on_after_cuts(go_addr, c.look, pw).await;
+        }
         println!("INTEROP [{}] Go server <-> Rust client OK", c.name);
         drop(go_srv);
 
