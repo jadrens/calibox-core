@@ -545,10 +545,10 @@ impl Runtime {
                     && !tun.options.strict_route
                     && !tun.options.auto_route_lan
                     && tun.options.route_exclude_address.is_empty()
-                    && tun.options.exclude_interface.is_empty()
+                    && tun.options.linux.exclude_interface.is_empty()
                     && tun.options.include_interface.is_empty()
-                    && tun.options.exclude_uid.is_empty()
-                    && tun.options.exclude_uid_range.is_empty(),
+                    && tun.options.linux.exclude_uid.is_empty()
+                    && tun.options.linux.exclude_uid_range.is_empty(),
                 "VpnService requires host-managed routing"
             );
         } else if cfg!(target_os = "android") {

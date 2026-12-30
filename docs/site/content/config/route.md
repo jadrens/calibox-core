@@ -142,7 +142,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 
 ### 不经过 `route` 的流量
 
-- 绕过 TUN 的流量，例如 `route-exclude-address`、`exclude-uid`，以及默认情况下的局域网流量．
+- 绕过 TUN 的流量，例如 `route-exclude-address`、`linux.exclude-uid`，以及默认情况下的局域网流量．
 - 由内核直接应答的 DNS 查询，参见 [`hijack-dns`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
 - 内核自身的连接，例如到代理服务器的连接．
 

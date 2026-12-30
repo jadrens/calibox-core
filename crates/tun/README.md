@@ -18,12 +18,12 @@ proxy:
     strict-route: false
     auto-route-lan: false
     route-exclude-address: []
-    exclude-interface: []
     include-interface: []
-    exclude-uid: []
-    exclude-uid-range: []
     linux: # 仅 Linux / Android
       route-mode: black
+      exclude-interface: []
+      exclude-uid: []
+      exclude-uid-range: []
       routing-mark: 2026
       auto-redirect-input-mark: 0x2023
     fullcone: false
@@ -46,10 +46,10 @@ proxy:
 - `strict-route`（默认 `false`，需配合 `auto-route`）：Linux/Android 上对未配置地址族在策略路由表中安装 `unreachable default` 防止泄漏（宿主禁用 IPv6 时自动跳过）；macOS 上安装严格分裂路由。
 - `linux.route-mode` 默认 `black`。`white` 需要 `auto-route`，除局域网、显式排除和带 `routing-mark` 的流量外全部进入 TUN，不保证公网入站连接的回包。选择 `contra-tun` 需要 `auto-route` 和 nftables conntrack。已选物理源地址的主动连接也受 TUN 路由约束，已跟踪的服务回包通过 OUTPUT 链读取连接方向、设置包标记并重新查路。
 - `linux.route-mode: all-tun`（`alltun.rs`）：nftables 在 `prerouting` 给外部发起且目的为本机的 TCP/UDP/Echo 打 `auto-redirect-input-mark`，优先级 8791 导入 TUN，`local` 表规则移至 8792。设备包装层记录入站连接，入站包写回 TUN，回包经带 `routing-mark` 的原始套接字按原源地址发出。需要 `CAP_NET_RAW`。运行期间开启内核转发、关闭 `ip_early_demux`（内核拒绝转发已关联套接字的包）。对宿主设置的改动统一登记到 `restore.rs` 的 `Restore`，销毁时按相反顺序恢复，新增改动用 `sysctl` 或 `on_drop`。
-- `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
-- `exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。
+- `auto-route-lan`（仅 Linux，默认 `false`，需配合 `auto-route` 或 `auto-redirect`）：关闭对局域网直连子网的默认豁免（不再安装 `suppress_prefixlength 0` 规则，且 `auto-redirect` 不再自动排除本机直连子网），使所有 LAN 流量同样进入 TUN / 透明重定向。**警告：开启前必须先通过 `route-exclude-address`（例如网关主机路由 `192.168.1.1/32`、`fdxx::1/128`）或 `linux.exclude-interface` 排除网关及必要的管理网段，否则网关管理访问、局域网入向连接回包等会被拉入 TUN 导致断网或路由异常。**
+- `linux.exclude-interface`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `auto-redirect` 中跳过。
 - `include-interface`（仅 Linux/Android，需配合 `auto-redirect`）：未开启 `allow-lan` 时，`auto-redirect` 的 `prerouting` 链默认仅接收 `device` 网卡的流量，可通过该项额外放行容器或虚拟机网桥（如 `docker0`、`virbr0`）。
-- `exclude-uid` 与 `exclude-uid-range`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
+- `linux.exclude-uid` 与 `linux.exclude-uid-range`（仅 Linux，需配合 `auto-route` 或 `auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
 - `fullcone` 默认关闭。三栈均支持 TUN DIRECT 数字目标共享外部端口。保留每个目标的路由与计量，按实际来源构造 UDP 回包。
 - `forward-icmp`（默认 `blackhole`）：ping 的处理方式。可选 `blackhole`（丢弃）、`local`（栈内直接回包）、`route`（交给 Handler，按规则选择出站）。
 - `max-tcp-sessions`（默认 `8192`）与 `max-udp-sessions`（默认 `2048`）：分别控制 TCP 与 UDP 并发会话上限，设为 `0` 表示不设硬上限。

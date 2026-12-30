@@ -45,6 +45,9 @@ export type ClashTunConfig = {
   mtu?: number;
   linux?: {
     'route-mode'?: 'black' | 'white' | 'contra-tun' | 'all-tun';
+    'exclude-interface'?: string[];
+    'exclude-uid'?: number[];
+    'exclude-uid-range'?: string[];
     'routing-mark'?: number;
     'auto-redirect-input-mark'?: number;
   };

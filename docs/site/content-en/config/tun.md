@@ -26,16 +26,16 @@ proxy:
     # strict-route: false                             # Block IPv4 or IPv6 if TUN has no address for it. Default: false
     # auto-route-lan: false                           # Also capture traffic to the LAN. Default: false
     # route-exclude-address: ['192.0.2.0/24']         # Destinations that bypass TUN. Default: []
-    # exclude-interface: ['ap0']                      # Interfaces that bypass TUN. Default: []
     # include-interface: ['docker0']                  # Bridges redirected when allow-lan is off. Default: []
-    # exclude-uid: [1001]                             # Users that bypass TUN. Default: []
-    # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
     # fullcone: false                                 # Full cone NAT for UDP through DIRECT. Default: false
     # forward-icmp: blackhole                         # blackhole | local | route. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
     # max-udp-sessions: 2048                          # 0: unlimited. Default: 2048
     # linux:                                          # Linux and Android only
     #   route-mode: black                             # Linux source routing policy. Choose black, white, contra-tun or all-tun.
+    #   exclude-interface: ['ap0']                    # Interfaces that bypass TUN. Default: []
+    #   exclude-uid: [1001]                           # Users that bypass TUN. Default: []
+    #   exclude-uid-range: ['2000:2999']              # Ranges of users that bypass TUN. Default: []
     #   routing-mark: 2026                            # Mark of the core's own sockets, 1-2147483647. Default: 2026
     #   auto-redirect-input-mark: 0x2023              # Packet mark for auto-redirect UDP/ICMP steering, 1-2147483647. Default: 0x2023 (8227)
   # system-proxy:                                     # Linux (GNOME) and Windows (WinINET). Default: not set
@@ -56,7 +56,7 @@ The name of the TUN interface, `1–15` bytes long (up to `128` on Windows). Def
 
 **`file-descriptor`**: `integer`
 
-The file descriptor of a raw IP TUN device that is already open. Optional. Linux and Android only. It needs no privileges. The program that opened the device manages the routes, so none of the route options (`auto-route` to `exclude-uid-range`) can be used.
+The file descriptor of a raw IP TUN device that is already open. Optional. Linux and Android only. It needs no privileges. The program that opened the device manages the routes, so none of the route options (`auto-route` to `include-interface`, and `route-mode` and `exclude-*` in `linux`) can be used.
 
 **`stack`**: `string`
 
@@ -92,23 +92,11 @@ Whether to capture LAN subnets, which are bypassed by default. Default value is 
 
 Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero. With `auto-route`, `addresses` needs an address of the same family.
 
-**`exclude-interface`**: `list of strings`
-
-Interfaces whose traffic bypasses TUN, such as `ap0`. Default value is `[]`. Must not overlap with `include-interface`.
-
 **`include-interface`**: `list of strings`
 
 Additional ingress interfaces (such as container or VM bridges like `docker0`, `cni0` or `virbr0`) whose forwarded TCP traffic is accepted by `auto-redirect` in `prerouting` when `allow-lan` is off. Default value is `[]`. Requires `auto-redirect`; Linux and Android only. To accept forwarded traffic on all non-excluded LAN interfaces, bind a local proxy inbound to a non-loopback address or enable `allow-lan` through the API.
 
-**`exclude-uid`**: `list of integers`
-
-UIDs that bypass TUN. Default value is `[]`.
-
-**`exclude-uid-range`**: `list of strings`
-
-UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends are included. Default value is `[]`.
-
-`auto-route-lan`, `route-exclude-address` and the `exclude-*` options require `auto-route` or `auto-redirect`. On macOS and Windows, only `auto-route` and `route-exclude-address` are available.
+`auto-route-lan`, `route-exclude-address` and the `linux.exclude-*` options require `auto-route` or `auto-redirect`. On macOS and Windows, only `auto-route` and `route-exclude-address` are available.
 
 **`fullcone`**: `boolean`
 
@@ -151,11 +139,23 @@ The Linux default, `black`, preserves host routing for physical source addresses
 - While it runs, `net.ipv4.ip_early_demux` is off and the rule for the `local` table is at priority 8792 instead of 0.
 - All of this is restored on exit, including the forwarding settings of each interface. Settings that were already on stay on, and values that another program changed in the meantime are left alone. A killed process cannot restore kernel settings. The rule for the `local` table comes back at the next start with `auto-route`.
 - The firewall sees an inbound connection in the `FORWARD` chain first, and then in the `INPUT` chain as coming from the TUN interface. If `FORWARD` drops by default, allow traffic to TUN. `INPUT` rules that restrict ports by physical interface no longer match, so make them cover the TUN interface too.
-- Inbound packets from the LAN pass through TUN, and the replies use the LAN route directly. Connections from `route-exclude-address` and `exclude-interface`, connections rewritten by DNAT, link-local addresses, multicast and broadcast stay out of TUN. A service bound to a physical interface (`SO_BINDTODEVICE`) does not receive packets that come back from TUN, so exclude that interface.
+- Inbound packets from the LAN pass through TUN, and the replies use the LAN route directly. Connections from `route-exclude-address` and `linux.exclude-interface`, connections rewritten by DNAT, link-local addresses, multicast and broadcast stay out of TUN. A service bound to a physical interface (`SO_BINDTODEVICE`) does not receive packets that come back from TUN, so exclude that interface.
 
 > Note: If you also use Docker, Podman or virtual machines, turn forwarding on permanently before you start `all-tun`. If `all-tun` was the one that turned it on, programs that start later find it on already, and `all-tun` turns it off when it exits or reloads. Containers and virtual machines then lose their network. Set `net.ipv4.ip_forward=1` in `/etc/sysctl.d/`, and `net.ipv6.conf.all.forwarding=1` if you use IPv6. Docker can also make the `FORWARD` chain drop by default. In that case, allow traffic to the TUN interface, or other hosts cannot reach the services on this machine.
 
 In `white`, `contra-tun` and `all-tun`, the route back to a host on the internet points to TUN. If `rp_filter` of a physical interface is `1` (strict), the kernel drops what the internet sends, so set it to `2`. Calibox warns about such interfaces when it starts.
+
+**`linux.exclude-interface`**: `list of strings`
+
+Interfaces whose traffic bypasses TUN, such as `ap0`. Default value is `[]`. Must not overlap with `include-interface`.
+
+**`linux.exclude-uid`**: `list of integers`
+
+UIDs that bypass TUN. Default value is `[]`.
+
+**`linux.exclude-uid-range`**: `list of strings`
+
+UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends are included. Default value is `[]`.
 
 **`linux.routing-mark`**: `integer`
 
@@ -241,4 +241,4 @@ int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const Calibo
 - `stop` is the read end of a pipe. Write one byte to the other end to stop the core.
 - Callbacks can run on several worker threads at once. A JNI host must attach the thread first.
 
-With `VpnService`, the app manages the routes: do not set any of the route options (`auto-route` to `exclude-uid-range`) and omit `proxy.system-proxy`. Outside this interface, the file descriptor can also be passed through `file-descriptor` or the environment variable `CALIBOX_TUN_FD`.
+With `VpnService`, the app manages the routes: do not set any of the route options (`auto-route` to `include-interface`, and `route-mode` and `exclude-*` in `linux`) and omit `proxy.system-proxy`. Outside this interface, the file descriptor can also be passed through `file-descriptor` or the environment variable `CALIBOX_TUN_FD`.

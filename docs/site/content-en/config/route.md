@@ -142,7 +142,7 @@ Different destinations are never mixed up. In `hy2`, the client also sends a ses
 
 ### What never reaches `route`
 
-- Traffic that bypasses TUN, such as `route-exclude-address`, `exclude-uid` and, by default, the local network.
+- Traffic that bypasses TUN, such as `route-exclude-address`, `linux.exclude-uid` and, by default, the local network.
 - DNS queries that the core answers itself, see [`hijack-dns`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
 - Connections of the core itself, such as those to proxy servers.
 

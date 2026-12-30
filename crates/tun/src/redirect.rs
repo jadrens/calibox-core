@@ -315,7 +315,7 @@ impl Redirect {
             tun_device: &self.config.device,
             allow_lan: self.config.allow_lan,
             include_interfaces: &self.config.include_interface,
-            exclude_interfaces: &self.config.exclude_interface,
+            exclude_interfaces: &self.config.linux.exclude_interface,
             explicit_excluded_nets: &self.explicit_excluded_nets,
             uid_ranges: &self.uid_ranges,
         }
@@ -411,7 +411,7 @@ impl Redirect {
             tun_device: &config.device,
             allow_lan: config.allow_lan,
             include_interfaces: &config.include_interface,
-            exclude_interfaces: &config.exclude_interface,
+            exclude_interfaces: &config.linux.exclude_interface,
             explicit_excluded_nets: &explicit_excluded_nets,
             uid_ranges: &uid_ranges,
         };

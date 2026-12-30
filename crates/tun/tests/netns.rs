@@ -80,10 +80,9 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         auto_redirect: true,
         strict_route: true,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["dummy0".into()],
-        exclude_uid: vec![0],
-        exclude_uid_range: Vec::new(),
         linux: calibox_tun::LinuxOptions {
+            exclude_interface: vec!["dummy0".into()],
+            exclude_uid: vec![0],
             routing_mark: 7001,
             ..Default::default()
         },
@@ -155,10 +154,8 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         auto_redirect: true,
         strict_route: false,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["ap0".into()],
-        exclude_uid: Vec::new(),
-        exclude_uid_range: Vec::new(),
         linux: calibox_tun::LinuxOptions {
+            exclude_interface: vec!["ap0".into()],
             routing_mark: 7001,
             ..Default::default()
         },
@@ -298,9 +295,6 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
             auto_redirect: false,
             strict_route: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
             ..Config::default()
         };
 

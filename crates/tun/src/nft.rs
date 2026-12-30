@@ -771,7 +771,7 @@ fn all_rules(
     let skipped = ["lo", config.device.as_str()];
     for name in skipped
         .into_iter()
-        .chain(config.exclude_interface.iter().map(String::as_str))
+        .chain(config.linux.exclude_interface.iter().map(String::as_str))
     {
         add_inet_rule(batch, table, CHAIN, |e| {
             expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);

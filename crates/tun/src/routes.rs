@@ -52,23 +52,24 @@ pub(crate) fn valid_interface_name(name: &str) -> bool {
 }
 
 pub(crate) fn parse_uid_ranges(config: &Config) -> Result<Vec<(u32, u32)>> {
-    let mut ranges = Vec::with_capacity(config.exclude_uid.len() + config.exclude_uid_range.len());
-    for &uid in &config.exclude_uid {
+    let mut ranges =
+        Vec::with_capacity(config.linux.exclude_uid.len() + config.linux.exclude_uid_range.len());
+    for &uid in &config.linux.exclude_uid {
         ranges.push((uid, uid));
     }
-    for entry in &config.exclude_uid_range {
+    for entry in &config.linux.exclude_uid_range {
         let Some((start, end)) = entry.split_once(':').or_else(|| entry.split_once('-')) else {
-            bail!("invalid exclude-uid-range {entry:?} (expected start:end or start-end)");
+            bail!("invalid linux.exclude-uid-range {entry:?} (expected start:end or start-end)");
         };
         let start: u32 = start
             .parse()
-            .with_context(|| format!("invalid exclude-uid-range start in {entry:?}"))?;
+            .with_context(|| format!("invalid linux.exclude-uid-range start in {entry:?}"))?;
         let end: u32 = end
             .parse()
-            .with_context(|| format!("invalid exclude-uid-range end in {entry:?}"))?;
+            .with_context(|| format!("invalid linux.exclude-uid-range end in {entry:?}"))?;
         ensure!(
             start <= end,
-            "exclude-uid-range start must be <= end in {entry:?}"
+            "linux.exclude-uid-range start must be <= end in {entry:?}"
         );
         ranges.push((start, end));
     }
@@ -98,12 +99,12 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
             "route-exclude-address requires auto-route or auto-redirect"
         );
         ensure!(
-            config.exclude_interface.is_empty(),
-            "exclude-interface requires auto-route or auto-redirect"
+            config.linux.exclude_interface.is_empty(),
+            "linux.exclude-interface requires auto-route or auto-redirect"
         );
         ensure!(
-            config.exclude_uid.is_empty() && config.exclude_uid_range.is_empty(),
-            "exclude-uid requires auto-route or auto-redirect"
+            config.linux.exclude_uid.is_empty() && config.linux.exclude_uid_range.is_empty(),
+            "linux.exclude-uid requires auto-route or auto-redirect"
         );
         return Ok(());
     }
@@ -143,14 +144,14 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         }
     }
     let mut unique_ifaces = std::collections::HashSet::new();
-    for iface in &config.exclude_interface {
+    for iface in &config.linux.exclude_interface {
         ensure!(
             valid_interface_name(iface),
-            "invalid exclude-interface name {iface:?}"
+            "invalid linux.exclude-interface name {iface:?}"
         );
         ensure!(
             unique_ifaces.insert(iface.as_str()),
-            "duplicate exclude-interface {iface:?}"
+            "duplicate linux.exclude-interface {iface:?}"
         );
     }
     let mut unique_included = std::collections::HashSet::new();
@@ -165,7 +166,7 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         );
         ensure!(
             !unique_ifaces.contains(iface.as_str()),
-            "interface {iface:?} cannot be in both include-interface and exclude-interface"
+            "interface {iface:?} cannot be in both include-interface and linux.exclude-interface"
         );
     }
     parse_uid_ranges(config)?;
@@ -408,7 +409,7 @@ fn plan_family_ops_for(
         }
     }
 
-    for iface in &config.exclude_interface {
+    for iface in &config.linux.exclude_interface {
         let mut iif_rule = base_rule(family, EXCLUDE_IFACE_PRIORITY, exclude_action);
         iif_rule.iifname = Some(iface.clone());
         ops.push(PlannedOp::Rule(iif_rule));
@@ -1075,8 +1076,11 @@ mod tests {
     #[test]
     fn parses_uid_and_uid_ranges() {
         let cfg = Config {
-            exclude_uid: vec![1000, 0],
-            exclude_uid_range: vec!["2000:2010".into(), "3000-3005".into(), "0-0".into()],
+            linux: crate::LinuxOptions {
+                exclude_uid: vec![1000, 0],
+                exclude_uid_range: vec!["2000:2010".into(), "3000-3005".into(), "0-0".into()],
+                ..Default::default()
+            },
             ..Config::default()
         };
         assert_eq!(
@@ -1084,7 +1088,10 @@ mod tests {
             vec![(0, 0), (1000, 1000), (2000, 2010), (3000, 3005)]
         );
         let bad = Config {
-            exclude_uid_range: vec!["200:100".into()],
+            linux: crate::LinuxOptions {
+                exclude_uid_range: vec!["200:100".into()],
+                ..Default::default()
+            },
             ..Config::default()
         };
         assert!(parse_uid_ranges(&bad).is_err());
@@ -1096,9 +1103,9 @@ mod tests {
             auto_route: true,
             linux: crate::LinuxOptions {
                 routing_mark: 2026,
+                exclude_interface: vec!["wlan0".into()],
                 ..Default::default()
             },
-            exclude_interface: vec!["wlan0".into()],
             route_exclude_address: vec!["10.0.0.0/8".into()],
             ..Config::default()
         };
@@ -1214,10 +1221,10 @@ mod tests {
             dns_hijack: true,
             linux: crate::LinuxOptions {
                 routing_mark: 2026,
+                exclude_uid: vec![1000],
+                exclude_interface: vec!["wlan0".into()],
                 ..Default::default()
             },
-            exclude_interface: vec!["wlan0".into()],
-            exclude_uid: vec![1000],
             route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
             ..Config::default()
         };

@@ -126,6 +126,12 @@ pub(crate) fn effective_auto_redirect_marks(
 pub struct LinuxOptions {
     /// Which packets enter the TUN.
     pub route_mode: RouteMode,
+    /// Interfaces whose traffic stays out of the TUN.
+    pub exclude_interface: Vec<String>,
+    /// UIDs excluded from auto-route and auto-redirect.
+    pub exclude_uid: Vec<u32>,
+    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
+    pub exclude_uid_range: Vec<String>,
     /// `SO_MARK` of the sockets of this program, which keeps them out of the TUN.
     pub routing_mark: u32,
     /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
@@ -137,6 +143,9 @@ impl Default for LinuxOptions {
     fn default() -> Self {
         Self {
             route_mode: RouteMode::Black,
+            exclude_interface: Vec::new(),
+            exclude_uid: Vec::new(),
+            exclude_uid_range: Vec::new(),
             routing_mark: 2026,
             auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
         }
@@ -161,18 +170,12 @@ pub struct Config {
     #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
     /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux only).
-    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `exclude-interface` first.
+    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `linux.exclude-interface` first.
     #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,
     pub route_exclude_address: Vec<String>,
-    /// Interfaces excluded from auto-route and auto-redirect (e.g. hotspot/tethering interfaces).
-    pub exclude_interface: Vec<String>,
     /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
     pub include_interface: Vec<String>,
-    /// UIDs excluded from auto-route and auto-redirect.
-    pub exclude_uid: Vec<u32>,
-    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
-    pub exclude_uid_range: Vec<String>,
     /// Options that only Linux and Android have. Other systems ignore them.
     pub linux: LinuxOptions,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
@@ -485,10 +488,7 @@ impl Default for Config {
             strict_route: false,
             auto_route_lan: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
             include_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
             linux: LinuxOptions::default(),
             file_descriptor: None,
             endpoint_independent_nat: false,

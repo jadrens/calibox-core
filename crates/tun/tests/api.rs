@@ -33,10 +33,7 @@ fn public_contract() {
         strict_route,
         auto_route_lan,
         route_exclude_address,
-        exclude_interface,
         include_interface,
-        exclude_uid,
-        exclude_uid_range,
         linux,
         endpoint_independent_nat,
         forward_icmp,
@@ -71,9 +68,9 @@ fn public_contract() {
     assert!(!strict_route);
     assert!(!auto_route_lan);
     assert!(route_exclude_address.is_empty());
-    assert!(exclude_interface.is_empty());
-    assert!(exclude_uid.is_empty());
-    assert!(exclude_uid_range.is_empty());
+    assert!(linux.exclude_interface.is_empty());
+    assert!(linux.exclude_uid.is_empty());
+    assert!(linux.exclude_uid_range.is_empty());
     assert_eq!(linux.routing_mark, 2026);
     assert_eq!(linux.auto_redirect_input_mark, 0x2023);
     assert!(!endpoint_independent_nat);
@@ -162,7 +159,7 @@ fn supported_stacks_and_validation() {
 
     // exclude-interface and exclude-uid require auto-route or auto-redirect
     let bad_excl: Config = serde_json::from_value(json!({
-        "exclude-interface": ["ap0"]
+        "linux": { "exclude-interface": ["ap0"] }
     }))
     .unwrap();
     assert!(bad_excl.addresses().is_err());
@@ -171,10 +168,12 @@ fn supported_stacks_and_validation() {
         "auto-route": true,
         "auto-redirect": true,
         "strict-route": true,
-        "exclude-interface": ["ap0", "wlan0"],
-        "include-interface": ["docker0", "virbr0"],
-        "exclude-uid": [1000],
-        "exclude-uid-range": ["2000:2010"]
+        "linux": {
+            "exclude-interface": ["ap0", "wlan0"],
+            "exclude-uid": [1000],
+            "exclude-uid-range": ["2000:2010"]
+        },
+        "include-interface": ["docker0", "virbr0"]
     }))
     .unwrap();
     assert!(ok_excl.addresses().is_ok());
@@ -190,7 +189,7 @@ fn supported_stacks_and_validation() {
     let bad_incl_overlap: Config = serde_json::from_value(json!({
         "auto-redirect": true,
         "include-interface": ["docker0"],
-        "exclude-interface": ["docker0"]
+        "linux": { "exclude-interface": ["docker0"] }
     }))
     .unwrap();
     assert!(bad_incl_overlap.addresses().is_err());
@@ -282,6 +281,9 @@ fn linux_options_have_a_block() {
         json!({ "routing-mark": 7 }),
         json!({ "auto-redirect-input-mark": 7 }),
         json!({ "route-mode": "white" }),
+        json!({ "exclude-interface": ["ap0"] }),
+        json!({ "exclude-uid": [1000] }),
+        json!({ "exclude-uid-range": ["1:2"] }),
     ] {
         assert!(serde_json::from_value::<Config>(old).is_err());
     }

@@ -26,16 +26,16 @@ proxy:
     # strict-route: false                             # TUN 没有 IPv4 或 IPv6 地址时阻断该协议．默认：false
     # auto-route-lan: false                           # 同时接管局域网流量．默认：false
     # route-exclude-address: ['192.0.2.0/24']         # 不经过 TUN 的目标．默认：[]
-    # exclude-interface: ['ap0']                      # 不经过 TUN 的网卡．默认：[]
     # include-interface: ['docker0']                  # 未开启 allow-lan 时允许透明转发的网桥．默认：[]
-    # exclude-uid: [1001]                             # 不经过 TUN 的用户．默认：[]
-    # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # fullcone: false                                 # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
     # forward-icmp: blackhole                         # blackhole | local | route．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
     # linux:                                          # 仅对 Linux 和 Android 有效
     #   route-mode: black                             # Linux 选源策略．可选 black、white、contra-tun 或 all-tun
+    #   exclude-interface: ['ap0']                    # 不经过 TUN 的网卡．默认：[]
+    #   exclude-uid: [1001]                           # 不经过 TUN 的用户．默认：[]
+    #   exclude-uid-range: ['2000:2999']              # 不经过 TUN 的用户范围．默认：[]
     #   routing-mark: 2026                            # 内核自身套接字的标记，1-2147483647．默认：2026
     #   auto-redirect-input-mark: 0x2023              # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
   # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
@@ -56,7 +56,7 @@ TUN 网卡名，长度为 `1–15` 字节，在 Windows 上最长 `128` 字节�
 
 **`file-descriptor`**: `integer`
 
-已经打开的原始 IP TUN 设备的文件描述符．可选．仅支持 Linux 和 Android，无需特权．路由由打开设备的程序管理，因此不能使用任何路由选项（`auto-route` 至 `exclude-uid-range`）．
+已经打开的原始 IP TUN 设备的文件描述符．可选．仅支持 Linux 和 Android，无需特权．路由由打开设备的程序管理，因此不能使用任何路由选项（`auto-route` 至 `include-interface`，以及 `linux` 中的 `route-mode` 和 `exclude-*`）．
 
 **`stack`**: `string`
 
@@ -94,23 +94,11 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 不经过 TUN 的目标 CIDR．默认为 `[]`．条目不能重复，不能为 `/0`，主机位必须为零．使用 `auto-route` 时，`addresses` 中必须有同一地址族的地址．
 
-**`exclude-interface`**: `字符串列表`
-
-流量不经过 TUN 的网卡，如 `ap0`．默认为 `[]`．不能与 `include-interface` 包含同一张网卡．
-
 **`include-interface`**: `字符串列表`
 
 未开启局域网访问（`allow-lan`）时，允许由 `auto-redirect` 在 `prerouting` 链中透明转发的额外入站网卡（如容器网桥 `docker0`、`cni0` 或虚拟机网桥 `virbr0`）．默认为 `[]`．依赖 `auto-redirect`，仅支持 Linux 和 Android．需要转发整张局域网的流量时，也可以把本地代理入站监听在非回环地址或通过控制接口开启 `allow-lan`．
 
-**`exclude-uid`**: `整数列表`
-
-不接管的 UID 列表．默认为 `[]`．
-
-**`exclude-uid-range`**: `字符串列表`
-
-不接管的 UID 闭区间列表．默认为 `[]`．格式为 `'start:end'` 或 `'start-end'`．
-
-`auto-route-lan`、`route-exclude-address` 和 `exclude-*` 依赖 `auto-route` 或 `auto-redirect`．macOS 和 Windows 只支持 `auto-route` 和 `route-exclude-address`．
+`auto-route-lan`、`route-exclude-address` 和 `linux.exclude-*` 依赖 `auto-route` 或 `auto-redirect`．macOS 和 Windows 只支持 `auto-route` 和 `route-exclude-address`．
 
 **`fullcone`**: `boolean`
 
@@ -153,11 +141,23 @@ Linux 默认使用 `black`，保留已选物理源地址的主机路由，启用
 - 运行期间会关闭 `net.ipv4.ip_early_demux`，并把 `local` 表的规则从优先级 0 移到 8792．
 - 以上改动在退出时恢复，各接口原有的转发设置也会恢复．原本已开启的设置不变，运行期间被其他程序改过的值也不会覆盖．进程被强制结束时无法恢复内核设置，`local` 表的规则会在下次启用 `auto-route` 启动时恢复．
 - 防火墙会先在 `FORWARD` 链看到入站连接，再在 `INPUT` 链看到它来自 TUN 网卡．`FORWARD` 默认丢弃时要放行到 TUN 的流量，按物理接口限制端口的 `INPUT` 规则也要改为同时匹配 TUN 网卡，否则不再生效．
-- 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
+- 局域网对端的入站包经过 TUN，回包按局域网路由直接发出．来自 `route-exclude-address` 和 `linux.exclude-interface` 的连接、被 DNAT 改写的连接、链路本地地址、组播和广播不经过 TUN．绑定到物理接口（`SO_BINDTODEVICE`）的服务收不到经 TUN 交还的包，请排除该接口．
 
 > 注意：同时使用 Docker、Podman 或虚拟机时，请在启动 `all-tun` 之前永久开启转发．如果转发是由 `all-tun` 开启的，之后启动的程序会以为它本来就开着，而 `all-tun` 退出或重载时会将它关闭，容器和虚拟机随即断网．可以在 `/etc/sysctl.d/` 中设置 `net.ipv4.ip_forward=1`，使用 IPv6 时再设置 `net.ipv6.conf.all.forwarding=1`．Docker 还可能将 `FORWARD` 链的默认策略设为丢弃，此时需要放行到 TUN 网卡的流量，否则外部无法访问本机服务．
 
 `white`、`contra-tun` 和 `all-tun` 会让公网来源的反向路由指向 TUN．物理接口的 `rp_filter` 为 `1`（严格）时，内核会丢弃公网发来的包，请改为 `2`．启动时会对这样的接口给出警告．
+
+**`linux.exclude-interface`**: `字符串列表`
+
+流量不经过 TUN 的网卡，如 `ap0`．默认为 `[]`．不能与 `include-interface` 包含同一张网卡．
+
+**`linux.exclude-uid`**: `整数列表`
+
+不接管的 UID 列表．默认为 `[]`．
+
+**`linux.exclude-uid-range`**: `字符串列表`
+
+不接管的 UID 闭区间列表．默认为 `[]`．格式为 `'start:end'` 或 `'start-end'`．
 
 **`linux.routing-mark`**: `integer`
 
@@ -243,4 +243,4 @@ int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const Calibo
 - `stop` 是管道的读端．向写端写入一个字节即可停止内核．
 - 回调可能在多个工作线程中同时运行．JNI 宿主必须先 attach 线程．
 
-使用 `VpnService` 时，路由由应用管理：不要设置任何路由选项（`auto-route` 至 `exclude-uid-range`），并省略 `proxy.system-proxy`．不使用此接口时，也可以通过 `file-descriptor` 或环境变量 `CALIBOX_TUN_FD` 传入文件描述符．
+使用 `VpnService` 时，路由由应用管理：不要设置任何路由选项（`auto-route` 至 `include-interface`，以及 `linux` 中的 `route-mode` 和 `exclude-*`），并省略 `proxy.system-proxy`．不使用此接口时，也可以通过 `file-descriptor` 或环境变量 `CALIBOX_TUN_FD` 传入文件描述符．
