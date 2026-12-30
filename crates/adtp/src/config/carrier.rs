@@ -25,6 +25,17 @@ impl CarrierKind {
     }
 }
 
+/// Who writes the first packets of an `adtp-udp-quic` client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fingerprint {
+    /// Our own imitation of Chrome.
+    #[default]
+    Basic,
+    /// libcronet, the network stack of Chromium.
+    Cronet,
+}
+
 /// Kernel driver of `ftcp-mode: driver`. `Default` picks the best one available, eBPF today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,30 +151,36 @@ impl TunIpCidr {
                         "IPv6 tun-ip '{raw}' prefix length must be in 1..=126"
                     ));
                 }
+                if v6.to_ipv4_mapped().is_some() {
+                    return Err(format!("tun-ip '{raw}' must be written as an IPv4 address"));
+                }
+                if u128::from(v6) & ((1 << (128 - prefix_len)) - 1) == 0 {
+                    return Err(format!(
+                        "IPv6 tun-ip '{raw}' must not be the first address of the subnet, which means any router in it"
+                    ));
+                }
             }
         }
         Ok(Self { addr, prefix_len })
     }
 
-    /// Returns `(kernel_tun_host_ipv4, virtual_stack_peer_ipv4, prefix_len)` for IPv4 CIDR.
-    pub fn ipv4_pair(self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, u8)> {
-        let std::net::IpAddr::V4(host) = self.addr else {
-            return None;
-        };
-        let u = u32::from(host);
-        let host_mask = (1u32 << (32 - self.prefix_len)) - 1;
-        let net = u & !host_mask;
-        let host_part = u & host_mask;
-        let peer_part = if host_part + 1 < host_mask {
-            host_part + 1
-        } else {
-            host_part - 1
-        };
-        Some((
-            host,
-            std::net::Ipv4Addr::from(net | peer_part),
-            self.prefix_len,
-        ))
+    /// The address of the Fake-TCP stack: the next one in the subnet, or the one before the last.
+    pub fn peer(self) -> std::net::IpAddr {
+        match self.addr {
+            std::net::IpAddr::V4(host) => {
+                let mask = (1u32 << (32 - self.prefix_len)) - 1;
+                let host = u32::from(host);
+                // The last address is the broadcast address.
+                let last = host & mask == mask - 1;
+                std::net::Ipv4Addr::from(if last { host - 1 } else { host + 1 }).into()
+            }
+            std::net::IpAddr::V6(host) => {
+                let mask = (1u128 << (128 - self.prefix_len)) - 1;
+                let host = u128::from(host);
+                let last = host & mask == mask;
+                std::net::Ipv6Addr::from(if last { host - 1 } else { host + 1 }).into()
+            }
+        }
     }
 }
 
@@ -203,6 +220,12 @@ pub struct CarrierOptions {
     /// Whether `adtp-udp-quic` or `adtp-ftcp-tls` clients send 0-RTT early data.
     #[serde(skip)]
     pub zero_rtt: bool,
+    /// Who writes the first packets of an `adtp-udp-quic` client.
+    #[serde(skip)]
+    pub fingerprint: Fingerprint,
+    /// Whether an `adtp-ftcp-tls` client asks to send lost segments again.
+    #[serde(skip)]
+    pub fill_holes: bool,
     /// Keys of `adtp-udp-quic` or `adtp-ftcp-tls`: one for a client, all of them for a server.
     #[serde(skip)]
     pub psks: Vec<[u8; 32]>,
@@ -212,7 +235,8 @@ pub struct CarrierOptions {
     /// Anti-replay cache capacity per bucket for `adtp-ftcp-tls` server handshakes.
     #[serde(skip)]
     pub replay_cache_capacity: usize,
-    /// Handshake timeout in milliseconds for `adtp-ftcp-tls`.
+    /// Handshake timeout in milliseconds for `adtp-ftcp-tls`, and for the helper of
+    /// `fingerprint: cronet`.
     #[serde(skip)]
     pub handshake_timeout_ms: u64,
     /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
@@ -245,6 +269,8 @@ impl Default for CarrierOptions {
             target: None,
             own_cover: false,
             zero_rtt: false,
+            fingerprint: Fingerprint::Basic,
+            fill_holes: false,
             psks: Vec::new(),
             replay_window_ms: 30_000,
             replay_cache_capacity: 65_536,
@@ -288,6 +314,28 @@ impl CarrierOptions {
                     "target must be host:port or a local port".into(),
                 ));
             }
+        }
+        if self.fingerprint == Fingerprint::Cronet {
+            let problem = if carrier != CarrierKind::UdpQuic {
+                Some("is only valid on adtp-udp-quic transport")
+            } else if self.zero_rtt {
+                // libcronet has no session ticket of the disguise's website.
+                Some("does not work with send-earlydata")
+            } else if !cfg!(any(target_os = "linux", windows)) {
+                Some("is only supported on Linux and Windows")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "fingerprint: cronet {problem}"
+                )));
+            }
+        }
+        if self.fill_holes && carrier != CarrierKind::FtcpTls {
+            return Err(AdtpError::InvalidConfig(
+                "fill-holes is only valid on adtp-ftcp-tls transport".into(),
+            ));
         }
         if carrier == CarrierKind::UdpQuic && self.psks.is_empty() {
             return Err(AdtpError::InvalidConfig(

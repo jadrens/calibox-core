@@ -6,7 +6,7 @@ sidebar_position: 1
 # Overview
 
 ```yaml
-version: 1
+version: 2
 config: {}
 perf: {}
 stats: {}
@@ -28,9 +28,13 @@ The configuration file must have the extension `.yaml` or `.yml`. Relative paths
 
 **`version`**: `integer`
 
-The version of the configuration format, currently `1`. It must be the first line of the file, with no comment before it.
+The version of the configuration format, currently `2`. It must be the first line of the file, with no comment before it.
 
-Without this line, the file counts as version `1`. Empty lines before it are ignored. An older version is converted one version at a time when the core reads it. The core runs with the result and does not change the file. To update the file itself, run `calibox-core convert -o new.yaml config.yaml`, which keeps the comments. A version newer than the core supports is an error.
+Without this line, the file counts as version `1`. Empty lines before it are ignored. An older version is converted one version at a time when the core reads it. The core runs with the result and does not change the file. To update the file itself, run `calibox-core convert --in-place config.yaml`. The old file stays as `config.yaml.v1`. Comments are kept, unless `tun` is written with `{ }` and has to change. A version newer than the core supports is an error.
+
+| Version | Change |
+| --- | --- |
+| `2` | `route-mode`, `auto-redirect`, `include-interface`, `exclude-interface`, `exclude-uid`, `exclude-uid-range`, `routing-mark` and `auto-redirect-input-mark` of `proxy.tun` moved to [`proxy.tun.linux`](/docs/config/tun/) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -329,14 +333,14 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   key-file: ./certs/cover.key       # Private key PEM path (or inline key line array, required)
     #     #   host: www.example.com             # [optional] Rewrite Host header sent to the HTTP site
     #     #   alpn: [h2, http/1.1]              # [optional, adtp-ftcp-tls only] TLS ALPN, only h2 and http/1.1 (default [h2, http/1.1])
-    #     # ftcp-mode: auto                     # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
+    #     # ftcp-mode: auto                     # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
     #     # driver-type: default                # [optional, only if ftcp-mode can choose driver] Driver: default (default; eBPF on Linux, WinDivert or ftcp-win.sys on Windows) | ebpf (Linux only)
     #     # driver-iface: eth0                  # [optional, Linux only if ftcp-mode can choose driver] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [optional, Linux only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # allow-udp-fallback: false           # [optional, Linux only with ftcp-mode: driver] Accept and reply to native adtp-udp packets on the same UDP port (default false)
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, only if ftcp-mode can choose tun] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
-    #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
+    #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the prefix length, 1..=30 for IPv4 and 1..=126 for IPv6; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
     #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
@@ -835,7 +839,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # obfs-password: '<password>'     # [adtp-udp-obfs only, required] Scrambling password, 4-4096 bytes, the same on both ends
   #   #     # server-addr: '192.0.2.20:8443'    # [optional] Connect directly to this IP:port instead of node server and port
   #   #     # bind-addr: '0.0.0.0:0'            # [optional] Local bind address and source port
-  #   #     # ftcp-mode: auto                   # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux IPv4 only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
+  #   #     # ftcp-mode: auto                   # [optional, adtp-ftcp only] auto (default, tries raw, driver, tun; Windows supports driver only) | raw [Linux 5.12+, CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ CAP_BPF + CAP_NET_ADMIN; Windows administrator + WinDivert or ftcp-win.sys] | tun [Linux only, CAP_NET_ADMIN and /dev/net/tun] | a list such as [driver, raw], tried in order
   #   #     # driver-type: default              # [optional, only if ftcp-mode can choose driver] Driver: default (default; eBPF on Linux, WinDivert or ftcp-win.sys on Windows) | ebpf (Linux only)
   #   #     # driver-iface: eth0                # [optional, Linux only if ftcp-mode can choose driver] Physical NIC for the eBPF attach (auto-detected from routing if omitted) [requires root]
   #   #     # ebpf-object: built-in             # [optional, Linux only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
@@ -1370,16 +1374,18 @@ route:                                          # Route rule list (first match f
 #     max-udp-sessions: 2048                    # Max concurrent TUN UDP sessions (default 2048, 0 = unlimited)
 #     fullcone: false                           # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)
 #     auto-route: true                          # Take over policy routing and systemd-resolved DNS via Netlink (default false) [requires root / CAP_NET_ADMIN]
-#     auto-redirect: false                      # Enable kernel-level TCP redirect, UDP/ICMP mark steering & DNS DNAT via Netlink nf_tables (default false) [requires root / CAP_NET_ADMIN]
 #     strict-route: false                       # Enable strict anti-leak routing (blocks traffic of unconfigured address families; requires auto-route; default false) [requires root / CAP_NET_ADMIN]
-#     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
-#     routing-mark: 2026                        # Anti-loop SO_MARK injected into all outbound sockets when auto-route is on (1..=2147483647) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
-#     auto-redirect-input-mark: 0x2023          # Firewall mark stamped by auto-redirect UDP/ICMP chains to steer into TUN (default 0x2023, 1..=2147483647, != routing-mark) [requires root / CAP_NET_ADMIN]
+#     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or linux.exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#     linux:                                    # Linux and Android only; ignored elsewhere
+#       route-mode: black                       # Or white, contra-tun or all-tun, which require auto-route and Linux (default black)
+#       auto-redirect: false                    # Enable kernel-level TCP redirect, UDP/ICMP mark steering & DNS DNAT via Netlink nf_tables (default false) [requires root / CAP_NET_ADMIN]
+#       include-interface: []                   # Bridge interfaces accepted by auto-redirect prerouting when allow-lan is off (e.g. ['docker0', 'virbr0']; requires auto-redirect) [requires root / CAP_NET_ADMIN]
+#       exclude-interface: []                   # Ingress NIC list exempt from policy routing and redirect (e.g. ['ap0']; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#       exclude-uid: []                         # Local UID list exempt from policy routing and redirect (e.g. [1000]; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#       exclude-uid-range: []                   # Inclusive UID range list exempt from policy routing and redirect (format '1000-1010' or '1000:1010'; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#       routing-mark: 2026                      # Anti-loop SO_MARK injected into all outbound sockets when auto-route is on (1..=2147483647) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
+#       auto-redirect-input-mark: 0x2023        # Firewall mark stamped by auto-redirect UDP/ICMP chains to steer into TUN (default 0x2023, 1..=2147483647, != routing-mark) [requires root / CAP_NET_ADMIN]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # Destination CIDR list exempt from auto-route/redirect (requires auto-route or auto-redirect) [requires root / CAP_NET_ADMIN]
-#     exclude-interface: []                     # Ingress NIC list exempt from policy routing and redirect (e.g. ['ap0']; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
-#     include-interface: []                     # Bridge interfaces accepted by auto-redirect prerouting when allow-lan is off (e.g. ['docker0', 'virbr0']; requires auto-redirect) [requires root / CAP_NET_ADMIN]
-#     exclude-uid: []                           # Local UID list exempt from policy routing and redirect (e.g. [1000]; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
-#     exclude-uid-range: []                     # Inclusive UID range list exempt from policy routing and redirect (format '1000-1010' or '1000:1010'; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
 #   system-proxy:                               # [optional] Automatic desktop (GNOME gsettings) system proxy setup
 #     inbound: local-mixed                      # Referenced local proxy inbound name (only http, socks5 or mixed inbounds)
 ```

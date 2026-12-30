@@ -4,6 +4,7 @@ pub(crate) mod client;
 pub(crate) mod handshake;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod probe;
+pub(crate) mod refill;
 #[cfg(target_os = "linux")]
 pub(crate) mod server_linux;
 pub(crate) mod veil;

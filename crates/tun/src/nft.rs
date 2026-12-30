@@ -17,6 +17,8 @@ use std::{
     os::fd::OwnedFd,
 };
 
+#[cfg(target_os = "linux")]
+use calibox_transport::nft::{IP_CT_DIR_ORIGINAL, NFT_CT_STATUS};
 use calibox_transport::nft::{
     IP_CT_DIR_REPLY, NF_ACCEPT, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_PRE_ROUTING,
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
@@ -55,6 +57,10 @@ const NFT_RETURN: i32 = -5;
 const RTN_LOCAL: u32 = 2;
 const RTN_BROADCAST: u32 = 3;
 const RTN_MULTICAST: u32 = 5;
+
+/// `IPS_DST_NAT`: the packet was sent to another address or port.
+#[cfg(target_os = "linux")]
+const IPS_DST_NAT: u32 = 1 << 5;
 
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
@@ -693,6 +699,182 @@ fn build_forward_chain(batch: &mut Vec<u8>, spec: &RedirectSpec<'_>) {
     }
 }
 
+/// The rules of `contra-tun` or `all-tun`, independent of auto-redirect. Keep the owner socket until
+/// all routes are gone.
+#[cfg(target_os = "linux")]
+pub(crate) struct ModeGuard {
+    fd: OwnedFd,
+    table: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl ModeGuard {
+    fn install(table: &'static str, rules: impl FnOnce(&mut Vec<u8>)) -> io::Result<Self> {
+        let fd = open_socket()?;
+        let mut batch = Vec::new();
+        push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
+        push_nlmsg(
+            &mut batch,
+            NFT_MSG_NEWTABLE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | libc::NLM_F_EXCL as u16,
+            next_seq(),
+            NFPROTO_INET,
+            0,
+            |b| {
+                attr_str(b, NFTA_TABLE_NAME, table);
+                attr_u32_be(b, NFTA_TABLE_FLAGS, NFT_TABLE_F_OWNER);
+            },
+        );
+        rules(&mut batch);
+        push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
+        send_batch(&fd, &batch)?;
+        Ok(Self { fd, table })
+    }
+
+    pub(crate) fn contra(config: &crate::Config, addresses: &[IpNet]) -> io::Result<Self> {
+        const TABLE: &str = "calibox_contra_tun";
+        Self::install(TABLE, |batch| contra_rules(batch, TABLE, config, addresses))
+    }
+
+    pub(crate) fn all(
+        config: &crate::Config,
+        addresses: &[IpNet],
+        excluded: &[IpNet],
+    ) -> io::Result<Self> {
+        const TABLE: &str = "calibox_all_tun";
+        Self::install(TABLE, |batch| {
+            all_rules(batch, TABLE, config, addresses, excluded);
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = send_batch(&self.fd, &build_delete_batch(NFPROTO_INET, self.table));
+    }
+}
+
+/// Marks connections that other hosts open to this one, so that they are routed into the TUN.
+#[cfg(target_os = "linux")]
+fn all_rules(
+    batch: &mut Vec<u8>,
+    table: &str,
+    config: &crate::Config,
+    addresses: &[IpNet],
+    excluded: &[IpNet],
+) {
+    const CHAIN: &str = "prerouting";
+    // After DNAT (-100), which can send the connection to a container instead.
+    let hook = NF_INET_PRE_ROUTING;
+    add_chain(batch, NFPROTO_INET, table, CHAIN, "filter", hook, -90);
+    let skipped = ["lo", config.device.as_str()];
+    for name in skipped
+        .into_iter()
+        .chain(config.linux.exclude_interface.iter().map(String::as_str))
+    {
+        add_inet_rule(batch, table, CHAIN, |e| {
+            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifname_padded(name));
+            expr_return(e);
+        });
+    }
+    // Answers to connections of this host, the proxy included, stay out of the TUN.
+    add_inet_rule(batch, table, CHAIN, |e| {
+        expr_ct_load(e, NFT_CT_DIRECTION, NFT_REG_1);
+        expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &[IP_CT_DIR_ORIGINAL]);
+        expr_return(e);
+    });
+    // Written back, a redirected packet would look like another connection to conntrack.
+    add_inet_rule(batch, table, CHAIN, |e| {
+        expr_ct_load(e, NFT_CT_STATUS, NFT_REG_1);
+        let (mask, zero) = (IPS_DST_NAT.to_ne_bytes(), [0; 4]);
+        expr_bitwise_mask(e, NFT_REG_1, NFT_REG_1, &mask, &zero);
+        expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &zero);
+        expr_return(e);
+    });
+    // Link-local packets cannot be forwarded.
+    let link_local: IpNet = "fe80::/10".parse().unwrap();
+    add_cidr_return_rule(batch, table, CHAIN, link_local);
+    for &net in excluded.iter().chain([&link_local]) {
+        add_cidr_rule(batch, table, CHAIN, net, true);
+    }
+    for (family, icmp, echo) in [
+        (NFPROTO_IPV4, libc::IPPROTO_ICMP, ICMP_ECHO_REQUEST),
+        (NFPROTO_IPV6, libc::IPPROTO_ICMPV6, ICMPV6_ECHO_REQUEST),
+    ] {
+        if !addresses
+            .iter()
+            .any(|net| net.addr().is_ipv4() == (family == NFPROTO_IPV4))
+        {
+            continue;
+        }
+        for proto in [libc::IPPROTO_TCP, libc::IPPROTO_UDP, icmp] {
+            add_inet_rule(batch, table, CHAIN, |e| {
+                expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[family]);
+                expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[proto as u8]);
+                if proto == icmp {
+                    expr_th_payload(e, NFT_REG_1, 0, 1);
+                    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[echo]);
+                }
+                expr_fib_daddr_type(e, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &RTN_LOCAL.to_ne_bytes());
+                let mark = config.linux.auto_redirect_input_mark.to_ne_bytes();
+                expr_immediate_bytes(e, NFT_REG_1, &mark);
+                expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn contra_rules(batch: &mut Vec<u8>, table: &str, config: &crate::Config, addresses: &[IpNet]) {
+    // After conntrack (-200), before auto-redirect (-150) and DNAT (-100).
+    // The kernel has already associated this skb with a connection. Read
+    // its direction without a second tuple lookup or a userspace cache.
+    add_chain(
+        batch,
+        NFPROTO_INET,
+        table,
+        "output",
+        "route",
+        NF_INET_LOCAL_OUT,
+        -151,
+    );
+    for family in [NFPROTO_IPV4, NFPROTO_IPV6] {
+        let matches = |net: &IpNet| net.addr().is_ipv4() == (family == NFPROTO_IPV4);
+        if !addresses.iter().any(matches) {
+            continue;
+        }
+        add_inet_rule(batch, table, "output", |e| {
+            expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[family]);
+            expr_ct_load(e, NFT_CT_DIRECTION, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[IP_CT_DIR_REPLY]);
+            expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifname_padded(&config.device));
+            // The system stack's local relay replies to a synthetic peer
+            // on the TUN. Those replies must go back through the stack.
+            for net in addresses.iter().filter(|net| matches(net)) {
+                match net.addr() {
+                    std::net::IpAddr::V4(ip) => {
+                        expr_net_payload(e, NFT_REG_1, 12, 4);
+                        expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ip.octets());
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        expr_net_payload(e, NFT_REG_1, 8, 16);
+                        expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ip.octets());
+                    }
+                }
+            }
+            expr_immediate_bytes(e, NFT_REG_1, &config.linux.routing_mark.to_ne_bytes());
+            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+        });
+    }
+}
+
 pub(crate) fn build_install_batch(spec: &RedirectSpec<'_>, include_del_first: bool) -> Vec<u8> {
     let mut batch = Vec::with_capacity(16_384);
     push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
@@ -738,12 +920,17 @@ pub(crate) fn build_install_batch(spec: &RedirectSpec<'_>, include_del_first: bo
 }
 
 fn add_cidr_return_rule(batch: &mut Vec<u8>, table: &str, chain: &str, net: IpNet) {
+    add_cidr_rule(batch, table, chain, net, false);
+}
+
+/// Skips the chain for packets from (`source`) or to `net`.
+fn add_cidr_rule(batch: &mut Vec<u8>, table: &str, chain: &str, net: IpNet, source: bool) {
     match net.trunc() {
         IpNet::V4(v4) => {
             add_inet_rule(batch, table, chain, |e| {
                 expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[NFPROTO_IPV4]);
-                expr_net_payload(e, NFT_REG_1, 16, 4);
+                expr_net_payload(e, NFT_REG_1, if source { 12 } else { 16 }, 4);
                 let net_bytes = v4.network().octets();
                 if v4.prefix_len() < 32 {
                     let mask = v4.netmask().octets();
@@ -757,7 +944,7 @@ fn add_cidr_return_rule(batch: &mut Vec<u8>, table: &str, chain: &str, net: IpNe
             add_inet_rule(batch, table, chain, |e| {
                 expr_meta_load(e, NFT_META_NFPROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[NFPROTO_IPV6]);
-                expr_net_payload(e, NFT_REG_1, 24, 16);
+                expr_net_payload(e, NFT_REG_1, if source { 8 } else { 24 }, 16);
                 let net_bytes = v6.network().octets();
                 if v6.prefix_len() < 128 {
                     let mask = v6.netmask().octets();

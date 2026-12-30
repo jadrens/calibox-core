@@ -484,7 +484,7 @@ impl TunRuntimePatch {
             tun.auto_route = v;
         }
         if let Some(v) = self.auto_redirect {
-            tun.auto_redirect = v;
+            tun.linux.auto_redirect = v;
         }
         if let Some(v) = self.strict_route {
             tun.strict_route = v;
@@ -502,7 +502,7 @@ impl TunRuntimePatch {
             "stack" => self.stack.take().is_some(),
             "mtu" => self.mtu.take().is_some(),
             "auto-route" => self.auto_route.take().is_some(),
-            "auto-redirect" => self.auto_redirect.take().is_some(),
+            "linux.auto-redirect" => self.auto_redirect.take().is_some(),
             "strict-route" => self.strict_route.take().is_some(),
             "endpoint-independent-nat" | "fullcone" => {
                 self.endpoint_independent_nat.take().is_some()
@@ -548,7 +548,7 @@ impl TunRuntimePatch {
         }
         if let Some(v) = self.auto_redirect {
             out.push(RuntimeOverrideEntry::new(
-                "tun.auto-redirect",
+                "tun.linux.auto-redirect",
                 "tun",
                 serde_json::json!(v),
                 updated_at,

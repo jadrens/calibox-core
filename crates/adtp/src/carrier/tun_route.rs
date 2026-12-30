@@ -1,12 +1,14 @@
-//! Linux routing, `/30` subnet pool allocation, device naming, and sysctl guards
+//! Linux routing, `/30` and `/126` subnet allocation, device naming, and sysctl guards
 //! for `ftcp-mode: tun`.
 
 #![cfg(target_os = "linux")]
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
+
+use rand::RngCore;
 
 /// Disjoint `/30` address pools tried in priority order:
 /// 1. `100.127.{40..=240}.0/30` (RFC 6598 CGNAT upper block)
@@ -66,16 +68,26 @@ pub(super) fn effective_routing_mark(bind: &calibox_transport::net::BindOptions)
     })
 }
 
-/// Probe the egress IPv4 address used as SNAT fallback when kernel `nft_masq` is unavailable.
+/// Probe the egress address used as SNAT fallback when kernel `nft_masq` is unavailable.
 pub(super) fn probe_snat_fallback_ip(
     peer_hint: Option<SocketAddr>,
     bind: &calibox_transport::net::BindOptions,
-) -> Option<Ipv4Addr> {
-    let probe_dst = match peer_hint {
-        Some(SocketAddr::V4(v4)) if !v4.ip().is_unspecified() => SocketAddr::V4(v4),
-        _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80),
+    ipv6: bool,
+) -> Option<IpAddr> {
+    let any: IpAddr = if ipv6 {
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).into()
+    } else {
+        Ipv4Addr::new(8, 8, 8, 8).into()
     };
-    let local_bind = SocketAddr::new(IpAddr::V4(bind.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)), 0);
+    let probe_dst = peer_hint
+        .filter(|peer| peer.is_ipv6() == ipv6 && !peer.ip().is_unspecified())
+        .unwrap_or(SocketAddr::new(any, 80));
+    let local_bind: IpAddr = if ipv6 {
+        bind.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED).into()
+    } else {
+        bind.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED).into()
+    };
+    let local_bind = SocketAddr::new(local_bind, 0);
     std::net::UdpSocket::bind(local_bind)
         .and_then(|s| {
             let _ = calibox_transport::net::mark_with_bind(&s, bind);
@@ -86,10 +98,18 @@ pub(super) fn probe_snat_fallback_ip(
             s.local_addr()
         })
         .ok()
-        .and_then(|a| match a.ip() {
-            IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-            _ => None,
-        })
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_unspecified())
+}
+
+/// A random `/126` of the unique local addresses (RFC 4193). With 40 random bits, nobody else
+/// has it.
+pub(super) fn random_point_to_point_v6_subnet() -> (Ipv6Addr, Ipv6Addr, u8) {
+    let mut ip = [0; 16];
+    rand::rngs::OsRng.fill_bytes(&mut ip[1..6]);
+    ip[0] = 0xfd;
+    let net = u128::from(Ipv6Addr::from(ip));
+    ((net | 1).into(), (net | 2).into(), 126)
 }
 
 fn collect_host_used_v4_prefixes() -> Vec<(u32, u32)> {
@@ -231,6 +251,12 @@ pub(super) struct GlobalSysctlGuard {
 }
 
 impl GlobalSysctlGuard {
+    /// Whether a carrier of this process has changed `path`.
+    fn holds(&self, path: &str) -> bool {
+        let reg = GLOBAL_SYSCTL_OVERRIDES.lock().unwrap();
+        reg.as_ref().is_some_and(|reg| reg.contains_key(path))
+    }
+
     /// Set a host-global sysctl to `value`, remembering the previous value for restore.
     /// Values that already match and were not set by us are left alone (and never restored).
     pub(super) fn set(&mut self, path: &str, value: &str) -> bool {
@@ -265,6 +291,21 @@ impl GlobalSysctlGuard {
         self.paths.push(path.to_string());
         true
     }
+}
+
+/// Lets the kernel forward IPv6. A router ignores the announcements of other routers unless
+/// `accept_ra` is 2, and a host that has its default route from them would lose it.
+pub(super) fn forward_ipv6(guard: &mut GlobalSysctlGuard) {
+    let conf = std::path::Path::new("/proc/sys/net/ipv6/conf");
+    for interface in std::fs::read_dir(conf).into_iter().flatten().flatten() {
+        let path = interface.path().join("accept_ra");
+        // An interface that another carrier has changed is held by this one, too.
+        let Some(path) = path.to_str() else { continue };
+        if guard.holds(path) || std::fs::read_to_string(path).is_ok_and(|now| now.trim() == "1") {
+            guard.set(path, "2\n");
+        }
+    }
+    guard.set("/proc/sys/net/ipv6/conf/all/forwarding", "1\n");
 }
 
 impl Drop for GlobalSysctlGuard {
@@ -308,6 +349,14 @@ mod tests {
             !0u32 << (32 - prefix)
         };
         (u32::from(ip) & mask, mask)
+    }
+
+    #[test]
+    fn ipv6_subnets_are_random_unique_local_ones() {
+        let (host, peer, prefix) = random_point_to_point_v6_subnet();
+        assert!(host.is_unique_local() && prefix == 126);
+        assert_eq!(u128::from(host) + 1, u128::from(peer));
+        assert_ne!(random_point_to_point_v6_subnet().0, host);
     }
 
     #[test]

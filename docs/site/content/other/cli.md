@@ -83,10 +83,11 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为旧[版本](/docs/config/overview/)的 calibox-core 配置时，更新到当前版本并保留注释．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
+转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
 
 | 选项 | 说明 |
 | --- | --- |
+| `--in-place` | 只把 calibox-core 配置更新到当前版本，见下文．不能与其他选项同用． |
 | `-o`、`--output <path>` | 写入文件，而不是标准输出． |
 | `--from <format>` | `auto`、`clash`、`xray`、`sing-box` 或 `calibox`．默认为 `auto`，即自动识别． |
 | `--work-dir <dir>` | 查找 `RULE-SET` 和 `LUA` 文件的目录．不指定时会略过这些规则． |
@@ -95,7 +96,15 @@ calibox-core convert -o config.yaml profile.json
 | `--no-ipv6` | 关闭 DNS 的 IPv6． |
 | `-h`、`--help` | 输出用法后退出． |
 
-部分内容会有变化：
+要把自己的 calibox-core 配置更新到当前[版本](/docs/config/overview/)，使用 `--in-place`：
+
+```sh
+calibox-core convert --in-place config.yaml
+```
+
+它只改格式，其他内容、注释和文件权限不变，原文件另存为 `config.yaml.v1`．结果未通过校验，或该副本已存在时，不改动文件．不带 `--in-place` 时，calibox-core 配置会当作订阅处理，去除下表中的本机文件与目录项．
+
+转换时部分内容会有变化：
 
 | 输入 | 结果 |
 | --- | --- |

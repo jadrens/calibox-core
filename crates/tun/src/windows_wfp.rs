@@ -11,23 +11,27 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
+use ipnet::IpNet;
+use parking_lot::Mutex;
 use windows_sys::{
     Win32::{
         Foundation::HANDLE,
         NetworkManagement::WindowsFilteringPlatform::{
             FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
             FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-            FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_TYPE, FWP_UINT8, FWP_UINT16,
-            FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-            FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-            FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_INDEX, FWPM_CONDITION_IP_LOCAL_ADDRESS,
-            FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
-            FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-            FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0,
-            FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
-            FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0,
+            FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_TYPE,
+            FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+            FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
+            FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_INDEX,
+            FWPM_CONDITION_IP_LOCAL_ADDRESS, FWPM_CONDITION_IP_LOCAL_PORT,
+            FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
+            FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0,
+            FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
+            FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
+            FwpmTransactionBegin0, FwpmTransactionCommit0,
         },
         Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP},
         System::Rpc::RPC_C_AUTHN_WINNT,
@@ -39,6 +43,8 @@ use windows_sys::{
 const SUBLAYER_GUID: GUID = GUID::from_u128(0x9a4b_7f21_3c8e_4d19_a6b2_0e5d_8c11_2026);
 // Dynamic sublayer guarding Wintun kernel-relay listeners against local/external direct access.
 const RELAY_SUBLAYER_GUID: GUID = GUID::from_u128(0x9a4b_7f21_3c8e_4d19_a6b2_0e5d_8c11_2027);
+// Dynamic sublayer that keeps other programs from going around the TUN, for `strict-route`.
+const STRICT_SUBLAYER_GUID: GUID = GUID::from_u128(0x9a4b_7f21_3c8e_4d19_a6b2_0e5d_8c11_2028);
 // Built-in MPSSVC Windows Firewall sublayer; cross-sublayer WFP arbitration treats MPSSVC_WF's
 // default inbound block as a veto over custom sublayers, so the narrow dynamic permit rule must
 // also be placed here at higher weight to override the default inbound block without netsh.
@@ -224,6 +230,33 @@ unsafe fn add_filter_in_sublayer(
     action: u32,
     conds: &mut [FWPM_FILTER_CONDITION0],
 ) -> u32 {
+    let mut filter_id = 0;
+    // SAFETY: the requirements are those of this function.
+    unsafe {
+        add_filter_with_id(
+            engine,
+            sublayer,
+            layer,
+            name,
+            weight,
+            action,
+            conds,
+            &mut filter_id,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_filter_with_id(
+    engine: HANDLE,
+    sublayer: GUID,
+    layer: GUID,
+    name: &[u16],
+    weight: u8,
+    action: u32,
+    conds: &mut [FWPM_FILTER_CONDITION0],
+    filter_id: &mut u64,
+) -> u32 {
     let filter = FWPM_FILTER0 {
         filterKey: GUID::from_u128(0),
         displayData: FWPM_DISPLAY_DATA0 {
@@ -253,9 +286,8 @@ unsafe fn add_filter_in_sublayer(
         filterId: 0,
         effectiveWeight: Default::default(),
     };
-    let mut filter_id: u64 = 0;
     // SAFETY: `engine` is open, `filter` and `conds` live for the call.
-    unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), &mut filter_id) }
+    unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), filter_id) }
 }
 
 unsafe fn add_filter(
@@ -604,4 +636,163 @@ pub(crate) fn install_relay_guard(
 
     tracing::debug!(tun_if_index, "installed dynamic WFP TUN relay guard");
     Ok(guard)
+}
+
+/// An interface that leads to the internet without the TUN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bypass {
+    pub if_index: u32,
+    pub ipv6: bool,
+    /// The networks that programs may still reach through it.
+    pub allowed: Vec<IpNet>,
+}
+
+/// Keeps other programs from using an interface directly, for `strict-route`. The routes do not
+/// stop a program that binds its socket to an interface or to the address of one.
+///
+/// Only new TCP connections and UDP flows that start here are blocked. What other hosts open to
+/// this one still gets its replies.
+pub(crate) struct StrictGuard {
+    guard: WfpGuard,
+    app_id: AppIdBlob,
+    active: Mutex<(Vec<Bypass>, Vec<u64>)>,
+}
+
+// SAFETY: `app_id` is only read after its creation, and freed once on Drop.
+unsafe impl Send for StrictGuard {}
+unsafe impl Sync for StrictGuard {}
+
+impl StrictGuard {
+    pub(crate) fn open() -> Result<Self> {
+        let app_id = exe_app_id(&std::env::current_exe()?)
+            .map_err(|rc| anyhow::anyhow!("no WFP application ID (win32=0x{rc:08x})"))?;
+        let guard = open_dynamic_engine("calibox-core strict route")
+            .map_err(|rc| anyhow::anyhow!("cannot open a WFP session (win32=0x{rc:08x})"))?;
+        let rc = register_sublayer(
+            guard.engine,
+            STRICT_SUBLAYER_GUID,
+            "calibox-core strict route",
+        );
+        ensure!(rc == 0, "cannot add a WFP sublayer (win32=0x{rc:08x})");
+        Ok(Self {
+            guard,
+            app_id,
+            active: Mutex::default(),
+        })
+    }
+
+    /// Replaces all filters in one step, so that nothing gets through in between.
+    pub(crate) fn update(&self, bypasses: Vec<Bypass>) -> Result<()> {
+        let mut active = self.active.lock();
+        if active.0 == bypasses {
+            return Ok(());
+        }
+        let engine = self.guard.engine;
+        // SAFETY: `engine` is open.
+        let rc = unsafe { FwpmTransactionBegin0(engine, 0) };
+        ensure!(rc == 0, "cannot begin a WFP transaction (win32=0x{rc:08x})");
+        let filters = self.replace(&active.1, &bypasses).and_then(|filters| {
+            // SAFETY: a transaction is open.
+            let rc = unsafe { FwpmTransactionCommit0(engine) };
+            ensure!(rc == 0, "cannot commit WFP filters (win32=0x{rc:08x})");
+            Ok(filters)
+        });
+        match filters {
+            Ok(filters) => {
+                tracing::info!(?bypasses, "only the TUN leads to the internet now");
+                *active = (bypasses, filters);
+                Ok(())
+            }
+            Err(error) => {
+                // SAFETY: `engine` is open. This does nothing if no transaction is.
+                unsafe { FwpmTransactionAbort0(engine) };
+                Err(error)
+            }
+        }
+    }
+
+    fn replace(&self, old: &[u64], bypasses: &[Bypass]) -> Result<Vec<u64>> {
+        for &id in old {
+            // SAFETY: `engine` is open.
+            let rc = unsafe { FwpmFilterDeleteById0(self.guard.engine, id) };
+            ensure!(rc == 0, "cannot delete a WFP filter (win32=0x{rc:08x})");
+        }
+        let name = to_wide_nul("calibox-core strict route");
+        let mut filters = Vec::new();
+        let mut add = |ipv6: bool, weight, action, conds: &mut [FWPM_FILTER_CONDITION0]| {
+            let layer = if ipv6 {
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6
+            } else {
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4
+            };
+            let mut id = 0;
+            // SAFETY: `engine` is open, and what `conds` points to outlives the call.
+            let rc = unsafe {
+                add_filter_with_id(
+                    self.guard.engine,
+                    STRICT_SUBLAYER_GUID,
+                    layer,
+                    &name,
+                    weight,
+                    action,
+                    conds,
+                    &mut id,
+                )
+            };
+            ensure!(rc == 0, "cannot add a WFP filter (win32=0x{rc:08x})");
+            filters.push(id);
+            Ok(())
+        };
+        // Conditions on the same field are alternatives, those on different fields must all match.
+        let tcp = make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, IPPROTO_TCP as u8);
+        let udp = make_u8_cond(FWPM_CONDITION_IP_PROTOCOL, IPPROTO_UDP as u8);
+        for (ipv6, dhcp) in [(false, 67), (true, 547)] {
+            let this = make_blob_cond(FWPM_CONDITION_ALE_APP_ID, self.app_id.0);
+            add(ipv6, 15, FWP_ACTION_PERMIT, &mut [this])?;
+            let loopback = make_u32_match_cond(
+                FWPM_CONDITION_FLAGS,
+                FWP_MATCH_FLAGS_ALL_SET,
+                FWP_CONDITION_FLAG_IS_LOOPBACK,
+            );
+            add(ipv6, 15, FWP_ACTION_PERMIT, &mut [loopback])?;
+            let dhcp = make_u16_cond(FWPM_CONDITION_IP_REMOTE_PORT, dhcp);
+            add(ipv6, 15, FWP_ACTION_PERMIT, &mut [udp, dhcp])?;
+        }
+        for bypass in bypasses {
+            let interface = make_u32_cond(FWPM_CONDITION_INTERFACE_INDEX, bypass.if_index);
+            for net in &bypass.allowed {
+                let (mut v4, mut v6);
+                let value = match net {
+                    IpNet::V4(net) => {
+                        v4 = FWP_V4_ADDR_AND_MASK {
+                            addr: net.network().into(),
+                            mask: net.netmask().into(),
+                        };
+                        FWP_CONDITION_VALUE0 {
+                            r#type: FWP_V4_ADDR_MASK,
+                            Anonymous: FWP_CONDITION_VALUE0_0 {
+                                v4AddrMask: &mut v4,
+                            },
+                        }
+                    }
+                    IpNet::V6(net) => {
+                        v6 = FWP_V6_ADDR_AND_MASK {
+                            addr: net.network().octets(),
+                            prefixLength: net.prefix_len(),
+                        };
+                        FWP_CONDITION_VALUE0 {
+                            r#type: FWP_V6_ADDR_MASK,
+                            Anonymous: FWP_CONDITION_VALUE0_0 {
+                                v6AddrMask: &mut v6,
+                            },
+                        }
+                    }
+                };
+                let remote = make_addr_cond(FWPM_CONDITION_IP_REMOTE_ADDRESS, value);
+                add(bypass.ipv6, 14, FWP_ACTION_PERMIT, &mut [interface, remote])?;
+            }
+            add(bypass.ipv6, 1, FWP_ACTION_BLOCK, &mut [interface, tcp, udp])?;
+        }
+        Ok(filters)
+    }
 }

@@ -23,6 +23,7 @@
 //! without such a proof, and every copy of an opening, on to a real HTTP/3 site.
 
 mod client;
+mod cronet;
 mod crypto_stream;
 mod packet;
 mod proof;
@@ -45,6 +46,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::{Deref, Range};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use calibox_chrome_quic::INITIAL_PACKET_SIZE;
@@ -58,7 +60,7 @@ use self::server::Arrival;
 use super::udp::UdpCarrier;
 use super::{CarrierFuture, PacketCarrier};
 use crate::clock::Instant;
-use crate::config::CarrierOptions;
+use crate::config::{CarrierOptions, Fingerprint};
 use crate::error::{AdtpError, Result};
 
 /// Supported server connection ID length range (`4..=20` bytes).
@@ -264,12 +266,21 @@ pub struct QuicCarrier {
     end: End,
 }
 
+/// Whether `fingerprint: cronet` has what it needs.
+pub(crate) fn check_cronet() -> Result<()> {
+    cronet::Cronet::installed().map(drop)
+}
+
 /// Initial SNI probed against our own loopback `http-target` so the first authenticated client
 /// gets the real certificate handshake shape before per-SNI probes complete.
 const OWN_COVER_INITIAL_SNI: &str = "localhost";
 
 impl QuicCarrier {
-    pub(super) fn new(udp: UdpCarrier, is_server: bool, opts: &CarrierOptions) -> Result<Self> {
+    pub(super) async fn new(
+        udp: UdpCarrier,
+        is_server: bool,
+        opts: &CarrierOptions,
+    ) -> Result<Self> {
         if is_server {
             let target = opts.target.as_deref();
             let site = target.map(|target| (target, opts.bind.clone()));
@@ -288,13 +299,19 @@ impl QuicCarrier {
             return Ok(carrier);
         }
         match (opts.psks.as_slice(), &opts.sni) {
-            ([psk], Some(sni)) => Ok(Self::client_with_bind(
-                udp,
-                psk,
-                sni,
-                opts.zero_rtt,
-                opts.bind.clone(),
-            )),
+            ([psk], Some(sni)) => {
+                let carrier =
+                    Self::client_with_bind(udp, psk, sni, opts.zero_rtt, opts.bind.clone());
+                match opts.fingerprint {
+                    Fingerprint::Basic => Ok(carrier),
+                    Fingerprint::Cronet => {
+                        let limit = Duration::from_millis(opts.handshake_timeout_ms);
+                        let cronet = cronet::Cronet::installed()?;
+                        let samples = cronet::Samples::new(cronet, sni, limit).await?;
+                        Ok(carrier.with_samples(samples))
+                    }
+                }
+            }
             _ => Err(AdtpError::InvalidConfig(
                 "adtp-udp-quic requires a psk and an sni".into(),
             )),
@@ -322,6 +339,14 @@ impl QuicCarrier {
                 bind_opts,
             },
         }
+    }
+
+    /// Take the openings from `samples`.
+    fn with_samples(mut self, samples: Arc<cronet::Samples>) -> Self {
+        if let End::Client { state, .. } = &mut self.end {
+            state.use_samples(samples);
+        }
+        self
     }
 
     /// `site` is the address of the HTTP/3 site for strangers, and how to reach it.

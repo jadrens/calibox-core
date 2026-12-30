@@ -45,19 +45,8 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
         "macOS utun currently supports only the smoltcp stack"
     );
     ensure!(
-        !config.auto_redirect,
-        "auto-redirect is supported only on Linux"
-    );
-    ensure!(
         !config.auto_route_lan,
         "auto-route-lan is supported only on Linux"
-    );
-    ensure!(
-        config.exclude_interface.is_empty()
-            && config.include_interface.is_empty()
-            && config.exclude_uid.is_empty()
-            && config.exclude_uid_range.is_empty(),
-        "exclude-interface, include-interface and exclude-uid are supported only on Linux"
     );
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
@@ -352,8 +341,10 @@ impl Routes {
         if has_v6 {
             let gw = default_v6.as_ref().and_then(|d| d.gateway.as_deref());
             for net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
+                // The TUN has an IPv6 address by default, even if the network has no IPv6.
                 let Some(gw) = gw else {
-                    bail!("route-exclude-address {net} requires an existing IPv6 default gateway");
+                    tracing::warn!(%net, "skipping route-exclude-address: the host has no IPv6 default gateway");
+                    continue;
                 };
                 let cidr = net.to_string();
                 routes.add(

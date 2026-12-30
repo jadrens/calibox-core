@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_client};
 use crate::cc::RateCap;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, Fingerprint};
 use crate::error::{AdtpError, Result};
 use crate::mux::{AdtpStream, Lease, StreamMuxer};
 use crate::path_cache::PathProfileCache;
@@ -216,6 +216,10 @@ impl AdtpClientPool {
         carrier_factory: Option<CarrierFactory>,
     ) -> Result<Self> {
         config.validate()?;
+        // Better now than when the first connection fails.
+        if config.fingerprint == Fingerprint::Cronet {
+            crate::carrier::quic::check_cronet()?;
+        }
         let path_cache = Arc::new(PathProfileCache::new(
             config.path_cache_capacity,
             Duration::from_secs(config.path_cache_ttl_secs),

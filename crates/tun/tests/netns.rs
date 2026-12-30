@@ -12,7 +12,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
-use calibox_tun::{Config, Stack, prepare};
+use calibox_tun::{Config, RouteMode, Stack, prepare};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, duplex, split},
     net::TcpStream,
@@ -77,13 +77,15 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.1/32".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: true,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["dummy0".into()],
-        exclude_uid: vec![0],
-        exclude_uid_range: Vec::new(),
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            exclude_interface: vec!["dummy0".into()],
+            exclude_uid: vec![0],
+            routing_mark: 7001,
+            ..Default::default()
+        },
         endpoint_independent_nat: true,
         forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 4096,
@@ -149,13 +151,14 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.2/32".into()],
         auto_route: false,
-        auto_redirect: true,
         strict_route: false,
         route_exclude_address: vec!["172.31.0.0/16".into()],
-        exclude_interface: vec!["ap0".into()],
-        exclude_uid: Vec::new(),
-        exclude_uid_range: Vec::new(),
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            exclude_interface: vec!["ap0".into()],
+            routing_mark: 7001,
+            ..Default::default()
+        },
         endpoint_independent_nat: false,
         forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 0,
@@ -289,12 +292,8 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
             mtu: 1420,
             addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
             auto_route: false,
-            auto_redirect: false,
             strict_route: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
             ..Config::default()
         };
 
@@ -439,9 +438,11 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: false,
         strict_route: false,
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            routing_mark: 7001,
+            ..Default::default()
+        },
         dns_hijack: true,
         ..Config::default()
     };
@@ -490,6 +491,28 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
             query.extend_from_slice(args);
             let route = cmd_out("ip", &query);
             assert!(route.contains(&format!("dev {dev}")), "{query:?}: {route}");
+        }
+    }
+
+    // systemd-resolved can select a physical address before the lookup.
+    // No nftables DNAT or resolved link configuration is needed here.
+    for (gateway, physical) in [
+        ("172.31.0.1", "172.31.1.2"),
+        ("fd25:a07c:6a30::1", "fd25:a07c:6a30::2"),
+    ] {
+        for proto in ["udp", "tcp"] {
+            for (port, mark, dev) in [
+                ("53", "0", "calibox0"),
+                ("53", "7001", "lan_dns0"),
+                ("443", "0", "lan_dns0"),
+            ] {
+                let query = [
+                    "route", "get", gateway, "from", physical, "mark", mark, "ipproto", proto,
+                    "dport", port,
+                ];
+                let route = cmd_out("ip", &query);
+                assert!(route.contains(&format!("dev {dev}")), "{query:?}: {route}");
+            }
         }
     }
 
@@ -649,11 +672,14 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: false,
         auto_route_lan: true,
         route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
-        routing_mark: 7001,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            routing_mark: 7001,
+            ..Default::default()
+        },
         ..Config::default()
     };
 
@@ -824,9 +850,12 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
             mtu: 1420,
             addresses: vec!["172.19.0.1/32".into(), "fd00:19::1/128".into()],
             auto_route: false,
-            auto_redirect: true,
-            routing_mark: 7001,
-            auto_redirect_input_mark: 0x2023,
+            linux: calibox_tun::LinuxOptions {
+                auto_redirect: true,
+                routing_mark: 7001,
+                auto_redirect_input_mark: 0x2023,
+                ..Default::default()
+            },
             forward_icmp: ForwardIcmp::Local,
             dns_hijack: true,
             allow_lan: true,
@@ -865,6 +894,15 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         timeout(Duration::from_secs(3), tcp4.read_exact(&mut buf)).await??;
         assert_eq!(&buf, b"tcp4-redir");
         drop(tcp4);
+        let mut tcp6 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("[2001:db8::42]:443"),
+        )
+        .await??;
+        tcp6.write_all(b"tcp6-redir").await?;
+        timeout(Duration::from_secs(3), tcp6.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"tcp6-redir");
+        drop(tcp6);
 
         // 3. MarkMode UDP steering works without auto-route across Smoltcp, Mixed, AND System,
         // including sockets explicitly bound to the physical NIC IP!
@@ -877,7 +915,7 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(from, "198.51.100.42:8443".parse()?);
         assert_eq!(&ubuf[..n], b"udp4-mark-bound");
 
-        let udp6 = UdpSocket::bind("[::]:0").await?;
+        let udp6 = UdpSocket::bind("[fd25:a07c:6a30::2]:0").await?;
         udp6.send_to(b"udp6-mark", "[2001:db8::42]:8443").await?;
         let (n6, from6) = timeout(Duration::from_secs(3), udp6.recv_from(&mut ubuf)).await??;
         assert_eq!(from6, "[2001:db8::42]:8443".parse()?);
@@ -928,6 +966,16 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(&dtbuf, b"dns-tcp4");
         drop(dns_tcp4);
 
+        let mut dns_tcp6 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("[fd25:a07c:6a30::1]:53"),
+        )
+        .await??;
+        dns_tcp6.write_all(b"dns-tcp6").await?;
+        timeout(Duration::from_secs(3), dns_tcp6.read_exact(&mut dtbuf)).await??;
+        assert_eq!(&dtbuf, b"dns-tcp6");
+        drop(dns_tcp6);
+
         // 6. Live `NETLINK_ROUTE` topology change triggers atomic `nf_tables` table refresh across all chains!
         if stack == Stack::System {
             cmd_out("ip", &["route", "add", "10.77.0.0/16", "dev", "wan_mark0"]);
@@ -968,7 +1016,500 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
         assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
     }
 
+    // Without TUN addresses only TCP is redirected, but for both families.
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        addresses: Vec::new(),
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
+            routing_mark: 7001,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let task = tokio::spawn(prepare(config, "redir-tcp".into(), handler.clone()).await?);
+    for target in ["198.51.100.42:443", "[2001:db8::42]:443"] {
+        let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target)).await??;
+        tcp.write_all(b"tcp").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"tcp");
+    }
+    let hosts: Vec<_> = handler
+        .flows
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|flow| flow.target.host.clone())
+        .collect();
+    assert_eq!(hosts, ["198.51.100.42", "2001:db8::42"]);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
+
     cmd_out("ip", &["link", "del", "wan_mark0"]);
 
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn white_captures_physical_sources_and_keeps_exclusions() -> Result<()> {
+    use tokio::net::{TcpSocket, UdpSocket};
+
+    calibox_transport::net::set_routing_mark(7001)?;
+    for args in [
+        "link add wan0 type dummy",
+        "link set wan0 up",
+        "addr add 192.0.2.2/24 dev wan0",
+        "-6 addr add fd00:1::2/64 dev wan0 nodad",
+        "route add default via 192.0.2.1",
+        "-6 route add default via fd00:1::1",
+    ] {
+        cmd_out("ip", &args.split(' ').collect::<Vec<_>>());
+    }
+    let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        auto_route: true,
+        linux: calibox_tun::LinuxOptions {
+            route_mode: calibox_tun::RouteMode::White,
+            routing_mark: 7001,
+            ..Default::default()
+        },
+        addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
+        route_exclude_address: vec!["203.0.113.0/24".into(), "2001:db8:1::/48".into()],
+        ..Config::default()
+    };
+    let service = prepare(config, "tun-in".into(), handler.clone()).await?;
+    let task = tokio::spawn(service);
+
+    for (family, src, public, excluded, lan) in [
+        (
+            "-4",
+            "192.0.2.2",
+            "198.51.100.1",
+            "203.0.113.1",
+            "192.0.2.9",
+        ),
+        (
+            "-6",
+            "fd00:1::2",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            "fd00:1::9",
+        ),
+    ] {
+        let device = |args: &str| {
+            let mut all = vec![family, "route", "get"];
+            all.extend(args.split(' '));
+            let out = cmd_out("ip", &all);
+            let mut words = out.split_whitespace();
+            words.find(|word| *word == "dev").unwrap();
+            words.next().unwrap().to_owned()
+        };
+        assert_eq!(device(public), "calibox0");
+        assert_eq!(device(&format!("{public} from {src}")), "calibox0");
+        assert_eq!(device(&format!("{public} from {src} mark 7001")), "wan0");
+        assert_eq!(device(&format!("{excluded} from {src}")), "wan0");
+        assert_eq!(device(&format!("{lan} from {src}")), "wan0");
+    }
+
+    for (src, dst) in [
+        ("192.0.2.2:0", "198.51.100.1:31002"),
+        ("[fd00:1::2]:0", "[2001:db8::1]:31002"),
+    ] {
+        let src: std::net::SocketAddr = src.parse()?;
+        let dst: std::net::SocketAddr = dst.parse()?;
+        let socket = if src.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.bind(src)?;
+        let mut tcp = timeout(Duration::from_secs(5), socket.connect(dst)).await??;
+        tcp.write_all(b"out").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(5), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"out");
+        let udp = UdpSocket::bind(src).await?;
+        udp.send_to(b"udp", dst).await?;
+        let (n, from) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await??;
+        assert_eq!((n, from), (3, dst));
+    }
+    assert_eq!(handler.flows.lock().unwrap().len(), 4);
+
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
+        rules
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_preserves_server_replies_and_captures_bound_clients() -> Result<()> {
+    check_inbound(RouteMode::ContraTun, Stack::Smoltcp, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_system_relay() -> Result<()> {
+    check_inbound(RouteMode::ContraTun, Stack::System, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and nft_ct"]
+async fn contra_tun_mixed_with_auto_redirect() -> Result<()> {
+    check_inbound(RouteMode::ContraTun, Stack::Mixed, true).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_passes_inbound_connections_through_the_device() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::Smoltcp, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_system_relay() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::System, false).await
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN, nft_ct and nft_fib"]
+async fn all_tun_mixed_with_auto_redirect() -> Result<()> {
+    check_inbound(RouteMode::AllTun, Stack::Mixed, true).await
+}
+
+/// More that `all-tun` has to carry: a long answer and a fragmented datagram.
+fn serve_bulk(address: &str) -> Result<()> {
+    use std::io::Write;
+    let tcp = std::net::TcpListener::bind(address)?;
+    let udp = std::net::UdpSocket::bind(address)?;
+    std::thread::spawn(move || {
+        let (mut client, _) = tcp.accept().unwrap();
+        client.write_all(&[7; 300_000]).unwrap();
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let (n, from) = udp.recv_from(&mut buf).unwrap();
+        udp.send_to(&buf[..n], from).unwrap();
+    });
+    Ok(())
+}
+
+/// Another host connects to services here, and this host connects back to the same address.
+async fn check_inbound(mode: RouteMode, stack: Stack, auto_redirect: bool) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use tokio::net::{TcpListener, TcpSocket, UdpSocket};
+
+    calibox_transport::net::set_routing_mark(7001)?;
+    let before = cmd_out("nft", &["list", "tables"]);
+    let rules = ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"]));
+    let all = mode == RouteMode::AllTun;
+    if all {
+        for family in ["ipv4", "ipv6"] {
+            std::fs::write(format!("/proc/sys/net/{family}/conf/all/forwarding"), "0")?;
+        }
+        // Values that turning forwarding on and off would lose.
+        std::fs::write("/proc/sys/net/ipv4/conf/lo/forwarding", "1")?;
+        std::fs::write("/proc/sys/net/ipv4/conf/all/accept_redirects", "0")?;
+        // What a killed process leaves behind. The next one has to put the rule back.
+        for family in ["-4", "-6"] {
+            let local = ["lookup", "local"];
+            cmd_out(
+                "ip",
+                &[&[family, "rule", "add", "pref", "8792"], &local[..]].concat(),
+            );
+            cmd_out(
+                "ip",
+                &[&[family, "rule", "del", "pref", "0"], &local[..]].concat(),
+            );
+        }
+    }
+    // A separate network namespace sends both TCP and UDP to local listeners.
+    // Use a source behind the gateway so main's connected prefix cannot hide
+    // a broken reply path. No named namespaces survive a failed assertion.
+    let mut peer = Command::new("unshare")
+        .args([
+            "--net",
+            "python3",
+            "-uc",
+            r#"
+import socket, subprocess, sys
+print('ready')
+input()
+def ip(args):
+    subprocess.run(['ip'] + args.split(), check=True)
+ip('link set lo up')
+# The kernel cannot look for neighbours of 2001:db8::1 until the link-local address is ready.
+for name in ('all', 'peer0'):
+    with open(f'/proc/sys/net/ipv6/conf/{name}/accept_dad', 'w') as f:
+        f.write('0')
+ip('link set peer0 up')
+ip('addr add 192.0.2.1/24 dev peer0')
+ip('-6 addr add fd00:1::1/64 dev peer0 nodad')
+ip('addr add 198.51.100.1/32 dev lo')
+ip('-6 addr add 2001:db8::1/128 dev lo nodad')
+for af, src, dst in [(socket.AF_INET,'198.51.100.1','192.0.2.2'),
+                      (socket.AF_INET6,'2001:db8::1','fd00:1::2')]:
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(af,kind) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31001))
+            for msg in (b'one', b'two'):
+                s.sendall(msg)
+                assert s.recv(3, socket.MSG_WAITALL) == msg
+    if sys.argv[1] == 'true':
+        subprocess.run(['ping','-c1','-W3','-I',src,dst], check=True, stdout=subprocess.DEVNULL)
+        with socket.socket(af,socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            try:
+                s.connect((dst,31009))
+                raise SystemExit('closed port accepted')
+            except ConnectionRefusedError:
+                pass
+        with socket.socket(af,socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31009))
+            s.send(b'x')
+            try:
+                s.recv(1)
+                raise SystemExit('closed UDP port answered')
+            except ConnectionRefusedError:
+                pass
+        with socket.socket(af,socket.SOCK_STREAM) as s:
+            s.settimeout(10)
+            s.bind((src,0))
+            s.connect((dst,31003))
+            with s.makefile('rb') as f:
+                assert len(f.read()) == 300000
+        with socket.socket(af,socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.bind((src,0))
+            s.connect((dst,31003))
+            # A veth drops frames above the MTU of the other end.
+            ip('link set peer0 mtu 1400')
+            s.send(b'z' * 3000)
+            assert s.recv(4096) == b'z' * 3000
+            ip('link set peer0 mtu 1500')
+print('passed')
+input()
+"#,
+            &all.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    let mut peer_out = BufReader::new(peer.stdout.take().unwrap());
+    peer_out.read_line(&mut ready)?;
+    assert_eq!(ready.trim(), "ready");
+    cmd_out(
+        "ip",
+        &[
+            "link",
+            "add",
+            "wan0",
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "peer0",
+            "netns",
+            &peer.id().to_string(),
+        ],
+    );
+    cmd_out("ip", &["link", "set", "wan0", "up"]);
+    cmd_out("ip", &["addr", "add", "192.0.2.2/24", "dev", "wan0"]);
+    cmd_out(
+        "ip",
+        &["-6", "addr", "add", "fd00:1::2/64", "dev", "wan0", "nodad"],
+    );
+    cmd_out(
+        "ip",
+        &["route", "add", "default", "via", "192.0.2.1", "dev", "wan0"],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd00:1::1",
+            "dev",
+            "wan0",
+        ],
+    );
+    std::fs::write("/proc/sys/net/ipv4/conf/wan0/rp_filter", "2")?;
+    std::fs::write("/proc/sys/net/ipv6/conf/wan0/accept_ra", "1")?;
+    let settings = || {
+        [
+            "ipv4/conf/all/forwarding",
+            "ipv4/conf/default/forwarding",
+            "ipv4/conf/lo/forwarding",
+            "ipv4/conf/wan0/forwarding",
+            "ipv4/conf/all/accept_redirects",
+            "ipv4/ip_early_demux",
+            "ipv6/conf/all/forwarding",
+            "ipv6/conf/default/forwarding",
+            "ipv6/conf/wan0/forwarding",
+            "ipv6/conf/wan0/accept_ra",
+        ]
+        .map(|name| std::fs::read_to_string(format!("/proc/sys/net/{name}")).unwrap())
+    };
+    let settings_before = settings();
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        auto_route: true,
+        stack,
+        linux: calibox_tun::LinuxOptions {
+            auto_redirect,
+            route_mode: mode,
+            routing_mark: 7001,
+            ..Default::default()
+        },
+        addresses: vec!["172.19.0.1/30".into(), "fd00:19::1/126".into()],
+        ..Config::default()
+    };
+    let service = prepare(config, "tun-in".into(), handler.clone()).await?;
+    let task = tokio::spawn(service);
+    if all {
+        let [forward, _, _, _, _, demux, forward_v6, _, _, accept_ra] =
+            settings().map(|value| value.trim().to_owned());
+        assert_eq!(
+            [forward, demux, forward_v6, accept_ra],
+            ["1", "0", "1", "2"]
+        );
+    } else {
+        assert_eq!(settings(), settings_before);
+    }
+    let servers = ["192.0.2.2:31001", "[fd00:1::2]:31001"];
+    let mut listeners = Vec::new();
+    for addr in servers {
+        listeners.push((TcpListener::bind(addr).await?, UdpSocket::bind(addr).await?));
+        if all {
+            serve_bulk(&addr.replace("31001", "31003"))?;
+        }
+    }
+    if all {
+        // The peer still offers the larger segments of its own link.
+        cmd_out("ip", &["link", "set", "wan0", "mtu", "1400"]);
+    }
+    writeln!(peer.stdin.as_mut().unwrap(), "go")?;
+    timeout(Duration::from_secs(15), async {
+        for (listener, udp) in listeners {
+            let (mut tcp, _) = listener.accept().await?;
+            let mut buf = [0; 3];
+            for _ in 0..2 {
+                tcp.read_exact(&mut buf).await?;
+                tcp.write_all(&buf).await?;
+            }
+            for _ in 0..2 {
+                let (n, from) = udp.recv_from(&mut buf).await?;
+                udp.send_to(&buf[..n], from).await?;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    let passed = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        peer_out.read_line(&mut line).map(|_| line)
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(40), passed).await???.trim(),
+        "passed"
+    );
+    assert!(handler.flows.lock().unwrap().is_empty());
+    // Unlike /sys, this belongs to the current network namespace.
+    let devices = std::fs::read_to_string("/proc/net/dev")?;
+    let through: u64 = devices
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("calibox0:"))
+        .and_then(|line| line.split_whitespace().nth(9))
+        .unwrap()
+        .parse()?;
+    // Both directions of 600 KB, or nothing at all.
+    assert_eq!(through > 400, all, "{through} packets entered the TUN");
+    // A bound client using the very same address pair is a new connection.
+    for (src, dst) in [
+        ("192.0.2.2:0", "198.51.100.1:31002"),
+        ("[fd00:1::2]:0", "[2001:db8::1]:31002"),
+    ] {
+        let src: std::net::SocketAddr = src.parse()?;
+        let dst: std::net::SocketAddr = dst.parse()?;
+        let socket = if src.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.bind(src)?;
+        let mut tcp = timeout(Duration::from_secs(5), socket.connect(dst)).await??;
+        tcp.write_all(b"out").await?;
+        let mut buf = [0; 3];
+        timeout(Duration::from_secs(5), tcp.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"out");
+        let udp = UdpSocket::bind(src).await?;
+        udp.send_to(b"udp", dst).await?;
+        let (n, from) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await??;
+        assert_eq!((n, from), (3, dst));
+        assert_eq!(&buf, b"udp");
+    }
+    assert_eq!(handler.flows.lock().unwrap().len(), 4);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(cmd_out("nft", &["list", "tables"]), before);
+    assert_eq!(
+        ["-4", "-6"].map(|family| cmd_out("ip", &[family, "rule"])),
+        rules
+    );
+    assert_eq!(settings(), settings_before);
+    // The veth pair disappears with the peer.
+    writeln!(peer.stdin.take().unwrap(), "done")?;
+    assert!(peer.wait()?.success());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn default_addresses_take_ipv6_along_if_the_host_has_it() -> Result<()> {
+    let _ = calibox_transport::net::set_routing_mark(7001);
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+    let disable = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+    for (value, count) in [("1", 1), ("0", 2)] {
+        std::fs::write(disable, value)?;
+        let config = Config {
+            auto_route: true,
+            linux: calibox_tun::LinuxOptions {
+                routing_mark: 7001,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(config.addresses.len(), count);
+        let handler = Arc::new(EchoHandler::default());
+        let task = tokio::spawn(prepare(config, "tun".into(), handler).await?);
+        // The host has no default route, so only the TUN can take these.
+        for target in &["198.51.100.42:443", "[2001:db8::42]:443"][..count] {
+            let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(*target)).await??;
+            tcp.write_all(b"tcp").await?;
+            let mut buf = [0; 3];
+            timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+            assert_eq!(&buf, b"tcp");
+        }
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
     Ok(())
 }

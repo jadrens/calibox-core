@@ -6,10 +6,14 @@ use anyhow::Result;
 use calibox_transport::Handler;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+mod alltun;
 pub mod checksum;
 pub mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inherited;
+#[cfg(any(target_os = "windows", test))]
+mod lan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -26,6 +30,8 @@ pub mod passage;
 mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod restore;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod routes;
 pub mod segments;
@@ -66,6 +72,21 @@ pub enum ForwardIcmp {
     Route,
 }
 
+/// Linux policy for local packets whose source address is already known.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteMode {
+    /// Preserve the host route for physical source addresses.
+    #[default]
+    Black,
+    /// Send everything to TUN except LAN routes and explicit exclusions.
+    White,
+    /// Keep only tracked replies on the host route.
+    ContraTun,
+    /// Also pass connections from other hosts through TUN on their way to local services.
+    AllTun,
+}
+
 /// Selects how packets delivered by the TUN device become Handler calls.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +123,43 @@ pub(crate) fn effective_auto_redirect_marks(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LinuxOptions {
+    /// Which packets enter the TUN.
+    pub route_mode: RouteMode,
+    /// Linux nf_tables TCP transparent redirect to a local listener.
+    pub auto_redirect: bool,
+    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
+    pub include_interface: Vec<String>,
+    /// Interfaces whose traffic stays out of the TUN.
+    pub exclude_interface: Vec<String>,
+    /// UIDs excluded from auto-route and auto-redirect.
+    pub exclude_uid: Vec<u32>,
+    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
+    pub exclude_uid_range: Vec<String>,
+    /// `SO_MARK` of the sockets of this program, which keeps them out of the TUN.
+    pub routing_mark: u32,
+    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
+    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
+    pub auto_redirect_input_mark: u32,
+}
+
+impl Default for LinuxOptions {
+    fn default() -> Self {
+        Self {
+            route_mode: RouteMode::Black,
+            auto_redirect: false,
+            include_interface: Vec::new(),
+            exclude_interface: Vec::new(),
+            exclude_uid: Vec::new(),
+            exclude_uid_range: Vec::new(),
+            routing_mark: 2026,
+            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
@@ -113,29 +171,16 @@ pub struct Config {
     pub addresses: Vec<String>,
     #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
-    /// Linux nf_tables TCP transparent redirect to a local listener.
-    #[serde(rename(deserialize = "auto-redirect"))]
-    pub auto_redirect: bool,
     /// Enforce strict TUN routing (blocks unconfigured IP family so traffic cannot leak).
     #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
-    /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux only).
-    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `exclude-interface` first.
+    /// Route LAN / non-default `main` subnets into TUN instead of exempting them (Linux and Windows).
+    /// Warning: exclude the gateway (e.g. `192.168.1.1/32`) via `route-exclude-address` or `linux.exclude-interface` first.
     #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,
     pub route_exclude_address: Vec<String>,
-    /// Interfaces excluded from auto-route and auto-redirect (e.g. hotspot/tethering interfaces).
-    pub exclude_interface: Vec<String>,
-    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
-    pub include_interface: Vec<String>,
-    /// UIDs excluded from auto-route and auto-redirect.
-    pub exclude_uid: Vec<u32>,
-    /// UID ranges (`start:end` or `start-end`) excluded from auto-route and auto-redirect.
-    pub exclude_uid_range: Vec<String>,
-    pub routing_mark: u32,
-    /// Packet `fwmark` used by `auto-redirect` `nf_tables` `MarkMode` (`output_udp_icmp` / `prerouting_udp_icmp`)
-    /// to steer UDP and ICMP traffic into the TUN policy routing table (default `0x2023`).
-    pub auto_redirect_input_mark: u32,
+    /// Options that only Linux and Android have. Other systems ignore them.
+    pub linux: LinuxOptions,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_descriptor: Option<i32>,
@@ -216,11 +261,33 @@ impl Config {
     }
 
     pub fn with_include_interface(mut self, interfaces: Vec<String>) -> Self {
-        self.include_interface = interfaces;
+        self.linux.include_interface = interfaces;
         self
     }
 
+    fn validate_route_mode(&self) -> Result<()> {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return Ok(());
+        }
+        let mode = match self.linux.route_mode {
+            RouteMode::Black => return Ok(()),
+            RouteMode::White => "white",
+            RouteMode::ContraTun => "contra-tun",
+            RouteMode::AllTun => "all-tun",
+        };
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "linux.route-mode {mode} requires Linux"
+        );
+        anyhow::ensure!(
+            self.auto_route,
+            "linux.route-mode {mode} requires auto-route"
+        );
+        Ok(())
+    }
+
     pub(crate) fn validated_nets(&self) -> Result<Vec<ipnet::IpNet>> {
+        self.validate_route_mode()?;
         #[cfg(target_os = "linux")]
         {
             linux::validate(self)
@@ -390,6 +457,24 @@ pub fn tun_dns_peers(
     out
 }
 
+fn default_addresses(ipv6: bool) -> Vec<String> {
+    let mut addresses = vec!["172.19.0.1/32".into()];
+    if ipv6 {
+        addresses.push("fdfe:dcba:9876::1/126".into());
+    }
+    addresses
+}
+
+/// Whether a new interface of this host can have an IPv6 address. It does not matter whether
+/// the network has IPv6 now, as that can change while the TUN is up.
+pub fn ipv6_available() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(disabled) = std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6") {
+        return disabled.trim() != "1";
+    }
+    std::net::UdpSocket::bind("[::1]:0").is_ok()
+}
+
 impl Default for Config {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
@@ -400,18 +485,12 @@ impl Default for Config {
             device,
             stack: Stack::default(),
             mtu: stack::DEFAULT_MTU,
-            addresses: vec!["172.19.0.1/32".into()],
+            addresses: default_addresses(ipv6_available()),
             auto_route: false,
-            auto_redirect: false,
             strict_route: false,
             auto_route_lan: false,
             route_exclude_address: Vec::new(),
-            exclude_interface: Vec::new(),
-            include_interface: Vec::new(),
-            exclude_uid: Vec::new(),
-            exclude_uid_range: Vec::new(),
-            routing_mark: 2026,
-            auto_redirect_input_mark: DEFAULT_AUTO_REDIRECT_INPUT_MARK,
+            linux: LinuxOptions::default(),
             file_descriptor: None,
             endpoint_independent_nat: false,
             forward_icmp: ForwardIcmp::default(),
@@ -449,12 +528,20 @@ fn prepare_linux_device(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
-    if config.auto_route || config.auto_redirect {
+    if config.auto_route || config.linux.auto_redirect {
         anyhow::ensure!(
-            calibox_transport::net::routing_mark() == config.routing_mark,
+            calibox_transport::net::routing_mark() == config.linux.routing_mark,
             "missing egress routing mark"
         );
     }
+    #[cfg(target_os = "linux")]
+    let device = {
+        let all = config.linux.route_mode == RouteMode::AllTun;
+        alltun::Device {
+            inner: device,
+            forwarder: all.then(|| alltun::Forwarder::open(&config)).transpose()?,
+        }
+    };
     let routes = routes::Routes::install(&config)?;
     let redirect = redirect::Redirect::install(&config)?;
     tracing::info!(
@@ -463,6 +550,7 @@ fn prepare_linux_device(
         stack = ?config.stack,
         auto_route = config.auto_route,
         auto_redirect = redirect.is_some(),
+        route_mode = ?config.linux.route_mode,
         strict_route = config.strict_route,
         auto_route_lan = config.auto_route_lan,
         endpoint_independent_nat = config.endpoint_independent_nat,
@@ -471,14 +559,26 @@ fn prepare_linux_device(
     let dispatcher = stack::Dispatcher::from_config(inbound, handler, &config, true);
     Ok(Box::pin(async move {
         let _routes_guard = routes;
-        if let Some(redirect) = redirect {
-            tokio::select! {
-                r = stack::run_tun(device, config, dispatcher.clone(), false, None) => r,
-                r = redirect.serve(dispatcher) => r,
+        #[cfg(target_os = "linux")]
+        let forwarder = device.forwarder.clone();
+        let run = async {
+            if let Some(redirect) = redirect {
+                tokio::select! {
+                    r = stack::run_tun(device, config, dispatcher.clone(), false, None) => r,
+                    r = redirect.serve(dispatcher) => r,
+                }
+            } else {
+                stack::run_tun(device, config, dispatcher, false, None).await
             }
-        } else {
-            stack::run_tun(device, config, dispatcher, false, None).await
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(forwarder) = forwarder {
+            return tokio::select! {
+                r = run => r,
+                r = forwarder.follow() => r,
+            };
         }
+        run.await
     }))
 }
 
@@ -490,6 +590,7 @@ pub async fn prepare_cached(
 ) -> Result<Service> {
     #[cfg(target_os = "linux")]
     if let Some(cache) = cache {
+        config.validate_route_mode()?;
         let device = linux::open_or_reuse(&config, &cache.inner).await?;
         return prepare_linux_device(device, config, inbound, handler);
     }
@@ -503,6 +604,7 @@ pub async fn prepare(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
+    config.validate_route_mode()?;
     #[cfg(target_os = "linux")]
     {
         let device = Arc::new(linux::open(&config).await?);

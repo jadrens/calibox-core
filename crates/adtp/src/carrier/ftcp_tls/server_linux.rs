@@ -36,12 +36,13 @@ use rand::RngCore;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use super::handshake::{
     EchKeyRing, PeekVerdict, TlsReplayCache, build_prepared_server_flight, prepare_server_kex,
 };
 use super::probe::{TargetRecordProber, connect_target_checked};
+use super::refill::Refill;
 use super::veil::{
     DecodedApp, PoppedRecord, RecordDeframer, TLS_CLIENT_FINISHED_BODY_LEN, TLS_MAX_CIPHERTEXT_LEN,
     TLS_RECORD_HDR_LEN, Veil,
@@ -77,6 +78,8 @@ struct PendingPeer {
     hybrid_secret: [u8; 64],
     veil: Veil,
     expected_fin: [u8; TLS_CLIENT_FINISHED_BODY_LEN],
+    /// Whether the client wants to fill holes.
+    refill: bool,
     reply_tx: Option<oneshot::Sender<Vec<u8>>>,
     queued_tx: VecDeque<Vec<u8>>,
     early_raw_segs: VecDeque<(u32, u8, Bytes)>,
@@ -101,6 +104,8 @@ struct AdoptedFlow {
     deframer: RecordDeframer,
     last_seen: Instant,
     closing_fin_seq: Option<(u32, Instant)>,
+    /// If the client wants it.
+    refill: Option<Refill>,
 }
 
 impl AdoptedFlow {
@@ -117,7 +122,51 @@ impl AdoptedFlow {
             flow_label: self.flow_label,
             mss: 0,
             tfo: Default::default(),
+            sack: Default::default(),
         }
+    }
+
+    /// Give segments that are about to leave the acknowledgment of [`Refill`].
+    fn acknowledge(&mut self, segments: &mut [(Header, u16, Vec<u8>)]) {
+        if let Some(refill) = &mut self.refill {
+            for (header, _, payload) in segments {
+                (header.ack, header.sack) = refill.acknowledge(payload.len());
+            }
+        }
+    }
+
+    /// Remember records in case they get lost. Wakes whoever waits for the timers if there were
+    /// none.
+    fn sent(&mut self, segments: Vec<(Header, u16, Vec<u8>)>, timers: &Notify) {
+        if let Some(refill) = &mut self.refill {
+            let now = Instant::now();
+            let idle = refill.deadline().is_none();
+            for (header, _, payload) in segments {
+                refill.sent(header.seq, payload.into(), now);
+            }
+            if idle {
+                timers.notify_one();
+            }
+        }
+    }
+
+    /// What [`Refill`] wants to send now.
+    fn refills(&mut self, now: Instant) -> Vec<(Header, u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(refill) = &mut self.refill else {
+            return out;
+        };
+        let (due, ack_due) = (refill.due(now), refill.ack_due(now));
+        for (seq, bytes) in due {
+            let h = self.next_header(seq, 0, ACK | PSH);
+            out.push((h, self.window, bytes.to_vec()));
+        }
+        if out.is_empty() && ack_due {
+            let h = self.next_header(self.snd_nxt, 0, ACK);
+            out.push((h, self.window, Vec::new()));
+        }
+        self.acknowledge(&mut out);
+        out
     }
 
     fn feed_stream_bytes(&mut self, bytes: &[u8], ready_out: &mut Vec<Bytes>) -> bool {
@@ -179,15 +228,18 @@ struct ServerShared {
     replay: Mutex<TlsReplayCache>,
     prober: Arc<TargetRecordProber>,
     peers: Mutex<HashMap<SocketAddr, PeerEntry>>,
-    reap_notify: tokio::sync::Notify,
+    reap_notify: Notify,
     ready_tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
     aux_batch_errors: AtomicU64,
 }
 
 impl ServerShared {
-    fn reap_expired_peers(&self, now: Instant) -> Option<Duration> {
+    /// Forget expired peers and serve the timers of the others. Returns how long there is nothing
+    /// to do.
+    fn on_timers(&self, now: Instant) -> Option<Duration> {
         let mut peers = self.peers.lock().unwrap();
         let mut next_due: Option<Instant> = None;
+        let mut refills = Vec::new();
         peers.retain(|_, entry| match entry {
             PeerEntry::Pending(_) => true,
             PeerEntry::Adopted(flow) => {
@@ -198,11 +250,23 @@ impl ServerShared {
                 if now >= deadline {
                     false
                 } else {
+                    let segments = flow.refills(now);
+                    if !segments.is_empty() {
+                        refills.push(segments);
+                    }
+                    let deadline = (flow.refill.as_ref())
+                        .and_then(Refill::deadline)
+                        .map_or(deadline, |refill| deadline.min(refill));
                     next_due = Some(next_due.map_or(deadline, |cur| cur.min(deadline)));
                     true
                 }
             }
         });
+        drop(peers);
+        for segments in refills {
+            // Whatever does not get out has its turn again later.
+            let _ = self.link.try_send(&outbound(&segments));
+        }
         next_due.map(|d| d.saturating_duration_since(now))
     }
 
@@ -228,15 +292,12 @@ impl ServerShared {
             let w2 = flow.window;
             flow.closing_fin_seq =
                 Some((fin_seq.wrapping_add(1), Instant::now() + CLOSING_DRAIN_WAIT));
-            (h1, w1, alert, h2, w2)
+            let mut segs = vec![(h1, w1, alert.to_vec()), (h2, w2, Vec::new())];
+            flow.acknowledge(&mut segs);
+            segs
         };
         self.reap_notify.notify_one();
-        let (h1, w1, alert, h2, w2) = to_send;
-        let segs = [
-            Outbound::stream(h1, w1, &alert),
-            Outbound::stream(h2, w2, &[]),
-        ];
-        let _ = self.link.try_send(&segs);
+        let _ = self.link.try_send(&outbound(&to_send));
     }
 
     fn on_raw_segment(&self, seg: &Inbound) -> bool {
@@ -273,6 +334,14 @@ impl ServerShared {
                             drop_peer = true;
                         }
                     } else {
+                        if let Some(refill) = &mut flow.refill {
+                            if tcp.flags & ACK != 0 {
+                                refill.acked(tcp.ack, tcp.sack, flow.last_seen);
+                            }
+                            // Late segments are not used here, whether they fill a hole or not.
+                            let len = payload.len() + usize::from(tcp.flags & FIN != 0);
+                            refill.received(tcp.seq, len, flow.last_seen);
+                        }
                         let seg_end = tcp.seq.wrapping_add(payload.len() as u32);
                         let mut saw_close = false;
                         if !payload.is_empty() && seq_gt(seg_end, flow.rcv_nxt) {
@@ -325,6 +394,12 @@ impl ServerShared {
                                 replies.push((h, w, Vec::new()));
                             }
                         }
+                        if replies.is_empty() && flow.refill.as_ref().is_some_and(Refill::ack_full)
+                        {
+                            let h = flow.next_header(flow.snd_nxt, 0, ACK);
+                            replies.push((h, flow.window, Vec::new()));
+                        }
+                        flow.acknowledge(&mut replies);
                     }
                     if drop_peer {
                         peers.remove(&src);
@@ -397,7 +472,7 @@ impl FtcpTlsServerCarrier {
             )),
             prober,
             peers: Mutex::new(HashMap::new()),
-            reap_notify: tokio::sync::Notify::new(),
+            reap_notify: Notify::new(),
             ready_tx,
             aux_batch_errors: AtomicU64::new(0),
         });
@@ -426,7 +501,7 @@ impl FtcpTlsServerCarrier {
                 return Ok(());
             }
             let next_reap = async {
-                match self.shared.reap_expired_peers(Instant::now()) {
+                match self.shared.on_timers(Instant::now()) {
                     Some(wait) => tokio::time::sleep(wait).await,
                     None => std::future::pending().await,
                 }
@@ -454,7 +529,7 @@ impl FtcpTlsServerCarrier {
         let dst = canonical(dst);
         let chunks: Vec<&[u8]> = data.chunks(segment).collect();
         let count = chunks.len();
-        let built: Vec<(Header, u16, Vec<u8>)> = {
+        let mut built: Vec<(Header, u16, Vec<u8>)> = {
             let mut peers = self.shared.peers.lock().unwrap();
             let Some(PeerEntry::Adopted(flow)) = peers.get_mut(&dst) else {
                 return Err(one_by_one());
@@ -477,17 +552,18 @@ impl FtcpTlsServerCarrier {
                 let h = flow.next_header(seq, ack, flags);
                 out.push((h, flow.window, rec));
             }
+            flow.acknowledge(&mut out);
             out
         };
         match self.shared.link.try_send(&outbound(&built)) {
             Ok(sent) => {
-                if sent < count {
+                if let Some(PeerEntry::Adopted(flow)) =
+                    self.shared.peers.lock().unwrap().get_mut(&dst)
+                {
                     let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
-                    if let Some(PeerEntry::Adopted(flow)) =
-                        self.shared.peers.lock().unwrap().get_mut(&dst)
-                    {
-                        flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
-                    }
+                    flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                    built.truncate(sent);
+                    flow.sent(built, &self.shared.reap_notify);
                 }
                 Ok(sent)
             }
@@ -583,15 +659,17 @@ impl PacketCarrier for FtcpTlsServerCarrier {
                         flow.snd_nxt = seq.wrapping_add(rec.len() as u32);
                         let ack = flow.rcv_nxt;
                         let h = flow.next_header(seq, ack, ACK | PSH);
-                        Some((h, flow.window, rec))
+                        let mut out = vec![(h, flow.window, rec)];
+                        flow.acknowledge(&mut out);
+                        if flow.refill.is_some() {
+                            flow.sent(out.clone(), &self.shared.reap_notify);
+                        }
+                        out
                     }
-                    None => None,
+                    None => Vec::new(),
                 }
             };
-            if let Some((h, window, rec)) = prepared {
-                let segment = Outbound::stream(h, window, &rec);
-                self.shared.link.send(&[segment]).await?;
-            }
+            self.shared.link.send(&outbound(&prepared)).await?;
             Ok(())
         })
     }
@@ -785,6 +863,7 @@ async fn handle_accepted_connection(
                 hybrid_secret: prepared.hybrid_secret,
                 veil,
                 expected_fin,
+                refill: verified.refill,
                 reply_tx: Some(reply_tx),
                 queued_tx: VecDeque::new(),
                 early_raw_segs: VecDeque::new(),
@@ -900,6 +979,7 @@ async fn handle_accepted_connection(
             deframer: RecordDeframer::new(),
             last_seen: Instant::now(),
             closing_fin_seq: None,
+            refill: (pending.refill).then(|| Refill::new(snd_nxt, rcv_nxt, Instant::now())),
         });
 
         if !drained_bytes.is_empty() {
@@ -907,6 +987,10 @@ async fn handle_accepted_connection(
         }
         for (seq, flags, seg_bytes) in pending.early_raw_segs {
             let seg_end = seq.wrapping_add(seg_bytes.len() as u32);
+            if let Some(refill) = &mut adopted.refill {
+                let len = seg_bytes.len() + usize::from(flags & FIN != 0);
+                refill.received(seq, len, Instant::now());
+            }
             if !seg_bytes.is_empty() && seq_gt(seg_end, adopted.rcv_nxt) {
                 let slice = if seq_lt(seq, adopted.rcv_nxt) {
                     let trim = adopted.rcv_nxt.wrapping_sub(seq) as usize;
@@ -943,6 +1027,10 @@ async fn handle_accepted_connection(
             }
         }
 
+        adopted.acknowledge(&mut to_flush_records);
+        if adopted.refill.is_some() {
+            adopted.sent(to_flush_records.clone(), &shared.reap_notify);
+        }
         peers.insert(peer_addr, PeerEntry::Adopted(adopted));
         cleanup.2 = false;
     }

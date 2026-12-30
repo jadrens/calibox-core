@@ -729,6 +729,8 @@ impl Node {
                 "tfo",
                 "allow-udp-fallback",
                 "sni",
+                "fingerprint",
+                "fill-holes",
                 "target",
                 "http-target",
             ] {

@@ -249,7 +249,7 @@ fn compute_exclusion_sets(
 
 /// Drains pending route events. Returns true when a refresh is due: either an
 /// event arrived or the kernel reports that it dropped some (`ENOBUFS`).
-fn drain_netlink_events(fd: RawFd) -> bool {
+pub(crate) fn drain_netlink_events(fd: RawFd) -> bool {
     let mut buf = [0u8; 8192];
     let mut any = false;
     loop {
@@ -314,15 +314,15 @@ impl Redirect {
             mark_v6: self.mark_v6,
             tun_device: &self.config.device,
             allow_lan: self.config.allow_lan,
-            include_interfaces: &self.config.include_interface,
-            exclude_interfaces: &self.config.exclude_interface,
+            include_interfaces: &self.config.linux.include_interface,
+            exclude_interfaces: &self.config.linux.exclude_interface,
             explicit_excluded_nets: &self.explicit_excluded_nets,
             uid_ranges: &self.uid_ranges,
         }
     }
 
     pub(crate) fn install(config: &Config) -> Result<Option<Self>> {
-        if !config.auto_redirect {
+        if !config.linux.auto_redirect {
             return Ok(None);
         }
         let address_nets = config.validated_nets()?;
@@ -336,17 +336,24 @@ impl Redirect {
         let mark_v4 = addresses.iter().any(|ip| ip.is_ipv4());
         let mark_v6 = addresses.iter().any(|ip| ip.is_ipv6());
         let need_v4 = addresses.is_empty() || mark_v4;
-        let need_v6 = mark_v6;
         let v4 = if need_v4 {
             Some(bind_listener(false).context("bind IPv4 auto-redirect listener")?)
         } else {
             None
         };
-        let v6 = if need_v6 {
+        let v6 = if mark_v6 {
             Some(bind_listener(true).context("bind IPv6 auto-redirect listener")?)
+        } else if addresses.is_empty() {
+            // Nothing says that this host has IPv6.
+            bind_listener(true)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "IPv6 is unavailable; auto-redirect covers only IPv4");
+                })
+                .ok()
         } else {
             None
         };
+        let need_v6 = v6.is_some();
         let port_v4 = v4
             .as_ref()
             .map(|l| l.local_addr())
@@ -378,8 +385,8 @@ impl Redirect {
             (None, None)
         };
         let (routing_mark, input_mark) = effective_auto_redirect_marks(
-            config.routing_mark,
-            config.auto_redirect_input_mark,
+            config.linux.routing_mark,
+            config.linux.auto_redirect_input_mark,
             cfg!(target_os = "android"),
         );
 
@@ -403,8 +410,8 @@ impl Redirect {
             mark_v6,
             tun_device: &config.device,
             allow_lan: config.allow_lan,
-            include_interfaces: &config.include_interface,
-            exclude_interfaces: &config.exclude_interface,
+            include_interfaces: &config.linux.include_interface,
+            exclude_interfaces: &config.linux.exclude_interface,
             explicit_excluded_nets: &explicit_excluded_nets,
             uid_ranges: &uid_ranges,
         };

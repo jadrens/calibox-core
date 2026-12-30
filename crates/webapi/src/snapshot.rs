@@ -132,23 +132,31 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "auto-detect-interface"
                 | "strict-route"
                 | "auto-route-lan"
-                | "auto-redirect"
                 | "endpoint-independent-nat" => value.is_boolean(),
                 "device" | "stack" | "forward-icmp" => value.is_string(),
-                "dns-hijack"
-                | "addresses"
-                | "route-exclude-address"
-                | "exclude-interface"
-                | "include-interface"
-                | "exclude-uid-range" => strings(value),
-                "exclude-uid" => value
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().all(Value::is_u64)),
-                "mtu"
-                | "routing-mark"
-                | "auto-redirect-input-mark"
-                | "max-tcp-sessions"
-                | "max-udp-sessions" => value.is_u64(),
+                "dns-hijack" | "addresses" | "route-exclude-address" => strings(value),
+                "linux" => {
+                    let Some(linux) = value.as_object_mut() else {
+                        return false;
+                    };
+                    linux.retain(|key, value| match key.as_str() {
+                        "route-mode" => matches!(
+                            value.as_str(),
+                            Some("black" | "white" | "contra-tun" | "all-tun")
+                        ),
+                        "auto-redirect" => value.is_boolean(),
+                        "include-interface" | "exclude-interface" | "exclude-uid-range" => {
+                            strings(value)
+                        }
+                        "exclude-uid" => value
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().all(Value::is_u64)),
+                        "routing-mark" | "auto-redirect-input-mark" => value.is_u64(),
+                        _ => false,
+                    });
+                    true
+                }
+                "mtu" | "max-tcp-sessions" | "max-udp-sessions" => value.is_u64(),
                 _ => false,
             });
             true

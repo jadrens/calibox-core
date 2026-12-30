@@ -61,9 +61,9 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+; or a Windows administrator | `XDP`/`TCX` rewrites packets back to UDP before the stack. For Windows see [Windows driver](#windows-driver) |
-| `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
+| `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated subnet + `nf_tables` NAT |
 | `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | One `nf_tables` rule drops kernel RSTs from the port |
-| `adtp-ftcp-tls` | Fake-TCP (`6`) | `45B / 65B` (`45B` IPv4 on `tun`) | Servers: Linux `raw` only; clients: same modes as `adtp-ftcp` | Servers complete the 3-way handshake in the kernel and take over with `SO_ATTACH_FILTER` + `TCP_REPAIR`; clients match their chosen `ftcp-mode` |
+| `adtp-ftcp-tls` | Fake-TCP (`6`) | `45B / 65B` | Servers: Linux `raw` only; clients: same modes as `adtp-ftcp` | Servers complete the 3-way handshake in the kernel and take over with `SO_ATTACH_FILTER` + `TCP_REPAIR`; clients match their chosen `ftcp-mode` |
 
 ## Handshake & Lifecycle
 
@@ -170,7 +170,7 @@ The format is not compatible with Salamander of Hysteria 2. Salamander repeats a
 
 **`adtp-ftcp` with `driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
-**`adtp-ftcp` with `tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
+**`adtp-ftcp` with `tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. IPv6 works the same way, with a random unique local `/126` and an `ip6` table of its own. While it runs, forwarding is on for the families in use, and interfaces with `accept_ra` set to `1` have it at `2`, which keeps IPv6 default routes from router advertisements. These settings are restored on exit. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
 
 **`adtp-ftcp` with `raw`** sends and receives complete TCP packets in userspace. It loads no eBPF program, creates no interface and changes no sysctl.
 
@@ -211,7 +211,7 @@ This carrier puts ADTP packets into UDP datagrams that look like Chrome visiting
 
 The number of round trips is the same as with `adtp-udp`. The ClientHello of a full handshake takes two datagrams, and the server can answer only when both have arrived. If one is lost, the client sends them again after about 200 milliseconds. After 2 seconds without an answer, the client switches source ports on its next send. If binding fails, it keeps the original socket and retries on the following send.
 
-- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The content of the ClientHello (including the `0xca34` trust anchors extension and, on resumed sessions, the `0x3127` initial RTT transport parameter), the 1250-byte datagrams and the split and shuffled CRYPTO frames are those of Chrome. The code is shared with the Hysteria 2 client.
+- Initial packets are encrypted as in RFC 9001, so anyone can open and check them. The content of the ClientHello (including the `0xca34` trust anchors extension and, on resumed sessions, the `0x3127` initial RTT transport parameter), the 1250-byte datagrams and the split and shuffled CRYPTO frames are those of Chrome. The code is shared with the Hysteria 2 client. With `fingerprint: cronet`, libcronet writes the opening instead.
 - A full handshake encrypts the `CLIENT_HELLO` and hides it in the `X25519MLKEM768` key. That key is random anyway. Its length and distribution stay the same.
 - The Handshake packets are random bytes. Real ones look the same to an observer. The client's Handshake ACK and Finished leave in separate datagrams sized from the connection ID length and the chosen cipher suite.
 - A data packet gets a short header only: 5–21 bytes up (1 byte plus the 4–20 byte server connection ID) and 1 byte down. Outer UDP payloads stay within 1250 bytes up and within the measured website's datagram size down (1250 bytes without `target`), while preserving smaller user-configured `mtu` values. Updated measurements apply to the next batch of data. If FEC overhead would push a datagram over the limit, the sender skips FEC for that datagram. The plaintext header of ADTP is covered with an AES mask, as in QUIC header protection. ADTP encrypts the payload, and it is not encrypted again. This is why `cipher` must not be `none`.
@@ -265,7 +265,9 @@ Replay protection has these requirements:
 
 #### Limits and when to use DirTLS instead
 
-To avoid head-of-line blocking, Fake-TCP does not retransmit lost steady-state TCP sequence numbers at the outer TCP layer; loss is recovered inside ADTP by FEC or stream ARQ, leaving **unfilled TCP sequence-number holes** on the wire. First-packet inspection, stateless packet filters, and active probers see a normal Chrome TLS 1.3 session, **but stateful middleboxes that reassemble the entire TCP byte stream or audit sequence-hole and SACK consistency across a connection can detect it**. On paths with such middleboxes, use [DirTLS](/docs/protocols/dirtls/) instead.
+To avoid head-of-line blocking, Fake-TCP does not retransmit lost steady-state TCP sequence numbers at the outer TCP layer; loss is recovered inside ADTP by FEC or stream ARQ, leaving **unfilled TCP sequence-number holes** on the wire. First-packet inspection, stateless packet filters, and active probers see a normal Chrome TLS 1.3 session, **but stateful middleboxes that reassemble the entire TCP byte stream or audit sequence-hole and SACK consistency across a connection can detect it**. On paths with such middleboxes, use [DirTLS](/docs/protocols/dirtls/) instead, or set `fill-holes` on the client.
+
+With `fill-holes: true`, acknowledgments wait at a hole and carry SACK, and the sender repeats the segment after about one round trip, with the same sequence number and bytes. Both ends agree on this inside the encrypted part of the handshake, so it cannot be seen from outside. What still differs: holes that are open when the connection closes stay open, the window is constant with `driver`, and every TCP segment begins with a new TLS record.
 
 ### Windows Driver
 

@@ -73,9 +73,9 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp-obfs` | UDP（`17`） | `40B / 60B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-ftcp`，`driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+；或 Windows 管理员 | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP．Windows 见 [Windows 驱动](#windows-qu-dong) |
-| `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
+| `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp`，`raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | 单条 `nf_tables` 规则，只丢弃从本端口发出的 `RST` |
-| `adtp-ftcp-tls` | Fake-TCP（`6`） | `45B / 65B`（`tun` 仅 IPv4 `45B`） | 服务端仅 Linux `raw`；客户端同 `adtp-ftcp` 各模式 | 服务端由内核完成三次握手并在认证后以 `SO_ATTACH_FILTER` + `TCP_REPAIR` 接管；客户端同所选 `ftcp-mode` |
+| `adtp-ftcp-tls` | Fake-TCP（`6`） | `45B / 65B` | 服务端仅 Linux `raw`；客户端同 `adtp-ftcp` 各模式 | 服务端由内核完成三次握手并在认证后以 `SO_ATTACH_FILTER` + `TCP_REPAIR` 接管；客户端同所选 `ftcp-mode` |
 
 ## 握手与连接生命周期
 
@@ -214,7 +214,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 往返次数与 `adtp-udp` 相同．完整握手的 ClientHello 占两个数据报，两个都到达后服务端才能回应；丢失任何一个都会等到约 200 毫秒后的重发．2 秒内仍无回应时，客户端在下次发送时换源端口重新开场．绑定失败时保留原套接字，下次发送再试．
 
-- Initial 按 RFC 9001 加密，任何人都能解开并检查．ClientHello 的内容（含 `0xca34` trust anchors 扩展与恢复会话的 `0x3127` 初始 RTT 传输参数）、1250 字节的数据报以及 CRYPTO 帧的切分和乱序都与 Chrome 相同，与 Hysteria 2 客户端使用同一份代码．
+- Initial 按 RFC 9001 加密，任何人都能解开并检查．ClientHello 的内容（含 `0xca34` trust anchors 扩展与恢复会话的 `0x3127` 初始 RTT 传输参数）、1250 字节的数据报以及 CRYPTO 帧的切分和乱序都与 Chrome 相同，与 Hysteria 2 客户端使用同一份代码．客户端设置 `fingerprint: cronet` 时，开场改由 libcronet 写出．
 - 完整握手把 `CLIENT_HELLO` 加密后藏进 `X25519MLKEM768` 密钥．该密钥本来就是随机数，藏入数据后长度和分布都不变．
 - Handshake 是随机字节，真实的 Handshake 在观察者看来也是如此；客户端的 Handshake ACK 与 Finished 分成独立数据报，长度按连接 ID 与所选密码套件计算．
 - 数据报文前只加短头：上行 5–21 字节（1 字节加 4–20 字节服务端连接 ID），下行 1 字节．整个 UDP 载荷上行不超过 1250 字节，下行不超过所测网站的数据报大小（没有 `target` 时为 1250 字节）；用户设置了更小的 `mtu` 时保留更小值．测量结果变化后，下一批数据按新上限发送．单个数据报能发出但没有足够空间加修复信息时，照常发送，不加 FEC．ADTP 的明文头用 AES 掩码遮住，做法与 QUIC 的头保护相同．载荷由 ADTP 加密，不再重复加密，因此 `cipher` 不能为 `none`．
@@ -268,7 +268,9 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 #### 限制与适用场景
 
-数据阶段的 Fake-TCP 为消除队头阻塞，丢包后不在外层 TCP 重传旧序号，而是在 ADTP 层通过前向纠错或流帧重传恢复，因此外层 TCP 字节流会留下**不回填的序号空洞**．只做首包审查、无状态包检查或主动探测的设备看到的是正常的 Chrome TLS 1.3 连接；但**会按序号重组整条 TCP 流、检查长连接序号空洞或 SACK 一致性的状态化设备能够看出异常**．在这类线路上请改用 [DirTLS](/docs/protocols/dirtls/)．
+数据阶段的 Fake-TCP 为消除队头阻塞，丢包后不在外层 TCP 重传旧序号，而是在 ADTP 层通过前向纠错或流帧重传恢复，因此外层 TCP 字节流会留下**不回填的序号空洞**．只做首包审查、无状态包检查或主动探测的设备看到的是正常的 Chrome TLS 1.3 连接；但**会按序号重组整条 TCP 流、检查长连接序号空洞或 SACK 一致性的状态化设备能够看出异常**．在这类线路上请改用 [DirTLS](/docs/protocols/dirtls/)，或在客户端打开 `fill-holes`．
+
+`fill-holes: true` 时，确认号停在空洞处并附带 SACK，发送方在大约一个往返之后用原来的序号和字节重发．两端在加密的握手内容里商定是否启用，从外面看不出来．仍有的差别：连接关闭时还没补上的空洞不再补；使用 `driver` 时窗口值固定；每个 TCP 段都从一条新的 TLS 记录开始．
 
 ### `adtp-ftcp` 的 `driver`：原地改写
 
@@ -278,7 +280,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 ### `adtp-ftcp` 的 `tun`：隔离 NAT
 
-该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．
+该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．IPv6 的做法相同，使用随机的 `/126` 唯一本地地址和单独的 `ip6` 规则表．运行期间会开启对应地址族的转发，并把 `accept_ra` 为 `1` 的接口改为 `2`，以保留来自路由通告的 IPv6 默认路由．这些设置在退出时恢复．
 
 NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 `DNAT`，客户端使用 `MASQUERADE`，缺失相应内核模块时自动回退到 `SNAT`．同时设置 `nf_conntrack_tcp_be_liberal = 1`，防止乱序严重的数据包被判为 `INVALID`．
 

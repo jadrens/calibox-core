@@ -10,7 +10,7 @@
 //! - Reassembles out-of-order/segmented server handshake flights via [`RxByteAssembler`], sends
 //!   `ChangeCipherSpec + ClientFinished`, publishes the 64-byte hybrid PQ secret for
 //!   `SessionKeys::derive_with_hybrid`, and switches to single-layer [`Veil`] header-masked
-//!   `0x17` records without backfilling steady-state TCP sequence holes.
+//!   `0x17` records. Steady-state TCP sequence holes stay, unless both ends [`Refill`] them.
 //! - Emits an authenticated 24-byte `close_notify` alert record + `FIN|ACK` on close.
 
 use std::collections::VecDeque;
@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rand::RngCore;
+use tokio::sync::Notify;
 
 use super::handshake::{ClientHandshake, RxByteAssembler, TxHandshakeStream};
+use super::refill::Refill;
 use super::veil::{DecodedApp, PoppedRecord, RecordDeframer, TLS_RECORD_HDR_LEN, Veil};
 use crate::carrier::ftcp::canonical;
 use crate::carrier::ftcp::device::{Device, Inbound, Link, Outbound};
@@ -107,6 +109,7 @@ impl HeaderGen {
             flow_label: self.flow_label,
             mss,
             tfo: Default::default(),
+            sack: Default::default(),
         }
     }
 }
@@ -121,6 +124,8 @@ struct ClientFlow {
     rcv_nxt: u32,
     phase: FlowPhase,
     ready_rx: VecDeque<(Bytes, SocketAddr)>,
+    /// Only while established, if both ends want it.
+    refill: Option<Refill>,
 }
 
 impl ClientFlow {
@@ -145,6 +150,31 @@ impl ClientFlow {
             rcv_nxt: 0,
             phase: FlowPhase::Idle,
             ready_rx: VecDeque::with_capacity(32),
+            refill: None,
+        }
+    }
+
+    /// Give segments that are about to leave the acknowledgment of [`Refill`].
+    fn acknowledge(&mut self, segments: &mut [(Header, u16, Vec<u8>)]) {
+        if let Some(refill) = &mut self.refill {
+            for (header, _, payload) in segments {
+                (header.ack, header.sack) = refill.acknowledge(payload.len());
+            }
+        }
+    }
+
+    /// Remember records in case they get lost. Wakes whoever waits for the timers if there were
+    /// none.
+    fn sent(&mut self, segments: Vec<(Header, u16, Vec<u8>)>, timers: &Notify) {
+        if let Some(refill) = &mut self.refill {
+            let now = Instant::now();
+            let idle = refill.deadline().is_none();
+            for (header, _, payload) in segments {
+                refill.sent(header.seq, payload.into(), now);
+            }
+            if idle {
+                timers.notify_one();
+            }
         }
     }
 }
@@ -156,12 +186,15 @@ pub(crate) struct FtcpTlsClientCarrier {
     psk: [u8; 32],
     sni: String,
     zero_rtt: bool,
+    fill_holes: bool,
     veil: Veil,
     peer_mss_cap: AtomicUsize,
     mtu_gen: AtomicU64,
     close_drain_started: AtomicBool,
     hybrid_secret: Mutex<Option<[u8; 64]>>,
     flow: Mutex<ClientFlow>,
+    /// The timers of the flow changed while nobody was receiving.
+    timers: Notify,
     rx_gate: tokio::sync::Mutex<()>,
 }
 
@@ -189,12 +222,14 @@ impl FtcpTlsClientCarrier {
             psk,
             sni,
             zero_rtt: opts.zero_rtt,
+            fill_holes: opts.fill_holes,
             veil: Veil::new(&psk, false),
             peer_mss_cap: AtomicUsize::new(usize::MAX),
             mtu_gen: AtomicU64::new(0),
             close_drain_started: AtomicBool::new(false),
             hybrid_secret: Mutex::new(None),
             flow: Mutex::new(ClientFlow::new(local_port)),
+            timers: Notify::new(),
             rx_gate: tokio::sync::Mutex::new(()),
         })
     }
@@ -243,9 +278,14 @@ impl FtcpTlsClientCarrier {
         match &mut flow.phase {
             FlowPhase::Idle => {
                 let first = packets[0];
-                let hs =
-                    ClientHandshake::new(&self.psk, &self.sni, first, engine_now_ms_fallback())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let hs = ClientHandshake::new(
+                    &self.psk,
+                    &self.sni,
+                    first,
+                    self.fill_holes,
+                    engine_now_ms_fallback(),
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
                 let advertised_mss =
                     self.inner
                         .max_payload(1500, dst.is_ipv6())
@@ -366,6 +406,10 @@ impl FtcpTlsClientCarrier {
                     let h = flow.hdr.next(local_ip, dst, seq, ack, flags, 0);
                     out.push((h, flow.hdr.window, rec));
                 }
+                flow.acknowledge(&mut out);
+                if flow.refill.is_some() {
+                    flow.sent(out.clone(), &self.timers);
+                }
             }
             FlowPhase::Closed => {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
@@ -383,7 +427,7 @@ impl FtcpTlsClientCarrier {
             | FlowPhase::Handshaking {
                 last_tx_at, rto, ..
             } => Some(*last_tx_at + *rto),
-            _ => None,
+            _ => flow.refill.as_ref().and_then(Refill::deadline),
         }
     }
 
@@ -446,7 +490,20 @@ impl FtcpTlsClientCarrier {
                     out.push((h, flow.hdr.window, bytes.to_vec()));
                 }
             }
-            _ => {}
+            _ => {
+                let Some(refill) = &mut flow.refill else {
+                    return Ok(out);
+                };
+                for (seq, bytes) in refill.due(now) {
+                    let h = flow.hdr.next(local_ip, dst, seq, 0, ACK | PSH, 0);
+                    out.push((h, flow.hdr.window, bytes.to_vec()));
+                }
+                if out.is_empty() && refill.ack_due(now) {
+                    let h = flow.hdr.next(local_ip, dst, flow.snd_nxt, 0, ACK, 0);
+                    out.push((h, flow.hdr.window, Vec::new()));
+                }
+                flow.acknowledge(&mut out);
+            }
         }
         Ok(out)
     }
@@ -608,6 +665,20 @@ impl FtcpTlsClientCarrier {
                         let flight3_bytes = Bytes::from(flight3);
                         let flight3_seq = base_seq.wrapping_add(tx_stream.total_len());
                         flow.snd_nxt = flight3_seq.wrapping_add(flight3_bytes.len() as u32);
+                        if done.refill {
+                            let mut refill = Refill::new(flow.snd_una, flow.rcv_nxt, now);
+                            let acked = flow.snd_una.wrapping_sub(base_seq);
+                            for (offset, bytes) in tx_stream.unacked_segments(acked) {
+                                refill.sent(base_seq.wrapping_add(offset), bytes, now);
+                            }
+                            refill.sent(flight3_seq, flight3_bytes.clone(), now);
+                            flow.refill = Some(refill);
+                        } else if self.fill_holes {
+                            tracing::warn!(
+                                server = %self.server,
+                                "the server does not support fill-holes, lost segments stay lost"
+                            );
+                        }
                         let ack = flow.rcv_nxt;
                         let fin_hdr = flow.hdr.next(local_ip, src, flight3_seq, ack, ACK | PSH, 0);
                         out.push((fin_hdr, flow.hdr.window, flight3_bytes.to_vec()));
@@ -666,6 +737,9 @@ impl FtcpTlsClientCarrier {
                 if tcp.flags & ACK != 0 && seq_gt(tcp.ack, flow.snd_una) {
                     flow.snd_una = tcp.ack;
                 }
+                if let Some(refill) = flow.refill.as_mut().filter(|_| tcp.flags & ACK != 0) {
+                    refill.acked(tcp.ack, tcp.sack, now);
+                }
 
                 let seg_end = tcp.seq.wrapping_add(seg.payload.len() as u32);
                 // If the server kernel retransmitted part of `ServerFlight` before takeover
@@ -676,11 +750,15 @@ impl FtcpTlsClientCarrier {
                     let ack = flow.rcv_nxt;
                     let h = flow.hdr.next(local_ip, src, f3_seq, ack, ACK | PSH, 0);
                     out.push((h, flow.hdr.window, f3_payload));
+                    flow.acknowledge(&mut out);
                     return Ok(out);
                 }
+                let len = seg.payload.len() + usize::from(tcp.flags & FIN != 0);
+                let wanted =
+                    (flow.refill.as_mut()).is_none_or(|refill| refill.received(tcp.seq, len, now));
 
                 let mut need_bare_ack = false;
-                if !seg.payload.is_empty() {
+                if !seg.payload.is_empty() && wanted {
                     let mut slice = &seg.payload[..];
                     if seq_lt(tcp.seq, *handshake_end_rcv_nxt) {
                         let trim = handshake_end_rcv_nxt.wrapping_sub(tcp.seq) as usize;
@@ -749,12 +827,13 @@ impl FtcpTlsClientCarrier {
                     let h2 = flow.hdr.next(local_ip, src, fin_seq, ack, FIN | ACK, 0);
                     out.push((h1, flow.hdr.window, alert.to_vec()));
                     out.push((h2, flow.hdr.window, Vec::new()));
-                } else if need_bare_ack {
+                } else if need_bare_ack || flow.refill.as_ref().is_some_and(Refill::ack_full) {
                     let snd = flow.snd_nxt;
                     let ack = flow.rcv_nxt;
                     let h = flow.hdr.next(local_ip, src, snd, ack, ACK, 0);
                     out.push((h, flow.hdr.window, Vec::new()));
                 }
+                flow.acknowledge(&mut out);
             }
         }
         Ok(out)
@@ -788,8 +867,13 @@ impl FtcpTlsClientCarrier {
                     (h1, flow.hdr.window, alert.to_vec()),
                     (h2, flow.hdr.window, Vec::new()),
                 ];
+                flow.acknowledge(&mut segs);
             }
-            let ctx = (local_ip, dst, flow.snd_nxt, flow.rcv_nxt, flow.hdr);
+            let ack = match &mut flow.refill {
+                Some(refill) => refill.acknowledge(0).0,
+                None => flow.rcv_nxt,
+            };
+            let ctx = (local_ip, dst, flow.snd_nxt, ack, flow.hdr);
             (segs, ctx)
         };
 
@@ -901,7 +985,7 @@ impl PacketCarrier for FtcpTlsClientCarrier {
         }
         let chunks: Vec<&[u8]> = data.chunks(seg_len).collect();
         let count = chunks.len();
-        let built: Vec<(Header, u16, Vec<u8>)> = {
+        let mut built: Vec<(Header, u16, Vec<u8>)> = {
             let mut flow_guard = self.flow.lock().unwrap();
             let flow = &mut *flow_guard;
             if !matches!(
@@ -928,6 +1012,7 @@ impl PacketCarrier for FtcpTlsClientCarrier {
                 let h = flow.hdr.next(local_ip, dst, seq, ack, flags, 0);
                 records.push((h, flow.hdr.window, rec));
             }
+            flow.acknowledge(&mut records);
             records
         };
         match self.inner.try_send(&outbound(&built)) {
@@ -936,6 +1021,10 @@ impl PacketCarrier for FtcpTlsClientCarrier {
                     let unsent: u32 = built[sent..].iter().map(|(_, _, r)| r.len() as u32).sum();
                     let mut flow = self.flow.lock().unwrap();
                     flow.snd_nxt = flow.snd_nxt.wrapping_sub(unsent);
+                }
+                if self.fill_holes {
+                    built.truncate(sent);
+                    self.flow.lock().unwrap().sent(built, &self.timers);
                 }
                 Ok(sent)
             }
@@ -1007,6 +1096,7 @@ impl PacketCarrier for FtcpTlsClientCarrier {
                         let out = self.on_incoming_segment(seg)?;
                         self.transmit_list(out).await?;
                     }
+                    () = self.timers.notified() => {}
                     () = async {
                         match timer {
                             Some(dl) => tokio::time::sleep_until(dl.into()).await,
@@ -1150,6 +1240,7 @@ mod tests {
                         header_len: 32,
                         mss: Some(900),
                         tfo: Tfo::None,
+                        sack: Default::default(),
                     }),
                     payload: Bytes::new(),
                 })
@@ -1218,6 +1309,7 @@ mod tests {
                             header_len: 20,
                             mss: None,
                             tfo: Tfo::None,
+                            sack: Default::default(),
                         }),
                         payload: Bytes::from(bytes),
                     })
@@ -1274,6 +1366,7 @@ mod tests {
                         header_len: 20,
                         mss: None,
                         tfo: Tfo::None,
+                        sack: Default::default(),
                     }),
                     payload: Bytes::from(rec.clone()),
                 })

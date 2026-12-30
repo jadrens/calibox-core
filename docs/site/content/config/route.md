@@ -142,7 +142,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 
 ### 不经过 `route` 的流量
 
-- 绕过 TUN 的流量，例如 `route-exclude-address`、`exclude-uid`，以及默认情况下的局域网流量．
+- 绕过 TUN 的流量，例如 `route-exclude-address`、`linux.exclude-uid`，以及默认情况下的局域网流量．
 - 由内核直接应答的 DNS 查询，参见 [`hijack-dns`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
 - 内核自身的连接，例如到代理服务器的连接．
 
@@ -226,7 +226,7 @@ payload:
 | --- | --- | --- | --- |
 | `http`、`https`、`socks5`、`mixed`，以及 `ss`、`vless` 的 TCP | 支持 | 支持 | 见下文 |
 | `tproxy` | 支持 | 支持 | UDP 支持（Linux 5.19 及以上），TCP 见下文 |
-| TUN | TUN 设备名；启用 `auto-redirect` 时为实际网卡 | 支持 | 见下文 |
+| TUN | TUN 设备名；启用 `linux.auto-redirect` 时为实际网卡 | 支持 | 见下文 |
 | `wireguard` | 不支持 | 支持，取隧道内数据包的值 | 不支持 |
 | `hy2`、`ss` 的 UDP、ADTP 传输 | 不支持 | 不支持 | 不支持 |
 

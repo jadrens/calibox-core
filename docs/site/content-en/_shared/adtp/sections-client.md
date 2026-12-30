@@ -54,6 +54,8 @@ Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. `psk` is requi
 
 <!-- quote: adtp/fields-sni -->
 
+<!-- quote: adtp/fields-fingerprint -->
+
 ### `type: adtp-ftcp`
 
 Puts a TCP header on each packet, so the network takes it for a TCP connection. This is called Fake-TCP. The packets do not go through the system's TCP, so one lost packet does not hold up the data behind it. It only works on Linux and needs root or the capabilities below. A firewall outside the server, such as a cloud security group, must allow TCP on the port, not UDP. With `raw`, the server's own firewall must allow it too.
@@ -95,5 +97,7 @@ transport:
 ```
 
 Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`sni`](#sni), and the `ftcp-mode` / `driver-*` / `tun-*` fields of [`adtp-ftcp`](#type-adtp-ftcp) (`tfo` is not supported). `sni` and `psk` are required, `cipher` must not be `none`, and `send-earlydata` is `false` by default. Clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows.
+
+<!-- quote: adtp/fields-fill-holes -->
 
 <!-- quote: adtp/unprivileged -->

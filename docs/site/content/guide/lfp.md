@@ -139,7 +139,7 @@ outbounds:
 
 因此服务端的规则越简单越好．分流写在客户端．
 
-想让网站看到系统自己的 TCP 指纹，而不是 Calibox 协议栈的，客户端要使用 [TUN](/docs/guide/routing/#jie-guan-zheng-tai-dian-nao)，并且不开启 `auto-redirect`．
+想让网站看到系统自己的 TCP 指纹，而不是 Calibox 协议栈的，客户端要使用 [TUN](/docs/guide/routing/#jie-guan-zheng-tai-dian-nao)，并且不开启 `linux.auto-redirect`．
 
 ## 经过中转
 

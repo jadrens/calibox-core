@@ -203,13 +203,31 @@ fn perf_profiles_match_spec() {
 
     let cidr: TunIpCidr = serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
     assert_eq!(
-        cidr.ipv4_pair(),
-        Some((
-            std::net::Ipv4Addr::new(100, 127, 250, 1),
-            std::net::Ipv4Addr::new(100, 127, 250, 2),
-            30
-        ))
+        (cidr.addr, cidr.prefix_len),
+        ("100.127.250.1".parse().unwrap(), 30)
     );
+    for (host, peer) in [
+        ("100.127.250.1/30", "100.127.250.2"),
+        ("100.127.250.2/30", "100.127.250.1"),
+        ("fd12::1/126", "fd12::2"),
+        ("fd12::3/126", "fd12::2"),
+        ("fd12::ffff/64", "fd12::1:0"),
+    ] {
+        let cidr = TunIpCidr::parse_str(host).unwrap();
+        assert_eq!(
+            cidr.peer(),
+            peer.parse::<std::net::IpAddr>().unwrap(),
+            "{host}"
+        );
+    }
+    for wrong in [
+        "::/126",
+        "fd12::/126",
+        "fd12::1/127",
+        "::ffff:100.127.250.1/126",
+    ] {
+        assert!(TunIpCidr::parse_str(wrong).is_err(), "{wrong}");
+    }
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("0.0.0.0/24")).is_err());
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.1")).is_err());
     assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.0/24")).is_err());
@@ -634,6 +652,74 @@ fn udp_quic_needs_a_name_a_key_and_encryption() {
         server.carrier = CarrierKind::Udp;
         assert!(server.validate().is_err());
     }
+}
+
+#[test]
+fn fingerprint_cronet_is_for_full_handshakes_of_udp_quic_clients() {
+    let parse = |value: serde_json::Value| serde_json::from_value::<ClientConfig>(value);
+    let config = |fingerprint: &str| {
+        parse(serde_json::json!({
+            "fingerprint": fingerprint,
+            "psk": "11".repeat(32),
+            "cipher": "auto",
+            "sni": "www.example.com",
+        }))
+        .map(|config| ClientConfig {
+            carrier: CarrierKind::UdpQuic,
+            ..config
+        })
+    };
+    let default = parse(serde_json::json!({})).unwrap();
+    assert_eq!(default.fingerprint, Fingerprint::Basic);
+    assert!(config("chrome").is_err());
+    assert!(
+        serde_json::from_value::<ServerConfig>(serde_json::json!({ "fingerprint": "basic" }))
+            .is_err()
+    );
+
+    config("basic").unwrap().validate().unwrap();
+    let cronet = config("cronet").unwrap();
+    let supported = cfg!(any(target_os = "linux", windows));
+    assert_eq!(cronet.validate().is_ok(), supported);
+    assert_eq!(cronet.carrier_options().fingerprint, Fingerprint::Cronet);
+    for broken in [
+        ClientConfig {
+            send_earlydata: Some(true),
+            ..cronet.clone()
+        },
+        ClientConfig {
+            carrier: CarrierKind::FtcpTls,
+            ..cronet.clone()
+        },
+    ] {
+        let error = broken.validate().unwrap_err().to_string();
+        assert!(error.contains("fingerprint"), "{error}");
+    }
+}
+
+#[test]
+fn fill_holes_is_for_clients_of_adtp_ftcp_tls() {
+    let parse = |value: serde_json::Value| serde_json::from_value::<ClientConfig>(value).unwrap();
+    assert!(!parse(serde_json::json!({})).fill_holes);
+    let config = ClientConfig {
+        carrier: CarrierKind::FtcpTls,
+        ..parse(serde_json::json!({
+            "fill-holes": true,
+            "psk": "11".repeat(32),
+            "cipher": "auto",
+            "sni": "www.example.com",
+        }))
+    };
+    config.validate().unwrap();
+    assert!(config.carrier_options().fill_holes);
+    let quic = ClientConfig {
+        carrier: CarrierKind::UdpQuic,
+        ..config
+    };
+    let error = quic.validate().unwrap_err().to_string();
+    assert!(error.contains("fill-holes"), "{error}");
+    let server = serde_json::json!({ "fill-holes": true });
+    assert!(serde_json::from_value::<ServerConfig>(server).is_err());
 }
 
 #[test]

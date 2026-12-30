@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "calibox-anytls"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "calibox-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -673,6 +673,13 @@ dependencies = [
  "xray-h3",
  "xray-h3-quinn",
  "xray-quinn",
+]
+
+[[package]]
+name = "calibox-cronet-helper"
+version = "0.1.0"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]
@@ -1191,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "calibox-tailscale"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1339,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "calibox-webapi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-trait",

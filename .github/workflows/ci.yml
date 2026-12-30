@@ -200,6 +200,18 @@ jobs:
           python tools/package-windows.py --windivert target/debug/deps
           cargo test --lib --locked -p calibox-adtp -- --include-ignored carrier::windows carrier::ftcp
           cargo test --lib --locked -p calibox-direct-lab -- --include-ignored syn_bait
+      - name: Openings of libcronet
+        env:
+          VERSION: 154.0.8037.49
+          SHA256: 512699c9c681aa4d453f4aceb495c254d77f93eeff13d8c6171ee63cb51dae37
+        run: |
+          curl -fsSL --retry 3 -o cronet.tar.gz "https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v$VERSION-3/libcronet-$VERSION-windows-x64.tar.gz"
+          echo "$SHA256  cronet.tar.gz" | sha256sum -c
+          mkdir cronet
+          tar xzf cronet.tar.gz -C cronet --strip-components=1
+          cargo build -p calibox-cronet-helper --locked
+          cp target/debug/calibox-cronet-helper.exe cronet
+          CALIBOX_CRONET_DIR=$(cygpath -w "$PWD/cronet") cargo test --lib --locked -p calibox-adtp -- --ignored libcronet_opens_real_connections
       - name: Windows example
         run: cargo run --bin calibox-core --locked -- --check -c examples/windows.yaml
 
@@ -258,6 +270,20 @@ jobs:
       - name: Unit tests
         if: ${{ matrix.serial }}
         run: cargo test ${{ matrix.packages }} --lib --locked --no-fail-fast
+      - name: Openings of libcronet
+        if: ${{ !cancelled() && matrix.name == 'adtp' }}
+        env:
+          VERSION: 154.0.8037.49
+          SHA256: 679b197c2eca30e31128ce5a300764605be8dd72789bebd59ab0b86f4b7091d4
+        run: |
+          curl -fsSL --retry 3 -o cronet.tar.gz "https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v$VERSION-3/libcronet-$VERSION-linux-x64.tar.gz"
+          echo "$SHA256  cronet.tar.gz" | sha256sum -c
+          export CALIBOX_CRONET_DIR="$RUNNER_TEMP/cronet"
+          mkdir "$CALIBOX_CRONET_DIR"
+          tar xzf cronet.tar.gz -C "$CALIBOX_CRONET_DIR" --strip-components=1
+          cargo build -p calibox-cronet-helper --locked
+          cp target/debug/calibox-cronet-helper "$CALIBOX_CRONET_DIR"
+          cargo test ${{ matrix.packages }} --lib --locked -- --ignored libcronet_opens_real_connections
       - name: Tests in `tests/`
         if: ${{ !cancelled() && matrix.serial }}
         run: cargo test ${{ matrix.packages }} --test '*' --locked --no-fail-fast -- --test-threads=1 --skip record_and_verify_quic_disguise

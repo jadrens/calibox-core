@@ -83,7 +83,7 @@ transport:
   - `adtp-udp-quic`：外形为 QUIC v1 的 UDP，免特权。出站必须设置 `sni` 和 `psk`，入站必须设置 `psks`，`cipher` 不能为 `none`。
   - `adtp-ftcp`：Fake-TCP，支持 Linux 与 Windows。`ftcp-mode` 可选 `auto`（默认，依次尝试 `raw`、`driver`、`tun`，Windows 仅支持 `driver`）、其中一种，或从前到后尝试的数组。各方式线路格式相同，两端不必一致：
     - `driver`：Linux 内置 eBPF `TCX`/`XDP`（5.10–6.5 自动回退 `tc clsact`）零拷贝 20B Fake-TCP 封装（需 `root` 或 `CAP_BPF + CAP_NET_ADMIN`），支持可选 `driver-iface`（默认按路由自动探测，显式指定时绑定 `SO_BINDTODEVICE`）与 `ebpf-object`（默认 `built-in` 使用内嵌 `adtp_mimic.o`，或指定相对配置文件解析的自定义 `.o` 路径）；Windows 使用同目录 WinDivert 或 `ftcp-win.sys`（需管理员权限）。
-    - `tun`：Linux 内置点对点 `/30` `tun-rs` 虚拟网卡 + 纯 Rust `NETLINK_NETFILTER` `nf_tables` 状态 NAT Fake-TCP 封装（需 `root` 或 `CAP_NET_ADMIN`）。支持可选 `tun-name` 与 `tun-ip`（CIDR `'IP/xx'` 如 `'100.127.250.1/30'`，禁止 `0.0.0.0` 及网络/广播地址；斜杠前主机 IP 赋给内核 TUN 网卡，相邻主机 IP 由 ADTP 用户态 Fake-TCP 栈使用；省略自动分配 `100.127.x.1/30`）。
+    - `tun`：Linux 内置点对点 `/30` `tun-rs` 虚拟网卡 + 纯 Rust `NETLINK_NETFILTER` `nf_tables` 状态 NAT Fake-TCP 封装（需 `root` 或 `CAP_NET_ADMIN`）。支持可选 `tun-name` 与 `tun-ip`（CIDR `'IP/xx'` 如 `'100.127.250.1/30'`，禁止 `0.0.0.0` 及网络/广播地址；斜杠前主机 IP 赋给内核 TUN 网卡，相邻主机 IP 由 ADTP 用户态 Fake-TCP 栈使用；省略自动分配 `100.127.x.1/30`，IPv6 为随机的 `/126` 唯一本地地址）。
     - `raw`：Linux 5.12+ 原始套接字用户态 Fake-TCP，支持 IPv4 / IPv6（需 `root` 或 `CAP_NET_RAW + CAP_NET_ADMIN`）。没有专用选项，绑定网卡使用 `interface-name`；服务端防火墙须放行该 TCP 端口。
 - **域名动态解析与 XUDP 承载**：出站 `server` 为域名时自动调用引擎 `dns.proxy-ns` 解析，按 30 秒 TTL 缓存 `ClientPool` 并在连接异常时立即重解析；VLESS 的 TCP 与 XUDP（`source` 或 `multi-session`）流量统一复用在 ADTP 多路复用流上转发，支持 0-RTT 首包与全局 `perf` 单节点字段级覆盖（详见 [ADTP 规范](../../docs/adtp.md)）。ADTP 出站自身不支持 `dialer-proxy`。
 

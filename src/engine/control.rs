@@ -1049,9 +1049,18 @@ pub(super) fn parse_config_patch(
                         "auto-route" => {
                             tun_patch.auto_route = Some(tv.as_bool().ok_or(ControlError::Invalid)?);
                         }
-                        "auto-redirect" => {
-                            tun_patch.auto_redirect =
-                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        "linux" => {
+                            let linux = tv
+                                .as_object()
+                                .filter(|o| !o.is_empty())
+                                .ok_or(ControlError::Invalid)?;
+                            for (key, value) in linux {
+                                if key != "auto-redirect" {
+                                    return Err(ControlError::Invalid);
+                                }
+                                tun_patch.auto_redirect =
+                                    Some(value.as_bool().ok_or(ControlError::Invalid)?);
+                            }
                         }
                         "strict-route" => {
                             tun_patch.strict_route =

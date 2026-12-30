@@ -349,7 +349,11 @@ export function useConfigPage({
       if (isPatchingTun || isTogglingTun) return false;
       const prevTun = configState.tun ?? { enable: false };
       setIsPatchingTun(true);
-      setConfigState('tun', { ...prevTun, ...patch });
+      setConfigState('tun', {
+        ...prevTun,
+        ...patch,
+        linux: patch.linux ? { ...prevTun.linux, ...patch.linux } : prevTun.linux,
+      });
       try {
         const result = await dispatch(updateTunFields(apiConfig, patch));
         if (result.ok) {

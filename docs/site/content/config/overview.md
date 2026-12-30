@@ -6,7 +6,7 @@ sidebar_position: 1
 # 配置概览
 
 ```yaml
-version: 1
+version: 2
 config: {}
 perf: {}
 stats: {}
@@ -30,9 +30,13 @@ proxy: {}
 
 **`version`**: `integer`
 
-配置格式的版本号，目前为 `1`．只能写在文件的第一行，前面不能有注释．
+配置格式的版本号，目前为 `2`．只能写在文件的第一行，前面不能有注释．
 
-没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert -o new.yaml config.yaml`，注释会保留．版本比内核支持的新时报错．
+没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert --in-place config.yaml`．原文件另存为 `config.yaml.v1`，注释会保留（`tun` 写成 `{ }` 形式且需要改动时除外）．版本比内核支持的新时报错．
+
+| 版本 | 改动 |
+| --- | --- |
+| `2` | `proxy.tun` 中的 `route-mode`、`auto-redirect`、`include-interface`、`exclude-interface`、`exclude-uid`、`exclude-uid-range`、`routing-mark` 和 `auto-redirect-input-mark` 移到 [`proxy.tun.linux`](/docs/config/tun/) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -331,14 +335,14 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   key-file: ./certs/cover.key       # 私钥 PEM 文件路径（与内联 key 行数组二选一，必填）
     #     #   host: www.example.com             # [可选] 改写发往 HTTP 网站请求的 Host 头
     #     #   alpn: [h2, http/1.1]              # [可选，仅 adtp-ftcp-tls] TLS ALPN，只能是 h2 和 http/1.1（默认 [h2, http/1.1]）
-    #     # ftcp-mode: auto                     # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
+    #     # ftcp-mode: auto                     # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
     #     # driver-type: default                # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，Linux 用 eBPF，Windows 用 WinDivert 或 ftcp-win.sys）| ebpf（仅 Linux）
     #     # driver-iface: eth0                  # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # allow-udp-fallback: false           # [可选，仅 Linux 且只能与 ftcp-mode: driver 一起使用] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
     #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
-    #     # tun-ip: '100.127.250.1/30'          # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
+    #     # tun-ip: '100.127.250.1/30'          # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为子网前缀长度，IPv4 为 1..=30，IPv6 为 1..=126，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
     #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
@@ -837,7 +841,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # obfs-password: '<口令>'         # [仅 adtp-udp-obfs，必填] 加扰口令，4-4096 字节，两端一致
   #   #     # server-addr: '192.0.2.20:8443'    # [可选] 直接连接该 IP:port，忽略节点顶层 server 与 port
   #   #     # bind-addr: '0.0.0.0:0'            # [可选] 本地绑定地址与源端口
-  #   #     # ftcp-mode: auto                   # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux IPv4，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
+  #   #     # ftcp-mode: auto                   # [可选，仅 adtp-ftcp] auto（默认，依次尝试 raw、driver、tun；Windows 仅支持 driver）| raw [Linux 5.12+，需 CAP_NET_RAW + CAP_NET_ADMIN] | driver [Linux 5.10+ 需 CAP_BPF + CAP_NET_ADMIN；Windows 需管理员及同目录 WinDivert 或 ftcp-win.sys] | tun [仅 Linux，需 CAP_NET_ADMIN 和 /dev/net/tun] | 数组，如 [driver, raw]，从前到后尝试
   #   #     # driver-type: default              # [可选，仅 ftcp-mode 可能选中 driver 时] 驱动类型：default（默认，Linux 用 eBPF，Windows 用 WinDivert 或 ftcp-win.sys）| ebpf（仅 Linux）
   #   #     # driver-iface: eth0                # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
   #   #     # ebpf-object: built-in             # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
@@ -1372,16 +1376,18 @@ route:                                          # 路由规则列表（从上到
 #     max-udp-sessions: 2048                    # 最大并发 TUN UDP 会话数（默认 2048，0 表示不限）
 #     fullcone: false                           # 是否为 TUN 直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
 #     auto-route: true                          # 是否通过 Netlink 自动接管策略路由与 systemd-resolved DNS（默认 false） [需 root / CAP_NET_ADMIN]
-#     auto-redirect: false                      # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
 #     strict-route: false                       # 是否启用严格防泄漏路由（阻断未配置地址族流量，依赖 auto-route，默认 false） [需 root / CAP_NET_ADMIN]
-#     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
-#     routing-mark: 2026                        # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
-#     auto-redirect-input-mark: 0x2023          # auto-redirect UDP/ICMP 防火墙打标导流标记（默认 0x2023，1..=2147483647，不可与 routing-mark 相同） [需 root / CAP_NET_ADMIN]
+#     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 linux.exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     linux:                                    # 仅对 Linux 和 Android 有效，其他系统忽略
+#       route-mode: black                       # 可选 white、contra-tun 或 all-tun，均依赖 auto-route，仅 Linux（默认 black）
+#       auto-redirect: false                    # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
+#       include-interface: []                   # 未开启 allow-lan 时允许 auto-redirect prerouting 透明转发的网桥列表（如 ['docker0', 'virbr0']，依赖 auto-redirect） [需 root / CAP_NET_ADMIN]
+#       exclude-interface: []                   # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#       exclude-uid: []                         # 从策略路由与重定向中豁免的本机 UID 列表（如 [1000]，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#       exclude-uid-range: []                   # 从策略路由与重定向中豁免的 UID 闭区间列表（格式 '1000-1010' 或 '1000:1010'，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#       routing-mark: 2026                      # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+#       auto-redirect-input-mark: 0x2023        # auto-redirect UDP/ICMP 防火墙打标导流标记（默认 0x2023，1..=2147483647，不可与 routing-mark 相同） [需 root / CAP_NET_ADMIN]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # 从自动路由/重定向中豁免的目标 CIDR 网段列表（依赖 auto-route 或 auto-redirect） [需 root / CAP_NET_ADMIN]
-#     exclude-interface: []                     # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
-#     include-interface: []                     # 未开启 allow-lan 时允许 auto-redirect prerouting 透明转发的网桥列表（如 ['docker0', 'virbr0']，依赖 auto-redirect） [需 root / CAP_NET_ADMIN]
-#     exclude-uid: []                           # 从策略路由与重定向中豁免的本机 UID 列表（如 [1000]，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
-#     exclude-uid-range: []                     # 从策略路由与重定向中豁免的 UID 闭区间列表（格式 '1000-1010' 或 '1000:1010'，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #   system-proxy:                               # [可选] 桌面环境（GNOME gsettings）系统代理自动设置
 #     inbound: local-mixed                      # 引用的本地代理入站名（仅支持 http、socks5 或 mixed 类型入站）
 ```

@@ -421,7 +421,7 @@ fn apply_tun_override(
     }
     let inbound = select_default_tun_inbound(cfg)
         .context("enabling TUN requires a mixed, socks5, http, or tproxy inbound")?;
-    let addresses = if cfg.dns.ipv6 {
+    let addresses = if calibox_tun::ipv6_available() {
         vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()]
     } else {
         vec!["172.19.0.1/30".into()]
@@ -541,14 +541,14 @@ impl Runtime {
             }
             ensure!(
                 !tun.options.auto_route
-                    && !tun.options.auto_redirect
+                    && !tun.options.linux.auto_redirect
                     && !tun.options.strict_route
                     && !tun.options.auto_route_lan
                     && tun.options.route_exclude_address.is_empty()
-                    && tun.options.exclude_interface.is_empty()
-                    && tun.options.include_interface.is_empty()
-                    && tun.options.exclude_uid.is_empty()
-                    && tun.options.exclude_uid_range.is_empty(),
+                    && tun.options.linux.exclude_interface.is_empty()
+                    && tun.options.linux.include_interface.is_empty()
+                    && tun.options.linux.exclude_uid.is_empty()
+                    && tun.options.linux.exclude_uid_range.is_empty(),
                 "VpnService requires host-managed routing"
             );
         } else if cfg!(target_os = "android") {
@@ -1320,8 +1320,8 @@ impl reload::Generation for Services {
                 .proxy
                 .tun
                 .as_ref()
-                .filter(|tun| tun.options.auto_route || tun.options.auto_redirect)
-                .map_or(0, |tun| tun.options.routing_mark);
+                .filter(|tun| tun.options.auto_route || tun.options.linux.auto_redirect)
+                .map_or(0, |tun| tun.options.linux.routing_mark);
             calibox_transport::net::set_routing_mark(mark)?;
             mark_rollback = Some(RoutingMarkRollback::new(prev_mark, |prev| {
                 if let Err(err) = calibox_transport::net::set_routing_mark(prev) {
@@ -1783,7 +1783,7 @@ proxy:
   tun:
     inbound: mixed-in
     auto-route: true
-    routing-mark: 1234
+    linux: {{ routing-mark: 1234 }}
 route: ['MATCH,DIRECT']
 "#,
             dir.path().display()
@@ -1910,7 +1910,7 @@ route:
         let other_cfg = dir.path().join("other.yaml");
         let data_dir_json = serde_json::to_string(dir.path())?;
         let tun_extra = if cfg!(target_os = "linux") {
-            "auto-redirect: true\n    include-interface: ['docker0']"
+            "linux: { auto-redirect: true, include-interface: ['docker0'] }"
         } else {
             "auto-route: true"
         };
@@ -1940,7 +1940,7 @@ route:
         let local_settings = build_tun_settings(tun, &cfg, cfg.perf.resolve(), false);
         assert!(!local_settings.allow_lan);
         #[cfg(target_os = "linux")]
-        assert_eq!(local_settings.include_interface, vec!["docker0"]);
+        assert_eq!(local_settings.linux.include_interface, vec!["docker0"]);
 
         cfg.set_allow_lan(true);
         let lan_settings = build_tun_settings(

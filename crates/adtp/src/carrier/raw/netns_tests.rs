@@ -8,6 +8,7 @@
 //! Two namespaces are joined by a TUN pair with a forwarding thread in between, which can also
 //! drop packets and see what is on the wire.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -23,7 +24,7 @@ use calibox_transport::net::BindOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::ftcp::carrier::FtcpCarrier;
-use super::super::ftcp::segment::{ACK, RST, SYN, parse_ipv4, parse_tcp};
+use super::super::ftcp::segment::{ACK, FIN, RST, SYN, Tcp, parse_ipv4, parse_tcp};
 use super::super::{PacketCarrier, bind_carrier_for_client, bind_carrier_for_server};
 use super::RawDevice;
 use super::nft::{RstGuard, RstScope};
@@ -168,9 +169,75 @@ struct Wire {
     tls_app_seen: AtomicUsize,
     check_single_segment_app_records: AtomicBool,
     bad_app_record_framing: AtomicUsize,
+    /// The TCP streams that passed, by source and destination port, if wanted.
+    streams: Option<Mutex<HashMap<(u16, u16), Observed>>>,
+}
+
+/// One direction of a connection, as an observer puts it together who sees segments before some
+/// of them are lost.
+#[derive(Default)]
+struct Observed {
+    first: u32,
+    bytes: Vec<Option<u8>>,
+    arrived: Vec<bool>,
+    /// So many bytes have arrived without a hole.
+    whole: usize,
+    sent: usize,
+    sacks: usize,
+    closed: bool,
+}
+
+impl Observed {
+    fn segment(&mut self, tcp: &Tcp, payload: &[u8], passes: bool) {
+        self.sent += payload.len();
+        self.sacks += usize::from(!tcp.sack.blocks().is_empty());
+        self.closed |= tcp.flags & FIN != 0;
+        let at = tcp.seq.wrapping_sub(self.first) as usize;
+        let end = at + payload.len();
+        if end > self.bytes.len() {
+            self.bytes.resize(end, None);
+            self.arrived.resize(end, false);
+        }
+        for (seen, byte) in self.bytes[at..end].iter_mut().zip(payload) {
+            assert_eq!(*seen.get_or_insert(*byte), *byte, "the same bytes differ");
+        }
+        if passes {
+            self.arrived[at..end].fill(true);
+        }
+        while self.arrived.get(self.whole) == Some(&true) {
+            self.whole += 1;
+        }
+    }
 }
 
 impl Wire {
+    fn observe(&self, tcp: &Tcp, payload: &[u8], passes: bool) {
+        let Some(streams) = &self.streams else {
+            return;
+        };
+        let mut streams = streams.lock().unwrap();
+        let ports = (tcp.src_port, tcp.dst_port);
+        let first = || Observed {
+            first: tcp.seq,
+            ..Default::default()
+        };
+        let stream = streams.entry(ports).or_insert_with(first);
+        stream.segment(tcp, payload, passes);
+        // Whoever closes does not wait for holes any more.
+        let closed = stream.closed;
+        if let Some(other) = streams.get(&(ports.1, ports.0))
+            && !closed
+            && !other.closed
+        {
+            let acked = tcp.ack.wrapping_sub(other.first) as usize;
+            assert!(
+                acked <= other.whole,
+                "acknowledged {acked} of {}",
+                other.whole
+            );
+        }
+    }
+
     fn passes(&self, pkt: &[u8]) -> bool {
         let (at, pkt_end) = match pkt.first().map(|b| b >> 4) {
             Some(6) if pkt.get(6) == Some(&6) && pkt.len() >= 40 => {
@@ -225,6 +292,7 @@ impl Wire {
                 let m = self.loss_mod.load(Ordering::Relaxed);
                 if m > 0 && (tcp.src_port == PORT || tcp.dst_port == PORT) {
                     let seq = self.loss_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.observe(&tcp, payload, seq % m != 0);
                     if seq % m == 0 {
                         return false;
                     }
@@ -1312,6 +1380,7 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
                     &[0xaa; 32],
                     "www.example.com",
                     &[0x42; 64],
+                    false,
                     crate::engine_now_ms_fallback(),
                 )
                 .unwrap();
@@ -1475,6 +1544,66 @@ fn ftcp_tls_survives_five_percent_packet_loss_without_rst_or_socket_leak() {
             drop(pools);
             let _ = check_close_tx.send(());
             closed_ok_rx.await.unwrap();
+            assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
+        },
+    );
+}
+
+#[test]
+fn ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost() {
+    if !namespaced("ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost") {
+        return;
+    }
+    let (target_cert, target_key) = make_target_cert();
+    let wire = Arc::new(Wire {
+        delay: Duration::from_millis(10),
+        streams: Some(Default::default()),
+        ..Default::default()
+    });
+    wire.loss_mod.store(20, Ordering::Relaxed);
+    joined(
+        &wire.clone(),
+        move |ready| async move {
+            let target = spawn_tls13_target_in_current_netns(target_cert, target_key);
+            echo_server(tls_server_cfg("0.0.0.0:4433", target), ready).await;
+        },
+        async move {
+            let mut checked = Vec::new();
+            for (mode, seed) in [(AdtpMode::Fec, 51usize), (AdtpMode::Retransmit, 52)] {
+                let cfg = ClientConfig {
+                    fill_holes: true,
+                    ..tls_client_cfg(FtcpMode::Raw, "10.77.0.2:4433", mode)
+                };
+                let pool = AdtpClientPool::new(cfg).unwrap();
+                let _conn = pool.get_connection().await.unwrap();
+                echo(&pool, 1 << 20, seed).await;
+
+                let streams = wire.streams.as_ref().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                // Those of the first connection stay as they were when it closed.
+                while (streams.lock().unwrap().iter())
+                    .any(|(ports, s)| !checked.contains(ports) && s.whole < s.bytes.len())
+                {
+                    assert!(Instant::now() < deadline, "holes stay");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let known = checked.len();
+                for (ports, stream) in streams.lock().unwrap().iter() {
+                    if checked.contains(ports) {
+                        continue;
+                    }
+                    checked.push(*ports);
+                    let (len, sent) = (stream.whole, stream.sent);
+                    note(&format!(
+                        "{mode:?} {ports:?}: {len} bytes, {sent} sent, {} sacks",
+                        stream.sacks
+                    ));
+                    assert!(len > 1 << 20 && stream.sacks > 0);
+                    // One in 20 is lost, and so is one in 20 of those that fill the holes.
+                    assert!(sent * 10 < len * 11, "{sent} bytes sent for {len}");
+                }
+                assert_eq!(checked.len(), known + 2);
+            }
             assert_eq!(wire.rst.load(Ordering::Relaxed), 0);
         },
     );

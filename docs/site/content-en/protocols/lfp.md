@@ -31,7 +31,7 @@ With [TUN](/docs/config/tun/), TCP packets go through the tunnel as they are. On
 In these cases, the TCP/IP stack of Calibox opens a connection of its own. Its TCP fingerprint differs from that of common operating systems, but the delays still match:
 
 - The traffic comes from a proxy inbound such as `http`, `socks5` or `mixed`.
-- `auto-redirect` is on, so TCP does not go through the TUN interface.
+- `linux.auto-redirect` is on, so TCP does not go through the TUN interface.
 - The content of the connection is needed, for example for MITM, or if the outbound depends on a sniffed domain.
 - The user has a quota, or the connection goes to a load-balancing group.
 

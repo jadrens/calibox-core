@@ -54,6 +54,11 @@ const NONCE_LEN: usize = 12;
 const SEED_LEN: usize = 8;
 /// `[8B timestamp_ms || 2B inner_pkt_len]` inside the ECH plaintext.
 const ECH_META_LEN: usize = 10;
+/// Behind the inner packet when the client wants to fill holes. Other clients have random bytes
+/// there, and servers that do not know it ignore them.
+const REFILL_REQUEST: [u8; 8] = *b"adtpfill";
+/// In the record count of the server's flight, for clients that asked.
+const REFILL_GRANTED: u16 = 0x8000;
 const ECH_FIXED_OVERHEAD: usize = NONCE_LEN + ECH_META_LEN + AEAD_TAG_LEN;
 /// Outer GREASE ECH header before `payload`: `5B suite + 1B id + 2B enc_len + 32B enc + 2B payload_len`.
 const ECH_OUTER_HDR_LEN: usize = 42;
@@ -130,6 +135,8 @@ pub(crate) struct VerifiedClientHello {
     pub(crate) client_mlkem_ek: Vec<u8>,
     pub(crate) client_x25519_pk: [u8; 32],
     pub(crate) inner_adtp_pkt: Vec<u8>,
+    /// Whether the client asked to fill holes.
+    pub(crate) refill: bool,
 }
 
 /// Server-side `ClientHello` anti-replay guard (`±window_ms` clock check + 3-bucket rotating set).
@@ -302,7 +309,8 @@ impl EchKeyRing {
             if !replay.check_and_record(ts_ms, &parsed.client_random, nonce, now_ms) {
                 return PeekVerdict::Stranger;
             }
-            let inner_adtp_pkt = scratch[ECH_META_LEN..ECH_META_LEN + pkt_len].to_vec();
+            let (inner, rest) = scratch[ECH_META_LEN..].split_at(pkt_len);
+            let (inner_adtp_pkt, refill) = (inner.to_vec(), rest.starts_with(&REFILL_REQUEST));
             return PeekVerdict::Authenticated(Box::new(VerifiedClientHello {
                 psk_index: idx,
                 psk: entry.psk,
@@ -314,6 +322,7 @@ impl EchKeyRing {
                 client_mlkem_ek: parsed.mlkem_ek.to_vec(),
                 client_x25519_pk: parsed.x25519_pk,
                 inner_adtp_pkt,
+                refill,
             }));
         }
 
@@ -696,7 +705,8 @@ pub(crate) fn build_prepared_server_flight(
     let mut hdr_plain = [0u8; FLIGHT_HDR_PLAIN_LEN];
     hdr_plain[..4].copy_from_slice(&(total_body as u32).to_be_bytes());
     hdr_plain[4..6].copy_from_slice(&(reply_adtp_pkt.len() as u16).to_be_bytes());
-    hdr_plain[6..8].copy_from_slice(&(lens.len() as u16).to_be_bytes());
+    let granted = if verified.refill { REFILL_GRANTED } else { 0 };
+    hdr_plain[6..8].copy_from_slice(&(lens.len() as u16 | granted).to_be_bytes());
     let aad_hdr = flight_aad(b"hdr", &verified.client_random, &server_random);
     let tag_hdr = aead
         .encrypt_in_place_detached(&nonce0.into(), &aad_hdr, &mut hdr_plain)
@@ -760,6 +770,8 @@ pub(crate) struct ClientHandshakeDone {
     pub(crate) server_random: [u8; 32],
     pub(crate) hybrid_secret: [u8; 64],
     pub(crate) reply_adtp_pkt: Vec<u8>,
+    /// Whether both ends fill holes.
+    pub(crate) refill: bool,
 }
 
 enum ClientPhase {
@@ -774,6 +786,7 @@ enum ClientPhase {
         nonce0: Option<[u8; NONCE_LEN]>,
         expected_body_bytes: Option<usize>,
         expected_records: Option<usize>,
+        refill: bool,
         reply_len: usize,
         reply_pkt: Option<Vec<u8>>,
         records_seen: usize,
@@ -788,6 +801,8 @@ pub(crate) struct ClientHandshake {
     client_random: [u8; 32],
     session_id: [u8; 32],
     client_hello_record: Vec<u8>,
+    /// Whether to ask the server to fill holes.
+    refill: bool,
     deframer: RecordDeframer,
     phase: ClientPhase,
     /// Steady-state `0x17` records coalesced immediately after the server's handshake flight.
@@ -799,6 +814,7 @@ impl ClientHandshake {
         psk: &[u8; 32],
         sni: &str,
         first_adtp_pkt: &[u8],
+        refill: bool,
         now_ms: u64,
     ) -> Result<Self> {
         if first_adtp_pkt.is_empty() {
@@ -806,12 +822,15 @@ impl ClientHandshake {
                 "initial ADTP packet for ECH handshake cannot be empty".into(),
             ));
         }
-        let needed = ECH_FIXED_OVERHEAD + first_adtp_pkt.len();
+        let request: &[u8] = if refill { &REFILL_REQUEST } else { &[] };
+        let needed = ECH_FIXED_OVERHEAD + first_adtp_pkt.len() + request.len();
         let Some(&ech_payload_len) = CHROME_ECH_PAYLOAD_LENS.iter().find(|&&l| l >= needed) else {
             return Err(AdtpError::Wire(format!(
                 "initial ADTP packet ({}B) exceeds maximum Chrome GREASE ECH capacity ({}B)",
                 first_adtp_pkt.len(),
-                CHROME_ECH_PAYLOAD_LENS[CHROME_ECH_PAYLOAD_LENS.len() - 1] - ECH_FIXED_OVERHEAD
+                CHROME_ECH_PAYLOAD_LENS[CHROME_ECH_PAYLOAD_LENS.len() - 1]
+                    - ECH_FIXED_OVERHEAD
+                    - request.len()
             )));
         };
 
@@ -849,7 +868,9 @@ impl ClientHandshake {
         plain[..8].copy_from_slice(&now_ms.to_be_bytes());
         plain[8..10].copy_from_slice(&(first_adtp_pkt.len() as u16).to_be_bytes());
         plain[10..10 + first_adtp_pkt.len()].copy_from_slice(first_adtp_pkt);
-        rand::rngs::OsRng.fill_bytes(&mut plain[10 + first_adtp_pkt.len()..]);
+        let (requested, padding) = plain[10 + first_adtp_pkt.len()..].split_at_mut(request.len());
+        requested.copy_from_slice(request);
+        rand::rngs::OsRng.fill_bytes(padding);
 
         // `&hello` currently has `hello[ech_slot]` zeroed, matching what the server reconstructs.
         let tag = entry
@@ -877,6 +898,7 @@ impl ClientHandshake {
             client_random,
             session_id,
             client_hello_record: record,
+            refill,
             deframer: RecordDeframer::new(),
             phase: ClientPhase::WaitingServerHello {
                 mlkem_dk,
@@ -979,6 +1001,7 @@ impl ClientHandshake {
                         server_random: [0; 32],
                         hybrid_secret: [0; 64],
                         reply_adtp_pkt: Vec::new(),
+                        refill: false,
                     }),
                 )
                 else {
@@ -1006,6 +1029,7 @@ impl ClientHandshake {
                     nonce0: None,
                     expected_body_bytes: None,
                     expected_records: None,
+                    refill: false,
                     reply_len: 0,
                     reply_pkt: None,
                     records_seen: 0,
@@ -1020,6 +1044,7 @@ impl ClientHandshake {
                 nonce0,
                 expected_body_bytes,
                 expected_records,
+                refill,
                 reply_len,
                 reply_pkt,
                 records_seen,
@@ -1056,7 +1081,12 @@ impl ClientHandshake {
                         u32::from_be_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]])
                             as usize;
                     let r_len = usize::from(u16::from_be_bytes([hdr_buf[4], hdr_buf[5]]));
-                    let r_cnt = usize::from(u16::from_be_bytes([hdr_buf[6], hdr_buf[7]]));
+                    let mut r_cnt = u16::from_be_bytes([hdr_buf[6], hdr_buf[7]]);
+                    if self.refill {
+                        *refill = r_cnt & REFILL_GRANTED != 0;
+                        r_cnt &= !REFILL_GRANTED;
+                    }
+                    let r_cnt = usize::from(r_cnt);
                     let min_req =
                         FLIGHT_HDR_WIRE_LEN + if r_len == 0 { 0 } else { r_len + AEAD_TAG_LEN };
                     if r_cnt == 0 || total_b < min_req || total_b > MAX_HANDSHAKE_STREAM_BYTES {
@@ -1113,6 +1143,7 @@ impl ClientHandshake {
                             server_random: *server_random,
                             hybrid_secret: *hybrid_secret,
                             reply_adtp_pkt: pkt,
+                            refill: *refill,
                         };
                         self.phase = ClientPhase::Done(done);
                     }
@@ -1383,8 +1414,9 @@ mod tests {
         for &mss in &[536u16, 1200, 1460] {
             for (i, &profile) in profiles.iter().enumerate() {
                 let now = 1_790_000_000_000 + (u64::from(mss) * 10) + i as u64;
+                let refill = i == 0;
                 let mut client =
-                    ClientHandshake::new(&psk, "www.example.com", &adtp_ch, now).unwrap();
+                    ClientHandshake::new(&psk, "www.example.com", &adtp_ch, refill, now).unwrap();
 
                 // Verify Chrome 155 exact record size (`1955 - 176 + ech_payload_len`).
                 let ch_len = client.client_hello_record().len();
@@ -1433,6 +1465,7 @@ mod tests {
                 };
                 assert_eq!(verified.inner_adtp_pkt, adtp_ch);
                 assert_eq!(verified.record_len, ch_len);
+                assert_eq!(verified.refill, refill);
 
                 let srv_flight = build_server_flight(&verified, &adtp_sh, profile).unwrap();
 
@@ -1481,6 +1514,7 @@ mod tests {
                 }
                 let done = done.expect("client handshake should complete");
                 assert_eq!(done.reply_adtp_pkt, adtp_sh);
+                assert_eq!(done.refill, refill);
                 assert_eq!(done.server_random, srv_flight.server_random);
                 assert_eq!(done.hybrid_secret, srv_flight.hybrid_secret);
 
@@ -1525,7 +1559,8 @@ mod tests {
         let now = 1_790_000_050_000;
         let mut replay = TlsReplayCache::new(30_000, 128, now);
 
-        let client = ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], now).unwrap();
+        let client =
+            ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, now).unwrap();
         let ch = client.client_hello_record().to_vec();
 
         // 1. Out-of-window timestamps (past and future) are rejected without consuming replay slot.
@@ -1566,7 +1601,8 @@ mod tests {
         let srv_flight = build_server_flight(&verified, &[9, 8, 7], &[512]).unwrap();
         for tamper_off in [20, 200, srv_flight.wire_bytes.len() - 480] {
             let mut c2 =
-                ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], now + 1).unwrap();
+                ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, now + 1)
+                    .unwrap();
             let PeekVerdict::Authenticated(v2) =
                 ring.authenticate_client_hello(c2.client_hello_record(), &mut replay, now + 1)
             else {
@@ -1590,7 +1626,8 @@ mod tests {
 
         let now = 1_790_000_100_000;
         let mut replay = TlsReplayCache::new(30_000, 64, now);
-        let client = ClientHandshake::new(&psk_later, "cdn.example.net", &[0xaa; 64], now).unwrap();
+        let client =
+            ClientHandshake::new(&psk_later, "cdn.example.net", &[0xaa; 64], false, now).unwrap();
 
         let PeekVerdict::Authenticated(verified) =
             ring.authenticate_client_hello(client.client_hello_record(), &mut replay, now)

@@ -5,15 +5,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use calibox_config::version;
 use calibox_convert::{Format, Options};
 
 const USAGE: &str = "calibox-core convert [options] [input]
+calibox-core convert --in-place <config.yaml>
 
 Converts a Clash, Xray or sing-box configuration, or an older calibox-core one, to the current
 format of calibox-core.
 Reads standard input when input is missing or '-'.
 
+      --in-place        only update a calibox-core file to the current version, and keep the old
+                        one next to it, as config.yaml.v1 for example
   -o, --output <path>   write to a file instead of standard output
       --from <format>   clash, xray, sing-box or calibox; detected by default
       --work-dir <dir>  where RULE-SET and LUA files are looked up
@@ -27,12 +31,16 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut output: Option<PathBuf> = None;
     let mut format: Option<Format> = None;
     let mut opts = Options::default();
+    let mut in_place = false;
+    let mut others = false;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
                 .with_context(|| format!("missing value for {arg}"))
         };
+        others |= arg.starts_with('-') && arg != "--in-place";
         match arg.as_str() {
+            "--in-place" => in_place = true,
             "-o" | "--output" => output = Some(value()?.into()),
             "--from" => {
                 let name = value()?;
@@ -54,6 +62,21 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
             _ if input.is_some() => bail!("only one input can be converted at a time"),
             _ => input = Some(arg),
         }
+    }
+
+    if in_place {
+        ensure!(!others, "--in-place takes a file and no other options");
+        let path = PathBuf::from(input.context("--in-place needs a file")?);
+        match update_file(&path)? {
+            Some(old) => println!(
+                "{} has version {} now, the old one is {}",
+                path.display(),
+                version::VERSION,
+                old.display()
+            ),
+            None => println!("{} is up to date", path.display()),
+        }
+        return Ok(());
     }
 
     let text = match input.as_deref() {
@@ -87,6 +110,28 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
         None => std::io::stdout().write_all(yaml.as_bytes())?,
     }
     Ok(())
+}
+
+/// Returns the path of the copy with the old content, or `None` if there was nothing to do.
+fn update_file(path: &Path) -> Result<Option<PathBuf>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let number = version::number(&text);
+    if number == version::VERSION {
+        return Ok(None);
+    }
+    let updated = version::upgrade(&text)?;
+    calibox_config::Config::parse(path, &updated)
+        .context("the updated configuration is not valid, so the file stays as it is")?;
+    let mut old = path.as_os_str().to_owned();
+    old.push(format!(".v{number}"));
+    let old = PathBuf::from(old);
+    ensure!(!old.exists(), "{} already exists", old.display());
+    std::fs::copy(path, &old).with_context(|| format!("cannot write {}", old.display()))?;
+    // Not a new file, because the service may run as another user that has to read it.
+    std::fs::write(path, updated)
+        .with_context(|| format!("cannot write {}, see {}", path.display(), old.display()))?;
+    Ok(Some(old))
 }
 
 /// The result holds credentials. The file is replaced in one step and is private to its owner.
@@ -424,5 +469,48 @@ route:
         let (clean_conv, clean_yaml, _) = convert_and_parse(clean_native);
         assert!(!clean_conv.sanitized);
         assert!(clean_yaml.contains("# preserve this user comment"));
+
+        let old_tun = format!(
+            "{clean_native}proxy:\n  tun:\n    inbound: mixed-in\n    routing-mark: 7 # mine\n"
+        );
+        let (_, updated, cfg) = convert_and_parse(&old_tun);
+        assert!(updated.starts_with("version: 2\n"));
+        assert!(updated.ends_with("    linux:\n      routing-mark: 7 # mine\n"));
+        assert_eq!(cfg.proxy.tun.unwrap().options.linux.routing_mark, 7);
+    }
+
+    #[test]
+    fn in_place_changes_only_the_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let data_dir = dir.path().display().to_string().replace('\\', "/");
+        let old = format!(
+            "# mine\nconfig: {{ data-dir: '{data_dir}' }} # kept\ninbounds:\n  - {{ name: in, type: mixed, listen: '127.0.0.1:1' }}\nproxy:\n  tun:\n    inbound: in\n    auto-redirect: true # fast\nroute: ['MATCH,DIRECT']\n"
+        );
+        std::fs::write(&path, &old).unwrap();
+        let args = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let file = path.to_str().unwrap();
+        assert!(run(args(&["--in-place"]).into_iter()).is_err());
+        assert!(run(args(&["--in-place", "--vpn", file]).into_iter()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+        run(args(&["--in-place", file]).into_iter()).unwrap();
+        let wanted = format!("version: 2\n{old}").replace(
+            "    auto-redirect: true # fast\n",
+            "    linux:\n      auto-redirect: true # fast\n",
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
+        let copy = dir.path().join("config.yaml.v1");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), old);
+
+        // Nothing to do the second time.
+        assert!(update_file(&path).unwrap().is_none());
+        // Never replaces a copy, and does not touch a file that it cannot update.
+        std::fs::write(&path, &old).unwrap();
+        assert!(update_file(&path).is_err());
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::write(&path, "proxies: []\n").unwrap();
+        assert!(update_file(&path).is_err());
+        assert!(!copy.exists());
     }
 }

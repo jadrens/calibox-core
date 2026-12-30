@@ -481,7 +481,7 @@ fn convert_api(clash: &Map<String, Value>, opts: &Options) -> Option<Map<String,
         let mut addr = if let Some(port_str) = raw.strip_prefix(':') {
             let port: u16 = port_str.parse().ok()?;
             let host = if secret.is_some() {
-                "0.0.0.0"
+                "[::]"
             } else {
                 "127.0.0.1"
             };

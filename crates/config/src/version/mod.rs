@@ -1,6 +1,9 @@
 //! The `version: <number>` line at the head of a configuration. An older format is converted when
 //! it is read, one version at a time, and the file stays as it is. This works on the text, so that
 //! `calibox-core convert` keeps the comments.
+
+mod v2;
+
 use std::borrow::Cow;
 
 use anyhow::{Result, ensure};
@@ -11,11 +14,16 @@ type Update = fn(&str) -> Result<String>;
 pub const VERSION: usize = UPDATES.len() + 1;
 
 /// The first one turns version 1 into version 2. They get the text without the `version` line.
-const UPDATES: &[Update] = &[];
+const UPDATES: &[Update] = &[v2::update];
 
 /// The first line of a configuration in the current format.
 pub fn header() -> String {
     format!("version: {VERSION}\n")
+}
+
+/// The version of a configuration.
+pub fn number(data: &str) -> usize {
+    split(data).0
 }
 
 /// The configuration in the current format, with its `version` line.

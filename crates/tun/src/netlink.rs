@@ -349,6 +349,21 @@ impl NetlinkRoute {
         self.send_and_ack(&mut msg, next_seq())
     }
 
+    /// The priorities of all rules. The kernel leaves the attribute out for priority 0.
+    pub(crate) fn rule_priorities(&self, family: u8) -> io::Result<Vec<u32>> {
+        let dumped = self.dump(RTM_GETRULE, family, 12)?;
+        Ok(dumped
+            .iter()
+            .filter(|(kind, payload)| *kind == RTM_NEWRULE && payload.len() >= 12)
+            .map(|(_, payload)| {
+                AttrIter::new(&payload[12..])
+                    .find(|(kind, _)| *kind == FRA_PRIORITY)
+                    .and_then(|(_, value)| value.try_into().ok())
+                    .map_or(0, u32::from_ne_bytes)
+            })
+            .collect())
+    }
+
     pub(crate) fn purge_rules_by_priorities(
         &self,
         family: u8,
