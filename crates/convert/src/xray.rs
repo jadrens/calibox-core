@@ -493,7 +493,7 @@ fn vless_stream(
 }
 
 /// Xray keeps the early data size in the path, as `?ed=2048`.
-fn split_early_data(path: &str) -> (String, Option<u64>) {
+pub(crate) fn split_early_data(path: &str) -> (String, Option<u64>) {
     let Some((base, query)) = path.split_once('?') else {
         return (path.to_owned(), None);
     };
@@ -516,7 +516,7 @@ fn split_early_data(path: &str) -> (String, Option<u64>) {
     (path, size.filter(|n| *n > 0).map(|n: u64| n.min(65536)))
 }
 
-fn xhttp_options(src: &Object, dst: &mut Object) {
+pub(crate) fn xhttp_options(src: &Object, dst: &mut Object) {
     for (key, value) in src.iter().filter(|(_, v)| is_set(v)) {
         let name = match key.as_str() {
             "extra" => continue,

@@ -1174,3 +1174,81 @@ fn a_controller_without_a_host_listens_on_both_families() {
     let ipv4 = "external-controller: '0.0.0.0:9091'\nsecret: x";
     assert_eq!(listen(ipv4), "0.0.0.0:9091");
 }
+
+#[test]
+fn share_links() {
+    let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    let id = "11111111-1111-4111-8111-111111111111";
+    let text = format!(
+        "# mixed\n\
+         vless://{id}@[2001:db8::1]:443?encryption=none&security=reality&type=tcp&sni=a.test&fp=chrome&pbk={key}&sid=00e1&flow=xtls-rprx-vision#R%20%E9%A6%99%E6%B8%AF\n\
+         VLESS://{id}@ws.test:443?security=tls&type=ws&path=%2Fp%3Fed%3D2048&host=h.test&sni=s.test&alpn=h2,http%2F1.1#ws\n\
+         vless://{id}@x.test:443?security=tls&type=xhttp&path=%2Fx&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D#ws\n\
+         hy2://p%40ss:w@h.test:443,5000-6000/?insecure=1&obfs=salamander&obfs-password=o%2Bo+o#hop\n\
+         hysteria2://pw@h.test?sni=s.test#default-port\n\
+         tuic://{id}:p%3Aw@t.test:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=s.test#tuic\n\
+         anytls://pw@a.test:443/?sni=s.test#any\n\
+         ss://YWVzLTEyOC1nY206cHc@s.test:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dc.test#sip002\n\
+         ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@s.test:8388#ss2022\n\
+         ss://YWVzLTEyOC1nY206cHdAcy50ZXN0OjgzODg=#legacy\n\
+         tsubasa://pw@t.test:443?look=quic&sni=c.test#tsu\n\
+         trojan://pw@t.test:443#no\n\
+         vless://{id}@g.test:443?type=grpc#grpc\n\
+         vless://{id}@g.test:0#port\n"
+    );
+    let c = run(&text);
+    assert_eq!(
+        names(&c, "outbounds"),
+        [
+            "R 香港",
+            "ws",
+            "ws 2",
+            "hop",
+            "default-port",
+            "tuic",
+            "any",
+            "sip002",
+            "ss2022",
+            "legacy",
+            "tsu"
+        ]
+    );
+    let reality = node(&c, "outbounds", "R 香港");
+    assert_eq!(reality["server"], "2001:db8::1");
+    assert_eq!(
+        reality["transport"],
+        json!({ "type": "reality", "config": {
+            "server-name": "a.test", "public-key": key, "short-id": "00e1",
+            "flow": "xtls-rprx-vision", "client-fingerprint": "chrome"
+        }})
+    );
+    assert_eq!(
+        node(&c, "outbounds", "ws")["transport"],
+        json!({ "type": "wss", "config": {
+            "path": "/p", "max-early-data": 2048, "headers": { "Host": "h.test" },
+            "tls": { "server-name": "s.test", "alpn": ["h2", "http/1.1"] }
+        }})
+    );
+    let xhttp = &node(&c, "outbounds", "ws 2")["transport"]["config"];
+    assert_eq!(xhttp["mode"], "packet-up");
+    assert_eq!(xhttp["x-padding-bytes"], "100-200");
+    let hop = node(&c, "outbounds", "hop");
+    assert_eq!(hop["password"], "p@ss:w");
+    assert_eq!(hop["port"], 443);
+    assert_eq!(hop["ext"]["hop-ports"], "443,5000-6000");
+    assert_eq!(hop["security"]["config"]["password"], "o+o+o");
+    assert_eq!(hop["tls"]["disable-cert-verify"], true);
+    assert_eq!(node(&c, "outbounds", "default-port")["port"], 443);
+    assert_eq!(node(&c, "outbounds", "tuic")["password"], "p:w");
+    assert_eq!(
+        node(&c, "outbounds", "sip002")["transport"],
+        json!({ "type": "tcp-plug-obfs", "config": { "mode": "http", "host": "c.test" } })
+    );
+    assert_eq!(node(&c, "outbounds", "ss2022")["type"], "ss2022");
+    assert_eq!(node(&c, "outbounds", "legacy")["server"], "s.test");
+    assert_eq!(node(&c, "outbounds", "tsu")["pq"], false);
+    assert!(warned(&c, "does not support trojan"));
+    assert!(warned(&c, "unsupported VLESS network grpc"));
+    assert!(warned(&c, "invalid port"));
+    assert!(!c.warnings.iter().any(|w| w.contains(id)));
+}

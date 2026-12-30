@@ -8,10 +8,11 @@ sidebar_position: 1
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
+calibox-core add-nodes [options] <config> [links]
 calibox-core keygen [sudoku|reality|wireguard] [options]
 ```
 
-Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration), and `keygen` under [Generating Keys](#generating-keys).
+Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration), `add-nodes` under [Adding Nodes](#adding-nodes), and `keygen` under [Generating Keys](#generating-keys).
 
 ## Options
 
@@ -83,7 +84,7 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
+Converts a Clash (Mihomo), Xray or sing-box configuration, or [share links](#adding-nodes) with one per line, detecting the format. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
 
 | Option | Description |
 | --- | --- |
@@ -118,6 +119,26 @@ Some parts of the input change in a conversion:
 Inline PEM certificates and keys (`ca`, `client-cert`, `client-key`, `certs[].cert` / `key`, and inline PEM values in `ws-plug-v2ray`), inline WireGuard and REALITY `private-key` / `public-key` fields, inline `dns.hosts.entries`, and `ebpf-object: built-in` are preserved. Running or validating a local configuration directly with `-c` or `--check` is unaffected, and a native YAML file without stripped entries keeps its comments unchanged when passed through `convert`.
 
 What is left out or stripped is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
+
+## Adding Nodes
+
+```sh
+calibox-core add-nodes config.yaml links.txt
+```
+
+Adds the nodes of share links to a calibox-core or Clash configuration. Links are one per line, and standard input is read if the second file is missing or `-`. Supported are `vless://`, `hysteria2://`, `hy2://`, `tuic://`, `anytls://`, `ss://`, `naive+https://`, `naive+quic://`, `sudoku://`, and `tsubasa://`.
+
+The nodes go to the end of the `select` group that the last rule points to, or of the first `select` group if that rule points to something else. The default choice of the group does not change. A node whose name is taken gets a number, such as `edge 2`.
+
+> Note: the whole file is written anew, so **its comments are lost**. The order and values of its fields stay. An older calibox-core configuration is also updated to the current [version](/docs/config/overview/). An Xray or sing-box file becomes a Clash file.
+
+| Option | Description |
+| --- | --- |
+| `-o`, `--output <path>` | Write to another file and leave the configuration as it is. |
+| `--json` | Print the names of the nodes, their group, and warnings as JSON. |
+| `-h`, `--help` | Print the usage and exit. |
+
+Links that cannot be used are left out and reported on stderr in `warning:` lines. If no usable node is left or a node is not valid, the file is not changed and the exit code is `1`.
 
 ## Generating Keys
 

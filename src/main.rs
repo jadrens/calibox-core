@@ -51,6 +51,9 @@ fn main() -> Result<()> {
     if args.next_if(|arg| arg == "convert").is_some() {
         return calibox::convert_cli::run(args);
     }
+    if args.next_if(|arg| arg == "add-nodes").is_some() {
+        return calibox::add_nodes_cli::run(args);
+    }
     if args.next_if(|arg| arg == "keygen").is_some() {
         return calibox::keygen_cli::run(args);
     }
@@ -79,7 +82,7 @@ fn main() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "{0} [-c|-f config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]\n{0} convert --help\n{0} keygen --help",
+                    "{0} [-c|-f config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]\n{0} convert --help\n{0} add-nodes --help\n{0} keygen --help",
                     env!("CARGO_PKG_NAME")
                 );
                 return Ok(());

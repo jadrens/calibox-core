@@ -135,7 +135,7 @@ fn update_file(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// The result holds credentials. The file is replaced in one step and is private to its owner.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
