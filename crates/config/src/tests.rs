@@ -15,20 +15,42 @@ fn version_is_only_allowed_in_the_first_line() {
     let parse = |text: &str| Config::parse(Path::new("cfg.yaml"), text);
     let rest =
         "inbounds:\n  - { name: a, type: mixed, listen: '127.0.0.1:1' }\nroute: ['MATCH,DIRECT']\n";
-    for head in ["", "version: 1\n", "\n\r\nversion: 1 # x\n"] {
+    for head in ["", "version: 1\n", "\n\r\nversion: 2 # x\n"] {
         parse(&format!("{head}{rest}")).unwrap();
     }
     for bad in [
         format!("# a\nversion: 1\n{rest}"),
         format!("{rest}version: 1\n"),
         format!("version: 1\nversion: 1\n{rest}"),
-        format!("version: 2\n{rest}"),
+        format!("version: 3\n{rest}"),
         format!("version: a\n{rest}"),
     ] {
         assert!(parse(&bad).is_err(), "{bad}");
     }
     let error = parse("version: 1\nroute: []\nbad: 1\n").err().unwrap();
     assert!(error.to_string().contains("line 3"), "{error}");
+}
+
+#[test]
+fn version_1_may_have_the_linux_options_of_tun_in_their_old_place() {
+    let text = "\
+inbounds:
+  - { name: a, type: mixed, listen: '127.0.0.1:1' }
+proxy:
+  tun:
+    inbound: a
+    auto-route: true
+    route-mode: white
+route: ['MATCH,DIRECT']
+";
+    let parse = |text: &str| Config::parse_unvalidated(Path::new("cfg.yaml"), text);
+    for head in ["", "version: 1\n"] {
+        let config = parse(&format!("{head}{text}")).unwrap();
+        let options = config.proxy.tun.unwrap().options;
+        assert_eq!(options.linux.route_mode, calibox_tun::RouteMode::White);
+    }
+    let error = parse(&format!("version: 2\n{text}")).err().unwrap();
+    assert!(error.to_string().contains("route-mode"), "{error}");
 }
 
 #[test]

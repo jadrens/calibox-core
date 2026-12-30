@@ -6,7 +6,7 @@ sidebar_position: 1
 # 配置概览
 
 ```yaml
-version: 1
+version: 2
 config: {}
 perf: {}
 stats: {}
@@ -30,9 +30,13 @@ proxy: {}
 
 **`version`**: `integer`
 
-配置格式的版本号，目前为 `1`．只能写在文件的第一行，前面不能有注释．
+配置格式的版本号，目前为 `2`．只能写在文件的第一行，前面不能有注释．
 
-没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert -o new.yaml config.yaml`，注释会保留．版本比内核支持的新时报错．
+没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert --in-place config.yaml`．原文件另存为 `config.yaml.v1`，注释会保留（`tun` 写成 `{ }` 形式且需要改动时除外）．版本比内核支持的新时报错．
+
+| 版本 | 改动 |
+| --- | --- |
+| `2` | `proxy.tun` 中的 `route-mode`、`auto-redirect`、`include-interface`、`exclude-interface`、`exclude-uid`、`exclude-uid-range`、`routing-mark` 和 `auto-redirect-input-mark` 移到 [`proxy.tun.linux`](/docs/config/tun/) |
 
 **`config`**: [`object`](/docs/config/config/)
 
