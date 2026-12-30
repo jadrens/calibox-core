@@ -19,7 +19,7 @@
   cursor: pointer;
   user-select: none;
 
-  &:focus-visible {
+  &:has(.headerToggle:focus-visible) {
     outline: 2px solid var(--color-focus-blue);
     outline-offset: 4px;
     border-radius: 6px;
@@ -44,6 +44,31 @@
   color: var(--color-text-secondary);
 }
 
+.headerToggle {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: none;
+  }
+
+  @media (max-width: 768px) {
+    flex: 1 1 auto;
+    min-width: 60px;
+  }
+}
+
 .name {
   font-size: 0.98rem;
   font-weight: 600;
@@ -52,11 +77,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-
-  @media (max-width: 768px) {
-    flex: 1 1 auto;
-    min-width: 60px;
-  }
 }
 
 .typeBadge {

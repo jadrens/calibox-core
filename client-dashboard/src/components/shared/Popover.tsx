@@ -3,6 +3,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 
 import s from './Popover.module.scss';
+import { firstFocusable } from './useModalKeys';
 
 const { useCallback, useEffect, useLayoutEffect, useRef, useState } = React;
 
@@ -45,6 +46,7 @@ export function Popover({
 }: Props) {
   const anchorRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const closedByOutsidePointerRef = useRef(false);
   const [position, setPosition] = useState<Position | null>(null);
 
   const updatePosition = useCallback(() => {
@@ -79,16 +81,38 @@ export function Popover({
     updatePosition();
   }, [isOpen, updatePosition]);
 
+  // 面板定位之前是隐藏的，那时聚焦无效
+  const isShown = isOpen && position !== null;
+  useEffect(() => {
+    if (!isShown) return;
+    closedByOutsidePointerRef.current = false;
+    const active = document.activeElement as HTMLElement | null;
+    // Safari 点击按钮不会聚焦它
+    const prev =
+      active && active !== document.body
+        ? active
+        : anchorRef.current && firstFocusable(anchorRef.current);
+    const panel = panelRef.current;
+    if (panel && !panel.contains(active)) firstFocusable(panel).focus();
+    return () => {
+      if (!closedByOutsidePointerRef.current && prev?.isConnected) prev.focus();
+    };
+  }, [isShown]);
+
   useEffect(() => {
     if (!isOpen) return;
 
     const onPointerDown = (e: MouseEvent | TouchEvent) => {
       const target = e.target as Node;
       if (anchorRef.current?.contains(target) || panelRef.current?.contains(target)) return;
+      closedByOutsidePointerRef.current = true;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
     };
 
     document.addEventListener('mousedown', onPointerDown);
@@ -116,6 +140,7 @@ export function Popover({
               className={cx(s.panel, { [s.measuring]: position === null })}
               role="dialog"
               aria-label={label}
+              tabIndex={-1}
               style={
                 position
                   ? {

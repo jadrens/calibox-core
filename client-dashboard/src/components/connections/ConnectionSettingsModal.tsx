@@ -46,7 +46,7 @@ function ToggleRow({
       <span className={s.rowLabel}>{label}</span>
       <span className={s.rowHint}>{hint}</span>
       <div className={s.rowControl}>
-        <Switch checked={checked} onChange={onChange} />
+        <Switch checked={checked} onChange={onChange} aria-label={label} />
       </div>
     </div>
   );
@@ -106,6 +106,7 @@ export default function ConnectionSettingsModal({
               className={s.textInput}
               value={settings.hideRegex}
               placeholder="direct|dns-out"
+              aria-label={t('hide_conn_regex')}
               onChange={(e) => updateSettings({ hideRegex: e.target.value })}
             />
           </div>
@@ -172,6 +173,7 @@ export default function ConnectionSettingsModal({
                                 className={s.removeBtn}
                                 onClick={() => removeColumn(column.id)}
                                 title={t('remove')}
+                                aria-label={`${t('remove')} ${t(column.labelKey)}`}
                               >
                                 <X size={13} />
                               </button>
@@ -230,6 +232,7 @@ export default function ConnectionSettingsModal({
                     value={item.reg}
                     aria-invalid={regInvalid || undefined}
                     placeholder={t('c_source')}
+                    aria-label={t('c_source')}
                     onChange={(e) => setSource('reg', index, e.target.value)}
                   />
                   <input
@@ -237,6 +240,7 @@ export default function ConnectionSettingsModal({
                     className={s.textInput}
                     value={item.name}
                     placeholder={t('device_name')}
+                    aria-label={t('device_name')}
                     onChange={(e) => setSource('name', index, e.target.value)}
                   />
                   <button
@@ -244,6 +248,7 @@ export default function ConnectionSettingsModal({
                     className={s.removeBtn}
                     onClick={() => setSourceMap((prev) => prev.filter((_, i) => i !== index))}
                     title={t('delete')}
+                    aria-label={t('delete')}
                   >
                     <Trash2 size={13} />
                   </button>

@@ -44,9 +44,9 @@ function DashboardRouterInner({ lang }: { lang: string }) {
     <>
       <APIDiscoveryContainer />
       <SideBar />
-      <div className={styles.content} data-lang={lang}>
+      <main className={styles.content} data-lang={lang}>
         <Suspense fallback={<Loading />}>{useRoutes(routes)}</Suspense>
-      </div>
+      </main>
     </>
   );
 }
@@ -60,7 +60,14 @@ export function AppRouter() {
       <Suspense fallback={<Loading />}>
         <HashRouter>
           <Routes>
-            <Route path="/backend" element={<BackendPage />} />
+            <Route
+              path="/backend"
+              element={
+                <main className={styles.content}>
+                  <BackendPage />
+                </main>
+              }
+            />
             <Route path="*" element={<DashboardRouter />} />
           </Routes>
         </HashRouter>

@@ -19,6 +19,12 @@
     border-color: var(--color-focus-blue);
   }
 
+  &:has(.host:focus-visible) {
+    border-color: var(--color-focus-blue);
+    outline: 2px solid var(--color-focus-blue);
+    outline-offset: -2px;
+  }
+
   &:active {
     transform: scale(0.99);
   }
@@ -47,11 +53,30 @@
 }
 
 .host {
+  appearance: none;
+  display: flex;
+  align-items: center;
   flex: 1;
   min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font-family: inherit;
   font-size: 0.9rem;
   font-weight: 600;
+  line-height: inherit;
   color: var(--color-text-highlight);
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: none;
+  }
+}
+
+.hostText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -150,11 +175,17 @@
   justify-content: center;
   width: 26px;
   height: 26px;
+  padding: 0;
   border: none;
   border-radius: 50%;
   background: var(--color-badge-bg);
   color: var(--color-text-secondary);
   cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--color-focus-blue);
+    outline-offset: 1px;
+  }
 }
 
 .ruleBtn:hover {

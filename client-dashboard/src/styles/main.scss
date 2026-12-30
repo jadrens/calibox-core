@@ -106,6 +106,22 @@ body {
   padding: 0;
 }
 
+:where(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role='button'],
+  [role='tab'],
+  [role='radio'],
+  [role='option'],
+  [role='switch']
+):focus-visible {
+  outline: 2px solid var(--color-focus-blue);
+  outline-offset: 2px;
+}
+
 // Material 3 color roles (Google Material 3 blue scheme). Everything below them is the
 // legacy token set the components were written against, now derived from the M3 roles
 @mixin dark {
@@ -144,6 +160,10 @@ body {
   --color-warn-soft-bg: rgba(255, 184, 108, 0.16);
   --color-udp-bg: rgba(214, 186, 255, 0.16);
   --color-udp-fg: #d6baff;
+  --color-latency-good: #67c23a;
+  --color-latency-normal: #d4b75c;
+  --color-latency-bad: #f09454;
+  --color-latency-na: #a8adb5;
 
   @include roles;
 
@@ -197,6 +217,10 @@ body {
   --color-warn-soft-bg: #ffdcbe;
   --color-udp-bg: #eaddff;
   --color-udp-fg: #4f378a;
+  --color-latency-good: #146c2e;
+  --color-latency-normal: #7a4f00;
+  --color-latency-bad: #a63e00;
+  --color-latency-na: #555c65;
 
   @include roles;
 }
@@ -310,7 +334,7 @@ body {
 $accents: (
   calibox: (
     light: (
-      primary: #855b50,
+      primary: #784f44,
       on-primary: #fff,
       primary-container: #e9dad3,
       on-primary-container: #573b33,
@@ -473,7 +497,7 @@ $accents: (
 
 // 纯黑主题也用这组文字和状态色
 @mixin calibox-dark-content {
-  --md-sys-color-error: #e4a0a4;
+  --md-sys-color-error: #f2b8bc;
   --md-sys-color-on-error: #4a1f22;
   --md-sys-color-error-container: #6b3a3e;
   --md-sys-color-on-surface: #ebe6e0;
@@ -481,9 +505,9 @@ $accents: (
   --md-sys-color-outline: #8d8984;
 
   --color-danger-soft-bg: rgba(228, 160, 164, 0.16);
-  --color-success: #9ab8a7;
+  --color-success: #bad6c5;
   --color-success-soft-bg: rgba(154, 184, 167, 0.16);
-  --color-warn: #d0b591;
+  --color-warn: #e2c9a6;
   --color-warn-soft-bg: rgba(208, 181, 145, 0.16);
 }
 

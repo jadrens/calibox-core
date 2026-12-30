@@ -13,6 +13,12 @@ export function setMockViewportSize(width: number, height: number) {
   mockViewportHeight = height;
 }
 
+let mockReducedMotion = false;
+
+export function setMockReducedMotion(reduced: boolean) {
+  mockReducedMotion = reduced;
+}
+
 export function setMockMobileMedia(matches: boolean) {
   mockIsMobileMedia = matches;
   const event = { matches, media: '(max-width: 768px)' } as MediaQueryListEvent;
@@ -107,7 +113,9 @@ Object.defineProperty(window, 'matchMedia', {
   value: vi.fn((query: string): MediaQueryList => {
     const isMobileQuery = query.includes('max-width');
     return {
-      matches: isMobileQuery ? mockIsMobileMedia : false,
+      matches: isMobileQuery
+        ? mockIsMobileMedia
+        : mockReducedMotion && query.includes('prefers-reduced-motion'),
       media: query,
       onchange: null,
       addListener: (cb: (e: MediaQueryListEvent) => void) => {

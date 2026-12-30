@@ -231,6 +231,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
             value={newRule}
             onChange={(e) => setNewRule(e.target.value)}
             placeholder={t('mitm_rules_rule_placeholder')}
+            aria-label={t('mitm_rules_rule_placeholder')}
             required
           />
           <input
@@ -239,6 +240,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder={t('mitm_rules_name_placeholder')}
+            aria-label={t('mitm_rules_name_placeholder')}
           />
           <input
             type="number"
@@ -247,6 +249,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
             onChange={(e) => setNewPriority(e.target.value)}
             placeholder={t('mitm_rules_priority_placeholder')}
             title={t('mitm_rules_priority_placeholder')}
+            aria-label={t('mitm_rules_priority_placeholder')}
           />
           <input
             type="text"
@@ -254,6 +257,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
             value={newNote}
             onChange={(e) => setNewNote(e.target.value)}
             placeholder={t('mitm_rules_note_placeholder')}
+            aria-label={t('mitm_rules_note_placeholder')}
           />
           <button
             type="submit"
@@ -281,6 +285,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
                         value={editRule}
                         onChange={(e) => setEditRule(e.target.value)}
                         placeholder={t('mitm_rules_rule_placeholder')}
+                        aria-label={t('mitm_rules_rule_placeholder')}
                       />
                       <input
                         type="text"
@@ -288,12 +293,14 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
                         placeholder={t('mitm_rules_name_placeholder')}
+                        aria-label={t('mitm_rules_name_placeholder')}
                       />
                       <input
                         type="number"
                         className={cx(s.textInput, s.priorityInput)}
                         value={editPriority}
                         onChange={(e) => setEditPriority(e.target.value)}
+                        aria-label={t('mitm_rules_priority_placeholder')}
                       />
                       <input
                         type="text"
@@ -301,6 +308,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
                         value={editNote}
                         onChange={(e) => setEditNote(e.target.value)}
                         placeholder={t('mitm_rules_note_placeholder')}
+                        aria-label={t('mitm_rules_note_placeholder')}
                       />
                       <div className={s.ruleItemActions}>
                         <button
@@ -332,6 +340,7 @@ export function MitmRulesPanel({ apiConfig, active, onMutated }: Props) {
                             disabled={ctrl.mutatingRule}
                             onChange={(checked) => void ctrl.editRule(r.id, { enabled: checked })}
                             name={`mitm-rule-${r.id}`}
+                            aria-label={r.name || describeMitmRule(r)}
                           />
                           <span className={s.ruleNameBadge}>{r.name}</span>
                           <span className={s.prioBadge}>P{r.priority}</span>

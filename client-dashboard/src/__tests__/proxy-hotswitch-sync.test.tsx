@@ -313,7 +313,7 @@ describe('Proxy node hot-switching (useSwitchProxy + ProxyGroup UI synchronizati
     expect(screen.getByText('Auto › TW-02')).toBeInTheDocument();
 
     // Click TW-02 node card -> triggers hot-switch & updates status row to TW-02
-    const items = screen.getAllByRole('menuitem');
+    const items = screen.getAllByRole('button');
     const twCard = items.find((el) => el.textContent?.includes('TW-02'));
     expect(twCard).toBeDefined();
     fireEvent.click(twCard!);

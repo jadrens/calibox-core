@@ -41,6 +41,7 @@ export function TextFilter(props: { textAtom: PrimitiveAtom<string>; placeholder
         onChange={onChange}
         onKeyDown={handleKeyDown}
         placeholder={props.placeholder}
+        aria-label={props.placeholder || t('Search')}
       />
       {text ? (
         <button

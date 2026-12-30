@@ -174,7 +174,13 @@ function ToggleItem({
           {icon}
           {label}
         </span>
-        <Switch name={name} checked={checked} disabled={disabled} onChange={onChange} />
+        <Switch
+          name={name}
+          checked={checked}
+          disabled={disabled}
+          onChange={onChange}
+          aria-label={label}
+        />
       </label>
       <OverrideBadge
         overrideKey={overrideKey}
@@ -1172,6 +1178,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   checked={persistEnabled}
                   disabled={isMutatingOverrides}
                   onChange={(val) => void handleTogglePersistConfig(val)}
+                  aria-label={t('persist_toggle_label')}
                 />
               </div>
             </div>

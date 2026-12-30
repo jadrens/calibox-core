@@ -68,7 +68,13 @@ function ClearableInput({
         aria-label={ariaLabel}
       />
       {value ? (
-        <button className={s.clearBtn} onClick={onClear} tabIndex={-1} aria-label="clear">
+        <button
+          type="button"
+          className={s.clearBtn}
+          onClick={onClear}
+          tabIndex={-1}
+          aria-label="clear"
+        >
           ×
         </button>
       ) : null}
@@ -218,6 +224,7 @@ export default function Settings({ appConfig }: Props) {
           name="hideUnavailableProxies"
           checked={appConfig.hideUnavailableProxies}
           onChange={(v: boolean) => updateAppConfig('hideUnavailableProxies', v)}
+          aria-label={t('hide_unavail_proxies')}
         />
       </Row>
 
@@ -226,6 +233,7 @@ export default function Settings({ appConfig }: Props) {
           name="proxiesLayout"
           checked={appConfig.proxiesLayout === 'double'}
           onChange={(v: boolean) => updateAppConfig('proxiesLayout', v ? 'double' : 'single')}
+          aria-label={t('double_column_layout')}
         />
       </Row>
     </div>

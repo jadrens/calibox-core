@@ -610,4 +610,6 @@ export const data: Record<keyof typeof enData, string> = {
   history_delete: '删除历史',
   history_delete_confirm: '确定从内核和 stat.db 中删除全部流量历史吗？累计统计会保留。',
   history_deleted: '流量历史已删除',
+  sidebar_landmark: '侧边栏',
+  nav_landmark: '主导航',
 };
