@@ -370,12 +370,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SessionStream<S> {
         }
 
         // Drain existing buffered wire bytes before accepting more once buffer cap is reached.
-        while this.out_buf.len().saturating_sub(this.out_pos) >= MAX_OUT_BUF {
-            match this.poll_drain_out(cx) {
-                Poll::Ready(Ok(())) => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        if this.out_buf.len().saturating_sub(this.out_pos) >= MAX_OUT_BUF {
+            std::task::ready!(this.poll_drain_out(cx))?;
         }
 
         if this.out_pos > 0 {

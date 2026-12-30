@@ -499,15 +499,6 @@ impl Stats {
         *previous = current;
     }
 
-    #[allow(dead_code)]
-    pub async fn sample(self: Arc<Self>) {
-        let mut previous = (self.total_up(), self.total_down());
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            self.tick_rate_step(&mut previous);
-        }
-    }
-
     pub fn traffic(&self) -> Value {
         let (up, down) = *self.rate.lock();
         json!({
@@ -753,19 +744,6 @@ impl Stats {
         (self.ops().wrap_tcp)(
             self, stream, flow, route, is_direct, account, user_name, close,
         )
-    }
-
-    #[allow(dead_code)]
-    pub fn wrap_udp_for_flow(
-        self: &Arc<Self>,
-        session: Association,
-        flow: Flow,
-        route: Decision,
-        account: Option<UnlimitedGuard>,
-        user_name: Option<Arc<str>>,
-        close: CancellationToken,
-    ) -> Association {
-        (self.ops().wrap_udp)(self, session, flow, route, account, user_name, close)
     }
 
     pub fn wrap_with_meter(&self, stream: Stream, meter: Meter) -> Stream {

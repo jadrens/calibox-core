@@ -163,18 +163,13 @@ struct SharedState {
 struct Inbox {
     q: VecDeque<Vec<u8>>,
     bytes: u64,
-    spare: Vec<Vec<u8>>,
-    #[allow(dead_code)]
-    spare_limit: usize,
 }
 
 impl Inbox {
-    fn new(spare_limit: usize) -> Self {
+    fn new() -> Self {
         Self {
             q: VecDeque::new(),
             bytes: 0,
-            spare: Vec::new(),
-            spare_limit,
         }
     }
 
@@ -183,10 +178,7 @@ impl Inbox {
             return false;
         }
         self.bytes += p.len() as u64;
-        let mut buf = self.spare.pop().unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(p);
-        self.q.push_back(buf);
+        self.q.push_back(p.to_vec());
         self.q.len() == 1
     }
 
@@ -241,7 +233,6 @@ impl StreamConn {
     pub fn new(mut cfg: Config) -> Arc<Self> {
         cfg.apply_defaults();
         let next_id = if cfg.client { 1 } else { 2 };
-        let spare_limit = (cfg.conn_window / (8 * 1400)) as usize;
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAP);
 
         let conn = Arc::new(Self {
@@ -258,7 +249,7 @@ impl StreamConn {
                 forgotten: HashMap::new(),
                 gone_order: VecDeque::new(),
             }),
-            inbox: Mutex::new(Inbox::new(spare_limit.max(64))),
+            inbox: Mutex::new(Inbox::new()),
             inbox_notify: Notify::new(),
             wake_notify: Notify::new(),
             ping_flag: AtomicBool::new(false),
@@ -474,7 +465,6 @@ struct Driver {
     fed: Vec<Arc<StreamInner>>,
     freed: Vec<Vec<u8>>,
     spare: Vec<Vec<u8>>,
-    #[allow(dead_code)]
     spare_limit: usize,
     head_len: usize,
 

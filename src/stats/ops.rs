@@ -1,11 +1,11 @@
 use super::{
     ConnSession, Connection, Decision, Meter, MeterInner, SHARD_MASK, Stats, UserOnlySession,
     totals::Totals,
-    wrappers::{DirectPassthrough, MeteredUdp, Tracked},
+    wrappers::{DirectPassthrough, Tracked},
 };
 use crate::accounting::UnlimitedGuard;
 use calibox_config::ResolvedStatsConfig;
-use calibox_transport::{CancellationToken, Flow, Stream, udp::Association};
+use calibox_transport::{CancellationToken, Flow, Stream};
 use parking_lot::RwLock;
 use std::sync::{
     Arc,
@@ -40,16 +40,6 @@ pub struct StatsOps {
         user_name: Option<Arc<str>>,
         close: CancellationToken,
     ) -> Stream,
-    #[allow(dead_code)]
-    pub wrap_udp: fn(
-        stats: &Arc<Stats>,
-        session: Association,
-        flow: Flow,
-        route: Decision,
-        account: Option<UnlimitedGuard>,
-        user_name: Option<Arc<str>>,
-        close: CancellationToken,
-    ) -> Association,
     pub wrap_meter_tcp: fn(stream: Stream, meter: Meter) -> Stream,
 }
 
@@ -389,26 +379,6 @@ fn wrap_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERS
     wrap_meter_tcp_fn::<CONN, APPS, USERS>(stream, meter)
 }
 
-fn wrap_udp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
-    stats: &Arc<Stats>,
-    session: Association,
-    flow: Flow,
-    route: Decision,
-    account: Option<UnlimitedGuard>,
-    user_name: Option<Arc<str>>,
-    close: CancellationToken,
-) -> Association {
-    if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
-        return session;
-    }
-    let meter =
-        open_fn::<CONN, APPS, USERS, PERSIST>(stats, flow, route, "udp", account, user_name, close);
-    if matches!(meter.inner, MeterInner::None) {
-        return session;
-    }
-    Box::new(MeteredUdp::new(session, meter))
-}
-
 const fn make_stats_ops<
     const CONN: bool,
     const APPS: bool,
@@ -425,7 +395,6 @@ const fn make_stats_ops<
         },
         open: open_fn::<CONN, APPS, USERS, PERSIST>,
         wrap_tcp: wrap_tcp_fn::<CONN, APPS, USERS, PERSIST>,
-        wrap_udp: wrap_udp_fn::<CONN, APPS, USERS, PERSIST>,
         wrap_meter_tcp: wrap_meter_tcp_fn::<CONN, APPS, USERS>,
     }
 }
