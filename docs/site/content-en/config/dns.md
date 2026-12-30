@@ -181,7 +181,7 @@ Upstreams for `config.updates`. Defaults to `ns`.
 How the servers of `ns`, `base-ns`, `proxy-ns` and `update-ns` are queried. Default value is `race`.
 
 - `race`: ask all servers of the list at once and use the first valid answer.
-- `fallback`: ask the servers in order. The next one is asked only if the current one fails, returns an error such as `SERVFAIL`, gives an answer rejected by `dns-filter`, or exceeds `ns-fallback-timeout`.
+- `fallback`: ask the servers in order. The next one is asked only if the current one fails, returns an error such as `SERVFAIL`, gives an answer rejected by `dns-filter`, or exceeds `ns-fallback-timeout`. A server that times out or fails to connect 2 times in a row is moved behind the others for `30s`, then retried on one query staggered with the next server and restored to its place as soon as it answers. `SERVFAIL`, `REFUSED` and answers rejected by `dns-filter` do not change the order; if every server is unreachable, all are still asked in order.
 
 **`ns-fallback-timeout`**: `integer`
 

@@ -108,13 +108,15 @@ impl Resolver {
             filter: answer_filter.clone(),
         };
         let lab = config.lab.clone();
-        let pool_for = |ns: &[String]| {
-            upstream::UpstreamPool::new_with_policy(
+        let mut health = upstream::ServerHealthMap::default();
+        let mut pool_for = |ns: &[String]| {
+            upstream::UpstreamPool::new_with_health(
                 ns,
                 &base_ns,
                 iface,
                 policy.clone(),
                 lab.clone(),
+                &mut health,
             )
         };
         let upstream = pool_for(&config.ns)?;

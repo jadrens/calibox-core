@@ -1411,3 +1411,560 @@ fn policy_is_validated() {
         assert!(built.is_err(), "{bad}");
     }
 }
+
+#[derive(Clone, Copy)]
+enum MockMode {
+    Dead,
+    Answer(Ipv4Addr, std::time::Duration),
+    Code(ResponseCode),
+}
+
+async fn controllable_udp_server(
+    tag: &'static str,
+    initial: MockMode,
+    seen: Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> Result<(String, Arc<std::sync::Mutex<MockMode>>)> {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = format!("udp://{}", socket.local_addr()?);
+    let mode = Arc::new(std::sync::Mutex::new(initial));
+    let mode_bg = mode.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            seen.lock().unwrap().push(tag);
+            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let current = *mode_bg.lock().unwrap();
+            match current {
+                MockMode::Dead => continue,
+                MockMode::Code(code) => {
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response)
+                        .set_response_code(code);
+                    if let Some(q) = req.queries().first() {
+                        resp.add_query(q.clone());
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = socket.send_to(&wire, peer).await;
+                    }
+                }
+                MockMode::Answer(ip, delay) => {
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response);
+                    if let Some(q) = req.queries().first() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(ip)),
+                            ));
+                        }
+                    }
+                    let Ok(wire) = resp.to_vec() else {
+                        continue;
+                    };
+                    if delay.is_zero() {
+                        let _ = socket.send_to(&wire, peer).await;
+                    } else {
+                        let sock = socket.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = sock.send_to(&wire, peer).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    Ok((addr, mode))
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_demotes_unresponsive_server_and_recovers_after_staggered_probe() -> Result<()> {
+    use std::time::Duration;
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let take_seen = || std::mem::take(&mut *seen.lock().unwrap());
+
+    let ip1 = Ipv4Addr::new(192, 0, 2, 1);
+    let ip2 = Ipv4Addr::new(192, 0, 2, 2);
+    let filtered_ip = Ipv4Addr::new(203, 0, 113, 9);
+    let (s1, m1) =
+        controllable_udp_server("s1", MockMode::Answer(ip1, Duration::ZERO), seen.clone()).await?;
+    let (s2, m2) =
+        controllable_udp_server("s2", MockMode::Answer(ip2, Duration::ZERO), seen.clone()).await?;
+
+    let filter: calibox_dns::CompileRules<'_> = &|_, rules| {
+        let rules = rules.to_vec();
+        Ok(Arc::new(move |_, ip| {
+            rules
+                .iter()
+                .position(|r| ip.is_some_and(|addr| addr.to_string().starts_with(r)))
+        }))
+    };
+    let resolver = Resolver::new_with_perf(
+        serde_json::from_value(json!({
+            "mode": "redir-host",
+            "ipv6": false,
+            "ns": [s1, s2],
+            "ns-concurrency-policy": "fallback",
+            "ns-fallback-timeout": 2000,
+            "dns-filter": ["203.0.113."]
+        }))?,
+        "",
+        None,
+        calibox_dns::DnsPerf::default(),
+        filter,
+    )?;
+
+    let mut seq = 0u32;
+    let mut ask = async || -> Result<(ResponseCode, Option<String>, Duration)> {
+        seq += 1;
+        let name = format!("q{seq}.example.test.");
+        let wire = make_wire_query(&name, RecordType::A, seq as u16)?;
+        let started = tokio::time::Instant::now();
+        let raw = resolver.exchange_udp(wire).await?;
+        let elapsed = started.elapsed();
+        let msg = Message::from_vec(&raw)?;
+        let ans = msg
+            .answers()
+            .first()
+            .and_then(|r| r.data())
+            .map(ToString::to_string);
+        Ok((msg.response_code(), ans, elapsed))
+    };
+
+    // Normal path: s1 answers, s2 never receives the query even if s1 takes 500 ms (< 2000 ms).
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1"]);
+
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::from_millis(500));
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(
+        (Duration::from_millis(500)..Duration::from_millis(600)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert_eq!(take_seen(), ["s1"]);
+
+    // Single occasional packet loss (1 timeout) must not change server order.
+    *m1.lock().unwrap() = MockMode::Dead;
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.2"))
+    );
+    assert!(elapsed >= Duration::from_millis(2000), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1", "s2"]);
+
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::ZERO);
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1"]);
+
+    // SERVFAIL, REFUSED, and dns-filter rejections mean s1 is alive and must not change order.
+    for mode in [
+        MockMode::Code(ResponseCode::ServFail),
+        MockMode::Code(ResponseCode::Refused),
+        MockMode::Answer(filtered_ip, Duration::ZERO),
+    ] {
+        *m1.lock().unwrap() = mode;
+        for _ in 0..4 {
+            let (code, ans, elapsed) = ask().await?;
+            assert_eq!(
+                (code, ans.as_deref()),
+                (ResponseCode::NoError, Some("192.0.2.2"))
+            );
+            assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+            assert_eq!(take_seen(), ["s1", "s2"]);
+        }
+    }
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::ZERO);
+    let (_, ans, _) = ask().await?;
+    assert_eq!(ans.as_deref(), Some("192.0.2.1"));
+    assert_eq!(take_seen(), ["s1"]);
+
+    // Consecutive timeouts demote s1 behind s2 so subsequent queries no longer wait.
+    *m1.lock().unwrap() = MockMode::Dead;
+    for _ in 0..2 {
+        let (code, ans, elapsed) = ask().await?;
+        assert_eq!(
+            (code, ans.as_deref()),
+            (ResponseCode::NoError, Some("192.0.2.2"))
+        );
+        assert!(elapsed >= Duration::from_millis(2000), "{elapsed:?}");
+        assert_eq!(take_seen(), ["s1", "s2"]);
+    }
+    for _ in 0..4 {
+        let (code, ans, elapsed) = ask().await?;
+        assert_eq!(
+            (code, ans.as_deref()),
+            (ResponseCode::NoError, Some("192.0.2.2"))
+        );
+        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+        assert_eq!(take_seen(), ["s2"]);
+    }
+
+    // After cooldown, s1 is probed once with a real query staggered with s2 (without waiting 2s).
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.2"))
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "staggered probe waited too long: {elapsed:?}"
+    );
+    let probed_seen = take_seen();
+    assert!(
+        probed_seen.contains(&"s1") && probed_seen.contains(&"s2"),
+        "{probed_seen:?}"
+    );
+
+    // Immediately after a failed probe, s1 is cooling down again.
+    let (_, ans, elapsed) = ask().await?;
+    assert_eq!(ans.as_deref(), Some("192.0.2.2"));
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s2"]);
+
+    // After another cooldown, s1 recovers and original order is immediately restored.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::ZERO);
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1"]);
+
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1"]);
+
+    // When all servers are unavailable, queries still try all servers in original order.
+    *m1.lock().unwrap() = MockMode::Dead;
+    *m2.lock().unwrap() = MockMode::Dead;
+    for _ in 0..2 {
+        let (code, _, _) = ask().await?;
+        assert_eq!(code, ResponseCode::ServFail);
+        assert_eq!(take_seen(), ["s1", "s2"]);
+    }
+    let (code, _, elapsed) = ask().await?;
+    assert_eq!(code, ResponseCode::ServFail);
+    assert!(elapsed >= Duration::from_secs(7), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1", "s2"]);
+
+    // Even while both are demoted, s1 coming back immediately succeeds in original order.
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::ZERO);
+    *m2.lock().unwrap() = MockMode::Answer(ip2, Duration::ZERO);
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    assert_eq!(take_seen(), ["s1"]);
+
+    // Background staggered probe recovery: s1 recovers with 120 ms RTT (> 50 ms head start).
+    *m1.lock().unwrap() = MockMode::Dead;
+    for _ in 0..2 {
+        let _ = ask().await?;
+        let _ = take_seen();
+    }
+    tokio::time::advance(Duration::from_secs(30)).await;
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::from_millis(120));
+    let (code, ans, elapsed) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.2"))
+    );
+    assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+    let _ = take_seen();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *m1.lock().unwrap() = MockMode::Answer(ip1, Duration::ZERO);
+    let (code, ans, _) = ask().await?;
+    assert_eq!(
+        (code, ans.as_deref()),
+        (ResponseCode::NoError, Some("192.0.2.1"))
+    );
+    assert_eq!(take_seen(), ["s1"]);
+
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_tracks_health_across_lists_routes_and_connection_failures() -> Result<()> {
+    use std::time::Duration;
+
+    // 1. TCP connection/EOF failure demotes the broken server behind the healthy one.
+    let drop_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let drop_addr = drop_tcp.local_addr()?;
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let tcp_accepts_bg = tcp_accepts.clone();
+    let drop_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = drop_tcp.accept().await {
+            tcp_accepts_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let (good_udp, _) = controllable_udp_server(
+        "good",
+        MockMode::Answer(Ipv4Addr::new(192, 0, 2, 10), Duration::ZERO),
+        seen.clone(),
+    )
+    .await?;
+    let (dead_base, _) = controllable_udp_server("dead_base", MockMode::Dead, seen.clone()).await?;
+    let (good_base, _) = controllable_udp_server(
+        "good_base",
+        MockMode::Answer(Ipv4Addr::new(127, 0, 0, 1), Duration::ZERO),
+        seen.clone(),
+    )
+    .await?;
+    let (dead_proxy, _) =
+        controllable_udp_server("dead_proxy", MockMode::Dead, seen.clone()).await?;
+    let (dead_update, _) =
+        controllable_udp_server("dead_update", MockMode::Dead, seen.clone()).await?;
+
+    let good_port = good_udp.rsplit(':').next().unwrap();
+    let make_resolver = || -> Result<Resolver> {
+        Resolver::new(
+            serde_json::from_value(json!({
+                "mode": "redir-host",
+                "ipv6": false,
+                "ns": [
+                    format!("tcp://{drop_addr}"),
+                    "ts://tailnet",
+                    format!("udp://dns.example.test:{good_port}")
+                ],
+                "base-ns": [dead_base, good_base],
+                "proxy-ns": [dead_proxy, good_udp],
+                "update-ns": [dead_update, good_udp],
+                "ns-concurrency-policy": "fallback",
+                "ns-fallback-timeout": 2000
+            }))?,
+            "",
+        )
+    };
+
+    struct TailnetDns;
+    #[async_trait::async_trait]
+    impl Handler for TailnetDns {
+        async fn connect(&self, _: Flow) -> Result<Stream> {
+            anyhow::bail!("unused")
+        }
+        async fn query_dns(&self, query: Vec<u8>, _: bool, _: bool) -> Result<Option<Vec<u8>>> {
+            let req = Message::from_vec(&query)?;
+            let name = req.queries()[0].name().to_ascii();
+            if !name.ends_with("ts.net.") {
+                return Ok(None);
+            }
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .add_query(req.queries()[0].clone())
+                .add_answer(Record::from_rdata(
+                    req.queries()[0].name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(100, 64, 0, 1))),
+                ));
+            Ok(Some(resp.to_vec()?))
+        }
+    }
+
+    let resolver = make_resolver()?;
+    resolver.set_outbounds(Box::new(|_| Ok(Arc::new(TailnetDns))));
+
+    // First two ns lookups hit drop_tcp (2 connection failures) and bootstrap through base-ns.
+    for i in 1..=2u16 {
+        resolver.flush_dns();
+        let started = tokio::time::Instant::now();
+        let raw = resolver
+            .exchange_udp(make_wire_query(
+                &format!("h{i}.example.test."),
+                RecordType::A,
+                i,
+            )?)
+            .await?;
+        let msg = Message::from_vec(&raw)?;
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert!(started.elapsed() >= Duration::from_millis(2000));
+    }
+    assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+
+    // 3rd lookup: both drop_tcp (in ns) and dead_base (in base-ns) are demoted -> zero wait!
+    resolver.flush_dns();
+    let started = tokio::time::Instant::now();
+    let raw = resolver
+        .exchange_udp(make_wire_query("h3.example.test.", RecordType::A, 3)?)
+        .await?;
+    assert_eq!(
+        Message::from_vec(&raw)?.response_code(),
+        ResponseCode::NoError
+    );
+    assert!(started.elapsed() < Duration::from_millis(50));
+    assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+
+    // ts:// fixed priority is preserved regardless of ns demotion state.
+    let raw = resolver
+        .exchange_udp(make_wire_query("box.ts.net.", RecordType::A, 99)?)
+        .await?;
+    let msg = Message::from_vec(&raw)?;
+    assert_eq!(msg.answers()[0].data().unwrap().to_string(), "100.64.0.1");
+
+    // proxy-ns and update-ns also demote unresponsive primaries independently.
+    for i in 1..=2 {
+        let _ = resolver
+            .proxy_server_addresses(&format!("p{i}.example.test"), 443)
+            .await?;
+        let _ = resolver
+            .update_addresses(&format!("u{i}.example.test"), 443)
+            .await?;
+    }
+    let started = tokio::time::Instant::now();
+    let _ = resolver
+        .proxy_server_addresses("p3.example.test", 443)
+        .await?;
+    let _ = resolver.update_addresses("u3.example.test", 443).await?;
+    assert!(started.elapsed() < Duration::from_millis(50));
+
+    // dns-route outbound isolation: s_route_1 works directly, but fails through `broken-proxy`.
+    let route_seen = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let (r1, _) = controllable_udp_server(
+        "r1",
+        MockMode::Answer(Ipv4Addr::new(198, 51, 100, 1), Duration::ZERO),
+        route_seen.clone(),
+    )
+    .await?;
+    let (r2, _) = controllable_udp_server(
+        "r2",
+        MockMode::Answer(Ipv4Addr::new(198, 51, 100, 2), Duration::ZERO),
+        route_seen.clone(),
+    )
+    .await?;
+    let r1_port: u16 = r1.rsplit(':').next().unwrap().parse()?;
+
+    struct SelectiveOutbound {
+        blocked_port: u16,
+    }
+    #[async_trait::async_trait]
+    impl Handler for SelectiveOutbound {
+        async fn connect(&self, flow: Flow) -> Result<Stream> {
+            if flow.target.port == self.blocked_port {
+                anyhow::bail!("proxy cannot reach r1");
+            }
+            let s = tokio::net::TcpStream::connect(("127.0.0.1", flow.target.port)).await?;
+            Ok(Box::new(s))
+        }
+        async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+            if flow.target.port == self.blocked_port {
+                anyhow::bail!("proxy cannot reach r1 over udp");
+            }
+            let sock = UdpSocket::bind("127.0.0.1:0").await?;
+            sock.connect(("127.0.0.1", flow.target.port)).await?;
+            Ok(Some(Box::new(calibox_transport::udp::Connected(sock))))
+        }
+    }
+
+    let routed = Resolver::new(
+        serde_json::from_value(json!({
+            "mode": "redir-host",
+            "ipv6": false,
+            "ns": [r1, r2],
+            "ns-concurrency-policy": "fallback",
+            "ns-fallback-timeout": 2000
+        }))?,
+        "",
+    )?;
+    let proxy_handler: Arc<dyn Handler> = Arc::new(SelectiveOutbound {
+        blocked_port: r1_port,
+    });
+    routed.set_route(Box::new(move |domain, _| {
+        if domain.ends_with("proxied.test.") || domain.ends_with("proxied.test") {
+            Ok(QueryRoute::Node(QueryNode {
+                name: "selective".into(),
+                handler: proxy_handler.clone(),
+                remote_dns: false,
+            }))
+        } else {
+            Ok(QueryRoute::Direct)
+        }
+    }));
+
+    for i in 1..=2u16 {
+        let raw = routed
+            .exchange_udp(make_wire_query(
+                &format!("x{i}.proxied.test."),
+                RecordType::A,
+                i,
+            )?)
+            .await?;
+        let msg = Message::from_vec(&raw)?;
+        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "198.51.100.2");
+    }
+    route_seen.lock().unwrap().clear();
+
+    // Subsequent proxied query skips r1 directly to r2, while direct query still uses r1 first!
+    let raw = routed
+        .exchange_udp(make_wire_query("x3.proxied.test.", RecordType::A, 3)?)
+        .await?;
+    assert_eq!(
+        Message::from_vec(&raw)?.answers()[0]
+            .data()
+            .unwrap()
+            .to_string(),
+        "198.51.100.2"
+    );
+    assert_eq!(std::mem::take(&mut *route_seen.lock().unwrap()), ["r2"]);
+
+    let raw = routed
+        .exchange_udp(make_wire_query("d1.direct.test.", RecordType::A, 4)?)
+        .await?;
+    assert_eq!(
+        Message::from_vec(&raw)?.answers()[0]
+            .data()
+            .unwrap()
+            .to_string(),
+        "198.51.100.1"
+    );
+    assert_eq!(std::mem::take(&mut *route_seen.lock().unwrap()), ["r1"]);
+
+    // Reload (creating a new Resolver) starts with clean server health state.
+    let reloaded = make_resolver()?;
+    reloaded.set_outbounds(Box::new(|_| Ok(Arc::new(TailnetDns))));
+    reloaded.flush_dns();
+    let _ = reloaded
+        .exchange_udp(make_wire_query(
+            "after-reload.example.test.",
+            RecordType::A,
+            10,
+        )?)
+        .await?;
+    assert_eq!(tcp_accepts.load(Ordering::SeqCst), 3);
+
+    drop_srv.abort();
+    Ok(())
+}
