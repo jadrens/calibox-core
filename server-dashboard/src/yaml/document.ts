@@ -331,6 +331,23 @@ function setOrDelete(parent: YAMLMap, key: string, value: unknown): void {
   }
 }
 
+// "007" and "7" are different ids to the core, so only canonical integers become numbers.
+const CANONICAL_INT = /^(0|[1-9]\d*)$/;
+
+/**
+ * Without `users`, http/https/socks5/mixed inbounds accept everyone, so removing the last user
+ * must never happen as a side effect of a user edit.
+ */
+export class LastInboundUserError extends Error {
+  readonly inboundName: string;
+
+  constructor(inboundName: string) {
+    super(`Inbound "${inboundName}" would accept connections without authentication`);
+    this.name = 'LastInboundUserError';
+    this.inboundName = inboundName;
+  }
+}
+
 function splitList(raw: string): string[] {
   return raw
     .split(/[,\n]/)
@@ -1431,7 +1448,7 @@ export function upsertUser(
   userMap.set('name', nextName);
   const cleanId = draft.id?.trim();
   if (cleanId) {
-    const asInt = /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId;
+    const asInt = CANONICAL_INT.test(cleanId) ? Number(cleanId) : cleanId;
     userMap.set('id', Number.isSafeInteger(asInt) ? asInt : cleanId);
   } else {
     userMap.delete('id');
@@ -1506,7 +1523,7 @@ export function upsertUser(
             if (isMap(ref)) {
               if (ref.has('name')) ref.set('name', nextName);
               else if (ref.has('id') && cleanId) {
-                const asInt = /^\d+$/.test(cleanId) ? Number(cleanId) : cleanId;
+                const asInt = CANONICAL_INT.test(cleanId) ? Number(cleanId) : cleanId;
                 ref.set('id', Number.isSafeInteger(asInt) ? asInt : cleanId);
               } else {
                 existingEntry.set('user', nextName);
@@ -1520,7 +1537,7 @@ export function upsertUser(
         } else if (foundIdx >= 0) {
           seq.items.splice(foundIdx, 1);
           if (seq.items.length === 0 && OPTIONAL_USERS_LOCAL_PROTOCOLS.has(ibType)) {
-            item.delete('users');
+            throw new LastInboundUserError(ibName);
           }
         }
       }
@@ -1589,6 +1606,7 @@ export function deleteUser(rawYaml: string, name: string): string {
       }
       const ibUsers = ib.get('users', true);
       if (isSeq(ibUsers)) {
+        const before = ibUsers.items.length;
         for (let i = ibUsers.items.length - 1; i >= 0; i -= 1) {
           const entry = ibUsers.items[i];
           if (isMap(entry) && entry.has('user')) {
@@ -1598,8 +1616,12 @@ export function deleteUser(rawYaml: string, name: string): string {
             }
           }
         }
-        if (ibUsers.items.length === 0 && OPTIONAL_USERS_LOCAL_PROTOCOLS.has(ibType)) {
-          ib.delete('users');
+        if (
+          before > 0 &&
+          ibUsers.items.length === 0 &&
+          OPTIONAL_USERS_LOCAL_PROTOCOLS.has(ibType)
+        ) {
+          throw new LastInboundUserError(String(ib.get('name') ?? ''));
         }
       }
     }

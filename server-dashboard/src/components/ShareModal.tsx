@@ -3,6 +3,7 @@ import { useId, useMemo, useState } from 'react';
 import { loadPublicHost, savePublicHost } from '~/auth/storage';
 import { useI18n } from '~/i18n/messages';
 import { buildQrSvgData, generateClientConfig } from '~/share/clientConfig';
+import { copyToClipboard } from '~/utils/clipboard';
 import { InboundView, supportsGlobalUsers, UserConfigItem } from '~/yaml/document';
 
 import { Modal } from './Modal';
@@ -36,15 +37,10 @@ export function ShareModal({
   );
 
   const candidateUsers = useMemo(() => {
-    if (!selectedInbound) return users;
-    const mode = supportsGlobalUsers(selectedInbound.type);
-    if (mode === 'none') return [];
-    if (selectedInbound.boundUsers.length > 0) {
-      const boundSet = new Set(selectedInbound.boundUsers);
-      const filtered = users.filter((u) => boundSet.has(u.name));
-      if (filtered.length > 0) return filtered;
-    }
-    return users;
+    // Only users of this inbound can log in; a node password is used when there are none.
+    if (!selectedInbound || supportsGlobalUsers(selectedInbound.type) === 'none') return [];
+    const bound = new Set(selectedInbound.boundUsers);
+    return users.filter((u) => bound.has(u.name));
   }, [selectedInbound, users]);
 
   const [selectedUserName, setSelectedUserName] = useState(
@@ -82,11 +78,9 @@ export function ShareModal({
   const [copiedField, setCopiedField] = useState<'yaml' | 'uri' | null>(null);
 
   const copyText = async (text: string, field: 'yaml' | 'uri') => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedField(field);
-      setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1500);
-    } catch {}
+    if (!(await copyToClipboard(text))) return;
+    setCopiedField(field);
+    setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1500);
   };
 
   const renderNoUriMessage = (reason: NonNullable<typeof generated>['noUriReason']) => {

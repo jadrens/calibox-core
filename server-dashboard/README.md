@@ -5,9 +5,9 @@ Web panel for operating [`calibox-core`](../README.md) as a server on a VPS.
 ## Features
 
 - **Overview**: Core version, uptime, live throughput, memory, active connections, totals, and startup warnings (`GET /warnings`).
-- **Inbounds**: Guided forms for VLESS (including REALITY/X25519 keys over plain HTTP, TLS, WS, XHTTP, and ADTP), Hysteria 2, TUIC v5, AnyTLS, Shadowsocks / SS2022, Tsubasa, NaiveProxy, Sudoku, LFP, and HTTP/HTTPS/SOCKS5/mixed, plus validated YAML editing for other protocols and advanced fields.
+- **Inbounds**: Guided forms for VLESS (including REALITY/X25519 keys over plain HTTP, TLS, WS, XHTTP, and ADTP), Hysteria 2, TUIC v5, AnyTLS, Shadowsocks / SS2022, Tsubasa, and LFP, plus validated YAML editing for all other protocols (NaiveProxy, Sudoku, HTTP, SOCKS5, ...) and advanced fields.
 - **Users**: Global `users` management with CSPRNG credential generation, inbound membership bindings, and lifetime quota / usage inspection (`GET /users`).
-- **Client Configuration**: Ready-to-use `calibox-core` `outbounds` YAML snippet, plus standard share URIs and SVG QR codes for protocols with established URI formats (`vless://`, `hysteria2://`, `tuic://`, `ss://`, `anytls://`, `naive+https://`).
+- **Client Configuration**: Ready-to-use `calibox-core` `outbounds` YAML snippet, plus standard share URIs and SVG QR codes for protocols with established URI formats (`vless://`, `hysteria2://`, `tuic://`, `ss://`, `anytls://`, `naive+https://`, `sudoku://`, `tsubasa://`).
 - **Traffic, Connections & Logs**: Per-user and per-inbound traffic history (`GET /stats/history`), live connections with close actions, and live log stream with level filtering.
 - **Configuration**: Whole-file YAML editor with `--check` validation, unified diff preview before every save, and `409` revision conflict protection.
 

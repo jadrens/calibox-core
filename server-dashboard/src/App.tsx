@@ -318,7 +318,7 @@ export function App() {
           {inspected?.parseError ? (
             <div style={{ padding: '12px 24px 0' }}>
               <div className="notice notice-warn" role="alert">
-                YAML parse warning: {inspected.parseError}
+                {t.yamlParseError}: {inspected.parseError}
               </div>
             </div>
           ) : null}

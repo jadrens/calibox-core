@@ -7,7 +7,14 @@ import {
   generateUuidV4,
 } from '~/crypto/keys';
 import { useI18n } from '~/i18n/messages';
-import { InboundView, supportsGlobalUsers, upsertUser, UserConfigItem } from '~/yaml/document';
+import { describeEditError } from '~/utils/editError';
+import {
+  InboundView,
+  OPTIONAL_USERS_LOCAL_PROTOCOLS,
+  supportsGlobalUsers,
+  upsertUser,
+  UserConfigItem,
+} from '~/yaml/document';
 
 import { Modal } from './Modal';
 
@@ -48,7 +55,13 @@ export function UserModal({
         .map((ib) => ib.name);
     }
     return bindableInbounds
-      .filter((ib) => supportsGlobalUsers(ib.type) === 'multi')
+      .filter(
+        (ib) =>
+          supportsGlobalUsers(ib.type) === 'multi' &&
+          // This form has no Sudoku keys, and a first user would lock an open local proxy.
+          ib.type !== 'sudoku' &&
+          !(OPTIONAL_USERS_LOCAL_PROTOCOLS.has(ib.type) && ib.totalUserCount === 0),
+      )
       .map((ib) => ib.name);
   });
 
@@ -92,7 +105,7 @@ export function UserModal({
       );
       onReviewDiff(nextYaml);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeEditError(err, t));
     }
   };
 

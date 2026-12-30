@@ -6,6 +6,7 @@ export const MESSAGES = {
   en: {
     appTitle: 'Calibox Server',
     demoBadge: 'DEMO',
+    yamlParseError: 'The YAML file cannot be parsed',
     nav: {
       overview: 'Overview',
       inbounds: 'Inbounds',
@@ -170,6 +171,8 @@ export const MESSAGES = {
       confirmDeleteTitle: 'Delete user',
       confirmDeleteBody:
         'Delete this user from global users and remove all of its references from inbounds?',
+      errLastInboundUser:
+        'This is the last user of inbound "{inbound}", which would then accept anyone without authentication. Delete the inbound or add another user to it first.',
       modalCreateTitle: 'Create user',
       modalEditTitle: 'Edit user',
       fieldName: 'User name',
@@ -301,6 +304,7 @@ export const MESSAGES = {
   zh: {
     appTitle: 'Calibox 服务端',
     demoBadge: '演示',
+    yamlParseError: '无法解析 YAML 文件',
     nav: {
       overview: '概览',
       inbounds: '入站',
@@ -464,6 +468,8 @@ export const MESSAGES = {
       delete: '删除',
       confirmDeleteTitle: '删除用户',
       confirmDeleteBody: '确定删除该全局用户，并同时移除各入站中对它的引用？',
+      errLastInboundUser:
+        '这是入站“{inbound}”的最后一个用户，移除后任何人无需认证即可使用该入站．请先删除该入站，或为它添加其他用户．',
       modalCreateTitle: '新建用户',
       modalEditTitle: '编辑用户',
       fieldName: '用户名',

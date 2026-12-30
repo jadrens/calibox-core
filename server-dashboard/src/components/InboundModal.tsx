@@ -93,7 +93,7 @@ export function InboundModal({
         ? existing.rawYaml.replace(/^(\s*name:\s*).+$/m, `$1${existing.name}-copy`)
         : existing.rawYaml;
     }
-    return `name: custom-in\ntype: socks5\nlisten: '0.0.0.0:1080'\n`;
+    return `name: custom-in\ntype: socks5\nlisten: '127.0.0.1:1080'\n`;
   });
   const [formError, setFormError] = useState<string | null>(null);
 

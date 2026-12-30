@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { UserRuntimeSnapshot } from '~/api/client';
 import { ConfirmDialog } from '~/components/ConfirmDialog';
 import { UserModal } from '~/components/UserModal';
 import { useI18n } from '~/i18n/messages';
+import { describeEditError } from '~/utils/editError';
 import { formatBytes } from '~/utils/format';
 import { deleteUser, InboundView, UserConfigItem } from '~/yaml/document';
 
@@ -30,6 +31,9 @@ export function UsersPage({
     user: UserConfigItem | null;
   } | null>(null);
   const [deletingName, setDeletingName] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  useEffect(() => setDeleteError(null), [rawYaml]);
 
   const membershipsByUser = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -60,6 +64,11 @@ export function UsersPage({
       </div>
 
       <div className="notice">{t.users.quotaNotice}</div>
+      {deleteError ? (
+        <div className="notice notice-danger" role="alert">
+          {deleteError}
+        </div>
+      ) : null}
 
       <div className="panel">
         <div className="table-wrap">
@@ -181,7 +190,7 @@ export function UsersPage({
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={inbounds.length === 0}
+                            disabled={memberInbounds.length === 0}
                             onClick={() => onOpenShareForUser(u.name, memberInbounds[0])}
                           >
                             {t.users.share}
@@ -234,8 +243,12 @@ export function UsersPage({
           onConfirm={() => {
             const target = deletingName;
             setDeletingName(null);
-            const nextYaml = deleteUser(rawYaml, target);
-            onStageYamlChange(nextYaml);
+            try {
+              onStageYamlChange(deleteUser(rawYaml, target));
+              setDeleteError(null);
+            } catch (err: unknown) {
+              setDeleteError(describeEditError(err, t));
+            }
           }}
         />
       ) : null}

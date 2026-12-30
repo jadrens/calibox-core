@@ -137,7 +137,11 @@ describe('YAML Document config editing', () => {
   });
 
   it('removes all user references across multi-user, single-user, optional-user inbounds and outbounds on delete', () => {
-    const afterDelete = deleteUser(BASE_YAML, 'alice');
+    const shared = BASE_YAML.replace(
+      '      - user: { name: alice }\n',
+      '      - user: { name: alice }\n      - user: bob\n',
+    );
+    const afterDelete = deleteUser(shared, 'alice');
     const inspected = inspectConfig(afterDelete);
 
     expect(inspected.users.map((u) => u.name)).toEqual(['bob']);
@@ -150,9 +154,8 @@ describe('YAML Document config editing', () => {
     expect(ss.boundUsers).toEqual([]);
     expect(ss.rawObject.user).toBeUndefined();
 
-    // socks5 optional `users` key is removed completely when emptied so Rust validation passes
     const localSocks = inspected.inbounds.find((i) => i.name === 'local-socks')!;
-    expect(localSocks.rawObject.users).toBeUndefined();
+    expect(localSocks.boundUsers).toEqual(['bob']);
 
     expect(afterDelete).not.toContain('user: alice');
     expect(afterDelete).toContain('# Operator Alice comment');
