@@ -1156,6 +1156,7 @@ mod tests {
                 out: ms(40),
                 ..RateSample::default()
             };
+            e.fate_of(PHASE_UNCOUNTED, 50_000.0, 0.0);
             e.on_ack(start + ms(5 * i), delivered, rs, 400_000);
             assert!(i < 50 || e.mode != BbrMode::ProbeRTT);
         }
@@ -1163,5 +1164,22 @@ mod tests {
         let waits = e.unheard() as f64 / 600_000.0;
         assert!((0.95..1.3).contains(&waits), "{waits}");
         assert!(e.cwnd() >= 1_000_000);
+
+        // Then hardly anything arrives any more, and its reports come two seconds late:
+        // the window does not grow by what the path once took.
+        let end = start + ms(10_000);
+        for i in 0..60u64 {
+            delivered += 1_000;
+            let rs = RateSample {
+                rate: 1e4,
+                prior_delivered: delivered.saturating_sub(1_000),
+                rtt: ms(2040),
+                out: ms(40),
+                ..RateSample::default()
+            };
+            e.fate_of(PHASE_UNCOUNTED, 1_000.0, 0.0);
+            e.on_ack(end + ms(100 * i), delivered, rs, 400_000);
+        }
+        assert!(e.unheard() <= 50_000, "{}", e.unheard());
     }
 }

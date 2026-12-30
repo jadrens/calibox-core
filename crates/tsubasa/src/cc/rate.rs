@@ -866,8 +866,13 @@ impl Rate {
     /// How much has arrived by the time that word of it, at its quickest, would be
     /// here, and waits on the way back behind what else goes there. Counted as on
     /// the way out, it would fill the window of a download beside an upload.
+    ///
+    /// No more than twice what the last round brought: `bw` is the most of many rounds,
+    /// and by it alone a path that suddenly delivers little, with its reports late, was
+    /// sent ever more, up to a hundred times what it takes.
     pub(crate) fn unheard(&self) -> usize {
-        (self.bw.get() * self.back.as_secs_f64() * self.loss_factor()) as usize
+        let rate = (self.bw.get() * self.loss_factor()).min(2.0 * self.last_round);
+        (rate * self.back.as_secs_f64()) as usize
     }
 
     /// How many bytes may be on the way out.

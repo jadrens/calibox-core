@@ -660,7 +660,7 @@ async fn goes_on_after_cuts(server: SocketAddr, look: LookMode, password: &str) 
     tcp_task.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_streams_go_on_after_their_flow_is_cut_e2e() {
     let one = |look: LookMode| async move {
         let listen = pick_udp_port();
@@ -683,7 +683,8 @@ async fn open_streams_go_on_after_their_flow_is_cut_e2e() {
         goes_on_after_cuts(listen, look, "cut-test-pw").await;
         server.abort();
     };
-    tokio::join!(one(LookMode::None), one(LookMode::Quic));
+    one(LookMode::None).await;
+    one(LookMode::Quic).await;
 }
 
 struct KillOnDrop(std::process::Child);
