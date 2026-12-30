@@ -181,7 +181,7 @@ dns:
 `ns`、`base-ns`、`proxy-ns` 和 `update-ns` 中多个服务器的查询方式．默认为 `race`．
 
 - `race`：同时查询列表中的全部服务器，采用最先返回的有效应答．
-- `fallback`：按顺序查询．当前服务器失败、返回 `SERVFAIL` 等错误、应答被 `dns-filter` 判为无效，或超过 `ns-fallback-timeout` 时，才查询下一个．连续 2 次超时或连接失败的服务器会在 `30s` 内排到其他服务器后面；时间到后用一次查询与下一个服务器错开同时试探，恢复响应后回到原顺序．`SERVFAIL`、`REFUSED` 和被 `dns-filter` 拒绝的应答不会改变顺序；全部服务器都无响应时仍按原顺序查询．
+- `fallback`：按顺序查询．当前服务器失败、返回 `SERVFAIL` 等错误、应答被 `dns-filter` 判为无效，或超过 `ns-fallback-timeout` 时，才查询下一个．连续 2 次超时或连接失败的服务器会在 `30s` 内排到其他服务器后面；时间到后用一次查询与下一个服务器错开同时试探，恢复响应或切换网络后回到原顺序．`SERVFAIL`、`REFUSED` 和被 `dns-filter` 拒绝的应答不会改变顺序；全部服务器都无响应时仍按原顺序查询．
 
 **`ns-fallback-timeout`**: `整数`
 

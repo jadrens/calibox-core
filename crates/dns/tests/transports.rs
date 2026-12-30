@@ -1968,3 +1968,33 @@ async fn fallback_tracks_health_across_lists_routes_and_connection_failures() ->
     drop_srv.abort();
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_network_change_restores_the_server_order() -> Result<()> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let answer = |last| MockMode::Answer(Ipv4Addr::new(192, 0, 2, last), Default::default());
+    let (first, mode) = controllable_udp_server("first", MockMode::Dead, seen.clone()).await?;
+    let (second, _) = controllable_udp_server("second", answer(2), seen.clone()).await?;
+    let resolver = Resolver::new(
+        serde_json::from_value(json!({
+            "mode": "redir-host",
+            "ipv6": false,
+            "ns": [first, second],
+            "ns-concurrency-policy": "fallback",
+        }))?,
+        "",
+    )?;
+    let ask = async |id: u16| -> Result<Vec<&'static str>> {
+        let wire = make_wire_query(&format!("q{id}.example.test."), RecordType::A, id)?;
+        resolver.exchange_udp(wire).await?;
+        Ok(std::mem::take(&mut *seen.lock().unwrap()))
+    };
+    for id in 0..2 {
+        assert_eq!(ask(id).await?, ["first", "second"]);
+    }
+    *mode.lock().unwrap() = answer(1);
+    assert_eq!(ask(2).await?, ["second"]);
+    resolver.on_network_changed();
+    assert_eq!(ask(3).await?, ["first"]);
+    Ok(())
+}
