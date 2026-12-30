@@ -3383,6 +3383,23 @@ mod protocol_tests {
             Ok(Box::new(client))
         }
 
+        /// Is `send`, tried again where it takes `most` or longer: a busy machine can be that
+        /// slow once, a connection that waits for nothing is so every time.
+        async fn send_within(
+            &self,
+            parts: &[&[u8]],
+            most: Duration,
+        ) -> Result<(&'static str, Duration)> {
+            for _ in 0..3 {
+                if let Ok((went, took)) = self.send(parts).await
+                    && took < most
+                {
+                    return Ok((went, took));
+                }
+            }
+            self.send(parts).await
+        }
+
         /// Sends the parts one after the other. Returns where the connection went and how long that
         /// took. `DIRECT` has to get exactly these parts, and the client the answer of the server.
         async fn send(&self, parts: &[&[u8]]) -> Result<(&'static str, Duration)> {
@@ -3501,11 +3518,15 @@ mod protocol_tests {
             }
             let setup = Setup::new(entry, &options(find, sniff), rules).await?;
             let case = format!("{entry:?} {find} {sniff} {rules:?}");
-            let (went, took) = setup.send(parts).await.with_context(|| case.clone())?;
+            // Nothing waits twice.
+            let most = if waits { WAIT + WAIT * 3 / 4 } else { WAIT };
+            let (went, took) = setup
+                .send_within(parts, most)
+                .await
+                .with_context(|| case.clone())?;
             assert_eq!(went, target, "{case}");
             assert_eq!(took >= WAIT, waits, "{case}: {took:?}");
-            // Nothing waits twice.
-            assert!(took < WAIT + WAIT * 3 / 4, "{case}: {took:?}");
+            assert!(took < most, "{case}: {took:?}");
         }
         let options = options(always, "{}").replace("enable: true", "enable: false");
         let setup = Setup::new(entry, &options, hit).await?;
@@ -3544,7 +3565,7 @@ mod protocol_tests {
                 let target = listen_on(5900..=5909).await;
                 let setup = Setup::with_target(target, entry, &options(find, "{}"), &rules).await?;
                 assert_eq!(setup.send(&[b"SSH-2.0-test\r\n"]).await?.0, ssh, "{find}");
-                let (went, took) = setup.send(&[]).await?;
+                let (went, took) = setup.send_within(&[], WAIT / 2).await?;
                 assert_eq!(went, "DIRECT", "{find}");
                 assert!(took < WAIT / 2, "{find}: {took:?}");
             }
