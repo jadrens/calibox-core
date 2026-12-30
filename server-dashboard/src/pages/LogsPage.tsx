@@ -88,8 +88,7 @@ export function LogsPage({ client }: { client: ServerApiClient }) {
           <input
             id={filterId}
             type="search"
-            className="input"
-            style={{ width: 220 }}
+            className="input filter-input"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder={t.logs.filterPlaceholder}

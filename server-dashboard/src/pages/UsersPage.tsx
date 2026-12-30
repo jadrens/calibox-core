@@ -70,9 +70,9 @@ export function UsersPage({
         </div>
       ) : null}
 
-      <div className="panel">
+      <div className="panel panel-cards">
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table data-table-cards">
             <thead>
               <tr>
                 <th>{t.users.colName}</th>
@@ -106,7 +106,7 @@ export function UsersPage({
 
                   return (
                     <tr key={u.name}>
-                      <td>
+                      <td className="card-cell-title">
                         <div className="mono" style={{ fontWeight: 600 }}>
                           {u.name}
                         </div>
@@ -114,7 +114,7 @@ export function UsersPage({
                           <div className="form-hint mono">id: {u.id}</div>
                         ) : null}
                       </td>
-                      <td>
+                      <td data-label={t.users.colCreds}>
                         <div className="badge-list">
                           {u.uuid ? <span className="badge">uuid</span> : null}
                           {u.shortId ? <span className="badge">short-id</span> : null}
@@ -125,7 +125,7 @@ export function UsersPage({
                           ) : null}
                         </div>
                       </td>
-                      <td>
+                      <td data-label={t.users.colInbounds}>
                         <div className="badge-list">
                           {memberInbounds.length === 0 ? (
                             <span className="form-hint">—</span>
@@ -138,22 +138,25 @@ export function UsersPage({
                           )}
                         </div>
                       </td>
-                      <td className="mono">
-                        <div>{formatBytes(used)}</div>
-                        <div className="form-hint">
-                          ↑ {formatBytes(up)} / ↓ {formatBytes(down)}
+                      <td className="mono" data-label={t.users.colUsage}>
+                        <div>
+                          <div>{formatBytes(used)}</div>
+                          <div className="form-hint">
+                            ↑ {formatBytes(up)} / ↓ {formatBytes(down)}
+                          </div>
                         </div>
                       </td>
-                      <td className="mono">
+                      <td className="mono" data-label={t.users.colQuota}>
                         {limit !== null
                           ? formatBytes(limit)
                           : u.trafficLimit
                             ? u.trafficLimit
                             : t.users.unlimited}
                       </td>
-                      <td>
+                      <td data-label={t.users.colRemaining}>
                         {remaining !== null && limit !== null ? (
                           <div
+                            className="quota-meter"
                             style={{
                               minWidth: 110,
                               display: 'flex',
@@ -184,8 +187,8 @@ export function UsersPage({
                           <span className="form-hint">{t.users.unlimited}</span>
                         )}
                       </td>
-                      <td>{snap?.active ?? 0}</td>
-                      <td>
+                      <td data-label={t.users.colActive}>{snap?.active ?? 0}</td>
+                      <td className="card-cell-actions">
                         <div className="row-actions">
                           <button
                             type="button"

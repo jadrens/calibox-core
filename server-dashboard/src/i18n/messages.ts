@@ -236,6 +236,7 @@ export const MESSAGES = {
       colUpload: 'Upload',
       colDownload: 'Download',
       colTotal: 'Total',
+      colRelative: 'Relative',
       colConns: 'Connections',
     },
     connections: {
@@ -529,6 +530,7 @@ export const MESSAGES = {
       colUpload: '上行',
       colDownload: '下行',
       colTotal: '合计',
+      colRelative: '相对量',
       colConns: '连接数',
     },
     connections: {

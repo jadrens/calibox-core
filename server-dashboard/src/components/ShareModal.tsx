@@ -168,7 +168,15 @@ export function ShareModal({
       {generated ? (
         <>
           <div className="form-field">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
               <span className="form-label">{t.share.caliboxYamlTitle}</span>
               <button
                 type="button"
@@ -182,7 +190,15 @@ export function ShareModal({
           </div>
 
           <div className="form-field">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
               <span className="form-label">{t.share.shareUriTitle}</span>
               {generated.shareUri ? (
                 <button

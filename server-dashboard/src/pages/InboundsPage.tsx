@@ -80,9 +80,9 @@ export function InboundsPage({
         </div>
       </div>
 
-      <div className="panel">
+      <div className="panel panel-cards">
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table data-table-cards">
             <thead>
               <tr>
                 <th>{t.inbounds.colName}</th>
@@ -106,10 +106,10 @@ export function InboundsPage({
                   const st = inboundStatsMap.get(ib.name);
                   return (
                     <tr key={ib.name}>
-                      <td className="mono" style={{ fontWeight: 600 }}>
+                      <td className="mono card-cell-title" style={{ fontWeight: 600 }}>
                         {ib.name}
                       </td>
-                      <td>
+                      <td data-label={t.inbounds.colProtocol}>
                         <div className="badge-list">
                           <span className="badge">{ib.type}</span>
                           {ib.transportType && ib.transportType !== 'tcp' ? (
@@ -117,13 +117,17 @@ export function InboundsPage({
                           ) : null}
                         </div>
                       </td>
-                      <td className="mono">{ib.listenDisplay}</td>
-                      <td>{ib.totalUserCount}</td>
-                      <td className="mono">
-                        ↑ {formatBytes(st?.upload ?? 0)} / ↓ {formatBytes(st?.download ?? 0)}
+                      <td className="mono" data-label={t.inbounds.colListen}>
+                        {ib.listenDisplay}
                       </td>
-                      <td>{st?.active ?? 0}</td>
-                      <td>
+                      <td data-label={t.inbounds.colUsers}>{ib.totalUserCount}</td>
+                      <td className="mono" data-label={t.inbounds.colTraffic}>
+                        <span>
+                          ↑ {formatBytes(st?.upload ?? 0)} / ↓ {formatBytes(st?.download ?? 0)}
+                        </span>
+                      </td>
+                      <td data-label={t.inbounds.colActive}>{st?.active ?? 0}</td>
+                      <td className="card-cell-actions">
                         <div className="row-actions">
                           <button
                             type="button"

@@ -52,9 +52,9 @@ export function ConfigPage({
   return (
     <div className="page-content">
       <div className="page-header">
-        <div>
+        <div className="page-title-group">
           <h1 className="page-title">{t.configPage.title}</h1>
-          <span className="form-hint mono">
+          <span className="form-hint mono revision-text">
             {t.configPage.revision}: {revision}
           </span>
         </div>
