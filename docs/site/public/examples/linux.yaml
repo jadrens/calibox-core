@@ -115,7 +115,8 @@ config:                                         # 内核全局运行参数
 api:                                            # REST/WebSocket 控制接口与静态面板服务
   enable: true                                  # 是否启用 HTTP/WS 控制 API（默认 false）
   listen: '127.0.0.1:19090'                     # 控制 API 监听地址（默认 127.0.0.1:19090；监听非回环地址必须配置非空 secret） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
-  secret: 'passstr'                             # Bearer 认证密钥（监听非回环地址时必填）
+  secret: 'passstr'                             # Bearer 认证密钥（监听非回环地址或开启 manage 时必填）
+  manage: false                                 # 是否开放 /config/file 读写启动配置文件（默认 false；开启时必须配置非空 secret）
   ui: ./ui-web                                  # 静态面板目录路径，挂载于 GET /ui/（相对配置文件解析，可选）
   redact-logs: true                             # 是否在日志流与输出中脱敏口令、私钥等凭据（默认 true）
 

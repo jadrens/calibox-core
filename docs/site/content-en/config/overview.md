@@ -226,7 +226,8 @@ config:                                         # Global core runtime parameters
 api:                                            # REST/WebSocket control API and static dashboard server
   enable: true                                  # Enable the HTTP/WS control API (default false)
   listen: '127.0.0.1:19090'                     # Control API listen address (default 127.0.0.1:19090; a non-empty secret is required on non-loopback addresses) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
-  secret: 'passstr'                             # Bearer auth secret (required on non-loopback addresses)
+  secret: 'passstr'                             # Bearer auth secret (required on non-loopback addresses or when manage is true)
+  manage: false                                 # Expose /config/file to read and write the startup config file (default false; requires a non-empty secret)
   ui: ./ui-web                                  # Static dashboard directory, served at GET /ui/ (resolved relative to the config file, optional)
   redact-logs: true                             # Redact passwords, private keys and other credentials in log streams and output (default true)
 
