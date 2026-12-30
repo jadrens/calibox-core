@@ -300,6 +300,9 @@ impl Resolver {
     pub fn on_network_changed(&self) {
         self.quic.expire();
         self.flush_answers();
+        self.upstream.forget_health();
+        self.proxy_server_upstream.forget_health();
+        self.update_upstream.forget_health();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {

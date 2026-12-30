@@ -243,6 +243,13 @@ impl ServerHealth {
         }
     }
 
+    fn forget(&self) {
+        self.direct.record_alive();
+        for slot in self.by_node.read().values() {
+            slot.record_alive();
+        }
+    }
+
     fn observe(&self, node: Option<&Arc<str>>, res: &Result<Message>) {
         if is_alive_response(res) {
             self.record_alive(node);
@@ -894,6 +901,13 @@ impl UpstreamPool {
         self.servers
             .iter()
             .any(|u| matches!(u.transport, Transport::System))
+    }
+
+    /// Servers that did not answer on the old network may answer on the new one.
+    pub(crate) fn forget_health(&self) {
+        for u in self.servers.iter().chain(self.bootstrap.iter()) {
+            u.health.forget();
+        }
     }
 
     pub(crate) fn flush(&self) {
