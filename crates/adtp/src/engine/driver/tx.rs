@@ -169,15 +169,15 @@ impl ConnDriver {
             self.give_up_stripes();
         }
 
-        let budget = if !self.datagram_queue.is_empty() && self.mode.is_fec() {
-            self.protected_budget()
-        } else {
-            self.max_frame_budget()
-        };
         let mut burst_sent = 0usize;
         self.path.pacer_deadline = repair_pacer_deadline;
 
         while burst_sent < 64 {
+            let budget = if !self.datagram_queue.is_empty() && self.mode.is_fec() {
+                self.protected_budget()
+            } else {
+                self.max_frame_budget()
+            };
             let pacer_now = Instant::now();
             let Some(plan) =
                 self.plan_next_tx_packet(burst_sent, budget, repair_pacer_deadline, pacer_now)
@@ -214,6 +214,7 @@ impl ConnDriver {
             if let Err(e) = send_carrier_packet(&link.carrier, link.peer, &self.tx_wire_buf).await {
                 self.on_send_error(&e, Instant::now());
                 let frames = if super::super::types::is_msg_too_big(&e) {
+                    self.tx_dgram_times.clear();
                     plan.packet
                         .frames
                         .into_iter()
@@ -227,6 +228,7 @@ impl ConnDriver {
                 break;
             }
 
+            self.tx_dgram_times.clear();
             let dup_retx = plan.duplicate_arq_retx;
             let dup_flags = plan.flags;
             let dup_ack_eliciting = plan.packet.ack_eliciting;
@@ -254,10 +256,11 @@ impl ConnDriver {
             burst_sent += 1;
         }
 
+        let max_budget = self.max_frame_budget();
         if burst_sent > 0 {
             self.packets_sent += burst_sent as u64;
             self.sync_stats_throttled(Instant::now());
-            let cwnd = self.path.ctrl.cwnd_bytes().max((budget * 4) as u64);
+            let cwnd = self.path.ctrl.cwnd_bytes().max((max_budget * 4) as u64);
             let has_more_tx = !self.path.ctrl_queue.is_empty()
                 || self.retransmits_waiting()
                 || self.datagrams_waiting()
@@ -269,7 +272,7 @@ impl ConnDriver {
             }
         }
 
-        self.note_app_limited(budget);
+        self.note_app_limited(max_budget);
     }
 
     async fn send_due_repairs(&mut self) -> Option<Instant> {

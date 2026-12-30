@@ -217,7 +217,6 @@ pub(super) enum ConnCommand {
     OpenStream {
         reply: tokio::sync::oneshot::Sender<Result<AdtpStream>>,
     },
-    SendDatagram(Bytes),
     SetDial(i8),
     MigratePeer(SocketAddr),
     /// Make the peer answer, to learn whether it is still there.

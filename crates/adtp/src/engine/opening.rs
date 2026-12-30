@@ -5,14 +5,13 @@
 //! send them again, so it is only data that may arrive twice: datagrams, and streams that their
 //! owner released with [`EarlyGate`](crate::mux::EarlyGate). All other data waits.
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::{Notify, mpsc};
 
+use super::datagram::DatagramQueue;
 use super::handshake::Attempt;
 use super::types::ConnCommand;
 use crate::arq::SentPacket;
@@ -42,7 +41,7 @@ pub(super) struct Opening {
     closed: bool,
     mux: StreamMuxer,
     tx_notify: Arc<Notify>,
-    datagrams: VecDeque<Bytes>,
+    datagrams: Arc<DatagramQueue>,
     later: Vec<ConnCommand>,
     flight: Vec<EarlyPacket>,
     next_pn: u64,
@@ -56,7 +55,6 @@ pub(super) struct Opened {
     pub(super) sent: Vec<SentPacket>,
     /// Frames of early packets that the server refused.
     pub(super) refused: Vec<Frame>,
-    pub(super) datagrams: VecDeque<Bytes>,
     pub(super) next_pn: u64,
 }
 
@@ -67,6 +65,7 @@ impl Opening {
         cmd_rx: mpsc::UnboundedReceiver<ConnCommand>,
         mux: StreamMuxer,
         tx_notify: Arc<Notify>,
+        datagrams: Arc<DatagramQueue>,
     ) -> Self {
         Self {
             cid,
@@ -76,7 +75,7 @@ impl Opening {
             closed: false,
             mux,
             tx_notify,
-            datagrams: VecDeque::new(),
+            datagrams,
             later: Vec::new(),
             flight: Vec::new(),
             // The CLIENT_HELLO has number 0 and the same key.
@@ -98,7 +97,6 @@ impl Opening {
                 };
                 let _ = reply.send(stream);
             }
-            ConnCommand::SendDatagram(data) => self.datagrams.push_back(data),
             ConnCommand::Probe => {}
             ConnCommand::Close { .. } | ConnCommand::Abandon(_) => self.closed = true,
             other => self.later.push(other),
@@ -119,8 +117,8 @@ impl Opening {
                 cmd = self.cmd_rx.recv(), if !self.handles_gone => match cmd {
                     Some(cmd) => {
                         self.command(cmd);
-                        if !self.datagrams.is_empty() {
-                            return Ok(());
+                        while let Ok(more) = self.cmd_rx.try_recv() {
+                            self.command(more);
                         }
                     }
                     None => self.handles_gone = true,
@@ -196,15 +194,8 @@ impl Opening {
 
     fn next_frames(&mut self, budget: usize) -> Vec<Frame> {
         const HEADER: usize = 16;
-        let mut room = budget;
         let mut frames = Vec::new();
-        while let Some(data) = self.datagrams.front()
-            && data.len() + HEADER <= room
-        {
-            room -= data.len() + HEADER;
-            let data = self.datagrams.pop_front().unwrap();
-            frames.push(Frame::Datagram { data });
-        }
+        let mut room = self.datagrams.pop_early(HEADER, budget, &mut frames);
         while room > 2 * HEADER
             && let Some(frame) = self.mux.pop_early_frame(room - HEADER)
         {
@@ -291,13 +282,13 @@ impl Opening {
             tx_notify: self.tx_notify,
             sent,
             refused,
-            datagrams: self.datagrams,
             next_pn: self.next_pn,
         };
         (opened, self.cmd_rx, self.later)
     }
 
     pub(super) fn fail(mut self, reason: &'static str) {
+        self.datagrams.clear();
         self.mux.close_all(reason);
     }
 }

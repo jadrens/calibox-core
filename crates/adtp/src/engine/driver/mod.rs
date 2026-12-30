@@ -30,6 +30,7 @@ use crate::wire::{
 };
 
 use super::controller::ModeController;
+use super::datagram::{DatagramQueue, QueuedDatagram};
 use super::liveness::{Liveness, patience};
 use super::opening::Opened;
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
@@ -82,6 +83,7 @@ pub(super) struct ConnInitParams {
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
     pub(super) datagram_tx: mpsc::Sender<Bytes>,
+    pub(super) datagram_queue: Arc<DatagramQueue>,
     /// `max_streams` this endpoint advertised in its own capabilities.
     pub(super) local_max_streams: u64,
     pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
@@ -100,6 +102,7 @@ pub(super) struct ConnInitParams {
     pub(super) opened: Option<Opened>,
     /// Opens the early packets of a client, if they are accepted.
     pub(super) early_rx: Option<DirectionKeys>,
+    pub(super) initial_rtt_us: Option<u64>,
 }
 
 pub(super) struct ConnDriver {
@@ -139,7 +142,10 @@ pub(super) struct ConnDriver {
     pub(super) mux: StreamMuxer,
     pub(super) tx_notify: Arc<Notify>,
     pub(super) retransmit_queue: VecDeque<(Frame, u8)>,
-    pub(super) datagram_queue: VecDeque<Bytes>,
+    pub(super) datagram_queue: Arc<DatagramQueue>,
+    pub(super) stream_tx_credit: usize,
+    pub(super) tx_popped_dgrams: Vec<QueuedDatagram>,
+    pub(super) tx_dgram_times: Vec<Instant>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) keepalive: Duration,
     pub(super) idle_timeout: Duration,
@@ -177,11 +183,11 @@ impl ConnDriver {
             Some(mut o) => {
                 o.mux
                     .update_peer_windows(p.peer_caps.max_data, p.peer_caps.max_stream_data);
-                let early = (o.sent, o.refused, o.datagrams, o.next_pn);
+                let early = (o.sent, o.refused, o.next_pn);
                 (o.mux, o.tx_notify, Some(early))
             }
             None => {
-                let tx_notify = Arc::new(Notify::new());
+                let tx_notify = Arc::clone(p.datagram_queue.tx_notify());
                 let mux = StreamMuxer::new(
                     p.is_client,
                     p.perf.conn_window as u64,
@@ -263,7 +269,10 @@ impl ConnDriver {
             mux,
             tx_notify,
             retransmit_queue: VecDeque::new(),
-            datagram_queue: VecDeque::new(),
+            datagram_queue: p.datagram_queue,
+            stream_tx_credit: 0,
+            tx_popped_dgrams: Vec::new(),
+            tx_dgram_times: Vec::new(),
             stats: p.stats,
             keepalive: p.keepalive,
             idle_timeout: p.idle_timeout,
@@ -287,7 +296,7 @@ impl ConnDriver {
             batch: Vec::new(),
             batch_wire: Vec::new(),
         };
-        if let Some((sent, refused, datagrams, next_pn)) = opened {
+        if let Some((sent, refused, next_pn)) = opened {
             drv.path.arq.start_at_pn(next_pn);
             for packet in sent {
                 let sent_at = packet.sent_at;
@@ -296,8 +305,8 @@ impl ConnDriver {
             // The SERVER_HELLO shows that the path works.
             drv.path.arq.restart_timers(now);
             drv.requeue_unsent(refused, 0);
-            drv.datagram_queue.extend(datagrams);
         }
+        drv.datagram_queue.start_driver(now, p.initial_rtt_us);
         drv.liveness = p.doubt.map(Liveness::new);
         for f in p.initial_frames_in {
             drv.handle_frame(f, now);
@@ -427,8 +436,27 @@ impl ConnDriver {
         self.path.start_probe(link, challenge, now);
     }
 
+    pub(super) fn sync_datagram_srtt(&self) {
+        let srtt_us = if self.multi() {
+            self.paths()
+                .filter(|p| p.usable() && p.arq.rtt.has_sample())
+                .map(|p| p.arq.rtt.srtt_us)
+                .max()
+        } else {
+            self.path
+                .arq
+                .rtt
+                .has_sample()
+                .then_some(self.path.arq.rtt.srtt_us)
+        };
+        if let Some(us) = srtt_us {
+            self.datagram_queue.set_srtt_us(us);
+        }
+    }
+
     pub(super) fn on_path_response(&mut self, data: [u8; 8], now: Instant) {
         if self.path.on_path_response(data, &self.path_cfg, now) {
+            self.sync_datagram_srtt();
             self.path_switches += 1;
             self.queue_watch.reset(self.path.id, now);
             tracing::debug!(cid = self.cid, path = self.path.id, peer = %self.path.link.peer, "adtp path validated");
@@ -491,6 +519,9 @@ impl ConnDriver {
     }
 
     pub(super) fn owes_stripe_repair(&mut self) -> bool {
+        if !self.mode.is_fec() {
+            return false;
+        }
         let risk = self.stripe_risk();
         match &mut self.path.ctrl {
             ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
@@ -662,9 +693,13 @@ impl ConnDriver {
     /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
     pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>, retx_gen: u8) {
         let rgen = if retx_gen > 0 { retx_gen } else { 1 };
+        let now = Instant::now();
         for f in frames.into_iter().rev() {
             match f {
-                Frame::Datagram { data } => self.datagram_queue.push_front(data),
+                Frame::Datagram { data } => {
+                    let queued_at = self.tx_dgram_times.pop().unwrap_or(now);
+                    self.datagram_queue.requeue_front(data, queued_at, now);
+                }
                 Frame::Padding
                 | Frame::Ping
                 | Frame::RetxAck { .. }
@@ -676,6 +711,7 @@ impl ConnDriver {
                 other => self.retransmit_queue.push_front((other, rgen)),
             }
         }
+        self.tx_dgram_times.clear();
     }
 
     pub(super) async fn run(
@@ -728,7 +764,15 @@ impl ConnDriver {
                 Some(new) = self.new_carrier_rx.recv() => self.on_new_carrier(new),
                 maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
                     match maybe_cmd {
-                        Some(cmd) => self.handle_command(cmd),
+                        Some(cmd) => {
+                            self.handle_command(cmd);
+                            while let Ok(more) = cmd_rx.try_recv() {
+                                self.handle_command(more);
+                                if self.closed {
+                                    break;
+                                }
+                            }
+                        }
                         None => cmd_closed = true,
                     }
                 }
@@ -760,6 +804,7 @@ impl ConnDriver {
         if self.trace.is_some() {
             self.maybe_trace(Instant::now(), true);
         }
+        self.datagram_queue.clear();
         self.mux.close_all(self.close_reason);
         self.carrier.notify_close(self.peer_addr);
         if let Some(cb) = self.on_close.take() {
@@ -778,9 +823,6 @@ impl ConnDriver {
                 let s = self.mux.open_stream();
                 self.stats.write().unwrap().active_streams = self.mux.active_stream_count();
                 let _ = reply.send(Ok(s));
-            }
-            ConnCommand::SendDatagram(data) => {
-                self.datagram_queue.push_back(data);
             }
             ConnCommand::SetDial(dial) => {
                 if self.mode.is_fec() {
@@ -918,6 +960,7 @@ impl ConnDriver {
             self.closed = true;
             return;
         }
+        self.datagram_queue.purge_expired(now);
         let validated = self.paths().filter(|p| p.validated);
         let patience = validated.map(|p| patience(&p.arq.rtt)).max();
         if let (Some(live), Some(patience)) = (&mut self.liveness, patience)
@@ -1218,7 +1261,7 @@ impl ConnDriver {
                 _ => 16,
             })
             .sum();
-        let dgram_bytes: usize = self.datagram_queue.iter().map(Bytes::len).sum();
+        let dgram_bytes = self.datagram_queue.queued_bytes();
         let repair_bytes: usize = path.pending_repairs.iter().map(|r| r.payload.len()).sum();
         let tx_queue_bytes = mux_snap
             .stream_queued_bytes
@@ -1369,6 +1412,10 @@ mod tests {
     ) {
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let (datagram_tx, datagram_rx) = mpsc::channel(16);
+        let datagram_queue = Arc::new(DatagramQueue::new(
+            AdtpPerf::default().conn_window,
+            Arc::new(Notify::new()),
+        ));
         let stats = Arc::new(RwLock::new(ConnectionStats::default()));
         let mut cfg = ClientConfig::default();
         cfg.mode = mode;
@@ -1394,6 +1441,7 @@ mod tests {
             stats,
             accept_stream_tx,
             datagram_tx,
+            datagram_queue,
             local_max_streams: 64,
             on_close: None,
             path_cache: Some(cache),
@@ -1408,6 +1456,7 @@ mod tests {
             doubt: None,
             opened: None,
             early_rx: None,
+            initial_rtt_us: None,
         });
         (drv, accept_stream_rx, datagram_rx)
     }
@@ -1864,7 +1913,7 @@ mod tests {
         );
         drv.path.link.carrier = carrier.clone();
         let room = drv.max_frame_budget();
-        drv.handle_command(ConnCommand::SendDatagram(Bytes::from(vec![42; room - 3])));
+        drv.datagram_queue.push(Bytes::from(vec![42; room - 3]));
         drv.flush_tx().await;
         let packets = carrier.wire_packets.lock().unwrap();
         let mtu = usize::from(drv.path.current_mtu);
