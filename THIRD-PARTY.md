@@ -31,7 +31,7 @@
 
 **直接使用**：[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体，作者 Patrick Wagesreiter，只截取了用到的字符，仍按 [OFL](tools/code-lines/OFL.txt) 使用，位于 `tools/code-lines/`。
 
-通过 Cargo 和 npm 引入的依赖库不在此列，见 `Cargo.lock` 和 `client-dashboard/` 中的锁文件。
+通过 Cargo 和 npm 引入的依赖库不在此列，见 `Cargo.lock` 以及 `client-dashboard/`、`server-dashboard/` 中的锁文件。
 
 ## 内核态代码的许可证
 
