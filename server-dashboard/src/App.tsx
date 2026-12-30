@@ -307,91 +307,93 @@ export function App() {
             </nav>
           </header>
 
-          {bootError ? (
-            <div style={{ padding: '12px 24px 0' }}>
-              <div className="notice notice-danger" role="alert">
-                {bootError}
+          <main className="main-content">
+            {bootError ? (
+              <div className="alert-banner-wrap">
+                <div className="notice notice-danger" role="alert">
+                  {bootError}
+                </div>
               </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {inspected?.parseError ? (
-            <div style={{ padding: '12px 24px 0' }}>
-              <div className="notice notice-warn" role="alert">
-                {t.yamlParseError}: {inspected.parseError}
+            {inspected?.parseError ? (
+              <div className="alert-banner-wrap">
+                <div className="notice notice-warn" role="alert">
+                  {t.yamlParseError}: {inspected.parseError}
+                </div>
               </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {activePage === 'overview' && (
-            <OverviewPage
-              version={version}
-              stats={stats}
-              traffic={traffic}
-              memory={memory}
-              warnings={warnings}
-              activeConnectionsCount={activeConns.length}
-              inboundsCount={inspected?.inbounds.length ?? 0}
-              usersCount={inspected?.users.length ?? 0}
-              revision={configSnap?.revision ?? ''}
-              writable={configSnap?.writable ?? false}
-            />
-          )}
+            {activePage === 'overview' && (
+              <OverviewPage
+                version={version}
+                stats={stats}
+                traffic={traffic}
+                memory={memory}
+                warnings={warnings}
+                activeConnectionsCount={activeConns.length}
+                inboundsCount={inspected?.inbounds.length ?? 0}
+                usersCount={inspected?.users.length ?? 0}
+                revision={configSnap?.revision ?? ''}
+                writable={configSnap?.writable ?? false}
+              />
+            )}
 
-          {activePage === 'inbounds' && configSnap && inspected && (
-            <InboundsPage
-              rawYaml={configSnap.content}
-              inbounds={inspected.inbounds}
-              users={inspected.users}
-              stats={stats}
-              connections={connectionsSnap}
-              writable={configSnap.writable}
-              onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
-              onOpenShare={(inboundName) => setShareTarget({ inboundName })}
-            />
-          )}
+            {activePage === 'inbounds' && configSnap && inspected && (
+              <InboundsPage
+                rawYaml={configSnap.content}
+                inbounds={inspected.inbounds}
+                users={inspected.users}
+                stats={stats}
+                connections={connectionsSnap}
+                writable={configSnap.writable}
+                onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
+                onOpenShare={(inboundName) => setShareTarget({ inboundName })}
+              />
+            )}
 
-          {activePage === 'users' && configSnap && inspected && (
-            <UsersPage
-              rawYaml={configSnap.content}
-              users={inspected.users}
-              inbounds={inspected.inbounds}
-              runtimeUsers={runtimeUsers}
-              writable={configSnap.writable}
-              onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
-              onOpenShareForUser={(userName, inboundName) =>
-                setShareTarget({ userName, inboundName })
-              }
-            />
-          )}
+            {activePage === 'users' && configSnap && inspected && (
+              <UsersPage
+                rawYaml={configSnap.content}
+                users={inspected.users}
+                inbounds={inspected.inbounds}
+                runtimeUsers={runtimeUsers}
+                writable={configSnap.writable}
+                onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
+                onOpenShareForUser={(userName, inboundName) =>
+                  setShareTarget({ userName, inboundName })
+                }
+              />
+            )}
 
-          {activePage === 'traffic' && (
-            <TrafficPage
-              client={client}
-              statsHistoryEnabledInYaml={inspected?.statsHistoryEnabled ?? true}
-            />
-          )}
+            {activePage === 'traffic' && (
+              <TrafficPage
+                client={client}
+                statsHistoryEnabledInYaml={inspected?.statsHistoryEnabled ?? true}
+              />
+            )}
 
-          {activePage === 'connections' && (
-            <ConnectionsPage
-              client={client}
-              connections={activeConns}
-              onRefreshConnections={refreshConnectionsOnce}
-            />
-          )}
+            {activePage === 'connections' && (
+              <ConnectionsPage
+                client={client}
+                connections={activeConns}
+                onRefreshConnections={refreshConnectionsOnce}
+              />
+            )}
 
-          {activePage === 'logs' && <LogsPage client={client} />}
+            {activePage === 'logs' && <LogsPage client={client} />}
 
-          {activePage === 'config' && configSnap && (
-            <ConfigPage
-              client={client}
-              diskContent={configSnap.content}
-              revision={configSnap.revision}
-              writable={configSnap.writable}
-              onReloadFromDisk={reloadConfigFromDisk}
-              onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
-            />
-          )}
+            {activePage === 'config' && configSnap && (
+              <ConfigPage
+                client={client}
+                diskContent={configSnap.content}
+                revision={configSnap.revision}
+                writable={configSnap.writable}
+                onReloadFromDisk={reloadConfigFromDisk}
+                onStageYamlChange={(nextYaml) => setStagedYaml(nextYaml)}
+              />
+            )}
+          </main>
         </div>
       </div>
 

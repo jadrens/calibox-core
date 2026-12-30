@@ -184,6 +184,17 @@ textarea {
   min-width: 0;
 }
 
+.main-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.alert-banner-wrap {
+  padding: 12px 24px 0;
+}
+
 .mobile-topbar {
   display: none;
   background: var(--surface);
@@ -195,6 +206,7 @@ textarea {
 
 .mobile-topbar-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -224,6 +236,16 @@ textarea {
   gap: 10px;
 }
 
+.page-title-group {
+  min-width: 0;
+}
+
+.revision-text {
+  display: block;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
 .page-title {
   margin: 0;
   font-size: 18px;
@@ -235,6 +257,17 @@ textarea {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
+}
+
+.input.filter-input {
+  width: 220px;
+  max-width: 100%;
+}
+
+.input.filter-input-wide {
+  width: 260px;
+  max-width: 100%;
 }
 
 /* Panels & Metrics (flat, 1px borders, zero gradients/shadows) */
@@ -462,6 +495,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .form-field-full {
@@ -476,6 +510,7 @@ textarea {
 .form-hint {
   font-size: 12px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .input,
@@ -502,12 +537,23 @@ textarea {
   gap: 6px;
 }
 
+.input-group > .input {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .checkbox-row {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   font-size: 13px;
   cursor: pointer;
+  min-width: 0;
+}
+
+.checkbox-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .check-grid {
@@ -603,12 +649,15 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .modal-title {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .modal-body {
@@ -617,6 +666,12 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.modal-body > * {
+  flex-shrink: 0;
 }
 
 .modal-footer {
@@ -626,14 +681,14 @@ textarea {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 /* Diff viewer */
 .diff-box {
   border: 1px solid var(--border);
   border-radius: 4px;
-  max-height: 320px;
-  overflow: auto;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-size: 12px;
   background: var(--surface-subtle);
@@ -738,10 +793,192 @@ textarea {
   .mobile-topbar {
     display: flex;
   }
+  .mobile-nav-scroll {
+    gap: 6px;
+    padding-bottom: 4px;
+  }
+  .mobile-nav-scroll .btn {
+    flex-shrink: 0;
+  }
+  .alert-banner-wrap {
+    padding: 12px 12px 0;
+  }
   .page-content {
     padding: 14px 12px;
   }
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .btn,
+  .btn-sm,
+  .nav-btn,
+  .segmented button,
+  .input,
+  .select {
+    min-height: 40px;
+  }
+  .btn {
+    padding: 8px 13px;
+  }
+  .btn-sm {
+    padding: 8px 11px;
+    font-size: 13px;
+  }
+  .modal-header .btn-sm {
+    min-width: 40px;
+  }
+  .segmented {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .segmented button {
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+  .input,
+  .select {
+    padding: 8px 10px;
+  }
+  .checkbox-row {
+    min-height: 40px;
+  }
+  .checkbox-row input[type='checkbox'] {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+  }
+  .modal-backdrop {
+    padding: 12px;
+  }
+  .modal-window {
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-body {
+    padding: 14px;
+  }
+  .modal-header,
+  .modal-footer {
+    padding: 10px 14px;
+  }
+}
+
+@media (max-width: 700px) {
+  .panel-cards {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+  }
+  .panel-cards > .table-wrap,
+  .panel-embedded-cards > .table-wrap {
+    overflow-x: visible;
+  }
+  .panel-embedded-cards > .table-wrap > .data-table-cards {
+    padding: 10px;
+  }
+  .data-table:not(.data-table-cards) th,
+  .data-table:not(.data-table-cards) td {
+    padding: 7px 6px;
+    font-size: 12px;
+  }
+  .data-table-cards,
+  .data-table-cards tbody {
+    display: block;
+    width: 100%;
+  }
+  .data-table-cards thead {
+    display: none;
+  }
+  .data-table-cards tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .data-table-cards tbody tr {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .data-table-cards tbody tr:hover {
+    background: var(--surface);
+  }
+  .data-table-cards td {
+    display: block;
+    padding: 0;
+    border-bottom: none;
+  }
+  .data-table-cards td.empty-cell {
+    padding: 14px 8px !important;
+  }
+  .data-table-cards td.card-cell-title {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .data-table-cards td.card-cell-title:not(.card-cell-title-labeled)::before {
+    content: none;
+  }
+  .data-table-cards td[data-label] {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: right;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .data-table-cards td.card-cell-title-labeled {
+    align-items: center;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .data-table-cards td[data-label]::before {
+    content: attr(data-label);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.45;
+    text-align: left;
+    flex: 0 0 auto;
+    max-width: 46%;
+  }
+  .data-table-cards td[data-label] .badge-list {
+    justify-content: flex-end;
+  }
+  .data-table-cards td[data-label] .quota-meter {
+    flex: 1 1 auto;
+    max-width: 190px;
+  }
+  .data-table-cards td.card-cell-actions {
+    padding-top: 8px;
+    margin-top: 2px;
+    border-top: 1px solid var(--border);
+  }
+  .data-table-cards td.card-cell-actions .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .data-table-cards td.card-cell-actions .row-actions .btn {
+    flex: 1 1 auto;
+  }
+  .input.filter-input,
+  .input.filter-input-wide {
+    flex: 1 1 180px;
+    width: auto;
+    min-width: 0;
   }
 }

@@ -206,7 +206,15 @@ export function InboundModal({
 
         {(forceEncrypted || form.adtp.cipher !== 'none') && (
           <div className="form-field form-field-full">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
               <label htmlFor={`${baseId}-adtp-psks`} className="form-label">
                 {t.inbounds.fieldAdtpPsks}
               </label>

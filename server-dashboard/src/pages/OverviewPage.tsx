@@ -96,7 +96,7 @@ export function OverviewPage({
         </div>
       </div>
 
-      <section className="panel" aria-labelledby="warnings-heading">
+      <section className="panel panel-embedded-cards" aria-labelledby="warnings-heading">
         <div className="panel-header">
           <span id="warnings-heading">{t.overview.warningsTitle}</span>
           <span className={`badge ${warnings.length > 0 ? 'badge-warn' : 'badge-ok'}`}>
@@ -109,7 +109,7 @@ export function OverviewPage({
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table data-table-cards">
               <thead>
                 <tr>
                   <th>{t.overview.colCode}</th>
@@ -122,15 +122,22 @@ export function OverviewPage({
               <tbody>
                 {warnings.map((w, idx) => (
                   <tr key={`${w.code}-${w.target}-${idx}`}>
-                    <td className="mono">
+                    <td
+                      className="mono card-cell-title card-cell-title-labeled"
+                      data-label={t.overview.colCode}
+                    >
                       <span className="badge badge-warn">{w.code}</span>
                     </td>
-                    <td className="mono">{w.target}</td>
-                    <td className="mono">
-                      {w.action}
-                      {w.from && w.to ? ` (${w.from} → ${w.to})` : ''}
+                    <td className="mono" data-label={t.overview.colTarget}>
+                      {w.target}
                     </td>
-                    <td>
+                    <td className="mono" data-label={t.overview.colAction}>
+                      <span>
+                        {w.action}
+                        {w.from && w.to ? ` (${w.from} → ${w.to})` : ''}
+                      </span>
+                    </td>
+                    <td data-label={t.overview.colCaps}>
                       <div className="badge-list">
                         {(w['required-caps'] ?? []).map((cap) => (
                           <span key={cap} className="badge">
@@ -139,7 +146,7 @@ export function OverviewPage({
                         ))}
                       </div>
                     </td>
-                    <td>{w.message}</td>
+                    <td data-label={t.overview.colMessage}>{w.message}</td>
                   </tr>
                 ))}
               </tbody>

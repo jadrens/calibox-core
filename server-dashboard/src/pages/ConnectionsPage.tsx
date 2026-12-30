@@ -59,8 +59,7 @@ export function ConnectionsPage({
           <input
             id={filterId}
             type="search"
-            className="input"
-            style={{ width: 260 }}
+            className="input filter-input-wide"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t.connections.filterPlaceholder}
@@ -76,9 +75,9 @@ export function ConnectionsPage({
         </div>
       </div>
 
-      <div className="panel">
+      <div className="panel panel-cards">
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table data-table-cards">
             <thead>
               <tr>
                 <th>{t.connections.colUser}</th>
@@ -106,36 +105,53 @@ export function ConnectionsPage({
                   const source = `${m.sourceIP}:${m.sourcePort}`;
                   return (
                     <tr key={c.id}>
-                      <td className="mono">{m.user ?? '—'}</td>
-                      <td className="mono">{m.inboundName || m.type}</td>
-                      <td>
+                      <td
+                        className="mono card-cell-title card-cell-title-labeled"
+                        data-label={t.connections.colUser}
+                      >
+                        <span>{m.user ?? '—'}</span>
+                      </td>
+                      <td className="mono" data-label={t.connections.colInbound}>
+                        {m.inboundName || m.type}
+                      </td>
+                      <td data-label={t.connections.colNet}>
                         <span className="badge">
                           {m.network}
                           {m.protocol ? `/${m.protocol}` : ''}
                         </span>
                       </td>
-                      <td className="mono">{source}</td>
-                      <td className="mono">{target}</td>
-                      <td className="mono">
-                        ↑ {formatBytes(c.upload)} / ↓ {formatBytes(c.download)}
+                      <td className="mono" data-label={t.connections.colSource}>
+                        {source}
                       </td>
-                      <td className="mono">
-                        {c.chains[0] ?? 'DIRECT'}
-                        {c.rule ? ` (${c.rule})` : ''}
+                      <td className="mono" data-label={t.connections.colTarget}>
+                        {target}
                       </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={async () => {
-                            try {
-                              await client.closeConnection(c.id);
-                              await onRefreshConnections();
-                            } catch {}
-                          }}
-                        >
-                          {t.connections.closeOne}
-                        </button>
+                      <td className="mono" data-label={t.connections.colTraffic}>
+                        <span>
+                          ↑ {formatBytes(c.upload)} / ↓ {formatBytes(c.download)}
+                        </span>
+                      </td>
+                      <td className="mono" data-label={t.connections.colRule}>
+                        <span>
+                          {c.chains[0] ?? 'DIRECT'}
+                          {c.rule ? ` (${c.rule})` : ''}
+                        </span>
+                      </td>
+                      <td className="card-cell-actions">
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={async () => {
+                              try {
+                                await client.closeConnection(c.id);
+                                await onRefreshConnections();
+                              } catch {}
+                            }}
+                          >
+                            {t.connections.closeOne}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

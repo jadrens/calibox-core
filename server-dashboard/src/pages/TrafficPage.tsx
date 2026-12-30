@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useState } from 'react';
 
 import { ServerApiClient, StatsHistoryKeyTotal, StatsHistoryResponse } from '~/api/client';
 import { ConfirmDialog } from '~/components/ConfirmDialog';
@@ -13,6 +13,8 @@ export function TrafficPage({
   statsHistoryEnabledInYaml: boolean;
 }) {
   const { t } = useI18n();
+  const rankingHeadingId = useId();
+  const seriesHeadingId = useId();
   const [by, setBy] = useState<'users' | 'inbounds'>('users');
   const [step, setStep] = useState<'5m' | '1h' | '1d'>('1h');
   const [scope, setScope] = useState<'all' | 'runtime'>('all');
@@ -119,9 +121,9 @@ export function TrafficPage({
         </div>
       ) : null}
 
-      <section className="panel">
+      <section className="panel" aria-labelledby={rankingHeadingId}>
         <div className="panel-header">
-          <span>{t.traffic.rankingTitle}</span>
+          <span id={rankingHeadingId}>{t.traffic.rankingTitle}</span>
           {selectedKey ? (
             <button type="button" className="btn btn-sm" onClick={() => setSelectedKey('')}>
               {t.traffic.allFilter}
@@ -174,9 +176,9 @@ export function TrafficPage({
         </div>
       </section>
 
-      <section className="panel">
+      <section className="panel" aria-labelledby={seriesHeadingId}>
         <div className="panel-header">
-          <span>
+          <span id={seriesHeadingId}>
             {t.traffic.seriesTitle}
             {selectedKey ? `: ${selectedKey}` : ` (${t.traffic.allFilter})`}
           </span>
@@ -192,7 +194,7 @@ export function TrafficPage({
                 <th>{t.traffic.colUpload}</th>
                 <th>{t.traffic.colDownload}</th>
                 <th>{t.traffic.colTotal}</th>
-                <th style={{ width: '28%' }} />
+                <th style={{ width: '28%' }}>{t.traffic.colRelative}</th>
                 <th>{t.traffic.colConns}</th>
               </tr>
             </thead>
