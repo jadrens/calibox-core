@@ -997,3 +997,29 @@ async fn config_file_endpoints_enforce_auth_opt_in_limits_and_redact_errors() {
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn log_and_memory_websockets_limit_incoming_messages() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let s = Server::start(true).await;
+    for path in ["/logs?level=error", "/logs?level=silent", "/memory"] {
+        let mut url = reqwest::Url::parse(&format!("ws://{}{path}", s.addr)).unwrap();
+        url.query_pairs_mut().append_pair("token", &s.token);
+        let (mut ws, _) = connect_async(url.as_str()).await.unwrap();
+        // The server may close before it has read all of it.
+        let _ = ws.send(Message::Text("x".repeat(70 * 1024).into())).await;
+        let closed = timeout(LIMIT, async {
+            while let Some(Ok(message)) = ws.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        });
+        assert!(
+            closed.await.is_ok(),
+            "{path} accepted a message over 64 KiB"
+        );
+    }
+}
