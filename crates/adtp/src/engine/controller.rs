@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::cc::{CcStateSnapshot, CongestionController, build_cc};
 use crate::clock::Instant;
 use crate::config::{CcAlgo, FecPolicy};
-use crate::fec::{FecDecoder, FecEncoder, datagram_redundancy};
+use crate::fec::{FecDecoder, FecEncoder, RepairLimit, datagram_redundancy};
 use crate::rate::RateController;
 use crate::stripe::{StripeReceiver, StripeSender};
 
@@ -21,6 +21,7 @@ pub(super) enum ModeController {
         stripes_rx: Box<StripeReceiver>,
         fec_policy: FecPolicy,
         fec_max_window: u8,
+        repair_limit: RepairLimit,
         last_redundancy_bps: u16,
     },
     /// Explicit Retransmit Mode (`cid & 1 == 1`): zero FEC memory allocation; RACK-TLP + BBRv3/Copa.
@@ -72,6 +73,7 @@ impl ModeController {
             stripes_rx: Box::new(StripeReceiver::new(simd, rx_buffer)),
             fec_policy,
             fec_max_window,
+            repair_limit: RepairLimit::new(now),
             last_redundancy_bps: init_bps,
         }
     }
@@ -103,6 +105,7 @@ impl ModeController {
             fec_enc,
             fec_policy: FecPolicy::Auto,
             fec_max_window,
+            repair_limit,
             last_redundancy_bps,
             ..
         } = self
@@ -114,7 +117,8 @@ impl ModeController {
                 risk,
                 rate.min_rtt(),
                 *fec_max_window,
-            );
+            )
+            .min(repair_limit.get());
             if bps != *last_redundancy_bps {
                 *last_redundancy_bps = bps;
                 fec_enc.set_redundancy(bps);

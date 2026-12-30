@@ -99,6 +99,16 @@ impl DatagramQueue {
         self.queued_bytes.load(Ordering::Acquire)
     }
 
+    /// How long the oldest datagram has been waiting.
+    pub(super) fn waiting(&self, now: Instant) -> Duration {
+        if self.is_empty() {
+            return Duration::ZERO;
+        }
+        let inner = self.inner.lock().unwrap();
+        let oldest = inner.queue.front();
+        oldest.map_or(Duration::ZERO, |d| now.duration_since(d.queued_at))
+    }
+
     #[inline]
     fn max_age(&self) -> Option<Duration> {
         match self.max_age_us.load(Ordering::Relaxed) {
