@@ -76,7 +76,7 @@ pub fn read_tally(r: &mut Reader<'_>) -> Option<Tally> {
     let settled = r.uv();
     let next = r.uv();
     let n = r.uv();
-    let limit = largest.saturating_add(1);
+    let limit = largest.checked_add(1)?;
     if r.err.is_some() || settled > limit || next > limit || (n >> 1) > MAX_STRIPES_NAMED as u64 {
         return None;
     }
@@ -200,7 +200,7 @@ impl Arrivals {
             if self.tops.len() >= 2 * ARRIVAL_SPAN {
                 let drop_n = self.tops.len() - ARRIVAL_SPAN;
                 if self.past < drop_n {
-                    let w = self.tops[drop_n - 1].n + 1;
+                    let w = self.tops[drop_n - 1].n.saturating_add(1);
                     self.settle_to(w);
                 }
                 self.past = self.past.saturating_sub(drop_n);
@@ -232,7 +232,7 @@ impl Arrivals {
         if i == self.past {
             return false;
         }
-        let target = self.tops[i - 1].n + 1;
+        let target = self.tops[i - 1].n.saturating_add(1);
         self.settle_to(target)
     }
 
@@ -245,21 +245,23 @@ impl Arrivals {
             return false;
         }
         let n = w - self.settled;
-        self.passed += n;
+        self.passed = self.passed.saturating_add(n);
         let mut lost = false;
-        let take = (n as usize).min(self.here.len());
+        let take = usize::try_from(n)
+            .unwrap_or(usize::MAX)
+            .min(self.here.len());
         for _ in 0..take {
             if let Some(here) = self.here.pop_front()
                 && !here
             {
                 self.open = self.open.saturating_sub(1);
-                self.gone += 1;
+                self.gone = self.gone.saturating_add(1);
                 lost = true;
             }
         }
         if n > take as u64 {
             lost = true;
-            self.gone += n - take as u64;
+            self.gone = self.gone.saturating_add(n - take as u64);
         }
         self.settled = w;
         while self.past < self.tops.len() && self.tops[self.past].n < w {
@@ -343,5 +345,23 @@ mod tests {
         put_uv(&mut buf, 0);
         let mut r = Reader::new(&buf);
         assert!(read_tally(&mut r).is_none());
+    }
+
+    #[test]
+    fn tally_and_arrivals_upper_bound() {
+        let mut buf = Vec::new();
+        put_uv(&mut buf, u64::MAX);
+        put_uv(&mut buf, 0);
+        put_uv(&mut buf, 0);
+        put_uv(&mut buf, 0);
+        let mut r = Reader::new(&buf);
+        assert!(read_tally(&mut r).is_none());
+
+        let mut a = Arrivals::new();
+        let t0 = Instant::now();
+        a.add(u64::MAX, t0, true);
+        let _ = a.settle(t0 + Duration::from_secs(1));
+        assert_eq!(a.top, u64::MAX);
+        assert_eq!(a.settled, u64::MAX);
     }
 }

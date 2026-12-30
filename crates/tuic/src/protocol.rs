@@ -125,6 +125,9 @@ impl Address {
                     bail!("truncated tuic domain length");
                 }
                 let len = buf[1] as usize;
+                if len == 0 {
+                    bail!("empty tuic domain");
+                }
                 let total = 2 + len + 2;
                 if buf.len() < total {
                     bail!("truncated tuic domain address");
@@ -163,6 +166,9 @@ impl Address {
             ATYP_NONE => Ok(Self::None),
             ATYP_DOMAIN => {
                 let len = reader.read_u8().await.context("read tuic domain length")? as usize;
+                if len == 0 {
+                    bail!("empty tuic domain");
+                }
                 let mut buf = vec![0u8; len + 2];
                 reader
                     .read_exact(&mut buf)

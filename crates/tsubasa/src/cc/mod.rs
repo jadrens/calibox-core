@@ -313,8 +313,8 @@ impl EstimatorInner {
         let got = (a.packets - self.last.packets).saturating_add(self.late);
         let arrived = got.min(sent);
         self.late = got - arrived;
-        self.fated += sent;
-        self.lost += sent - arrived;
+        self.fated = self.fated.saturating_add(sent);
+        self.lost = self.lost.saturating_add(sent - arrived);
         let share = arrived as f64 / sent as f64;
 
         if self.sent.is_empty() {
@@ -522,7 +522,7 @@ impl Estimator {
                 g.queue = sample.queue;
                 rs.rtt = rtt;
                 let base = g.least.add(rtt.as_nanos() as i128, now);
-                rs.out = ns_to_duration(base) + sample.queue;
+                rs.out = ns_to_duration(base).saturating_add(sample.queue);
                 rs.queue = sample.queue;
                 g.rate.cr_rtt(rs.out);
             }

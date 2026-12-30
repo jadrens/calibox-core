@@ -59,9 +59,22 @@ impl LossShare {
 
     /// Counts `n` packets of which `lost` were lost, evenly spread.
     pub fn fates(&mut self, n: usize, lost: usize) {
-        for i in 0..n {
-            let is_lost = lost > 0 && (i + 1) * lost / n > i * lost / n;
-            self.fate(is_lost);
+        if n == 0 {
+            return;
+        }
+        let lost = lost.min(n);
+        let (steps, step_lost) = if n > 2 * LOSS_SPAN {
+            let s = 2 * LOSS_SPAN;
+            let sl = ((lost as u128 * s as u128) + (n as u128 / 2)) / (n as u128);
+            (s, (sl as usize).min(s))
+        } else {
+            (n, lost)
+        };
+        let mut prev = 0u128;
+        for i in 0..steps {
+            let next = ((i as u128 + 1) * (step_lost as u128)) / (steps as u128);
+            self.fate(step_lost > 0 && next > prev);
+            prev = next;
         }
     }
 
@@ -385,7 +398,9 @@ impl RecvStore {
         if pn < self.base {
             return;
         }
-        let i = (pn - self.base) as usize;
+        let Ok(i) = usize::try_from(pn - self.base) else {
+            return;
+        };
         if let Some(sl) = self.slots.get_mut(i)
             && sl.first == first
             && let Some(buf) = sl.b.take()
@@ -402,7 +417,9 @@ impl RecvStore {
         if pn < self.base {
             return true;
         }
-        let i = (pn - self.base) as usize;
+        let Ok(i) = usize::try_from(pn - self.base) else {
+            return false;
+        };
         self.slots.get(i).is_some_and(|s| s.got)
     }
 
@@ -436,14 +453,16 @@ impl RecvStore {
         if pn < self.base {
             return None;
         }
-        self.slots.get((pn - self.base) as usize)
+        let i = usize::try_from(pn - self.base).ok()?;
+        self.slots.get(i)
     }
 
     pub fn slot_mut(&mut self, pn: u64) -> Option<&mut RecvSlot> {
         if pn < self.base {
             return None;
         }
-        self.slots.get_mut((pn - self.base) as usize)
+        let i = usize::try_from(pn - self.base).ok()?;
+        self.slots.get_mut(i)
     }
 }
 
@@ -475,5 +494,23 @@ impl RecvSet {
             whole: false,
             repairs: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_share_and_recv_store_large_spans() {
+        let mut ls = LossShare::new();
+        ls.fates(1usize << 50, 1usize << 48);
+        assert!((0.20..0.30).contains(&ls.share), "{}", ls.share);
+
+        let mut store = RecvStore::new();
+        store.base = 1;
+        assert!(store.put(1, None, 0, 0));
+        assert!(!store.got(1 + (1u64 << 32)));
+        assert!(store.slot(1 + (1u64 << 32)).is_none());
     }
 }

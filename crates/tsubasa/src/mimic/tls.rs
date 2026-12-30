@@ -376,12 +376,16 @@ impl SegFlight {
             let mut head_len = self.head.b.len();
             let mut remaining = Vec::with_capacity(self.others.len());
             for o in self.others.drain(..) {
-                let known = head_at + (head_len as isize) - o.at;
-                if o.at < head_at || known < 0 {
+                let Some(head_end) = head_at.checked_add(head_len as isize) else {
+                    remaining.push(o);
+                    continue;
+                };
+                if o.at < head_at || o.at > head_end {
                     remaining.push(o);
                     continue;
                 }
-                let skip = (known as usize).min(o.b.len());
+                let known = (head_end - o.at) as usize;
+                let skip = known.min(o.b.len());
                 let rest = &o.b[skip..];
                 if !rest.is_empty() && head_len < whole {
                     let take = rest.len().min(whole - head_len);
@@ -933,5 +937,49 @@ mod tests {
         let second_addr = SocketAddr::from(([10, 0, 0, 1], 40000));
         assert!(!flights.contains_key(&oldest_addr));
         assert!(flights.contains_key(&second_addr));
+    }
+
+    #[test]
+    fn seg_acceptor_offset_bounds() {
+        let psk = Psk::from_raw([0x54; 32]);
+        let acceptor = SegAcceptor::new(vec![psk], CAPABILITIES);
+        let addr: SocketAddr = "198.51.100.8:50001".parse().unwrap();
+        let partial = [
+            REC_HANDSHAKE,
+            0x03,
+            0x01,
+            0x04,
+            0x00,
+            0x01,
+            0x00,
+            0x03,
+            0xfc,
+            0x03,
+            0x03,
+        ];
+        assert_eq!(
+            acceptor
+                .offer(
+                    SegFrom {
+                        addr,
+                        at: 0,
+                        most: TLS_SEGMENT,
+                    },
+                    &partial,
+                )
+                .verdict,
+            SegVerdict::Wait
+        );
+        for extreme in [isize::MIN, isize::MIN + 1, -1, isize::MAX] {
+            let res = acceptor.offer(
+                SegFrom {
+                    addr,
+                    at: extreme,
+                    most: TLS_SEGMENT,
+                },
+                &[0xaa; 16],
+            );
+            assert_eq!(res.verdict, SegVerdict::Wait);
+        }
     }
 }
