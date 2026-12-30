@@ -18,6 +18,12 @@
 
 在 `changes` 日志查看选择和复用结果。手动运行 CI 并留空 `repeat` 可强制全跑。修改测试分组时同步更新 `tools/ci_plan.py` 和 `tools/test_ci_plan.py`。
 
+### 发布缓存
+
+发布标签须指向当前 `main` 提交并匹配 `VERSION`。标签任务只派发，实际构建和发布请查看 `main` 上的 `Release <tag>`。构建和发布前都会核对标签指向。只有 `main` 保存发布依赖缓存，按目标平台和发行版隔离。首次构建或缓存被淘汰后会重新编译。
+
+手动运行 Release 时留空全部输入可试构建，不会发布。若只有安装测试失败，保持 `main` 不变，按 `.github/workflows/release.yml` 顶部示例重试。传入实际构建的运行 ID 和失败的镜像列表，标签派发任务没有安装包。
+
 ### 开发
 
 ```sh
@@ -54,6 +60,12 @@ You keep your copyright. Your contribution is published under the licence of the
 Feature pushes compare against the merge base with `dev`. Rust source changes select test groups by reverse Cargo dependencies and retain formatting, compile, Android and Windows checks. Unknown paths trigger all jobs. On `dev`, a merge with the same tree as its second parent can reuse individual passing jobs from that parent's successful same-repository push CI. Manifest, lockfile or Cargo configuration changes force a full run. All missing jobs run on `dev`. Both `main` and `dev` save Rust caches.
 
 See the `changes` log for selected and reused jobs. Dispatch CI with an empty `repeat` to force a full run. Update `tools/ci_plan.py` and `tools/test_ci_plan.py` when changing test groups.
+
+### Release caches
+
+Tag the current `main` commit with the value of `VERSION`. The tag run only dispatches. Follow `Release <tag>` on `main` for the build and publication. Both stages verify the tag commit. Only `main` saves release dependency caches, separated by target and edition. Cold or evicted caches require recompilation.
+
+Dispatch Release with all inputs blank for a dry run. If only installation tests failed, keep `main` unchanged and follow the retry example in `.github/workflows/release.yml`. Supply the build run ID and failed images. The tag dispatcher has no packages.
 
 ### Development
 
