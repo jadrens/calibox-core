@@ -77,6 +77,7 @@ route:
     assert!(!minimal.config.persist.test_history);
     assert!(minimal.config.persist.route && minimal.mitm.persist && minimal.capture.persist);
     assert!(!minimal.api.enable);
+    assert!(!minimal.api.manage);
     assert!(minimal.api.redact_logs);
     assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());
     assert!(minimal.api.ui.is_none());
@@ -211,6 +212,48 @@ config:
     let api_no_redact =
         Config::parse(Path::new("cfg.yaml"), &base("api: { redact-logs: false }")).unwrap();
     assert!(!api_no_redact.api.redact_logs);
+
+    let api_manage_ok = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("api: { enable: true, secret: 's3cr3t', manage: true }"),
+    )
+    .unwrap();
+    assert!(api_manage_ok.api.manage);
+
+    let api_manage_disabled_ok = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("api: { enable: false, secret: 's3cr3t', manage: true }"),
+    )
+    .unwrap();
+    assert!(api_manage_disabled_ok.api.manage);
+
+    for bad_manage in [
+        "api: { manage: true }",
+        "api: { enable: true, manage: true }",
+        "api: { enable: true, secret: '', manage: true }",
+        "api: { enable: true, secret: '   ', manage: true }",
+    ] {
+        let err = Config::parse(Path::new("cfg.yaml"), &base(bad_manage))
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("api.manage requires api.secret"),
+            "unexpected error for {bad_manage}: {err:#}"
+        );
+    }
+
+    for bad_secret_type in [
+        "api: { secret: [secret_item_987654321] }",
+        "api: { secret: { token: secret_item_987654321 } }",
+    ] {
+        let err = Config::parse(Path::new("cfg.yaml"), &base(bad_secret_type))
+            .err()
+            .unwrap();
+        assert!(
+            !format!("{err:#}").contains("987654321"),
+            "secret type error must not echo value: {err:#}"
+        );
+    }
 
     let api_disabled_nonloopback = Config::parse(
         Path::new("cfg.yaml"),

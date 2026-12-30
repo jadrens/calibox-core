@@ -30,6 +30,7 @@ These commands show the version, list the nodes and groups, and switch the group
 | --- | --- |
 | [Requests and authentication](/docs/other/webapi/requests/) | Base URL, secret, bodies, status codes |
 | [Configuration](/docs/other/webapi/configs/) | `/configs`, saved changes, Allow LAN |
+| [Configuration file](/docs/other/webapi/config-file/) | `/config/file`, validation, backup and reload |
 | [Proxies and groups](/docs/other/webapi/proxies/) | `/proxies`, `/group`, `/dialers`, delay tests |
 | [Connections and stats](/docs/other/webapi/connections/) | `/connections`, `/stats`, `/users` |
 | [Streams](/docs/other/webapi/streams/) | `/traffic`, `/logs`, `/memory` |

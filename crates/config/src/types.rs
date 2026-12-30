@@ -379,15 +379,31 @@ fn default_true() -> bool {
     true
 }
 
+// Default type errors can include the offending value.
+fn secret_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
+        .map_err(|_| serde::de::Error::custom("expected a secret string"))
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ApiConfig {
     pub enable: bool,
     pub listen: SocketAddr,
+    #[serde(default, deserialize_with = "secret_string")]
     pub secret: Option<String>,
+    pub manage: bool,
     pub ui: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub redact_logs: bool,
+}
+
+impl ApiConfig {
+    pub fn has_secret(&self) -> bool {
+        self.secret.as_ref().is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 impl Default for ApiConfig {
@@ -396,6 +412,7 @@ impl Default for ApiConfig {
             enable: false,
             listen: "127.0.0.1:19090".parse().unwrap(),
             secret: None,
+            manage: false,
             ui: None,
             redact_logs: true,
         }

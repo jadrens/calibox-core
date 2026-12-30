@@ -441,6 +441,44 @@ jobs:
       - run: bun run build
       - run: bun run build:demo
 
+  server-dashboard:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'server-dashboard')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server-dashboard
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun run format:check
+      - name: Test and lcov coverage gate
+        run: |
+          bun run test:coverage
+          test -s coverage/lcov.info
+          jq -r '
+            .total |
+            "## Server Dashboard Coverage\n\n| Metric | Covered / Total | Pct |\n| --- | --- | --- |\n" +
+            "| Lines | \(.lines.covered) / \(.lines.total) | \(.lines.pct)% |\n" +
+            "| Statements | \(.statements.covered) / \(.statements.total) | \(.statements.pct)% |\n" +
+            "| Functions | \(.functions.covered) / \(.functions.total) | \(.functions.pct)% |\n" +
+            "| Branches | \(.branches.covered) / \(.branches.total) | \(.branches.pct)% |"
+          ' coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server-dashboard-lcov
+          path: server-dashboard/coverage/lcov.info
+      - run: bun run build
+      - run: bun run build:demo
+
   docs:
     needs: changes
     # Deploy Docs builds main.

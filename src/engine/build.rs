@@ -697,6 +697,7 @@ impl Engine {
             levels,
             qos,
             stats,
+            api_manage: cfg.api.manage && cfg.api.has_secret(),
             public_config,
             has_active_tun: cfg.proxy.tun.is_some(),
             tun_enable_override: std::sync::atomic::AtomicU8::new(0),

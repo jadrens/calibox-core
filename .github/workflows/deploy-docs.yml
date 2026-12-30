@@ -49,6 +49,15 @@ jobs:
           bun run build:demo
           cp -r dist-demo ../docs/site/out/client-dashboard
 
+      # Server dashboard demo with an in-browser sample backend, served at /calibox-core/server-dashboard/.
+      - name: Build server dashboard demo
+        working-directory: server-dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build:demo
+          cp -r dist-demo ../docs/site/out/server-dashboard
+
       # The README shows these images, so every push to main deploys.
       - name: Draw the lines of code
         run: python3 tools/code-lines/draw.py docs/site/out

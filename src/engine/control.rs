@@ -134,6 +134,48 @@ impl Control for Engine {
             _ => false,
         }
     }
+    fn config_file_manage_enabled(&self) -> bool {
+        self.api_manage
+    }
+    fn get_config_file(
+        &self,
+    ) -> Result<calibox_webapi::ConfigFileSnapshot, calibox_webapi::ConfigFileError> {
+        if !self.api_manage {
+            return Err(calibox_webapi::ConfigFileError::Forbidden(
+                "Configuration file management requires api.secret and api.manage: true",
+            ));
+        }
+        self.runtime
+            .as_ref()
+            .ok_or(calibox_webapi::ConfigFileError::Unsupported)?
+            .get_config_file()
+    }
+    fn check_config_file(&self, content: String) -> Result<(), calibox_webapi::ConfigFileError> {
+        if !self.api_manage {
+            return Err(calibox_webapi::ConfigFileError::Forbidden(
+                "Configuration file management requires api.secret and api.manage: true",
+            ));
+        }
+        self.runtime
+            .as_ref()
+            .ok_or(calibox_webapi::ConfigFileError::Unsupported)?
+            .check_config_file(&content)
+    }
+    async fn put_config_file(
+        &self,
+        req: calibox_webapi::PutConfigFileRequest,
+    ) -> Result<calibox_webapi::PutConfigFileResponse, calibox_webapi::ConfigFileError> {
+        if !self.api_manage {
+            return Err(calibox_webapi::ConfigFileError::Forbidden(
+                "Configuration file management requires api.secret and api.manage: true",
+            ));
+        }
+        self.runtime
+            .as_ref()
+            .ok_or(calibox_webapi::ConfigFileError::Unsupported)?
+            .put_config_file(self, req)
+            .await
+    }
     fn users(&self) -> Value {
         Value::Object(
             self.accounts

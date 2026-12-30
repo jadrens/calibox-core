@@ -78,14 +78,27 @@ const SENSITIVE_KEYS: &[&str] = &[
     "apikey",
     "auth",
     "authorization",
+    "carry-password",
     "cookie",
+    "mldsa65-seed",
+    "obfs-password",
+    "obfs_password",
     "passwd",
     "password",
+    "preshared-key",
+    "preshared_key",
     "private-key",
     "private_key",
+    "psk",
+    "psks",
     "secret",
     "short-password",
+    "sudoku-credential",
+    "sudoku-key",
+    "sudoku_credential",
+    "sudoku_key",
     "token",
+    "via-password",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,7 +494,7 @@ fn sanitize_text_with_redaction(input: &str, max_bytes: usize, redact: bool) -> 
     }
 }
 
-fn redact_sensitive(input: &str) -> String {
+pub fn redact_sensitive(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
