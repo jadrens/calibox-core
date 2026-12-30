@@ -78,9 +78,13 @@ Whether to install the routes that send the traffic of this machine to TUN. Defa
 
 Whether to block IPv4 or IPv6 if `addresses` has no address of that family, so that its traffic does not bypass TUN. Default value is `false`. Requires `auto-route`.
 
+On Windows, it also uses the firewall platform of the system (WFP) to block programs that bind to a physical interface or its address. The routing table does not apply to them, so they would bypass TUN. Only TCP and UDP that other programs on this machine start through an interface with a default route are blocked. The LAN, `route-exclude-address`, DHCP and connections that other hosts open to this machine still work. With `auto-route-lan`, the LAN is blocked too. Other VPN clients may fail to connect, so add their servers to `route-exclude-address`. The rules disappear when the process exits or crashes, and the settings of Windows Firewall stay as they are.
+
 **`auto-route-lan`**: `boolean`
 
-Whether to capture LAN subnets, which are bypassed by default. Default value is `false`. Linux only.
+Whether to capture LAN traffic too. Default value is `false`: the LAN that the host is connected to and other networks in the routing table are excluded automatically. Linux and Windows only.
+
+On Windows, `true` only captures the networks of the interface that has the default route, and follows network changes. Networks of other interfaces, such as those of Hyper-V, WSL and VPNs, stay excluded. The connections of the core are bound to the default interface and could not reach them.
 
 > Warning: Before setting `auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
 
@@ -88,7 +92,7 @@ Whether to capture LAN subnets, which are bypassed by default. Default value is 
 
 Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero. With `auto-route`, `addresses` needs an address of the same family.
 
-`auto-route-lan`, `route-exclude-address` and the `linux.exclude-*` options require `auto-route` or `linux.auto-redirect`. On macOS and Windows, only `auto-route` and `route-exclude-address` are available.
+`auto-route-lan`, `route-exclude-address` and the `linux.exclude-*` options require `auto-route` or `linux.auto-redirect`. On macOS, only `auto-route` and `route-exclude-address` are available. Windows also has `auto-route-lan`.
 
 **`fullcone`**: `boolean`
 
@@ -182,7 +186,7 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 ## Windows Wintun Notes
 
 - Requires Administrator privileges and the official Wintun `0.14.1` `wintun.dll` for the same processor type (amd64 or arm64) placed next to `calibox-core.exe`; its SHA-256 is verified before loading, and `System32`, `PATH`, and the current working directory are never searched.
-- Supports `stack: smoltcp` (default and usually faster on Windows), `mixed`, and `system`, along with `auto-route`, `strict-route`, and `route-exclude-address`. `mixed` and `system` bind only to the TUN address and use a dynamic WFP session (destroyed automatically if the process exits or crashes) to permit only rewritten Wintun packets while blocking direct external or local connections. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned routes from an unclean exit are swept on startup. Without an IPv6 default gateway on the host, IPv6 entries in `route-exclude-address` are skipped with a warning.
+- Supports `stack: smoltcp` (default and usually faster on Windows), `mixed`, and `system`, along with `auto-route`, `auto-route-lan`, `strict-route`, and `route-exclude-address`. `mixed` and `system` bind only to the TUN address and use a dynamic WFP session (destroyed automatically if the process exits or crashes) to permit only rewritten Wintun packets while blocking direct external or local connections. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned routes from an unclean exit are swept on startup. Without an IPv6 default gateway on the host, IPv6 entries in `route-exclude-address` are skipped with a warning.
 - When `dns.enable` or `dns.hijack-dns` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `hijack-dns`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes. See [DNS leaks on Windows](/docs/config/dns/leak/).
 - Pings through a `direct` outbound use `IcmpSendEcho2Ex` / `Icmp6SendEcho2` and do not require Administrator privileges.
 

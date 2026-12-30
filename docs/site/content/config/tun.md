@@ -80,9 +80,13 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 `addresses` 中没有 IPv4 或 IPv6 地址时，是否阻断该协议的流量，防止其绕过 TUN．默认为 `false`．依赖 `auto-route`．
 
+在 Windows 上还会用系统防火墙平台（WFP）阻断绑定物理网卡或其地址的程序，它们不受路由表约束，否则会绕过 TUN．只阻断本机其他程序经带默认路由的网卡主动发起的 TCP 和 UDP．局域网、`route-exclude-address`、DHCP 和外部主动访问本机的连接不受影响，开启 `auto-route-lan` 时局域网也会阻断．其他 VPN 客户端可能因此无法连接，请将其服务器加入 `route-exclude-address`．规则随进程退出或崩溃自动消失，不修改 Windows 防火墙的设置．
+
 **`auto-route-lan`**: `boolean`
 
-是否同时接管局域网直连子网．默认为 `false`，即豁免这些子网．仅支持 Linux．
+是否同时接管局域网流量．默认为 `false`，即自动排除当前直连的局域网，以及路由表中已配置的其他网段．支持 Linux 和 Windows．
+
+在 Windows 上，`true` 只接管默认路由所在网卡的网段，并随网络变化更新．其他网卡（如 Hyper-V、WSL 和 VPN）的网段仍然排除，因为核心的出站连接绑定在默认网卡上，无法到达这些网段．
 
 > 注意：设置 `auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
 
@@ -90,7 +94,7 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 不经过 TUN 的目标 CIDR．默认为 `[]`．条目不能重复，不能为 `/0`，主机位必须为零．使用 `auto-route` 时，`addresses` 中必须有同一地址族的地址．
 
-`auto-route-lan`、`route-exclude-address` 和 `linux.exclude-*` 依赖 `auto-route` 或 `linux.auto-redirect`．macOS 和 Windows 只支持 `auto-route` 和 `route-exclude-address`．
+`auto-route-lan`、`route-exclude-address` 和 `linux.exclude-*` 依赖 `auto-route` 或 `linux.auto-redirect`．macOS 只支持 `auto-route` 和 `route-exclude-address`，Windows 还支持 `auto-route-lan`．
 
 **`fullcone`**: `boolean`
 
@@ -184,7 +188,7 @@ proxy:
 ## Windows Wintun 说明
 
 - 需以管理员权限运行，并将处理器类型相同（amd64 或 arm64）的官方 Wintun `0.14.1` 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
-- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `auto-route`、`strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
+- 支持 `stack: smoltcp`（默认，通常更快）、`mixed` 和 `system`，以及 `auto-route`、`auto-route-lan`、`strict-route` 和 `route-exclude-address`．`mixed` 和 `system` 只监听 TUN 地址，并通过动态 WFP 会话（进程退出或崩溃时自动销毁）仅放行来自 Wintun 的改写流量，阻断外部和本机其他程序直连．路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的路由．主机没有 IPv6 默认网关时，跳过 `route-exclude-address` 中的 IPv6 网段并记录警告．
 - 启用 `dns.enable` 或 `dns.hijack-dns` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `hijack-dns` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．参见 [Windows 上的 DNS 泄漏](/docs/config/dns/leak/)．
 - 经 `direct` 出站的 ping 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 发送，无需管理员权限．
 
