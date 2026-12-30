@@ -1134,23 +1134,38 @@ impl Runtime {
         req: calibox_webapi::PutConfigFileRequest,
     ) -> std::result::Result<calibox_webapi::PutConfigFileResponse, calibox_webapi::ConfigFileError>
     {
+        use calibox_webapi::ConfigFileError;
+        let caller = self
+            .current
+            .read()
+            .upgrade()
+            .filter(|cur| std::ptr::eq(Arc::as_ptr(cur), caller))
+            .ok_or_else(|| {
+                ConfigFileError::Conflict(
+                    "configuration generation was replaced; reload before saving".into(),
+                )
+            })?;
+        // The HTTP server drops the handler when the client disconnects. A separate task still
+        // finishes the write, the reload and, after a failure, the rollback.
+        let runtime = self.clone();
+        tokio::spawn(async move { runtime.write_config_file(caller, req).await })
+            .await
+            .map_err(|_| ConfigFileError::Internal("configuration write task panicked".into()))?
+    }
+
+    async fn write_config_file(
+        self: Arc<Self>,
+        caller: Arc<Engine>,
+        req: calibox_webapi::PutConfigFileRequest,
+    ) -> std::result::Result<calibox_webapi::PutConfigFileResponse, calibox_webapi::ConfigFileError>
+    {
         use calibox_webapi::{ConfigFileError, PutConfigFileResponse, sanitize_error_message};
         let _guard = self.operation.lock().await;
-        if caller.stats.retired.is_cancelled() {
-            return Err(ConfigFileError::Conflict(
-                "configuration generation was replaced; reload before saving".into(),
-            ));
-        }
-        if let Some(cur) = self.current.read().upgrade()
-            && !std::ptr::eq(Arc::as_ptr(&cur), caller)
+        if caller.stats.retired.is_cancelled()
+            || !std::ptr::eq(self.current.read().as_ptr(), Arc::as_ptr(&caller))
         {
             return Err(ConfigFileError::Conflict(
                 "configuration generation was replaced; reload before saving".into(),
-            ));
-        }
-        if req.apply && !std::ptr::eq(self.current.read().as_ptr(), caller) {
-            return Err(ConfigFileError::Internal(
-                "reload supervisor is not attached to active generation".into(),
             ));
         }
         let runtime = self.clone();

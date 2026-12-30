@@ -5383,10 +5383,49 @@ mod config_file_manage_tests {
                 .contains("restored previous configuration file"),
             "unexpected reload failure message: {reload_err_body}"
         );
-        drop(occupied);
         wait_for_api(&client, api_addr, secret).await;
         assert_eq!(std::fs::read_to_string(&cfg_path)?, v3_yaml);
         assert_eq!(std::fs::read_to_string(&bak_path)?, v2_yaml);
+
+        // A client that disconnects right after the write does not leave the failing file behind.
+        let mut requests = tokio::task::JoinSet::new();
+        requests.spawn({
+            let (client, body) = (
+                client.clone(),
+                json!({ "content": conflict_port_yaml, "revision": rev3, "apply": true }),
+            );
+            async move {
+                let path = "/config/file";
+                send_api(
+                    &client,
+                    api_addr,
+                    Method::PUT,
+                    path,
+                    Some(secret),
+                    Some(body),
+                )
+                .await
+            }
+        });
+        let mut written = false;
+        for _ in 0..5000 {
+            if std::fs::read_to_string(&cfg_path)? == conflict_port_yaml {
+                written = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        requests.shutdown().await;
+        assert!(written, "the file was never written");
+        for _ in 0..200 {
+            if std::fs::read_to_string(&cfg_path)? == v3_yaml {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&cfg_path)?, v3_yaml);
+        drop(occupied);
+        wait_for_api(&client, api_addr, secret).await;
 
         // Concurrent PUT requests with the same revision serialize cleanly: one succeeds (200), one gets 409.
         let c_a = format!("{v3_yaml}# concurrent-a\n");
