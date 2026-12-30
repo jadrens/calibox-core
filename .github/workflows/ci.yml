@@ -76,10 +76,10 @@ jobs:
             echo "$files"
             changed() { grep -qE "$1" <<< "$files"; }
             if changed '^\.github/workflows/ci\.yml$'; then rust=true dashboard=true docs=true; fi
-            if changed '^dashboard/'; then dashboard=true; fi
+            if changed '^client-dashboard/'; then dashboard=true; fi
             if changed '^docs/'; then docs=true; fi
             # The complete example is documentation, but the core checks it.
-            if changed '^docs/site/public/examples/' || grep -qvE '^(docs|dashboard|\.github)/|\.md$|^$' <<< "$files"; then rust=true; fi
+            if changed '^docs/site/public/examples/' || grep -qvE '^(docs|client-dashboard|\.github)/|\.md$|^$' <<< "$files"; then rust=true; fi
           fi
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             # The jobs that ran and passed, from successful runs of this commit. Skipped jobs do not count.
@@ -452,7 +452,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: dashboard
+        working-directory: client-dashboard
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -478,8 +478,8 @@ jobs:
           ' coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: dashboard-lcov
-          path: dashboard/coverage/lcov.info
+          name: client-dashboard-lcov
+          path: client-dashboard/coverage/lcov.info
       - run: bun run build
       - run: bun run build:demo
 

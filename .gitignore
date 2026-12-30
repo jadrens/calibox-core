@@ -27,10 +27,10 @@
 /docs/site/next-env.d.ts
 /docs/site/AGENTS.md
 /docs/site/CLAUDE.md
-/dashboard/node_modules
-/dashboard/public
-/dashboard/pkg
-/dashboard/public.zip
+/client-dashboard/node_modules
+/client-dashboard/public
+/client-dashboard/pkg
+/client-dashboard/public.zip
 __pycache__/
 *.db
 *.db-shm

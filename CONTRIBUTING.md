@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | --- | --- |
 | `src/` | 引擎、热重载、命令行入口、Android 接口 |
 | `crates/` | 各协议、路由、DNS、TUN 等独立模块 |
-| `dashboard/` | [Web 控制面板](dashboard/README.md) |
+| `client-dashboard/` | [Web 控制面板](client-dashboard/README.md) |
 | `docs/site/` | [文档网站](docs/site/README.md) |
 | `tests/interop/` | 互通测试和性能测试脚本 |
 
@@ -56,7 +56,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | --- | --- |
 | `src/` | Engine, hot reload, command line, Android interface |
 | `crates/` | Modules for protocols, routing, DNS, TUN and more |
-| `dashboard/` | [Web dashboard](dashboard/README.md) |
+| `client-dashboard/` | [Web dashboard](client-dashboard/README.md) |
 | `docs/site/` | [Documentation site](docs/site/README.md) |
 | `tests/interop/` | Interoperability tests and benchmarks |
 
