@@ -1,8 +1,7 @@
 name: CI
 
-# main and dev run everything. Other branches run what they changed compared to dev.
-# A push skips what already passed for the same commit, and what main is testing at that commit.
-# Only main saves build caches. The other branches start from them.
+# Feature pushes select affected jobs. dev fills gaps after identical-tree merges.
+# main and dev save Rust caches. Manual full runs always bypass selection.
 # Run a test many times on a runner to look for random failures:
 #   gh workflow run ci.yml --ref <branch> -f repeat=<test name> -f package=calibox-dns
 on:
@@ -48,56 +47,25 @@ jobs:
       actions: read
       contents: read
     outputs:
-      rust: ${{ steps.diff.outputs.rust }}
-      dashboard: ${{ steps.diff.outputs.dashboard }}
-      docs: ${{ steps.diff.outputs.docs }}
+      jobs: ${{ steps.diff.outputs.jobs }}
+      tests: ${{ steps.diff.outputs.tests }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - run: python3 tools/test_ci_plan.py
       - id: diff
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           REPEAT: ${{ inputs.repeat }}
-          ALL: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == 'main' || github.ref_name == 'dev' }}
-        run: |
-          rust=false dashboard=false docs=false
-          if [ -n "$REPEAT" ]; then
-            :
-          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != main ] && [ "$(git rev-parse origin/main)" = "$GITHUB_SHA" ]; then
-            echo "main tests this commit"
-          elif [ "$ALL" = true ]; then
-            rust=true dashboard=true docs=true
-          else
-            files=$(git diff --name-only origin/dev...HEAD)
-            echo "$files"
-            changed() { grep -qE "$1" <<< "$files"; }
-            if changed '^\.github/workflows/ci\.yml$'; then rust=true dashboard=true docs=true; fi
-            if changed '^client-dashboard/'; then dashboard=true; fi
-            if changed '^docs/'; then docs=true; fi
-            # The complete example is documentation, but the core checks it.
-            if changed '^docs/site/public/examples/' || grep -qvE '^(docs|client-dashboard|\.github)/|\.md$|^$' <<< "$files"; then rust=true; fi
-          fi
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            # The jobs that ran and passed, from successful runs of this commit. Skipped jobs do not count.
-            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[].id' |
-              while read -r run; do
-                gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | .name'
-              done) || passed=
-            ran() { grep -qxF "$1" <<< "$passed"; }
-            if ran dashboard; then dashboard=false; fi
-            if ran docs; then docs=false; fi
-            # main still runs when dependencies change, to save new build caches.
-            if ran 'test (core)' && { [ "$GITHUB_REF_NAME" != main ] || git diff --quiet "$BEFORE" HEAD -- Cargo.lock; }; then rust=false; fi
-          fi
-          printf '%s\n' "rust=$rust" "dashboard=$dashboard" "docs=$docs" | tee -a "$GITHUB_OUTPUT"
+        run: python3 tools/ci_plan.py
 
   format:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'format')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -111,7 +79,7 @@ jobs:
   # Builds that no test covers: benches, examples and the optional feature.
   check:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'check')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -122,7 +90,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: All targets
         run: cargo check --workspace --all-targets --locked
       - name: Flight recorder
@@ -131,7 +99,7 @@ jobs:
   # The core of the Android app.
   android:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'android')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -144,7 +112,7 @@ jobs:
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: Check
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -158,7 +126,7 @@ jobs:
   # Native Windows MSVC build, cross-platform tests, and example check.
   windows:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'windows')
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -173,7 +141,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: Check
         run: cargo check --bin calibox-core --features tsubasa,flight-recorder --locked
       - name: Test
@@ -218,24 +186,14 @@ jobs:
   # Every test counts. Fix a test that fails at random instead of repeating or skipping it.
   test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.tests != '[]'
     name: test (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: core, packages: '-p calibox-core --features tsubasa' }
-          # The packages with the slowest tests get their own jobs, and `crates` runs all the others.
-          - { name: hy2, packages: '-p calibox-hy2' }
-          - { name: dirtls, packages: '-p calibox-dirtls' }
-          - name: crates
-            packages: >-
-              --workspace --exclude calibox-core --exclude calibox-hy2
-              --exclude calibox-dirtls --exclude calibox-adtp
-          # Tests in `tests/` that measure timing, so they run one by one.
-          - { name: adtp, packages: '-p calibox-adtp', serial: true }
+        include: ${{ fromJSON(needs.changes.outputs.tests) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -245,7 +203,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.name }}
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       # The ICMP tests open unprivileged ping sockets, which the runner image disables.
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
@@ -297,7 +255,7 @@ jobs:
   # Ignored tests that need root and their own network: TUN routes, nftables, TPROXY, TCP congestion control and eBPF.
   netns:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'netns')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -308,7 +266,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: Preload network and nf_tables kernel modules
         run: |
           for mod in tun veth nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_tproxy nft_socket nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
@@ -342,7 +300,7 @@ jobs:
   # sing-box, Hysteria 2, and shadowsocks-rust binaries (both directions).
   interop:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'interop')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -353,7 +311,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref_name == 'main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: Ensure Python cryptography
         run: |
           python3 -c "import cryptography" 2>/dev/null || {
@@ -447,7 +405,7 @@ jobs:
 
   dashboard:
     needs: changes
-    if: needs.changes.outputs.dashboard == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'dashboard')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -486,7 +444,7 @@ jobs:
   docs:
     needs: changes
     # Deploy Docs builds main.
-    if: needs.changes.outputs.docs == 'true' && github.ref_name != 'main'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'docs') && github.ref_name != 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
