@@ -27,6 +27,7 @@ const MAX_PAYLOAD_BYTES: usize = 1024;
 const MAX_FIELD_BYTES: usize = 256;
 const MEMORY_INTERVAL: Duration = Duration::from_secs(1);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 const ALLOWED_FIELDS: &[&str] = &[
     "addr",
@@ -737,7 +738,10 @@ fn handle_logs(
                 return resp;
             }
             let stop = expired(app.lifetime());
-            upgrade.on_upgrade(move |socket| async move {
+            upgrade
+                .max_message_size(WS_MAX_MESSAGE_BYTES)
+                .max_frame_size(WS_MAX_MESSAGE_BYTES)
+                .on_upgrade(move |socket| async move {
                 tokio::select! { _ = stop => (), _ = serve_logs_ws(socket, hub, min_level) => () }
             })
         }
@@ -767,9 +771,12 @@ fn handle_memory(
                 return resp;
             }
             let stop = expired(app.lifetime());
-            upgrade.on_upgrade(move |socket| async move {
-                tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
-            })
+            upgrade
+                .max_message_size(WS_MAX_MESSAGE_BYTES)
+                .max_frame_size(WS_MAX_MESSAGE_BYTES)
+                .on_upgrade(move |socket| async move {
+                    tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
+                })
         }
         Err(rejection) => {
             if let Err(resp) = app.authorize(headers, None) {
