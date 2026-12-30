@@ -118,7 +118,7 @@ calibox-core convert -o config.yaml clash.yaml
 
 运行内核后，打开在线面板 <https://cbox.calico.moe>，填入 API 地址（例如 `http://127.0.0.1:19090`）和密钥。使用在线面板前，必须在配置中设置 `api.secret`。
 
-也可以[自己构建面板](dashboard/README.md)，由内核在 `/ui/` 提供。
+也可以[自己构建面板](client-dashboard/README.md)，由内核在 `/ui/` 提供。
 
 ## 性能
 

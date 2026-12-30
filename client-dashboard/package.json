@@ -1,5 +1,5 @@
 {
-  "name": "calibox-dashboard",
+  "name": "calibox-client-dashboard",
   "version": "0.1.0",
   "description": "Web dashboard for calibox-core",
   "author": "Calibox",
