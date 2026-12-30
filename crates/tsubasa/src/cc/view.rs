@@ -49,6 +49,15 @@ pub struct View {
     pub keep: Duration,
 }
 
+/// The delivered total past which nothing sent so far is still to come. The peer
+/// states `delivered` and may state any number.
+fn reach(delivered: u64, inflight: u64, waiting: u64) -> u64 {
+    delivered
+        .saturating_add(inflight)
+        .saturating_add(waiting)
+        .saturating_add(1)
+}
+
 impl Estimator {
     /// Returns a snapshot of the path's current state.
     pub fn view(&self) -> View {
@@ -114,7 +123,7 @@ impl Estimator {
             if held || queued || g.rate.min_rtt.is_zero() {
                 g.limited_until = 0;
             } else {
-                g.limited_until = g.limited_until.max(last_bytes + inflight + 1);
+                g.limited_until = g.limited_until.max(reach(last_bytes, inflight, 0));
             }
             return g.limited_until > 0;
         }
@@ -122,15 +131,15 @@ impl Estimator {
         let waiting_u = waiting as usize;
         g.rate.cr_check(now, waiting_u);
         let bw = g.rate.bw.get();
-        let bdp = g.rate.bdp() as u64;
+        let bdp = g.rate.bdp().saturating_add(g.rate.unheard()) as u64;
         let cwnd = g.rate.cwnd();
         let mss = g.rate.mss;
-        if (bw > 0.0 && inflight + (waiting_u as u64) < bdp)
+        if (bw > 0.0 && inflight.saturating_add(waiting_u as u64) < bdp)
             || (bw == 0.0 && waiting_u < mss && (inflight as usize) < cwnd)
         {
             g.limited_until = g
                 .limited_until
-                .max(last_bytes + inflight + waiting_u as u64 + 1);
+                .max(reach(last_bytes, inflight, waiting_u as u64));
         }
         g.limited_until > 0
     }
@@ -151,7 +160,7 @@ impl Estimator {
     /// Records that the sender had room to send and nothing to send.
     pub fn dry(&self) {
         let mut g = self.inner.lock();
-        g.limited_until = g.last.bytes + g.sum.saturating_sub(g.ack_sum) + 1;
+        g.limited_until = reach(g.last.bytes, g.sum.saturating_sub(g.ack_sum), 0);
     }
 
     /// Returns what this path has measured for a subsequent session to resume

@@ -19,6 +19,7 @@ pub mod obfs;
 pub mod pathmemory;
 pub mod ports;
 pub mod pq;
+pub mod sites;
 pub mod sizing;
 pub mod stream;
 pub mod subscribe;
@@ -538,15 +539,20 @@ pub fn from_link_config(cfg: &subscribe::LinkConfig) -> Result<Proxy> {
         Some(raw) if !raw.trim().is_empty() => raw.parse::<sizing::Policy>()?,
         _ => sizing::Policy::Auto,
     };
+    // Where a link names ports the session goes to those and to no other.
+    let port = match cfg.ports.first() {
+        Some(&first) if !cfg.ports.contains(&cfg.port) => first,
+        _ => cfg.port,
+    };
     let mut servers = Vec::new();
     for &p in &cfg.ports {
-        if p != cfg.port && p != 0 {
+        if p != port && p != 0 {
             servers.push(link::format_host_port(&cfg.host, p));
         }
     }
     let proxy = Proxy {
         server: cfg.host.clone(),
-        port: cfg.port,
+        port,
         servers,
         password: cfg.password.clone(),
         transport,

@@ -50,7 +50,7 @@ inbounds:
     # tail-repair: true                         # Proactive stripe tail repair. Default: true
     # stream-window: 8388608                    # Per-stream receive window in bytes (0 = 8 MiB)
     # conn-window: 33554432                     # Connection receive window in bytes (0 = 32 MiB)
-    # send-buffer: 8388608                      # Per-stream send buffer in bytes (0 = 8 MiB)
+    # send-buffer: 8388608                      # Send buffer in bytes, shared by all streams of a connection (0 = 8 MiB)
     # max-streams: 1024                         # Max concurrent streams (0 = 1024)
     # max-rate: '500Mbps'                       # Shared outbound stream pacing cap (e.g. 100M, 1Gbps)
     # idle-timeout: 120                         # Stream idle timeout in seconds. Default: 120
@@ -139,7 +139,7 @@ Whether proactive forward-erasure repair packets are sent at the end of stripes.
 
 **`stream-window` / `conn-window` / `send-buffer` / `max-streams`**: `integer`
 
-Per-stream receive window (default `8 MiB`), connection receive window (default `32 MiB`), per-stream send buffer (default `8 MiB`), and max concurrent streams (default `1024`). `0` or omitted keeps the defaults.
+Per-stream receive window (default `8 MiB`), connection receive window (default `32 MiB`), send buffer shared by all streams of a connection (default `8 MiB`), and max concurrent streams (default `1024`). `0` or omitted keeps the defaults.
 
 **`max-rate`**: `string`
 

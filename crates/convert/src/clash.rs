@@ -888,6 +888,7 @@ fn convert_tsubasa_proxy(name: &str, src: &Map<String, Value>) -> Option<Map<Str
     for key in [
         "server",
         "port",
+        "servers",
         "password",
         "transport",
         "obfs",

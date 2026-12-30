@@ -1192,6 +1192,7 @@ fn share_links() {
          ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@s.test:8388#ss2022\n\
          ss://YWVzLTEyOC1nY206cHdAcy50ZXN0OjgzODg=#legacy\n\
          tsubasa://pw@t.test:443?look=quic&sni=c.test#tsu\n\
+         tsubasa://pw@t.test:443?look=quic&ports=8443,9000-9001#tsu-ports\n\
          trojan://pw@t.test:443#no\n\
          vless://{id}@g.test:443?type=grpc#grpc\n\
          vless://{id}@g.test:0#port\n"
@@ -1210,7 +1211,8 @@ fn share_links() {
             "sip002",
             "ss2022",
             "legacy",
-            "tsu"
+            "tsu",
+            "tsu-ports"
         ]
     );
     let reality = node(&c, "outbounds", "R 香港");
@@ -1247,6 +1249,10 @@ fn share_links() {
     assert_eq!(node(&c, "outbounds", "ss2022")["type"], "ss2022");
     assert_eq!(node(&c, "outbounds", "legacy")["server"], "s.test");
     assert_eq!(node(&c, "outbounds", "tsu")["pq"], false);
+    let ports = node(&c, "outbounds", "tsu-ports");
+    assert_eq!(ports["port"], 8443);
+    assert_eq!(ports["servers"], json!(["t.test:9000", "t.test:9001"]));
+    assert!(ports.get("look-name").is_none());
     assert!(warned(&c, "does not support trojan"));
     assert!(warned(&c, "unsupported VLESS network grpc"));
     assert!(warned(&c, "invalid port"));

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
 use parking_lot::{Mutex, RwLock};
+use rand::RngCore;
+use rand::rngs::OsRng;
 
 use crate::cc::{Ack, Estimator};
-use crate::crypto::{CAP_PQ, DATA_OVERHEAD, MAX_PATHS, Session, parse_counter};
+use crate::crypto::{CAP_BRIEF, CAP_PQ, DATA_OVERHEAD, MAX_PATHS, Session, parse_counter};
 use crate::fec::{self, Repair, SYM_LEN_HDR};
 use crate::mimic::{RECORD_OVERHEAD, RecordShaper, ShortHeader};
 use crate::obfs::{OVERHEAD as OBFS_OVERHEAD, Obfuscator};
@@ -58,6 +60,8 @@ pub const PROBE_HDR: usize = 7;
 pub const FIELD_REPORT: u8 = 0x01;
 /// Field tag: list of seen declaration `(tag u8, version u16 BE)` tuples.
 pub const FIELD_SEEN: u8 = 0x02;
+/// Field tag: a reception report with the last bytes of each number (`CAP_BRIEF`).
+pub const FIELD_BRIEF: u8 = 0x05;
 /// Lowest declaration field tag (`0x10..=0x19` are all versioned declarations).
 pub const FIELD_DECL_LO: u8 = 0x10;
 /// Highest declaration field tag.
@@ -81,6 +85,8 @@ pub const CARRY_FEW: u8 = 0x40;
 pub const ACK_LEN: usize = 37;
 /// Wire bytes needed for one `FIELD_REPORT` TLV: `tag(1) + len(1) + ACK_LEN(37)`.
 const REPORT_TLV_LEN: usize = 2 + ACK_LEN;
+/// Value length of a `FIELD_BRIEF`.
+pub const BRIEF_LEN: usize = 17;
 /// Wire bytes needed for one `FIELD_REPORTS_WANTED` declaration TLV: `tag(1) + len(1) + ver(2) + interval(4)`.
 const REPORTS_WANTED_TLV_LEN: usize = 2 + 6;
 /// Wire bytes needed for one `FIELD_SIZES` declaration TLV: `tag(1) + len(1) + ver(2) + lo(2) + hi(2) + largest(2)`.
@@ -106,6 +112,10 @@ const REPORT_PACKETS: u64 = 16;
 const WANT_REPORTS_US: u32 = 25_000;
 /// Version stamped on our outgoing `FIELD_REPORTS_WANTED` declaration.
 const WANT_REPORTS_VER: u16 = 1;
+/// Under the QUIC look a server's first datagrams of a flow are as short as a
+/// browser's: this many of [`LOOK_LONG`] bytes and more, and up to as many again.
+const LOOK_GROWS_AFTER: u32 = 90;
+const LOOK_LONG: usize = 1000;
 
 /// Callback invoked when a peer `FIELD_REPORT` has been applied to a path estimator.
 pub type ReportCallback = Arc<dyn Fn() + Send + Sync>;
@@ -229,6 +239,17 @@ struct PathState {
     estimator: Arc<Estimator>,
     rx: Mutex<RxState>,
     active: AtomicBool,
+    /// How many more datagrams of this path's flow are to be short ([`Link::grows_from`]).
+    young: AtomicU32,
+}
+
+/// What tells the rest of the numbers of a [`FIELD_BRIEF`].
+#[derive(Default)]
+struct BriefState {
+    /// The peer's clock as it last said it, and when that was.
+    clock: Option<(u64, Instant)>,
+    missing: [u64; MAX_PATHS],
+    reached: [u64; MAX_PATHS],
 }
 
 struct Declarations {
@@ -250,6 +271,13 @@ impl Declarations {
             self.seen_queue.push_back((tag, ver));
         }
     }
+}
+
+/// The number nearest to `by` whose last `bits` bits are those of `low`.
+fn nearest(by: u64, low: u64, bits: u32) -> u64 {
+    let half = 1u64 << (bits - 1);
+    let from = by.wrapping_sub(half);
+    from.wrapping_add(low.wrapping_sub(from) & (2 * half - 1))
 }
 
 fn is_newer_ver(ver: u16, prev: Option<u16>) -> bool {
@@ -292,6 +320,11 @@ pub struct Link {
     apart_path: AtomicI32,
     /// Whether traffic should use `apart_path` exclusively (`CarryAlone`).
     alone: AtomicBool,
+    brief: Mutex<BriefState>,
+    /// Longest datagram under the QUIC look (`0` = no limit), and whether that is
+    /// for good and not only for the first of a flow.
+    look_most: AtomicUsize,
+    look_always: AtomicBool,
 }
 
 impl Link {
@@ -341,6 +374,7 @@ impl Link {
                     unanswered_since: None,
                 }),
                 active: AtomicBool::new(i == 0),
+                young: AtomicU32::new(0),
             });
         }
 
@@ -372,7 +406,46 @@ impl Link {
             greet_mask: AtomicU32::new(0),
             apart_path: AtomicI32::new(0),
             alone: AtomicBool::new(false),
+            brief: Mutex::new(BriefState::default()),
+            look_most: AtomicUsize::new(0),
+            look_always: AtomicBool::new(false),
         }
+    }
+
+    /// Under the QUIC look, sends no datagram longer than `most` bytes, as a browser does.
+    pub fn never_longer(&self, most: usize) {
+        self.look_always.store(true, Ordering::Release);
+        self.look_most.store(most, Ordering::Release);
+    }
+
+    /// Under the QUIC look, begins each flow with a hundred or so datagrams of at most
+    /// `most` bytes, as a site that finds out how long they may be.
+    pub fn grows_from(&self, most: usize) {
+        self.look_most.store(most, Ordering::Release);
+        self.flow_begins(0);
+    }
+
+    /// `path` goes on by another flow from now on.
+    pub fn flow_begins(&self, path: u8) {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        let n = LOOK_GROWS_AFTER + OsRng.next_u32() % LOOK_GROWS_AFTER;
+        self.paths[idx].young.store(n, Ordering::Release);
+    }
+
+    /// The longest datagram that may go on a path now, of `max_wire` that it takes.
+    fn wire_limit(&self, path_idx: usize, max_wire: usize) -> usize {
+        let most = self.look_most.load(Ordering::Acquire);
+        if most == 0
+            || !matches!(
+                *self.path_shapers[path_idx].read(),
+                WireShaper::QuicShort(_)
+            )
+            || (!self.look_always.load(Ordering::Acquire)
+                && self.paths[path_idx].young.load(Ordering::Acquire) == 0)
+        {
+            return max_wire;
+        }
+        max_wire.min(most)
     }
 
     pub fn session(&self) -> &Arc<Session> {
@@ -512,6 +585,12 @@ impl Link {
     pub fn is_path_active(&self, path: u8) -> bool {
         let idx = (path as usize).min(MAX_PATHS - 1);
         self.paths[idx].active.load(Ordering::Acquire)
+    }
+
+    /// Since when nothing was heard of what went on `path`; `None` if something was.
+    pub fn quiet_since(&self, path: u8) -> Option<Instant> {
+        let idx = (path as usize).min(MAX_PATHS - 1);
+        self.paths[idx].rx.lock().unanswered_since
     }
 
     /// Reports whether traffic sent on `path` has gone unanswered for at least `threshold`.
@@ -683,7 +762,9 @@ impl Link {
     /// Maximum stream-layer packet size that fits inside one UDP datagram with room for fields.
     pub fn max_stream_payload(&self) -> usize {
         let max_wire = self.sizing.lock().effective_max_wire();
-        max_wire.saturating_sub(self.stream_overhead() + FIELDS_RESERVE)
+        let path_idx = (self.active_path() as usize).min(MAX_PATHS - 1);
+        self.wire_limit(path_idx, max_wire)
+            .saturating_sub(self.stream_overhead() + FIELDS_RESERVE)
     }
 
     /// Seals one `FRAME_STREAM` packet on the currently preferred active path.
@@ -1130,19 +1211,13 @@ impl Link {
                         let bytes = u64::from_be_bytes(val[17..25].try_into().unwrap());
                         let recv_at_us = u64::from_be_bytes(val[25..33].try_into().unwrap());
                         let hold_us = u32::from_be_bytes(val[33..37].try_into().unwrap());
-                        let (_, _, number) = parse_counter(ack_ctr);
-                        self.paths[rep_path].estimator.on_ack(
-                            Ack {
-                                ctr: ack_ctr,
-                                number,
-                                packets,
-                                bytes,
-                                recv_at: Duration::from_micros(recv_at_us),
-                                hold: Duration::from_micros(hold_us as u64),
-                            },
-                            now,
+                        self.on_peer_report(
+                            rep_path, ack_ctr, packets, bytes, recv_at_us, hold_us, now,
                         );
                         got_report = true;
+                    }
+                    FIELD_BRIEF if val.len() >= BRIEF_LEN => {
+                        got_report |= self.on_brief_report(val, now);
                     }
                     FIELD_SEEN => {
                         let mut s = val;
@@ -1273,6 +1348,73 @@ impl Link {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn on_peer_report(
+        &self,
+        path: usize,
+        ctr: u64,
+        packets: u64,
+        bytes: u64,
+        recv_at_us: u64,
+        hold_us: u32,
+        now: Instant,
+    ) {
+        let (_, _, number) = parse_counter(ctr);
+        self.paths[path].estimator.on_ack(
+            Ack {
+                ctr,
+                number,
+                packets,
+                bytes,
+                recv_at: Duration::from_micros(recv_at_us),
+                hold: Duration::from_micros(u64::from(hold_us)),
+            },
+            now,
+        );
+    }
+
+    /// Takes a report in its short form: the counter's rest is known by what went on
+    /// the path, that of the packets by how many were missing by the report before,
+    /// of the bytes by that report, and of the peer's clock by the time since.
+    fn on_brief_report(&self, val: &[u8], now: Instant) -> bool {
+        let u24 = |i: usize| u32::from_be_bytes([0, val[i], val[i + 1], val[i + 2]]);
+        let path = val[0] as usize;
+        if path >= MAX_PATHS {
+            return false;
+        }
+        let Some(ctr) = self.session.sent_counter(path as u8, u24(1)) else {
+            return false;
+        };
+        let (_, _, number) = parse_counter(ctr);
+        let bytes_low = u32::from_be_bytes([val[7], val[8], val[9], val[10]]);
+        // At its most it is for longer than it can say, and nothing is measured by it.
+        let hold = match u24(14) {
+            0xff_ffff => u32::MAX,
+            hold => hold,
+        };
+        let (packets, bytes, recv_at) = {
+            let mut b = self.brief.lock();
+            let packets = nearest(number.wrapping_sub(b.missing[path]), u24(4).into(), 24);
+            let bytes = nearest(b.reached[path], bytes_low.into(), 32);
+            b.missing[path] = number.wrapping_sub(packets);
+            b.reached[path] = b.reached[path].max(bytes);
+            // Where the peer's zero is does not matter.
+            let (said, at) = b.clock.unwrap_or((1 << 32, now));
+            let then = said.saturating_add(now.saturating_duration_since(at).as_micros() as u64);
+            if hold == u32::MAX {
+                b.clock.get_or_insert((said, at));
+                (packets, bytes, nearest(then, u24(11).into(), 24))
+            } else {
+                let held = u64::from(hold);
+                let recv_at = nearest(then.wrapping_sub(held), u24(11).into(), 24);
+                b.clock = Some((recv_at.wrapping_add(held), now));
+                (packets, bytes, recv_at)
+            }
+        };
+        self.on_peer_report(path, ctr, packets, bytes, recv_at, hold, now);
+        true
+    }
+
     fn effective_report_interval(&self) -> Duration {
         let peer_ns = self.peer_report_every_ns.load(Ordering::Acquire);
         if peer_ns > 0 {
@@ -1285,7 +1427,9 @@ impl Link {
     fn room_behind_on(&self, path_idx: usize, plain_len: usize) -> usize {
         let params = *self.sizing.lock();
         let overhead = self.path_overhead(path_idx);
-        let mut room = params.max_wire.saturating_sub(overhead + plain_len + 2);
+        let mut room = self
+            .wire_limit(path_idx, params.max_wire)
+            .saturating_sub(overhead + plain_len + 2);
         if params.win.is_active() && overhead + plain_len < params.win.lo {
             room = room.min(params.win.lo.saturating_sub(overhead + plain_len + 3));
         }
@@ -1405,7 +1549,9 @@ impl Link {
         }
 
         // 5. Attach FIELD_REPORT if owed (or periodically due on outgoing traffic).
-        if appended + REPORT_TLV_LEN <= room {
+        let brief = self.session.has_cap(CAP_BRIEF);
+        let report_len = if brief { 2 + BRIEF_LEN } else { REPORT_TLV_LEN };
+        if appended + report_len <= room {
             let interval = self.effective_report_interval();
             let mut chosen: Option<(u8, u64, u64, u64, u64, u32)> = None;
             let check_path = |idx: usize| -> Option<(u8, u64, u64, u64, u64, u32)> {
@@ -1448,15 +1594,26 @@ impl Link {
 
             if let Some((rep_path, ctr, packets, bytes, recv_at_us, hold_us)) = chosen {
                 ensure_started(plain, &mut fields_start);
-                plain.push(FIELD_REPORT);
-                plain.push(ACK_LEN as u8);
-                plain.push(rep_path);
-                plain.extend_from_slice(&ctr.to_be_bytes());
-                plain.extend_from_slice(&packets.to_be_bytes());
-                plain.extend_from_slice(&bytes.to_be_bytes());
-                plain.extend_from_slice(&recv_at_us.to_be_bytes());
-                plain.extend_from_slice(&hold_us.to_be_bytes());
-                appended += REPORT_TLV_LEN;
+                if brief {
+                    plain.push(FIELD_BRIEF);
+                    plain.push(BRIEF_LEN as u8);
+                    plain.push(rep_path);
+                    plain.extend_from_slice(&ctr.to_be_bytes()[5..]);
+                    plain.extend_from_slice(&packets.to_be_bytes()[5..]);
+                    plain.extend_from_slice(&bytes.to_be_bytes()[4..]);
+                    plain.extend_from_slice(&recv_at_us.to_be_bytes()[5..]);
+                    plain.extend_from_slice(&hold_us.min(0xff_ffff).to_be_bytes()[1..]);
+                } else {
+                    plain.push(FIELD_REPORT);
+                    plain.push(ACK_LEN as u8);
+                    plain.push(rep_path);
+                    plain.extend_from_slice(&ctr.to_be_bytes());
+                    plain.extend_from_slice(&packets.to_be_bytes());
+                    plain.extend_from_slice(&bytes.to_be_bytes());
+                    plain.extend_from_slice(&recv_at_us.to_be_bytes());
+                    plain.extend_from_slice(&hold_us.to_be_bytes());
+                }
+                appended += report_len;
             }
         }
 
@@ -1478,6 +1635,11 @@ impl Link {
             if rx.unanswered_since.is_none() {
                 rx.unanswered_since = Some(now);
             }
+        }
+        if wire.len() >= LOOK_LONG {
+            let _ = self.paths[idx]
+                .young
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         }
         self.paths[idx]
             .estimator
@@ -2045,5 +2207,99 @@ mod tests {
                 wire_size: 900
             }
         ));
+    }
+
+    #[test]
+    fn short_reports_say_what_long_ones_do() {
+        let (client, server) = make_pair_with_caps(false, CAP_STREAM | CAP_BRIEF);
+        let mut now = Instant::now();
+        let mut arrived = 0u64;
+        for n in 0..400u32 {
+            now += Duration::from_millis(1);
+            let wire = client.seal_stream(7, &[1; 900], false, now).unwrap();
+            if n % 10 == 3 {
+                continue; // lost
+            }
+            arrived += 1;
+            let seen = server
+                .open_packet(&wire, now + Duration::from_millis(20))
+                .unwrap();
+            assert!(matches!(seen, LinkEvent::Stream { .. }));
+            if n % 16 == 0 {
+                server.report_now(false);
+                let held = now + Duration::from_millis(23);
+                let report = server.seal_report_on(0, held).unwrap().unwrap();
+                assert!(report.len() < DATA_OVERHEAD + 1 + REPORT_TLV_LEN + 2);
+                let back = held + Duration::from_millis(17);
+                client.open_packet(&report, back).unwrap();
+                let est = client.path_estimator(0);
+                assert_eq!(est.last_rtt(), Duration::from_millis(37));
+                assert_eq!(est.view().delivered, server.total_rx_bytes());
+            }
+        }
+        assert_eq!(server.path_rx_packets(0), arrived);
+        let (loss, known) = client.path_estimator(0).loss();
+        assert!(known && (0.08..0.12).contains(&loss), "{loss}");
+    }
+
+    #[test]
+    fn numbers_are_told_by_their_last_bytes() {
+        for by in [0u64, 5, 1 << 24, (1 << 40) + 3, u64::MAX - 9] {
+            for off in [-(1i64 << 22), -1, 0, 1, 1 << 22] {
+                let n = by.wrapping_add_signed(off);
+                assert_eq!(nearest(by, n & 0xff_ffff, 24), n);
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_of_any_numbers_harms_nothing() {
+        let (client, _) = make_pair(false);
+        let now = Instant::now();
+        for _ in 0..3 {
+            client.seal_stream(7, &[1; 900], false, now).unwrap();
+        }
+        let at = now + Duration::from_millis(30);
+        for n in [1, u64::MAX / 2, u64::MAX] {
+            for ctr in [0, 1, u64::MAX] {
+                client.on_peer_report(0, ctr, n, n, n, 0, at);
+                client.on_peer_report(0, ctr, n, n, n, u32::MAX, at);
+                let est = client.steady();
+                est.offer(1 << 20, at);
+                est.offer(-1, at);
+                est.dry();
+                assert!(est.view().window > 0);
+                client.seal_stream(7, &[1; 900], false, at).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn datagrams_under_the_quic_look_are_as_long_as_those_of_a_browser() {
+        let (client, server) = make_pair(false);
+        let psk = Psk::from_raw([0x42; 32]);
+        let now = Instant::now();
+        let longest = |link: &Link| {
+            let pkt = vec![0; link.max_stream_payload()];
+            link.seal_stream(7, &pkt, false, now).unwrap().len()
+        };
+        client.set_path_shaper(
+            0,
+            WireShaper::QuicShort(Arc::new(ShortHeader::new(&psk, true))),
+        );
+        server.set_path_shaper(
+            0,
+            WireShaper::QuicShort(Arc::new(ShortHeader::new(&psk, false))),
+        );
+        client.never_longer(1250);
+        server.grows_from(1250);
+        for _ in 0..400 {
+            assert!((1150..=1250).contains(&longest(&client)));
+        }
+        let short = (0..400).take_while(|_| longest(&server) <= 1250).count();
+        assert!((90..180).contains(&short), "{short}");
+        assert!(longest(&server) > 1250);
+        server.flow_begins(0);
+        assert!(longest(&server) <= 1250);
     }
 }
