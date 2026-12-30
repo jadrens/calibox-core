@@ -641,9 +641,10 @@ fn ftcp_tun_server_takes_both_families() {
                     pools.push(pool);
                 }
             }
+            // Once a client is gone, its kernel answers late packets with a RST.
+            assert_clean_ftcp_of_both_families(&wire);
         },
     );
-    assert_clean_ftcp_of_both_families(&wire);
 }
 
 #[test]
