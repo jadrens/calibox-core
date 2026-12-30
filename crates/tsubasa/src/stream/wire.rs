@@ -131,7 +131,7 @@ impl<'a> Reader<'a> {
 }
 
 /// One parsed frame. `data` and `addr` borrow from the packet buffer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     pub typ: u8,
     pub id: u64,
@@ -305,7 +305,7 @@ pub fn parse_packet<'a>(p: &'a [u8]) -> Result<ParsedPacket<'a>, &'static str> {
     }
     let pn = r.uv();
     let below = r.uv();
-    if r.err.is_some() || pn == 0 {
+    if r.err.is_some() || pn == 0 || pn == u64::MAX {
         return Err(ERR_SHORT);
     }
     parse_frames(&mut r, &mut out, false)?;
@@ -387,8 +387,8 @@ pub fn parse_frames<'a>(
                 if r.err.is_none() {
                     f.seed = u32::from_be_bytes([sb[0], sb[1], sb[2], sb[3]]);
                 }
-                let n = r.uv().min(1 << 16);
-                if r.err.is_some() || n > r.b.len() as u64 {
+                let n = r.uv();
+                if r.err.is_some() || n > (1 << 16) || n > r.b.len() as u64 {
                     return Err(ERR_SHORT);
                 }
                 f.data = r.bytes(n as usize);
@@ -564,5 +564,29 @@ mod tests {
         put_uv(&mut pkt2, 0);
         pkt2.push(F_GONE);
         assert!(parse_packet(&pkt2).is_err());
+    }
+
+    #[test]
+    fn repair_frame_length_bounds() {
+        let mut pkt = Vec::new();
+        put_uv(&mut pkt, 1);
+        put_uv(&mut pkt, 0);
+        pkt.push(F_REPAIR);
+        put_uv(&mut pkt, 1);
+        put_uv(&mut pkt, 1);
+        put_uv(&mut pkt, 1);
+        pkt.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        put_uv(&mut pkt, (1 << 16) + 1);
+        pkt.resize(pkt.len() + (1 << 16) + 1, F_PING);
+        assert!(parse_packet(&pkt).is_err());
+    }
+
+    #[test]
+    fn packet_number_bounds() {
+        let mut pkt = Vec::new();
+        put_uv(&mut pkt, u64::MAX);
+        put_uv(&mut pkt, 0);
+        pkt.push(F_PING);
+        assert!(parse_packet(&pkt).is_err());
     }
 }

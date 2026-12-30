@@ -61,6 +61,16 @@ pub(crate) struct Head {
     end: usize,
 }
 
+impl Head {
+    pub(crate) fn start(&self) -> usize {
+        self.start
+    }
+
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+}
+
 fn read_addons(mut data: &[u8]) -> Result<Addons> {
     let mut addons = Addons::default();
     while !data.is_empty() {

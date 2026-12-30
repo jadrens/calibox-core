@@ -1042,6 +1042,16 @@ impl Session {
         Some(((ph as u64) << 63) | (u64::from(path) << PATH_SHIFT) | num)
     }
 
+    /// Reports whether `ctr` names a packet counter already sealed on `path`.
+    pub fn was_sent(&self, path: u8, ctr: u64) -> bool {
+        let (upgraded, ctr_path, number) = parse_counter(ctr);
+        if ctr_path != path || (path as usize) >= MAX_PATHS {
+            return false;
+        }
+        let st = self.state.lock();
+        number < st.send_num[usize::from(upgraded)][path as usize]
+    }
+
     /// Upgrades the session to phase-1 post-quantum keys using the shared secret and transcript.
     pub fn upgrade(&self, shared: &[u8], transcript: &[u8]) -> Result<()> {
         let mut st = self.state.lock();

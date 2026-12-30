@@ -1053,7 +1053,7 @@ impl Link {
         recv_overhead: usize,
         now: Instant,
     ) -> Result<OpenOutcome> {
-        self.open_inner(inner, recv_overhead + inner.len(), now)
+        self.open_inner(inner, recv_overhead.saturating_add(inner.len()), now)
     }
 
     fn open_inner(&self, inner: &[u8], wire_size: usize, now: Instant) -> Result<OpenOutcome> {
@@ -1359,6 +1359,9 @@ impl Link {
         hold_us: u32,
         now: Instant,
     ) {
+        if path >= MAX_PATHS || !self.session.was_sent(path as u8, ctr) {
+            return;
+        }
         let (_, _, number) = parse_counter(ctr);
         self.paths[path].estimator.on_ack(
             Ack {
@@ -2301,5 +2304,22 @@ mod tests {
         assert!(longest(&server) > 1250);
         server.flow_begins(0);
         assert!(longest(&server) <= 1250);
+    }
+
+    #[test]
+    fn report_counter_must_match_sent_path() {
+        let (client, _) = make_pair(false);
+        let now = Instant::now();
+        client.seal_stream(1, &[0x42; 500], false, now).unwrap();
+        client.seal_stream(1, &[0x42; 500], false, now).unwrap();
+
+        let at = now + Duration::from_millis(20);
+        client.on_peer_report(0, 99, 1, 500, 20_000, 0, at);
+        client.on_peer_report(0, u64::MAX, 1, 500, 20_000, 0, at);
+        assert_eq!(client.path_estimator(0).view().fated, 0);
+
+        let valid_ctr = client.session().sent_counter(0, 1).unwrap();
+        client.on_peer_report(0, valid_ctr, 2, 1000, 20_000, 0, at);
+        assert_eq!(client.path_estimator(0).view().delivered, 1000);
     }
 }

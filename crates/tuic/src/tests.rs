@@ -873,3 +873,29 @@ fn unusable_settings_are_rejected() {
         assert!(inbound(bad).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn address_domain_length_bounds() {
+    let raw = [ATYP_DOMAIN, 0, 0x01, 0xBB];
+    assert!(Address::decode_slice(&raw).is_err());
+    let mut reader = &raw[..];
+    assert!(Address::read_async(&mut reader).await.is_err());
+
+    let dgram = [
+        VERSION,
+        crate::protocol::CMD_PACKET,
+        0,
+        1,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        ATYP_DOMAIN,
+        0,
+        0x01,
+        0xBB,
+    ];
+    assert!(PacketFrame::decode_datagram(&dgram).is_err());
+}

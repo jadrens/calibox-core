@@ -50,6 +50,7 @@ const EARLY_HEADER_LEN: usize = 1 + 4 + 1 + SHORT_CONN_ID_LEN + 1 + 2;
 /// Reports whether `b` is a QUIC v1 0-RTT early-data packet (`shortheader.go:IsEarly`).
 pub fn is_early_packet(b: &[u8]) -> bool {
     b.len() > EARLY_HEADER_LEN
+        && b.len() - EARLY_HEADER_LEN <= 0x3fff
         && (b[0] & 0xf0) == 0xd0
         && b[1..5] == [0, 0, 0, 1]
         && usize::from(b[5]) == SHORT_CONN_ID_LEN
@@ -255,7 +256,7 @@ impl InitialKeys {
     /// Unprotects and decrypts a single QUIC packet, returning `(header, packet_number, payload)`.
     pub fn open(&self, pkt: &[u8], pn_off: usize, largest: i64) -> Result<(Vec<u8>, u64, Vec<u8>)> {
         ensure!(
-            pn_off >= 1 && pkt.len() >= pn_off + 20,
+            pn_off >= 1 && pkt.len().saturating_sub(20) >= pn_off,
             "mimic: packet too short"
         );
         let mask = header_mask(&self.hp, &pkt[pn_off + 4..pn_off + 20]);
@@ -298,14 +299,18 @@ impl InitialKeys {
 
 /// Completes a truncated QUIC packet number (RFC 9000 Appendix A.3).
 fn decode_packet_number(largest: i64, truncated: u64, bits: u32) -> u64 {
-    let expected = (largest + 1) as u64;
+    let expected = if largest < 0 {
+        0u64
+    } else {
+        (largest as u64).min((1u64 << 62) - 1).saturating_add(1)
+    };
     let win = 1u64 << bits;
     let hwin = win / 2;
     let mask = win - 1;
-    let candidate = (expected & !mask) | truncated;
-    if candidate + hwin <= expected && candidate < (1u64 << 62) - win {
+    let candidate = (expected & !mask) | (truncated & mask);
+    if candidate.saturating_add(hwin) <= expected && candidate < (1u64 << 62) - win {
         candidate + win
-    } else if candidate > expected + hwin && candidate >= win {
+    } else if candidate > expected.saturating_add(hwin) && candidate >= win {
         candidate - win
     } else {
         candidate
@@ -1470,5 +1475,39 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn early_packet_length_bounds() {
+        let mut ok = vec![0u8; EARLY_HEADER_LEN + 40];
+        ok[0] = 0xd0;
+        ok[4] = 1;
+        ok[5] = SHORT_CONN_ID_LEN as u8;
+        let len_hdr = (0x4000u16 | 40u16).to_be_bytes();
+        ok[EARLY_HEADER_LEN - 2..EARLY_HEADER_LEN].copy_from_slice(&len_hdr);
+        assert!(is_early_packet(&ok));
+
+        let rem = 0x4005usize;
+        let mut oversized = vec![0u8; EARLY_HEADER_LEN + rem];
+        oversized[0] = 0xd0;
+        oversized[4] = 1;
+        oversized[5] = SHORT_CONN_ID_LEN as u8;
+        let fake_hdr = ((0x4000 | rem) as u16).to_be_bytes();
+        oversized[EARLY_HEADER_LEN - 2..EARLY_HEADER_LEN].copy_from_slice(&fake_hdr);
+        assert!(!is_early_packet(&oversized));
+    }
+
+    #[test]
+    fn initial_open_offset_and_packet_number_bounds() {
+        let dcid = [0x42; SHORT_CONN_ID_LEN];
+        let secrets = derive_initial_secrets(&dcid).unwrap();
+        let pkt =
+            initial_packet(&secrets.client, &dcid, &[], 1, &[FRAME_PING as u8], 1200).unwrap();
+        assert!(secrets.client.open(&pkt, usize::MAX - 8, 0).is_err());
+
+        let hdr = parse_initial_header(&pkt).unwrap();
+        for largest in [i64::MIN, -2, -1, (1i64 << 62) - 1, i64::MAX] {
+            let _ = secrets.client.open(&pkt, hdr.pn_offset, largest);
+        }
     }
 }
