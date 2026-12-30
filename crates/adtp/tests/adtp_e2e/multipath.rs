@@ -348,3 +348,39 @@ async fn paths_behind_one_queue_leave_it_to_one_of_them() {
         assert!(stats.paths.iter().all(|p| !p.resting), "{mode:?} {stats:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_route_carries_further_transfers() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let routes = Arc::new(vec![
+            Route::new(20.0, 20),
+            Route::new(20.0, 20),
+            Route::new(20.0, 20),
+        ]);
+        let (local, remote) = connect(mode, &routes, 2).await;
+        while local.stats().active_paths < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        transfer(&local, &remote, 4_000_000).await;
+        transfer(&remote, &local, 4_000_000).await;
+        assert!(routes[1].up.bytes.load(Ordering::Relaxed) > 1_000_000);
+        assert!(routes[1].down.bytes.load(Ordering::Relaxed) > 1_000_000);
+
+        let switches = local.stats().path_switches;
+        routes[1].kill();
+        transfer(&local, &remote, 500_000).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while local.stats().active_paths < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("replacement route did not come up");
+        assert!(local.stats().path_switches > switches);
+
+        // Force traffic through the replaced path so its stripe continuity is exercised.
+        routes[0].kill();
+        transfer(&local, &remote, 1_000_000).await;
+        transfer(&remote, &local, 1_000_000).await;
+    }
+}

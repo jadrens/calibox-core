@@ -1561,6 +1561,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replacement_route_keeps_its_stripes() {
+        use tokio::io::AsyncWriteExt;
+
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _, _) =
+            make_driver("198.51.100.33:443".parse().unwrap(), cache, AdtpMode::Fec);
+        let budget = drv.max_frame_budget();
+        let now = Instant::now();
+
+        let mut stream = drv.mux.open_stream();
+        stream.write_all(b"first").await.unwrap();
+        let first = drv.plan_next_tx_packet(0, budget, None, now).unwrap();
+        assert_eq!(first.packet.stripe, Some(0));
+        drv.record_sent(
+            first.packet,
+            first.has_data_frame,
+            first.has_new_data,
+            u64::MAX,
+        );
+        if let ModeController::Fec { stripes_tx, .. } = &mut drv.path.ctrl {
+            stripes_tx.close();
+        }
+        drv.handle_frame(
+            Frame::FecAck {
+                largest_acked: 1,
+                ack_delay_us: 0,
+                recv_ranges: vec![(1, 1)],
+                fec_ranges: Vec::new(),
+                stripes: crate::stripe::StripeReport {
+                    complete_before: 1,
+                    ..Default::default()
+                },
+            },
+            now + Duration::from_millis(10),
+        );
+        stream.write_all(b"second").await.unwrap();
+        let second = drv
+            .plan_next_tx_packet(0, budget, None, now + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(second.packet.stripe, Some(1));
+        drv.record_sent(
+            second.packet,
+            second.has_data_frame,
+            second.has_new_data,
+            u64::MAX,
+        );
+
+        let mut piece = Vec::new();
+        Frame::Stream {
+            stream_id: 3,
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(b"peer"),
+        }
+        .encode(&mut piece);
+        drv.path.ack_rx.on_physical_recv(1, true, false, now);
+        drv.handle_frame(
+            Frame::Stripe {
+                stripe: 0,
+                index: 0,
+                length_before: 0,
+                data: Bytes::from(piece.clone()),
+            },
+            now,
+        );
+        drv.handle_frame(
+            Frame::Stripe {
+                stripe: 1,
+                index: 0,
+                length_before: 1,
+                data: Bytes::from(piece),
+            },
+            now,
+        );
+
+        let stalled_at = now + Duration::from_millis(100);
+        drv.path.set_stalled(stalled_at);
+        for pkt in drv.path.arq.abandon_in_flight(stalled_at) {
+            drv.recover_lost(pkt.frames, pkt.retx_gen.saturating_add(1));
+        }
+        drv.give_up_stripes();
+        drv.retransmit_queue.clear();
+
+        let mut next = drv.path.link.clone();
+        next.peer.set_port(8443);
+        drv.path.start_probe(next, [9; 8], stalled_at);
+        let switched_at = stalled_at + Duration::from_millis(25);
+        assert!(
+            drv.path
+                .on_path_response([9; 8], &drv.path_cfg, switched_at)
+        );
+
+        stream.write_all(b"third").await.unwrap();
+        let third = drv
+            .plan_next_tx_packet(0, budget, None, switched_at)
+            .unwrap();
+        assert_eq!(third.packet.stripe, Some(2));
+        drv.record_sent(
+            third.packet,
+            third.has_data_frame,
+            third.has_new_data,
+            u64::MAX,
+        );
+        drv.handle_frame(
+            Frame::FecAck {
+                largest_acked: 3,
+                ack_delay_us: 0,
+                recv_ranges: vec![(3, 1)],
+                fec_ranges: Vec::new(),
+                stripes: crate::stripe::StripeReport {
+                    complete_before: 1,
+                    ..Default::default()
+                },
+            },
+            switched_at + Duration::from_millis(25),
+        );
+        assert!(
+            drv.path
+                .ctrl_queue
+                .iter()
+                .any(|f| matches!(f, Frame::StripeSkip { before: 2 }))
+        );
+
+        drv.path
+            .ack_rx
+            .on_physical_recv(2, true, false, switched_at);
+        let Some(Frame::FecAck { stripes, .. }) = drv.build_ack_frame(switched_at) else {
+            panic!("expected FecAck");
+        };
+        assert_eq!(stripes.complete_before, 1);
+    }
+
+    #[tokio::test]
     async fn probes_apply_the_carrier_limit_before_the_next_flush() {
         use crate::carrier::{quic::QuicCarrier, udp::UdpCarrier};
         let cache = Arc::new(PathProfileCache::default());
