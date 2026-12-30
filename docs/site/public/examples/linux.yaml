@@ -1,4 +1,4 @@
-version: 1
+version: 2
 
 # Calibox Linux 配置示例（校验命令：cargo run --locked -- --check -c examples/linux.yaml）
 

@@ -83,10 +83,11 @@ Warnings (1 privilege degradation(s)):
 calibox-core convert -o config.yaml profile.json
 ```
 
-Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. A calibox-core configuration of an older [version](/docs/config/overview/) is updated to the current one and keeps its comments. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
+Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
 
 | Option | Description |
 | --- | --- |
+| `--in-place` | Only update a calibox-core configuration to the current version, see below. Cannot be combined with other options. |
 | `-o`, `--output <path>` | Write to a file instead of standard output. |
 | `--from <format>` | `auto`, `clash`, `xray`, `sing-box` or `calibox`. Default: `auto`, which detects the format. |
 | `--work-dir <dir>` | Where `RULE-SET` and `LUA` files are looked up. Without it these rules are left out. |
@@ -95,7 +96,15 @@ Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format.
 | `--no-ipv6` | Turn off IPv6 in DNS. |
 | `-h`, `--help` | Print the usage and exit. |
 
-Some parts of the input change:
+To update your own calibox-core configuration to the current [version](/docs/config/overview/), use `--in-place`:
+
+```sh
+calibox-core convert --in-place config.yaml
+```
+
+It only changes the format. Everything else, including comments and file permissions, stays, and the old file is kept as `config.yaml.v1`. If the result is not valid or that copy already exists, the file is not changed. Without `--in-place`, a calibox-core configuration is treated like a subscription, and local files and directories in the table below are removed.
+
+Some parts of the input change in a conversion:
 
 | Input | Result |
 | --- | --- |
