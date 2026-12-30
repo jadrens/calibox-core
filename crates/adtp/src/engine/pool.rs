@@ -17,6 +17,7 @@ use crate::mux::{AdtpStream, Lease, StreamMuxer};
 use crate::path_cache::PathProfileCache;
 
 use super::connection::AdtpConnection;
+use super::datagram::DatagramQueue;
 use super::driver::{ConnDriver, ConnInitParams};
 use super::handshake::Handshake;
 use super::liveness::{Doubt, watch_over};
@@ -443,6 +444,10 @@ impl PoolInner {
             ..ConnectionStats::default()
         }));
         let tx_notify = Arc::new(Notify::new());
+        let datagram_queue = Arc::new(DatagramQueue::new(
+            config.perf.conn_window,
+            Arc::clone(&tx_notify),
+        ));
         // The windows of the server are not known yet. The smallest ones are enough.
         let mut mux = StreamMuxer::new(
             true,
@@ -454,13 +459,21 @@ impl PoolInner {
             accept_stream_tx.clone(),
         );
         mux.set_stream_limits(config.max_streams, config.max_streams);
-        let mut opening = Opening::new(cid, config.zero_rtt(), cmd_rx, mux, tx_notify);
+        let mut opening = Opening::new(
+            cid,
+            config.zero_rtt(),
+            cmd_rx,
+            mux,
+            tx_notify,
+            Arc::clone(&datagram_queue),
+        );
 
         let pool = Arc::clone(self);
         let client = ClientEnds {
             stats: Arc::clone(&stats),
             accept_stream_tx,
             datagram_tx,
+            datagram_queue: Arc::clone(&datagram_queue),
             doubt: doubt_tx,
         };
         tokio::spawn(async move {
@@ -496,6 +509,7 @@ impl PoolInner {
                 cid,
                 mode: config.mode,
                 cmd_tx,
+                datagram_tx: datagram_queue,
                 accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
                 datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
                 dgram_mux: Arc::new(std::sync::OnceLock::new()),
@@ -550,6 +564,7 @@ impl PoolInner {
             stats: client.stats,
             accept_stream_tx: client.accept_stream_tx,
             datagram_tx: client.datagram_tx,
+            datagram_queue: client.datagram_queue,
             local_max_streams: config.max_streams,
             on_close: None,
             path_cache: Some(Arc::clone(&self.path_cache)),
@@ -565,6 +580,7 @@ impl PoolInner {
             doubt: Some(client.doubt),
             opened: Some(opened),
             early_rx: None,
+            initial_rtt_us: Some(done.rtt_us),
         });
         for cmd in later {
             driver.handle_command(cmd);
@@ -578,5 +594,6 @@ struct ClientEnds {
     stats: Arc<RwLock<ConnectionStats>>,
     accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
     datagram_tx: mpsc::Sender<Bytes>,
+    datagram_queue: Arc<DatagramQueue>,
     doubt: watch::Sender<Option<Duration>>,
 }

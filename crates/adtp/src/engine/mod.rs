@@ -10,6 +10,7 @@
 
 mod connection;
 mod controller;
+mod datagram;
 mod driver;
 mod handshake;
 mod listener;

@@ -400,6 +400,9 @@ impl ConnDriver {
             fec_ranges,
             now,
         );
+        if outcome.rtt_updated {
+            self.sync_datagram_srtt();
+        }
         if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl {
             for &stripe in &outcome.arrived_pieces {
                 stripes_tx.on_piece_settled(stripe, true);

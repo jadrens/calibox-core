@@ -148,6 +148,8 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 **Repairs for datagrams.** Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
 
+The outbound datagram queue of each connection follows `perf.conn-window` (at least 1 MiB, with the packet limit scaled at one packet per 256 bytes: 1 / 4 / 16 MiB and 4,096 / 16,384 / 65,536 packets across the three presets). Timing starts once the connection is established, dropping datagrams that wait longer than `max(500 ms, 2 × srtt)`; during the handshake only the byte and packet limits apply. When a limit is reached, the oldest datagrams are dropped first so newer ones go out. Datagrams are sent ahead of streams, while streams keep a floor of about one eighth when both are waiting.
+
 **Retransmit mode** (`cid & 1 == 1`) allocates no FEC state. It uses `RETX_ACK` and RACK-TLP. Available congestion controllers: `bbr3`, `copa`, `brutal-guarded`, `brutal`.
 
 **`adtp-udp-obfs`** scrambles the whole datagram with `obfs-password`. Plain `adtp-udp` shows the ADTP header, which is easy to recognise. ADTP and the protocol inside it do not change.
