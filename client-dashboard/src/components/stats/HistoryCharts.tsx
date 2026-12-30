@@ -113,6 +113,8 @@ export function CalendarView({
           if (!day.startsWith(month)) return <span key={day} />;
           const point = byDay.get(day);
           const total = totalOf(point);
+          const dayNum = Number(day.slice(8));
+          const valText = total > 0 ? formatBytes(total) : '';
           const hover = (e: { currentTarget: Element }) =>
             tip.show(e.currentTarget, formatDay(day, true), point);
           return (
@@ -123,14 +125,16 @@ export function CalendarView({
               data-level={heatLevel(total, max)}
               disabled={day > today}
               aria-pressed={day === selected}
-              aria-label={`${formatDay(day, true)}: ${formatBytes(total)}`}
               onClick={() => onSelect(day)}
               onMouseEnter={hover}
               onFocus={hover}
               onBlur={tip.hide}
             >
-              <span className={s.dayNumber}>{Number(day.slice(8))}</span>
-              <span className={s.dayValue}>{total > 0 ? formatBytes(total) : ''}</span>
+              <span className={s.dayNumber}>{dayNum}</span>{' '}
+              <span className={s.dayValue}>{valText}</span>
+              <span className="visually-hidden">
+                {` (${formatDay(day, true)}: ${formatBytes(total)})`}
+              </span>
             </button>
           );
         })}

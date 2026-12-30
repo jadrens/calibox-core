@@ -10,6 +10,8 @@ type Props = {
   name?: string;
   disabled?: boolean;
   size?: 'default' | 'mini';
+  'aria-label'?: string;
+  'aria-labelledby'?: string;
 };
 
 export default function SwitchThemed({
@@ -18,6 +20,8 @@ export default function SwitchThemed({
   name,
   disabled,
   size = 'default',
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledby,
 }: Props) {
   return (
     <Switch.Root
@@ -26,6 +30,8 @@ export default function SwitchThemed({
       onCheckedChange={onChange}
       name={name}
       disabled={disabled}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledby}
     >
       <Switch.Thumb className={s.thumb} />
     </Switch.Root>

@@ -113,6 +113,7 @@ function Cell({
               className={s.closeBtn}
               onClick={(e) => onClose(conn.id, e)}
               title="close"
+              aria-label={t('disconnect')}
             >
               <X size={13} />
             </button>
@@ -125,9 +126,9 @@ function Cell({
       return (
         <>
           <span className={cx(s.dot, { [s.dotBusy]: busy, [s.dotIdle]: !busy })} aria-hidden />
-          <span className={s.hostText} title={conn.host}>
-            {conn.host}
-          </span>
+          <button type="button" className={s.hostBtn} title={conn.host}>
+            <span className={s.hostText}>{conn.host}</span>
+          </button>
         </>
       );
     }
@@ -227,6 +228,7 @@ function Cell({
 type RowProps = {
   rows: FormattedConn[];
   columns: ConnectionColumn[];
+  hasHostColumn: boolean;
   widths: number[];
   tableWidth: number;
   gridTemplate: string;
@@ -239,10 +241,12 @@ type RowProps = {
 };
 
 function DesktopRow({
+  ariaAttributes,
   index,
   style,
   rows,
   columns,
+  hasHostColumn,
   tableWidth,
   gridTemplate,
   isClosed,
@@ -255,25 +259,22 @@ function DesktopRow({
   const conn = rows[index];
 
   return (
-    <div style={{ ...style, width: tableWidth }} className={s.rowWrap}>
+    <div {...ariaAttributes} style={{ ...style, width: tableWidth }} className={s.rowWrap}>
+      {/* 键盘操作由里面的按钮负责，它的点击会冒泡到这里 */}
+      {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events */}
       <div
         className={s.row}
+        onClick={() => onOpenDetails(conn)}
         style={{
           gridTemplateColumns: gridTemplate,
           columnGap: COLUMN_GAP,
           paddingLeft: ROW_PADDING_X,
           paddingRight: ROW_PADDING_X,
         }}
-        onClick={() => onOpenDetails(conn)}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onOpenDetails(conn);
-          }
-        }}
       >
+        {!hasHostColumn ? (
+          <button type="button" className={s.rowFallbackBtn} aria-label={conn.host} />
+        ) : null}
         {columns.map((column) => (
           <div key={column.id} className={cx(s.cell, { [s.cellRight]: column.align === 'right' })}>
             <Cell
@@ -293,6 +294,7 @@ function DesktopRow({
 }
 
 function MobileRow({
+  ariaAttributes,
   index,
   style,
   rows,
@@ -303,7 +305,7 @@ function MobileRow({
 }: RowComponentProps<RowProps>) {
   const conn = rows[index];
   return (
-    <div style={style}>
+    <div {...ariaAttributes} style={style}>
       <ConnectionCard
         conn={conn}
         isClosed={isClosed}
@@ -390,10 +392,13 @@ export default function ConnectionTable({
     if (detailId && !detailConn) setDetailId(null);
   }, [detailId, detailConn]);
 
+  const hasHostColumn = React.useMemo(() => columns.some((c) => c.kind === 'host'), [columns]);
+
   const rowProps = React.useMemo<RowProps>(
     () => ({
       rows: data,
       columns,
+      hasHostColumn,
       widths,
       tableWidth,
       gridTemplate,
@@ -407,6 +412,7 @@ export default function ConnectionTable({
     [
       data,
       columns,
+      hasHostColumn,
       widths,
       tableWidth,
       gridTemplate,
@@ -447,7 +453,11 @@ export default function ConnectionTable({
               <span>
                 {t('Sort')}: {sortLabel ? t(sortLabel) : ''}
               </span>
-              <select value={sort.key} onChange={(e) => setSort(e.target.value)}>
+              <select
+                value={sort.key}
+                aria-label={t('Sort')}
+                onChange={(e) => setSort(e.target.value)}
+              >
                 {sortableColumns.map((column) => (
                   <option key={column.id} value={column.id}>
                     {t(column.labelKey)}
@@ -476,42 +486,37 @@ export default function ConnectionTable({
                 paddingLeft: ROW_PADDING_X,
                 paddingRight: ROW_PADDING_X,
               }}
-              role="row"
             >
               {columns.map((column) => {
                 const sortable = column.sortable !== false;
                 const active = sortable && sort.key === column.id;
+                if (!sortable) {
+                  return (
+                    <div
+                      key={column.id}
+                      className={cx(s.headCell, {
+                        [s.cellRight]: column.align === 'right',
+                      })}
+                    />
+                  );
+                }
                 return (
-                  // role 是条件表达式，oxlint 静态分析不出来
-                  // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
-                  <div
+                  <button
                     key={column.id}
-                    className={cx(s.headCell, {
+                    type="button"
+                    className={cx(s.headCell, s.headCellSortable, {
                       [s.cellRight]: column.align === 'right',
-                      [s.headCellSortable]: sortable,
                       [s.headCellActive]: active,
                     })}
-                    onClick={sortable ? () => setSort(column.id) : undefined}
-                    onKeyDown={
-                      sortable
-                        ? (e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setSort(column.id);
-                            }
-                          }
-                        : undefined
-                    }
-                    role={sortable ? 'button' : undefined}
-                    tabIndex={sortable ? 0 : undefined}
+                    onClick={() => setSort(column.id)}
                   >
-                    <span className={s.headText}>
-                      {column.kind === 'ctrl' ? '' : t(column.labelKey)}
-                    </span>
+                    <span className={s.headText}>{t(column.labelKey)}</span>
                     {active ? (
-                      <span className={s.headArrow}>{sort.dir === 'desc' ? '↓' : '↑'}</span>
+                      <span className={s.headArrow} aria-hidden>
+                        {sort.dir === 'desc' ? '↓' : '↑'}
+                      </span>
                     ) : null}
-                  </div>
+                  </button>
                 );
               })}
             </div>

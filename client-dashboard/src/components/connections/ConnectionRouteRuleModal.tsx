@@ -4,6 +4,7 @@ import * as React from 'react';
 import Button from '~/components/shared/Button';
 import { Plus, X } from '~/components/shared/FeatherIcons';
 import Switch from '~/components/shared/SwitchThemed';
+import { firstFocusable, useModalKeys } from '~/components/shared/useModalKeys';
 import { t } from '~/misc/i18n';
 import { useConnectionRouteRuleComposer } from '~/modules/connections/hooks';
 import { CONNECTION_RULE_MATCH_TYPES } from '~/modules/connections/utils';
@@ -26,15 +27,20 @@ export default function ConnectionRouteRuleModal({
   onRequestClose,
 }: Props) {
   const composer = useConnectionRouteRuleComposer(apiConfig, conn, activeConns);
+  const panelRef = React.useRef<HTMLFormElement>(null);
+  const isOpen = Boolean(conn);
 
   React.useEffect(() => {
-    if (!conn) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onRequestClose();
+    if (!isOpen) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const panel = panelRef.current;
+    if (panel && !panel.contains(prev)) firstFocusable(panel).focus();
+    return () => {
+      if (prev?.isConnected) prev.focus();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [conn, onRequestClose]);
+  }, [isOpen]);
+
+  useModalKeys(panelRef, isOpen, onRequestClose);
 
   if (!conn) return null;
 
@@ -62,6 +68,8 @@ export default function ConnectionRouteRuleModal({
     <div className={s.overlay}>
       <div className={s.backdrop} onClick={onRequestClose} aria-hidden />
       <form
+        ref={panelRef}
+        tabIndex={-1}
         className={s.panel}
         role="dialog"
         aria-modal="true"
@@ -230,6 +238,7 @@ export default function ConnectionRouteRuleModal({
                 name="conn-rule-no-resolve"
                 checked={composer.noResolve}
                 onChange={composer.setNoResolve}
+                aria-label="Append no-resolve"
               />
               <span>Append no-resolve</span>
             </div>
@@ -241,6 +250,7 @@ export default function ConnectionRouteRuleModal({
               name="conn-rule-close-matching"
               checked={composer.closeMatching}
               onChange={composer.setCloseMatching}
+              aria-label={t('conn_rule_close_matching')}
             />
             <span>{t('conn_rule_close_matching')}</span>
           </div>

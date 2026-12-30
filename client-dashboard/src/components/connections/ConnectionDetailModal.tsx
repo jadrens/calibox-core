@@ -2,6 +2,7 @@ import cx from 'clsx';
 import * as React from 'react';
 
 import { Plus, X } from '~/components/shared/FeatherIcons';
+import { useModalKeys } from '~/components/shared/useModalKeys';
 import { t } from '~/misc/i18n';
 import prettyBytes from '~/misc/pretty-bytes';
 import { formatElapsed, getDateFnsLocale } from '~/modules/connections/utils';
@@ -73,6 +74,7 @@ export default function ConnectionDetailModal({ conn, onAddRule, onRequestClose 
   }, [conn]);
 
   // 关闭时先播退出动画，播完再让父组件卸载；减弱动效时直接关
+  const panelRef = React.useRef<HTMLDivElement>(null);
   const [closing, setClosing] = React.useState(false);
   const requestClose = React.useCallback(() => {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) onRequestClose();
@@ -92,18 +94,13 @@ export default function ConnectionDetailModal({ conn, onAddRule, onRequestClose 
     };
   }, []);
 
-  React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') requestClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [requestClose]);
+  useModalKeys(panelRef, true, requestClose);
 
   return (
     <>
       <div className={cx(s.overlay, { [s.closing]: closing })} onClick={requestClose} aria-hidden />
       <div
+        ref={panelRef}
         className={cx(s.panel, { [s.closing]: closing })}
         role="dialog"
         aria-modal="true"

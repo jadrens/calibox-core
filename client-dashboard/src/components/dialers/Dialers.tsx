@@ -49,6 +49,7 @@ const HopPicker = React.memo(function HopPicker({
   const [open, setOpen] = React.useState(false);
   const [search, setSearch] = React.useState('');
   const wrapRef = React.useRef<HTMLDivElement>(null);
+  const btnRef = React.useRef<HTMLButtonElement>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
@@ -61,7 +62,11 @@ const HopPicker = React.memo(function HopPicker({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+        btnRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
@@ -87,6 +92,7 @@ const HopPicker = React.memo(function HopPicker({
 
   const pick = (choice: string) => {
     setOpen(false);
+    btnRef.current?.focus();
     if (choice === dialer.selected && dialer.override !== null) return;
     onSelect(dialer.name, choice);
   };
@@ -94,6 +100,7 @@ const HopPicker = React.memo(function HopPicker({
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
       <button
+        ref={btnRef}
         type="button"
         className={s.pickerBtn}
         disabled={busy}
@@ -119,6 +126,7 @@ const HopPicker = React.memo(function HopPicker({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t('dialer_filter_hops_placeholder')}
+              aria-label={t('dialer_filter_hops_placeholder')}
             />
           </div>
           <div className={s.popoverList}>

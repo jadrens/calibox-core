@@ -253,6 +253,7 @@ export default function Capture({ apiConfig }: Props) {
                     disabled={!ctrl.status || ctrl.updatingCapture}
                     onChange={ctrl.toggleCapture}
                     name="capture-enabled"
+                    aria-label={t('capture_toggle_capture')}
                   />
                 </label>
 
@@ -264,6 +265,7 @@ export default function Capture({ apiConfig }: Props) {
                     disabled={!ctrl.status || ctrl.updatingMitm}
                     onChange={ctrl.toggleMitm}
                     name="mitm-enabled"
+                    aria-label={t('capture_toggle_mitm')}
                   />
                 </label>
 

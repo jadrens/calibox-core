@@ -108,7 +108,7 @@ function SideBar(props: Props) {
   const version = useVersion(props.apiConfig);
 
   return (
-    <div className={s.root}>
+    <aside className={s.root} aria-label={t('sidebar_landmark')}>
       <div className={s.brand}>
         <SvgCalibox width={42} height={42} />
         <div className={s.brandText}>
@@ -126,7 +126,7 @@ function SideBar(props: Props) {
         onSelect={(config) => props.dispatch(selectClashAPIConfig(config))}
         onManage={() => props.dispatch(openModal('apiConfig'))}
       />
-      <nav className={s.rows} data-lang={props.lang}>
+      <nav className={s.rows} data-lang={props.lang} aria-label={t('nav_landmark')}>
         {pages.map(({ to, iconId, labelText }) => (
           <SideBarRow
             key={to}
@@ -140,6 +140,6 @@ function SideBar(props: Props) {
       <div className={s.footer}>
         <ThemeSwitcher />
       </div>
-    </div>
+    </aside>
   );
 }

@@ -5,7 +5,6 @@ import type { DialerInfo } from '~/api/dialers';
 import { getRegionIcon, GroupIcon, hasLeadingEmoji } from '~/components/shared/GroupIcons';
 import { getProxyTypeIcon } from '~/components/shared/ProxyTypeIcons';
 import { t } from '~/misc/i18n';
-import { keyCodes } from '~/misc/keycode';
 import { isDialerChained } from '~/modules/dialers/hooks';
 import { ProxyItem } from '~/store/types';
 
@@ -264,13 +263,10 @@ function useCardGesture({
 }
 
 const colorMap = {
-  // green
-  good: '#67c23a',
-  // yellow
-  normal: '#d4b75c',
-  // orange
-  bad: '#e67f3c',
-  na: '#909399',
+  good: 'var(--color-latency-good)',
+  normal: 'var(--color-latency-normal)',
+  bad: 'var(--color-latency-bad)',
+  na: 'var(--color-latency-na)',
 };
 
 function getLabelColor(
@@ -393,6 +389,7 @@ function TfoIcon() {
       xmlns="http://www.w3.org/2000/svg"
       width="10"
       height="10"
+      role="img"
       aria-label="TFO"
     >
       <path
@@ -442,17 +439,13 @@ export const Proxy = memo(function Proxy({
 
   const handleKeyDown = React.useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.keyCode === keyCodes.Enter) {
-        doSelect();
-        return;
-      }
       if ((e.key === 'd' || e.key === 'D') && openDialer) {
         e.preventDefault();
         e.stopPropagation();
         openDialer();
       }
     },
-    [doSelect, openDialer],
+    [openDialer],
   );
 
   const runLatencyTest = React.useCallback(() => {
@@ -480,18 +473,15 @@ export const Proxy = memo(function Proxy({
   const dialerOverridden = Boolean(dialerInfo && dialerInfo.override !== null);
 
   return (
-    // role 是条件表达式，oxlint 静态分析不出来
-    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
-    <div
-      tabIndex={0}
-      className={className}
-      {...pressHandlers}
-      onKeyDown={handleKeyDown}
-      role={isSelectable ? 'menuitem' : ''}
-      aria-current={now || undefined}
-    >
+    // 键盘操作由里面的按钮负责，它的点击会冒泡到这里
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events
+    <div className={className} {...pressHandlers} onKeyDown={handleKeyDown}>
       <div className={s0.topRow}>
-        <span className={s0.nameWrap}>
+        <button
+          type="button"
+          className={cx(s0.nameWrap, s0.proxyToggle)}
+          aria-current={now || undefined}
+        >
           <ProxyNameIcon name={baseName ?? name} proxy={proxy} />
           <span className={s0.proxyName} title={name}>
             {baseName && name.startsWith(baseName) ? (
@@ -503,7 +493,7 @@ export const Proxy = memo(function Proxy({
               name
             )}
           </span>
-        </span>
+        </button>
         {udpLabel ? <span className={s0.udpBadge}>{udpLabel}</span> : null}
       </div>
 

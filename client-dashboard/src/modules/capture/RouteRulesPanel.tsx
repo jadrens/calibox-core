@@ -141,6 +141,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
             value={newRule}
             onChange={(e) => setNewRule(e.target.value)}
             placeholder={t('route_rules_rule_placeholder')}
+            aria-label={t('route_rules_rule_placeholder')}
             required
           />
           <select
@@ -162,6 +163,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
             onChange={(e) => setNewPriority(e.target.value)}
             placeholder={t('route_rules_priority_placeholder')}
             title={t('route_rules_priority_placeholder')}
+            aria-label={t('route_rules_priority_placeholder')}
           />
           <input
             type="text"
@@ -169,6 +171,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
             value={newNote}
             onChange={(e) => setNewNote(e.target.value)}
             placeholder={t('route_rules_note_placeholder')}
+            aria-label={t('route_rules_note_placeholder')}
           />
           <button
             type="submit"
@@ -219,9 +222,11 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
                         className={cx(s.textInput, s.ruleInputMain)}
                         value={editRule}
                         onChange={(e) => setEditRule(e.target.value)}
+                        aria-label={t('route_rules_rule_placeholder')}
                       />
                       <select
                         className={s.selectInput}
+                        aria-label={t('route_rules_slot_label')}
                         value={editSlot}
                         onChange={(e) => setEditSlot(e.target.value)}
                       >
@@ -236,6 +241,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
                         className={cx(s.textInput, s.priorityInput)}
                         value={editPriority}
                         onChange={(e) => setEditPriority(e.target.value)}
+                        aria-label={t('route_rules_priority_placeholder')}
                       />
                       <input
                         type="text"
@@ -243,6 +249,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
                         value={editNote}
                         onChange={(e) => setEditNote(e.target.value)}
                         placeholder={t('route_rules_note_placeholder')}
+                        aria-label={t('route_rules_note_placeholder')}
                       />
                       <div className={s.ruleItemActions}>
                         <button
@@ -274,6 +281,7 @@ export function RouteRulesPanel({ apiConfig, active, embedded = false }: Props) 
                             disabled={ctrl.mutating}
                             onChange={(checked) => void ctrl.editRule(r.id, { enabled: checked })}
                             name={`route-rule-${r.id}`}
+                            aria-label={r.rule}
                           />
                           <span className={s.slotBadge}>{r.slot}</span>
                           <span className={s.prioBadge}>P{r.priority}</span>

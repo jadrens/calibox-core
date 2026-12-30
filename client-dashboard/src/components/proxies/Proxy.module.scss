@@ -21,7 +21,8 @@
   outline: 2px solid transparent;
   outline-offset: 1px;
 
-  &:focus-visible {
+  &:focus-visible,
+  &:has(.proxyToggle:focus-visible) {
     outline: none;
     border-color: var(--color-focus-blue);
     box-shadow: 0 0 0 3px var(--color-focus-ring);
@@ -74,6 +75,23 @@
   align-items: flex-start;
   gap: 6px;
   min-width: 0;
+}
+
+.proxyToggle {
+  appearance: none;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: inherit;
+
+  &:focus-visible {
+    outline: none;
+  }
 }
 
 .nameIcon {
@@ -245,11 +263,17 @@
     color 0.14s ease,
     background-color 0.14s ease;
 
-  &:hover {
+  &:hover,
+  &:focus-visible {
     border-color: var(--color-focus-blue);
     color: var(--color-focus-blue);
     background: color-mix(in srgb, var(--color-focus-blue) 10%, transparent);
     opacity: 1;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-focus-blue);
+    outline-offset: 1px;
   }
 }
 

@@ -134,6 +134,7 @@ export function HeaderSearch({
             autoComplete="off"
             value={value}
             placeholder={placeholder}
+            aria-label={placeholder || t('Search')}
             onChange={(e) => onChange?.(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {

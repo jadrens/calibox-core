@@ -614,4 +614,6 @@ export const data = {
   history_delete_confirm:
     'Delete the whole traffic history from the core, including stat.db? The totals stay.',
   history_deleted: 'Traffic history deleted',
+  sidebar_landmark: 'Sidebar',
+  nav_landmark: 'Primary navigation',
 };

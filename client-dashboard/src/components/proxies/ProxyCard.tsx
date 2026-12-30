@@ -17,15 +17,13 @@ function TypeBadge({ type }: { type: string }) {
   );
 }
 
-const { useCallback } = React;
-
 export function getLatencyColor(number: number | undefined, httpsTest: boolean): string {
-  if (typeof number !== 'number' || number <= 0) return '#909399';
+  if (typeof number !== 'number' || number <= 0) return 'var(--color-latency-na)';
   const good = httpsTest ? 800 : 200;
   const normal = httpsTest ? 1500 : 500;
-  if (number < good) return '#67c23a';
-  if (number < normal) return '#d4b75c';
-  return '#e67f3c';
+  if (number < good) return 'var(--color-latency-good)';
+  if (number < normal) return 'var(--color-latency-normal)';
+  return 'var(--color-latency-bad)';
 }
 
 /** 代理组 / 提供商卡片的外壳 */
@@ -64,34 +62,18 @@ export function ProxyCardHeader({
   extraActions?: React.ReactNode;
   headerRef?: React.Ref<HTMLDivElement>;
 }) {
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        toggle();
-      }
-    },
-    [toggle],
-  );
-
   return (
-    <div
-      ref={headerRef}
-      className={s.cardHeader}
-      onClick={toggle}
-      onKeyDown={handleKeyDown}
-      role="button"
-      tabIndex={0}
-      aria-expanded={isOpen}
-    >
+    // 键盘操作由里面的按钮负责，它的点击会冒泡到这里
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events
+    <div ref={headerRef} className={s.cardHeader} onClick={toggle}>
       {icon ? (
         <span className={s.headerIcon} aria-hidden>
           {icon}
         </span>
       ) : null}
-      <span className={s.name} title={name}>
-        {label ?? name}
-      </span>
+      <button type="button" className={s.headerToggle} aria-expanded={isOpen} title={name}>
+        <span className={s.name}>{label ?? name}</span>
+      </button>
       {type ? <TypeBadge type={type} /> : null}
       {badges}
       <span className={s.headerSpacer} />

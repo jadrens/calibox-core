@@ -28,7 +28,12 @@ export function Toaster() {
               <Icon size={18} />
             </span>
             <span className={s.message}>{message}</span>
-            <button className={s.close} onClick={() => dismissToast(id)} aria-label="Close">
+            <button
+              type="button"
+              className={s.close}
+              onClick={() => dismissToast(id)}
+              aria-label="Close"
+            >
               <X size={16} />
             </button>
           </div>

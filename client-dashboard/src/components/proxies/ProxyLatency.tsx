@@ -1,6 +1,8 @@
 import cx from 'clsx';
 import * as React from 'react';
 
+import { t } from '~/misc/i18n';
+
 import s0 from './ProxyLatency.module.scss';
 
 type ProxyLatencyProps = {
@@ -78,18 +80,23 @@ export function ProxyLatency({ number, color, isTesting, onClick }: ProxyLatency
     [isTesting, onClick],
   );
 
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        className={className}
+        style={{ color: hasNumber ? color : undefined }}
+        onClick={handleClick}
+        onKeyDown={handleKeyDown}
+        title={`${label} — ${t('Test Latency')}`}
+      >
+        <span ref={textRef}>{label}</span>
+      </button>
+    );
+  }
+
   return (
-    // role 是条件表达式，oxlint 静态分析不出来
-    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
-    <span
-      className={className}
-      style={{ color: hasNumber ? color : undefined }}
-      role={onClick ? 'button' : undefined}
-      tabIndex={onClick ? 0 : undefined}
-      onClick={handleClick}
-      onKeyDown={handleKeyDown}
-      title={label}
-    >
+    <span className={className} style={{ color: hasNumber ? color : undefined }} title={label}>
       <span ref={textRef}>{label}</span>
     </span>
   );

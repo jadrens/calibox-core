@@ -30,21 +30,14 @@ const ConnectionCard = React.memo(function ConnectionCard({
   const busy = (conn.downloadSpeedCurr ?? 0) + (conn.uploadSpeedCurr ?? 0) > 0;
 
   return (
-    <div
-      className={s.card}
-      onClick={onClick}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onClick();
-        }
-      }}
-    >
+    // 键盘操作由里面的按钮负责，它的点击会冒泡到这里
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events
+    <div className={s.card} onClick={onClick}>
       <div className={s.row}>
         <span className={cx(s.dot, { [s.dotBusy]: busy })} aria-hidden />
-        <div className={s.host}>{conn.host}</div>
+        <button type="button" className={s.host} title={conn.host}>
+          <span className={s.hostText}>{conn.host}</span>
+        </button>
         <div className={s.time}>{timeAgo}</div>
       </div>
 
@@ -95,6 +88,8 @@ const ConnectionCard = React.memo(function ConnectionCard({
             <button
               type="button"
               className={s.closeBtn}
+              title={t('disconnect')}
+              aria-label={t('disconnect')}
               onClick={(e) => {
                 e.stopPropagation();
                 onDisconnect(conn.id, e);
