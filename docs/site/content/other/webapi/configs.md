@@ -36,13 +36,13 @@ tag: API
     "mtu": 1500,
     "addresses": ["172.19.0.1/30"],
     "auto-route": true,
-    "auto-redirect": false,
     "strict-route": false,
     "auto-route-lan": false,
     "route-exclude-address": [],
-    "include-interface": [],
     "linux": {
       "route-mode": "black",
+      "auto-redirect": false,
+      "include-interface": [],
       "exclude-interface": [],
       "exclude-uid": [],
       "exclude-uid-range": [],
@@ -174,7 +174,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `enable` | boolean | 开关 TUN，见[没有配置 TUN 时](#mei-you-pei-zhi-tun-shi) |
 | `stack` | string | `smoltcp`、`system`、`mixed` |
 | `mtu` | integer | `576` 到 `65535` |
-| `auto-route`、`auto-redirect`、`strict-route`、`endpoint-independent-nat` | boolean | |
+| `auto-route`、`linux.auto-redirect`、`strict-route`、`endpoint-independent-nat` | boolean | |
 | `forward-icmp` | string | `blackhole`、`local` 或 `route` |
 
 | `dns` 中的键 | 类型 | 可用值 |

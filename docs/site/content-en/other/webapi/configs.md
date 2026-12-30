@@ -36,13 +36,13 @@ Returns the running configuration without secrets, users, nodes and rules.
     "mtu": 1500,
     "addresses": ["172.19.0.1/30"],
     "auto-route": true,
-    "auto-redirect": false,
     "strict-route": false,
     "auto-route-lan": false,
     "route-exclude-address": [],
-    "include-interface": [],
     "linux": {
       "route-mode": "black",
+      "auto-redirect": false,
+      "include-interface": [],
       "exclude-interface": [],
       "exclude-uid": [],
       "exclude-uid-range": [],
@@ -174,7 +174,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `enable` | boolean | Turns TUN on or off, see [TUN without a configuration](#tun-without-a-configuration) |
 | `stack` | string | `smoltcp`, `system`, `mixed` |
 | `mtu` | integer | `576` to `65535` |
-| `auto-route`, `auto-redirect`, `strict-route`, `endpoint-independent-nat` | boolean | |
+| `auto-route`, `linux.auto-redirect`, `strict-route`, `endpoint-independent-nat` | boolean | |
 | `forward-icmp` | string | `blackhole`, `local` or `route` |
 
 | Key in `dns` | Type | Values |

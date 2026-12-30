@@ -29,11 +29,9 @@ fn public_contract() {
         addresses,
         stack,
         auto_route,
-        auto_redirect,
         strict_route,
         auto_route_lan,
         route_exclude_address,
-        include_interface,
         linux,
         endpoint_independent_nat,
         forward_icmp,
@@ -60,11 +58,11 @@ fn public_contract() {
     assert!(!dns_hijack);
     assert!(fake_ip_ranges.is_empty());
     assert!(!allow_lan);
-    assert!(include_interface.is_empty());
+    assert!(linux.include_interface.is_empty());
     assert_eq!(mtu, 1420);
     assert!(!auto_route);
     assert_eq!(linux.route_mode, calibox_tun::RouteMode::Black);
-    assert!(!auto_redirect);
+    assert!(!linux.auto_redirect);
     assert!(!strict_route);
     assert!(!auto_route_lan);
     assert!(route_exclude_address.is_empty());
@@ -149,7 +147,7 @@ fn supported_stacks_and_validation() {
     assert!(ok_lan_route.addresses().is_ok());
 
     let ok_lan_redirect: Config = serde_json::from_value(json!({
-        "auto-redirect": true,
+        "linux": { "auto-redirect": true },
         "auto-route-lan": true,
         "route-exclude-address": ["172.31.0.1/32"]
     }))
@@ -166,14 +164,14 @@ fn supported_stacks_and_validation() {
 
     let ok_excl: Config = serde_json::from_value(json!({
         "auto-route": true,
-        "auto-redirect": true,
         "strict-route": true,
         "linux": {
+            "auto-redirect": true,
+            "include-interface": ["docker0", "virbr0"],
             "exclude-interface": ["ap0", "wlan0"],
             "exclude-uid": [1000],
             "exclude-uid-range": ["2000:2010"]
-        },
-        "include-interface": ["docker0", "virbr0"]
+        }
     }))
     .unwrap();
     assert!(ok_excl.addresses().is_ok());
@@ -181,22 +179,23 @@ fn supported_stacks_and_validation() {
     // include-interface requires auto-redirect and must not overlap exclude-interface
     let bad_incl_no_redir: Config = serde_json::from_value(json!({
         "auto-route": true,
-        "include-interface": ["docker0"]
+        "linux": { "include-interface": ["docker0"] }
     }))
     .unwrap();
     assert!(bad_incl_no_redir.addresses().is_err());
 
     let bad_incl_overlap: Config = serde_json::from_value(json!({
-        "auto-redirect": true,
-        "include-interface": ["docker0"],
-        "linux": { "exclude-interface": ["docker0"] }
+        "linux": {
+            "auto-redirect": true,
+            "include-interface": ["docker0"],
+            "exclude-interface": ["docker0"]
+        }
     }))
     .unwrap();
     assert!(bad_incl_overlap.addresses().is_err());
 
     let custom_mark_ok: Config = serde_json::from_value(json!({
-        "auto-redirect": true,
-        "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 8228 }
+        "linux": { "auto-redirect": true, "routing-mark": 2026, "auto-redirect-input-mark": 8228 }
     }))
     .unwrap();
     assert_eq!(custom_mark_ok.linux.auto_redirect_input_mark, 8228);
@@ -206,8 +205,7 @@ fn supported_stacks_and_validation() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let same_mark_bad: Config = serde_json::from_value(json!({
-            "auto-redirect": true,
-            "linux": { "routing-mark": 2026, "auto-redirect-input-mark": 2026 }
+            "linux": { "auto-redirect": true, "routing-mark": 2026, "auto-redirect-input-mark": 2026 }
         }))
         .unwrap();
         assert!(same_mark_bad.addresses().is_err());
@@ -284,6 +282,8 @@ fn linux_options_have_a_block() {
         json!({ "exclude-interface": ["ap0"] }),
         json!({ "exclude-uid": [1000] }),
         json!({ "exclude-uid-range": ["1:2"] }),
+        json!({ "auto-redirect": true }),
+        json!({ "include-interface": ["docker0"] }),
     ] {
         assert!(serde_json::from_value::<Config>(old).is_err());
     }

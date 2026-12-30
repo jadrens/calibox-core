@@ -45,16 +45,8 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
         "macOS utun currently supports only the smoltcp stack"
     );
     ensure!(
-        !config.auto_redirect,
-        "auto-redirect is supported only on Linux"
-    );
-    ensure!(
         !config.auto_route_lan,
         "auto-route-lan is supported only on Linux"
-    );
-    ensure!(
-        config.include_interface.is_empty(),
-        "include-interface is supported only on Linux"
     );
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");

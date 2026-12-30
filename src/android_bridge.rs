@@ -2069,7 +2069,6 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
         tun.insert("mtu".to_owned(), json!(DEFAULT_MTU));
         tun.insert("addresses".to_owned(), Value::Array(addresses));
         tun.insert("auto-route".to_owned(), json!(false));
-        tun.insert("auto-redirect".to_owned(), json!(false));
         tun.insert("strict-route".to_owned(), json!(false));
         tun.insert("auto-route-lan".to_owned(), json!(false));
         for key in [

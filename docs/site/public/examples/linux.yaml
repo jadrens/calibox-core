@@ -1263,11 +1263,12 @@ route:                                          # 路由规则列表（从上到
 #     max-udp-sessions: 2048                    # 最大并发 TUN UDP 会话数（默认 2048，0 表示不限）
 #     fullcone: false                           # 是否为 TUN 直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
 #     auto-route: true                          # 是否通过 Netlink 自动接管策略路由与 systemd-resolved DNS（默认 false） [需 root / CAP_NET_ADMIN]
-#     auto-redirect: false                      # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
 #     strict-route: false                       # 是否启用严格防泄漏路由（阻断未配置地址族流量，依赖 auto-route，默认 false） [需 root / CAP_NET_ADMIN]
 #     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 linux.exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #     linux:                                    # 仅对 Linux 和 Android 有效，其他系统忽略
 #       route-mode: black                       # Linux 可选 white（除局域网和显式排除外全部进 TUN）或 contra-tun（按连接方向保留入站回包，需 nft_ct）或 all-tun（入站连接也经过 TUN，会临时开启内核转发，需 CAP_NET_RAW），均依赖 auto-route
+#       auto-redirect: false                    # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
+#       include-interface: []                   # 未开启 allow-lan 时允许 auto-redirect prerouting 透明转发的网桥列表（如 ['docker0', 'virbr0']，依赖 auto-redirect） [需 root / CAP_NET_ADMIN]
 #       exclude-interface: []                   # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0', 'docker0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #       exclude-uid: []                         # 从策略路由与重定向中豁免的本机 UID 列表（如 [1000]，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
 #       exclude-uid-range: []                   # 从策略路由与重定向中豁免的 UID 闭区间列表（格式 '1000-1010' 或 '1000:1010'，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]

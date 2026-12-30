@@ -177,12 +177,12 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
 
 fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
     opts.auto_route
-        || opts.auto_redirect
+        || opts.linux.auto_redirect
         || opts.strict_route
         || opts.auto_route_lan
         || !opts.route_exclude_address.is_empty()
         || !opts.linux.exclude_interface.is_empty()
-        || !opts.include_interface.is_empty()
+        || !opts.linux.include_interface.is_empty()
         || !opts.linux.exclude_uid.is_empty()
         || !opts.linux.exclude_uid_range.is_empty()
 }
@@ -190,12 +190,12 @@ fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
 fn clear_host_managed_tun_routing(opts: &mut calibox_tun::Config) {
     opts.auto_route = false;
     opts.linux.route_mode = calibox_tun::RouteMode::Black;
-    opts.auto_redirect = false;
+    opts.linux.auto_redirect = false;
     opts.strict_route = false;
     opts.auto_route_lan = false;
     opts.route_exclude_address.clear();
     opts.linux.exclude_interface.clear();
-    opts.include_interface.clear();
+    opts.linux.include_interface.clear();
     opts.linux.exclude_uid.clear();
     opts.linux.exclude_uid_range.clear();
 }
@@ -2121,8 +2121,7 @@ proxy:
   tun:
     inbound: mixed-in
     auto-route: false
-    auto-redirect: false
-    linux: { routing-mark: 1234 }
+    linux: { auto-redirect: false, routing-mark: 1234 }
 route: ['MATCH,DIRECT']
 "#,
         );

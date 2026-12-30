@@ -79,32 +79,32 @@ pub(crate) fn parse_uid_ranges(config: &Config) -> Result<Vec<(u32, u32)>> {
 }
 
 pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
-    let policy_enabled = config.auto_route || config.auto_redirect;
+    let policy_enabled = config.auto_route || config.linux.auto_redirect;
     if !config.auto_route {
         ensure!(!config.strict_route, "strict-route requires auto-route");
     }
-    if !config.auto_redirect {
+    if !config.linux.auto_redirect {
         ensure!(
-            config.include_interface.is_empty(),
-            "include-interface requires auto-redirect"
+            config.linux.include_interface.is_empty(),
+            "linux.include-interface requires linux.auto-redirect"
         );
     }
     if !policy_enabled {
         ensure!(
             !config.auto_route_lan,
-            "auto-route-lan requires auto-route or auto-redirect"
+            "auto-route-lan requires auto-route or linux.auto-redirect"
         );
         ensure!(
             config.route_exclude_address.is_empty(),
-            "route-exclude-address requires auto-route or auto-redirect"
+            "route-exclude-address requires auto-route or linux.auto-redirect"
         );
         ensure!(
             config.linux.exclude_interface.is_empty(),
-            "linux.exclude-interface requires auto-route or auto-redirect"
+            "linux.exclude-interface requires auto-route or linux.auto-redirect"
         );
         ensure!(
             config.linux.exclude_uid.is_empty() && config.linux.exclude_uid_range.is_empty(),
-            "linux.exclude-uid requires auto-route or auto-redirect"
+            "linux.exclude-uid requires auto-route or linux.auto-redirect"
         );
         return Ok(());
     }
@@ -115,7 +115,7 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         (1..=i32::MAX as u32).contains(&config.linux.routing_mark),
         "invalid TUN routing-mark"
     );
-    if config.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
+    if config.linux.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
         ensure!(
             (1..=i32::MAX as u32).contains(&config.linux.auto_redirect_input_mark),
             "invalid TUN auto-redirect-input-mark"
@@ -155,18 +155,18 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         );
     }
     let mut unique_included = std::collections::HashSet::new();
-    for iface in &config.include_interface {
+    for iface in &config.linux.include_interface {
         ensure!(
             valid_interface_name(iface),
-            "invalid include-interface name {iface:?}"
+            "invalid linux.include-interface name {iface:?}"
         );
         ensure!(
             unique_included.insert(iface.as_str()),
-            "duplicate include-interface {iface:?}"
+            "duplicate linux.include-interface {iface:?}"
         );
         ensure!(
             !unique_ifaces.contains(iface.as_str()),
-            "interface {iface:?} cannot be in both include-interface and linux.exclude-interface"
+            "interface {iface:?} cannot be in both linux.include-interface and linux.exclude-interface"
         );
     }
     parse_uid_ranges(config)?;
@@ -337,7 +337,7 @@ fn plan_family_ops_for(
         ops.push(PlannedOp::Rule(local_rule(family, LOCAL_PRIORITY)));
         ops.push(PlannedOp::RemoveRule(local_rule(family, 0)));
     }
-    if config.auto_redirect && has_family {
+    if config.linux.auto_redirect && has_family {
         let (fwmark_out, fwmark_in) = crate::effective_auto_redirect_marks(
             config.linux.routing_mark,
             config.linux.auto_redirect_input_mark,
@@ -739,7 +739,7 @@ impl Routes {
 
     pub(crate) fn install(config: &Config) -> Result<Self> {
         let mut routes = Self::default();
-        if !config.auto_route && !config.auto_redirect {
+        if !config.auto_route && !config.linux.auto_redirect {
             return Ok(routes);
         }
         let address_nets = config.validated_nets()?;
@@ -788,7 +788,7 @@ impl Routes {
             };
         }
         if address_nets.iter().any(|net| net.addr().is_ipv4()) {
-            if config.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
+            if config.linux.auto_redirect || config.linux.route_mode == crate::RouteMode::AllTun {
                 relax_tun_rp_filter(&mut routes.restore, &config.device);
             }
             #[cfg(target_os = "linux")]
@@ -833,7 +833,7 @@ impl Routes {
         {
             routes.resolved = crate::resolved::ResolvedGuard::install(
                 &config.device,
-                config.auto_route || config.auto_redirect,
+                config.auto_route || config.linux.auto_redirect,
                 should_take_over_resolved(config),
                 &address_nets,
                 &excluded,
@@ -1315,7 +1315,10 @@ mod tests {
         assert!(validate(&with_auto_route, &addrs).is_ok());
 
         let with_auto_redirect = Config {
-            auto_redirect: true,
+            linux: crate::LinuxOptions {
+                auto_redirect: true,
+                ..Default::default()
+            },
             auto_route_lan: true,
             route_exclude_address: vec!["172.31.0.1/32".into()],
             ..Config::default()
@@ -1333,9 +1336,9 @@ mod tests {
         let cfg = Config {
             device: "calibox0".into(),
             auto_route: false,
-            auto_redirect: true,
             dns_hijack: true,
             linux: crate::LinuxOptions {
+                auto_redirect: true,
                 routing_mark: 2026,
                 auto_redirect_input_mark: 0x2023,
                 ..Default::default()

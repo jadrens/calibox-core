@@ -25,7 +25,7 @@ sidebar_position: 5
 - `dialer-proxy` 链路最多 `16` 个节点．转发时读取快照，不加锁．重载时只复用链路未变的节点．
 - 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`（Windows 上为 `WSAEMFILE`/`WSAENOBUFS`）时，暂停接受和建立新连接 250 ms．已有连接不受影响．
 - 在 Linux 上，普通的 `DIRECT` TCP、SOCKS5 出站、不带 TLS 的 HTTP 出站和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
-- 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，Linux/Android 上核心的所有套接字都带有标记 `2026`（`routing-mark`），Windows 上绑定物理默认出口网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`），使自身流量不会再次进入 TUN．
+- 开启 TUN 的 `auto-route` 或 `linux.auto-redirect` 时，Linux/Android 上核心的所有套接字都带有标记 `2026`（`routing-mark`），Windows 上绑定物理默认出口网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`），使自身流量不会再次进入 TUN．
 
 ## 添加协议
 
@@ -47,7 +47,7 @@ sidebar_position: 5
 | 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
 | `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
-| `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp` 的 `tun` | `CAP_NET_ADMIN` |
+| `proxy.tun` 自建设备 / `auto-route` / `linux.auto-redirect` / `tproxy` / `adtp-ftcp` 的 `tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp` 的 `driver`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
 | `adtp-ftcp` 的 `raw`（原始套接字 + `nf_tables`） | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal`（eBPF `struct_ops`） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
@@ -90,7 +90,7 @@ WantedBy=multi-user.target
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-qu-dong) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert 或 `ftcp-win.sys` |
 | `direct-lab` 的 [`syn-bait`](/docs/config/outbounds/direct-lab/#syn-bait) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert |
 | 出站的 [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) | 需要管理员，以及 `calibox-core.exe` 同目录下的 `tcp-cc-win.sys` |
-| 入站的 `tcp-congestion`、`tproxy`、`auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级 |
+| 入站的 `tcp-congestion`、`tproxy`、`linux.auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级 |
 
 Windows Service（SCM）示例：
 

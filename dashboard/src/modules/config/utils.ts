@@ -144,7 +144,7 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'tun.mtu': 'tun_mtu',
   'tun.forward-icmp': 'tun_forward_icmp',
   'tun.auto-route': 'tun_auto_route',
-  'tun.auto-redirect': 'tun_auto_redirect',
+  'tun.linux.auto-redirect': 'tun_auto_redirect',
   'tun.strict-route': 'tun_strict_route',
   'tun.endpoint-independent-nat': 'tun_fullcone',
   'dns.enable': 'dns_server_enable',

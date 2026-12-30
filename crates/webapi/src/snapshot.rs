@@ -132,12 +132,9 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "auto-detect-interface"
                 | "strict-route"
                 | "auto-route-lan"
-                | "auto-redirect"
                 | "endpoint-independent-nat" => value.is_boolean(),
                 "device" | "stack" | "forward-icmp" => value.is_string(),
-                "dns-hijack" | "addresses" | "route-exclude-address" | "include-interface" => {
-                    strings(value)
-                }
+                "dns-hijack" | "addresses" | "route-exclude-address" => strings(value),
                 "linux" => {
                     let Some(linux) = value.as_object_mut() else {
                         return false;
@@ -147,7 +144,10 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                             value.as_str(),
                             Some("black" | "white" | "contra-tun" | "all-tun")
                         ),
-                        "exclude-interface" | "exclude-uid-range" => strings(value),
+                        "auto-redirect" => value.is_boolean(),
+                        "include-interface" | "exclude-interface" | "exclude-uid-range" => {
+                            strings(value)
+                        }
                         "exclude-uid" => value
                             .as_array()
                             .is_some_and(|ids| ids.iter().all(Value::is_u64)),

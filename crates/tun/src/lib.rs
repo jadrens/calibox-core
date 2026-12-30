@@ -126,6 +126,10 @@ pub(crate) fn effective_auto_redirect_marks(
 pub struct LinuxOptions {
     /// Which packets enter the TUN.
     pub route_mode: RouteMode,
+    /// Linux nf_tables TCP transparent redirect to a local listener.
+    pub auto_redirect: bool,
+    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
+    pub include_interface: Vec<String>,
     /// Interfaces whose traffic stays out of the TUN.
     pub exclude_interface: Vec<String>,
     /// UIDs excluded from auto-route and auto-redirect.
@@ -143,6 +147,8 @@ impl Default for LinuxOptions {
     fn default() -> Self {
         Self {
             route_mode: RouteMode::Black,
+            auto_redirect: false,
+            include_interface: Vec::new(),
             exclude_interface: Vec::new(),
             exclude_uid: Vec::new(),
             exclude_uid_range: Vec::new(),
@@ -163,9 +169,6 @@ pub struct Config {
     pub addresses: Vec<String>,
     #[serde(rename(deserialize = "auto-route"))]
     pub auto_route: bool,
-    /// Linux nf_tables TCP transparent redirect to a local listener.
-    #[serde(rename(deserialize = "auto-redirect"))]
-    pub auto_redirect: bool,
     /// Enforce strict TUN routing (blocks unconfigured IP family so traffic cannot leak).
     #[serde(rename(deserialize = "strict-route"))]
     pub strict_route: bool,
@@ -174,8 +177,6 @@ pub struct Config {
     #[serde(rename(deserialize = "auto-route-lan"))]
     pub auto_route_lan: bool,
     pub route_exclude_address: Vec<String>,
-    /// Extra interfaces (e.g. `docker0`, `virbr0`) accepted by `auto-redirect` `prerouting` when `allow-lan` is false.
-    pub include_interface: Vec<String>,
     /// Options that only Linux and Android have. Other systems ignore them.
     pub linux: LinuxOptions,
     /// Optional pre-opened TUN file descriptor inherited from an Android VpnService host.
@@ -258,7 +259,7 @@ impl Config {
     }
 
     pub fn with_include_interface(mut self, interfaces: Vec<String>) -> Self {
-        self.include_interface = interfaces;
+        self.linux.include_interface = interfaces;
         self
     }
 
@@ -484,11 +485,9 @@ impl Default for Config {
             mtu: stack::DEFAULT_MTU,
             addresses: default_addresses(ipv6_available()),
             auto_route: false,
-            auto_redirect: false,
             strict_route: false,
             auto_route_lan: false,
             route_exclude_address: Vec::new(),
-            include_interface: Vec::new(),
             linux: LinuxOptions::default(),
             file_descriptor: None,
             endpoint_independent_nat: false,
@@ -527,7 +526,7 @@ fn prepare_linux_device(
     inbound: String,
     handler: Arc<dyn Handler>,
 ) -> Result<Service> {
-    if config.auto_route || config.auto_redirect {
+    if config.auto_route || config.linux.auto_redirect {
         anyhow::ensure!(
             calibox_transport::net::routing_mark() == config.linux.routing_mark,
             "missing egress routing mark"

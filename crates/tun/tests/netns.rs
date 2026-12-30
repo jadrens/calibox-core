@@ -77,10 +77,10 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.1/32".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: true,
         route_exclude_address: vec!["172.31.0.0/16".into()],
         linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
             exclude_interface: vec!["dummy0".into()],
             exclude_uid: vec![0],
             routing_mark: 7001,
@@ -151,10 +151,10 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         mtu: 1420,
         addresses: vec!["172.19.0.2/32".into()],
         auto_route: false,
-        auto_redirect: true,
         strict_route: false,
         route_exclude_address: vec!["172.31.0.0/16".into()],
         linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
             exclude_interface: vec!["ap0".into()],
             routing_mark: 7001,
             ..Default::default()
@@ -292,7 +292,6 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
             mtu: 1420,
             addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
             auto_route: false,
-            auto_redirect: false,
             strict_route: false,
             route_exclude_address: Vec::new(),
             ..Config::default()
@@ -439,7 +438,6 @@ async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: false,
         strict_route: false,
         linux: calibox_tun::LinuxOptions {
             routing_mark: 7001,
@@ -674,11 +672,11 @@ async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Resu
         mtu: 1420,
         addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
         auto_route: true,
-        auto_redirect: true,
         strict_route: false,
         auto_route_lan: true,
         route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
         linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
             routing_mark: 7001,
             ..Default::default()
         },
@@ -852,8 +850,8 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
             mtu: 1420,
             addresses: vec!["172.19.0.1/32".into(), "fd00:19::1/128".into()],
             auto_route: false,
-            auto_redirect: true,
             linux: calibox_tun::LinuxOptions {
+                auto_redirect: true,
                 routing_mark: 7001,
                 auto_redirect_input_mark: 0x2023,
                 ..Default::default()
@@ -1022,8 +1020,8 @@ async fn linux_tun_auto_redirect_mark_mode_udp_icmp_and_dns_dnat_without_auto_ro
     let handler = Arc::new(EchoHandler::default());
     let config = Config {
         addresses: Vec::new(),
-        auto_redirect: true,
         linux: calibox_tun::LinuxOptions {
+            auto_redirect: true,
             routing_mark: 7001,
             ..Default::default()
         },
@@ -1374,8 +1372,8 @@ input()
     let config = Config {
         auto_route: true,
         stack,
-        auto_redirect,
         linux: calibox_tun::LinuxOptions {
+            auto_redirect,
             route_mode: mode,
             routing_mark: 7001,
             ..Default::default()

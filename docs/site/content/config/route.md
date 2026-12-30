@@ -226,7 +226,7 @@ payload:
 | --- | --- | --- | --- |
 | `http`、`https`、`socks5`、`mixed`，以及 `ss`、`vless` 的 TCP | 支持 | 支持 | 见下文 |
 | `tproxy` | 支持 | 支持 | UDP 支持（Linux 5.19 及以上），TCP 见下文 |
-| TUN | TUN 设备名；启用 `auto-redirect` 时为实际网卡 | 支持 | 见下文 |
+| TUN | TUN 设备名；启用 `linux.auto-redirect` 时为实际网卡 | 支持 | 见下文 |
 | `wireguard` | 不支持 | 支持，取隧道内数据包的值 | 不支持 |
 | `hy2`、`ss` 的 UDP、ADTP 传输 | 不支持 | 不支持 | 不支持 |
 

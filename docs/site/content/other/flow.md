@@ -31,7 +31,7 @@ sidebar_position: 4
 
 ![流量怎样进入核心](/diagrams/packet-entry.svg)
 
-规则、策略组和出站处理的是连接，而不是单个数据包．TUN 收到的 IP 数据包先由网络栈还原成 TCP 连接和 UDP 会话．开启 `auto-redirect` 时，TCP 不经过 TUN 网卡，由防火墙直接转给核心．
+规则、策略组和出站处理的是连接，而不是单个数据包．TUN 收到的 IP 数据包先由网络栈还原成 TCP 连接和 UDP 会话．开启 `linux.auto-redirect` 时，TCP 不经过 TUN 网卡，由防火墙直接转给核心．
 
 发往端口 53 的流量在开启 [`hijack-dns`](/docs/config/dns/) 时由 DNS 模块应答．发往 TUN 自身 DNS 地址的查询也是如此．ping 由 [`forward-icmp`](/docs/config/tun/#forward-icmp) 决定：丢弃、由内核应答，或像连接一样交给引擎．
 

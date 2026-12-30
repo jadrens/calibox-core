@@ -139,7 +139,7 @@ In these cases the server opens a new TCP connection, and the latencies differ a
 
 So keep the rules on the server simple, and route in the client.
 
-If websites should see the TCP fingerprint of your system instead of that of Calibox, use [TUN](/docs/guide/routing/#capture-the-whole-computer) in the client, without `auto-redirect`.
+If websites should see the TCP fingerprint of your system instead of that of Calibox, use [TUN](/docs/guide/routing/#capture-the-whole-computer) in the client, without `linux.auto-redirect`.
 
 ## Through a relay
 

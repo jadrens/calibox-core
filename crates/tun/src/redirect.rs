@@ -314,7 +314,7 @@ impl Redirect {
             mark_v6: self.mark_v6,
             tun_device: &self.config.device,
             allow_lan: self.config.allow_lan,
-            include_interfaces: &self.config.include_interface,
+            include_interfaces: &self.config.linux.include_interface,
             exclude_interfaces: &self.config.linux.exclude_interface,
             explicit_excluded_nets: &self.explicit_excluded_nets,
             uid_ranges: &self.uid_ranges,
@@ -322,7 +322,7 @@ impl Redirect {
     }
 
     pub(crate) fn install(config: &Config) -> Result<Option<Self>> {
-        if !config.auto_redirect {
+        if !config.linux.auto_redirect {
             return Ok(None);
         }
         let address_nets = config.validated_nets()?;
@@ -410,7 +410,7 @@ impl Redirect {
             mark_v6,
             tun_device: &config.device,
             allow_lan: config.allow_lan,
-            include_interfaces: &config.include_interface,
+            include_interfaces: &config.linux.include_interface,
             exclude_interfaces: &config.linux.exclude_interface,
             explicit_excluded_nets: &explicit_excluded_nets,
             uid_ranges: &uid_ranges,
