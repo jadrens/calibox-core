@@ -1,16 +1,23 @@
 name: Release
+run-name: ${{ inputs.tag && format('Release {0}', inputs.tag) || inputs.run && format('Retry {0}', inputs.run) || format('Release checks on {0}', github.ref_name) }}
 
 # A tag like alpha-v0.1.0 builds, tests and publishes a release. It must match VERSION, and CI must
-# have passed for its commit. Runs without a tag stop before publishing.
+# have passed for its commit. Tag pushes dispatch the build on main so releases share caches.
 # When only install tests failed, and not because of the packages, repeat these and publish without
 # building again:
-#   gh workflow run release.yml -f run=<ID of the run> -f images='["debian:11"]'
+#   gh workflow run release.yml --ref main -f run=<ID of the main build> -f images='["debian:11"]'
 on:
   push:
     tags: ['alpha-*', 'beta-*', '[0-9]*']
     branches: ['ci/release*']
   workflow_dispatch:
     inputs:
+      tag:
+        description: Release tag from the push (leave empty for dry runs and retries)
+        default: ''
+      commit:
+        description: Commit from the tag push
+        default: ''
       run:
         description: Publish the packages of this run of a tag
         default: ''
@@ -22,8 +29,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: release-${{ github.ref }}-${{ inputs.tag || inputs.run || 'checks' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.tag && !inputs.run }}
 
 env:
   RUST_VERSION: 1.96.0
@@ -35,17 +42,43 @@ defaults:
     shell: bash
 
 jobs:
+  dispatch:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Start the release on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/heads/main" --jq .sha)
+          [ "$main" = "$GITHUB_SHA" ] || { echo "Tag must point at main"; exit 1; }
+          gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref main \
+            -f tag="$GITHUB_REF_NAME" -f commit="$GITHUB_SHA"
+
   version:
+    if: github.ref_type == 'branch'
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Check the tag
-        if: github.ref_type == 'tag'
-        run: |
-          [ "$GITHUB_REF_NAME" = "$(cat VERSION)" ] || { echo "Tag $GITHUB_REF_NAME does not match VERSION $(cat VERSION)"; exit 1; }
+      - run: bash tools/release/test-verify-source.sh
+      - name: Verify release source
+        if: inputs.tag || inputs.commit || inputs.run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ inputs.commit }}
+          RETRY_RUN: ${{ inputs.run }}
+        run: bash tools/release/verify-source.sh
 
   build:
     needs: version
@@ -74,6 +107,11 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.rust }}
           rustup default "$RUST_VERSION"
+      - name: Cache release dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.rust }}-${{ matrix.edition }}-${{ hashFiles('tools/release/build.sh') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install musl and nfpm
         if: startsWith(matrix.target, 'linux')
         run: |
@@ -119,8 +157,8 @@ jobs:
           if-no-files-found: error
 
   install:
-    needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.run) }}
+    needs: [version, build]
+    if: ${{ !cancelled() && needs.version.result == 'success' && (needs.build.result == 'success' || inputs.run) }}
     permissions:
       actions: read
       contents: read
@@ -150,7 +188,7 @@ jobs:
 
   publish:
     needs: [build, install]
-    if: ${{ !cancelled() && needs.install.result == 'success' && (github.ref_type == 'tag' || inputs.run) }}
+    if: ${{ !cancelled() && needs.install.result == 'success' && github.ref == 'refs/heads/main' && (inputs.tag || inputs.run) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -163,23 +201,22 @@ jobs:
       RUN: ${{ inputs.run || github.run_id }}
       IMAGES: ${{ inputs.images || '[]' }}
     steps:
-      - name: Find the tag and its commit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check original jobs
+        if: inputs.run
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > run.json
-          jq -e '.path | startswith(".github/workflows/release.yml")' run.json
-          tag=$(jq -r .head_branch run.json) commit=$(jq -r .head_sha run.json)
-          [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$commit" ]
           # Everything else of that run must have passed.
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .name' |
             while read -r name; do
               image=${name#install (} image=${image%%,*}
               jq -e --arg image "$image" 'index($image) != null' <<< "$IMAGES" || { echo "$name failed"; exit 1; }
             done
-          printf '%s\n' "TAG=$tag" "COMMIT=$commit" | tee -a "$GITHUB_ENV"
       - name: Wait for CI of this commit
         run: |
           for _ in {1..60}; do
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&head_sha=$COMMIT" --jq '.workflow_runs[] | "\(.status) \(.conclusion)"')
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA" --jq '.workflow_runs[] | "\(.status) \(.conclusion)"')
             echo "${runs:-no run yet}"
             if grep -q ' success$' <<< "$runs"; then exit 0; fi
             if [ -n "$runs" ] && ! grep -qv '^completed' <<< "$runs"; then break; fi
@@ -204,7 +241,13 @@ jobs:
         with:
           subject-path: dist/*
       - name: Publish
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ inputs.commit }}
+          RETRY_RUN: ${{ inputs.run }}
         run: |
+          bash tools/release/verify-source.sh
+          TAG=$(cat VERSION)
           flags=()
           case "$TAG" in alpha-* | beta-*) flags+=(--prerelease) ;; esac
           cat > notes.md <<'EOF'
