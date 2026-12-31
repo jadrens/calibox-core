@@ -1068,7 +1068,13 @@ fn estimate_burst_len_from_pns(lost: &[SentPacket]) -> f64 {
     (lost.len() as f64 / runs as f64).max(1.0)
 }
 
+/// Gaps the receiver remembers, far more than an acknowledgement has room for. What it holds must
+/// not depend on how many packets arrive between two acknowledgements: those left out would count
+/// as lost.
+const MAX_RANGES: usize = 256;
+
 /// Receiver-side ACK tracker supporting both minimal `RETX_ACK` and unified `FEC_ACK`.
+#[derive(Default)]
 pub struct AckReceiver {
     phys_received: Ranges,
     fec_recovered: Ranges,
@@ -1077,29 +1083,12 @@ pub struct AckReceiver {
     ack_pending: bool,
     ack_immediate: bool,
     ack_eliciting_since_ack: u32,
-    max_tracked: usize,
     prev_wire_pn_seen: Option<u64>,
     last_ack_at: Option<Instant>,
     total_phys_seen: u64,
 }
 
 impl AckReceiver {
-    pub fn new(max_tracked: usize) -> Self {
-        Self {
-            phys_received: Ranges::default(),
-            fec_recovered: Ranges::default(),
-            largest_pn: None,
-            largest_recv_at: None,
-            ack_pending: false,
-            ack_immediate: false,
-            ack_eliciting_since_ack: 0,
-            max_tracked: max_tracked.max(256),
-            prev_wire_pn_seen: None,
-            last_ack_at: None,
-            total_phys_seen: 0,
-        }
-    }
-
     /// True if `pn` was recovered via FEC and has not yet been physically received.
     #[inline]
     pub fn is_fec_only_recovered(&self, pn: u64) -> bool {
@@ -1253,15 +1242,8 @@ impl AckReceiver {
     }
 
     fn prune(&mut self) {
-        let Some(largest) = self.largest_pn else {
-            return;
-        };
-        let cutoff = largest.saturating_sub(self.max_tracked as u64);
-        if cutoff == 0 {
-            return;
-        }
-        self.phys_received.forget_before(cutoff);
-        self.fec_recovered.forget_before(cutoff);
+        self.phys_received.keep_newest(MAX_RANGES);
+        self.fec_recovered.keep_newest(MAX_RANGES);
     }
 }
 
@@ -1319,14 +1301,8 @@ impl Ranges {
         }
     }
 
-    fn forget_before(&mut self, cutoff: u64) {
-        while let Some(range) = self.0.front_mut() {
-            if range.1 >= cutoff {
-                range.0 = range.0.max(cutoff);
-                break;
-            }
-            self.0.pop_front();
-        }
+    fn keep_newest(&mut self, ranges: usize) {
+        self.0.drain(..self.0.len().saturating_sub(ranges));
     }
 
     /// `(start, len)` of at most `max` ranges, the newest first.
@@ -1356,9 +1332,9 @@ mod tests {
                     set.remove(&pn);
                 }
                 1 => {
-                    let cutoff = pn.saturating_sub(80);
-                    ranges.forget_before(cutoff);
-                    set.retain(|&p| p >= cutoff);
+                    ranges.keep_newest(5);
+                    let oldest = ranges.0.front().map_or(0, |range| range.0);
+                    set.retain(|&p| p >= oldest);
                 }
                 _ => assert_eq!(ranges.insert(pn), set.insert(pn)),
             }
@@ -1685,9 +1661,27 @@ mod tests {
     }
 
     #[test]
+    fn everything_since_the_last_acknowledgement_is_reported() {
+        let now = Instant::now();
+        let mut rx = AckReceiver::default();
+        for pn in 1..=100_000 {
+            rx.on_physical_recv(pn, true, false, now);
+        }
+        let Some(Frame::RetxAck { recv_ranges, .. }) = rx.build_retx_ack(now) else {
+            panic!("no acknowledgement");
+        };
+        assert_eq!(recv_ranges, [(1, 100_000)]);
+        // Gaps are what takes room.
+        for pn in 0..10_000 {
+            rx.on_physical_recv(100_002 + 2 * pn, true, false, now);
+        }
+        assert_eq!(rx.phys_received.0.len(), MAX_RANGES);
+    }
+
+    #[test]
     fn interleaved_fec_repair_pn_does_not_trigger_gap_ack() {
         let t0 = Instant::now();
-        let mut rx = AckReceiver::new(1024);
+        let mut rx = AckReceiver::default();
         rx.on_physical_recv(1, true, false, t0);
         // PN 2 is a repair packet, PN 3 is the next data packet.
         rx.on_physical_recv(2, false, true, t0);

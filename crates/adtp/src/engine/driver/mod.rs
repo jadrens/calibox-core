@@ -175,6 +175,8 @@ pub(super) struct ConnDriver {
 
 /// Stripes listed in an acknowledgement. It has to fit a packet.
 const MAX_REPORTED_STRIPES: usize = 64;
+/// Packets handled before it is time again to acknowledge and to send.
+const MAX_RX_BATCH: usize = 64;
 
 impl ConnDriver {
     pub(super) fn new(p: ConnInitParams) -> Self {
@@ -741,11 +743,16 @@ impl ConnDriver {
 
             tokio::select! {
                 biased;
+                // Packets may arrive faster than they are handled, so all else goes first.
+                _ = tick.tick() => {
+                    self.on_timer().await;
+                }
                 maybe_pkt = inbound_rx.recv() => {
                     match maybe_pkt {
                         Some(pkt) => {
                             self.on_raw_packet(pkt).await;
-                            while let Ok(pkt2) = inbound_rx.try_recv() {
+                            for _ in 1..MAX_RX_BATCH {
+                                let Ok(pkt2) = inbound_rx.try_recv() else { break };
                                 self.on_raw_packet(pkt2).await;
                                 if self.closed { break; }
                                 if self.path.packets_recv <= 80
@@ -787,9 +794,6 @@ impl ConnDriver {
                         tokio::time::sleep_until(at).await;
                     }
                 }, if fec_tail.is_some() => {}
-                _ = tick.tick() => {
-                    self.on_timer().await;
-                }
             }
         }
 
