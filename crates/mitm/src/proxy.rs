@@ -2103,10 +2103,8 @@ fn parse_and_normalize_content_length(
     headers: &mut Vec<(String, String)>,
 ) -> Result<Option<usize>> {
     let mut parsed: Option<usize> = None;
-    let mut count = 0usize;
     for (k, v) in headers.iter() {
         if k.eq_ignore_ascii_case("content-length") {
-            count += 1;
             let mut saw_part = false;
             for part in v.split(',') {
                 saw_part = true;
@@ -2130,9 +2128,8 @@ fn parse_and_normalize_content_length(
             ensure!(saw_part, "empty Content-Length header");
         }
     }
-    if let Some(val) = parsed
-        && count > 1
-    {
+    // The peer must not see `5, 5` or repeated headers it may read differently.
+    if let Some(val) = parsed {
         crate::rewrite::set_header(headers, "Content-Length", val.to_string());
     }
     Ok(parsed)
@@ -2457,7 +2454,9 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     );
     let status_str = parts.next().context("missing HTTP status code")?;
     ensure!(
-        status_str.len() == 3 && status_str.bytes().all(|b| b.is_ascii_digit()),
+        status_str.len() == 3
+            && !status_str.starts_with('0')
+            && status_str.bytes().all(|b| b.is_ascii_digit()),
         "invalid HTTP status code: {status_str:?}"
     );
     let status: u16 = status_str.parse().context("invalid HTTP status code")?;
@@ -2814,6 +2813,160 @@ fn reason_phrase(status: u16) -> &'static str {
         .unwrap_or("OK")
 }
 
+#[doc(hidden)]
+pub fn fuzz_wire(data: &[u8]) {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        static STORE: CaptureStore = CaptureStore::in_memory(true, crate::CaptureLimits {
+            entries: 1,
+            body: 256,
+            connection: 0,
+            total: 0,
+        })
+        .unwrap();
+    }
+    let _ = detect_protocol(data);
+    let _ = needs_more_protocol_bytes(data);
+    let _ = parse_ssh_banner(data);
+    let _ = parse_tls_client_hello(data);
+    STORE.with(|store| fuzz_websocket(data, store));
+    RUNTIME.with(|rt| {
+        rt.block_on(async {
+            fuzz_heads(data).await;
+            fuzz_chunked(data).await;
+        });
+    });
+}
+
+/// The capture must not depend on how the stream is split into reads.
+fn fuzz_websocket(data: &[u8], store: &CaptureStore) {
+    let run = |step: usize| {
+        let mut parser = WsFrameParser::new("client", 1, 256);
+        for part in data.chunks(step) {
+            parser.feed(part, store);
+        }
+        let pending = parser
+            .pending
+            .map(|f| (f.opcode, f.payload_len, f.received, f.stored));
+        (parser.header, pending)
+    };
+    assert_eq!(run(data.len().max(1)), run(3));
+}
+
+/// A head that is accepted must mean the same to the peer it is forwarded to.
+async fn fuzz_heads(data: &[u8]) {
+    const LIMIT: Duration = Duration::from_secs(5);
+    fn length(framing: &BodyFraming) -> (u8, usize) {
+        match framing {
+            BodyFraming::None => (0, 0),
+            BodyFraming::ContentLength(n) => (1, *n),
+            BodyFraming::Chunked => (2, 0),
+            BodyFraming::UntilEof => (3, 0),
+        }
+    }
+    fn check_length_header(headers: &[(String, String)], framing: &BodyFraming) {
+        if let BodyFraming::ContentLength(n) = framing {
+            let values: Vec<_> = headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(values, [n.to_string()]);
+        }
+    }
+
+    if let Ok(RequestHeadOutcome::Ok(mut head)) =
+        read_request_head(&mut BufReader::new(data), LIMIT).await
+        && let Ok(framing) = parse_request_body_framing(&mut head.headers)
+    {
+        check_length_header(&head.headers, &framing);
+        let mut wire = Vec::new();
+        write_request_head(
+            &mut wire,
+            &head.method,
+            &head.target,
+            &head.version,
+            &head.headers,
+            LIMIT,
+        )
+        .await
+        .expect("an accepted request head can be written");
+        // Separators added on output can push a head at the limit over it.
+        if wire.len() <= MAX_HEADER_BYTES {
+            let Ok(RequestHeadOutcome::Ok(mut again)) =
+                read_request_head(&mut BufReader::new(&wire[..]), LIMIT).await
+            else {
+                panic!("a forwarded request head must parse");
+            };
+            assert_eq!(
+                (&head.method, &head.target, &head.headers),
+                (&again.method, &again.target, &again.headers)
+            );
+            let second = parse_request_body_framing(&mut again.headers).expect("same framing");
+            assert_eq!(length(&framing), length(&second));
+        }
+    }
+
+    if let Ok(Some(mut head)) = read_response_head(&mut BufReader::new(data), LIMIT).await
+        && let Ok(framing) = parse_response_body_framing("GET", head.status, &mut head.headers)
+    {
+        check_length_header(&head.headers, &framing);
+        let mut wire = Vec::new();
+        write_response_head(
+            &mut wire,
+            &head.version,
+            head.status,
+            &head.reason,
+            &head.headers,
+            LIMIT,
+        )
+        .await
+        .expect("an accepted response head can be written");
+        if wire.len() <= MAX_HEADER_BYTES {
+            let mut again = read_response_head(&mut BufReader::new(&wire[..]), LIMIT)
+                .await
+                .expect("a forwarded response head must parse")
+                .expect("a forwarded response head is not empty");
+            assert_eq!((head.status, &head.headers), (again.status, &again.headers));
+            let second = parse_response_body_framing("GET", again.status, &mut again.headers)
+                .expect("same framing");
+            assert_eq!(length(&framing), length(&second));
+        }
+    }
+}
+
+/// Buffering and streaming a chunked body must agree on where it ends and what is in it.
+async fn fuzz_chunked(data: &[u8]) {
+    const LIMIT: Duration = Duration::from_secs(5);
+    const MAX: usize = 64 * 1024;
+    let mut reader = BufReader::new(data);
+    let buffered = read_chunked_bounded(&mut reader, MAX, LIMIT).await;
+    let Ok(ChunkedRead::Complete(body)) = buffered else {
+        return;
+    };
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+
+    let mut reader = BufReader::new(data);
+    let mut wire = Vec::new();
+    let total = stream_remaining_chunks(&mut reader, &mut wire, None, 0, LIMIT)
+        .await
+        .expect("a body that can be buffered can be streamed");
+    let mut streamed_rest = Vec::new();
+    reader.read_to_end(&mut streamed_rest).await.unwrap();
+    assert_eq!((total, &streamed_rest), (body.len(), &rest));
+
+    let Ok(ChunkedRead::Complete(again)) =
+        read_chunked_bounded(&mut BufReader::new(&wire[..]), MAX, LIMIT).await
+    else {
+        panic!("a streamed chunked body must parse");
+    };
+    assert_eq!(again, body);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,6 +3273,35 @@ mod tests {
                 resp.contains("Connection: close\r\n"),
                 "400 response must close connection, got: {resp:?}"
             );
+        }
+    }
+
+    #[test]
+    fn forwards_a_repeated_content_length_as_one_number() {
+        for value in ["5, 5", "5,5", "005"] {
+            let headers = || vec![("Content-Length".to_owned(), value.to_owned())];
+            let one = [("Content-Length".to_owned(), "5".to_owned())];
+
+            let mut request = headers();
+            let framing = parse_request_body_framing(&mut request).unwrap();
+            assert!(matches!(framing, BodyFraming::ContentLength(5)));
+            assert_eq!(request, one, "request {value:?}");
+
+            let mut response = headers();
+            let framing = parse_response_body_framing("GET", 200, &mut response).unwrap();
+            assert!(matches!(framing, BodyFraming::ContentLength(5)));
+            assert_eq!(response, one, "response {value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_a_status_code_that_would_lose_its_leading_zeros() {
+        for (status, valid) in [("000", false), ("099", false), ("100", true), ("999", true)] {
+            let wire = format!("HTTP/1.1 {status} X\r\n\r\n");
+            let head =
+                read_response_head(&mut BufReader::new(wire.as_bytes()), Duration::from_secs(5))
+                    .await;
+            assert_eq!(head.is_ok(), valid, "{status}");
         }
     }
 
