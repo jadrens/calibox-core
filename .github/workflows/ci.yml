@@ -72,8 +72,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt && rustup default "$RUST_VERSION"
+      - uses: ./.github/actions/rust
+        with:
+          components: rustfmt
+          cache: 'false'
       - run: cargo fmt --all --check
 
   # Builds that no test covers: benches, examples and the optional feature.
@@ -86,11 +88,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - uses: ./.github/actions/rust
       - name: All targets
         run: cargo check --workspace --all-targets --locked
       - name: Flight recorder
@@ -106,13 +104,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
-          rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/rust
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+          target: aarch64-linux-android
       - name: Check
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -136,12 +130,9 @@ jobs:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
         with:
           version: '2.16.03'
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/rust
         with:
           key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - name: Check
         run: cargo check --bin calibox-core --features tsubasa,flight-recorder --locked
       - name: Test
@@ -198,12 +189,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/rust
         with:
           key: ${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       # The ICMP tests open unprivileged ping sockets, which the runner image disables.
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
@@ -262,11 +250,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - uses: ./.github/actions/rust
       - name: Preload network and nf_tables kernel modules
         run: |
           for mod in tun veth nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_tproxy nft_socket nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
@@ -307,11 +291,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - uses: ./.github/actions/rust
       - name: Ensure Python cryptography
         run: |
           python3 -c "import cryptography" 2>/dev/null || {
@@ -378,11 +358,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false
+      - uses: ./.github/actions/rust
       - name: Repeat
         run: |
           for mod in tun nf_tables nf_conntrack nf_nat nft_ct nft_nat nft_chain_nat nft_masq nft_redir nft_fib_ipv4 nft_fib_ipv6 nft_fib_inet; do
@@ -408,76 +384,37 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.jobs), 'dashboard')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: client-dashboard
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: ./.github/actions/web
         with:
-          bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run lint
-      - run: bun run format:check
-      - name: Test and lcov coverage gate
-        run: |
-          bun run test:coverage
-          test -s coverage/lcov.info
-          jq -r '
-            .total |
-            "## Dashboard Coverage\n\n| Metric | Covered / Total | Pct |\n| --- | --- | --- |\n" +
-            "| Lines | \(.lines.covered) / \(.lines.total) | \(.lines.pct)% |\n" +
-            "| Statements | \(.statements.covered) / \(.statements.total) | \(.statements.pct)% |\n" +
-            "| Functions | \(.functions.covered) / \(.functions.total) | \(.functions.pct)% |\n" +
-            "| Branches | \(.branches.covered) / \(.branches.total) | \(.branches.pct)% |"
-          ' coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: client-dashboard-lcov
-          path: client-dashboard/coverage/lcov.info
-      - run: bun run build
-      - run: bun run build:demo
+          directory: client-dashboard
 
-  server-dashboard:
+  # The daemon and its pages. It is a Cargo workspace of its own.
+  server-panel:
     needs: changes
-    if: contains(fromJSON(needs.changes.outputs.jobs), 'server-dashboard')
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'server-panel')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: server-dashboard
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: ./.github/actions/web
         with:
-          bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run lint
-      - run: bun run format:check
-      - name: Test and lcov coverage gate
-        run: |
-          bun run test:coverage
-          test -s coverage/lcov.info
-          jq -r '
-            .total |
-            "## Server Dashboard Coverage\n\n| Metric | Covered / Total | Pct |\n| --- | --- | --- |\n" +
-            "| Lines | \(.lines.covered) / \(.lines.total) | \(.lines.pct)% |\n" +
-            "| Statements | \(.statements.covered) / \(.statements.total) | \(.statements.pct)% |\n" +
-            "| Functions | \(.functions.covered) / \(.functions.total) | \(.functions.pct)% |\n" +
-            "| Branches | \(.branches.covered) / \(.branches.total) | \(.branches.pct)% |"
-          ' coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          directory: server-panel/web
+      - uses: ./.github/actions/rust
         with:
-          name: server-dashboard-lcov
-          path: server-dashboard/coverage/lcov.info
-      - run: bun run build
-      - run: bun run build:demo
+          components: rustfmt,clippy
+          workspaces: server-panel
+      - run: cargo fmt --check
+        working-directory: server-panel
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: server-panel
+      - run: cargo test --locked
+        working-directory: server-panel
 
   docs:
     needs: changes

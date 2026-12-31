@@ -8,7 +8,7 @@ import ci_plan as ci
 class PlanTests(unittest.TestCase):
     def test_paths(self):
         self.assertEqual(ci.select(["docs/a.md", "client-dashboard/b.ts"]), {"docs", "dashboard"})
-        self.assertEqual(ci.select(["server-dashboard/b.ts"]), {"server-dashboard"})
+        self.assertEqual(ci.select(["server-panel/src/a.rs", "server-panel/Cargo.lock"]), {"server-panel"})
         self.assertEqual(ci.select(["docs/site/public/examples/a.yaml"]), ci.RUST | {"docs"})
         for path in ["Cargo.lock", "crates/a/Cargo.toml", "tools/build", ".github/workflows/ci.yml"]:
             self.assertEqual(ci.select([path]), ci.ALL)
