@@ -221,199 +221,6 @@ pub trait Control: Send + Sync {
     fn subscribe_capture(&self) -> Result<tokio::sync::broadcast::Receiver<String>, ControlError> {
         Err(ControlError::Unsupported)
     }
-
-    /// 是否已在配置中开启 `api.manage`（同时要求配置了非空 `api.secret`）。
-    fn config_file_manage_enabled(&self) -> bool {
-        false
-    }
-
-    /// 读取启动配置文件的原文、SHA-256 revision 与可写状态。
-    fn get_config_file(&self) -> Result<ConfigFileSnapshot, ConfigFileError> {
-        Err(ConfigFileError::Unsupported)
-    }
-
-    /// 仅按启动文件规则（含相对路径、版本转换与防自锁检查）校验候选配置文本。
-    fn check_config_file(&self, _content: String) -> Result<(), ConfigFileError> {
-        Err(ConfigFileError::Unsupported)
-    }
-
-    /// 校验并写回启动配置文件（保留 `.bak` 与权限/属主，跟随符号链接），可选热重载并在失败时回滚。
-    async fn put_config_file(
-        &self,
-        _req: PutConfigFileRequest,
-    ) -> Result<PutConfigFileResponse, ConfigFileError> {
-        Err(ConfigFileError::Unsupported)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct ConfigFileSnapshot {
-    pub content: String,
-    pub revision: String,
-    pub writable: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PutConfigFileRequest {
-    pub content: String,
-    pub revision: String,
-    pub apply: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct PutConfigFileResponse {
-    pub revision: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckConfigFileRequest {
-    pub content: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum ConfigFileError {
-    Forbidden(&'static str),
-    BadRequest(String),
-    Conflict(String),
-    Internal(String),
-    Unsupported,
-}
-
-impl IntoResponse for ConfigFileError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Forbidden(reason) => error(StatusCode::FORBIDDEN, reason),
-            Self::BadRequest(reason) => {
-                error(StatusCode::BAD_REQUEST, &sanitize_error_message(&reason))
-            }
-            Self::Conflict(reason) => error(StatusCode::CONFLICT, &sanitize_error_message(&reason)),
-            Self::Internal(reason) => error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &sanitize_error_message(&reason),
-            ),
-            Self::Unsupported => ControlError::Unsupported.into_response(),
-        }
-    }
-}
-
-/// 清理返回给管理者的配置校验/重载错误消息，保留行号、字段名与失败原因，剥离可能夹带的凭据字面量或私有 URL 路径。
-pub fn sanitize_error_message(raw: &str) -> String {
-    let mut normalized = String::with_capacity(raw.len());
-    let mut prev_space = false;
-    for ch in raw.chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if mapped == ' ' {
-            if !prev_space && !normalized.is_empty() {
-                normalized.push(' ');
-                prev_space = true;
-            }
-        } else {
-            normalized.push(mapped);
-            prev_space = false;
-        }
-    }
-    while normalized.ends_with(' ') {
-        normalized.pop();
-    }
-    let without_echo = strip_serde_value_echo(&normalized);
-    let without_urls = strip_url_secrets(&without_echo);
-    monitor::redact_sensitive(&without_urls)
-}
-
-fn strip_serde_value_echo(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        let mut matched = false;
-        for (prefix, replacement) in [
-            ("invalid type: string \"", "invalid type: string"),
-            ("invalid value: string \"", "invalid value: string"),
-        ] {
-            if let Some(after) = rest.strip_prefix(prefix) {
-                out.push_str(replacement);
-                let mut chars = after.char_indices();
-                let mut end = after.len();
-                while let Some((idx, ch)) = chars.next() {
-                    if ch == '\\' {
-                        let _ = chars.next();
-                        continue;
-                    }
-                    if ch == '"' {
-                        end = idx + 1;
-                        break;
-                    }
-                }
-                rest = &after[end..];
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("unknown variant `") {
-            out.push_str("unknown variant");
-            if let Some((_, tail)) = after.split_once('`') {
-                rest = tail;
-            } else {
-                rest = "";
-            }
-            continue;
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-fn strip_url_secrets(input: &str) -> String {
-    const SCHEMES: &[&str] = &[
-        "https://", "http://", "quic://", "tls://", "wss://", "ws://", "udp://", "tcp://",
-    ];
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if let Some(scheme) = SCHEMES.iter().copied().find(|s| lower[i..].starts_with(s)) {
-            let prev_ok = i == 0
-                || !input.as_bytes()[i - 1].is_ascii_alphanumeric()
-                    && input.as_bytes()[i - 1] != b'+';
-            if prev_ok {
-                let after_scheme = i + scheme.len();
-                let token_end = input[after_scheme..]
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
-                    })
-                    .map_or(input.len(), |off| after_scheme + off);
-                let url_body = &input[after_scheme..token_end];
-                let authority = url_body.split(['/', '?', '#']).next().unwrap_or("");
-                let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-                out.push_str(&input[i..after_scheme]);
-                out.push_str(host_port);
-                i = token_end;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn json_body_error(err: &serde_json::Error) -> ConfigFileError {
-    let msg = err.to_string();
-    let detail = ["unknown field", "missing field"].iter().find_map(|kind| {
-        let rest = msg.strip_prefix(kind)?.strip_prefix(" `")?;
-        Some(format!(": {kind} {}", rest.split_once('`')?.0))
-    });
-    ConfigFileError::BadRequest(format!(
-        "invalid JSON request body{}",
-        detail.unwrap_or_default()
-    ))
 }
 
 fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -638,15 +445,6 @@ impl App {
             Err(ControlError::Forbidden(reason))
         }
     }
-
-    fn require_config_manage(&self) -> Result<(), ConfigFileError> {
-        if self.secret.is_none() || !self.control.config_file_manage_enabled() {
-            return Err(ConfigFileError::Forbidden(
-                "Configuration file management requires api.secret and api.manage: true",
-            ));
-        }
-        Ok(())
-    }
 }
 
 async fn authorize_rest(State(app): State<App>, request: Request, next: Next) -> Response {
@@ -869,47 +667,6 @@ async fn private_network_cors(req: Request, next: Next) -> Response {
 
 async fn configs(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     snapshot::configs(app.control.configs()).map(Json)
-}
-
-async fn get_config_file(State(app): State<App>) -> Result<Response, ConfigFileError> {
-    app.require_config_manage()?;
-    let snap = tokio::task::spawn_blocking(move || app.control.get_config_file())
-        .await
-        .map_err(|_| ConfigFileError::Internal("configuration file task panicked".into()))??;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snap)).into_response())
-}
-
-async fn check_config_file(
-    State(app): State<App>,
-    body: Bytes,
-) -> Result<StatusCode, ConfigFileError> {
-    app.require_config_manage()?;
-    let req: CheckConfigFileRequest =
-        serde_json::from_slice(&body).map_err(|e| json_body_error(&e))?;
-    tokio::task::spawn_blocking(move || app.control.check_config_file(req.content))
-        .await
-        .map_err(|_| ConfigFileError::Internal("configuration check task panicked".into()))??;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn put_config_file(State(app): State<App>, body: Bytes) -> Result<Response, ConfigFileError> {
-    app.require_config_manage()?;
-    let req: PutConfigFileRequest =
-        serde_json::from_slice(&body).map_err(|e| json_body_error(&e))?;
-    let apply = req.apply;
-    let resp = app.control.put_config_file(req).await?;
-    if apply {
-        Ok((
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONNECTION, "close"),
-            ],
-            Json(resp),
-        )
-            .into_response())
-    } else {
-        Ok(([(header::CACHE_CONTROL, "no-store")], Json(resp)).into_response())
-    }
 }
 
 async fn warnings(State(app): State<App>) -> Json<Value> {
@@ -1280,8 +1037,6 @@ pub async fn serve_with_ui(
         .route("/version", get(version))
         .route("/warnings", get(warnings))
         .route("/configs", get(configs).patch(patch_configs).put(manage))
-        .route("/config/file", get(get_config_file).put(put_config_file))
-        .route("/config/file/check", post(check_config_file))
         .route(
             "/configs/overrides",
             get(config_overrides).delete(clear_config_overrides),
@@ -1920,17 +1675,6 @@ mod tests {
             ("DELETE", "/route/rules/1", None),
             ("DELETE", "/stats", None),
             ("DELETE", "/stats/history", None),
-            ("GET", "/config/file", None),
-            (
-                "PUT",
-                "/config/file",
-                Some(r#"{"content":"route: ['MATCH,DIRECT']","revision":"00","apply":false}"#),
-            ),
-            (
-                "POST",
-                "/config/file/check",
-                Some(r#"{"content":"route: ['MATCH,DIRECT']"}"#),
-            ),
         ] {
             let (status, head, resp) = raw_http(addr, method, path, None, body).await;
             assert_eq!(

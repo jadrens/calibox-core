@@ -122,10 +122,6 @@ impl Config {
                 );
             }
         }
-        ensure!(
-            !self.api.manage || self.api.has_secret(),
-            "api.manage requires api.secret"
-        );
         if self.api.enable {
             let api = self.api.listen;
             ensure!(

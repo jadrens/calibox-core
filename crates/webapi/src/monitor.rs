@@ -495,7 +495,7 @@ fn sanitize_text_with_redaction(input: &str, max_bytes: usize, redact: bool) -> 
     }
 }
 
-pub fn redact_sensitive(input: &str) -> String {
+fn redact_sensitive(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
