@@ -560,6 +560,11 @@ impl Runtime {
             );
         }
         resolve_runtime_paths(&cfg)?;
+        #[cfg(target_os = "macos")]
+        if !check {
+            calibox_macos::set_recovery_dir(cfg.config.data_dir.as_deref());
+            calibox_macos::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
+        }
         #[cfg(windows)]
         if !check {
             calibox_windows::set_recovery_dir(cfg.config.data_dir.as_deref());

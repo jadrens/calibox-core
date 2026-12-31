@@ -74,6 +74,9 @@ calibox-kernel-module = { path = "crates/kernel-module" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+calibox-macos = { path = "crates/macos" }
+
 [target.'cfg(windows)'.dependencies]
 time = { version = "0.3", features = ["formatting", "local-offset"] }
 calibox-windows = { path = "crates/windows" }
