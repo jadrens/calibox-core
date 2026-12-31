@@ -30,10 +30,11 @@ tag: API
       "name": "edge-2",
       "type": "Socks5",
       "udp": true,
+      "layer": "l4ut",
       "dialer-proxy": "pool",
       "history": []
     },
-    "DIRECT": { "name": "DIRECT", "type": "Direct", "udp": true, "history": [] }
+    "DIRECT": { "name": "DIRECT", "type": "Direct", "udp": true, "layer": "l3", "history": [] }
   }
 }
 ```
@@ -47,6 +48,8 @@ tag: API
 | `hidden`、`icon` | 仅策略组：启用 `hide-and-seek: true` 或配置了 `icon` 时返回 |
 | `switch-behavior` | 仅策略组：切换时如何处理连接，见[策略组](/docs/config/group/) |
 | `udp` | 节点是否支持 UDP．策略组和 `REJECT` 不返回 |
+| `layer` | 节点的[级别](/docs/config/outbounds/#ke-chuan-shu-de-liu-liang)：`l3`、`l4ut` 或 `l4t`．策略组和 `REJECT` 不返回 |
+| `transport` | 协议使用的传输．`vless`、`lfp`、`ss` 和 `ss2022` 为 `transport.type`，启用 DirTLS 时为 `dirtls`．`tsubasa` 为 `transport`，设置了 `look` 时加在后面，如 `faketcp-tls`．`https` 为 `tls`．`naive` 只在 `quic: true` 时返回 `quic`．其他类型不返回 |
 | `dialer-proxy` | 配置的前置节点．没有时不返回 |
 | `alive` | 最近一次测速是否成功．连续连接失败达到 [`max-failed-times`](/docs/config/group/#jian-kang-jian-cha) 的节点也为 `false`．第一次测速前不返回．被 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) 停用的节点为 `false` |
 | `history` | 最近 10 次测速，从旧到新．`delay` 单位为毫秒，`0` 表示失败 |

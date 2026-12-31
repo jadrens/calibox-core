@@ -15,20 +15,22 @@ const now = Date.now();
 const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
 const unix = (msAgo: number) => Math.floor((now - msAgo) / 1000);
 
-const NODES: Array<[name: string, type: string, delay: number, dialer?: string]> = [
-  ['🇭🇰 Hong Kong 01', 'Vless', 38],
-  ['🇭🇰 Hong Kong 01{relay}', 'Vless', 52, 'relay'],
+const NODES: Array<
+  [name: string, type: string, delay: number, transport?: string, dialer?: string]
+> = [
+  ['🇭🇰 Hong Kong 01', 'VLESS', 38, 'adtp-ftcp-tls'],
+  ['🇭🇰 Hong Kong 01{relay}', 'VLESS', 52, 'adtp-ftcp-tls', 'relay'],
   ['🇭🇰 Hong Kong 02', 'Hysteria2', 41],
-  ['🇯🇵 Tokyo 01', 'Vless', 64],
-  ['🇯🇵 Tokyo 01{relay}', 'Vless', 71, 'relay'],
-  ['🇯🇵 Osaka 01', 'Shadowsocks', 78],
-  ['🇸🇬 Singapore 01', 'Vless', 82],
+  ['🇯🇵 Tokyo 01', 'VLESS', 64, 'reality'],
+  ['🇯🇵 Tokyo 01{relay}', 'VLESS', 71, 'reality', 'relay'],
+  ['🇯🇵 Osaka 01', 'ss2022', 78, 'tcp'],
+  ['🇸🇬 Singapore 01', 'LFP', 82, 'adtp-udp-quic'],
   ['🇸🇬 Singapore 02', 'Hysteria2', 88],
-  ['🇹🇼 Taipei 01', 'Shadowsocks', 57],
-  ['🇺🇸 Los Angeles 01', 'Vless', 156],
-  ['🇺🇸 Seattle 01', 'Hysteria2', 168],
-  ['🇩🇪 Frankfurt 01', 'Vless', 214],
-  ['🇬🇧 London 01', 'Shadowsocks', 0],
+  ['🇹🇼 Taipei 01', 'ss2022', 57, 'adtp-udp'],
+  ['🇺🇸 Los Angeles 01', 'VLESS', 156, 'dirtls'],
+  ['🇺🇸 Seattle 01', 'WireGuard', 168],
+  ['🇩🇪 Frankfurt 01', 'VLESS', 214, 'xhttp'],
+  ['🇬🇧 London 01', 'Http', 0, 'tls'],
 ];
 
 export const baseDelay = Object.fromEntries(NODES.map(([name, , delay]) => [name, delay]));
@@ -36,12 +38,15 @@ export const baseDelay = Object.fromEntries(NODES.map(([name, , delay]) => [name
 const nodeNames = NODES.map(([name]) => name);
 const byFlag = (...flags: string[]) => nodeNames.filter((n) => flags.some((f) => n.startsWith(f)));
 
-function node([name, type, delay, dialer]: (typeof NODES)[number]) {
+const layerOf = (type: string) => ({ LFP: 'l3', WireGuard: 'l3', Http: 'l4t' })[type] ?? 'l4ut';
+
+function node([name, type, delay, transport, dialer]: (typeof NODES)[number]) {
   return {
     name,
     type,
-    udp: true,
-    xudp: type === 'Vless',
+    udp: layerOf(type) !== 'l4t',
+    layer: layerOf(type),
+    ...(transport ? { transport } : {}),
     tfo: false,
     alive: delay > 0,
     history: [{ time: iso(60_000), delay }],
@@ -50,13 +55,14 @@ function node([name, type, delay, dialer]: (typeof NODES)[number]) {
 }
 
 function group(name: string, type: string, all: string[], selected = all[0]) {
-  return { name, type, udp: true, tfo: false, alive: true, history: [], all, now: selected };
+  return { name, type, tfo: false, alive: true, history: [], all, now: selected };
 }
 
 const builtin = (name: string, type: string) => ({
   name,
   type,
-  udp: true,
+  udp: type === 'Direct',
+  ...(type === 'Direct' ? { layer: 'l3' } : {}),
   tfo: false,
   alive: true,
   history: [],
@@ -82,7 +88,7 @@ export const proxies = Object.fromEntries(
 ) as ProxiesMapping;
 
 export const dialers: Record<string, DialerInfo> = Object.fromEntries(
-  NODES.map(([name, , , dialer]) => {
+  NODES.map(([name, , , , dialer]) => {
     const target = dialer ?? 'DIRECT';
     const info: DialerInfo = {
       name,

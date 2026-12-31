@@ -152,7 +152,7 @@ export function NodeDialerModal({
             <div className={s.badges}>
               {targetProxy?.type ? (
                 <span className={s.typeBadge}>
-                  <ProxyTypeLabel type={targetProxy.type} />
+                  <ProxyTypeLabel proxy={targetProxy} />
                 </span>
               ) : null}
               {chained ? (
@@ -379,7 +379,7 @@ export function NodeDialerModal({
                           <div className={s.optionRight}>
                             {cand !== 'DIRECT' && candProxy?.type ? (
                               <span className={s.optionSub}>
-                                <ProxyTypeLabel type={candProxy.type} />
+                                <ProxyTypeLabel proxy={candProxy} />
                               </span>
                             ) : null}
                             {cand !== 'DIRECT' && candProxy ? (
