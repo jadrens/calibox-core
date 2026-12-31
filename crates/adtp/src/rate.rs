@@ -15,6 +15,9 @@ use crate::config::{Startup, StartupOverrides};
 use crate::path_cache::PathProfile;
 
 const STARTUP_GAIN: f64 = 2.77;
+/// While a long queue may still turn out to be a receiver that stalled for a moment (as the
+/// conservative slow start of RFC 9406, which grows a quarter as fast).
+const DOUBT_GAIN: f64 = 1.0 + (STARTUP_GAIN - 1.0) / 4.0;
 const DRAIN_GAIN: f64 = 0.5;
 const UP_GAIN: f64 = 1.25;
 const DOWN_GAIN: f64 = 0.75;
@@ -99,6 +102,8 @@ pub struct Ack<'a> {
     pub lost: &'a [Instant],
     /// How many arrived that were taken for lost before.
     pub found: usize,
+    /// The connection has no other path.
+    pub alone: bool,
 }
 
 #[derive(Debug)]
@@ -129,6 +134,10 @@ pub struct RateController {
     round_lost: usize,
     best_round: f64,
     rounds_without_growth: u32,
+    /// Since when there has been a long queue without a break, on a path that is the only one.
+    long_since: Option<Instant>,
+    /// Loss in the startup while there was no queue.
+    calm: Loss,
     /// A queue ended the startup, not a rate that no longer grew. A receiver that stalls for a
     /// moment looks the same, so this has to be tried again soon (as RFC 9406 does).
     cut_short: bool,
@@ -236,6 +245,8 @@ impl RateController {
             round_lost: 0,
             best_round: 0.0,
             rounds_without_growth: 0,
+            long_since: None,
+            calm: Loss::default(),
             cut_short: false,
             below: Loss::default(),
             at: Loss::default(),
@@ -315,6 +326,14 @@ impl RateController {
         self.queue > queue_delay(self.min_rtt).max(self.min_rtt / 4)
     }
 
+    /// How long a long queue has to stay until it ends the startup. To end it wrongly costs the
+    /// three round trips until the next probe. That is little on a short path, where the wait
+    /// would only fill the queue. Several paths do not wait either: the longer they all fill their
+    /// queues at once, the more these look like a single one.
+    fn doubt(&self) -> Duration {
+        3 * self.min_rtt.saturating_sub(Duration::from_millis(100))
+    }
+
     /// Share of the packets that get lost however little is sent.
     pub fn path_loss(&self) -> f64 {
         // More than half of it lost is no path to push harder.
@@ -332,6 +351,7 @@ impl RateController {
         let bw = self.bandwidth();
         let to_send = bw / (1.0 - self.path_loss());
         let rate = match self.state {
+            State::Startup if self.long_since.is_some() => DOUBT_GAIN * to_send,
             State::Startup => STARTUP_GAIN * to_send,
             // These have to stay below the capacity even if `path_loss` is wrong.
             State::Drain => DRAIN_GAIN * bw,
@@ -411,11 +431,18 @@ impl RateController {
         }
         let queued = self.queued();
         self.round_queued |= queued;
+        let long = self.long_queue();
+        self.long_since = (long && ack.alone).then(|| self.long_since.unwrap_or(ack.now));
+        let full = match self.long_since {
+            Some(since) => ack.now - since >= self.doubt(),
+            None => long,
+        };
+        let overflows = ack.alone && self.overflows();
         // What looks like a short queue may be jitter that keeps the order of the packets. If it is,
         // the rate goes on growing.
         if self.state == State::Startup
             && queued
-            && (self.rounds_without_growth > 1 || self.long_queue())
+            && (self.rounds_without_growth > 1 || full || overflows)
             && !ack.sample.is_app_limited
         {
             // What arrives now is what the path carries, and the burst was only part of it.
@@ -451,7 +478,11 @@ impl RateController {
         self.round_arrived += ack.arrived.len();
         self.round_lost += ack.lost.len();
         let packets = ack.arrived.iter().map(|at| (at, false));
+        let calm = self.state == State::Startup && !self.round_queued && !self.queued();
         for (sent, lost) in packets.chain(ack.lost.iter().map(|at| (at, true))) {
+            if calm {
+                self.calm.add(lost);
+            }
             if self.at_from.is_some_and(|from| *sent >= from) {
                 if self.at_until.is_none_or(|until| *sent < until) {
                     self.at.add(lost);
@@ -533,8 +564,19 @@ impl RateController {
 
     /// More got lost in this round than the path loses by itself.
     fn too_much_lost(&self) -> bool {
+        self.lost_more_than(&self.below)
+    }
+
+    /// More got lost in this round than before there was a queue. Of a few packets, one or two
+    /// are no sign of it.
+    fn overflows(&self) -> bool {
+        self.round_lost > 8 && self.lost_more_than(&self.calm)
+    }
+
+    fn lost_more_than(&self, usual: &Loss) -> bool {
         let n = (self.round_arrived + self.round_lost) as f64;
-        let p = self.below.at_most();
+        // The bound exceeds 1 as long as next to nothing is known.
+        let p = usual.at_most().min(1.0);
         let chance = SIGNIFICANT * (p * (1.0 - p) / n.max(1.0)).sqrt();
         self.round_lost as f64 / n.max(1.0) > p + chance
     }
@@ -543,6 +585,7 @@ impl RateController {
         self.state = state;
         self.since = now;
         self.first_arrived = 0.0;
+        self.long_since = None;
         match state {
             State::Drain | State::Down => {
                 self.below_from = Some(now);
@@ -662,6 +705,7 @@ mod tests {
                 arrived: &arrived,
                 lost: &lost,
                 found: 0,
+                alone: true,
             });
         }
         (good as f64 / (secs * 0.75), waited / n as f64)
@@ -734,6 +778,47 @@ mod tests {
             );
             assert!(rate > 0.8 * 5e7, "slow at {from}: {rate}");
         }
+    }
+
+    #[test]
+    fn a_long_path_is_filled_at_once_although_the_receiver_stalls() {
+        for from in [0.5, 0.7] {
+            let (rate, _) = run(
+                |t| Path {
+                    rate: if (from..from + 0.06).contains(&t) {
+                        2e6
+                    } else {
+                        5e7
+                    },
+                    delay: 0.2,
+                    queue: 1.0,
+                    loss: 0.0,
+                    jitter: 0.0,
+                },
+                2.0,
+            );
+            // Including the time in which it is found.
+            assert!(rate > 0.235 * 5e7, "slow at {from}: {rate}");
+        }
+    }
+
+    #[test]
+    fn an_overflow_ends_the_startup_before_the_queue_is_long() {
+        let start = Instant::now();
+        let mut rc = RateController::new(start);
+        rc.min_rtt = Duration::from_millis(200);
+        for _ in 0..100 {
+            rc.calm.add(false);
+        }
+        (rc.round_arrived, rc.round_lost) = (100, 8);
+        assert!(!rc.overflows());
+        rc.round_lost = 30;
+        assert!(rc.overflows());
+        // As much was lost without a queue.
+        for n in 0..Loss::PACKETS {
+            rc.calm.add(n % 4 == 0);
+        }
+        assert!(!rc.overflows());
     }
 
     #[test]
