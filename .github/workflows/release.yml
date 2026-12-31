@@ -124,10 +124,6 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/nfpm.tar.gz" "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_$arch.tar.gz"
           echo "$sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c
           sudo tar -C /usr/local/bin -xzf "$RUNNER_TEMP/nfpm.tar.gz" nfpm
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: startsWith(matrix.target, 'linux')
-        with:
-          bun-version: 1.4.5
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
         if: matrix.target == 'windows-x86_64'
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
@@ -145,7 +141,6 @@ jobs:
             rm -rf run && mkdir run && tar -C run --strip-components=1 -xzf "$archive"
             run/calibox-core -V
             run/calibox-core --check -c run/linux.yaml
-            run/calibox-panel -V
           done
       - name: Run it on Windows
         if: startsWith(matrix.target, 'windows')

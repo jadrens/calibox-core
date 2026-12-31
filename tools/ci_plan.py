@@ -8,7 +8,7 @@ import subprocess
 SPECIAL = ("core", "hy2", "dirtls", "adtp")
 TESTS = (*SPECIAL, "crates")
 RUST = {"format", "check", "windows", "android", "netns", "interop", *TESTS}
-ALL = RUST | {"dashboard", "server-panel", "docs"}
+ALL = RUST | {"dashboard", "docs"}
 NETNS = {"tun", "inbound", "ss", "lfp", "adtp", "tsubasa"}
 
 
@@ -43,10 +43,8 @@ def affected(paths, metadata):
 def select(files):
     jobs, paths = set(), set()
     for file in files:
-        if file.startswith("client-dashboard/"):
+        if file.startswith("dashboard/"):
             jobs.add("dashboard")
-        elif file.startswith("server-panel/"):
-            jobs.add("server-panel")
         elif file.startswith("docs/"):
             jobs.add("docs")
             if file.startswith("docs/site/public/examples/"):

@@ -60,8 +60,6 @@ sudo journalctl -u calibox-core -f                      # 查看日志
 
 修改配置后，用 `sudo systemctl reload calibox-core` 重新加载．新配置有错误时会继续使用旧配置．
 
-也可以用[服务端面板](/docs/other/server-panel/)在网页里完成这些操作．
-
 客户端启动后，先用命令行测试：
 
 ```sh

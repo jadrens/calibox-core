@@ -16,7 +16,7 @@ calibox-core 是用 Rust 编写的网络代理内核。它接管本机或局域�
 - **[ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)**：用于丢包高，或对 UDP 限速的线路。
 - **[LFP](https://jadrens.github.io/calibox-core/zh/docs/protocols/lfp/)**：极其轻量的 L3 代理协议，避免因 TCP 和 TLS 握手延迟不一致而被识别为代理。
 
-**[文档](https://jadrens.github.io/calibox-core/zh/)** · [教程](https://jadrens.github.io/calibox-core/zh/docs/guide/choose/) · [English docs](https://jadrens.github.io/calibox-core/en/) · [下载](https://github.com/jadrens/calibox-core/releases) · [在线面板](https://cbox.calico.moe) · [客户端面板演示](https://jadrens.github.io/calibox-core/client-dashboard/) · [服务端面板演示](https://jadrens.github.io/calibox-core/server-panel/)
+**[文档](https://jadrens.github.io/calibox-core/zh/)** · [教程](https://jadrens.github.io/calibox-core/zh/docs/guide/choose/) · [English docs](https://jadrens.github.io/calibox-core/en/) · [下载](https://github.com/jadrens/calibox-core/releases) · [在线面板](https://cbox.calico.moe) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/)
 
 > [!NOTE]
 > 目前只有预发布版（alpha），配置格式和自研协议仍可能变化，升级时请同时更新客户端和服务端。
@@ -118,13 +118,7 @@ calibox-core convert -o config.yaml clash.yaml
 
 运行内核后，打开在线面板 <https://cbox.calico.moe>，填入 API 地址（例如 `http://127.0.0.1:19090`）和密钥。使用在线面板前，必须在配置中设置 `api.secret`。
 
-也可以自己构建[客户端面板](client-dashboard/README.md)，由内核在 `/ui/` 提供。
-
-在服务器上，Linux 安装包自带[服务端面板](https://jadrens.github.io/calibox-core/zh/docs/other/server-panel/)，可以在网页里改配置、管理用户、重启内核：
-
-```sh
-sudo calibox-panel setup
-```
+也可以[自己构建面板](dashboard/README.md)，由内核在 `/ui/` 提供。
 
 ## 性能
 
