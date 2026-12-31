@@ -1074,6 +1074,53 @@ route:
         )
     }
 
+    #[test]
+    fn proxies_snapshot_has_transport_and_layer_of_nodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: client-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
+  - {{ name: plain, type: direct }}
+  - name: ss
+    type: ss
+    server: 127.0.0.1
+    port: 9
+    cipher: aes-128-gcm
+    password: hidden-password
+    transport: {{ type: adtp-udp-obfs, config: {{ obfs-password: hidden-password }} }}
+groups:
+  - {{ name: pool, type: select, proxies: [ss, web] }}
+dns:
+  enable: false
+route:
+  - MATCH,pool
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let raw = Control::proxies(&engine);
+        assert_eq!(raw["ss"]["transport"], "adtp-udp-obfs");
+        assert!(raw["web"].get("transport").is_none());
+        for (name, layer) in [
+            ("ss", "l4ut"),
+            ("web", "l4t"),
+            ("plain", "l3"),
+            ("DIRECT", "l3"),
+        ] {
+            assert_eq!(raw[name]["layer"], layer, "{name}");
+        }
+        for name in ["pool", "GLOBAL", "REJECT"] {
+            assert!(raw[name].get("layer").is_none(), "{name}");
+        }
+        assert!(!raw.to_string().contains("hidden-password"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn proxies_snapshot_exposes_switch_behavior_and_defaults_to_reset_conn() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -5063,546 +5110,6 @@ route:
 
         socks_srv.await?;
         https_srv.await?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod config_file_manage_tests {
-    use super::*;
-    use reqwest::{Client, Method, StatusCode};
-
-    fn reserve_loopback_port() -> Result<u16> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        Ok(port)
-    }
-
-    async fn send_api(
-        client: &Client,
-        api_addr: std::net::SocketAddr,
-        method: Method,
-        path: &str,
-        secret: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<(StatusCode, Value)> {
-        let mut req = client.request(method, format!("http://{api_addr}{path}"));
-        if let Some(token) = secret {
-            req = req.bearer_auth(token);
-        }
-        if let Some(payload) = body {
-            req = req
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&payload)?);
-        }
-        let res = req.send().await?;
-        let status = res.status();
-        let bytes = res.bytes().await?;
-        let json_val = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)?
-        };
-        Ok((status, json_val))
-    }
-
-    async fn wait_for_api(client: &Client, api_addr: std::net::SocketAddr, secret: &str) {
-        let url = format!("http://{api_addr}/version");
-        for _ in 0..100 {
-            if let Ok(res) = client.get(&url).bearer_auth(secret).send().await
-                && res.status() == StatusCode::OK
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        panic!("timed out waiting for API at {api_addr}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn config_file_opt_in_revisions_validation_backup_permissions_and_reload_rollback()
-    -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let secret = "mgmt-test-token";
-        let client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-
-        // 1. Opt-in disabled (manage: false): 401 without token, 403 with valid token.
-        {
-            let api_port = reserve_loopback_port()?;
-            let in_port = reserve_loopback_port()?;
-            let cfg_path = dir.path().join("opt-out.yaml");
-            let yaml = format!(
-                "version: 2\nconfig:\n  data-dir: '{}'\napi:\n  enable: true\n  listen: '127.0.0.1:{api_port}'\n  secret: '{secret}'\n  manage: false\ndns:\n  enable: false\ninbounds:\n  - {{ name: s-in, type: socks5, listen: '127.0.0.1:{in_port}' }}\nroute:\n  - MATCH,DIRECT\n",
-                dir.path().display()
-            );
-            std::fs::write(&cfg_path, &yaml)?;
-            let api_addr: std::net::SocketAddr = format!("127.0.0.1:{api_port}").parse()?;
-            let (stop_tx, join) = crate::spawn_test_supervised_runtime(&cfg_path).await?;
-            wait_for_api(&client, api_addr, secret).await;
-
-            for (method, path, body) in [
-                (Method::GET, "/config/file", None),
-                (
-                    Method::PUT,
-                    "/config/file",
-                    Some(json!({"content": yaml, "revision": "00", "apply": false})),
-                ),
-                (
-                    Method::POST,
-                    "/config/file/check",
-                    Some(json!({"content": yaml})),
-                ),
-            ] {
-                let (unauth_status, _) =
-                    send_api(&client, api_addr, method.clone(), path, None, None).await?;
-                assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
-
-                let (authed_status, _) =
-                    send_api(&client, api_addr, method, path, Some(secret), body).await?;
-                assert_eq!(authed_status, StatusCode::FORBIDDEN);
-            }
-
-            let _ = stop_tx.send(());
-            join.await??;
-        }
-
-        // 2. Opt-in enabled (manage: true) with private 0600 startup file, relative paths,
-        //    version conversion check, anti-lockout, permissions, apply, rollback, and concurrency.
-        let api_port = reserve_loopback_port()?;
-        let in_port = reserve_loopback_port()?;
-        let cfg_dir = dir.path().join("etc");
-        std::fs::create_dir_all(&cfg_dir)?;
-        let rel_ui = cfg_dir.join("panel-ui");
-        std::fs::create_dir_all(&rel_ui)?;
-        std::fs::write(rel_ui.join("index.html"), b"<html>ok</html>")?;
-
-        let cfg_path = cfg_dir.join("server.yaml");
-        let bak_path = cfg_dir.join("server.yaml.bak");
-        let v1_yaml = format!(
-            "version: 2\n# managed server config\nconfig:\n  data-dir: ../state\napi:\n  enable: true\n  listen: '127.0.0.1:{api_port}'\n  secret: '{secret}'\n  manage: true\n  ui: ./panel-ui\ndns:\n  enable: false\nusers:\n  - name: alice\n    password: 'alice-private-cred-1'\ninbounds:\n  - name: socks-a\n    type: socks5\n    listen: '127.0.0.1:{in_port}'\n    users:\n      - user: alice\nroute:\n  - MATCH,DIRECT\n"
-        );
-        std::fs::write(&cfg_path, &v1_yaml)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
-        }
-
-        let api_addr: std::net::SocketAddr = format!("127.0.0.1:{api_port}").parse()?;
-        let (stop_tx, join) = crate::spawn_test_supervised_runtime(&cfg_path).await?;
-        wait_for_api(&client, api_addr, secret).await;
-
-        // GET /config/file returns exact text, sha256 revision, and writable=true.
-        let (snap_status, snap1) = send_api(
-            &client,
-            api_addr,
-            Method::GET,
-            "/config/file",
-            Some(secret),
-            None,
-        )
-        .await?;
-        assert_eq!(snap_status, StatusCode::OK);
-        assert_eq!(snap1["content"].as_str(), Some(v1_yaml.as_str()));
-        assert_eq!(snap1["writable"], json!(true));
-        let rev1 = snap1["revision"].as_str().unwrap().to_owned();
-        assert_eq!(rev1, crate::config_file::sha256_hex(v1_yaml.as_bytes()));
-
-        // POST /config/file/check supports version 1 -> version 2 conversion and relative paths.
-        let legacy_v1_tun = format!(
-            "config:\n  data-dir: ../state\n  on-unprivileged:\n    default: degrade\napi:\n  enable: true\n  listen: '127.0.0.1:{api_port}'\n  secret: '{secret}'\n  manage: true\n  ui: ./panel-ui\ndns:\n  enable: false\ninbounds:\n  - {{ name: socks-a, type: socks5, listen: '127.0.0.1:{in_port}' }}\nproxy:\n  tun:\n    inbound: socks-a\n    routing-mark: 2026\nroute:\n  - MATCH,DIRECT\n"
-        );
-        let (check_legacy_status, _) = send_api(
-            &client,
-            api_addr,
-            Method::POST,
-            "/config/file/check",
-            Some(secret),
-            Some(json!({ "content": legacy_v1_tun })),
-        )
-        .await?;
-        assert_eq!(check_legacy_status, StatusCode::NO_CONTENT);
-
-        // Anti-lockout checks reject removing api.manage, removing api.secret, or disabling API.
-        for (bad_yaml, expected_hint) in [
-            (
-                v1_yaml.replace("manage: true", "manage: false"),
-                "api.manage",
-            ),
-            (v1_yaml.replace("  manage: true\n", ""), "api.manage"),
-            (
-                v1_yaml.replace(&format!("secret: '{secret}'"), "secret: ''"),
-                "api.secret",
-            ),
-            (
-                v1_yaml.replace("enable: true", "enable: false"),
-                "api.enable",
-            ),
-        ] {
-            let (status, err_body) = send_api(
-                &client,
-                api_addr,
-                Method::PUT,
-                "/config/file",
-                Some(secret),
-                Some(json!({
-                    "content": bad_yaml,
-                    "revision": rev1,
-                    "apply": false,
-                })),
-            )
-            .await?;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{expected_hint}");
-            let msg = err_body["message"].as_str().unwrap().to_owned();
-            assert!(
-                msg.contains(expected_hint),
-                "expected {expected_hint} in lockout error: {msg}"
-            );
-            assert_eq!(std::fs::read_to_string(&cfg_path)?, v1_yaml);
-            assert!(!bak_path.exists());
-        }
-
-        // Invalid config returns 400 with reason, never leaks credentials, leaves file and engine unchanged.
-        let invalid_with_creds = format!(
-            "version: 2\nconfig:\n  data-dir: ../state\napi:\n  enable: true\n  listen: '127.0.0.1:{api_port}'\n  secret: '{secret}'\n  manage: true\ndns:\n  enable: false\nusers:\n  - name: alice\n    password: 'alice-private-cred-1'\n    uuid: 'not-a-uuid-secret-999'\ninbounds:\n  - name: socks-a\n    type: socks5\n    listen: '127.0.0.1:{in_port}'\n    users:\n      - user: alice\nroute:\n  - MATCH,DIRECT\n"
-        );
-        let (invalid_status, invalid_body) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": invalid_with_creds,
-                "revision": rev1,
-                "apply": true,
-            })),
-        )
-        .await?;
-        assert_eq!(invalid_status, StatusCode::BAD_REQUEST);
-        let invalid_msg = invalid_body["message"].as_str().unwrap().to_owned();
-        assert!(
-            invalid_msg.contains("uuid"),
-            "missing reason: {invalid_msg}"
-        );
-        for secret_val in [secret, "alice-private-cred-1", "not-a-uuid-secret-999"] {
-            assert!(
-                !invalid_msg.contains(secret_val),
-                "credential {secret_val} leaked in: {invalid_msg}"
-            );
-        }
-        assert_eq!(std::fs::read_to_string(&cfg_path)?, v1_yaml);
-        assert!(!bak_path.exists());
-
-        // Wrong revision returns 409 and leaves disk untouched.
-        let v2_yaml = v1_yaml.replace(
-            "    password: 'alice-private-cred-1'\n",
-            "    password: 'alice-private-cred-1'\n  - name: bob\n    password: 'bob-private-cred-2'\n",
-        );
-        let (wrong_rev_status, _) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": v2_yaml,
-                "revision": "0000000000000000000000000000000000000000000000000000000000000000",
-                "apply": false,
-            })),
-        )
-        .await?;
-        assert_eq!(wrong_rev_status, StatusCode::CONFLICT);
-        assert_eq!(std::fs::read_to_string(&cfg_path)?, v1_yaml);
-
-        // PUT with apply=false writes file atomically, writes .bak with 0600 permissions, keeps engine un-reloaded.
-        let (put_no_apply_status, put_no_apply_body) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": v2_yaml,
-                "revision": rev1,
-                "apply": false,
-            })),
-        )
-        .await?;
-        assert_eq!(put_no_apply_status, StatusCode::OK);
-        let rev2 = put_no_apply_body["revision"].as_str().unwrap().to_owned();
-        assert_eq!(rev2, crate::config_file::sha256_hex(v2_yaml.as_bytes()));
-        assert_eq!(std::fs::read_to_string(&cfg_path)?, v2_yaml);
-        assert_eq!(std::fs::read_to_string(&bak_path)?, v1_yaml);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let file_mode = std::fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
-            let bak_mode = std::fs::metadata(&bak_path)?.permissions().mode() & 0o777;
-            assert_eq!(file_mode, 0o600, "config file must stay 0600 private");
-            assert_eq!(bak_mode, 0o600, "backup file must stay 0600 private");
-        }
-        let (_, users_before_apply) =
-            send_api(&client, api_addr, Method::GET, "/users", Some(secret), None).await?;
-        assert!(users_before_apply["users"].get("alice").is_some());
-        assert!(users_before_apply["users"].get("bob").is_none());
-
-        // PUT with apply=true reloads the engine like PUT /configs.
-        let v3_yaml = format!("{v2_yaml}# reload comment\n");
-        let (put_apply_status, put_apply_body) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": v3_yaml,
-                "revision": rev2,
-                "apply": true,
-            })),
-        )
-        .await?;
-        assert_eq!(put_apply_status, StatusCode::OK);
-        let rev3 = put_apply_body["revision"].as_str().unwrap().to_owned();
-        wait_for_api(&client, api_addr, secret).await;
-        let (_, users_after_apply) =
-            send_api(&client, api_addr, Method::GET, "/users", Some(secret), None).await?;
-        assert!(users_after_apply["users"].get("alice").is_some());
-        assert!(users_after_apply["users"].get("bob").is_some());
-        assert_eq!(std::fs::read_to_string(&bak_path)?, v2_yaml);
-
-        // Reload failure (port already occupied by another process) restores previous file & backup and keeps engine alive.
-        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let occupied_port = occupied.local_addr()?.port();
-        let conflict_port_yaml = v3_yaml.replace(
-            "route:\n",
-            &format!(
-                "  - name: conflict-in\n    type: socks5\n    listen: '127.0.0.1:{occupied_port}'\nroute:\n"
-            ),
-        );
-        let (reload_fail_status, reload_err_body) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": conflict_port_yaml,
-                "revision": rev3,
-                "apply": true,
-            })),
-        )
-        .await?;
-        assert_eq!(reload_fail_status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(
-            reload_err_body["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("restored previous configuration file"),
-            "unexpected reload failure message: {reload_err_body}"
-        );
-        wait_for_api(&client, api_addr, secret).await;
-        assert_eq!(std::fs::read_to_string(&cfg_path)?, v3_yaml);
-        assert_eq!(std::fs::read_to_string(&bak_path)?, v2_yaml);
-
-        // A client that disconnects right after the write does not leave the failing file behind.
-        let mut requests = tokio::task::JoinSet::new();
-        requests.spawn({
-            let (client, body) = (
-                client.clone(),
-                json!({ "content": conflict_port_yaml, "revision": rev3, "apply": true }),
-            );
-            async move {
-                let path = "/config/file";
-                send_api(
-                    &client,
-                    api_addr,
-                    Method::PUT,
-                    path,
-                    Some(secret),
-                    Some(body),
-                )
-                .await
-            }
-        });
-        let mut written = false;
-        for _ in 0..5000 {
-            if std::fs::read_to_string(&cfg_path)? == conflict_port_yaml {
-                written = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        requests.shutdown().await;
-        assert!(written, "the file was never written");
-        for _ in 0..200 {
-            if std::fs::read_to_string(&cfg_path)? == v3_yaml {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert_eq!(std::fs::read_to_string(&cfg_path)?, v3_yaml);
-        drop(occupied);
-        wait_for_api(&client, api_addr, secret).await;
-
-        // Concurrent PUT requests with the same revision serialize cleanly: one succeeds (200), one gets 409.
-        let c_a = format!("{v3_yaml}# concurrent-a\n");
-        let c_b = format!("{v3_yaml}# concurrent-b\n");
-        let fut_a = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({ "content": c_a, "revision": rev3, "apply": false })),
-        );
-        let fut_b = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({ "content": c_b, "revision": rev3, "apply": false })),
-        );
-        let (res_a, res_b) = tokio::join!(fut_a, fut_b);
-        let mut statuses = [res_a?.0, res_b?.0];
-        statuses.sort();
-        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
-        let final_disk = std::fs::read_to_string(&cfg_path)?;
-        assert!(final_disk == c_a || final_disk == c_b);
-
-        let _ = stop_tx.send(());
-        join.await??;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn config_file_follows_symlinks_and_falls_back_to_in_place_in_unwritable_dir()
-    -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir()?;
-        let secret = "symlink-test-token";
-        let client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-
-        let real_dir = dir.path().join("real");
-        let link_dir = dir.path().join("links");
-        std::fs::create_dir_all(&real_dir)?;
-        std::fs::create_dir_all(&link_dir)?;
-
-        let api_port = reserve_loopback_port()?;
-        let in_port = reserve_loopback_port()?;
-        let real_cfg = real_dir.join("actual.yaml");
-        let real_bak = real_dir.join("actual.yaml.bak");
-        let link_cfg = link_dir.join("startup.yaml");
-        std::os::unix::fs::symlink("../real/actual.yaml", &link_cfg)?;
-
-        let yaml_initial = format!(
-            "version: 2\nconfig:\n  data-dir: '{}'\napi:\n  enable: true\n  listen: '127.0.0.1:{api_port}'\n  secret: '{secret}'\n  manage: true\ndns:\n  enable: false\ninbounds:\n  - {{ name: s-in, type: socks5, listen: '127.0.0.1:{in_port}' }}\nroute:\n  - MATCH,DIRECT\n",
-            dir.path().join("data").display()
-        );
-        std::fs::write(&real_cfg, &yaml_initial)?;
-        std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o640))?;
-
-        let api_addr: std::net::SocketAddr = format!("127.0.0.1:{api_port}").parse()?;
-        let (stop_tx, join) = crate::spawn_test_supervised_runtime(&link_cfg).await?;
-        wait_for_api(&client, api_addr, secret).await;
-
-        let (_, snap1) = send_api(
-            &client,
-            api_addr,
-            Method::GET,
-            "/config/file",
-            Some(secret),
-            None,
-        )
-        .await?;
-        let rev1 = snap1["revision"].as_str().unwrap().to_owned();
-
-        // 1. Update through symlink preserves the symlink and writes actual.yaml + actual.yaml.bak with 0640 mode.
-        let yaml_next = format!("{yaml_initial}# via symlink\n");
-        let (res1_status, res1_body) = send_api(
-            &client,
-            api_addr,
-            Method::PUT,
-            "/config/file",
-            Some(secret),
-            Some(json!({
-                "content": yaml_next,
-                "revision": rev1,
-                "apply": false,
-            })),
-        )
-        .await?;
-        assert_eq!(res1_status, StatusCode::OK);
-        let rev2 = res1_body["revision"].as_str().unwrap().to_owned();
-        assert!(
-            std::fs::symlink_metadata(&link_cfg)?
-                .file_type()
-                .is_symlink(),
-            "startup symlink must not be replaced by a regular file"
-        );
-        assert_eq!(std::fs::read_to_string(&real_cfg)?, yaml_next);
-        assert_eq!(std::fs::read_to_string(&real_bak)?, yaml_initial);
-        assert_eq!(
-            std::fs::metadata(&real_cfg)?.permissions().mode() & 0o777,
-            0o640
-        );
-        assert_eq!(
-            std::fs::metadata(&real_bak)?.permissions().mode() & 0o777,
-            0o640
-        );
-
-        // 2. When directory is not writable (0500), falls back to writing in place while preserving mode and inode.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::MetadataExt;
-            let inode_before = std::fs::metadata(&real_cfg)?.ino();
-            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o500))?;
-
-            let (_, snap_ro_dir) = send_api(
-                &client,
-                api_addr,
-                Method::GET,
-                "/config/file",
-                Some(secret),
-                None,
-            )
-            .await?;
-            assert_eq!(snap_ro_dir["writable"], json!(true));
-
-            let yaml_inplace = format!("{yaml_next}# in-place fallback\n");
-            let (status_inplace, _) = send_api(
-                &client,
-                api_addr,
-                Method::PUT,
-                "/config/file",
-                Some(secret),
-                Some(json!({
-                    "content": yaml_inplace,
-                    "revision": rev2,
-                    "apply": false,
-                })),
-            )
-            .await?;
-            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700))?;
-            assert_eq!(status_inplace, StatusCode::OK);
-            assert_eq!(std::fs::read_to_string(&real_cfg)?, yaml_inplace);
-            assert_eq!(std::fs::metadata(&real_cfg)?.ino(), inode_before);
-            assert_eq!(
-                std::fs::metadata(&real_cfg)?.permissions().mode() & 0o777,
-                0o640
-            );
-        }
-
-        let _ = stop_tx.send(());
-        join.await??;
         Ok(())
     }
 }

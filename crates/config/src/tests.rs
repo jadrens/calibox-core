@@ -77,7 +77,6 @@ route:
     assert!(!minimal.config.persist.test_history);
     assert!(minimal.config.persist.route && minimal.mitm.persist && minimal.capture.persist);
     assert!(!minimal.api.enable);
-    assert!(!minimal.api.manage);
     assert!(minimal.api.redact_logs);
     assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());
     assert!(minimal.api.ui.is_none());
@@ -212,36 +211,6 @@ config:
     let api_no_redact =
         Config::parse(Path::new("cfg.yaml"), &base("api: { redact-logs: false }")).unwrap();
     assert!(!api_no_redact.api.redact_logs);
-
-    let api_manage_ok = Config::parse(
-        Path::new("cfg.yaml"),
-        &base("api: { enable: true, secret: 's3cr3t', manage: true }"),
-    )
-    .unwrap();
-    assert!(api_manage_ok.api.manage);
-
-    let api_manage_disabled_ok = Config::parse(
-        Path::new("cfg.yaml"),
-        &base("api: { enable: false, secret: 's3cr3t', manage: true }"),
-    )
-    .unwrap();
-    assert!(api_manage_disabled_ok.api.manage);
-
-    for bad_manage in [
-        "api: { manage: true }",
-        "api: { enable: true, manage: true }",
-        "api: { enable: true, secret: '', manage: true }",
-        "api: { enable: true, secret: '   ', manage: true }",
-    ] {
-        let err = Config::parse(Path::new("cfg.yaml"), &base(bad_manage))
-            .err()
-            .unwrap();
-        assert!(
-            format!("{err:#}").contains("api.manage requires api.secret"),
-            "unexpected error for {bad_manage}: {err:#}"
-        );
-    }
-
     for bad_secret_type in [
         "api: { secret: [secret_item_987654321] }",
         "api: { secret: { token: secret_item_987654321 } }",
@@ -2413,5 +2382,60 @@ route: ['MATCH,o']
     ];
     for yaml in bad_yamls {
         assert!(parse(yaml).is_err(), "expected failure for:\n{yaml}");
+    }
+}
+
+#[test]
+fn a_node_names_what_it_runs_over() {
+    let reality = json!({"transport": { "type": "reality" }});
+    let dirtls = json!({"transport": { "type": "reality", "config": {
+        "ext": {"dirtls": { "enable": true, "secret": "s" }},
+    }}});
+    let transport = |name| json!({"transport": { "type": name }});
+    for (kind, options, expected, layer) in [
+        ("vless", json!({}), Some("tcp"), "l4ut"),
+        ("vless", transport("xhttp"), Some("xhttp"), "l4ut"),
+        ("vless", reality, Some("reality"), "l4ut"),
+        ("vless", dirtls, Some("dirtls"), "l4ut"),
+        (
+            "lfp",
+            transport("adtp-udp-quic"),
+            Some("adtp-udp-quic"),
+            "l3",
+        ),
+        ("ss2022", json!({"allow-udp": false}), Some("tcp"), "l4t"),
+        ("tsubasa", json!({}), Some("udp"), "l4ut"),
+        (
+            "tsubasa",
+            json!({"transport": "auto", "look": "none"}),
+            Some("auto"),
+            "l4ut",
+        ),
+        (
+            "tsubasa",
+            json!({"transport": "faketcp", "look": "tls"}),
+            Some("faketcp-tls"),
+            "l4ut",
+        ),
+        ("naive", json!({}), None, "l4ut"),
+        (
+            "naive",
+            json!({"quic": true, "udp-over-tcp": false}),
+            Some("quic"),
+            "l4t",
+        ),
+        ("http", json!({}), None, "l4t"),
+        ("https", json!({}), Some("tls"), "l4t"),
+        ("hy2", json!({}), None, "l4ut"),
+        ("wireguard", json!({}), None, "l3"),
+        ("tailscale", json!({}), None, "l3"),
+    ] {
+        let mut value = json!({ "name": "n", "type": kind });
+        let fields = options.as_object().unwrap().clone();
+        value.as_object_mut().unwrap().extend(fields);
+        let node = node_from_json(value);
+        let actual = (node.transport_name(), node.level().name());
+        let expected = (expected.map(Into::into), layer);
+        assert_eq!(actual, expected, "{kind} {options}");
     }
 }

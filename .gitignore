@@ -31,11 +31,11 @@
 /client-dashboard/public
 /client-dashboard/pkg
 /client-dashboard/public.zip
-/server-dashboard/node_modules
-/server-dashboard/public
-/server-dashboard/dist-demo
-/server-dashboard/coverage
-/server-dashboard/public.zip
+/server-panel/target
+/server-panel/web/node_modules
+/server-panel/web/public
+/server-panel/web/dist-demo
+/server-panel/web/coverage
 __pycache__/
 *.db
 *.db-shm

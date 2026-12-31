@@ -5,7 +5,6 @@ pub mod add_nodes_cli;
 #[cfg(unix)]
 mod android_bridge;
 mod capture;
-mod config_file;
 pub mod convert_cli;
 mod delay;
 mod dialer;
@@ -483,16 +482,7 @@ struct Services {
 }
 
 impl Runtime {
-    fn prepare(self: &Arc<Self>, cfg: Config, check: bool) -> Result<Services> {
-        self.prepare_with_mode(cfg, check, true)
-    }
-
-    fn prepare_with_mode(
-        self: &Arc<Self>,
-        mut cfg: Config,
-        check: bool,
-        emit_warnings: bool,
-    ) -> Result<Services> {
+    fn prepare(self: &Arc<Self>, mut cfg: Config, check: bool) -> Result<Services> {
         ensure!(
             cfg.config
                 .updates
@@ -518,22 +508,20 @@ impl Runtime {
             privilege::probe_windows_drivers(&cfg, &mut caps)?;
         }
         let mut warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
-        if emit_warnings {
+        for w in &warnings {
+            tracing::warn!(
+                code = %w.code,
+                feature = %w.feature,
+                target = %w.target,
+                action = %w.action,
+                "{}",
+                w.message
+            );
+        }
+        if check && !warnings.is_empty() {
+            eprintln!("Warnings ({} privilege degradation(s)):", warnings.len());
             for w in &warnings {
-                tracing::warn!(
-                    code = %w.code,
-                    feature = %w.feature,
-                    target = %w.target,
-                    action = %w.action,
-                    "{}",
-                    w.message
-                );
-            }
-            if check && !warnings.is_empty() {
-                eprintln!("Warnings ({} privilege degradation(s)):", warnings.len());
-                for w in &warnings {
-                    eprintln!("  [WARN {}] {}: {}", w.code, w.target, w.message);
-                }
+                eprintln!("  [WARN {}] {}: {}", w.code, w.target, w.message);
             }
         }
         if inherited_tun_mode {
@@ -1081,208 +1069,6 @@ impl Runtime {
             .await
             .map_err(|_| ControlError::Internal)?;
         Ok(())
-    }
-
-    pub(crate) fn get_config_file(
-        &self,
-    ) -> std::result::Result<calibox_webapi::ConfigFileSnapshot, calibox_webapi::ConfigFileError>
-    {
-        config_file::read_startup_file(&self.path)
-    }
-
-    pub(crate) fn check_config_file(
-        self: &Arc<Self>,
-        content: &str,
-    ) -> std::result::Result<(), calibox_webapi::ConfigFileError> {
-        self.validate_managed_config(content)
-    }
-
-    fn validate_managed_config(
-        self: &Arc<Self>,
-        content: &str,
-    ) -> std::result::Result<(), calibox_webapi::ConfigFileError> {
-        use calibox_webapi::{ConfigFileError, sanitize_error_message};
-        let bad = |err: anyhow::Error| {
-            ConfigFileError::BadRequest(sanitize_error_message(&format!("{err:#}")))
-        };
-        let mut cfg = Config::parse_unvalidated(&self.path, content).map_err(bad)?;
-        if !cfg.api.enable {
-            return Err(ConfigFileError::BadRequest(
-                "refusing to disable api.enable; edit the configuration file on disk to turn off the API"
-                    .into(),
-            ));
-        }
-        if !cfg.api.has_secret() {
-            return Err(ConfigFileError::BadRequest(
-                "refusing to remove api.secret; remote configuration management requires api.secret"
-                    .into(),
-            ));
-        }
-        if !cfg.api.manage {
-            return Err(ConfigFileError::BadRequest(
-                "refusing to disable api.manage; edit the configuration file on disk to turn off remote configuration management"
-                    .into(),
-            ));
-        }
-        apply_cli_overrides(&mut cfg, self.cli_data_dir.as_deref(), self.cli_ext_ctl)
-            .map_err(bad)?;
-        cfg.validate().map_err(bad)?;
-        let _ = self.prepare_with_mode(cfg, true, false).map_err(bad)?;
-        Ok(())
-    }
-
-    pub(crate) async fn put_config_file(
-        self: &Arc<Self>,
-        caller: &Engine,
-        req: calibox_webapi::PutConfigFileRequest,
-    ) -> std::result::Result<calibox_webapi::PutConfigFileResponse, calibox_webapi::ConfigFileError>
-    {
-        use calibox_webapi::ConfigFileError;
-        let caller = self
-            .current
-            .read()
-            .upgrade()
-            .filter(|cur| std::ptr::eq(Arc::as_ptr(cur), caller))
-            .ok_or_else(|| {
-                ConfigFileError::Conflict(
-                    "configuration generation was replaced; reload before saving".into(),
-                )
-            })?;
-        // The HTTP server drops the handler when the client disconnects. A separate task still
-        // finishes the write, the reload and, after a failure, the rollback.
-        let runtime = self.clone();
-        tokio::spawn(async move { runtime.write_config_file(caller, req).await })
-            .await
-            .map_err(|_| ConfigFileError::Internal("configuration write task panicked".into()))?
-    }
-
-    async fn write_config_file(
-        self: Arc<Self>,
-        caller: Arc<Engine>,
-        req: calibox_webapi::PutConfigFileRequest,
-    ) -> std::result::Result<calibox_webapi::PutConfigFileResponse, calibox_webapi::ConfigFileError>
-    {
-        use calibox_webapi::{ConfigFileError, PutConfigFileResponse, sanitize_error_message};
-        let _guard = self.operation.lock().await;
-        if caller.stats.retired.is_cancelled()
-            || !std::ptr::eq(self.current.read().as_ptr(), Arc::as_ptr(&caller))
-        {
-            return Err(ConfigFileError::Conflict(
-                "configuration generation was replaced; reload before saving".into(),
-            ));
-        }
-        let runtime = self.clone();
-        let revision = req.revision;
-        let content = req.content;
-        let written = tokio::task::spawn_blocking(move || {
-            let rt_for_check = runtime.clone();
-            config_file::write_with_backup(&runtime.path, &revision, &content, || {
-                rt_for_check.validate_managed_config(&content)
-            })
-        })
-        .await
-        .map_err(|_| ConfigFileError::Internal("configuration write task panicked".into()))??;
-
-        if req.apply {
-            caller.flush_stats_sync();
-            let _notify = ReloadNotifyGuard::begin();
-            let runtime = self.clone();
-            let prepared = tokio::task::spawn_blocking(
-                move || -> Result<(Services, Option<calibox_config::Tun>)> {
-                    let mut cfg = Config::load_unvalidated(&runtime.path)?;
-                    apply_cli_overrides(
-                        &mut cfg,
-                        runtime.cli_data_dir.as_deref(),
-                        runtime.cli_ext_ctl,
-                    )?;
-                    let dp = runtime.dns_patch.read().clone();
-                    if !dp.is_empty() {
-                        dp.apply_to(&mut cfg.dns, runtime.base_dir())?;
-                    }
-                    let mut next_template = runtime.tun_template.read().clone();
-                    if runtime.vpn.is_none() {
-                        if let Some(tun) = &cfg.proxy.tun {
-                            next_template = Some(tun.clone());
-                        }
-                        if let Some(ov) = *runtime.tun_override.read() {
-                            apply_tun_override(&mut cfg, ov, &next_template)?;
-                        }
-                        let tp = runtime.tun_patch.read().clone();
-                        if !tp.is_empty()
-                            && let Some(tun) = &mut cfg.proxy.tun
-                        {
-                            tp.apply_to(&mut tun.options);
-                        }
-                    } else {
-                        let tp = runtime.tun_patch.read().clone();
-                        if !tp.is_empty()
-                            && let Some(tun) = &mut cfg.proxy.tun
-                        {
-                            tp.apply_to(&mut tun.options);
-                        }
-                    }
-                    runtime.apply_allow_lan(&mut cfg);
-                    cfg.validate()?;
-                    let prev_template =
-                        std::mem::replace(&mut *runtime.tun_template.write(), next_template);
-                    match runtime.prepare(cfg, false) {
-                        Ok(services) => Ok((services, prev_template)),
-                        Err(err) => {
-                            *runtime.tun_template.write() = prev_template;
-                            Err(err)
-                        }
-                    }
-                },
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("configuration reload task panicked"))
-            .and_then(|r| r);
-
-            let reload_outcome = match prepared {
-                Ok((next, prev_template)) => match self.handle.replace(Arc::new(next)).await {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        *self.tun_template.write() = prev_template;
-                        Err(err)
-                    }
-                },
-                Err(err) => Err(err),
-            };
-
-            if let Err(reload_err) = reload_outcome {
-                let sanitized = sanitize_error_message(&format!("{reload_err:#}"));
-                let restore_res = tokio::task::spawn_blocking(move || written.rollback())
-                    .await
-                    .map_err(|_| std::io::Error::other("rollback task panicked"))
-                    .and_then(|r| r);
-                return match restore_res {
-                    Ok(()) => {
-                        tracing::error!(
-                            error = %sanitized,
-                            "configuration file reload failed; restored previous file"
-                        );
-                        Err(ConfigFileError::Internal(format!(
-                            "reload failed, restored previous configuration file: {sanitized}"
-                        )))
-                    }
-                    Err(restore_err) => {
-                        tracing::error!(
-                            error = %sanitized,
-                            restore_kind = ?restore_err.kind(),
-                            "configuration file reload failed and restoring previous file failed"
-                        );
-                        Err(ConfigFileError::Internal(format!(
-                            "reload failed ({sanitized}) and restoring previous file failed ({})",
-                            restore_err.kind()
-                        )))
-                    }
-                };
-            }
-        }
-
-        Ok(PutConfigFileResponse {
-            revision: written.new_revision,
-        })
     }
 
     async fn execute_upgrade_locked(
@@ -1935,53 +1721,6 @@ fn packet_handler(engine: Arc<Engine>, use_nat: bool) -> Arc<dyn calibox_transpo
     } else {
         engine
     }
-}
-
-#[cfg(test)]
-pub(crate) async fn spawn_test_supervised_runtime(
-    path: &Path,
-) -> Result<(
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<()>>,
-)> {
-    let cfg = Config::load(path)?;
-    let (handle, supervisor) = reload::channel();
-    let paths = resolve_runtime_paths(&cfg)?;
-    let initial_template = cfg.proxy.tun.clone();
-    let (updates_schedule, _updates_rx) = tokio::sync::watch::channel(None);
-    let runtime = Arc::new(Runtime {
-        path: path.to_owned(),
-        os: Arc::new(platform::Native),
-        vpn: None,
-        exec_ctx: None,
-        restart_requested: std::sync::atomic::AtomicBool::new(false),
-        restart_signal: tokio::sync::Notify::new(),
-        handle,
-        updates: parking_lot::RwLock::new(cfg.config.updates.clone()),
-        updates_schedule,
-        cli_data_dir: None,
-        cli_ext_ctl: None,
-        paths: parking_lot::RwLock::new(paths),
-        tun_override: parking_lot::RwLock::new(None),
-        tun_template: parking_lot::RwLock::new(initial_template),
-        dns_patch: parking_lot::RwLock::new(Default::default()),
-        tun_patch: parking_lot::RwLock::new(Default::default()),
-        allow_lan: parking_lot::RwLock::new(None),
-        tun_cache: Default::default(),
-        operation: Default::default(),
-        current: Default::default(),
-    });
-    let initial = runtime.prepare(cfg, false)?;
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let join = tokio::spawn(async move {
-        supervisor
-            .run_until(Arc::new(initial), async move {
-                let _ = stop_rx.await;
-                Ok(())
-            })
-            .await
-    });
-    Ok((stop_tx, join))
 }
 
 #[cfg(test)]

@@ -49,14 +49,14 @@ jobs:
           bun run build:demo
           cp -r dist-demo ../docs/site/out/client-dashboard
 
-      # Server dashboard demo with an in-browser sample backend, served at /calibox-core/server-dashboard/.
-      - name: Build server dashboard demo
-        working-directory: server-dashboard
+      # Server panel demo with an in-browser sample backend, served at /calibox-core/server-panel/.
+      - name: Build server panel demo
+        working-directory: server-panel/web
         run: |
           bun install --frozen-lockfile
           bun run typecheck
           bun run build:demo
-          cp -r dist-demo ../docs/site/out/server-dashboard
+          cp -r dist-demo ../../docs/site/out/server-panel
 
       # The README shows these images, so every push to main deploys.
       - name: Draw the lines of code

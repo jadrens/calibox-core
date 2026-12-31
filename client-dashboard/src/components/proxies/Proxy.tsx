@@ -6,6 +6,7 @@ import { getRegionIcon, GroupIcon, hasLeadingEmoji } from '~/components/shared/G
 import { getProxyTypeIcon } from '~/components/shared/ProxyTypeIcons';
 import { t } from '~/misc/i18n';
 import { isDialerChained } from '~/modules/dialers/hooks';
+import { formatLayer, formatTransport } from '~/modules/proxies/node-label';
 import { ProxyItem } from '~/store/types';
 
 import s0 from './Proxy.module.scss';
@@ -366,19 +367,27 @@ export function ProxyNameIcon({ name, proxy }: { name: string; proxy?: ProxyItem
   ) : null;
 }
 
-export function ProxyTypeLabel({ type }: { type: string }) {
-  const Icon = getProxyTypeIcon(type);
+type ProxyTypeLabelProps = {
+  proxy: ProxyItem;
+  /** 经由哪个 dialer 出去，标在类型后面 */
+  dialer?: string;
+};
+
+export function ProxyTypeLabel({ proxy, dialer }: ProxyTypeLabelProps) {
+  const Icon = getProxyTypeIcon(proxy.type);
+  const text = [formatProxyType(proxy.type), formatTransport(proxy.transport)];
+  if (dialer) text.push(`→ ${dialer}`);
   return (
     <>
       {Icon ? <Icon size={12} aria-hidden /> : null}
-      {formatProxyType(type)}
+      <span className={s0.typeText}>{text.filter(Boolean).join(' ')}</span>
     </>
   );
 }
 
-function formatUdpType(udp: boolean, xudp?: boolean) {
-  if (!udp) return '';
-  return xudp ? 'XUDP' : 'UDP';
+export function LayerBadge({ proxy }: { proxy: ProxyItem }) {
+  const layer = formatLayer(proxy);
+  return layer ? <span className={s0.layerBadge}>{layer}</span> : null;
 }
 
 function TfoIcon() {
@@ -468,7 +477,6 @@ export const Proxy = memo(function Proxy({
     });
   }, [isSelectable, now, latency, isPulling]);
 
-  const udpLabel = formatUdpType(proxy.udp, proxy.xudp);
   const dialerChained = dialerInfo ? isDialerChained(dialerInfo) : false;
   const dialerOverridden = Boolean(dialerInfo && dialerInfo.override !== null);
 
@@ -494,18 +502,18 @@ export const Proxy = memo(function Proxy({
             )}
           </span>
         </button>
-        {udpLabel ? <span className={s0.udpBadge}>{udpLabel}</span> : null}
+        <LayerBadge proxy={proxy} />
       </div>
 
       <div className={s0.bottomRow}>
         <div className={s0.bottomLeft}>
           {dialerProxy ? (
             <span className={s0.proxyType} title={t('dialer_via', { name: dialerProxy })}>
-              → {dialerProxy}
+              <ProxyTypeLabel proxy={proxy} dialer={dialerProxy} />
             </span>
           ) : (
             <span className={s0.proxyType}>
-              <ProxyTypeLabel type={proxy.type} />
+              <ProxyTypeLabel proxy={proxy} />
               {proxy.tfo ? <TfoIcon /> : null}
             </span>
           )}

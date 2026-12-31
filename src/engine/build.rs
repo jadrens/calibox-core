@@ -239,7 +239,7 @@ impl Engine {
         nodes.insert("DIRECT".into(), direct_handler.clone());
         nodes.insert("REJECT".into(), reject_handler.clone());
         let mut public_nodes = json!({
-            "DIRECT": {"name":"DIRECT", "type":"Direct", "udp":true, "history":[]},
+            "DIRECT": {"name":"DIRECT", "type":"Direct", "udp":true, "layer":"l3", "history":[]},
             "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
         });
         for node in &cfg.outbounds {
@@ -276,6 +276,7 @@ impl Engine {
                         "name": node.name,
                         "type": label,
                         "udp": true,
+                        "layer": node.level().name(),
                         "history": []
                     });
                 }
@@ -302,8 +303,12 @@ impl Engine {
                         "name": node.name,
                         "type": label,
                         "udp": node.udp_enabled(),
+                        "layer": node.level().name(),
                         "history": []
                     });
+                    if let Some(transport) = node.transport_name() {
+                        entry["transport"] = json!(transport);
+                    }
                     if let Some(dialer_proxy) = &node.dialer_proxy {
                         entry["dialer-proxy"] = json!(dialer_proxy);
                     }
@@ -697,7 +702,6 @@ impl Engine {
             levels,
             qos,
             stats,
-            api_manage: cfg.api.manage && cfg.api.has_secret(),
             public_config,
             has_active_tun: cfg.proxy.tun.is_some(),
             tun_enable_override: std::sync::atomic::AtomicU8::new(0),

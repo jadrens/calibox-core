@@ -53,7 +53,7 @@ Without a `secret`, only the following operations are permitted; all other endpo
 - Node selection, delay tests, connection closing and cache flushes (`PUT`/`DELETE /proxies/{name}`, `PUT`/`DELETE /dialers/{name}`, `GET /proxies/{name}/delay`, `GET /group/{name}/delay`, `DELETE /connections*`, `POST /cache/dns/flush`, `POST /cache/fakeip/flush`, `POST /network/changed`)
 - Reloading the startup configuration file (`PUT /configs` with an empty body or `path` equal to the startup file and no `payload`)
 
-A `secret` is required for `PUT /configs` (with `payload` or another `path`), `PATCH /configs`, `DELETE /configs/overrides*`, `POST /restart`, `POST /upgrade*`, `DELETE /stats*`, `POST`/`PATCH`/`DELETE /route/rules*`, `GET /mitm/ca.crt`, `POST /mitm/ca/regenerate`, `PUT /mitm/hosts`, `POST`/`PATCH`/`DELETE /mitm/rules*`, `PATCH /capture/status`, `GET`/`DELETE /capture/requests*` and `GET /capture/ws`. In addition, `GET`/`PUT /config/file` and `POST /config/file/check` require both a `secret` and `api.manage: true`, or they return `403`.
+A `secret` is required for `PUT /configs` (with `payload` or another `path`), `PATCH /configs`, `DELETE /configs/overrides*`, `POST /restart`, `POST /upgrade*`, `DELETE /stats*`, `POST`/`PATCH`/`DELETE /route/rules*`, `GET /mitm/ca.crt`, `POST /mitm/ca/regenerate`, `PUT /mitm/hosts`, `POST`/`PATCH`/`DELETE /mitm/rules*`, `PATCH /capture/status`, `GET`/`DELETE /capture/requests*` and `GET /capture/ws`.
 
 ## Browser access
 
@@ -62,14 +62,14 @@ Responses allow every origin (`Access-Control-Allow-Origin: *`), the methods `GE
 ## Bodies
 
 - Request bodies are JSON objects, up to 2 MiB. `Content-Type` is not checked.
-- `/configs`, `/config/file*` and `/capture/status` reject unknown fields. Other endpoints ignore them, so check the spelling.
+- `/configs` and `/capture/status` reject unknown fields. Other endpoints ignore them, so check the spelling.
 - Responses are JSON unless the endpoint says otherwise. `204` has no body.
 - Percent-encode names in the path, for example `/proxies/My%20Group`.
 - Traffic is counted in bytes and speed in bytes per second. Times are UTC in RFC 3339 format. `created_at` and `updated_at` are Unix seconds.
 
 ## Status codes
 
-An error has a short, fixed message. The reason is in the core's log. `/config/file*` is an exception: on validation or reload failure, `message` contains the reason without credentials.
+An error has a short, fixed message. The reason is in the core's log.
 
 ```json
 { "message": "Bad request" }
@@ -82,10 +82,9 @@ An error has a short, fixed message. The reason is in the core's log. `/config/f
 | `204` | Success, without a body |
 | `400` | Invalid parameter, body or value, or the configuration was rejected |
 | `401` | Missing or wrong secret |
-| `403` | A check for requests [without a secret](#without-a-secret) failed, or `api.manage` is `false` |
+| `403` | A check for requests [without a secret](#without-a-secret) failed |
 | `404` | Unknown path, name or ID |
 | `405` | The path exists, but not with this method |
-| `409` | The configuration file on disk changed since the given `revision` |
 | `413` | The body is larger than 2 MiB |
 | `500` | The core could not finish the operation, for example a database write |
 | `501` | The function is not available in this configuration |

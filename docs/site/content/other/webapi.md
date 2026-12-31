@@ -30,7 +30,6 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- |
 | [请求与鉴权](/docs/other/webapi/requests/) | 基础地址、密钥、请求体、状态码 |
 | [配置](/docs/other/webapi/configs/) | `/configs`、已保存的修改、允许局域网 |
-| [配置文件](/docs/other/webapi/config-file/) | `/config/file`、校验、备份与热重载 |
 | [节点与策略组](/docs/other/webapi/proxies/) | `/proxies`、`/group`、`/dialers`、测速 |
 | [连接与统计](/docs/other/webapi/connections/) | `/connections`、`/stats`、`/users` |
 | [数据流](/docs/other/webapi/streams/) | `/traffic`、`/logs`、`/memory` |
