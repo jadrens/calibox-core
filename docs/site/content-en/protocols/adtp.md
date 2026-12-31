@@ -144,7 +144,7 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 1. Start: the rate grows about 2.8 times per round trip until the bandwidth stops growing or a queue builds up.
 2. Steady: the sender follows the measured bandwidth. Every 2.5 seconds it tries 25% more for a short time, then slows down to drain the queue.
-3. If a higher rate causes more loss, the extra loss counts as congestion and is not made up for with more packets. When the last 8 round-trip samples all show a queue, the sender slows down.
+3. If a higher rate causes more loss, the extra loss counts as congestion and is not made up for with more packets. When the last 8 round-trip samples all show a queue, the sender slows down. Round trips that jump up and down are jitter and do not count as a queue. Packets that merely arrive late do not count as lost.
 
 **Repairs for datagrams.** Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
 

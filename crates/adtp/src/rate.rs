@@ -20,8 +20,6 @@ const UP_GAIN: f64 = 1.25;
 const DOWN_GAIN: f64 = 0.75;
 /// Slightly less than delivered, so that no queue remains.
 const CRUISE_GAIN: f64 = 0.99;
-/// RTT samples that have to agree on a queue (RFC 9406).
-const RTTS: usize = 8;
 /// Growth in a round that shows there is more to find.
 const GROWTH: f64 = 1.25;
 const ROUNDS_WITHOUT_GROWTH: u32 = 3;
@@ -45,6 +43,15 @@ impl Loss {
         if self.last.len() > Self::PACKETS && self.last.pop_front() == Some(true) {
             self.lost -= 1;
         }
+    }
+
+    /// `n` of those that were lost have arrived after all.
+    fn found(&mut self, n: usize) {
+        let n = n.min(self.lost);
+        for lost in self.last.iter_mut().rev().filter(|lost| **lost).take(n) {
+            *lost = false;
+        }
+        self.lost -= n;
     }
 
     pub fn any(&self) -> bool {
@@ -81,10 +88,15 @@ pub struct Ack<'a> {
     /// The last RTT if it is a new one, and the least one.
     pub rtt: Option<Duration>,
     pub min_rtt: Duration,
+    /// How long packets wait in a queue, and by how much the RTT varies without one.
+    pub queue: Duration,
+    pub jitter: Duration,
     pub in_flight: u64,
     /// When the packets were sent that arrived or got lost.
     pub arrived: &'a [Instant],
     pub lost: &'a [Instant],
+    /// How many arrived that were taken for lost before.
+    pub found: usize,
 }
 
 #[derive(Debug)]
@@ -108,8 +120,9 @@ pub struct RateController {
     round_queued: bool,
     /// Least RTT in this round and in the one before.
     round_rtt: [Option<Duration>; 2],
-    /// The last RTTs.
-    rtts: VecDeque<Duration>,
+    /// As last told.
+    queue: Duration,
+    jitter: Duration,
     round_arrived: usize,
     round_lost: usize,
     best_round: f64,
@@ -212,7 +225,8 @@ impl RateController {
             round_rate: 0.0,
             round_queued: false,
             round_rtt: [None; 2],
-            rtts: VecDeque::with_capacity(RTTS),
+            queue: Duration::ZERO,
+            jitter: Duration::ZERO,
             round_arrived: 0,
             round_lost: 0,
             best_round: 0.0,
@@ -287,8 +301,7 @@ impl RateController {
 
     /// Chance and short bursts delay some packets, a queue delays all.
     pub fn queued(&self) -> bool {
-        let empty = self.min_rtt + queue_delay(self.min_rtt);
-        self.rtts.len() == RTTS && self.rtts.iter().all(|&r| r > empty)
+        self.queue > queue_delay(self.min_rtt)
     }
 
     /// Share of the packets that get lost however little is sent.
@@ -355,6 +368,8 @@ impl RateController {
 
     pub fn on_ack(&mut self, ack: &Ack<'_>) {
         self.min_rtt = ack.min_rtt;
+        self.queue = ack.queue;
+        self.jitter = ack.jitter;
         if ack.rtt.is_some()
             && let Some(old) = self.resume.take()
             && ack.min_rtt >= old.min_rtt / 2
@@ -380,14 +395,18 @@ impl RateController {
         }
         let queue = queue_delay(ack.min_rtt);
         if let Some(rtt) = ack.rtt {
-            self.rtts.truncate(RTTS - 1);
-            self.rtts.push_front(rtt);
             let least = self.round_rtt[0].map_or(rtt, |r| r.min(rtt));
             self.round_rtt[0] = Some(least);
         }
         let queued = self.queued();
         self.round_queued |= queued;
-        if self.state == State::Startup && queued && !ack.sample.is_app_limited {
+        // What looks like a short queue may be jitter that keeps the order of the packets. If it is,
+        // the rate goes on growing.
+        if self.state == State::Startup
+            && queued
+            && (self.rounds_without_growth > 0 || self.queue > self.min_rtt / 4)
+            && !ack.sample.is_app_limited
+        {
             // What arrives now is what the path carries, and the burst was only part of it.
             self.bw[1] = self.bw[1].max(self.first_arrived);
             self.enter(State::Drain, ack.now);
@@ -412,6 +431,11 @@ impl RateController {
     }
 
     fn count_losses(&mut self, ack: &Ack<'_>) {
+        if ack.found > 0 {
+            self.at.found(ack.found);
+            self.below.found(ack.found);
+            self.round_lost = self.round_lost.saturating_sub(ack.found);
+        }
         self.round_arrived += ack.arrived.len();
         self.round_lost += ack.lost.len();
         let packets = ack.arrived.iter().map(|at| (at, false));
@@ -476,7 +500,7 @@ impl RateController {
         };
         let capacity = self.bandwidth() / (1.0 - self.path_loss());
         let less = 1.0 - self.pacing_rate() as f64 / capacity.max(1.0);
-        now > self.min_rtt + queue_delay(self.min_rtt)
+        now > self.min_rtt + queue_delay(self.min_rtt) + self.jitter
             && now + before.mul_f64(less.max(0.0) / 2.0) >= before
     }
 
@@ -523,6 +547,8 @@ mod tests {
         delay: f64,
         queue: f64,
         loss: f64,
+        /// At most, for each packet by itself.
+        jitter: f64,
     }
 
     /// Mean rate delivered and mean queueing delay in the last three quarters of the run.
@@ -530,6 +556,7 @@ mod tests {
         let start = Instant::now();
         let at = |t: f64| start + Duration::from_secs_f64(t);
         let mut rc = RateController::new(start);
+        let mut rtt = crate::arq::RttEstimator::default();
         // Sent, arrival of the acknowledgement or none, delivered at sending and when that was.
         let mut packets: VecDeque<(f64, Option<f64>, u64, f64)> = VecDeque::new();
         let (mut t, mut next, mut free) = (0.0, 0.0f64, 0.0f64);
@@ -550,9 +577,13 @@ mod tests {
                 if !lost {
                     free = free.max(t) + PACKET as f64 / p.rate;
                 }
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let late = p.jitter * (random >> 33) as f64 / (1u64 << 31) as f64;
                 packets.push_back((
                     t,
-                    (!lost).then_some(free + p.delay),
+                    (!lost).then_some(free + p.delay + late),
                     delivered,
                     delivered_at,
                 ));
@@ -586,6 +617,7 @@ mod tests {
             if t > secs / 4.0 {
                 good += arrived.len() as u64 * PACKET;
             }
+            rtt.update_at(((t - sent) * 1e6) as u64, 0, at(t));
             let interval = (t - before_at).max(p.delay);
             rc.on_ack(&Ack {
                 now: at(t),
@@ -596,10 +628,13 @@ mod tests {
                     ..DeliveryRateSample::default()
                 },
                 rtt: Some(Duration::from_secs_f64(t - sent)),
-                min_rtt: Duration::from_secs_f64(p.delay),
+                min_rtt: Duration::from_micros(rtt.min_rtt_us),
+                queue: Duration::from_micros(rtt.queueing_delay_us()),
+                jitter: Duration::from_micros(rtt.jitter_us()),
                 in_flight: packets.len() as u64 * PACKET,
                 arrived: &arrived,
                 lost: &lost,
+                found: 0,
             });
         }
         (good as f64 / (secs * 0.75), waited / n as f64)
@@ -614,11 +649,42 @@ mod tests {
                     delay: 0.1,
                     queue: 1.0,
                     loss,
+                    jitter: 0.0,
                 },
                 20.0,
             );
             assert!(rate > 0.93 * 5e6, "loss {loss}: {rate}");
             assert!(wait < 0.02, "loss {loss}: waited {wait}");
+        }
+    }
+
+    #[test]
+    fn packets_that_were_only_late_are_not_lost() {
+        let mut loss = Loss::default();
+        for n in 0..100 {
+            loss.add(n % 2 == 0);
+        }
+        loss.found(49);
+        assert!(loss.any() && loss.rate() < 0.02);
+        loss.found(9);
+        assert!(!loss.any());
+    }
+
+    #[test]
+    fn jitter_is_not_taken_for_a_queue() {
+        for jitter in [0.005, 0.02, 0.05] {
+            let (rate, wait) = run(
+                |_| Path {
+                    rate: 5e7,
+                    delay: 0.2,
+                    queue: 1.0,
+                    loss: 0.0,
+                    jitter,
+                },
+                8.0,
+            );
+            assert!(rate > 0.85 * 5e7, "jitter {jitter}: {rate}");
+            assert!(wait < 0.05, "jitter {jitter}: waited {wait}");
         }
     }
 
@@ -692,6 +758,7 @@ mod tests {
                 delay: 0.1,
                 queue: 0.004,
                 loss: 0.0,
+                jitter: 0.0,
             },
             20.0,
         );
@@ -705,6 +772,7 @@ mod tests {
             delay: 0.05,
             queue: 0.5,
             loss: 0.0,
+            jitter: 0.0,
         };
         let (rate, _) = run(up, 40.0);
         assert!(rate > 0.75 * 8e6, "{rate}");
@@ -713,6 +781,7 @@ mod tests {
             delay: 0.05,
             queue: 0.5,
             loss: 0.0,
+            jitter: 0.0,
         };
         let (rate, wait) = run(down, 40.0);
         assert!(rate > 0.9 * 1e6, "{rate}");

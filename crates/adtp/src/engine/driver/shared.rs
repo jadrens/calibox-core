@@ -31,6 +31,10 @@ pub(super) const TEST_PING: Duration = Duration::from_millis(15);
 /// Wait before two paths that turned out to be apart are suspected again.
 const APART_MIN: Duration = Duration::from_secs(20);
 const APART_MAX: Duration = Duration::from_secs(640);
+/// The same if the other path had no queue to compare with, which tells nothing. It may have to
+/// find first that it can take the share of the one that rests, so the next test is a longer one.
+const UNKNOWN_MIN: Duration = Duration::from_secs(2);
+const TEST_AGAIN_MAX: Duration = Duration::from_secs(10);
 /// Wait before a path that stands by measures again. That costs a few pings.
 const STANDBY_MIN: Duration = Duration::from_secs(10);
 const STANDBY_MAX: Duration = Duration::from_secs(160);
@@ -139,6 +143,8 @@ enum Duty {
 struct Apart {
     until: Instant,
     wait: Duration,
+    /// Nothing was seen of them, neither one queue nor two.
+    unknown: bool,
 }
 
 pub(super) struct QueueWatch {
@@ -183,12 +189,13 @@ impl QueueWatch {
         self.since[i] = now;
     }
 
-    fn set_apart(&mut self, i: usize, j: usize, now: Instant) {
+    fn set_apart(&mut self, i: usize, j: usize, least: Duration, now: Instant) {
         let (i, j) = (i.min(j), i.max(j));
-        let wait = self.apart[i][j].map_or(APART_MIN, |a| (a.wait * 2).min(APART_MAX));
+        let wait = self.apart[i][j].map_or(least, |a| (a.wait * 2).clamp(least, APART_MAX));
         self.apart[i][j] = Some(Apart {
             until: now + wait,
             wait,
+            unknown: least == UNKNOWN_MIN,
         });
     }
 
@@ -231,7 +238,12 @@ impl QueueWatch {
                     let mut working = paths.iter().filter(|p| !self.rests(p.id));
                     let clear =
                         working.all(|p| path.delays.likeness(p.delays, from, now).is_some());
-                    if clear || now >= from + TEST_MAX {
+                    let again = paths.iter().any(|p| {
+                        let j = usize::from(p.id);
+                        self.apart[i.min(j)][i.max(j)].is_some_and(|a| a.unknown)
+                    });
+                    let most = if again { TEST_AGAIN_MAX } else { TEST_MAX };
+                    if clear || now >= from + most {
                         self.conclude(path, paths, from, twin, now);
                     }
                 }
@@ -287,9 +299,9 @@ impl QueueWatch {
                 }
                 Some(_) => {
                     told_apart |= before.is_some_and(|(twin, _)| twin == p.id);
-                    self.set_apart(i, j, now);
+                    self.set_apart(i, j, APART_MIN, now);
                 }
-                None if before.is_none() => self.set_apart(i, j, now),
+                None if before.is_none() => self.set_apart(i, j, UNKNOWN_MIN, now),
                 None => {}
             }
         }
