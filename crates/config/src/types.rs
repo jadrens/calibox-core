@@ -394,7 +394,6 @@ pub struct ApiConfig {
     pub listen: SocketAddr,
     #[serde(default, deserialize_with = "secret_string")]
     pub secret: Option<String>,
-    pub manage: bool,
     pub ui: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub redact_logs: bool,
@@ -412,7 +411,6 @@ impl Default for ApiConfig {
             enable: false,
             listen: "127.0.0.1:19090".parse().unwrap(),
             secret: None,
-            manage: false,
             ui: None,
             redact_logs: true,
         }

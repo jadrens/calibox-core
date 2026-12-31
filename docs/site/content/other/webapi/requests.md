@@ -53,7 +53,7 @@ ws://127.0.0.1:19090/traffic?token=<api-secret>
 - 选节点、延迟测速、断开连接与刷新缓存（`PUT`/`DELETE /proxies/{name}`、`PUT`/`DELETE /dialers/{name}`、`GET /proxies/{name}/delay`、`GET /group/{name}/delay`、`DELETE /connections*`、`POST /cache/dns/flush`、`POST /cache/fakeip/flush`、`POST /network/changed`）
 - 重新加载启动时的配置文件（`PUT /configs`，请求体为空或 `path` 指向启动文件且不含 `payload`）
 
-以下接口必须设置 `secret`：`PUT /configs`（带 `payload` 或其他 `path`）、`PATCH /configs`、`DELETE /configs/overrides*`、`POST /restart`、`POST /upgrade*`、`DELETE /stats*`、`POST`/`PATCH`/`DELETE /route/rules*`、`GET /mitm/ca.crt`、`POST /mitm/ca/regenerate`、`PUT /mitm/hosts`、`POST`/`PATCH`/`DELETE /mitm/rules*`、`PATCH /capture/status`、`GET`/`DELETE /capture/requests*` 和 `GET /capture/ws`．此外，`GET`/`PUT /config/file` 和 `POST /config/file/check` 需要同时设置 `secret` 和 `api.manage: true`，否则返回 `403`．
+以下接口必须设置 `secret`：`PUT /configs`（带 `payload` 或其他 `path`）、`PATCH /configs`、`DELETE /configs/overrides*`、`POST /restart`、`POST /upgrade*`、`DELETE /stats*`、`POST`/`PATCH`/`DELETE /route/rules*`、`GET /mitm/ca.crt`、`POST /mitm/ca/regenerate`、`PUT /mitm/hosts`、`POST`/`PATCH`/`DELETE /mitm/rules*`、`PATCH /capture/status`、`GET`/`DELETE /capture/requests*` 和 `GET /capture/ws`．
 
 ## 浏览器访问
 
@@ -62,14 +62,14 @@ ws://127.0.0.1:19090/traffic?token=<api-secret>
 ## 请求体与响应
 
 - 请求体是 JSON 对象，最大 2 MiB．不检查 `Content-Type`．
-- `/configs`、`/config/file*` 和 `/capture/status` 遇到未知字段会报错．其他接口会忽略未知字段，请注意拼写．
+- `/configs` 和 `/capture/status` 遇到未知字段会报错．其他接口会忽略未知字段，请注意拼写．
 - 除非接口另有说明，响应都是 JSON．`204` 没有响应体．
 - 路径中的名称要做百分号编码，例如 `/proxies/My%20Group`．
 - 流量单位为字节，速度单位为字节每秒．时间为 UTC，RFC 3339 格式．`created_at` 和 `updated_at` 为 Unix 秒．
 
 ## 状态码
 
-错误只有一条简短、固定的消息．具体原因见核心的日志．`/config/file*` 例外：校验或重载失败时在 `message` 中返回脱敏后的原因．
+错误只有一条简短、固定的消息．具体原因见核心的日志．
 
 ```json
 { "message": "Bad request" }
@@ -82,10 +82,9 @@ ws://127.0.0.1:19090/traffic?token=<api-secret>
 | `204` | 成功，没有响应体 |
 | `400` | 参数、请求体或值无效，或配置未通过检查 |
 | `401` | 没有密钥或密钥错误 |
-| `403` | 未通过[没有密钥时](#mei-you-mi-yao-shi)的检查，或未开启 `api.manage` |
+| `403` | 未通过[没有密钥时](#mei-you-mi-yao-shi)的检查 |
 | `404` | 路径、名称或 ID 不存在 |
 | `405` | 路径存在，但不支持这个方法 |
-| `409` | 磁盘上的配置文件已变更，与请求的 `revision` 不一致 |
 | `413` | 请求体超过 2 MiB |
 | `500` | 核心未能完成操作，例如写数据库失败 |
 | `501` | 当前配置下没有这个功能 |

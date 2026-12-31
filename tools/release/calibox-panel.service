@@ -1,0 +1,24 @@
+[Unit]
+Description=Web panel of calibox-core
+Documentation=https://jadrens.github.io/calibox-core/en/docs/other/server-panel/
+After=network-online.target
+Wants=network-online.target
+# Created by: calibox-panel setup
+ConditionPathExists=/etc/calibox/panel.yaml
+
+[Service]
+ExecStart=/usr/bin/calibox-panel -c /etc/calibox/panel.yaml
+Restart=on-failure
+RestartSec=3
+# It edits /etc/calibox and controls calibox-core.service, so it runs as root.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/etc/calibox
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -243,7 +243,6 @@ pub struct Engine {
     levels: Arc<Levels>,
     qos: Option<Arc<calibox_qos::Qos>>,
     pub stats: Arc<Stats>,
-    api_manage: bool,
     public_config: Value,
     has_active_tun: bool,
     tun_enable_override: std::sync::atomic::AtomicU8,
