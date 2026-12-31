@@ -1258,3 +1258,133 @@ fn share_links() {
     assert!(warned(&c, "invalid port"));
     assert!(!c.warnings.iter().any(|w| w.contains(id)));
 }
+
+const WG_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+const WG_PEER: &str = "/+8CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+const WG_SHARED: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+/// What every format gives for the same node.
+fn wireguard_node(name: &str) -> Value {
+    json!({
+        "name": name, "type": "wireguard", "server": "192.0.2.7", "port": 51820,
+        "private-key": WG_KEY, "public-key": WG_PEER, "preshared-key": WG_SHARED,
+        "addresses": ["10.0.0.2", "fd00::2"], "reserved": [1, 2, 3], "mtu": 1408,
+        "persistent-keepalive": 25
+    })
+}
+
+#[test]
+fn wireguard_from_every_format() {
+    let peer = json!({
+        "address": "192.0.2.7", "port": 51820, "public_key": WG_PEER,
+        "pre_shared_key": WG_SHARED, "allowed_ips": ["0.0.0.0/0", "::/0"],
+        "persistent_keepalive_interval": 25, "reserved": [1, 2, 3]
+    });
+    let clash = json!({ "proxies": [
+        { "name": "wg", "type": "wireguard", "server": "192.0.2.7", "port": 51820,
+          "ip": "10.0.0.2/32", "ipv6": "fd00::2", "private-key": WG_KEY, "public-key": WG_PEER,
+          "pre-shared-key": WG_SHARED, "reserved": "AQID", "mtu": 1408,
+          "persistent-keepalive": 25 },
+        { "name": "peers", "type": "wireguard", "ip": "10.0.0.2", "ipv6": "fd00::2",
+          "private-key": WG_KEY, "mtu": 1408, "persistent-keepalive": 25,
+          "peers": [{ "server": "192.0.2.7", "port": 51820, "public-key": WG_PEER,
+            "pre-shared-key": WG_SHARED, "allowed-ips": ["0.0.0.0/0"], "reserved": [1, 2, 3] }] }
+    ]});
+    let c = run(&clash.to_string());
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+    assert_eq!(node(&c, "outbounds", "peers"), &wireguard_node("peers"));
+
+    let sing_box = json!({
+        "outbounds": [
+            { "type": "wireguard", "tag": "old", "server": "192.0.2.7", "server_port": 51820,
+              "local_address": ["10.0.0.2/32", "fd00::2/128"], "private_key": WG_KEY,
+              "peer_public_key": WG_PEER, "pre_shared_key": WG_SHARED, "reserved": [1, 2, 3],
+              "mtu": 1408, "persistent_keepalive_interval": 25 }
+        ],
+        "endpoints": [
+            { "type": "wireguard", "tag": "wg", "address": ["10.0.0.2/32", "fd00::2/128"],
+              "private_key": WG_KEY, "mtu": 1408, "peers": [peer] },
+            { "type": "tailscale", "tag": "ts" }
+        ],
+        "route": { "final": "wg" }
+    });
+    let c = run(&sing_box.to_string());
+    assert_eq!(node(&c, "outbounds", "old"), &wireguard_node("old"));
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+    assert_eq!(c.config["route"], json!(["MATCH,wg"]));
+    assert!(warned(&c, "unsupported type tailscale"));
+
+    let c = run(&xray_with(json!({
+        "tag": "wg", "protocol": "wireguard", "settings": {
+            "secretKey": WG_KEY, "address": ["10.0.0.2/32", "fd00::2/128"],
+            "reserved": [1, 2, 3], "mtu": 1408, "peers": [{
+                "endpoint": "192.0.2.7:51820", "publicKey": WG_PEER, "preSharedKey": WG_SHARED,
+                "keepAlive": 25, "allowedIPs": ["0.0.0.0/0", "::/0"] }]
+        }
+    })));
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+
+    // With and without percent-encoded keys.
+    let encoded = WG_PEER.replace('/', "%2F").replace('+', "%2B");
+    for (scheme, peer) in [("wireguard", WG_PEER), ("wg", encoded.as_str())] {
+        let c = run(&format!(
+            "{scheme}://{WG_KEY}@192.0.2.7:51820?publickey={peer}&presharedkey={WG_SHARED}\
+             &address=10.0.0.2/32,fd00::2/128&reserved=1,2,3&mtu=1408&keepalive=25#wg"
+        ));
+        assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+}
+
+#[test]
+fn wireguard_nodes_the_core_would_refuse_are_skipped() {
+    let base = json!({
+        "type": "wireguard", "server": "192.0.2.7", "port": 51820, "ip": "10.0.0.2",
+        "private-key": WG_KEY, "public-key": WG_PEER
+    });
+    let with = |name: &str, change: Value| {
+        let mut proxy = base.clone();
+        proxy["name"] = json!(name);
+        for (key, value) in change.as_object().unwrap() {
+            proxy[key] = value.clone();
+        }
+        proxy
+    };
+    let c = run(&json!({ "proxies": [
+        with("short-key", json!({ "public-key": "c2hvcnQ=" })),
+        with("no-key", json!({ "private-key": null })),
+        with("no-address", json!({ "ip": null })),
+        with("bad-shared", json!({ "pre-shared-key": "x" })),
+        with("bad-reserved", json!({ "reserved": [1, 2, 300] })),
+        with("two-peers", json!({ "peers": [{}, {}] })),
+        with("amnezia", json!({ "amnezia-wg-option": { "jc": 5 } })),
+        with("changed", json!({
+            "ip": ["10.0.0.2/32", "10.0.0.3/32"], "mtu": 1200, "udp": false,
+            "allowed-ips": ["10.0.0.0/8"], "remote-dns-resolve": true,
+            "dns": ["system", "10.0.0.1", "fd00::1", "tls://[fd00::1]", "https://dns.test/dns-query"]
+        })),
+    ]}).to_string());
+    assert_eq!(names(&c, "outbounds"), ["changed"]);
+    let node = node(&c, "outbounds", "changed");
+    assert_eq!(node["addresses"], json!(["10.0.0.2"]));
+    assert_eq!(node["mtu"], 1280);
+    assert_eq!(node["allow-udp"], false);
+    assert_eq!(
+        node["dns"],
+        json!(["10.0.0.1", "https://dns.test/dns-query"])
+    );
+    for text in [
+        "10.0.0.3",
+        "mtu 1200",
+        "allowed-ips",
+        "several peers",
+        "AmneziaWG",
+    ] {
+        assert!(warned(&c, text), "{text}: {:?}", c.warnings);
+    }
+    assert!(
+        !c.warnings
+            .iter()
+            .any(|w| w.contains(WG_KEY) || w.contains(WG_PEER))
+    );
+}

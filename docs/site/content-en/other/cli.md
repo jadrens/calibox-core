@@ -110,6 +110,7 @@ Some parts of the input change in a conversion:
 | Input | Result |
 | --- | --- |
 | VMess and Trojan nodes, gRPC transports, and other things the core does not support | Left out |
+| WireGuard nodes with several `peers`, AmneziaWG | Left out |
 | External plugin nodes (`tcp-plug-sip003` and any `plugin` other than built-in `obfs` or `v2ray-plugin`) | Left out, along with emptied groups and rules targeting removed nodes |
 | REALITY without Vision, in Xray and sing-box files | Left out |
 | A node whose upstream hop is left out | Left out too, not dialed directly |
@@ -126,7 +127,7 @@ What is left out or stripped is reported on stderr in `warning:` lines. If no su
 calibox-core add-nodes config.yaml links.txt
 ```
 
-Adds the nodes of share links to a calibox-core or Clash configuration. Links are one per line, and standard input is read if the second file is missing or `-`. Supported are `vless://`, `hysteria2://`, `hy2://`, `tuic://`, `anytls://`, `ss://`, `naive+https://`, `naive+quic://`, `sudoku://`, and `tsubasa://`.
+Adds the nodes of share links to a calibox-core or Clash configuration. Links are one per line, and standard input is read if the second file is missing or `-`. Supported are `vless://`, `hysteria2://`, `hy2://`, `tuic://`, `anytls://`, `ss://`, `naive+https://`, `naive+quic://`, `sudoku://`, `tsubasa://`, and `wireguard://`.
 
 The nodes go to the end of the `select` group that the last rule points to, or of the first `select` group if that rule points to something else. The default choice of the group does not change. A node whose name is taken gets a number, such as `edge 2`.
 
