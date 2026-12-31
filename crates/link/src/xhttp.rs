@@ -28,11 +28,13 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+mod h2;
+
+use h2::{Browser, KeepAlive};
+
 const PIPE_CAP: usize = 256 * 1024;
 const DIAL: Duration = Duration::from_secs(15);
 const SESSION_TTL: Duration = Duration::from_secs(30);
-/// Go's `net.ChromeH2KeepAlivePeriod` used by Xray when `hKeepAlivePeriod` is 0.
-const H2_KEEPALIVE: Duration = Duration::from_secs(45);
 const H2_UPLOAD_PARALLEL: usize = 8;
 /// Sessions that have no download request yet. Anyone who can reach the
 /// listener can create them, so they are capped.
@@ -119,7 +121,7 @@ pub struct XmuxConfig {
     pub h_max_request_times: Range,
     #[serde(default)]
     pub h_max_reusable_secs: Range,
-    /// Seconds. 0 uses the 45 s Chrome period; negative disables H2 pings.
+    /// Seconds between H2 pings. 0 sends them when Chrome does, negative never.
     #[serde(default)]
     pub h_keep_alive_period: i64,
 }
@@ -336,6 +338,7 @@ pub struct Settings {
     query: String,
     mode: Mode,
     headers: HeaderMap,
+    browser: Browser,
     padding: Range,
     obfs: bool,
     pad_key: String,
@@ -424,6 +427,10 @@ impl<T> XhttpConfig<T> {
             headers.push((k.clone(), v.clone()));
         }
         default_headers(&mut headers);
+        let browser = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map_or(Browser::Chromium, |(_, v)| Browser::of(v));
         let mut map = HeaderMap::new();
         for (k, v) in headers {
             map.append(
@@ -631,6 +638,7 @@ impl<T> XhttpConfig<T> {
                 query,
                 mode,
                 headers: map,
+                browser,
                 padding,
                 obfs: c.x_padding_obfs_mode,
                 pad_key,
@@ -698,8 +706,15 @@ fn days_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64 / 86400)
 }
 
+/// Chrome and Firefox release every two weeks since September 2026, with a longer pause at the end
+/// of the year. 16 days for a version and a week for the rollout never name one that is not out.
+fn two_week_version(version: i64, released: i64) -> i64 {
+    version + (days_now() - released - 7).max(0) / 16
+}
+
 fn chrome_version() -> i64 {
-    144 + (days_now() - 20466 - 35).max(0) / 35
+    // 153 came out on 8 September 2026.
+    two_week_version(153, 20704)
 }
 
 fn greased_ch_ua(major: i64, fork: &str) -> String {
@@ -774,7 +789,8 @@ fn default_headers(headers: &mut Vec<(String, String)>) {
             set(headers, "Accept-Language", "en-US,en;q=0.9");
         }
         "firefox" => {
-            let v = (days_now() - 19933 - 25).max(0) / 30 + 128;
+            // 155 came out on 1 September 2026.
+            let v = two_week_version(155, 20697);
             set(
                 headers,
                 "User-Agent",
@@ -782,8 +798,7 @@ fn default_headers(headers: &mut Vec<(String, String)>) {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{v}.0) Gecko/20100101 Firefox/{v}.0"
                 ),
             );
-            set(headers, "DNT", "1");
-            set(headers, "Accept-Language", "en-US,en;q=0.5");
+            set(headers, "Accept-Language", "en-US,en;q=0.9");
         }
         "safari" => {
             // Safari's major version is (release year - 1999); releases land in late September.
@@ -824,7 +839,7 @@ fn default_headers(headers: &mut Vec<(String, String)>) {
     set(headers, "Sec-Fetch-Site", "same-origin");
     match browser.as_str() {
         "chrome" | "edge" => set_default(headers, "Priority", "u=1, i"),
-        "firefox" => set_default(headers, "Priority", "u=4"),
+        "firefox" => {}
         _ => set_default(headers, "Priority", "u=3, i"),
     }
     set_default(headers, "Cache-Control", "no-cache");
@@ -1232,12 +1247,46 @@ impl Body for XBody {
     }
 }
 
-type BodyResult = Result<Incoming>;
+/// The body of a request or a response, whichever is read.
+enum ResponseBody {
+    Hyper(Incoming),
+    H2(http2::RecvStream),
+}
+
+impl ResponseBody {
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        loop {
+            return Poll::Ready(match self {
+                Self::Hyper(body) => match std::task::ready!(Pin::new(body).poll_frame(cx)) {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => Some(Ok(data)),
+                        Err(_) => continue,
+                    },
+                    Some(Err(error)) => Some(Err(io::Error::other(error))),
+                    None => None,
+                },
+                Self::H2(body) => {
+                    std::task::ready!(h2::poll_data(body, cx)).map(|r| r.map_err(io::Error::other))
+                }
+            });
+        }
+    }
+
+    /// Reads and forgets it.
+    async fn drain(mut self) -> io::Result<()> {
+        while let Some(data) = std::future::poll_fn(|cx| self.poll_data(cx)).await {
+            data?;
+        }
+        Ok(())
+    }
+}
+
+type BodyResult = Result<ResponseBody>;
 
 enum Source {
     /// Response headers have not arrived yet.
     Waiting(tokio::sync::oneshot::Receiver<BodyResult>),
-    Body(Incoming),
+    Body(ResponseBody),
     Pipe(Pipe),
     Done,
 }
@@ -1275,15 +1324,11 @@ impl Reader {
                         return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                     }
                 },
-                Source::Body(body) => match std::task::ready!(Pin::new(body).poll_frame(cx)) {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            self.buf = data;
-                        }
-                    }
+                Source::Body(body) => match std::task::ready!(body.poll_data(cx)) {
+                    Some(Ok(data)) => self.buf = data,
                     Some(Err(error)) => {
                         self.source = Source::Done;
-                        return Poll::Ready(Err(io::Error::other(error)));
+                        return Poll::Ready(Err(error));
                     }
                     None => self.source = Source::Done,
                 },
@@ -1589,25 +1634,21 @@ impl Target {
 }
 
 type H1Sender = hyper::client::conn::http1::SendRequest<XBody>;
-type H2Sender = hyper::client::conn::http2::SendRequest<XBody>;
 
 enum Sender {
     H1(H1Sender),
-    H2(H2Sender),
+    H2(h2::Connection),
 }
 
 impl Sender {
-    async fn send(&mut self, request: Request<XBody>) -> hyper::Result<Response<Incoming>> {
-        match self {
+    async fn send(&mut self, request: Request<XBody>) -> Result<Response<ResponseBody>> {
+        Ok(match self {
             Sender::H1(s) => {
                 s.ready().await?;
-                s.send_request(request).await
+                s.send_request(request).await?.map(ResponseBody::Hyper)
             }
-            Sender::H2(s) => {
-                s.ready().await?;
-                s.send_request(request).await
-            }
-        }
+            Sender::H2(s) => s.send(request).await?.map(ResponseBody::H2),
+        })
     }
 }
 
@@ -1616,7 +1657,7 @@ struct HttpClient {
     target: Arc<Target>,
     dial: Arc<dyn Dial>,
     closed: AtomicBool,
-    h2: tokio::sync::Mutex<Option<H2Sender>>,
+    h2: tokio::sync::Mutex<Option<h2::Connection>>,
     h1_idle: Mutex<Vec<H1Sender>>,
 }
 
@@ -1635,7 +1676,7 @@ impl HttpClient {
         Ok(sender)
     }
 
-    async fn h2(&self) -> Result<H2Sender> {
+    async fn h2(&self) -> Result<h2::Connection> {
         let mut slot = self.h2.lock().await;
         match &*slot {
             Some(sender) if !sender.is_closed() => return Ok(sender.clone()),
@@ -1644,26 +1685,13 @@ impl HttpClient {
         }
         let connect = async {
             let stream = self.target.connect(&*self.dial).await?;
-            let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
-            builder.timer(TokioTimer::new());
-            let period = self.target.settings.xmux.h_keep_alive_period;
-            if period >= 0 {
-                builder
-                    .keep_alive_interval(if period == 0 {
-                        H2_KEEPALIVE
-                    } else {
-                        Duration::from_secs(period as u64)
-                    })
-                    .keep_alive_timeout(Duration::from_secs(15))
-                    .keep_alive_while_idle(true);
-            }
-            let (sender, conn) = builder.handshake(TokioIo::new(stream)).await?;
-            tokio::spawn(async move {
-                if let Err(error) = conn.await {
-                    tracing::debug!(%error, "xhttp h2 connection ended");
-                }
-            });
-            anyhow::Ok(sender)
+            let settings = &self.target.settings;
+            let keep_alive = match settings.xmux.h_keep_alive_period {
+                0 => KeepAlive::WhenUsed,
+                period @ 1.. => KeepAlive::Every(Duration::from_secs(period as u64)),
+                _ => KeepAlive::Off,
+            };
+            h2::Connection::new(stream, settings.browser, keep_alive).await
         };
         match connect.await {
             Ok(sender) => {
@@ -1693,17 +1721,16 @@ impl HttpClient {
             Ok(())
         };
         if self.target.http == HttpVersion::H2 {
-            let mut sender = self.h2().await?;
-            sender.ready().await?;
-            let response = match sender.send_request(built.packet()?).await {
-                Ok(response) => response,
+            let request = built.packet()?;
+            let response = match self.h2().await?.send(request).await {
+                Ok(response) => response.map(ResponseBody::H2),
                 Err(error) => {
                     self.closed.store(true, Ordering::Relaxed);
                     return Err(error.into());
                 }
             };
             check(response.status())?;
-            let _ = response.into_body().collect().await;
+            let _ = response.into_body().drain().await;
             return Ok(());
         }
         loop {
@@ -1936,7 +1963,7 @@ impl Client {
                 Ok(response) => Err(anyhow!("xhttp download got status {}", response.status())),
                 Err(error) => {
                     reader.http.closed.store(true, Ordering::Relaxed);
-                    Err(error.into())
+                    Err(error)
                 }
             };
             if let Err(error) = &result {
@@ -1960,7 +1987,7 @@ impl Client {
                         Ok(response) => {
                             let ok = response.status() == StatusCode::OK;
                             // Dropping the response early would also abort the upload.
-                            let _ = response.into_body().collect().await;
+                            let _ = response.into_body().drain().await;
                             if !ok {
                                 pipe.close_read();
                             }
@@ -2724,7 +2751,7 @@ impl Server {
                     })),
                 )
             }
-            None => (Source::Body(body), None, None),
+            None => (Source::Body(ResponseBody::Hyper(body)), None, None),
         };
         on_stream(
             Box::new(XStream {
