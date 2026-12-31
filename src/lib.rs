@@ -47,6 +47,8 @@ pub fn apply_runtime_perf(perf: &calibox_config::ResolvedPerf) {
         tcp_send_buffer_bytes: perf.tcp_send_buffer_bytes,
         udp_recv_buffer_bytes: perf.udp_recv_buffer_bytes,
         udp_send_buffer_bytes: perf.udp_send_buffer_bytes,
+        udp_recv_buffer_fixed: perf.udp_recv_buffer_fixed,
+        udp_send_buffer_fixed: perf.udp_send_buffer_fixed,
     });
     calibox_transport::net::configure_udp_batch(perf.win.udp_segmentation, perf.win.udp_coalescing);
     calibox_transport::timer::allow_precise(perf.win.precise_timer);

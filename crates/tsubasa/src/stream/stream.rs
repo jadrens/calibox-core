@@ -345,7 +345,7 @@ pub struct StreamState {
     pub pace: u64,
     pub took: u64,
     pub took_at: Option<Instant>,
-    pub segs: Vec<Segment>,
+    pub segs: VecDeque<Segment>,
     pub fin_recv: bool,
     pub recv_fin_off: u64,
 
@@ -404,7 +404,7 @@ impl StreamState {
             pace: 0,
             took: 0,
             took_at: None,
-            segs: Vec::new(),
+            segs: VecDeque::new(),
             fin_recv: false,
             recv_fin_off: 0,
             reset_sent: false,
