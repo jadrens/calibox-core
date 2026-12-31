@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use crate::stripe::StripeReport;
+use crate::stripe::{Piece, StripeReport};
 use crate::wire::Frame;
 
 /// Initial RTT estimate before first physical ACK sample (100ms).
@@ -266,7 +266,7 @@ pub struct SentPacket {
     /// Retransmission generation (`0` = original transmission, incremented on each recovery).
     pub retx_gen: u8,
     /// The stripe this is a piece of. Its stream frames are there and not in `frames`.
-    pub stripe: Option<u64>,
+    pub stripe: Option<Piece>,
     /// Retransmittable frames carried in this packet.
     pub frames: Vec<Frame>,
 }
@@ -303,7 +303,7 @@ pub struct AckOutcome {
     /// Packets newly declared lost (for ARQ retransmission & the loss signal of the rate control).
     pub lost_packets: Vec<SentPacket>,
     /// Stripes of the packets that arrived, once for each.
-    pub arrived_pieces: Vec<u64>,
+    pub arrived_pieces: Vec<Piece>,
     /// When the packets were sent that arrived.
     pub arrived_sent_at: Vec<Instant>,
     /// Packets previously declared lost or FEC-recovered that subsequently arrived physically
