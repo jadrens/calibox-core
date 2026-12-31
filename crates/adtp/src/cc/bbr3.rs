@@ -215,6 +215,7 @@ pub struct Bbr3 {
     window_start: Instant,
     clamp: Option<(u64, Instant)>,
     ack_delay: Duration,
+    jitter: Duration,
 }
 
 impl Bbr3 {
@@ -264,6 +265,7 @@ impl Bbr3 {
             window_start: now,
             clamp: None,
             ack_delay: Duration::ZERO,
+            jitter: Duration::ZERO,
         }
     }
 
@@ -492,6 +494,10 @@ impl CongestionController for Bbr3 {
 
     fn note_ack_delay(&mut self, delay: Duration) {
         self.ack_delay = delay;
+    }
+
+    fn note_jitter(&mut self, jitter: Duration) {
+        self.jitter = jitter;
     }
 
     fn on_rate_sample(&mut self, sample: DeliveryRateSample) {
@@ -919,6 +925,7 @@ impl CongestionController for Bbr3 {
                 self.min_rtt_us,
                 self.overrides.initial_cwnd(self.startup),
             );
+            self.train.note_jitter(self.jitter);
             let profile = if let Some(advisor) = &mut self.advisor
                 && !advisor.inactive
             {

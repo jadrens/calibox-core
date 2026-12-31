@@ -478,6 +478,7 @@ impl ConnDriver {
         let min_rtt_us = self.path.arq.rtt.min_rtt_us;
         let srtt_us = self.path.arq.rtt.srtt_us;
         let q_delay_us = self.path.arq.rtt.queueing_delay_us();
+        let jitter_us = self.path.arq.rtt.jitter_us();
         let frame_budget = self.max_frame_budget().max(512);
         let in_flight_now = self.path.arq.bytes_in_flight;
         let before_data = self.multi()
@@ -501,6 +502,7 @@ impl ConnDriver {
                 let was_confirmed = cc.confirmed_decline();
                 cc.on_rate_sample(outcome.rate_sample);
                 cc.note_ack_delay(Duration::from_micros(ack_delay_us));
+                cc.note_jitter(Duration::from_micros(jitter_us));
                 cc.on_ack(
                     outcome.physical_acked_bytes,
                     0,
@@ -536,13 +538,17 @@ impl ConnDriver {
                         .rtt_updated
                         .then(|| Duration::from_micros(self.path.arq.rtt.latest_rtt_us)),
                     min_rtt: Duration::from_micros(min_rtt_us),
+                    queue: Duration::from_micros(q_delay_us),
+                    jitter: Duration::from_micros(jitter_us),
                     in_flight: in_flight_now,
                     arrived: &outcome.arrived_sent_at,
                     lost: &lost_sent_at,
+                    found: outcome.spurious_losses as usize,
                 });
                 // As many packets as a round trip holds, but not so few that the number of
                 // losses in a stripe is mostly chance.
                 stripes_tx.set_size((rate.cwnd() as usize / 2 / frame_budget).max(64));
+                stripes_tx.set_path_loss(rate.path_loss());
                 fec_enc.set_span(Duration::from_micros(
                     (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
                 ));

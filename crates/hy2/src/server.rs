@@ -69,7 +69,7 @@ fn bind(listen: SocketAddr, interface: Option<&str>, config: &Inbound) -> Result
     let use_simd = config.salamander_simd.unwrap_or(true);
     let obfs = config
         .obfs()
-        .map(|o| o.salamander_with_simd(use_simd))
+        .map(|o| o.mask_with_simd(use_simd))
         .transpose()?;
     let runtime = Arc::new(crate::QuicRuntime);
     if ports.is_none() && obfs.is_none() {
@@ -102,10 +102,7 @@ fn bind(listen: SocketAddr, interface: Option<&str>, config: &Inbound) -> Result
         Arc::new(hop::Listener::new(sockets))
     };
     if let Some(obfs) = obfs {
-        socket = Arc::new(crate::obfs::Socket {
-            inner: socket,
-            obfs,
-        });
+        socket = Arc::new(crate::obfs::Socket::new(socket, obfs));
     }
     Ok(Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),

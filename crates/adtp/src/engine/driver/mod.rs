@@ -175,6 +175,8 @@ pub(super) struct ConnDriver {
 
 /// Stripes listed in an acknowledgement. It has to fit a packet.
 const MAX_REPORTED_STRIPES: usize = 64;
+/// Packets handled before it is time again to acknowledge and to send.
+const MAX_RX_BATCH: usize = 64;
 
 impl ConnDriver {
     pub(super) fn new(p: ConnInitParams) -> Self {
@@ -524,7 +526,7 @@ impl ConnDriver {
         }
         let risk = self.stripe_risk();
         match &mut self.path.ctrl {
-            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
+            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_piece(risk),
             ModeController::Retransmit { .. } => false,
         }
     }
@@ -741,11 +743,16 @@ impl ConnDriver {
 
             tokio::select! {
                 biased;
+                // Packets may arrive faster than they are handled, so all else goes first.
+                _ = tick.tick() => {
+                    self.on_timer().await;
+                }
                 maybe_pkt = inbound_rx.recv() => {
                     match maybe_pkt {
                         Some(pkt) => {
                             self.on_raw_packet(pkt).await;
-                            while let Ok(pkt2) = inbound_rx.try_recv() {
+                            for _ in 1..MAX_RX_BATCH {
+                                let Ok(pkt2) = inbound_rx.try_recv() else { break };
                                 self.on_raw_packet(pkt2).await;
                                 if self.closed { break; }
                                 if self.path.packets_recv <= 80
@@ -787,9 +794,6 @@ impl ConnDriver {
                         tokio::time::sleep_until(at).await;
                     }
                 }, if fec_tail.is_some() => {}
-                _ = tick.tick() => {
-                    self.on_timer().await;
-                }
             }
         }
 
@@ -1528,6 +1532,10 @@ mod tests {
             stripe: None,
             frames: Vec::new(),
         });
+        // It takes eight round trips to agree on a queue.
+        for _ in 0..8 {
+            drv.path.arq.rtt.update(135_000, 0);
+        }
         drv.on_ack(p1, 0, &[(p1, 1)], &[], start + Duration::from_millis(140));
 
         // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!
@@ -1622,7 +1630,7 @@ mod tests {
         let mut stream = drv.mux.open_stream();
         stream.write_all(b"first").await.unwrap();
         let first = drv.plan_next_tx_packet(0, budget, None, now).unwrap();
-        assert_eq!(first.packet.stripe, Some(0));
+        assert_eq!(first.packet.stripe.map(|p| p.stripe), Some(0));
         drv.record_sent(
             first.packet,
             first.has_data_frame,
@@ -1649,7 +1657,7 @@ mod tests {
         let second = drv
             .plan_next_tx_packet(0, budget, None, now + Duration::from_millis(20))
             .unwrap();
-        assert_eq!(second.packet.stripe, Some(1));
+        assert_eq!(second.packet.stripe.map(|p| p.stripe), Some(1));
         drv.record_sent(
             second.packet,
             second.has_data_frame,
@@ -1706,7 +1714,7 @@ mod tests {
         let third = drv
             .plan_next_tx_packet(0, budget, None, switched_at)
             .unwrap();
-        assert_eq!(third.packet.stripe, Some(2));
+        assert_eq!(third.packet.stripe.map(|p| p.stripe), Some(2));
         drv.record_sent(
             third.packet,
             third.has_data_frame,

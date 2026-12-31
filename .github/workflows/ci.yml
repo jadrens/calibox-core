@@ -390,31 +390,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/web
         with:
-          directory: client-dashboard
-
-  # The daemon and its pages. It is a Cargo workspace of its own.
-  server-panel:
-    needs: changes
-    if: contains(fromJSON(needs.changes.outputs.jobs), 'server-panel')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/web
-        with:
-          directory: server-panel/web
-      - uses: ./.github/actions/rust
-        with:
-          components: rustfmt,clippy
-          workspaces: server-panel
-      - run: cargo fmt --check
-        working-directory: server-panel
-      - run: cargo clippy --all-targets --locked -- -D warnings
-        working-directory: server-panel
-      - run: cargo test --locked
-        working-directory: server-panel
+          directory: dashboard
 
   docs:
     needs: changes

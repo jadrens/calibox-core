@@ -45,7 +45,7 @@ outbounds:
     # window: 'none'                            # none | auto | lo-hi
     # policy: auto                              # auto | pad-up | split | pad-only. Default: auto
     # tail-repair: true                         # Proactive stripe tail repair. Default: true
-    # stream-window: 8388608                    # Per-stream receive window in bytes (0 = 8 MiB)
+    # stream-window: 8388608                    # Per-stream receive window in bytes (0 = starts at a quarter of conn-window and grows to half for a fast reader)
     # conn-window: 33554432                     # Connection receive window in bytes (0 = 32 MiB)
     # send-buffer: 8388608                      # Send buffer in bytes, shared by all streams of a connection (0 = 8 MiB)
     # max-streams: 1024                         # Max concurrent streams (0 = 1024)

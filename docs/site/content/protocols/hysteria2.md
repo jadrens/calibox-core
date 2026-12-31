@@ -23,6 +23,7 @@ Hysteria 2（`calibox-hy2`）是基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`�
 
 - 外层 UDP 与端口跳跃．可以使用单个端口或端口集合．客户端按 `hop-interval` 切换目标端口，服务端的 `hop-ports` 最多展开为 `256` 个套接字．
 - Salamander 混淆层，可选．每个 UDP 包的格式为 `8B 随机盐 + (载荷 XOR BLAKE2b-256(password || salt))`．启用后端口不再符合 HTTP/3 特征，QUIC `udp-mtu` 的上限减少 8B，并强制关闭 UDP GSO．
+- 包头，可选．在每个包前面加上 SRTP、微信视频通话、DTLS、µTP 或 WireGuard 的包头．接收端只去掉它，不检查内容．可以单独使用，也可以加在 Salamander 外面．上限按包头长度再减少 4B 或 13B．
 - QUIC v1 / TLS 1.3，ALPN 为 `h3`．客户端默认模拟 Chrome 的传输参数（Chrome Parrot）．支持 mTLS、自定义 CA、叶证书 SHA-256 钉扎与标准 `ECHConfigList`．
 - HTTP/3 业务复用，分为以下三类：
   - TCP：认证通过后，在 QUIC 双向流上发送首帧，类型为 `0x401`，后接 VarInt 编码的地址、端口和 Padding．

@@ -21,7 +21,7 @@ use rustls::{
 };
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer};
 
-use crate::{Inbound, Proxy, obfs::Obfs};
+use crate::{Inbound, Proxy};
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
@@ -278,7 +278,7 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     server.transport_config(config.quic.transport(
         false,
         config.ext.send_earlydata,
-        config.obfs().map(Obfs::max_packet_size),
+        config.obfs(),
     )?);
     Ok(server)
 }
@@ -391,7 +391,7 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     client.transport_config(config.quic.transport(
         true,
         config.chrome_suppressed(),
-        config.obfs().map(Obfs::max_packet_size),
+        config.obfs(),
     )?);
     Ok(client)
 }

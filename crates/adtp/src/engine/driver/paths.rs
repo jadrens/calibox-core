@@ -266,7 +266,7 @@ impl Path {
             resting: false,
             // The grace starts at 0 on a clean link and is raised once loss is seen.
             arq: ArqSender::new(Duration::ZERO),
-            ack_rx: AckReceiver::new(cfg.perf.replay_window_packets),
+            ack_rx: AckReceiver::default(),
             replay_win: PacketReplayWindow::new(cfg.perf.replay_window_packets),
             largest_rx_pn: 0,
             pacer: CappedPacer::new(24 * 1024, cfg.rate_cap.clone()),

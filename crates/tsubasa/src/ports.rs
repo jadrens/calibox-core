@@ -409,6 +409,28 @@ impl BatchSocket {
         }
     }
 
+    /// Like [`Self::recv_gro_async`], of what is there already.
+    pub fn try_recv_gro(
+        sock: &tokio::net::UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, usize)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::mem::ManuallyDrop;
+            use std::os::fd::{AsRawFd, FromRawFd};
+
+            sock.try_io(tokio::io::Interest::READABLE, || {
+                let borrowed =
+                    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                recv_gro_linux(&borrowed, buf, false).map(|(n, _, seg)| (n, seg))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            sock.try_recv(buf).map(|n| (n, 0))
+        }
+    }
+
     /// Async `UDP_GRO`-aware `recv` over a connected Tokio UDP socket.
     /// Returns `(bytes_read, gro_segment_size)`.
     pub async fn recv_gro_async(

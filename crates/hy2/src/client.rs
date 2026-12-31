@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     Proxy, TIMEOUT, auth, early,
     hop::{self, Ports},
-    obfs::{self, Salamander},
+    obfs::{self, Mask},
     options::Tuning,
     tls, udp, wire,
 };
@@ -67,7 +67,7 @@ struct DialConfig {
     chrome: bool,
     brutal: Option<crate::brutal::Policy>,
     tuning: Tuning,
-    obfs: Option<Salamander>,
+    obfs: Option<Mask>,
     hop: Option<(Ports, Duration)>,
     tls: quinn::ClientConfig,
 }
@@ -178,7 +178,7 @@ impl Outbound {
         let use_simd = config.salamander_simd.unwrap_or(true);
         let obfs = config
             .obfs()
-            .map(|o| o.salamander_with_simd(use_simd))
+            .map(|o| o.mask_with_simd(use_simd))
             .transpose()?;
         let tls = tls::client(&config)?;
         let hop = match &config.ext.hop_ports {
@@ -423,10 +423,7 @@ impl DialConfig {
                     ));
                 }
                 if let Some(obfs) = obfs {
-                    socket = Arc::new(obfs::Socket {
-                        inner: socket,
-                        obfs,
-                    });
+                    socket = Arc::new(obfs::Socket::new(socket, obfs));
                 }
 
                 let mut endpoint_config = quinn::EndpointConfig::default();

@@ -6,14 +6,29 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::stripe::STRIPE_MAX;
-use super::wire::{F_TALLY, Reader, put_uv};
+use super::wire::{F_AGAIN, F_TALLY, Reader, put_uv};
 
 /// How many arrivals back the receiver remembers timestamps and keeps open.
 pub const ARRIVAL_SPAN: usize = 4096;
 /// How many arrivals the out-of-order lateness is remembered for.
 pub const LATE_SPAN: usize = 512;
-/// Maximum number of stripes named in one `TALLY` report (oldest first).
-pub const MAX_STRIPES_NAMED: usize = 32;
+/// How many stripes a `TALLY` report names, the oldest ones. What those after them lack the sender
+/// does not hear, nor make up for, until they are among the oldest: on a fast line that loses in
+/// bursts, a hundred stripes wait at a time.
+pub const STRIPES_NAMED: usize = 32;
+/// How many it names now and then, to a peer that reads it ([`crate::crypto::CAP_ALL_STRIPES`]).
+/// In every report they would take a good part of the way back.
+pub const MAX_STRIPES_NAMED: usize = 400;
+/// The most bytes that a stripe takes in a report, whole and not, and what else a packet that
+/// holds nothing but a report needs.
+pub const WHOLE_ROOM: usize = 3;
+pub const SHORT_ROOM: usize = 6;
+pub const TALLY_ROOM: usize = 84;
+
+/// How many numbers after a lost one count for [`Arrivals::lost_again`].
+const AGAIN_SPAN: f64 = 128.0;
+/// What is told of it.
+const AGAIN_UNIT: f64 = 1000.0;
 
 /// What a `TALLY` report says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -145,6 +160,11 @@ pub struct Arrivals {
 
     pub passed: u64,
     pub gone: u64,
+    /// The numbers that came after a lost one, and those of them lost too: of the last
+    /// `AGAIN_SPAN` or so.
+    after: f64,
+    again: f64,
+    was_gone: bool,
 
     tops: VecDeque<TopMark>,
     past: usize,
@@ -251,9 +271,21 @@ impl Arrivals {
             .unwrap_or(usize::MAX)
             .min(self.here.len());
         for _ in 0..take {
-            if let Some(here) = self.here.pop_front()
-                && !here
-            {
+            let Some(here) = self.here.pop_front() else {
+                break;
+            };
+            if self.was_gone {
+                self.after += 1.0;
+                if !here {
+                    self.again += 1.0;
+                }
+                if self.after >= AGAIN_SPAN {
+                    self.after /= 2.0;
+                    self.again /= 2.0;
+                }
+            }
+            self.was_gone = !here;
+            if !here {
                 self.open = self.open.saturating_sub(1);
                 self.gone = self.gone.saturating_add(1);
                 lost = true;
@@ -268,6 +300,23 @@ impl Arrivals {
             self.past += 1;
         }
         lost
+    }
+
+    /// How likely the way here loses the next packet too, once it has lost one. A line that loses
+    /// in bursts does so far more often than it loses any, and the sender then needs more repairs.
+    pub fn lost_again(&self) -> f64 {
+        if self.passed == 0 || self.gone == 0 {
+            return 0.0;
+        }
+        // Taken for the share of all that is lost until eight have been seen.
+        let p = self.gone as f64 / self.passed as f64;
+        ((self.again + 8.0 * p) / (self.after + 8.0)).max(p)
+    }
+
+    /// Writes an `AGAIN` frame, `0x12 | thousandths uv`, which goes behind a `TALLY`.
+    pub fn append_again(&self, b: &mut Vec<u8>) {
+        b.push(F_AGAIN);
+        put_uv(b, (self.lost_again() * AGAIN_UNIT).round() as u64);
     }
 
     /// Returns when `settled` will next pass an open (missing) packet number.
@@ -321,6 +370,23 @@ mod tests {
         assert!(a.settle(t1 + Duration::from_millis(15)));
         assert!(a.settled >= 7);
         assert_eq!(a.gone, 1);
+    }
+
+    #[test]
+    fn losses_in_bursts_are_told_apart() {
+        let at = Instant::now();
+        let lost_again = |lost: fn(u64) -> bool| {
+            let mut a = Arrivals::new();
+            for pn in (1..=4000).filter(|&pn| !lost(pn)) {
+                a.add(pn, at, true);
+            }
+            a.settle_to(4000);
+            a.lost_again()
+        };
+        assert_eq!(lost_again(|_| false), 0.0);
+        // One of ten either way: each by itself, and forty in a row.
+        assert!(lost_again(|pn| pn % 10 == 0) < 0.11);
+        assert!(lost_again(|pn| pn % 400 < 40) > 0.8);
     }
 
     #[test]

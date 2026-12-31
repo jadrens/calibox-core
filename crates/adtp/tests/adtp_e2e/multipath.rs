@@ -394,6 +394,15 @@ async fn a_replaced_route_carries_further_transfers() {
         assert!(routes[1].up.bytes.load(Ordering::Relaxed) > 1_000_000);
         assert!(routes[1].down.bytes.load(Ordering::Relaxed) > 1_000_000);
 
+        // Two routes this alike may for a while pass for one queue. A path that rests because of
+        // that is not watched. It is tested again after 10 s.
+        let mut more = 0;
+        while local.stats().paths.iter().any(|p| p.resting) {
+            assert!(more < 60, "{mode:?}: a route of its own goes on resting");
+            transfer(&local, &remote, 1_000_000).await;
+            more += 1;
+        }
+
         let switches = local.stats().path_switches;
         routes[1].kill();
         transfer(&local, &remote, 500_000).await;

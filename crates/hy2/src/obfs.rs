@@ -1,10 +1,14 @@
-//! Salamander packet obfuscation: every UDP payload becomes an 8-byte salt
-//! followed by the payload XORed with BLAKE2b-256(password || salt).
+//! What hides QUIC in every UDP payload. Salamander turns it into an 8-byte salt followed by the
+//! payload XORed with BLAKE2b-256(password || salt). A header of another protocol may go before
+//! that, as with the `mkcp-legacy` masks of Xray.
 use std::{
     fmt,
     io::{self, IoSliceMut},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -26,9 +30,68 @@ pub enum Obfs {
     #[serde(rename = "salamander")]
     Salamander {
         password: String,
+        #[serde(default)]
+        header: Option<Header>,
         #[serde(default, rename = "max-packet-size")]
         max_packet_size: Option<u16>,
     },
+    #[serde(rename = "header")]
+    Header {
+        header: Header,
+        #[serde(default, rename = "max-packet-size")]
+        max_packet_size: Option<u16>,
+    },
+}
+
+/// What goes before each packet, so that it looks like one of another protocol. The receiver only
+/// removes it: Xray does not look at it either, and sends zeros where RTP has its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Header {
+    /// Media of a video call.
+    Srtp,
+    /// A video call of WeChat.
+    Wechat,
+    /// DTLS 1.2 application data.
+    Dtls,
+    /// BitTorrent.
+    Utp,
+    /// WireGuard transport data.
+    Wireguard,
+}
+
+impl Header {
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Srtp | Self::Utp | Self::Wireguard => 4,
+            Self::Wechat | Self::Dtls => 13,
+        }
+    }
+
+    /// Appends the header of packet `n`, which `len` bytes follow.
+    fn write(self, n: u32, len: usize, out: &mut Vec<u8>) {
+        match self {
+            Self::Srtp => {
+                // Version 2 and payload type 96, the first of the dynamic ones, as video has.
+                out.extend_from_slice(&[0x80, 96]);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            Self::Wechat => {
+                out.extend_from_slice(&[0xa1, 0x08]);
+                out.extend_from_slice(&n.to_be_bytes());
+                out.extend_from_slice(&[0x00, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30]);
+            }
+            Self::Dtls => {
+                // Application data comes in the epoch after the handshake.
+                out.extend_from_slice(&[23, 254, 253, 0, 1, 0, 0]);
+                out.extend_from_slice(&n.to_be_bytes());
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            // The layout of Xray: a connection ID, the type and version, and no extension.
+            Self::Utp => out.extend_from_slice(&[0x5a, 0x31, 0x01, 0x00]),
+            Self::Wireguard => out.extend_from_slice(&[4, 0, 0, 0]),
+        }
+    }
 }
 
 impl Obfs {
@@ -36,34 +99,99 @@ impl Obfs {
         match self {
             Self::Salamander {
                 max_packet_size, ..
+            }
+            | Self::Header {
+                max_packet_size, ..
             } => *max_packet_size,
         }
     }
 
-    pub fn salamander(&self) -> Result<Salamander> {
-        self.salamander_with_simd(true)
+    fn header(&self) -> Option<Header> {
+        match self {
+            Self::Salamander { header, .. } => *header,
+            Self::Header { header, .. } => Some(*header),
+        }
     }
 
-    pub fn salamander_with_simd(&self, use_simd: bool) -> Result<Salamander> {
-        let Self::Salamander {
-            password,
-            max_packet_size,
-        } = self;
-        ensure!(
-            (MIN_PASSWORD..=4096).contains(&password.len()),
-            "HY2 obfs password must be 4 to 4096 bytes"
-        );
-        if let Some(limit) = *max_packet_size {
+    /// Bytes added to each packet.
+    pub fn overhead(&self) -> usize {
+        let salt = match self {
+            Self::Salamander { .. } => SALT_LEN,
+            Self::Header { .. } => 0,
+        };
+        salt + self.header().map_or(0, Header::len)
+    }
+
+    pub fn mask(&self) -> Result<Mask> {
+        self.mask_with_simd(true)
+    }
+
+    pub fn mask_with_simd(&self, use_simd: bool) -> Result<Mask> {
+        let salamander = match self {
+            Self::Salamander { password, .. } => {
+                ensure!(
+                    (MIN_PASSWORD..=4096).contains(&password.len()),
+                    "HY2 obfs password must be 4 to 4096 bytes"
+                );
+                Some(Salamander::new(password.as_bytes(), use_simd))
+            }
+            Self::Header { .. } => None,
+        };
+        let least = 1200 + self.overhead();
+        if let Some(limit) = self.max_packet_size() {
             ensure!(
-                (1200 + SALT_LEN as u16..=65507).contains(&limit),
-                "HY2 obfs max-packet-size must be 1208 to 65507 bytes"
+                (least..=65507).contains(&usize::from(limit)),
+                "HY2 obfs max-packet-size must be {least} to 65507 bytes"
             );
         }
-        Ok(Salamander::new(
-            password.as_bytes(),
-            max_packet_size.map(usize::from),
-            use_simd,
-        ))
+        Ok(Mask {
+            salamander,
+            header: self.header(),
+            overhead: self.overhead(),
+            max_packet_size: self.max_packet_size().map(usize::from),
+        })
+    }
+}
+
+/// What `Obfs` configures, ready for use.
+#[derive(Clone, Debug)]
+pub struct Mask {
+    salamander: Option<Salamander>,
+    header: Option<Header>,
+    overhead: usize,
+    max_packet_size: Option<usize>,
+}
+
+impl Mask {
+    /// Replaces `out` with packet `n`, which hides `payload`.
+    fn seal(&self, n: u32, payload: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.overhead + payload.len());
+        if let Some(header) = self.header {
+            header.write(n, self.overhead - header.len() + payload.len(), out);
+        }
+        match &self.salamander {
+            Some(salamander) => {
+                let mut salt = [0; SALT_LEN];
+                rand::thread_rng().fill_bytes(&mut salt);
+                salamander.seal(salt, payload, out);
+            }
+            None => out.extend_from_slice(payload),
+        }
+    }
+
+    /// Decodes `packet[from..to]` to `packet[at..]` and returns the payload
+    /// length, or None for a packet too short to carry a payload.
+    fn open(&self, packet: &mut [u8], from: usize, to: usize, at: usize) -> Option<usize> {
+        let len = (to - from).checked_sub(self.overhead).filter(|n| *n > 0)?;
+        let from = from + self.header.map_or(0, Header::len);
+        match &self.salamander {
+            Some(salamander) => salamander.open(packet, from, to, at),
+            None => {
+                packet.copy_within(from..to, at);
+                Some(len)
+            }
+        }
     }
 }
 
@@ -287,7 +415,6 @@ pub(crate) fn xor_simd(data: &mut [u8], key: &[u8; KEY_LEN]) {
 #[derive(Clone)]
 pub struct Salamander {
     prefix: Arc<Blake2bPrefix>,
-    max_packet_size: Option<usize>,
     xor_fn: XorFn,
 }
 
@@ -298,10 +425,9 @@ impl fmt::Debug for Salamander {
 }
 
 impl Salamander {
-    pub fn new(password: &[u8], max_packet_size: Option<usize>, use_simd: bool) -> Self {
+    pub fn new(password: &[u8], use_simd: bool) -> Self {
         Self {
             prefix: Arc::new(Blake2bPrefix::new(password)),
-            max_packet_size,
             xor_fn: select_xor_fn(use_simd),
         }
     }
@@ -310,14 +436,13 @@ impl Salamander {
         self.prefix.finalize_with_salt(salt)
     }
 
-    /// Replaces `out` with the obfuscated form of `payload`.
+    /// Appends the obfuscated form of `payload` to `out`.
     pub fn seal(&self, salt: [u8; SALT_LEN], payload: &[u8], out: &mut Vec<u8>) {
         let key = self.key(&salt);
-        out.clear();
-        out.reserve(SALT_LEN + payload.len());
         out.extend_from_slice(&salt);
+        let start = out.len();
         out.extend_from_slice(payload);
-        (self.xor_fn)(&mut out[SALT_LEN..], &key);
+        (self.xor_fn)(&mut out[start..], &key);
     }
 
     /// Decodes `packet[from..to]` to `packet[at..]` and returns the payload
@@ -340,8 +465,20 @@ impl Salamander {
 /// Wraps a QUIC socket. One datagram per transmit, so no segmentation offload.
 #[derive(Debug)]
 pub struct Socket {
-    pub inner: Arc<dyn AsyncUdpSocket>,
-    pub obfs: Salamander,
+    inner: Arc<dyn AsyncUdpSocket>,
+    mask: Mask,
+    /// Packets sent, for the headers that count them. It starts anywhere, as in RTP.
+    sent: AtomicU32,
+}
+
+impl Socket {
+    pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: Mask) -> Self {
+        Self {
+            inner,
+            mask,
+            sent: AtomicU32::new(rand::thread_rng().next_u32() >> 16),
+        }
+    }
 }
 
 impl AsyncUdpSocket for Socket {
@@ -365,8 +502,8 @@ impl AsyncUdpSocket for Socket {
                 .segment_size
                 .is_none_or(|n| n >= transmit.contents.len())
         );
-        if let Some(max) = self.obfs.max_packet_size
-            && SALT_LEN.saturating_add(transmit.contents.len()) > max
+        if let Some(max) = self.mask.max_packet_size
+            && self.mask.overhead.saturating_add(transmit.contents.len()) > max
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -374,9 +511,8 @@ impl AsyncUdpSocket for Socket {
             ));
         }
         SCRATCH.with_borrow_mut(|buf| {
-            let mut salt = [0; SALT_LEN];
-            rand::thread_rng().fill_bytes(&mut salt);
-            self.obfs.seal(salt, transmit.contents, buf);
+            let n = self.sent.fetch_add(1, Ordering::Relaxed);
+            self.mask.seal(n, transmit.contents, buf);
             self.inner.try_send(&Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
@@ -406,7 +542,7 @@ impl AsyncUdpSocket for Socket {
             } else {
                 meta.stride
             };
-            if stride <= SALT_LEN {
+            if stride <= self.mask.overhead {
                 meta.len = 0;
                 meta.stride = 1;
                 continue;
@@ -414,7 +550,7 @@ impl AsyncUdpSocket for Socket {
             let (mut from, mut at) = (0, 0);
             while from < orig_len {
                 let to = (from + stride).min(orig_len);
-                at += self.obfs.open(buf, from, to, at).unwrap_or(0);
+                at += self.mask.open(buf, from, to, at).unwrap_or(0);
                 from = to;
             }
             meta.len = at;
@@ -423,7 +559,7 @@ impl AsyncUdpSocket for Socket {
             } else if orig_len <= stride {
                 at
             } else {
-                stride - SALT_LEN
+                stride - self.mask.overhead
             };
         }
         Poll::Ready(Ok(count))
@@ -575,9 +711,12 @@ mod tests {
     fn salamander_vector_and_round_trip() {
         let obfs = Obfs::Salamander {
             password: "average_password".into(),
+            header: None,
             max_packet_size: None,
         }
-        .salamander()
+        .mask()
+        .unwrap()
+        .salamander
         .unwrap();
         let mut packet = Vec::new();
         obfs.seal(
@@ -596,33 +735,37 @@ mod tests {
         assert!(
             Obfs::Salamander {
                 password: "abc".into(),
+                header: None,
                 max_packet_size: None,
             }
-            .salamander()
+            .mask()
             .is_err()
         );
         assert!(
             Obfs::Salamander {
                 password: "abcd".into(),
+                header: None,
                 max_packet_size: Some(1207),
             }
-            .salamander()
+            .mask()
             .is_err()
         );
         assert!(
             Obfs::Salamander {
                 password: "abcd".into(),
+                header: None,
                 max_packet_size: Some(65508),
             }
-            .salamander()
+            .mask()
             .is_err()
         );
         let valid = Obfs::Salamander {
             password: "abcd".into(),
+            header: None,
             max_packet_size: Some(1208),
         };
         assert_eq!(valid.max_packet_size(), Some(1208));
-        assert!(valid.salamander().is_ok());
+        assert!(valid.mask().is_ok());
     }
 
     #[test]
@@ -659,16 +802,14 @@ mod tests {
             }
         }
 
-        let obfs = Obfs::Salamander {
+        let mask = Obfs::Salamander {
             password: "abcd".into(),
+            header: None,
             max_packet_size: Some(1208),
         }
-        .salamander()
+        .mask()
         .unwrap();
-        let socket = Socket {
-            inner: Arc::new(NoopSocket),
-            obfs,
-        };
+        let socket = Socket::new(Arc::new(NoopSocket), mask.clone());
         let dst = ([127, 0, 0, 1], 443).into();
         let ok_payload = vec![0u8; 1200];
         assert!(
@@ -695,6 +836,63 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("max-packet-size"));
         assert_eq!(socket.max_transmit_segments(), 1);
+    }
+
+    #[test]
+    fn headers_come_first_and_are_removed() {
+        let payload = [7u8; 1200];
+        let with = |salamander: bool, header| {
+            let max_packet_size = None;
+            match salamander {
+                true => Obfs::Salamander {
+                    password: "a".repeat(MIN_PASSWORD),
+                    header: Some(header),
+                    max_packet_size,
+                },
+                false => Obfs::Header {
+                    header,
+                    max_packet_size,
+                },
+            }
+        };
+        for (header, start) in [
+            (Header::Srtp, &[0x80, 96, 0x02, 0x03][..]),
+            (
+                Header::Wechat,
+                &[0xa1, 8, 0, 1, 2, 3, 0, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30],
+            ),
+            // The length is that of what follows, 1200 + 8 with a salt.
+            (
+                Header::Dtls,
+                &[23, 254, 253, 0, 1, 0, 0, 0, 1, 2, 3, 0x04, 0xb8],
+            ),
+            (Header::Utp, &[0x5a, 0x31, 1, 0]),
+            (Header::Wireguard, &[4, 0, 0, 0]),
+        ] {
+            let obfs = with(true, header);
+            assert_eq!(obfs.overhead(), start.len() + SALT_LEN);
+            let mask = obfs.mask().unwrap();
+            let mut packet = vec![1; 3];
+            mask.seal(0x0001_0203, &payload, &mut packet);
+            assert_eq!(packet.len(), payload.len() + obfs.overhead());
+            assert_eq!(&packet[..start.len()], start, "{header:?}");
+            assert_ne!(&packet[obfs.overhead()..], payload, "{header:?}");
+
+            let bare = with(false, header).mask().unwrap();
+            let mut shown = Vec::new();
+            bare.seal(0, &payload, &mut shown);
+            assert_eq!(&shown[start.len()..], payload, "{header:?}");
+
+            for (mask, mut packet) in [(mask, packet), (bare, shown)] {
+                let len = packet.len();
+                // Two at once, as a coalesced read has them.
+                packet.extend_from_within(..);
+                assert_eq!(mask.open(&mut packet, 0, len, 0), Some(1200));
+                assert_eq!(mask.open(&mut packet, len, 2 * len, 1200), Some(1200));
+                assert_eq!(packet[..2400], [7; 2400], "{header:?}");
+                assert_eq!(mask.open(&mut packet, 0, mask.overhead, 0), None);
+            }
+        }
     }
 
     #[test]
@@ -734,30 +932,29 @@ mod tests {
             }
         }
 
-        let obfs = Obfs::Salamander {
+        let mask = Obfs::Salamander {
             password: "abcd".into(),
+            header: None,
             max_packet_size: None,
         }
-        .salamander()
+        .mask()
         .unwrap();
 
+        let salamander = mask.salamander.clone().unwrap();
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
 
         // 1. Two full 20-byte sealed segments (12-byte plaintext each) + trailing 5-byte short fragment.
         let mut seg1 = Vec::new();
         let mut seg2 = Vec::new();
-        obfs.seal(*b"salt0001", b"first_packet", &mut seg1);
-        obfs.seal(*b"salt0002", b"secondpacket", &mut seg2);
+        salamander.seal(*b"salt0001", b"first_packet", &mut seg1);
+        salamander.seal(*b"salt0002", b"secondpacket", &mut seg2);
         let mut wire = Vec::new();
         wire.extend_from_slice(&seg1);
         wire.extend_from_slice(&seg2);
         wire.extend_from_slice(&[0xff; 5]);
 
-        let sock = Socket {
-            inner: Arc::new(StubSocket(wire, seg1.len())),
-            obfs: obfs.clone(),
-        };
+        let sock = Socket::new(Arc::new(StubSocket(wire, seg1.len())), mask.clone());
         let mut buf = [0u8; 128];
         let mut meta = [RecvMeta::default()];
         let count = {
@@ -777,11 +974,8 @@ mod tests {
 
         // 2. Single short datagram where stride > orig_len -> stride collapses to decoded payload length.
         let mut single = Vec::new();
-        obfs.seal(*b"salt0003", b"tiny", &mut single);
-        let sock_single = Socket {
-            inner: Arc::new(StubSocket(single, 1200)),
-            obfs: obfs.clone(),
-        };
+        salamander.seal(*b"salt0003", b"tiny", &mut single);
+        let sock_single = Socket::new(Arc::new(StubSocket(single, 1200)), mask.clone());
         let mut meta = [RecvMeta::default()];
         let _ = {
             let mut slices = [IoSliceMut::new(&mut buf)];
@@ -792,10 +986,7 @@ mod tests {
         assert_eq!(&buf[..meta[0].len], b"tiny");
 
         // 3. All-short GRO stride <= SALT_LEN discards safely with non-zero stride.
-        let sock_short = Socket {
-            inner: Arc::new(StubSocket(vec![0u8; 16], 8)),
-            obfs,
-        };
+        let sock_short = Socket::new(Arc::new(StubSocket(vec![0u8; 16], 8)), mask.clone());
         let mut meta = [RecvMeta::default()];
         let _ = {
             let mut slices = [IoSliceMut::new(&mut buf)];

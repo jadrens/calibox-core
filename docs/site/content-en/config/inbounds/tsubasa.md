@@ -48,7 +48,7 @@ inbounds:
     # window: '300-600'                         # Drop-size window (lo-hi or none)
     # policy: auto                              # auto | pad-up | split | pad-only. Default: auto
     # tail-repair: true                         # Proactive stripe tail repair. Default: true
-    # stream-window: 8388608                    # Per-stream receive window in bytes (0 = 8 MiB)
+    # stream-window: 8388608                    # Per-stream receive window in bytes (0 = starts at a quarter of conn-window and grows to half for a fast reader)
     # conn-window: 33554432                     # Connection receive window in bytes (0 = 32 MiB)
     # send-buffer: 8388608                      # Send buffer in bytes, shared by all streams of a connection (0 = 8 MiB)
     # max-streams: 1024                         # Max concurrent streams (0 = 1024)
@@ -139,7 +139,7 @@ Whether proactive forward-erasure repair packets are sent at the end of stripes.
 
 **`stream-window` / `conn-window` / `send-buffer` / `max-streams`**: `integer`
 
-Per-stream receive window (default `8 MiB`), connection receive window (default `32 MiB`), send buffer shared by all streams of a connection (default `8 MiB`), and max concurrent streams (default `1024`). `0` or omitted keeps the defaults.
+Per-stream receive window (by default it begins at a quarter of `conn-window` and grows to half of it for a stream that is read fast; a value given here stays fixed), connection receive window (default `32 MiB`), send buffer shared by all streams of a connection (default `8 MiB`), and max concurrent streams (default `1024`). `0` or omitted keeps the defaults.
 
 **`max-rate`**: `string`
 

@@ -85,7 +85,10 @@ fn xray_outbounds() {
 
     assert_eq!(node(&c, "outbounds", "ss")["dialer-proxy"], "proxy");
     let hy2 = node(&c, "outbounds", "hy2");
-    assert_eq!(hy2["security"]["config"]["password"], "mask-secret");
+    assert_eq!(
+        hy2["security"]["config"],
+        json!({ "type": "salamander", "password": "mask-secret", "header": "srtp" })
+    );
     assert_eq!(
         hy2["quic"]["brutal"],
         json!({ "up": "50 mbps", "down": "200 mbps" })

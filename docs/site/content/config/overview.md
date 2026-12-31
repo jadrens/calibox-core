@@ -437,8 +437,9 @@ inbounds:                                       # 入站监听器列表（至少
   #   # security:                               # [变体] Salamander UDP 报文混淆（客户端须一致配置）
   #   #   type: obfs                            # 开启 UDP 载荷混淆
   #   #   config:                               # Salamander 参数
-  #   #     type: salamander                    # 混淆算法：固定为 salamander
+  #   #     type: salamander                    # 混淆方式：salamander | header
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     header: srtp                        # [可选] 模仿其他协议的包头：srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
   #   # security:                               # [变体] masque 404 空响应或静态目录 / 反向代理伪装
   #   #   type: masque                          # 开启 HTTP/3 伪装
@@ -922,8 +923,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # security:                               # [可选] UDP 混淆配置（默认 { type: none }）
   #   #   type: obfs                            # 启用 Salamander 混淆
   #   #   config:                               # Salamander 参数
-  #   #     type: salamander                    # 混淆算法：固定 salamander
+  #   #     type: salamander                    # 混淆方式：salamander | header
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     header: srtp                        # [可选] 模仿其他协议的包头：srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
   #   allow-udp: true                           # 是否启用 QUIC Datagram 转发 UDP（默认 true）
   #   ext:                                      # [可选] 超出 Hysteria 2 基本协议的参数
@@ -1160,7 +1162,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   c-max-reuse-times: 0            # 单连接最大复用次数
   #   #     #   h-max-request-times: '600-900'  # 单 HTTP/2 连接最大请求次数
   #   #     #   h-max-reusable-secs: '1800-3000' # 单 HTTP/2 连接最大复用时长（秒）
-  #   #     #   h-keep-alive-period: 0          # H2 PING 保活周期（秒；0 用 Chrome 默认 45s，负数禁用）
+  #   #     #   h-keep-alive-period: 0          # H2 PING 保活周期（秒；0 与 Chrome 相同，负数禁用）
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [可选] 上下行分离
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名

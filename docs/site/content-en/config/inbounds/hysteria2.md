@@ -48,8 +48,9 @@ inbounds:
     # security:                                 # Obfuscation. Only one security is possible
     #   type: obfs
     #   config:
-    #     type: salamander                      # The only value. Required
+    #     type: salamander                      # salamander | header. Required
     #     password: '<obfs password>'           # 4-4096 bytes, same as in the client. Required
+    #     # header: srtp                        # srtp | wechat | dtls | utp | wireguard. Default: none
     #     # max-packet-size: 1400               # 1208-65507. Default: no limit
 
     # security:                                 # Look like a website to others

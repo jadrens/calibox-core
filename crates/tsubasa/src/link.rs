@@ -16,7 +16,9 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 
 use crate::cc::{Ack, Estimator};
-use crate::crypto::{CAP_BRIEF, CAP_PQ, DATA_OVERHEAD, MAX_PATHS, Session, parse_counter};
+use crate::crypto::{
+    CAP_BRIEF, CAP_PQ, DATA_OVERHEAD, HEADER_SIZE, MAX_PATHS, Session, parse_counter,
+};
 use crate::fec::{self, Repair, SYM_LEN_HDR};
 use crate::mimic::{RECORD_OVERHEAD, RecordShaper, ShortHeader};
 use crate::obfs::{OVERHEAD as OBFS_OVERHEAD, Obfuscator};
@@ -177,6 +179,19 @@ impl WireShaper {
         }
     }
 
+    /// Unwraps a wire datagram and passes on what was in it, without another copy where the
+    /// shaping allows it.
+    fn unwrap_with<'a>(&self, wire: &'a mut [u8], own: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
+        match self {
+            Self::None => Some(wire),
+            Self::QuicShort(sh) => sh.unwrap_in_place(wire),
+            Self::Obfs(_) | Self::TlsRecord(_) => {
+                *own = self.unwrap(wire)?;
+                Some(own)
+            }
+        }
+    }
+
     /// Reports whether outer AES-CTR obfuscation is active.
     pub fn is_obfs(&self) -> bool {
         matches!(self, Self::Obfs(_))
@@ -193,9 +208,9 @@ impl WireShaper {
 
 /// Decoded frame event returned by [`Link::open_packet`] and [`Link::open_unwrapped`].
 #[derive(Debug)]
-pub enum LinkEvent {
-    Stream { token: u32, data: Vec<u8> },
-    Data { seq: u32, data: Vec<u8> },
+pub enum LinkEvent<'a> {
+    Stream { token: u32, data: &'a [u8] },
+    Data { seq: u32, data: &'a [u8] },
     Keepalive,
     ProbeReq { round: u32, specs: Vec<ProbeSpec> },
     Probe { round: u32, wire_size: usize },
@@ -205,8 +220,8 @@ pub enum LinkEvent {
 
 /// Result of opening and processing an incoming authenticated data packet.
 #[derive(Debug)]
-pub struct OpenOutcome {
-    pub event: LinkEvent,
+pub struct OpenOutcome<'a> {
+    pub event: LinkEvent<'a>,
     /// Path number encoded in the packet's counter header.
     pub path: u8,
     /// True if this packet carried the highest counter seen so far on its path.
@@ -1003,53 +1018,60 @@ impl Link {
 
     /// Unwraps the outer [`WireShaper`], opens the AEAD session packet, updates reception
     /// state and path estimator, and returns the decoded [`LinkEvent`].
-    pub fn open_packet(&self, wire: &[u8], now: Instant) -> Result<LinkEvent> {
-        Ok(self.open_packet_outcome(wire, now)?.event)
-    }
-
-    /// Like [`Link::open_packet`], also returning path, counter recency, report status,
-    /// and any newly declared sizes or ports.
-    pub fn open_packet_outcome(&self, wire: &[u8], now: Instant) -> Result<OpenOutcome> {
+    pub fn open_packet<'a>(
+        &self,
+        wire: &'a mut [u8],
+        own: &'a mut Vec<u8>,
+        now: Instant,
+    ) -> Result<OpenOutcome<'a>> {
         let wire_size = wire.len();
         let inner = self
             .shaper
-            .unwrap(wire)
+            .unwrap_with(wire, own)
             .ok_or_else(|| anyhow::anyhow!("link: shaped packet too short"))?;
-        self.open_inner(&inner, wire_size, now)
+        self.open_inner(inner, wire_size, now)
     }
 
-    /// Unwraps `wire` using `path`'s configured [`WireShaper`] and decodes the inner packet.
-    pub fn open_packet_on_path(&self, path: u8, wire: &[u8], now: Instant) -> Result<OpenOutcome> {
+    /// Like [`Link::open_packet`], with the [`WireShaper`] configured for `path`.
+    pub fn open_packet_on_path<'a>(
+        &self,
+        path: u8,
+        wire: &'a mut [u8],
+        own: &'a mut Vec<u8>,
+        now: Instant,
+    ) -> Result<OpenOutcome<'a>> {
         let idx = (path as usize).min(MAX_PATHS - 1);
         let wire_size = wire.len();
         let inner = self.path_shapers[idx]
             .read()
-            .unwrap(wire)
+            .unwrap_with(wire, own)
             .ok_or_else(|| anyhow::anyhow!("link: shaped packet too short"))?;
-        self.open_inner(&inner, wire_size, now)
-    }
-
-    /// Opens an already-unwrapped data packet (useful on multi-user servers that
-    /// already unwrapped the packet to identify the session).
-    pub fn open_unwrapped(&self, inner: &[u8], now: Instant) -> Result<OpenOutcome> {
-        let wire_size = self.shaper.recv_overhead() + inner.len();
         self.open_inner(inner, wire_size, now)
     }
 
-    /// Like [`Link::open_unwrapped`], with an explicit outer wire overhead (`recv_overhead`)
-    /// for multi-wire servers where UDP and FakeTCP paths carry different shapers.
-    pub fn open_unwrapped_with_overhead(
+    /// Opens an already-unwrapped data packet (useful on multi-user servers that already
+    /// unwrapped it to identify the session), with an explicit outer wire overhead
+    /// (`recv_overhead`) for multi-wire servers where UDP and FakeTCP paths carry different
+    /// shapers.
+    pub fn open_unwrapped<'a>(
         &self,
-        inner: &[u8],
+        inner: &'a mut [u8],
         recv_overhead: usize,
         now: Instant,
-    ) -> Result<OpenOutcome> {
-        self.open_inner(inner, recv_overhead.saturating_add(inner.len()), now)
+    ) -> Result<OpenOutcome<'a>> {
+        let wire_size = recv_overhead.saturating_add(inner.len());
+        self.open_inner(inner, wire_size, now)
     }
 
-    fn open_inner(&self, inner: &[u8], wire_size: usize, now: Instant) -> Result<OpenOutcome> {
-        let _inner_len = inner.len();
-        let (path, ctr, pt) = self.session.open(inner)?;
+    fn open_inner<'a>(
+        &self,
+        packet: &'a mut [u8],
+        wire_size: usize,
+        now: Instant,
+    ) -> Result<OpenOutcome<'a>> {
+        let (path, ctr, len) = self.session.open_in_place(packet)?;
+        let packet: &'a [u8] = packet;
+        let pt = &packet[HEADER_SIZE..HEADER_SIZE + len];
         if pt.is_empty() {
             bail!("link: empty plaintext");
         }
@@ -1077,7 +1099,7 @@ impl Link {
             let split = pt.len() - 2 - flen;
             (&pt[..split], &pt[split..pt.len() - 2])
         } else {
-            (&pt[..], &[][..])
+            (pt, &[][..])
         };
 
         let path_idx = (path as usize).min(MAX_PATHS - 1);
@@ -1270,7 +1292,7 @@ impl Link {
                 }
                 LinkEvent::Stream {
                     token,
-                    data: body[STREAM_HDR..STREAM_HDR + n].to_vec(),
+                    data: &body[STREAM_HDR..STREAM_HDR + n],
                 }
             }
             FRAME_DATA => {
@@ -1284,7 +1306,7 @@ impl Link {
                 }
                 LinkEvent::Data {
                     seq,
-                    data: body[DATA_HDR..DATA_HDR + n].to_vec(),
+                    data: &body[DATA_HDR..DATA_HDR + n],
                 }
             }
             FRAME_PROBEREQ => {
@@ -1889,6 +1911,15 @@ pub fn make_rate_reserve(max_rate_bps: f64, overhead: usize) -> ReserveFn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What is opened refers to the packet: in memory that stays until the test is over.
+    fn own(packet: &[u8]) -> &'static mut [u8] {
+        packet.to_vec().leak()
+    }
+
+    fn own_vec() -> &'static mut Vec<u8> {
+        Box::leak(Box::default())
+    }
     use crate::crypto::{CAP_DATAGRAM, CAP_PQ, CAP_STREAM, Psk, ReplayCache, client_hello};
 
     fn make_pair_with_caps(with_obfs: bool, caps: u64) -> (Link, Link) {
@@ -1917,7 +1948,7 @@ mod tests {
             .seal_stream(0x1234_5678, b"hello", false, t0)
             .unwrap();
         let out = server
-            .open_packet_outcome(&pkt, t0 + Duration::from_millis(10))
+            .open_packet(own(&pkt), own_vec(), t0 + Duration::from_millis(10))
             .unwrap();
         match out.event {
             LinkEvent::Stream { token, data } => {
@@ -1935,7 +1966,7 @@ mod tests {
             .unwrap()
             .expect("report should be emitted");
         let rep_out = client
-            .open_packet_outcome(&report, t0 + Duration::from_millis(22))
+            .open_packet(own(&report), own_vec(), t0 + Duration::from_millis(22))
             .unwrap();
         assert!(matches!(rep_out.event, LinkEvent::None));
         let view = client.steady().view();
@@ -1953,7 +1984,7 @@ mod tests {
         server.declare_ports(&[15300, 15301, 15302]);
 
         let c_rep = client.seal_report(t0).unwrap().expect("sizes report");
-        let s_out = server.open_packet_outcome(&c_rep, t0).unwrap();
+        let s_out = server.open_packet(own(&c_rep), own_vec(), t0).unwrap();
         assert_eq!(s_out.declared_sizes, Some((win, 1400)));
         assert!(s_out.report_due);
 
@@ -1961,7 +1992,7 @@ mod tests {
             .seal_report(t0)
             .unwrap()
             .expect("seen + ports report");
-        let c_out = client.open_packet_outcome(&s_rep, t0).unwrap();
+        let c_out = client.open_packet(own(&s_rep), own_vec(), t0).unwrap();
         assert_eq!(c_out.declared_ports, Some(vec![15300, 15301, 15302]));
         assert!(client.decls.lock().pending_sizes.is_none());
     }
@@ -1982,7 +2013,7 @@ mod tests {
         ];
 
         let req = client.seal_probe_req(7, &specs, t0).unwrap();
-        match server.open_packet(&req, t0).unwrap() {
+        match server.open_packet(own(&req), own_vec(), t0).unwrap().event {
             LinkEvent::ProbeReq { round, specs: got } => {
                 assert_eq!(round, 7);
                 assert_eq!(got, specs);
@@ -1992,7 +2023,11 @@ mod tests {
 
         let probe = server.seal_probe(7, 1024, t0).unwrap();
         assert_eq!(probe.len(), 1024);
-        match client.open_packet(&probe, t0).unwrap() {
+        match client
+            .open_packet(own(&probe), own_vec(), t0)
+            .unwrap()
+            .event
+        {
             LinkEvent::Probe { round, wire_size } => {
                 assert_eq!(round, 7);
                 assert_eq!(wire_size, 1024);
@@ -2001,7 +2036,11 @@ mod tests {
         }
 
         let carried = client.seal_data(0, 42, b"outer-carry", t0).unwrap();
-        match server.open_packet(&carried, t0).unwrap() {
+        match server
+            .open_packet(own(&carried), own_vec(), t0)
+            .unwrap()
+            .event
+        {
             LinkEvent::Data { seq, data } => {
                 assert_eq!(seq, 42);
                 assert_eq!(data, b"outer-carry");
@@ -2025,13 +2064,16 @@ mod tests {
                 break;
             }
             let wire = client.seal_kem(&f, t0).unwrap();
-            let ev = server.open_packet(&wire, t0).unwrap();
+            let ev = server.open_packet(own(&wire), own_vec(), t0).unwrap().event;
             let LinkEvent::Kem(kf) = ev else {
                 panic!("expected KEM frame");
             };
             let replies = resp.on_frame(&server, &kf, t0).unwrap();
             for rwire in replies {
-                let rev = client.open_packet(&rwire, t0).unwrap();
+                let rev = client
+                    .open_packet(own(&rwire), own_vec(), t0)
+                    .unwrap()
+                    .event;
                 let LinkEvent::Kem(rkf) = rev else {
                     panic!("expected KEM reply");
                 };
@@ -2042,7 +2084,7 @@ mod tests {
         assert!(server.is_ready());
 
         let wire = client.seal_stream(1, b"after-pq", false, t0).unwrap();
-        match server.open_packet(&wire, t0).unwrap() {
+        match server.open_packet(own(&wire), own_vec(), t0).unwrap().event {
             LinkEvent::Stream { token, data } => {
                 assert_eq!(token, 1);
                 assert_eq!(data, b"after-pq");
@@ -2064,7 +2106,7 @@ mod tests {
         let wire = client.seal_stream(9, &payload, false, t0).unwrap();
         assert_eq!(wire.len(), 301);
 
-        match server.open_packet(&wire, t0).unwrap() {
+        match server.open_packet(own(&wire), own_vec(), t0).unwrap().event {
             LinkEvent::Stream { token, data } => {
                 assert_eq!(token, 9);
                 assert_eq!(data, payload);
@@ -2096,9 +2138,13 @@ mod tests {
 
         // Acknowledge initial declarations on path 0 first so only path-specific reports remain.
         let init0 = client.seal_keepalive_on(0, true, t0).unwrap();
-        let _ = server.open_packet_on_path(0, &init0, t0).unwrap();
+        let _ = server
+            .open_packet_on_path(0, own(&init0), own_vec(), t0)
+            .unwrap();
         let rep0 = server.seal_report_on(0, t0).unwrap().unwrap();
-        let _ = client.open_packet_on_path(0, &rep0, t0).unwrap();
+        let _ = client
+            .open_packet_on_path(0, own(&rep0), own_vec(), t0)
+            .unwrap();
 
         // Scenario A: server has FakeTCP path 0 apart + alone (`active_path() == 0`), client probes path 1.
         server.set_apart(Some(0), true);
@@ -2107,7 +2153,7 @@ mod tests {
             .seal_keepalive_on(1, true, t0 + Duration::from_millis(20))
             .unwrap();
         let out1 = server
-            .open_packet_on_path(1, &ka1, t0 + Duration::from_millis(25))
+            .open_packet_on_path(1, own(&ka1), own_vec(), t0 + Duration::from_millis(25))
             .unwrap();
         assert_eq!(out1.path, 1);
         assert!(out1.report_due);
@@ -2129,7 +2175,12 @@ mod tests {
         assert_eq!(owed.len(), 1);
         assert_eq!(owed[0].0, 1);
         let cli_out = client
-            .open_packet_on_path(1, &owed[0].1, t0 + Duration::from_millis(30))
+            .open_packet_on_path(
+                1,
+                own(&owed[0].1),
+                own_vec(),
+                t0 + Duration::from_millis(30),
+            )
             .unwrap();
         assert_eq!(cli_out.path, 1);
         assert_eq!(client.path_rx_packets(1), 1);
@@ -2141,7 +2192,7 @@ mod tests {
             .seal_keepalive_on(1, true, t0 + Duration::from_millis(50))
             .unwrap();
         let out_tcp = server
-            .open_packet_on_path(1, &ka_tcp, t0 + Duration::from_millis(55))
+            .open_packet_on_path(1, own(&ka_tcp), own_vec(), t0 + Duration::from_millis(55))
             .unwrap();
         assert_eq!(out_tcp.path, 1);
         assert!(out_tcp.report_due);
@@ -2150,7 +2201,7 @@ mod tests {
             .unwrap()
             .expect("path 1 report must be sealed on path 1");
         let cli_tcp = client
-            .open_packet_on_path(1, &rep_tcp, t0 + Duration::from_millis(60))
+            .open_packet_on_path(1, own(&rep_tcp), own_vec(), t0 + Duration::from_millis(60))
             .unwrap();
         assert_eq!(cli_tcp.path, 1);
         assert_eq!(client.path_rx_packets(1), 2);
@@ -2182,7 +2233,9 @@ mod tests {
         }];
         let req = client.seal_probe_req_on(1, 12, &specs, t0).unwrap();
         assert_eq!(&req[..3], &[0x17, 0x03, 0x03]);
-        let req_out = server.open_packet_on_path(1, &req, t0).unwrap();
+        let req_out = server
+            .open_packet_on_path(1, own(&req), own_vec(), t0)
+            .unwrap();
         assert_eq!(req_out.path, 1);
         assert!(matches!(
             req_out.event,
@@ -2192,7 +2245,9 @@ mod tests {
         let probe = server.seal_probe_on(req_out.path, 12, 900, t0).unwrap();
         assert_eq!(probe.len(), 900);
         assert_eq!(&probe[..3], &[0x17, 0x03, 0x03]);
-        let probe_out = client.open_packet_on_path(1, &probe, t0).unwrap();
+        let probe_out = client
+            .open_packet_on_path(1, own(&probe), own_vec(), t0)
+            .unwrap();
         assert_eq!(probe_out.path, 1);
         assert!(matches!(
             probe_out.event,
@@ -2216,8 +2271,9 @@ mod tests {
             }
             arrived += 1;
             let seen = server
-                .open_packet(&wire, now + Duration::from_millis(20))
-                .unwrap();
+                .open_packet(own(&wire), own_vec(), now + Duration::from_millis(20))
+                .unwrap()
+                .event;
             assert!(matches!(seen, LinkEvent::Stream { .. }));
             if n % 16 == 0 {
                 server.report_now(false);
@@ -2225,7 +2281,10 @@ mod tests {
                 let report = server.seal_report_on(0, held).unwrap().unwrap();
                 assert!(report.len() < DATA_OVERHEAD + 1 + REPORT_TLV_LEN + 2);
                 let back = held + Duration::from_millis(17);
-                client.open_packet(&report, back).unwrap();
+                client
+                    .open_packet(own(&report), own_vec(), back)
+                    .unwrap()
+                    .event;
                 let est = client.path_estimator(0);
                 assert_eq!(est.last_rtt(), Duration::from_millis(37));
                 assert_eq!(est.view().delivered, server.total_rx_bytes());

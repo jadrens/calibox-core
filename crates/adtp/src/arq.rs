@@ -10,16 +10,64 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use crate::stripe::StripeReport;
+use crate::stripe::{Piece, StripeReport};
 use crate::wire::Frame;
 
 /// Initial RTT estimate before first physical ACK sample (100ms).
 pub const INITIAL_RTT_US: u64 = 100_000;
 /// Default packet reordering threshold (3 packets, RFC 9002 / RFC 8985).
 pub const PACKET_THRESHOLD: u64 = 3;
+/// Round trips that vary by less show nothing.
+const MIN_JITTER: Duration = Duration::from_millis(3);
 /// BBRv3 min_rtt filter expiration window (10s): prevents stale pre-route-change `min_rtt`
 /// from permanently inflating `queueing_delay_us` on long-lived connections.
 pub const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(10);
+
+/// Tells a queue from delays that vary by themselves. What waits in a queue of ours makes the round
+/// trips longer and longer, and shorter again no faster than time passes, as long as at least half of
+/// what the path carries is sent. Those of a radio link fall at once.
+#[derive(Clone, Debug, Default)]
+struct QueueGauge {
+    /// The last ones, all of which have to agree (RFC 9406).
+    last: [u64; Self::AGREE],
+    n: usize,
+    /// The longest one, less the time that has passed since, and when that was noted.
+    top: u64,
+    at: Option<Instant>,
+    /// How far they fell below it since `since`, and in the periods before, the last one first.
+    fell: [u64; 3],
+    since: Option<Instant>,
+}
+
+impl QueueGauge {
+    const AGREE: usize = 8;
+
+    fn add(&mut self, rtt: u64, srtt: u64, now: Instant) {
+        self.last[self.n % Self::AGREE] = rtt;
+        self.n += 1;
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= Duration::from_micros(srtt) {
+            self.since = Some(now);
+            self.fell.rotate_right(1);
+            self.fell[0] = 0;
+        }
+        let passed = now.saturating_duration_since(self.at.replace(now).unwrap_or(now));
+        self.top = self.top.saturating_sub(passed.as_micros() as u64).max(rtt);
+        self.fell[0] = self.fell[0].max(self.top - rtt);
+    }
+
+    fn jitter(&self, min_rtt: u64) -> u64 {
+        // A queue that empties while nothing is sent looks the same.
+        let most = (min_rtt / 4).clamp(20_000, 60_000);
+        self.fell.iter().copied().max().unwrap_or(0).min(most)
+    }
+
+    fn queue(&self, min_rtt: u64) -> u64 {
+        let seen = self.n.min(Self::AGREE);
+        let least = self.last[..seen].iter().copied().min().unwrap_or(0);
+        least.saturating_sub(min_rtt + self.jitter(min_rtt))
+    }
+}
 
 /// RTT estimator (RFC 9002 §5) updated ONLY from physically received (`Received`) packets,
 /// with zero-alloc sliding window `d_avg_us` and `d_p95_us` for `FEC_ACK`,
@@ -33,6 +81,7 @@ pub struct RttEstimator {
     pub adjusted_rtt_us: u64,
     has_sample: bool,
     min_rtt_stamp: Option<Instant>,
+    gauge: QueueGauge,
     window: [u64; 64],
     window_len: u8,
     window_idx: u8,
@@ -50,6 +99,7 @@ impl Clone for RttEstimator {
             adjusted_rtt_us: self.adjusted_rtt_us,
             has_sample: self.has_sample,
             min_rtt_stamp: self.min_rtt_stamp,
+            gauge: self.gauge.clone(),
             window: self.window,
             window_len: self.window_len,
             window_idx: self.window_idx,
@@ -68,6 +118,7 @@ impl Default for RttEstimator {
             adjusted_rtt_us: INITIAL_RTT_US,
             has_sample: false,
             min_rtt_stamp: None,
+            gauge: QueueGauge::default(),
             window: [0u64; 64],
             window_len: 0,
             window_idx: 0,
@@ -98,6 +149,7 @@ impl RttEstimator {
     pub fn update_at(&mut self, latest_rtt_us: u64, ack_delay_us: u64, now: Instant) {
         let rtt = latest_rtt_us.max(100);
         self.latest_rtt_us = rtt;
+        self.gauge.add(rtt, self.srtt_us, now);
         self.cached_avg_p95.store(u64::MAX, Ordering::Relaxed);
 
         if !self.has_sample {
@@ -174,10 +226,15 @@ impl RttEstimator {
         self.window_avg_p95_us()
     }
 
-    /// Current queueing delay `d_q = latest_rtt - min_rtt` (us).
+    /// How long packets wait in a queue (us), which is less than the round trip varies by itself.
     #[inline]
     pub fn queueing_delay_us(&self) -> u64 {
-        self.latest_rtt_us.saturating_sub(self.min_rtt_us)
+        self.gauge.queue(self.min_rtt_us)
+    }
+
+    /// By how much round trips vary without a queue (us).
+    pub fn jitter_us(&self) -> u64 {
+        self.gauge.jitter(self.min_rtt_us)
     }
 
     /// Probe Timeout (PTO / TLP) duration.
@@ -209,7 +266,7 @@ pub struct SentPacket {
     /// Retransmission generation (`0` = original transmission, incremented on each recovery).
     pub retx_gen: u8,
     /// The stripe this is a piece of. Its stream frames are there and not in `frames`.
-    pub stripe: Option<u64>,
+    pub stripe: Option<Piece>,
     /// Retransmittable frames carried in this packet.
     pub frames: Vec<Frame>,
 }
@@ -246,7 +303,7 @@ pub struct AckOutcome {
     /// Packets newly declared lost (for ARQ retransmission & the loss signal of the rate control).
     pub lost_packets: Vec<SentPacket>,
     /// Stripes of the packets that arrived, once for each.
-    pub arrived_pieces: Vec<u64>,
+    pub arrived_pieces: Vec<Piece>,
     /// When the packets were sent that arrived.
     pub arrived_sent_at: Vec<Instant>,
     /// Packets previously declared lost or FEC-recovered that subsequently arrived physically
@@ -760,7 +817,15 @@ impl ArqSender {
         }
         let base_rtt_us = self.rtt.srtt_us.max(self.rtt.latest_rtt_us);
         let jitter_margin = Duration::from_micros((self.rtt.rttvar_us * 3).min(45_000));
-        let effective_reo = self.fec_grace.max(self.reo_extra_grace);
+        // Where round trips vary, packets overtake each other by as much. A little of it is no reason
+        // to wait: clocks and batches cause that.
+        let jitter = Duration::from_micros(self.rtt.jitter_us());
+        let jitter = if jitter < MIN_JITTER {
+            Duration::ZERO
+        } else {
+            jitter
+        };
+        let effective_reo = self.fec_grace.max(self.reo_extra_grace).max(jitter);
         let loss_delay = Duration::from_micros(((base_rtt_us * 9) / 8).max(10_000))
             + effective_reo
             + (jitter_margin / 2);
@@ -768,7 +833,7 @@ impl ArqSender {
             Duration::from_micros(self.rtt.srtt_us) + effective_reo
         } else {
             // RFC 9002 §6.1.1: in Retransmit mode with zero observed path reordering
-            // (`fec_grace == 0 && reo_extra_grace == 0`), 3 packets acknowledged past `pn`
+            // (`effective_reo == 0`), 3 packets acknowledged past `pn`
             // triggers immediate fast retransmit without waiting an extra RTT + jitter.
             Duration::ZERO
         };
@@ -1003,7 +1068,13 @@ fn estimate_burst_len_from_pns(lost: &[SentPacket]) -> f64 {
     (lost.len() as f64 / runs as f64).max(1.0)
 }
 
+/// Gaps the receiver remembers, far more than an acknowledgement has room for. What it holds must
+/// not depend on how many packets arrive between two acknowledgements: those left out would count
+/// as lost.
+const MAX_RANGES: usize = 256;
+
 /// Receiver-side ACK tracker supporting both minimal `RETX_ACK` and unified `FEC_ACK`.
+#[derive(Default)]
 pub struct AckReceiver {
     phys_received: Ranges,
     fec_recovered: Ranges,
@@ -1012,29 +1083,12 @@ pub struct AckReceiver {
     ack_pending: bool,
     ack_immediate: bool,
     ack_eliciting_since_ack: u32,
-    max_tracked: usize,
     prev_wire_pn_seen: Option<u64>,
     last_ack_at: Option<Instant>,
     total_phys_seen: u64,
 }
 
 impl AckReceiver {
-    pub fn new(max_tracked: usize) -> Self {
-        Self {
-            phys_received: Ranges::default(),
-            fec_recovered: Ranges::default(),
-            largest_pn: None,
-            largest_recv_at: None,
-            ack_pending: false,
-            ack_immediate: false,
-            ack_eliciting_since_ack: 0,
-            max_tracked: max_tracked.max(256),
-            prev_wire_pn_seen: None,
-            last_ack_at: None,
-            total_phys_seen: 0,
-        }
-    }
-
     /// True if `pn` was recovered via FEC and has not yet been physically received.
     #[inline]
     pub fn is_fec_only_recovered(&self, pn: u64) -> bool {
@@ -1188,15 +1242,8 @@ impl AckReceiver {
     }
 
     fn prune(&mut self) {
-        let Some(largest) = self.largest_pn else {
-            return;
-        };
-        let cutoff = largest.saturating_sub(self.max_tracked as u64);
-        if cutoff == 0 {
-            return;
-        }
-        self.phys_received.forget_before(cutoff);
-        self.fec_recovered.forget_before(cutoff);
+        self.phys_received.keep_newest(MAX_RANGES);
+        self.fec_recovered.keep_newest(MAX_RANGES);
     }
 }
 
@@ -1254,14 +1301,8 @@ impl Ranges {
         }
     }
 
-    fn forget_before(&mut self, cutoff: u64) {
-        while let Some(range) = self.0.front_mut() {
-            if range.1 >= cutoff {
-                range.0 = range.0.max(cutoff);
-                break;
-            }
-            self.0.pop_front();
-        }
+    fn keep_newest(&mut self, ranges: usize) {
+        self.0.drain(..self.0.len().saturating_sub(ranges));
     }
 
     /// `(start, len)` of at most `max` ranges, the newest first.
@@ -1291,9 +1332,9 @@ mod tests {
                     set.remove(&pn);
                 }
                 1 => {
-                    let cutoff = pn.saturating_sub(80);
-                    ranges.forget_before(cutoff);
-                    set.retain(|&p| p >= cutoff);
+                    ranges.keep_newest(5);
+                    let oldest = ranges.0.front().map_or(0, |range| range.0);
+                    set.retain(|&p| p >= oldest);
                 }
                 _ => assert_eq!(ranges.insert(pn), set.insert(pn)),
             }
@@ -1414,7 +1455,9 @@ mod tests {
         assert!(!rtt.min_rtt_expired(t0 + Duration::from_secs(5)));
 
         // Route shifts to 120ms base RTT at t+5s: within 10s window, min_rtt stays 40ms.
-        rtt.update_at(120_000, 0, t0 + Duration::from_secs(5));
+        for _ in 0..8 {
+            rtt.update_at(120_000, 0, t0 + Duration::from_secs(5));
+        }
         assert_eq!(rtt.min_rtt_us, 40_000);
         assert!(rtt.queueing_delay_us() > 15_000);
 
@@ -1424,6 +1467,30 @@ mod tests {
         assert_eq!(rtt.min_rtt_us, 120_000);
         assert!(!rtt.min_rtt_expired(t0 + Duration::from_secs(11)));
         assert_eq!(rtt.queueing_delay_us(), 0);
+    }
+
+    #[test]
+    fn a_queue_is_told_from_jitter() {
+        let start = Instant::now();
+        let feed = |rtts: &mut dyn Iterator<Item = u64>| {
+            let mut rtt = RttEstimator::default();
+            for (ms, us) in rtts.enumerate() {
+                rtt.update_at(us, 0, start + Duration::from_millis(ms as u64));
+            }
+            rtt
+        };
+        // 100 ms that become longer by one with every packet.
+        let queue = feed(&mut (0..50).map(|n| 100_000 + n * 1_000));
+        assert_eq!(queue.queueing_delay_us(), 42_000);
+        assert_eq!(queue.jitter_us(), 0);
+        // One that empties, as fast as it does while half of what the path carries is sent.
+        let empties =
+            feed(&mut (0..100).map(|n| 100_000 + 1_000 * if n < 50 { n } else { 100 - n }));
+        assert_eq!(empties.jitter_us(), 0);
+        // Up to 20 ms longer, by chance.
+        let jitter = feed(&mut (0..50).map(|n| 100_000 + n * 7_919 % 20_000));
+        assert_eq!(jitter.queueing_delay_us(), 0);
+        assert!(jitter.jitter_us() > 10_000);
     }
 
     #[test]
@@ -1594,9 +1661,27 @@ mod tests {
     }
 
     #[test]
+    fn everything_since_the_last_acknowledgement_is_reported() {
+        let now = Instant::now();
+        let mut rx = AckReceiver::default();
+        for pn in 1..=100_000 {
+            rx.on_physical_recv(pn, true, false, now);
+        }
+        let Some(Frame::RetxAck { recv_ranges, .. }) = rx.build_retx_ack(now) else {
+            panic!("no acknowledgement");
+        };
+        assert_eq!(recv_ranges, [(1, 100_000)]);
+        // Gaps are what takes room.
+        for pn in 0..10_000 {
+            rx.on_physical_recv(100_002 + 2 * pn, true, false, now);
+        }
+        assert_eq!(rx.phys_received.0.len(), MAX_RANGES);
+    }
+
+    #[test]
     fn interleaved_fec_repair_pn_does_not_trigger_gap_ack() {
         let t0 = Instant::now();
-        let mut rx = AckReceiver::new(1024);
+        let mut rx = AckReceiver::default();
         rx.on_physical_recv(1, true, false, t0);
         // PN 2 is a repair packet, PN 3 is the next data packet.
         rx.on_physical_recv(2, false, true, t0);

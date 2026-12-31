@@ -33,7 +33,6 @@ const FEATURED_SLUGS = new Set([
   "protocols/lfp",
   "protocols/wireguard",
   "other/cli",
-  "other/server-panel",
   "other/benchmarks",
   "other/webapi",
   "other/flow",

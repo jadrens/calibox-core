@@ -69,7 +69,7 @@ impl Outbound {
 | 出站 `tls.ech-config` | 字符串，可选 | Base64 编码的 TLS ECHConfigList（允许包含空白字符）；启用时自动关闭 Chrome Parrot 以避免 GREASE ECH 与真实 ECH 冲突 |
 | 出站 `tls.disable-cert-verify` | 布尔，默认 false | 为 true 时不校验证书链和域名，仍校验握手签名。不能与 `ca-file`、`ca` 同时设置，构造时输出一条警告 |
 | 出站 `tls.pin-sha256` | 字符串，可选 | 叶证书 DER 的 SHA-256，64 位十六进制，可带冒号。在原有校验之外附加，与 `disable-cert-verify` 同用时只认指纹 |
-| 两端 `security` | 对象，可选（默认 `{"type": "none"}`） | 通过 `type` 从结构上统一混淆与伪装：`none`（无额外处理）、`obfs`（两端可用，`config` 为 `{"type": "salamander", "password": "<由调用方填入>", "max-packet-size": 1452}`，口令 4–4096 字节，`max-packet-size` 可选 1208–65507，限制加密后 UDP 负载并收敛 QUIC MTU 上限）或 `masque`（仅入站，`config` 省略时默认 `404`） |
+| 两端 `security` | 对象，可选（默认 `{"type": "none"}`） | 通过 `type` 从结构上统一混淆与伪装：`none`（无额外处理）、`obfs`（两端可用，`config` 为 `{"type": "salamander", "password": "<由调用方填入>", "header": "srtp", "max-packet-size": 1452}`，口令 4–4096 字节，`header` 可选 `srtp`、`wechat`、`dtls`、`utp`、`wireguard`，也可用 `{"type": "header", "header": "srtp"}` 只加包头，`max-packet-size` 可选，至少为 1200 加混淆增加的长度，限制加密后 UDP 负载并收敛 QUIC MTU 上限）或 `masque`（仅入站，`config` 省略时默认 `404`） |
 | 出站 `ext.hop-ports` | 字符串，可选 | 跳跃端口集合，如 `20000-20100,443`。设置后只向集合内端口发包，`port` 仍必填，作为 QUIC 逻辑对端端口 |
 | 出站 `ext.hop-interval` | 秒，默认 30 | 换端口间隔，至少 5，要求同时设置 `hop-ports` |
 | 入站 `ext.hop-ports` | 字符串，可选 | 在 `listen` 的地址上额外监听这些 UDP 端口，最多 256 个 |

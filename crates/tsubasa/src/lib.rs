@@ -1329,7 +1329,7 @@ pub mod fuzz {
                 .expect("test server session"),
             );
             let srv_link = Link::new(srv_sess, None);
-            let _ = srv_link.open_packet_outcome(data, now);
+            let _ = srv_link.open_packet(&mut data.to_vec(), &mut Vec::new(), now);
 
             if (caps & CAP_PQ) == 0 {
                 let _ = srv_link.seal_keepalive_on(0, false, now);
@@ -1337,8 +1337,8 @@ pub mod fuzz {
             }
 
             let path = data.first().map(|b| b & 0x07).unwrap_or(0);
-            let (_ctr, sealed) = cli_sess.seal(path, data).expect("seal fuzzed inner frame");
-            if let Ok(outcome) = srv_link.open_unwrapped_with_overhead(&sealed, 0, now) {
+            let (_ctr, mut sealed) = cli_sess.seal(path, data).expect("seal fuzzed inner frame");
+            if let Ok(outcome) = srv_link.open_unwrapped(&mut sealed, 0, now) {
                 match outcome.event {
                     LinkEvent::Stream { data: payload, .. } => {
                         assert!(STREAM_HDR + payload.len() <= data.len());

@@ -435,8 +435,9 @@ inbounds:                                       # Inbound listener list (at leas
   #   # security:                               # [variant] Salamander UDP packet obfuscation (client must match)
   #   #   type: obfs                            # Enable UDP payload obfuscation
   #   #   config:                               # Salamander parameters
-  #   #     type: salamander                    # Obfuscation algorithm: fixed to salamander
+  #   #     type: salamander                    # Obfuscation: salamander | header
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
+  #   #     header: srtp                        # [optional] Header of another protocol: srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
   #   # security:                               # [variant] masque 404 empty response, or static directory / reverse proxy camouflage
   #   #   type: masque                          # Enable HTTP/3 camouflage
@@ -920,8 +921,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   # security:                               # [optional] UDP obfuscation config (default { type: none })
   #   #   type: obfs                            # Enable Salamander obfuscation
   #   #   config:                               # Salamander parameters
-  #   #     type: salamander                    # Obfuscation algorithm: salamander only
+  #   #     type: salamander                    # Obfuscation: salamander | header
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
+  #   #     header: srtp                        # [optional] Header of another protocol: srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
   #   allow-udp: true                           # Relay UDP over QUIC Datagram (default true)
   #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol
@@ -1158,7 +1160,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   c-max-reuse-times: 0            # Max reuse count per connection
   #   #     #   h-max-request-times: '600-900'  # Max requests per HTTP/2 connection
   #   #     #   h-max-reusable-secs: '1800-3000' # Max reusable duration per HTTP/2 connection (secs)
-  #   #     #   h-keep-alive-period: 0          # H2 PING keepalive interval (secs; 0 uses Chrome default 45s, negative disables)
+  #   #     #   h-keep-alive-period: 0          # H2 PING keepalive interval (secs; 0 is like Chrome, negative disables)
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [optional] Split upload/download paths
   #   #     tls:                                # [optional] Client TLS (plaintext HTTP/1.1 if omitted; HTTP/1.1 only when alpn is just http/1.1, otherwise HTTP/2)
   #   #       server-name: xhttp.example.org    # SNI hostname

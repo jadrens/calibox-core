@@ -37,6 +37,10 @@ pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 /// Capability bit: relay hop status reporting.
 pub const CAP_HOPS: u64 = 1 << 6;
+/// Capability bit: reads a stream report on more than 32 stripes (`PROTOCOL.md` §3.3 bit 7).
+pub const CAP_ALL_STRIPES: u64 = 1 << 7;
+/// Capability bit: reads the stream layer's frames 0x10 to 0x12 (bit 8), which this build does not.
+pub const CAP_DATAGRAM_STRIPES: u64 = 1 << 8;
 /// Capability bit: tsubasa 312 framing & TCP batch coalescing (`PROTOCOL.md` §3.3 / §9 bit 15).
 pub const CAP_312: u64 = 1 << 15;
 /// Capability bit: distinct X25519 keys in hybrid and standalone `key_share` entries.
@@ -47,7 +51,7 @@ pub const CAP_ANY_CUT: u64 = 1 << 20;
 pub const CAP_BRIEF: u64 = 1 << 25;
 /// Default capabilities announced by this build.
 pub const CAPABILITIES: u64 =
-    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
 
 /// Minimum wire length of a generated handshake datagram.
 pub const HANDSHAKE_MIN_LEN: usize = 128;
@@ -983,6 +987,16 @@ impl Session {
     /// The anti-replay window is mutated **only** after AEAD verification succeeds, so
     /// forged or tampered packets can never pollute the window.
     pub fn open(&self, pkt: &[u8]) -> Result<(u8, u64, Vec<u8>)> {
+        let mut buf = pkt.to_vec();
+        let (path, ctr, len) = self.open_in_place(&mut buf)?;
+        buf.truncate(HEADER_SIZE + len);
+        buf.drain(..HEADER_SIZE);
+        Ok((path, ctr, buf))
+    }
+
+    /// Like [`Session::open`], in place: what was in the packet is behind its header afterwards, so
+    /// many bytes as the last value says.
+    pub fn open_in_place(&self, pkt: &mut [u8]) -> Result<(u8, u64, usize)> {
         if pkt.len() < DATA_OVERHEAD {
             return Err(CryptoError::ShortPacket.into());
         }
@@ -1006,17 +1020,16 @@ impl Session {
         };
 
         let nonce = nonce_for(ctr);
-        let mut pt = pkt[HEADER_SIZE..].to_vec();
-        let pt_len = phase_keys
+        let (header, sealed) = pkt.split_at_mut(HEADER_SIZE);
+        let len = phase_keys
             .recv
             .open_in_place(
                 AwsNonce::assume_unique_for_key(nonce),
-                Aad::from(&pkt[..HEADER_SIZE]),
-                &mut pt,
+                Aad::from(&*header),
+                sealed,
             )
             .map_err(|_| CryptoError::AuthFailed)?
             .len();
-        pt.truncate(pt_len);
 
         let verdict = {
             let mut st = self.state.lock();
@@ -1025,7 +1038,7 @@ impl Session {
             w.admit(number)
         };
         match verdict {
-            ReplayVerdict::Accepted => Ok((path, ctr, pt)),
+            ReplayVerdict::Accepted => Ok((path, ctr, len)),
             ReplayVerdict::Duplicate => Err(CryptoError::Replay.into()),
             ReplayVerdict::TooOld => Err(CryptoError::ReplayTooOld.into()),
         }

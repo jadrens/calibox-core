@@ -2,8 +2,9 @@
 //!
 //! Packets are grouped into stripes in the order they are sent. The receiver has a stripe once it
 //! holds as many of its pieces as it has packets: the packets themselves, or repairs, which are
-//! random combinations over GF(2^8) of all of them. A lost packet is therefore never sent again;
-//! the sender sends repairs until enough pieces have arrived, and any of them will do.
+//! random combinations over GF(2^8) of all of them. For a lost packet the sender sends repairs until
+//! enough pieces have arrived, and any of them will do. Only of many that are lost at once some are
+//! sent again, as it takes long to rebuild them.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -18,6 +19,45 @@ use crate::rate::Loss;
 pub const MAX_STRIPE: usize = 255;
 /// Stripes the receiver keeps open, so that a peer cannot make it hold more.
 const MAX_OPEN: u64 = 1024;
+
+/// Most lost packets of a stripe that repairs make up for. To rebuild one costs the receiver work
+/// on as many bytes as the stripe has, so what is lost beyond that is sent again as it was.
+const MAX_REBUILT: usize = 16;
+
+/// What a sent packet carries of a stripe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub stripe: u64,
+    /// Which packet of the stripe. None for a repair.
+    pub index: Option<u8>,
+}
+
+/// What a stripe that is short of pieces needs next.
+pub enum Owed {
+    Repair(StripeRepair),
+    /// A packet that got lost, as it was sent before.
+    Packet {
+        stripe: u64,
+        index: u8,
+        length_before: u8,
+        data: Bytes,
+    },
+}
+
+impl Owed {
+    pub fn piece(&self) -> Piece {
+        match *self {
+            Self::Repair(StripeRepair { stripe, .. }) => Piece {
+                stripe,
+                index: None,
+            },
+            Self::Packet { stripe, index, .. } => Piece {
+                stripe,
+                index: Some(index),
+            },
+        }
+    }
+}
 
 /// A combination of all `len` packets of `stripe`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +137,9 @@ struct Sending {
     closed: bool,
     in_flight: usize,
     held: usize,
-    /// Repairs to send, for the risk this was worked out for. None if that has to be done again.
+    /// Packets that got lost and were not sent again.
+    lost: Vec<u8>,
+    /// Pieces to send, for the risk this was worked out for. None if that has to be done again.
     owed: Option<(usize, f64)>,
 }
 
@@ -129,6 +171,8 @@ pub struct StripeSender {
     size: usize,
     last_length: u8,
     loss: Loss,
+    /// Bound for `loss`, in which a queue that ran over counts as if the path were that bad.
+    path_loss: f64,
     /// Stripes before this one were given up.
     skipped: u64,
     largest: usize,
@@ -144,6 +188,7 @@ impl StripeSender {
             size: MAX_STRIPE,
             last_length: 0,
             loss: Loss::default(),
+            path_loss: 1.0,
             skipped: 0,
             largest: 0,
         }
@@ -153,10 +198,16 @@ impl StripeSender {
         self.size = packets.clamp(1, MAX_STRIPE);
     }
 
+    /// Share of the packets that the path loses however little is sent.
+    pub fn set_path_loss(&mut self, loss: f64) {
+        self.path_loss = loss;
+    }
+
     /// Forget the loss and stripe size learned on a route that died. Stripe numbers go on.
     pub fn reset_route(&mut self) {
         self.size = MAX_STRIPE;
         self.loss = Loss::default();
+        self.path_loss = 1.0;
         for stripe in self.stripes.iter_mut().flatten() {
             stripe.owed = None;
         }
@@ -190,6 +241,7 @@ impl StripeSender {
                 closed: false,
                 in_flight: 0,
                 held: 0,
+                lost: Vec::new(),
                 owed: None,
             }));
         }
@@ -211,19 +263,25 @@ impl StripeSender {
     }
 
     /// A piece arrived or was lost, as far as the acknowledgements tell.
-    pub fn on_piece_settled(&mut self, stripe: u64, arrived: bool) {
+    pub fn on_piece_settled(&mut self, piece: Piece, arrived: bool) {
         self.loss.add(!arrived);
-        self.on_piece_unsent(stripe);
-        if let Some(stripe) = self.get(stripe) {
-            stripe.held += usize::from(arrived);
-        }
+        self.settle(piece, arrived);
     }
 
     /// A piece did not get onto the wire. A repair will do instead.
-    pub fn on_piece_unsent(&mut self, stripe: u64) {
-        if let Some(stripe) = self.get(stripe) {
+    pub fn on_piece_unsent(&mut self, piece: Piece) {
+        self.settle(piece, false);
+    }
+
+    fn settle(&mut self, piece: Piece, arrived: bool) {
+        if let Some(stripe) = self.get(piece.stripe) {
             stripe.in_flight = stripe.in_flight.saturating_sub(1);
             stripe.owed = None;
+            if arrived {
+                stripe.held += 1;
+            } else {
+                stripe.lost.extend(piece.index);
+            }
         }
     }
 
@@ -260,25 +318,36 @@ impl StripeSender {
         }
     }
 
-    pub fn owes_repair(&mut self, risk: f64) -> bool {
+    pub fn owes_piece(&mut self, risk: f64) -> bool {
         self.owing(risk).is_some()
     }
 
     /// The oldest stripe that is short of pieces.
     fn owing(&mut self, risk: f64) -> Option<usize> {
-        let loss = self.loss.rate();
+        let loss = self.loss.rate().min(self.path_loss);
         self.stripes
             .iter_mut()
             .position(|s| s.as_mut().is_some_and(|s| s.owed(loss, risk) > 0))
     }
 
-    /// A repair that is owed.
-    pub fn next_repair(&mut self, risk: f64) -> Option<StripeRepair> {
+    /// A piece that is owed.
+    pub fn next_owed(&mut self, risk: f64) -> Option<Owed> {
         let index = self.owing(risk)?;
         let stripe = self.stripes[index].as_mut()?;
         stripe.in_flight += 1;
         if let Some((owed, _)) = &mut stripe.owed {
             *owed -= 1;
+        }
+        if stripe.lost.len() > MAX_REBUILT
+            && let Some(lost) = stripe.lost.pop()
+            && let Some(data) = stripe.packets.get(usize::from(lost))
+        {
+            return Some(Owed::Packet {
+                stripe: self.first + index as u64,
+                index: lost,
+                length_before: stripe.length_before,
+                data: data.clone(),
+            });
         }
         self.seed = self.seed.wrapping_add(1);
         let len = stripe.packets.len();
@@ -288,13 +357,13 @@ impl StripeSender {
         for (packet, &c) in stripe.packets.iter().zip(&coefficients) {
             add_packet(&mut payload, packet, c, self.mul_add);
         }
-        Some(StripeRepair {
+        Some(Owed::Repair(StripeRepair {
             stripe: self.first + index as u64,
             len: len as u8,
             length_before: stripe.length_before,
             seed: self.seed,
             payload: payload.into(),
-        })
+        }))
     }
 
     /// Whether the last packets still wait for more to share their stripe with.
@@ -621,7 +690,11 @@ mod tests {
             tx.push(packet(n));
             sent += 1;
             let arrived = !random.chance(loss);
-            settled.push((stripe, arrived));
+            let piece = Piece {
+                stripe,
+                index: Some(index),
+            };
+            settled.push((piece, arrived));
             if arrived {
                 let (new, rebuilt) = rx.on_packet(stripe, index, before, packet(n));
                 assert!(new);
@@ -632,16 +705,28 @@ mod tests {
         tx.close();
         let mut flights = 1;
         loop {
-            while let Some(repair) = tx.next_repair(tail_risk) {
+            while let Some(owed) = tx.next_owed(tail_risk) {
                 sent += 1;
                 let arrived = !random.chance(loss);
-                settled.push((repair.stripe, arrived));
-                if arrived {
-                    got.extend(rx.on_repair(repair));
+                settled.push((owed.piece(), arrived));
+                match owed {
+                    _ if !arrived => {}
+                    Owed::Repair(repair) => got.extend(rx.on_repair(repair)),
+                    Owed::Packet {
+                        stripe,
+                        index,
+                        length_before,
+                        data,
+                    } => {
+                        let (new, rebuilt) =
+                            rx.on_packet(stripe, index, length_before, data.clone());
+                        got.extend(new.then_some(data));
+                        got.extend(rebuilt);
+                    }
                 }
             }
-            for (stripe, arrived) in settled.drain(..) {
-                tx.on_piece_settled(stripe, arrived);
+            for (piece, arrived) in settled.drain(..) {
+                tx.on_piece_settled(piece, arrived);
             }
             tx.on_report(&rx.report(32));
             if tx.is_empty() {
@@ -699,6 +784,46 @@ mod tests {
         assert!((260..=275).contains(&sent), "{sent}");
     }
 
+    /// To rebuild a whole stripe takes a slow receiver longer than to receive it.
+    #[test]
+    fn little_has_to_be_rebuilt_after_a_burst_of_losses() {
+        let mut tx = StripeSender::new(SimdMode::Auto);
+        let mut rx = StripeReceiver::new(SimdMode::Auto, 1 << 20);
+        let mut pieces = Vec::new();
+        for n in 0..MAX_STRIPE {
+            let (stripe, index, before) = tx.next();
+            tx.push(packet(n));
+            let arrived = !(20..220).contains(&n);
+            if arrived {
+                rx.on_packet(stripe, index, before, packet(n));
+            }
+            let index = Some(index);
+            pieces.push((Piece { stripe, index }, arrived));
+        }
+        for (piece, arrived) in pieces {
+            tx.on_piece_settled(piece, arrived);
+        }
+        tx.loss = Loss::default();
+        (0..Loss::PACKETS).for_each(|_| tx.loss.add(false));
+        let (mut again, mut rebuilt) = (0, 0);
+        while let Some(owed) = tx.next_owed(0.5) {
+            match owed {
+                Owed::Repair(repair) => rebuilt += rx.on_repair(repair).len(),
+                Owed::Packet {
+                    stripe,
+                    index,
+                    length_before,
+                    data,
+                } => {
+                    again += 1;
+                    rebuilt += rx.on_packet(stripe, index, length_before, data).1.len();
+                }
+            }
+        }
+        assert_eq!((again, rebuilt), (200 - MAX_REBUILT, MAX_REBUILT));
+        assert_eq!(rx.report(8).complete_before, 1);
+    }
+
     #[test]
     fn a_dependent_repair_is_not_counted() {
         let mut tx = StripeSender::new(SimdMode::Auto);
@@ -706,7 +831,9 @@ mod tests {
             tx.push(packet(n));
         }
         tx.close();
-        let first = tx.next_repair(0.01).unwrap();
+        let Some(Owed::Repair(first)) = tx.next_owed(0.01) else {
+            panic!("nothing is owed");
+        };
         let mut same = first.clone();
         same.seed ^= 1;
         let mut rx = StripeReceiver::new(SimdMode::Auto, 1 << 20);

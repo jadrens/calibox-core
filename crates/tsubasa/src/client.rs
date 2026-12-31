@@ -12,7 +12,7 @@
 //! seamless session rotation (`hop` / `force_hop`), Careful Resume path memory,
 //! carry-relay chaining (`via` / `via_password`), and periodic scorecard logging.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -35,8 +35,8 @@ use tokio::time::timeout;
 
 use crate::autowire::{AUTO_EVERY, AutoAct, AutoIn, AutoWire};
 use crate::crypto::{
-    CAP_312, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS,
-    MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
+    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
+    CAP_TWO_KEYS, MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
 };
 use crate::faketcp::{self, ClientConn};
 use crate::hellos::Hellos;
@@ -54,7 +54,7 @@ use crate::ports::{BatchSocket, PortSelector};
 use crate::pq::{PathJoin, PqInitiator};
 use crate::sites::Sites;
 use crate::sizing::{self, Calibrator, Window, WindowSpec};
-use crate::stream::{Config as StreamConfig, StreamConn, TsubasaStream};
+use crate::stream::{Config as StreamConfig, PeerReads, StreamConn, TsubasaStream};
 use crate::{HelloMode, LookMode, Proxy, Transport};
 
 const UDP_SOCKET_BUFFER: usize = 7 * 1024 * 1024;
@@ -464,7 +464,7 @@ impl Outbound {
     }
 
     fn client_caps(&self) -> u64 {
-        let mut caps = CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+        let mut caps = CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
         if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
@@ -607,6 +607,7 @@ impl Outbound {
         let path_active = Arc::clone(&active);
         let rep_active = Arc::clone(&active);
         let mp_active = Arc::clone(&active);
+        let reads_active = Arc::clone(&active);
         let reserve = self
             .max_rate_bps
             .map(|bps| make_rate_reserve(bps, overhead));
@@ -631,6 +632,7 @@ impl Outbound {
                 rep_active.read().link.report_now(again);
             })),
             max_packet: Arc::new(move || mp_active.read().link.max_stream_payload()),
+            peer_reads: Arc::new(move || PeerReads::of(reads_active.read().link.session())),
             stream_window: self.proxy.stream_window.unwrap_or(0),
             conn_window: self.proxy.conn_window.unwrap_or(0),
             send_buffer: self.proxy.send_buffer.unwrap_or(0),
@@ -894,7 +896,8 @@ impl Outbound {
                 self.proxy.obfs_prefix.to_mode_for(false),
             ))
         });
-        let mut caps = CAP_CARRY | CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+        let mut caps =
+            CAP_CARRY | CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
         if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
@@ -1000,17 +1003,18 @@ impl Outbound {
             let c_addr = Arc::clone(&client_addr);
             tasks.push(tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
+                let mut own = Vec::new();
                 while let Ok((n, seg)) = BatchSocket::recv_gro_async(&o_sock, &mut buf).await {
                     let step = if seg > 0 && seg < n { seg } else { n };
-                    for pkt in buf[..n].chunks(step) {
+                    for pkt in buf[..n].chunks_mut(step) {
                         let now = Instant::now();
-                        let Ok(outcome) = o_link.open_packet_outcome(pkt, now) else {
+                        let Ok(outcome) = o_link.open_packet(pkt, &mut own, now) else {
                             continue;
                         };
                         match outcome.event {
                             LinkEvent::Stream { data, .. } => {
                                 if let Some(dest) = *c_addr.read() {
-                                    let _ = b_sock.try_send_to(&data, dest);
+                                    let _ = b_sock.try_send_to(data, dest);
                                 }
                             }
                             LinkEvent::Data { data, .. } if data.len() >= 2 => {
@@ -1149,7 +1153,7 @@ impl Outbound {
                 continue;
             };
 
-            let socket = match upstream.connect_udp_to(remote, UDP_SOCKET_BUFFER).await {
+            let socket = match upstream.connect_tunnel_to(remote, UDP_SOCKET_BUFFER) {
                 Ok(s) => s,
                 Err(e) => {
                     last_err = Some(e.into());
@@ -1573,15 +1577,11 @@ impl Outbound {
             }
             PathSocket::FakeTcp { conn, joined }
         } else {
-            let sock = self
-                .upstream
-                .open_udp(remote.is_ipv4(), UDP_SOCKET_BUFFER)?;
+            let sock = self.upstream.connect_tunnel_to(remote, UDP_SOCKET_BUFFER)?;
             if remote.is_ipv4() {
                 mtu::set_dont_fragment(&sock, false);
             }
             let _ = BatchSocket::enable_gro(&sock);
-            let sock = UdpSocket::from_std(sock)?;
-            sock.connect(remote).await?;
             if self.proxy.look == LookMode::Quic {
                 handshake_mimic_for_path(&sock, &self.psk, caps, &hop.look_name, join, one_key)
                     .await?;
@@ -1683,7 +1683,7 @@ impl Outbound {
 }
 
 fn apply_client_outcome(
-    outcome: crate::link::OpenOutcome,
+    outcome: crate::link::OpenOutcome<'_>,
     recv_link: &Arc<Link>,
     recv_hop: &Arc<ActiveHop>,
     recv_sock: &PathSocket,
@@ -1714,7 +1714,7 @@ fn apply_client_outcome(
     let mut probes = None;
     match outcome.event {
         LinkEvent::Stream { token: t, data } if t == token => {
-            recv_conn.receive(&data);
+            recv_conn.receive(data);
         }
         LinkEvent::ProbeReq { round, specs } => {
             let mut burst = Vec::new();
@@ -1757,6 +1757,39 @@ fn apply_client_outcome(
     probes
 }
 
+/// What has been read from a socket and not been opened yet: datagrams that came together, and the
+/// size of each.
+#[derive(Default)]
+struct Backlog {
+    q: VecDeque<(Vec<u8>, usize)>,
+    bytes: usize,
+}
+
+/// More than a connection's window, all that a server may have on its way.
+const BACKLOG_MOST: usize = 40 << 20;
+/// After so many turns others that receive have theirs.
+const BACKLOG_TURN: usize = 16;
+
+impl Backlog {
+    fn fill(&mut self, sock: &PathSocket, room: &mut [u8]) {
+        let PathSocket::Udp(sock) = sock else {
+            return;
+        };
+        while self.bytes < BACKLOG_MOST
+            && let Ok((n, size)) = BatchSocket::try_recv_gro(sock, room)
+        {
+            self.bytes += n;
+            self.q.push_back((room[..n].to_vec(), size));
+        }
+    }
+
+    fn pop(&mut self) -> Option<(Vec<u8>, usize)> {
+        let next = self.q.pop_front()?;
+        self.bytes -= next.0.len();
+        Some(next)
+    }
+}
+
 fn spawn_path_recv_task(
     hop: &Arc<ActiveHop>,
     path: u8,
@@ -1778,8 +1811,11 @@ fn spawn_path_recv_task(
         Duration::ZERO
     };
 
-    let handle = tokio::spawn(async move {
+    let handle = calibox_transport::net::receive_handle().spawn(async move {
         let mut buf = vec![0u8; 65536];
+        let mut own = Vec::new();
+        let mut room = vec![0u8; 65536];
+        let mut backlog = Backlog::default();
         let mut ka_tick = if is_secondary && !ka_interval.is_zero() {
             let mut t = tokio::time::interval(ka_interval);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1811,26 +1847,52 @@ fn spawn_path_recv_task(
                     let Ok((n, seg)) = res else {
                         break;
                     };
-                    let step = if seg > 0 && seg < n { seg } else { n };
-                    for pkt in buf[..n].chunks(step) {
-                        let now = Instant::now();
-                        let Ok(outcome) = recv_link.open_packet_on_path(path, pkt, now) else {
-                            continue;
+                    let mut from = (&mut buf[..n], seg);
+                    let mut waiting;
+                    let mut turns = 0usize;
+                    loop {
+                        let (datagrams, seg) = from;
+                        let n = datagrams.len();
+                        let step = if seg > 0 && seg < n { seg } else { n };
+                        for pkt in datagrams.chunks_mut(step.max(1)) {
+                            let now = Instant::now();
+                            let Ok(outcome) =
+                                recv_link.open_packet_on_path(path, pkt, &mut own, now)
+                            else {
+                                continue;
+                            };
+                            if let Some(burst) = apply_client_outcome(
+                                outcome,
+                                &recv_link,
+                                &recv_hop,
+                                &recv_sock,
+                                path,
+                                &recv_conn,
+                                &sel,
+                                primary_port,
+                                token,
+                                now,
+                            ) {
+                                let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
+                                let _ = recv_sock.send_batch_async(&refs, true).await;
+                            }
+                        }
+                        // What came meanwhile is taken out of the socket before the next is worked
+                        // on. A processor that has yet to speed up opens packets more slowly than a
+                        // fast line brings them, for a tenth of a second: here they can wait, there
+                        // is no room for them in the socket.
+                        backlog.fill(&recv_sock, &mut room);
+                        let Some(next) = backlog.pop() else {
+                            break;
                         };
-                        if let Some(burst) = apply_client_outcome(
-                            outcome,
-                            &recv_link,
-                            &recv_hop,
-                            &recv_sock,
-                            path,
-                            &recv_conn,
-                            &sel,
-                            primary_port,
-                            token,
-                            now,
-                        ) {
-                            let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
-                            let _ = recv_sock.send_batch_async(&refs, true).await;
+                        waiting = next;
+                        from = (&mut waiting.0[..], waiting.1);
+                        turns += 1;
+                        if turns.is_multiple_of(BACKLOG_TURN) {
+                            tokio::task::yield_now().await;
+                            if recv_conn.is_closed() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2219,7 +2281,11 @@ async fn verify_and_install_udp_return_probe(
                 break;
             };
             let now = Instant::now();
-            let Ok(outcome) = hop.link.open_packet_on_path(udp_path, &buf[..n], now) else {
+            let mut own = Vec::new();
+            let Ok(outcome) = hop
+                .link
+                .open_packet_on_path(udp_path, &mut buf[..n], &mut own, now)
+            else {
                 continue;
             };
             if outcome.path != udp_path {
@@ -2270,23 +2336,17 @@ async fn open_udp_return_probe(
     if hop.link.is_path_active(udp_path) {
         return;
     }
-    let Ok(std_sock) = helper
+    let Ok(sock) = helper
         .upstream
-        .open_udp(hop.remote.is_ipv4(), UDP_SOCKET_BUFFER)
+        .connect_tunnel_to(hop.remote, UDP_SOCKET_BUFFER)
     else {
         return;
     };
     if hop.remote.is_ipv4() {
-        mtu::set_dont_fragment(&std_sock, false);
+        mtu::set_dont_fragment(&sock, false);
     }
-    let _ = BatchSocket::enable_gro(&std_sock);
-    let Ok(sock) = UdpSocket::from_std(std_sock) else {
-        return;
-    };
+    let _ = BatchSocket::enable_gro(&sock);
     let sock = Arc::new(sock);
-    if sock.connect(hop.remote).await.is_err() {
-        return;
-    }
 
     let shaper = if helper.proxy.look == LookMode::Quic {
         let look_name = &hop.look_name;
@@ -2519,7 +2579,8 @@ async fn pq_upgrade_client(socket: &PathSocket, link: &Link) -> Result<()> {
                 let Ok(Ok(n)) = res else {
                     continue;
                 };
-                if let Ok(outcome) = link.open_packet_outcome(&buf[..n], Instant::now())
+                let mut own = Vec::new();
+                if let Ok(outcome) = link.open_packet(&mut buf[..n], &mut own, Instant::now())
                     && let LinkEvent::Kem(kf) = outcome.event
                     && init.on_frame(&kf)?
                 {
@@ -2801,6 +2862,7 @@ mod tests {
             path: Arc::new(move || path_link.steady()),
             reporting: None,
             max_packet: Arc::new(|| 1200),
+            peer_reads: Arc::new(PeerReads::default),
             stream_window: 0,
             conn_window: 0,
             send_buffer: 0,
@@ -2874,7 +2936,10 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let (n, from) = srv_udp.recv_from(&mut buf).await.unwrap();
                 let now = Instant::now();
-                let out = srv_link.open_packet_on_path(1, &buf[..n], now).unwrap();
+                let mut own = Vec::new();
+                let out = srv_link
+                    .open_packet_on_path(1, &mut buf[..n], &mut own, now)
+                    .unwrap();
                 assert_eq!(out.path, 1);
                 let rep = srv_link.seal_report_on(out.path, now).unwrap().unwrap();
                 srv_udp.send_to(&rep, from).await.unwrap();
