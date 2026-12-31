@@ -310,6 +310,11 @@ impl RateController {
         self.queue > queue_delay(self.min_rtt)
     }
 
+    /// Longer than what chance and a receiver that is briefly busy make it.
+    fn long_queue(&self) -> bool {
+        self.queue > queue_delay(self.min_rtt).max(self.min_rtt / 4)
+    }
+
     /// Share of the packets that get lost however little is sent.
     pub fn path_loss(&self) -> f64 {
         // More than half of it lost is no path to push harder.
@@ -410,7 +415,7 @@ impl RateController {
         // the rate goes on growing.
         if self.state == State::Startup
             && queued
-            && (self.rounds_without_growth > 1 || self.queue > self.min_rtt / 4)
+            && (self.rounds_without_growth > 1 || self.long_queue())
             && !ack.sample.is_app_limited
         {
             // What arrives now is what the path carries, and the burst was only part of it.
@@ -476,7 +481,7 @@ impl RateController {
                 // was sent before, so it cannot show that yet.
                 let grew = busy && self.round_rate >= UP_GROWTH * self.best_round;
                 let tried = ack.now - self.since >= 2 * self.min_rtt;
-                if self.round_queued || self.too_much_lost() || (tried && !grew) {
+                if self.long_queue() || self.too_much_lost() || (tried && !grew) {
                     self.cut_short = false;
                     self.enter(State::Down, ack.now);
                 } else if grew {
