@@ -72,7 +72,13 @@ pub fn to_clash(config: &Object, warnings: &Warnings) -> Result<Object> {
     {
         let kind = text(endpoint, "type").unwrap_or_default();
         let tag = text(endpoint, "tag").unwrap_or(kind);
-        b.warn(format!("endpoint {tag:?} skipped: unsupported type {kind}"));
+        match kind {
+            "wireguard" => match wireguard(endpoint) {
+                Ok(proxy) => b.proxy(tag, tag, proxy),
+                Err(reason) => b.warn(format!("proxy {tag:?} skipped: {reason}")),
+            },
+            _ => b.warn(format!("endpoint {tag:?} skipped: unsupported type {kind}")),
+        }
     }
     b.link();
     if b.proxy_tags().is_empty() {
@@ -137,12 +143,57 @@ fn copy(src: &Object, from: &str, dst: &mut Object, to: &str) {
     }
 }
 
+/// An endpoint, or an outbound as before sing-box 1.11.
+fn wireguard(src: &Object) -> Result<Object, String> {
+    let peers = array(src, "peers");
+    if peers.len() > 1 {
+        return Err("WireGuard with several peers is not supported".to_owned());
+    }
+    let peer = peers.first().and_then(Value::as_object).unwrap_or(src);
+    let mut p = Object::new();
+    p.insert("type".to_owned(), json!("wireguard"));
+    let server = text(peer, "server")
+        .or_else(|| peers.first().and_then(|_| text(peer, "address")))
+        .ok_or("server is missing")?;
+    p.insert("server".to_owned(), json!(server.trim_matches(['[', ']'])));
+    copy(peer, "port", &mut p, "port");
+    copy(peer, "server_port", &mut p, "port");
+    copy(src, "private_key", &mut p, "private-key");
+    copy(peer, "peer_public_key", &mut p, "public-key");
+    copy(peer, "public_key", &mut p, "public-key");
+    copy(peer, "pre_shared_key", &mut p, "pre-shared-key");
+    copy(src, "reserved", &mut p, "reserved");
+    copy(peer, "reserved", &mut p, "reserved");
+    copy(peer, "allowed_ips", &mut p, "allowed-ips");
+    copy(
+        peer,
+        "persistent_keepalive_interval",
+        &mut p,
+        "persistent-keepalive",
+    );
+    let addresses = if peers.is_empty() || src.contains_key("local_address") {
+        "local_address"
+    } else {
+        "address"
+    };
+    copy(src, addresses, &mut p, "ip");
+    copy(src, "mtu", &mut p, "mtu");
+    if list(src.get("network")) == ["tcp"] {
+        p.insert("udp".to_owned(), json!(false));
+    }
+    dial(src, &mut p);
+    Ok(p)
+}
+
 fn convert_outbound(
     kind: &str,
     src: &Object,
     tag: &str,
     b: &Builder<'_>,
 ) -> Result<Object, String> {
+    if kind == "wireguard" {
+        return wireguard(src);
+    }
     let clash_kind = match kind {
         "vless" => "vless",
         "shadowsocks" => "ss",
@@ -380,8 +431,14 @@ fn convert_outbound(
             }
         }
     }
-    copy(src, "detour", &mut p, "dialer-proxy");
-    copy(src, "bind_interface", &mut p, "interface-name");
+    dial(src, &mut p);
+    Ok(p)
+}
+
+/// How the connection to the server is made.
+fn dial(src: &Object, p: &mut Object) {
+    copy(src, "detour", p, "dialer-proxy");
+    copy(src, "bind_interface", p, "interface-name");
     let bind: Vec<String> = ["inet4_bind_address", "inet6_bind_address"]
         .iter()
         .filter_map(|key| text(src, key).map(str::to_owned))
@@ -389,7 +446,6 @@ fn convert_outbound(
     if !bind.is_empty() {
         p.insert("bind-address".to_owned(), json!(bind));
     }
-    Ok(p)
 }
 
 fn tls_options(tls: &Object, p: &mut Object, tag: &str, b: &Builder<'_>) {

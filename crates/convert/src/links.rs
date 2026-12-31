@@ -25,21 +25,12 @@ const SCHEMES: &[&str] = &[
     "tsudoku",
     "naive+https",
     "naive+quic",
+    "wireguard",
+    "wg",
 ];
 /// Recognized only to say that they cannot be used.
 const UNSUPPORTED: &[&str] = &[
-    "vmess",
-    "trojan",
-    "ssr",
-    "hysteria",
-    "wireguard",
-    "wg",
-    "socks",
-    "socks5",
-    "snell",
-    "mieru",
-    "mierus",
-    "juicity",
+    "vmess", "trojan", "ssr", "hysteria", "socks", "socks5", "snell", "mieru", "mierus", "juicity",
 ];
 
 /// Reads share links into a Clash profile that holds only `proxies`, all of them usable and with
@@ -274,11 +265,33 @@ fn parse_link(scheme: &str, rest: &str, label: &str) -> Result<Object> {
                     link.copy_tls(&mut proxy, "sni");
                 }
                 "ss" => shadowsocks(&link, &mut proxy)?,
+                "wireguard" | "wg" => wireguard(&link, &mut proxy),
                 _ => tsubasa(&link, &mut proxy)?,
             }
         }
     }
     Ok(proxy)
+}
+
+fn wireguard(link: &Link, proxy: &mut Object) {
+    proxy.insert("type".to_owned(), json!("wireguard"));
+    proxy.insert(
+        "private-key".to_owned(),
+        json!(rfc3986_percent_decode(link.user)),
+    );
+    for (names, to) in [
+        (&["publickey", "public-key", "peer"][..], "public-key"),
+        (&["presharedkey", "preshared-key", "psk"], "pre-shared-key"),
+    ] {
+        link.copy(names, proxy, to);
+    }
+    if let Some(addresses) = link.get(&["address", "ip"]) {
+        let addresses: Vec<&str> = addresses.split(',').map(str::trim).collect();
+        proxy.insert("ip".to_owned(), json!(addresses));
+    }
+    link.copy(&["reserved"], proxy, "reserved");
+    link.copy(&["mtu"], proxy, "mtu");
+    link.copy(&["keepalive", "keep-alive"], proxy, "persistent-keepalive");
 }
 
 fn vless(link: &Link, proxy: &mut Object) -> Result<()> {
