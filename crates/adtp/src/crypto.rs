@@ -3,16 +3,15 @@
 //! & AES-128-GCM), and trailing 16B Tag-based Header Protection.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
-use aes_gcm::{Aes128Gcm, Nonce as AesNonce, aead::AeadInPlace};
+use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::cipher::{AES_128, EncryptingKey, UnboundCipherKey};
 use chacha20::{
     ChaCha8, ChaCha12,
     cipher::{KeyIvInit as StreamKeyIvInit, StreamCipher, StreamCipherSeek},
 };
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -59,15 +58,67 @@ fn expand_label(secret: &[u8; 32], label: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// AES-128 of single blocks, with the AES instructions of the CPU.
+#[derive(Clone)]
+pub(crate) struct AesBlock(Arc<EncryptingKey>);
+
+impl AesBlock {
+    pub(crate) fn new(key: &[u8]) -> Self {
+        let key = UnboundCipherKey::new(&AES_128, key).expect("16-byte key");
+        Self(Arc::new(EncryptingKey::ecb(key).expect("AES has ECB")))
+    }
+
+    #[inline]
+    pub(crate) fn encrypt(&self, mut block: [u8; 16]) -> [u8; 16] {
+        self.0.encrypt(&mut block).expect("one whole block");
+        block
+    }
+}
+
+/// `key` has to be as long as the algorithm wants it.
+pub(crate) fn aead_key(algorithm: &'static aead::Algorithm, key: &[u8]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(algorithm, key).expect("key of the right length"))
+}
+
+/// Encrypt `payload` in place and return the tag.
+#[inline]
+pub(crate) fn seal_detached(
+    key: &LessSafeKey,
+    nonce: [u8; 12],
+    aad: &[u8],
+    payload: &mut [u8],
+) -> Option<[u8; AEAD_TAG_LEN]> {
+    let nonce = Nonce::assume_unique_for_key(nonce);
+    let tag = key
+        .seal_in_place_separate_tag(nonce, Aad::from(aad), payload)
+        .ok()?;
+    tag.as_ref().try_into().ok()
+}
+
+/// Decrypt `payload` in place. What it holds after a failure is not the ciphertext anymore.
+#[inline]
+pub(crate) fn open_detached(
+    key: &LessSafeKey,
+    nonce: [u8; 12],
+    aad: &[u8],
+    payload: &mut [u8],
+    tag: &[u8; AEAD_TAG_LEN],
+) -> Option<()> {
+    let nonce = Nonce::assume_unique_for_key(nonce);
+    key.open_in_place_separate_tag(nonce, Aad::from(aad), tag, payload)
+        .ok()
+        .map(|_| ())
+}
+
 /// Pre-expanded AEAD + Header Protection cipher state cached inside [`DirectionKeys`]
 /// so steady-state TX/RX never repeats AES key schedule / GHASH table expansion per packet.
 #[derive(Clone)]
 enum PrecomputedCipher {
     None,
-    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+    ChaCha20Poly1305(Arc<LessSafeKey>),
     Aes128Gcm {
-        aead: Box<Aes128Gcm>,
-        hp: Box<Aes128>,
+        aead: Arc<LessSafeKey>,
+        hp: AesBlock,
     },
     ChaCha8Poly1305,
     ChaCha12Poly1305,
@@ -84,15 +135,11 @@ impl PrecomputedCipher {
         match suite.resolve() {
             CipherSuite::None => Self::None,
             CipherSuite::ChaCha20Poly1305 => {
-                Self::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new(key.into())))
+                Self::ChaCha20Poly1305(Arc::new(aead_key(&aead::CHACHA20_POLY1305, key)))
             }
             CipherSuite::Aes128Gcm => Self::Aes128Gcm {
-                aead: Box::new(
-                    Aes128Gcm::new_from_slice(&key[..16]).expect("16-byte AES-128-GCM key"),
-                ),
-                hp: Box::new(
-                    Aes128::new_from_slice(&hp_key[..16]).expect("16-byte AES-128 HP key"),
-                ),
+                aead: Arc::new(aead_key(&aead::AES_128_GCM, &key[..16])),
+                hp: AesBlock::new(&hp_key[..16]),
             },
             CipherSuite::ChaCha8Poly1305 => Self::ChaCha8Poly1305,
             CipherSuite::ChaCha12Poly1305 => Self::ChaCha12Poly1305,
@@ -202,22 +249,12 @@ impl DirectionKeys {
         match &self.cipher {
             PrecomputedCipher::None => Ok([0u8; AEAD_TAG_LEN]),
             PrecomputedCipher::ChaCha20Poly1305(cipher) => {
-                let nonce_bytes = self.make_nonce(pn);
-                let tag = cipher
-                    .encrypt_in_place_detached(ChaChaNonce::from_slice(&nonce_bytes), aad, payload)
-                    .map_err(|_| AdtpError::Crypto("ChaCha20-Poly1305 encrypt failed".into()))?;
-                let mut tag_arr = [0u8; AEAD_TAG_LEN];
-                tag_arr.copy_from_slice(&tag);
-                Ok(tag_arr)
+                seal_detached(cipher, self.make_nonce(pn), aad, payload)
+                    .ok_or_else(|| AdtpError::Crypto("ChaCha20-Poly1305 encrypt failed".into()))
             }
             PrecomputedCipher::Aes128Gcm { aead, .. } => {
-                let nonce_bytes = self.make_nonce(pn);
-                let tag = aead
-                    .encrypt_in_place_detached(AesNonce::from_slice(&nonce_bytes), aad, payload)
-                    .map_err(|_| AdtpError::Crypto("AES-128-GCM encrypt failed".into()))?;
-                let mut tag_arr = [0u8; AEAD_TAG_LEN];
-                tag_arr.copy_from_slice(&tag);
-                Ok(tag_arr)
+                seal_detached(aead, self.make_nonce(pn), aad, payload)
+                    .ok_or_else(|| AdtpError::Crypto("AES-128-GCM encrypt failed".into()))
             }
             PrecomputedCipher::ChaCha8Poly1305 => {
                 let nonce_bytes = self.make_nonce(pn);
@@ -262,6 +299,7 @@ impl DirectionKeys {
     }
 
     /// Decrypt `ciphertext` in place using a detached 16-byte AEAD tag (no-op for `CipherSuite::None`).
+    /// After a failure it is of no use for another try.
     #[inline]
     pub fn open_in_place_slice(
         &self,
@@ -273,25 +311,12 @@ impl DirectionKeys {
         match &self.cipher {
             PrecomputedCipher::None => Ok(()),
             PrecomputedCipher::ChaCha20Poly1305(cipher) => {
-                let nonce_bytes = self.make_nonce(pn);
-                cipher
-                    .decrypt_in_place_detached(
-                        ChaChaNonce::from_slice(&nonce_bytes),
-                        aad,
-                        ciphertext,
-                        tag.into(),
-                    )
-                    .map_err(|_| AdtpError::Crypto("ChaCha20-Poly1305 auth failed".into()))
+                open_detached(cipher, self.make_nonce(pn), aad, ciphertext, tag)
+                    .ok_or_else(|| AdtpError::Crypto("ChaCha20-Poly1305 auth failed".into()))
             }
             PrecomputedCipher::Aes128Gcm { aead, .. } => {
-                let nonce_bytes = self.make_nonce(pn);
-                aead.decrypt_in_place_detached(
-                    AesNonce::from_slice(&nonce_bytes),
-                    aad,
-                    ciphertext,
-                    tag.into(),
-                )
-                .map_err(|_| AdtpError::Crypto("AES-128-GCM auth failed".into()))
+                open_detached(aead, self.make_nonce(pn), aad, ciphertext, tag)
+                    .ok_or_else(|| AdtpError::Crypto("AES-128-GCM auth failed".into()))
             }
             PrecomputedCipher::ChaCha8Poly1305 => {
                 let nonce_bytes = self.make_nonce(pn);
@@ -400,8 +425,7 @@ impl DirectionKeys {
                 [h[0], h[1], h[2], h[3], h[4]]
             }
             PrecomputedCipher::Aes128Gcm { hp, .. } => {
-                let mut block = aes::Block::clone_from_slice(tag_sample);
-                hp.encrypt_block(&mut block);
+                let block = hp.encrypt(*tag_sample);
                 [block[0], block[1], block[2], block[3], block[4]]
             }
         }
@@ -1131,6 +1155,49 @@ fn siphash13_128_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixes the wire format: what we seal has to open in peers with another implementation.
+    #[test]
+    fn ciphers_agree_with_another_implementation() {
+        use aes::cipher::BlockEncrypt;
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+
+        for suite in [CipherSuite::Aes128Gcm, CipherSuite::ChaCha20Poly1305] {
+            let keys = DirectionKeys::from_secret(suite, &[7; 32], "test");
+            for len in [0, 1, 15, 16, 17, 64, 1200, 1452, 9000] {
+                let plain: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+                let pn = 0x1_0000_0000 + len as u64;
+                let nonce = keys.make_nonce(pn).into();
+                let mut theirs = plain.clone();
+                let tag: [u8; 16] = if suite == CipherSuite::Aes128Gcm {
+                    aes_gcm::Aes128Gcm::new_from_slice(&keys.key[..16])
+                        .unwrap()
+                        .encrypt_in_place_detached(&nonce, b"header", &mut theirs)
+                } else {
+                    chacha20poly1305::ChaCha20Poly1305::new(&keys.key.into())
+                        .encrypt_in_place_detached(&nonce, b"header", &mut theirs)
+                }
+                .unwrap()
+                .into();
+                let mut ours = plain.clone();
+                assert_eq!(
+                    keys.seal_in_place_slice(pn, b"header", &mut ours).unwrap(),
+                    tag
+                );
+                assert_eq!(ours, theirs);
+                keys.open_in_place_slice(pn, b"header", &mut ours, &tag)
+                    .unwrap();
+                assert_eq!(ours, plain);
+            }
+        }
+
+        let sample = [0x5a; 16];
+        let mut block = sample.into();
+        aes::Aes128::new_from_slice(&[9; 16])
+            .unwrap()
+            .encrypt_block(&mut block);
+        assert_eq!(AesBlock::new(&[9; 16]).encrypt(sample), block[..]);
+    }
 
     #[test]
     fn aead_and_hp_roundtrip_both_suites() {

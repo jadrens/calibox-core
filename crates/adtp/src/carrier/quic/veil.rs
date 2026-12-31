@@ -2,12 +2,11 @@
 
 use std::ops::Range;
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, aead::AeadInPlace};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
 use rand::RngCore;
 
 use super::tls::HIDDEN;
+use crate::crypto::AesBlock;
 
 const TAG: usize = 16;
 const NONCE: usize = 12;
@@ -22,8 +21,9 @@ pub(super) const MIN_DATA: usize = 10 + TAG;
 pub(super) const SEAL_OVERHEAD: usize = NONCE + TAG;
 
 struct Lane {
-    mask: Aes128,
-    check: Aes128,
+    mask: AesBlock,
+    check: AesBlock,
+    /// Leaves a packet as it was when it does not open, which `Arrival::Foreign` relies on.
     aead: ChaCha20Poly1305,
 }
 
@@ -35,16 +35,16 @@ impl Lane {
             .finalize_xof()
             .fill(&mut keys);
         Self {
-            mask: Aes128::new_from_slice(&keys[..16]).expect("16-byte key"),
-            check: Aes128::new_from_slice(&keys[16..32]).expect("16-byte key"),
+            mask: AesBlock::new(&keys[..16]),
+            check: AesBlock::new(&keys[16..32]),
             aead: ChaCha20Poly1305::new_from_slice(&keys[32..]).expect("32-byte key"),
         }
     }
 
     fn check(&self, seed: &[u8]) -> [u8; NONCE - SEED] {
-        let mut block = aes::Block::default();
+        let mut block = [0; 16];
         block[..SEED].copy_from_slice(seed);
-        self.check.encrypt_block(&mut block);
+        let block = self.check.encrypt(block);
         [block[0], block[1], block[2], block[3]]
     }
 
@@ -80,10 +80,8 @@ impl Lane {
     }
 
     #[inline]
-    fn mask(&self, packet: &[u8]) -> aes::Block {
-        let mut block = aes::Block::clone_from_slice(&packet[packet.len() - TAG..]);
-        self.mask.encrypt_block(&mut block);
-        block
+    fn mask(&self, packet: &[u8]) -> [u8; TAG] {
+        self.mask.encrypt(*packet.last_chunk().expect("a tag"))
     }
 }
 

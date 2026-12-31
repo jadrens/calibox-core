@@ -6,11 +6,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
 use rand::RngCore;
 
 use super::Cid;
+use crate::crypto::AesBlock;
 
 const TICKS_PER_SECOND: i64 = 16;
 /// The low half: zero bits that make the check, then random ones.
@@ -41,19 +40,19 @@ impl Ticks {
     }
 }
 
-pub(super) struct Proof(Aes128);
+pub(super) struct Proof(AesBlock);
 
 impl Proof {
     pub(super) fn new(psk: &[u8; 32]) -> Self {
         let key = blake3::derive_key("calibox adtp-udp-quic first connection id", psk);
-        Self(Aes128::new_from_slice(&key[..16]).expect("16-byte key"))
+        Self(AesBlock::new(&key[..16]))
     }
 
     fn round(&self, round: u8, half: u32) -> u32 {
-        let mut block = aes::Block::default();
+        let mut block = [0; 16];
         block[0] = round;
         block[1..5].copy_from_slice(&half.to_be_bytes());
-        self.0.encrypt_block(&mut block);
+        let block = self.0.encrypt(block);
         u32::from_be_bytes([block[0], block[1], block[2], block[3]])
     }
 
