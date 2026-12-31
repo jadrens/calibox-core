@@ -146,7 +146,7 @@ fn supported_stacks_and_validation() {
     }))
     .unwrap();
     assert!(ok_lan_route.auto_route_lan);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     assert!(ok_lan_route.addresses().is_ok());
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
