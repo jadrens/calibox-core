@@ -42,7 +42,7 @@ edition() {
 }
 
 build() {
-  cargo build --release --locked --target "$triple" --bin calibox-core "${features[@]}"
+  cargo build --release --locked --target "$triple" --bin calibox-core ${features[@]+"${features[@]}"}
 }
 
 pack() {
@@ -51,7 +51,8 @@ pack() {
   if [ "$system" = linux ] || [ "$system" = macos ]; then
     install -m 755 "$helper" "$stage/$name/"
   fi
-  install -m 644 "${licenses[@]}" "${@:2}" "$stage/$name/"
+  install -m 644 "${licenses[@]}" "$stage/$name/"
+  if [ "$#" -gt 1 ]; then install -m 644 "${@:2}" "$stage/$name/"; fi
   local tar_owner
   if [[ "$(tar --version 2>/dev/null || true)" == *bsdtar* ]]; then
     tar_owner=(--uid 0 --gid 0 --uname "" --gname "" --numeric-owner)
