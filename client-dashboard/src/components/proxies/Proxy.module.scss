@@ -118,7 +118,7 @@
   min-width: 0;
 }
 
-.udpBadge {
+.layerBadge {
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 0.6rem;
@@ -127,8 +127,14 @@
   letter-spacing: 0.02em;
   padding: 3px 5px;
   border-radius: 5px;
-  background: var(--color-badge-bg);
-  color: var(--color-badge-fg);
+  background: var(--color-udp-bg);
+  color: var(--color-udp-fg);
+}
+
+.typeText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .proxyType {
@@ -190,34 +196,39 @@
   }
 }
 
-/* 菜单卡片上「选中的是哪个变体」的后缀标签 */
-.menuPick {
-  flex-shrink: 0;
-  // topRow 是 space-between，三个元素时它会落在中间；推到右边挨着 +N 徽章
+// topRow 是 space-between，三个元素时级别徽章会落在中间；推到右边挨着菜单徽章
+.menu .layerBadge {
   margin-left: auto;
   margin-right: -3px;
-  // 和名字挤在一行时，名字先让位；标签自己太长（很少见）才截断
-  max-width: 50%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 5px;
-  border-radius: 5px;
-  background: var(--color-focus-blue);
-  color: var(--color-on-primary);
-  font-family: var(--font-mono);
-  font-size: 0.6rem;
-  font-weight: 600;
-  line-height: 1.2;
 }
 
-.menuOpen .menuBadge {
+/* 选中了变体时，菜单徽章里是它的后缀，不再是数量：窄卡片上放不下两个，会把名字挤没 */
+.menuPick {
+  max-width: 45%;
   border-color: var(--color-focus-blue);
-  color: var(--color-focus-blue);
+  background: var(--color-focus-blue);
+  color: var(--color-on-primary);
+  font-weight: 600;
+
+  span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
   svg {
-    transform: rotate(180deg);
+    flex-shrink: 0;
   }
+}
+
+.menuOpen .menuBadge:not(.menuPick) {
+  border-color: var(--color-focus-blue);
+  color: var(--color-focus-blue);
+}
+
+.menuOpen .menuBadge svg {
+  transform: rotate(180deg);
 }
 
 .menuPanel {
@@ -232,8 +243,10 @@
 
 .bottomLeft {
   display: flex;
+  // 窄卡片上放不下时，跳板按钮换行，不截断类型
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 2px 5px;
   min-width: 0;
   flex: 1;
 }

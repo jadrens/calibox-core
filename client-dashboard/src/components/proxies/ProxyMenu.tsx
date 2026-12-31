@@ -8,7 +8,7 @@ import { t } from '~/misc/i18n';
 import { getProxyLatency } from '~/modules/proxies/utils';
 import { DelayMapping, ProxiesMapping, ProxyItem } from '~/store/types';
 
-import { Proxy, ProxyNameIcon, ProxyTypeLabel, useLongPress } from './Proxy';
+import { LayerBadge, Proxy, ProxyNameIcon, ProxyTypeLabel, useLongPress } from './Proxy';
 import s0 from './Proxy.module.scss';
 import { getLatencyColor } from './ProxyCard';
 import { ProxyLatency } from './ProxyLatency';
@@ -64,7 +64,7 @@ export const ProxyMenu = memo(function ProxyMenu({
   const nowLatency = nowMember ? getProxyLatency(proxies, delay, nowMember)?.number : undefined;
   const hasLatency = typeof nowLatency === 'number' && nowLatency > 0;
   const nowDialer = nowMember && nowMember !== name ? proxies[nowMember]?.['dialer-proxy'] : '';
-  const base = getProxy(hasBase ? name : (nowMember ?? variants[0]));
+  const base = getProxy(nowMember ?? (hasBase ? name : variants[0]));
   // 选中的是变体时，把它比基础节点多出来的后缀（foo{vhk} 的 {vhk}）单独拎出来标在卡片上。
   // 不拼进名字里：名字会被省略号截断，后缀恰好在最末尾，最容易被吃掉
   const nowSuffix = nowMember && nowMember !== name ? nowMember.slice(name.length) : '';
@@ -116,20 +116,15 @@ export const ProxyMenu = memo(function ProxyMenu({
             {name}
           </span>
         </span>
-        {nowSuffix ? (
-          <span className={s0.menuPick} title={nowMember}>
-            {nowSuffix}
-          </span>
-        ) : null}
-        <span className={s0.menuBadge}>
-          {hasBase ? '+' : ''}
-          {variants.length}
+        <LayerBadge proxy={base} />
+        <span className={cx(s0.menuBadge, { [s0.menuPick]: nowSuffix })}>
+          <span>{nowSuffix || `${hasBase ? '+' : ''}${variants.length}`}</span>
           <ChevronDown size={11} />
         </span>
       </div>
       <div className={s0.bottomRow}>
         <span className={s0.proxyType}>
-          {nowDialer ? `→ ${nowDialer}` : <ProxyTypeLabel type={base.type} />}
+          <ProxyTypeLabel proxy={base} dialer={nowDialer} />
         </span>
         {nowMember ? (
           <ProxyLatency

@@ -152,6 +152,10 @@ export type ProxyItem = {
   type: PrimitiveProxyType;
   udp: boolean;
   xudp?: boolean;
+  /** l3、l4ut 或 l4t */
+  layer?: string;
+  /** 例如 adtp-ftcp-tls．协议没有可选的传输时不返回 */
+  transport?: string;
   tfo: boolean;
   alive?: boolean;
   history: LatencyHistory;
