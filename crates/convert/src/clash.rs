@@ -10,11 +10,12 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::{
     Options, Warnings,
-    util::{array, is_empty_array, is_set, scalar_as_string, text, yaml_bool, yaml_u16},
+    util::{array, is_empty_array, is_set, list, scalar_as_string, text, yaml_bool, yaml_u16},
 };
 
 const DEFAULT_CONTROLLER: &str = "127.0.0.1:9090";
@@ -871,6 +872,7 @@ fn convert_one_proxy(
         "naive" => convert_naive_proxy(name, src, warnings),
         "sudoku" => convert_sudoku_proxy(name, src, warnings),
         "tsubasa" => convert_tsubasa_proxy(name, src),
+        "wireguard" => convert_wireguard_proxy(name, src, warnings),
         "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
         "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src, warnings),
         _ => {
@@ -911,6 +913,158 @@ fn convert_tsubasa_proxy(name: &str, src: &Map<String, Value>) -> Option<Map<Str
     dst.insert("name".to_owned(), json!(name));
     dst.insert("type".to_owned(), json!("tsubasa"));
     complete.then_some(dst)
+}
+
+/// The outbound has one peer, which gets all traffic.
+fn convert_wireguard_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let skip = |reason: &str| {
+        warnings.push(format!("proxy {name:?} skipped: {reason}"));
+        None
+    };
+    if src.get("amnezia-wg-option").is_some_and(is_set) {
+        return skip("AmneziaWG is not supported");
+    }
+    let peer = match array(src, "peers") {
+        [] => src,
+        [Value::Object(peer)] => peer,
+        [_] => return skip("invalid WireGuard peer"),
+        _ => return skip("WireGuard with several peers is not supported"),
+    };
+    let field = |key: &str| peer.get(key).or_else(|| src.get(key)).filter(|v| is_set(v));
+
+    let server = field("server").and_then(Value::as_str).map(str::trim);
+    let port = yaml_u16(field("port")).filter(|&p| p > 0);
+    let (Some(server), Some(port)) = (server, port) else {
+        return skip("WireGuard server or port is missing");
+    };
+    let key = |value: Option<&Value>| {
+        let text = value?.as_str()?.trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()?;
+        (bytes.len() == 32).then(|| json!(text))
+    };
+    let (Some(private), Some(public)) = (key(src.get("private-key")), key(field("public-key")))
+    else {
+        return skip("missing or invalid WireGuard key");
+    };
+    let shared = field("pre-shared-key").or_else(|| field("preshared-key"));
+    let preshared = key(shared);
+    if shared.is_some() && preshared.is_none() {
+        return skip("invalid WireGuard pre-shared key");
+    }
+
+    let usable = |ip: &IpAddr| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback();
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for text in list(src.get("ip")).iter().chain(&list(src.get("ipv6"))) {
+        let Ok(ip) = text
+            .split('/')
+            .next()
+            .unwrap_or(text)
+            .trim()
+            .parse::<IpAddr>()
+        else {
+            continue;
+        };
+        if !usable(&ip) {
+            continue;
+        }
+        if addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4()) {
+            warnings.push(format!("proxy {name:?}: ignored WireGuard address {ip}"));
+        } else {
+            addresses.push(ip);
+        }
+    }
+    if addresses.is_empty() {
+        return skip("WireGuard needs a tunnel address");
+    }
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("wireguard"));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("private-key".to_owned(), private);
+    dst.insert("public-key".to_owned(), public);
+    if let Some(preshared) = preshared {
+        dst.insert("preshared-key".to_owned(), preshared);
+    }
+    dst.insert("addresses".to_owned(), json!(addresses));
+    if let Some(reserved) = field("reserved") {
+        match wireguard_reserved(reserved) {
+            Some(bytes) => {
+                dst.insert("reserved".to_owned(), json!(bytes));
+            }
+            None => return skip("WireGuard reserved must be three bytes"),
+        }
+    }
+    if let Some(mtu) = yaml_u16(src.get("mtu")).filter(|&mtu| mtu > 0) {
+        let used = mtu.clamp(1280, 9000);
+        if used != mtu {
+            warnings.push(format!("proxy {name:?}: mtu {mtu} changed to {used}"));
+        }
+        dst.insert("mtu".to_owned(), json!(used));
+    }
+    if let Some(secs) = yaml_u16(field("persistent-keepalive")).filter(|&secs| secs > 0) {
+        dst.insert("persistent-keepalive".to_owned(), json!(secs));
+    }
+    let allowed = list(field("allowed-ips"));
+    if !allowed.is_empty() && !allowed.iter().any(|net| net.trim().ends_with("/0")) {
+        warnings.push(format!(
+            "proxy {name:?}: ignored allowed-ips; the node gets everything the rules send to it"
+        ));
+    }
+    if yaml_bool(src.get("remote-dns-resolve")) == Some(true) {
+        let servers: Vec<Value> = convert_nameservers(src.get("dns"), false)
+            .into_iter()
+            .filter(|server| {
+                let text = server.as_str().unwrap_or_default();
+                let host = match url::Url::parse(text) {
+                    Ok(url) if text.contains("://") => {
+                        url.host_str().unwrap_or_default().to_owned()
+                    }
+                    _ => text
+                        .parse::<SocketAddr>()
+                        .map_or_else(|_| text.to_owned(), |address| address.ip().to_string()),
+                };
+                match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                    Ok(ip) => usable(&ip) && addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4()),
+                    Err(_) => text != "system",
+                }
+            })
+            .collect();
+        if !servers.is_empty() {
+            dst.insert("dns".to_owned(), Value::Array(servers));
+        }
+    }
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("allow-udp".to_owned(), json!(udp));
+    }
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+/// `[1, 2, 3]`, `1,2,3` or Base64.
+fn wireguard_reserved(value: &Value) -> Option<[u8; 3]> {
+    let bytes = match value {
+        Value::String(text) if !text.contains(',') => base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .ok()?,
+        Value::String(text) => text
+            .split(',')
+            .map(|byte| byte.trim().parse().ok())
+            .collect::<Option<Vec<u8>>>()?,
+        Value::Array(items) => items
+            .iter()
+            .map(|byte| byte.as_u64()?.try_into().ok())
+            .collect::<Option<Vec<u8>>>()?,
+        _ => return None,
+    };
+    bytes.try_into().ok()
 }
 
 fn convert_vless_proxy(

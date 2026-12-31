@@ -110,6 +110,7 @@ calibox-core convert --in-place config.yaml
 | 输入 | 结果 |
 | --- | --- |
 | VMess、Trojan 节点，gRPC 传输，以及核心不支持的其他内容 | 略过 |
+| 有多个 `peers` 的 WireGuard 节点、AmneziaWG | 略过 |
 | 非内置外部插件节点（`tcp-plug-sip003` 及除内置 `obfs`、`v2ray-plugin` 外的 `plugin`） | 略过，并同步移除空分组与失效规则引用 |
 | Xray 和 sing-box 配置中未启用 Vision 的 REALITY | 略过 |
 | 前置代理被略过的节点 | 同样略过，不会改为直连 |
@@ -126,7 +127,7 @@ calibox-core convert --in-place config.yaml
 calibox-core add-nodes config.yaml links.txt
 ```
 
-把分享链接中的节点加入 calibox-core 或 Clash 配置．链接每行一个，省略第二个文件或写 `-` 时读取标准输入．支持 `vless://`、`hysteria2://`、`hy2://`、`tuic://`、`anytls://`、`ss://`、`naive+https://`、`naive+quic://`、`sudoku://` 和 `tsubasa://`．
+把分享链接中的节点加入 calibox-core 或 Clash 配置．链接每行一个，省略第二个文件或写 `-` 时读取标准输入．支持 `vless://`、`hysteria2://`、`hy2://`、`tuic://`、`anytls://`、`ss://`、`naive+https://`、`naive+quic://`、`sudoku://`、`tsubasa://` 和 `wireguard://`．
 
 节点会加到最后一条规则所指的 `select` 组末尾；该规则指向的不是 `select` 组时，加到第一个 `select` 组．组的默认选择不变．重名的节点会加上编号，例如 `edge 2`．
 
