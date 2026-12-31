@@ -104,7 +104,7 @@ sc.exe control calibox-core paramchange   # Hot-reload config (equivalent to SIG
 
 The release profile sets `lto = "thin"`, `codegen-units = 1` and `strip = "symbols"`. For local tests, `--profile release-fast` builds faster, without LTO.
 
-Every release is built with `tools/release/build.sh <target>`, where the target is `linux`, `windows` or `android` with `-x86_64` or `-arm64`. A tag that matches `VERSION`, such as `alpha-v0.1.3`, builds, tests and publishes all of them. Every target comes in two editions: packages without a suffix do not contain `tsubasa` and may be used commercially, those with `-noncommercial` contain it and may not. The commands below do the same by hand.
+Every release is built with `tools/release/build.sh <target>`, where the target is `linux`, `windows` or `android` with `-x86_64` or `-arm64`. A tag that matches `VERSION`, such as `alpha-v0.1.4`, builds, tests and publishes all of them. Every target comes in two editions: packages without a suffix do not contain `tsubasa` and may be used commercially, those with `-noncommercial` contain it and may not. The commands below do the same by hand.
 
 ```sh
 # Static Linux x86-64 musl, needs no glibc
