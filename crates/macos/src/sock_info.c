@@ -53,12 +53,12 @@ int calibox_macos_fd_socket(int pid, int32_t fd, calibox_macos_sock_t *out) {
     out->local_port = ntohs((uint16_t)ini->insi_lport);
     out->remote_port = ntohs((uint16_t)ini->insi_fport);
 
-    if ((ini->insi_vflag & INI_IPV4) != 0) {
-        is_v6 = 0;
-    } else if ((ini->insi_vflag & INI_IPV6) != 0 || si.psi.soi_family == AF_INET6) {
+    if ((ini->insi_vflag & INI_IPV6) != 0 && (ini->insi_vflag & INI_IPV4) == 0) {
         is_v6 = 1;
-    } else {
+    } else if ((ini->insi_vflag & INI_IPV4) != 0 && (ini->insi_vflag & INI_IPV6) == 0) {
         is_v6 = 0;
+    } else {
+        is_v6 = (si.psi.soi_family == AF_INET6) ? 1 : 0;
     }
 
     out->local_v6 = is_v6;

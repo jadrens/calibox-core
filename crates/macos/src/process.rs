@@ -506,7 +506,7 @@ mod tests {
             drop(c6);
         }
 
-        // Dual-stack `[::]` TCP connected over IPv4 loopback
+        // Dual-stack `[::]` TCP connected over IPv4 loopback and IPv6 loopback
         if let Ok(ls) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
             && ls.set_only_v6(false).is_ok()
             && ls
@@ -515,14 +515,25 @@ mod tests {
             && ls.listen(16).is_ok()
         {
             let port = ls.local_addr().unwrap().as_socket().unwrap().port();
-            let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-            let _cd = TcpStream::connect(dst).unwrap();
-            let (_ad, peer_ds) = ls.accept().unwrap();
-            let peer_ds = canonical_addr(peer_ds.as_socket().unwrap());
+            let dst4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let _cd4 = TcpStream::connect(dst4).unwrap();
+            let (_ad4, peer_ds4) = ls.accept().unwrap();
+            let peer_ds4 = canonical_addr(peer_ds4.as_socket().unwrap());
             check_owner(
-                socket_owner(peer_ds, Some(dst), "tcp", true).expect("dual-stack tcp owner"),
-                "dual-stack tcp",
+                socket_owner(peer_ds4, Some(dst4), "tcp", true).expect("dual-stack v4 tcp owner"),
+                "dual-stack v4 tcp",
             );
+
+            let dst6: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+            if let Ok(_cd6) = TcpStream::connect(dst6) {
+                let (_ad6, peer_ds6) = ls.accept().unwrap();
+                let peer_ds6 = canonical_addr(peer_ds6.as_socket().unwrap());
+                check_owner(
+                    socket_owner(peer_ds6, Some(dst6), "tcp", true)
+                        .expect("dual-stack v6 tcp owner"),
+                    "dual-stack v6 tcp",
+                );
+            }
         }
 
         // Bound IPv4 UDP
@@ -545,6 +556,21 @@ mod tests {
             socket_owner_quick(uw_query, None, "udp", true).expect("wildcard udp quick cache"),
             "wildcard udp quick",
         );
+
+        // Dual-stack wildcard `[::]:0` UDP queried with `[::1]`
+        if let Ok(uds) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)
+            && uds.set_only_v6(false).is_ok()
+            && uds
+                .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+                .is_ok()
+        {
+            let uds_port = uds.local_addr().unwrap().as_socket().unwrap().port();
+            let uds_query6: SocketAddr = format!("[::1]:{uds_port}").parse().unwrap();
+            check_owner(
+                socket_owner(uds_query6, None, "udp", true).expect("dual-stack v6 udp owner"),
+                "dual-stack v6 udp",
+            );
+        }
 
         // IPv6 UDP
         if let Ok(u6) = UdpSocket::bind("[::1]:0") {
