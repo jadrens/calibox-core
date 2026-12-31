@@ -23,6 +23,8 @@ const CRUISE_GAIN: f64 = 0.99;
 /// Growth in a round that shows there is more to find.
 const GROWTH: f64 = 1.25;
 const ROUNDS_WITHOUT_GROWTH: u32 = 3;
+/// The same for a round with `UP_GAIN`. A full path delivers what it did before, give or take.
+const UP_GROWTH: f64 = 1.1;
 const PROBE_INTERVAL: Duration = Duration::from_millis(2_500);
 /// Standard errors that chance hardly exceeds.
 const SIGNIFICANT: f64 = 3.0;
@@ -127,6 +129,9 @@ pub struct RateController {
     round_lost: usize,
     best_round: f64,
     rounds_without_growth: u32,
+    /// A queue ended the startup, not a rate that no longer grew. A receiver that stalls for a
+    /// moment looks the same, so this has to be tried again soon (as RFC 9406 does).
+    cut_short: bool,
 
     /// Loss of what was sent below the delivered rate, and at it or before it was known.
     below: Loss,
@@ -231,6 +236,7 @@ impl RateController {
             round_lost: 0,
             best_round: 0.0,
             rounds_without_growth: 0,
+            cut_short: false,
             below: Loss::default(),
             at: Loss::default(),
             below_from: None,
@@ -404,11 +410,12 @@ impl RateController {
         // the rate goes on growing.
         if self.state == State::Startup
             && queued
-            && (self.rounds_without_growth > 0 || self.queue > self.min_rtt / 4)
+            && (self.rounds_without_growth > 1 || self.queue > self.min_rtt / 4)
             && !ack.sample.is_app_limited
         {
             // What arrives now is what the path carries, and the burst was only part of it.
             self.bw[1] = self.bw[1].max(self.first_arrived);
+            self.cut_short = true;
             self.enter(State::Drain, ack.now);
         }
         if ack.largest_acked >= self.round_end {
@@ -465,11 +472,20 @@ impl RateController {
                 }
             }
             State::Up if ack.now - self.since >= self.min_rtt => {
-                // Go on as long as all that is added arrives.
-                if self.round_queued || self.too_much_lost() || !grew {
+                // Go on as long as all that is added arrives. What arrives in the first round trip
+                // was sent before, so it cannot show that yet.
+                let grew = busy && self.round_rate >= UP_GROWTH * self.best_round;
+                let tried = ack.now - self.since >= 2 * self.min_rtt;
+                if self.round_queued || self.too_much_lost() || (tried && !grew) {
+                    self.cut_short = false;
                     self.enter(State::Down, ack.now);
-                } else {
+                } else if grew {
                     self.best_round = self.round_rate;
+                    self.since = ack.now;
+                    if std::mem::take(&mut self.cut_short) {
+                        self.rounds_without_growth = 0;
+                        self.enter(State::Startup, ack.now);
+                    }
                 }
             }
             // The queue remains although less is sent than was delivered: it is no longer.
@@ -483,7 +499,13 @@ impl RateController {
                 if self.too_much_lost() || (settled && self.queue_stays()) {
                     self.bw_now = self.round_rate;
                 }
-                if ack.now - self.since >= PROBE_INTERVAL {
+                // Not before the queue of the startup is gone and the rate without it is known.
+                let wait = if self.cut_short {
+                    (3 * self.min_rtt).min(PROBE_INTERVAL)
+                } else {
+                    PROBE_INTERVAL
+                };
+                if ack.now - self.since >= wait {
                     self.bw = [self.bw[1], 0.0];
                     self.enter(State::Up, ack.now);
                 }
@@ -528,7 +550,7 @@ impl RateController {
             State::Up => {
                 self.at_until = Some(now);
                 self.bw_now = f64::INFINITY;
-                self.best_round = self.bandwidth() / GROWTH;
+                self.best_round = self.bandwidth();
             }
             State::Startup => {}
         }
@@ -685,6 +707,27 @@ mod tests {
             );
             assert!(rate > 0.85 * 5e7, "jitter {jitter}: {rate}");
             assert!(wait < 0.05, "jitter {jitter}: waited {wait}");
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_is_slow_for_a_moment_does_not_end_the_search() {
+        for from in [0.3, 0.5, 0.7, 0.9] {
+            let (rate, _) = run(
+                |t| Path {
+                    rate: if (from..from + 0.1).contains(&t) {
+                        2e6
+                    } else {
+                        5e7
+                    },
+                    delay: 0.2,
+                    queue: 1.0,
+                    loss: 0.0,
+                    jitter: 0.0,
+                },
+                8.0,
+            );
+            assert!(rate > 0.8 * 5e7, "slow at {from}: {rate}");
         }
     }
 
